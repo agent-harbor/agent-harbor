@@ -4937,18 +4937,33 @@ impl AgentStartArgs {
         config: &AgentLaunchConfig,
     ) -> anyhow::Result<Vec<AgentCredentialFile>> {
         let relative = Self::agent_home_credential_relative_path(agent);
-        let path = config.home_dir.join(&relative);
-        if let Some(file) = Self::remote_credential_file_from_path(agent, &relative, &path).await? {
-            return Ok(vec![file]);
-        }
-
-        if config.copy_credentials {
-            for candidate in Self::external_host_credential_candidate_paths(agent) {
-                if let Some(file) =
-                    Self::remote_credential_file_from_path(agent, &relative, &candidate).await?
-                {
-                    return Ok(vec![file]);
+        let mirrors = Self::agent_home_credential_mirror_relative_paths(agent);
+        // The managed home's own copies first (primary, then mirrors), then,
+        // for a no-account launch, the host's native files. The first usable
+        // one is sent under the primary path and every mirror path, so each of
+        // the agent's credential stacks finds it on the remote side.
+        let home_candidates = std::iter::once(&relative)
+            .chain(&mirrors)
+            .map(|candidate| config.home_dir.join(candidate))
+            .collect::<Vec<_>>();
+        let host_candidates = if config.copy_credentials {
+            Self::external_host_credential_candidate_paths(agent)
+        } else {
+            Vec::new()
+        };
+        for candidate in home_candidates.iter().chain(&host_candidates) {
+            if let Some(file) =
+                Self::remote_credential_file_from_path(agent, &relative, candidate).await?
+            {
+                let mut files = Vec::with_capacity(1 + mirrors.len());
+                for mirror in &mirrors {
+                    files.push(AgentCredentialFile {
+                        relative_path: Self::wire_relative_path(mirror),
+                        contents_utf8: file.contents_utf8.clone(),
+                    });
                 }
+                files.insert(0, file);
+                return Ok(files);
             }
         }
 
@@ -5028,6 +5043,19 @@ impl AgentStartArgs {
                     &credentials,
                     path,
                 ))
+            }
+            AgentSoftware::AntiGravity => {
+                let usable =
+                    serde_json::from_str::<serde_json::Value>(contents).is_ok_and(|credentials| {
+                        ah_agents::antigravity::is_usable_stored_token(&credentials)
+                    });
+                if !usable {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Skipping agy credential file for remote executor because it holds no usable login"
+                    );
+                }
+                Ok(usable)
             }
             _ => {
                 let Ok(credentials) = serde_json::from_str::<serde_json::Value>(contents) else {
@@ -10185,6 +10213,24 @@ impl AgentStartArgs {
 
                             // Disable default credential copying since we've already set them up
                             config = config.copy_credentials(false);
+                            if account.agent == AgentSoftware::AntiGravity {
+                                // The projected account must be the only login this
+                                // agy sees, and its refreshes must land in the
+                                // projected files: keep agy off the host user's OS
+                                // keyring (see `mark_os_keyring_unavailable` for why
+                                // and for the marker's one-hour lifetime). This is
+                                // the last per-launch credential step, and the
+                                // launch fails rather than run against the host
+                                // keyring when the markers cannot be written.
+                                ah_agents::antigravity::mark_os_keyring_unavailable(&home_dir)
+                                    .await
+                                    .with_context(|| {
+                                        format!(
+                                            "Failed to keep agy in '{}' off the OS keyring",
+                                            home_dir.display()
+                                        )
+                                    })?;
+                            }
                             let claude_setup_token = (account.agent == AgentSoftware::Claude)
                                 .then(|| {
                                     ah_credentials::provider_headers::claude_setup_token(
@@ -10816,8 +10862,136 @@ impl AgentStartArgs {
             }
             AgentSoftware::Copilot => PathBuf::from(".config/github-copilot/hosts.json"),
             AgentSoftware::Grok => PathBuf::from(".grok/auth.json"),
+            // agy's CLI stack reads `<GEMINI_DIR>/antigravity-cli/antigravity-oauth-token`,
+            // and the agy adapter launches it with `GEMINI_DIR=<HOME>/.gemini`.
+            AgentSoftware::AntiGravity => Path::new(ah_agents::antigravity::AGY_STATE_SUBDIR)
+                .join(ah_agents::antigravity::AGY_CLI_TOKEN_FILE_NAME),
             _ => PathBuf::from(format!(".credentials/{}.json", agent.cli_arg())),
         }
+    }
+
+    /// Further native credential files inside an AH-managed agent HOME that
+    /// hold the same payload as [`Self::agent_home_credential_relative_path`].
+    ///
+    /// agy has two credential stacks with separate token files: the CLI stack
+    /// above and the login / language-server stack's
+    /// `$HOME/.gemini/jetski-standalone-oauth-token` (which ignores
+    /// `GEMINI_DIR`). Both get the projected login, and a refresh by either
+    /// stack is re-imported (see [`Self::freshest_agent_home_credentials`]).
+    fn agent_home_credential_mirror_relative_paths(agent: AgentSoftware) -> Vec<PathBuf> {
+        match agent {
+            AgentSoftware::AntiGravity => {
+                vec![PathBuf::from(
+                    ah_agents::antigravity::AGY_JETSKI_TOKEN_RELATIVE_PATH,
+                )]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether a parsed agent-home credential file can authenticate the agent.
+    /// A file that cannot is never preferred over another copy or re-imported.
+    fn agent_home_credential_is_usable(
+        agent: AgentSoftware,
+        credentials: &serde_json::Value,
+    ) -> bool {
+        match agent {
+            AgentSoftware::AntiGravity => {
+                ah_agents::antigravity::is_usable_stored_token(credentials)
+            }
+            _ => true,
+        }
+    }
+
+    /// The freshest usable native credential in an AH-managed agent HOME,
+    /// across the primary path and its mirrors, with the path it came from.
+    ///
+    /// An agent with one path behaves exactly as a plain read of it: `None`
+    /// when absent, the read or parse error when unreadable. With mirrors
+    /// (agy), whichever stack refreshed its file last wins, so a rotated
+    /// token written to only one of the files is not lost: the copy with the
+    /// later logical expiry is taken, then the later mtime, and on a full tie
+    /// the primary path. An unreadable or unusable copy is skipped when
+    /// another copy is usable; when none is, the first read error is returned
+    /// (or `None` if every copy was absent or unusable).
+    async fn freshest_agent_home_credentials(
+        agent: AgentSoftware,
+        agent_home: &Path,
+    ) -> anyhow::Result<Option<(PathBuf, serde_json::Value)>> {
+        let mut best: Option<(PathBuf, serde_json::Value)> = None;
+        let mut first_error: Option<anyhow::Error> = None;
+        let paths = std::iter::once(Self::agent_home_credential_relative_path(agent))
+            .chain(Self::agent_home_credential_mirror_relative_paths(agent))
+            .map(|relative| agent_home.join(relative));
+        for path in paths {
+            let credentials = match Self::read_json_file_if_present(&path).await {
+                Ok(Some(credentials)) => credentials,
+                Ok(None) => continue,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            if !Self::agent_home_credential_is_usable(agent, &credentials) {
+                tracing::warn!(
+                    agent = ?agent,
+                    path = %path.display(),
+                    "Ignoring agent-home credential file that holds no usable login"
+                );
+                continue;
+            }
+            let replace = match &best {
+                None => true,
+                Some((best_path, best_credentials)) => {
+                    Self::credential_candidate_is_fresher(
+                        agent,
+                        &credentials,
+                        best_credentials,
+                        &path,
+                        best_path,
+                    )
+                    .await
+                }
+            };
+            if replace {
+                best = Some((path, credentials));
+            }
+        }
+        match (best, first_error) {
+            (Some(best), _) => Ok(Some(best)),
+            (None, Some(error)) => Err(error),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Restrict every directory between `agent_home` and `file` (exclusive of
+    /// `agent_home`) to its owner, so a credential file written there is never
+    /// reachable by another local user, even in the instant before its own
+    /// mode is set.
+    async fn restrict_credential_parent_dirs(agent_home: &Path, file: &Path) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut dir = file.parent();
+            while let Some(current) = dir {
+                if current == agent_home || !current.starts_with(agent_home) {
+                    break;
+                }
+                tokio::fs::set_permissions(current, std::fs::Permissions::from_mode(0o700))
+                    .await
+                    .with_context(|| {
+                        format!("Failed to restrict permissions of '{}'", current.display())
+                    })?;
+                dir = current.parent();
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = (agent_home, file);
+        }
+
+        Ok(())
     }
 
     fn agent_home_credential_path(agent_home: &Path, agent: AgentSoftware) -> PathBuf {
@@ -10927,6 +11101,41 @@ impl AgentStartArgs {
             && marker.credential_path == Self::agent_home_credential_relative_path(account.agent)
     }
 
+    /// Write `contents` to the credential file `path` so that it is never
+    /// readable by anyone but its owner, not even for an instant.
+    ///
+    /// A new file is created with mode 0600 (rather than created with the
+    /// umask's mode and restricted afterwards), and an existing file is
+    /// restricted to 0600 before it is truncated and rewritten, so the new
+    /// contents never sit in a file with a wider mode.
+    async fn write_owner_only_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(path)
+            .await
+            .with_context(|| format!("Failed to open credential file '{}'", path.display()))?;
+        // `mode` applies only when the file is created; an existing file keeps
+        // its mode, so restrict it before any new contents reach it.
+        Self::set_owner_read_write_permissions(path).await?;
+        file.set_len(0)
+            .await
+            .with_context(|| format!("Failed to truncate credential file '{}'", path.display()))?;
+        file.write_all(contents)
+            .await
+            .with_context(|| format!("Failed to write credential file '{}'", path.display()))?;
+        file.flush()
+            .await
+            .with_context(|| format!("Failed to write credential file '{}'", path.display()))?;
+        Ok(())
+    }
+
     async fn set_owner_read_write_permissions(path: &Path) -> anyhow::Result<()> {
         #[cfg(unix)]
         {
@@ -11013,6 +11222,15 @@ impl AgentStartArgs {
                 }
                 AgentSoftware::Grok => {
                     paths.push(real_home.join(".grok/auth.json"));
+                }
+                AgentSoftware::AntiGravity => {
+                    // agy's two token files only. A login kept in the OS
+                    // keyring (agy 1.4.x's default) has no path; the
+                    // no-account launch reaches it through agy itself.
+                    let locations =
+                        ah_agents::antigravity::AgyCredentialLocations::from_process_env();
+                    paths.extend(locations.cli_token_file);
+                    paths.extend(locations.jetski_token_file);
                 }
                 _ => {
                     paths.push(real_home.join(Self::agent_home_credential_relative_path(agent)));
@@ -11107,6 +11325,10 @@ impl AgentStartArgs {
                 &["last_used_at"],
                 &["lastRefresh"],
             ],
+            // agy's `StoredToken` wraps a Go `oauth2.Token`, whose expiry is
+            // the RFC 3339 `expiry` field:
+            // https://pkg.go.dev/golang.org/x/oauth2#Token
+            AgentSoftware::AntiGravity => &[&["token", "expiry"]],
             _ => &[],
         };
 
@@ -11406,6 +11628,17 @@ impl AgentStartArgs {
             return Ok(None);
         }
 
+        // agy's host token files are candidates for a no-account launch only.
+        // Its `StoredToken` carries no account identity, so a host file could
+        // never be attributed to the selected account, and with a single agy
+        // account the unattributed rule below would let whatever host login
+        // has the later expiry replace it. agy 1.4.x also keeps the host login
+        // in the OS keyring, so a host file is a legacy or keyring-failure
+        // leftover rather than a refresh of this account.
+        if account.agent == AgentSoftware::AntiGravity {
+            return Ok(None);
+        }
+
         let mut selected: Option<(PathBuf, serde_json::Value)> = None;
         let ah_home = if self.home_isolation.enabled() {
             Some(self.build_home_dir(account.agent)?)
@@ -11655,58 +11888,53 @@ impl AgentStartArgs {
         }
 
         let agent_home = self.build_home_dir(account.agent)?;
-        let agent_home_credential_path =
-            Self::agent_home_credential_path(&agent_home, account.agent);
-        let agent_home_credentials = match Self::read_json_file_if_present(
-            &agent_home_credential_path,
-        )
-        .await
-        {
-            Ok(Some(credentials)) => credentials,
-            Ok(None) => {
-                let material = StoredAccountCredentialMaterial {
-                    credentials: registry_credentials,
-                    origin: StoredAccountCredentialOrigin::Registry,
-                    credential_path: registry_credential_path,
-                };
-                if let Some(host_material) = self
-                    .read_external_host_credentials_if_fresher(
-                        credentials_config,
-                        account,
-                        &material,
-                    )
-                    .await?
-                {
-                    return Ok(host_material);
+        let (agent_home_credential_path, agent_home_credentials) =
+            match Self::freshest_agent_home_credentials(account.agent, &agent_home).await {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    let material = StoredAccountCredentialMaterial {
+                        credentials: registry_credentials,
+                        origin: StoredAccountCredentialOrigin::Registry,
+                        credential_path: registry_credential_path,
+                    };
+                    if let Some(host_material) = self
+                        .read_external_host_credentials_if_fresher(
+                            credentials_config,
+                            account,
+                            &material,
+                        )
+                        .await?
+                    {
+                        return Ok(host_material);
+                    }
+                    return Ok(material);
                 }
-                return Ok(material);
-            }
-            Err(error) => {
-                tracing::warn!(
-                    account = %account.name,
-                    agent = ?account.agent,
-                    path = %agent_home_credential_path.display(),
-                    error = %error,
-                    "Ignoring unreadable AH-managed agent-home credentials and projecting registry credentials"
-                );
-                let material = StoredAccountCredentialMaterial {
-                    credentials: registry_credentials,
-                    origin: StoredAccountCredentialOrigin::Registry,
-                    credential_path: registry_credential_path,
-                };
-                if let Some(host_material) = self
-                    .read_external_host_credentials_if_fresher(
-                        credentials_config,
-                        account,
-                        &material,
-                    )
-                    .await?
-                {
-                    return Ok(host_material);
+                Err(error) => {
+                    tracing::warn!(
+                        account = %account.name,
+                        agent = ?account.agent,
+                        agent_home = %agent_home.display(),
+                        error = %error,
+                        "Ignoring unreadable AH-managed agent-home credentials and projecting registry credentials"
+                    );
+                    let material = StoredAccountCredentialMaterial {
+                        credentials: registry_credentials,
+                        origin: StoredAccountCredentialOrigin::Registry,
+                        credential_path: registry_credential_path,
+                    };
+                    if let Some(host_material) = self
+                        .read_external_host_credentials_if_fresher(
+                            credentials_config,
+                            account,
+                            &material,
+                        )
+                        .await?
+                    {
+                        return Ok(host_material);
+                    }
+                    return Ok(material);
                 }
-                return Ok(material);
-            }
-        };
+            };
 
         let material = if Self::should_prefer_agent_home_credentials(
             credentials_config,
@@ -11766,8 +11994,21 @@ impl AgentStartArgs {
             .await?;
 
         let target_path = Self::agent_home_credential_path(agent_home, account.agent);
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent).await?;
+        let mirror_paths: Vec<PathBuf> =
+            Self::agent_home_credential_mirror_relative_paths(account.agent)
+                .into_iter()
+                .map(|relative| agent_home.join(relative))
+                .collect();
+        for path in std::iter::once(&target_path).chain(&mirror_paths) {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).await?;
+            }
+            // agy's token files sit under `.gemini/`, which also holds agy's
+            // own state; keep the whole chain owner-only (0700) before any
+            // token is written into it. Other agents keep their layout.
+            if account.agent == AgentSoftware::AntiGravity {
+                Self::restrict_credential_parent_dirs(agent_home, path).await?;
+            }
         }
 
         let credentials_for_agent_home = if account.agent == AgentSoftware::Grok {
@@ -11806,10 +12047,28 @@ impl AgentStartArgs {
                 let credentials_json = serde_json::to_string_pretty(&credentials_for_agent_home)
                     .context("Failed to serialize credentials")?;
 
-                fs::write(&target_path, credentials_json)
+                Self::write_owner_only_file(&target_path, credentials_json.as_bytes())
                     .await
                     .context("Failed to write credentials to agent home")?;
-                Self::set_owner_read_write_permissions(&target_path).await?;
+            }
+        }
+
+        // Mirrors carry the same payload as the primary file (see
+        // `agent_home_credential_mirror_relative_paths`). They are rewritten on
+        // every projection so a stale copy left by an earlier account can never
+        // be the one a stack of the agent reads.
+        if !mirror_paths.is_empty() {
+            let credentials_json = serde_json::to_string_pretty(&credentials_for_agent_home)
+                .context("Failed to serialize credentials")?;
+            for mirror_path in &mirror_paths {
+                Self::write_owner_only_file(mirror_path, credentials_json.as_bytes())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Failed to write credentials to agent home '{}'",
+                            mirror_path.display()
+                        )
+                    })?;
             }
         }
 

@@ -101,8 +101,11 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// are the execution contracts admission persists before dispatch. Binding
 /// budgets are set, topped up and removed by their routes (all four
 /// privileges); conversation dispatches advance through their states and are
-/// never deleted (no DELETE). Neither has a sequence.
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 14] = [
+/// never deleted (no DELETE). Neither has a sequence. The login-mailbox owner
+/// rows are set up, rotated, updated with their pending login's profile and
+/// revoked by the `/api/v1/login-mailboxes` routes (all four privileges, no
+/// sequence).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
@@ -114,6 +117,11 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 14] = [
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "INSERT,SELECT", "USAGE"),
     ("image_gc_reconciliation_runs", "SELECT", ""),
+    (
+        "inbound_login_mailbox_owners",
+        "DELETE,INSERT,SELECT,UPDATE",
+        "",
+    ),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
@@ -3772,6 +3780,9 @@ struct BuildOptions {
     /// Test-support seam into the executor's launches.
     #[cfg(feature = "test-support")]
     launch_probe: Option<Arc<dyn crate::launch_fence::LaunchProbe>>,
+    /// Test-support seam into the session store's inserts.
+    #[cfg(feature = "test-support")]
+    insert_probe: Option<Arc<dyn crate::models::SessionInsertProbe>>,
 }
 
 impl BuildOptions {
@@ -3780,6 +3791,8 @@ impl BuildOptions {
             start_executor: true,
             #[cfg(feature = "test-support")]
             launch_probe: None,
+            #[cfg(feature = "test-support")]
+            insert_probe: None,
         }
     }
 
@@ -3818,6 +3831,20 @@ impl DefaultServerDependencies {
     ) -> BuildFuture {
         let mut options = BuildOptions::serving();
         options.launch_probe = Some(probe);
+        Self::build_boxed(config, options)
+    }
+
+    /// [`Self::new_read_only`], with a [`crate::models::SessionInsertProbe`]
+    /// installed on the session store (tests of a session insert that fails
+    /// between its row and its commit only).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn new_read_only_with_insert_probe(
+        config: ServerConfig,
+        probe: Arc<dyn crate::models::SessionInsertProbe>,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::read_only();
+        options.insert_probe = Some(probe);
         Self::build_boxed(config, options)
     }
 
@@ -4140,6 +4167,11 @@ impl DefaultServerDependencies {
         let session_store = session_store.with_server_workspace_inspection(
             crate::hosted_placement::local_execution_allowed(&config),
         );
+        #[cfg(feature = "test-support")]
+        let session_store = match options.insert_probe.clone() {
+            Some(probe) => session_store.with_insert_probe(probe),
+            None => session_store,
+        };
         // Agent Notification Channel M7, class 3: a finalized feedback answer
         // or Manager correction becomes a pointer on the recipient's
         // notification queue. The queue lives in the notification store's

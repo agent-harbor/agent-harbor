@@ -56,12 +56,32 @@ OPTIONS
 ### ah credentials add / import
 
 ```text
-ah credentials add <codex|claude|cursor|gemini|grok> [NAME] [--encrypted] [--passphrase <P>]
-ah credentials import <codex|claude|cursor|gemini|grok> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials add <codex|claude|cursor|gemini|grok|agy> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini|grok|agy> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
-  Launch agent-specific acquisition in an isolated temp HOME, extract credentials, write
-  registry entry, and mark status active/expired based on extraction metadata.
+  `add` launches agent-specific acquisition in an isolated temp HOME, extracts credentials,
+  writes a registry entry, and marks status active/expired based on extraction metadata.
+  On a device with a vault it then seals the entry for `push`/`sync`, whatever its kind:
+  adding a login for Agent Harbor is the opt-in into sync. A login whose payload carries a
+  refresh token anywhere is recorded with `credential_kind` `rotating-token`, as `import`
+  records it, and when it is sealed `add` prints the concurrent-use warning, because the
+  next plain `push` uploads it without one. Other payloads (an API key such as
+  `XAI_API_KEY`) keep an unrecorded kind and print no warning.
+
+  `import` copies the login the agent already holds on this host (home directory, OS
+  keyring) into a registry entry without re-authenticating. `antigravity` is an alias of
+  `agy`; `agy` is read from the OS keyring first, then from its two token files (see
+  [3rd-Party-Agents/AntiGravity.md](../3rd-Party-Agents/AntiGravity.md#ah-credentials-import-agy)),
+  and when nothing usable is found the error names every location checked.
+
+  An imported login whose payload carries a refresh token anywhere (an agy, `grok login`,
+  Codex or Claude OAuth login) is recorded with `credential_kind` `rotating-token`, is not
+  sealed into the vault, and prints the concurrent-use warning plus a note that only
+  `ah credentials push --include-rotating` uploads it. Other imported payloads are sealed
+  on a device with a vault, as `add` does. With `--json`, the output of both `add` and
+  `import` includes `credential_kind` and `vault_object` (null when not sealed); the notes
+  go to stderr.
 
 OPTIONS
   --encrypted                   Store the new account encrypted at rest.
@@ -109,16 +129,22 @@ OPTIONS
 ### ah credentials remove / delete
 
 ```text
-ah credentials remove <ACCOUNT> [--json]
-ah credentials delete <NAME> [OPTIONS]
+ah credentials remove <ACCOUNT> [--force] [--json]
+ah credentials delete <ACCOUNT> [--force] [--json]
 
 DESCRIPTION
   Remove an account or vault credential and delete both plaintext and encrypted files.
-  Errors on unknown accounts.
+  Errors on unknown accounts. `delete` is an alias of `remove`.
+
+  When `ah credentials email-forwarding setup` recorded a login mailbox for the account, the
+  mailbox is revoked on its recorded server first. If that revoke fails, the account is kept and
+  the command exits non-zero naming the server; `--force` removes it anyway and prints the
+  `email-forwarding revoke` command to run later. A server answer of `404` counts as already
+  revoked.
 
 OPTIONS
-  --scope <SCOPE>               Scope of the credential to remove (default: user)
-  --force                       Skip confirmation prompt
+  --service <NAME>              Remove the named service credential from the vault instead
+  --force                       Remove the account even when its login mailbox cannot be revoked
   --json                        Output JSON confirmation
 ```
 
@@ -296,8 +322,11 @@ DESCRIPTION
 
   Shareable soft credentials (`LongLivedIssuedToken`, `StaticKey`, `Migratable`
   `SessionBundle`) and enrolled hard factors sync by default. Rotating OAuth tokens
-  (`RotatingToken`) are sealed only when opted in (`mint`/`add`/`import` on a device
-  with a vault, or `--include-rotating`) and emit a concurrent-use warning.
+  (`RotatingToken`) are sealed only when opted in (`mint`/`add` on a device with a
+  vault, or `--include-rotating`) and emit a concurrent-use warning when sealed by
+  `mint`, `add` or `push`. `import` never opts in: an imported login that carries a refresh
+  token is kept out of the vault until `push --include-rotating` (see
+  `ah credentials add / import`).
 
 OPTIONS
   --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL
@@ -321,6 +350,41 @@ DESCRIPTION
   Enroll and manage per-account unattended-authentication hard factors (TOTP seeds and
   AH-managed login passkeys), sealed under `SecretTier::TwoFactor` and synced across
   authorized executors. Never echoes a TOTP seed, generated code, or private key.
+```
+
+### ah credentials email-forwarding
+
+```text
+ah credentials email-forwarding setup <ACCOUNT> --mode manual [--slug <SLUG>] [--server <NAME|URL>]
+ah credentials email-forwarding status [<ACCOUNT>] [--server <NAME|URL>]
+ah credentials email-forwarding rotate <ACCOUNT> [--server <NAME|URL>]
+ah credentials email-forwarding revoke <ACCOUNT> [--server <NAME|URL>]
+ah credentials email-forwarding receive <ACCOUNT> --profile <NAME> [--timeout-seconds <N>] [--reveal] [--server <NAME|URL>]
+
+DESCRIPTION
+  Manage the login mailbox of a credential account: the secret `{slug}.login-<token>` inbound
+  address the account's provider login mail is forwarded to, held on a server's owner-scoped
+  `/api/v1/login-mailboxes` routes (Inbound Email M3B).
+
+  --server resolves like `ah credentials sync` (a `[servers.<name>]` entry's API key, or the
+  session `ah login` stored); without it `setup` uses the platform session's server, and the other
+  commands use the server `setup` recorded in the account's metadata (`login-mailbox-server`).
+
+  setup    The account must exist in the local registry. Prints the address once, with the filter
+           to create (`from:` the provider's sender domains); `--json` includes the address. The
+           address is stored nowhere client-side; an owner who loses it rotates. Any `--mode`
+           other than `manual` (`auto`, `playbook`, `agent-interactive`) exits non-zero with
+           "not implemented yet (CM5)".
+  status   Metadata only (slug, registered and rotated times, the open pending login).
+  rotate   Registers a fresh address, unregisters the old one and closes any open pending login;
+           prints the new address once.
+  revoke   Unregisters the address, closes the pending login and deletes the mailbox.
+  receive  Opens a pending login with a sender profile (`claude`, `openai`, `cursor`,
+           `google-forwarding-confirmation`, or one the server defines), prints its nonce and
+           expiry, polls every 2 seconds and closes the login on timeout (default: its window) or
+           Ctrl-C. On success prints `consumed` with the sender domain and nonce; the link or code
+           only with `--reveal`, and only to stdout. This is the operator path and the manual
+           relay for a code-shaped mail or Gmail's forwarding confirmation.
 ```
 
 ### Operational Notes
@@ -377,24 +441,24 @@ DESCRIPTION
   Workspace, Outlook/M365, Fastmail, Proton Mail) or Tier-2 interactive agent-driven (`ah browser` +
   `ah desktop`) automation
   ([Email-Login-Link-Forwarding.md § Automated Forwarding Setup Across Email Providers](../Email-Login-Link-Forwarding.md#automated-forwarding-setup-across-email-providers)).
-  The first slice (Inbound Email M3B, draft awaiting review) is `setup --mode manual`, `status`,
-  `rotate`, `revoke` and `receive <ACCOUNT> --profile <NAME> [--timeout-seconds <N>] [--reveal]`
-  over the owner-scoped `/api/v1/login-mailboxes` routes, plus revocation of the account's login
-  mailbox by `ah credentials remove`
+  ✓ The first slice (Inbound Email M3B) — `setup --mode manual`, `status`, `rotate`, `revoke`
+  and `receive`, plus revocation by `ah credentials remove` — is implemented; see
+  [ah credentials email-forwarding](#ah-credentials-email-forwarding). The automated modes,
+  `--all-claude` and `--browser-profile` remain planned
   ([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
   and `ah credentials import <FILE.ahc> [--overwrite]`
   ([Hard-Credential-Enrollment-and-Transfer.md](../Hard-Credential-Enrollment-and-Transfer.md)).
-- ☐ **Repository-scoped account routing preview, session account affinity, and 5-hour session-limit wait-out (`RAR2`–`RAR6`):**
+- ✓ **Repository-scoped account routing preview, session account affinity, and rate/usage-limit wait-out (`RAR2`–`RAR6`):**
 
   ```text
   ah credentials resolve [--agent <AGENT>] [--repo <NAME_OR_PATH>...] [--profile <EXECUTION_PROFILE>] [--explain] [--json]
   ```
 
-  - Resolves and explains the effective `allowed-providers`, `allowed-accounts`, matched `[[credentials.routing.rules]]` per layer, and selected account for a repository set or execution profile without starting a session.
+  - ✓ (`RAR6`) Resolves and explains the effective `allowed-providers`, `allowed-accounts`, matched `[[credentials.routing.rules]]` per layer, and selected account for a repository set or execution profile without starting a session.
   - ✓ (`RAR5`) Session launch commands that run the agent through `ah agent start` (`ah agent start`, the agent launchers `ah claude`, `ah codex`, `ah gemini`, `ah grok`, …, and `ah session new`, which share the launch flags) accept `--wait-out-session-limit-up-to <DURATION>` (or integer minutes `N`; env `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO`) to override `credentials.switching.wait-out-session-limit-up-to` (default `15m`) for that session; the value reaches the LLM API proxy's credential switcher with the proxy session. `ah task` has no such flag: daemon-executed tasks run `ah agent start` without `--llm-api-proxy-url`, so they get no managed proxy session and no wait-out; the managed proxy (and with it the wait-out) applies to launches given `--llm-api-proxy-url`, which resolve the value from the flag, the environment and the configuration where they run.
-  - `ah session show <ID> [--json]` and `ah execution-profile preview` surface `associated_account`, `associated_provider`, `account_lineage`, `governed_repositories` ($\text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$), `allowed_providers`, `allowed_accounts`, and any active `rate_limit_wait` state (`reset_at`, `remaining_seconds`, `wait_out_up_to_seconds`)
+  - ✓ (`RAR6`) `ah session show <ID> [--json]` and `ah execution-profile preview` surface `associated_account`, `associated_provider`, `account_lineage`, `governed_repositories` ($\text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$), `allowed_providers`, `allowed_accounts`, and any active `rate_limit_wait` state (`reset_at`, `remaining_seconds`, `wait_out_up_to_seconds`)
     ([Credentials-Management.md](../Credentials-Management.md)).
 
 ---

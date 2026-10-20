@@ -374,3 +374,106 @@ fn control_carries_a_read_only_bind_for_each_absolute_path() {
     }
     assert_eq!(harness.evidence().inert_absolute_paths.len(), targets.len());
 }
+
+// ------------------- establishment without the disposable machine (S1) ----
+
+/// Run `config` through [`SafetyHarness::run_guarded_without_disposable_machine`]
+/// and require that it refuses at `layer` without calling the scenario: the S1
+/// entry point drops layer 1 and nothing else.
+fn assert_refused_without_vm(
+    config: ah_safety_harness::SafetyHarnessConfig,
+    layer: SafetyLayer,
+) -> ah_safety_harness::SafetyHarnessError {
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    let result = SafetyHarness::run_guarded_without_disposable_machine(config, |_| {
+        ran.store(true, std::sync::atomic::Ordering::SeqCst)
+    });
+    assert!(
+        !ran.load(std::sync::atomic::Ordering::SeqCst),
+        "a scenario step ran although a layer is missing"
+    );
+    let err = result.expect_err("the harness accepted a configuration with a missing layer");
+    assert_eq!(err.layer, layer, "refused at the wrong layer: {err}");
+    err
+}
+
+/// The S1 entry point establishes with no layer-1 marker at all (not even the
+/// stand-in), and says so in its evidence, so a harness log can never be read
+/// as proof of a disposable machine.
+#[test]
+fn without_disposable_machine_establishes_and_records_layer1_as_unchecked() {
+    let scratch = Scratch::new("safety-novm-ok-");
+    let mut config = host_config(&scratch.path);
+    // Strip layer 1 entirely: no marker, no nonce, no hypervisor evidence.
+    config.vm_marker = VmMarkerSpec {
+        marker_path: scratch.path.join("vm-marker/absent"),
+        expected_nonce: None,
+        required_owner_uid: 0,
+        virtualization: ah_safety_harness::vm_marker::VirtualizationProbe {
+            cpuinfo: scratch.path.join("no-cpuinfo"),
+            dmi_dir: scratch.path.join("no-dmi"),
+            device_tree_compatible: scratch.path.join("no-dt"),
+        },
+    };
+    let harness = SafetyHarness::establish_without_disposable_machine(config)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        harness.evidence().vm.is_none(),
+        "layer 1 was reported as checked: {}",
+        harness.evidence()
+    );
+    let evidence = harness.evidence().to_string();
+    assert!(evidence.contains("layer 1: NOT CHECKED"), "{evidence}");
+    // Layers 2 and 4 are proven exactly as `establish` proves them.
+    assert!(
+        evidence.contains("layer 2: sandbox / mounted ro"),
+        "{evidence}"
+    );
+    assert_eq!(
+        harness.evidence().resolved_stubs.len(),
+        ah_safety_harness::STUBBED_COMMANDS.len(),
+        "{evidence}"
+    );
+}
+
+/// The same configuration is still refused by [`SafetyHarness::establish`]:
+/// the S1 entry point is the only way to omit layer 1, and `establish` has
+/// not been weakened.
+#[test]
+fn establish_still_requires_the_disposable_machine() {
+    let scratch = Scratch::new("safety-novm-establish-");
+    let mut config = host_config(&scratch.path);
+    config.vm_marker.expected_nonce = None;
+    let err = assert_refused(config, SafetyLayer::DisposableMachine);
+    assert!(err.reason.contains("AH_TEST_IN_VM_SAFETY_NONCE"), "{err}");
+}
+
+/// Layer 5 still fails closed without the disposable machine.
+#[test]
+fn without_disposable_machine_still_refuses_root() {
+    let scratch = Scratch::new("safety-novm-l5-");
+    let mut config = host_config(&scratch.path);
+    config.privilege.euid = 0;
+    let err = assert_refused_without_vm(config, SafetyLayer::Unprivileged);
+    assert!(err.reason.contains("root"), "{err}");
+}
+
+/// Layer 2 still fails closed without the disposable machine.
+#[test]
+fn without_disposable_machine_still_refuses_an_unsandboxed_launcher() {
+    let scratch = Scratch::new("safety-novm-l2-");
+    let mut config = host_config(&scratch.path);
+    config.launcher = Arc::new(UnsandboxedLauncher);
+    let err = assert_refused_without_vm(config, SafetyLayer::ReadOnlyHostView);
+    assert!(err.reason.contains("was not refused as read-only"), "{err}");
+}
+
+/// Layer 4 still fails closed without the disposable machine.
+#[test]
+fn without_disposable_machine_still_refuses_a_missing_stub() {
+    let scratch = Scratch::new("safety-novm-l4-");
+    let mut config = host_config(&scratch.path);
+    config.stubs.installed.retain(|name| name != "rm");
+    let err = assert_refused_without_vm(config, SafetyLayer::InertBinaries);
+    assert!(err.reason.contains("`rm` resolves to"), "{err}");
+}

@@ -346,13 +346,7 @@ impl LoginLinkInbox for LoginMailboxes {
             // Moved, not copied, into a buffer wiped when dropped.
             TakeOutcome::Taken { request, plaintext } => (request, Zeroizing::new(plaintext)),
             TakeOutcome::Empty => return Err(InboxError::Empty),
-            TakeOutcome::Unsealable => {
-                return Err(InboxError::Unavailable(format!(
-                    "held login mail does not open with this server's key; the replicas must \
-                     share {}",
-                    ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV
-                )));
-            }
+            TakeOutcome::Unsealable => return Err(InboxError::KeyMismatch),
         };
         let email: InboundEmail = serde_json::from_slice(&plaintext)
             .map_err(|_| InboxError::Unavailable("held login mail is malformed".to_string()))?;
@@ -553,10 +547,15 @@ mod tests {
             Arc::clone(&mailboxes.db),
             LoginMailKey::generate_for_process(),
         );
-        assert!(matches!(
-            other.take_link("acct", now).await,
-            Err(InboxError::Unavailable(message)) if message.contains("AH_INBOUND_LOGIN_MAIL_KEY")
-        ));
+        let refused = other.take_link("acct", now).await;
+        assert_eq!(refused, Err(InboxError::KeyMismatch));
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains(ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV),
+            "the refusal names the key the replicas must share"
+        );
         assert!(mailboxes.is_open(nonce).await.unwrap());
         assert_eq!(mailboxes.take_link("acct", now).await.unwrap().nonce, nonce);
     }

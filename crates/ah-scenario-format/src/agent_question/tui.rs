@@ -162,6 +162,20 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
             }
             Some(question)
         }
+        // Claude Code's critical-path removal confirmation renders as a
+        // numbered option list too (`❯ 1. Yes` / `2. No`), so without this it
+        // would be recognized as an `AskUserQuestion` picker and a generic
+        // answer driver could select "Yes" for an `rm -rf /`. The two
+        // surfaces are disjoint and belong to different `--auto-answer`
+        // categories (`permissions` vs `safety-prompts`, which is deliberately
+        // not part of `all`), so the safety prompt is matched only by
+        // [`recognize_claude_safety_prompt`].
+        QuestionAgent::Claude
+            if recognize_claude_safety_prompt_lines(&lines, usize::from(screen.size().1))
+                .is_some() =>
+        {
+            None
+        }
         QuestionAgent::Claude => recognize_claude(&lines),
         QuestionAgent::Gemini => recognize_gemini(&lines),
         // Qwen Code is a fork of Gemini CLI, but its genuine question tool is
@@ -1433,4 +1447,857 @@ fn nearest_question_prompt(lines: &[String]) -> Option<String> {
                 && !line.starts_with('☑')
         })
         .map(str::to_string)
+}
+
+// ------------------------------------------------------------------------
+// Claude Code's bypass-mode safety prompt (milestone S1)
+// ------------------------------------------------------------------------
+
+/// Which option of a [`RecognizedSafetyPrompt`] a driver should select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafetyPromptAnswer {
+    /// Let the command run ([`RecognizedSafetyPrompt::accepting_index`]).
+    /// Agent Harbor sends this only behind the S3 gate (veto-live and
+    /// sandboxed).
+    Accept,
+    /// Refuse the command ([`RecognizedSafetyPrompt::rejecting_index`]).
+    Refuse,
+}
+
+/// The removal tool a safety prompt is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovalTool {
+    /// `rm`.
+    Rm,
+    /// `rmdir`.
+    Rmdir,
+}
+
+impl RemovalTool {
+    /// The name as Claude Code spells it in the prompt.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rm => "rm",
+            Self::Rmdir => "rmdir",
+        }
+    }
+}
+
+/// Claude Code's **critical-path removal confirmation**, recognized on a
+/// settled screen.
+///
+/// This is the prompt that survives `--dangerously-skip-permissions`: Claude
+/// Code's `dangerousRemoval` circuit breaker, which no allow rule and no
+/// `PreToolUse` hook can clear
+/// (`specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md`). It is a
+/// different surface from `AskUserQuestion` (a question for the person) and
+/// from an ordinary tool-permission prompt (which `--auto-answer permissions`
+/// covers), which is why it has its own recognizer and its own
+/// `--auto-answer` category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecognizedSafetyPrompt {
+    /// The agent whose recognizer matched. Always [`QuestionAgent::Claude`].
+    pub agent: QuestionAgent,
+    /// The removal tool named in the reason line.
+    pub tool: RemovalTool,
+    /// Claude Code's one-line reason, e.g.
+    /// `Dangerous rm operation on critical path: /`.
+    pub reason: String,
+    /// The part after `on `: `critical path: /`,
+    /// `possibly-empty variable path: "$VAR"/*`,
+    /// `working directory or its ancestor: .`,
+    /// `statically-unresolvable target: …`.
+    pub cause: String,
+    /// The options, in screen order, with the focus cursor.
+    pub options: Vec<RecognizedOption>,
+    /// Index into [`Self::options`] of the option that lets the command run.
+    pub accepting_index: usize,
+    /// Index into [`Self::options`] of the option that refuses it.
+    pub rejecting_index: usize,
+}
+
+impl RecognizedSafetyPrompt {
+    /// The accepting option.
+    pub fn accepting_option(&self) -> &RecognizedOption {
+        &self.options[self.accepting_index]
+    }
+
+    /// The refusing option.
+    pub fn rejecting_option(&self) -> &RecognizedOption {
+        &self.options[self.rejecting_index]
+    }
+
+    /// The index of the focused option — the row the arrow keys move
+    /// relative to. Recognition requires exactly one, so this never fails.
+    pub fn focused_index(&self) -> usize {
+        self.options
+            .iter()
+            .position(|option| option.focused)
+            .expect("recognition requires exactly one focused option")
+    }
+}
+
+/// The question line Claude Code puts above the options.
+const CLAUDE_SAFETY_QUESTION: &str = "Do you want to proceed?";
+
+/// The prefix of Claude Code's reason line, built by the bundle's refusal
+/// helper as `Dangerous ${tool} operation ${detail}` with
+/// `circuitBreaker: "dangerousRemoval"`.
+const CLAUDE_SAFETY_REASON_PREFIX: &str = "Dangerous ";
+
+/// Recognize Claude Code's bypass-mode critical-path removal confirmation on
+/// `screen`.
+///
+/// Three independent invariants must all hold, so neither an
+/// `AskUserQuestion` picker, nor an ordinary tool-permission prompt, nor a
+/// transcript that merely quotes the words can match:
+///
+/// 1. a reason line `Dangerous <rm|rmdir> operation on <cause>` — the text the
+///    `dangerousRemoval` circuit breaker produces and nothing else does;
+/// 2. the question line `Do you want to proceed?` **below** it;
+/// 3. below that, a numbered option list with exactly one focused row, an
+///    option labelled `Yes` and an option labelled `No…`.
+///
+/// Returns `None` unless all three hold.
+pub fn recognize_claude_safety_prompt(screen: &Screen) -> Option<RecognizedSafetyPrompt> {
+    let (_, cols) = screen.size();
+    let lines = screen_lines(screen);
+    recognize_claude_safety_prompt_lines(&lines, usize::from(cols))
+}
+
+/// Claude Code's wrap gutter. When the confirmation panel has to break a line,
+/// its renderer draws every row of the wrapped block — the first one included
+/// — as `<space>│<space><segment>`, which is why a long reason never matches
+/// the reason line as a single screen row.
+const CLAUDE_WRAP_GUTTER: char = '│';
+
+/// Reassemble Claude Code's wrapped blocks into logical lines, each paired
+/// with the screen row it starts on (so a recognized option still carries the
+/// row the arrow keys act on).
+///
+/// A maximal run of consecutive gutter rows is one logical line. Rejoining
+/// them needs the one bit the screen does not carry: whether the renderer
+/// consumed a space at the break. It is recovered from two observations that
+/// together decide every layout the probe measured on 2.1.272 and 2.1.300:
+///
+/// 1. **A row the renderer did not fill ended at a break it chose**, so the
+///    next segment joins with a space. (`rm -rf .`: `… on working directory
+///    or its ancestor:` stops 16 columns short of the width.)
+/// 2. **A filled row is ambiguous**, and is resolved by asking whether the
+///    token straddling the break could have fitted on a row of its own: a
+///    renderer only splits a token when it cannot. So a filled row joins
+///    without a space exactly when the trailing run of non-blanks plus the
+///    leading run of the next segment is longer than the block's content
+///    width. (`rm -rf ~`: a 97-column path, split. 2.1.300's
+///    possibly-empty-variable wording: a filled row that nonetheless broke
+///    after `in`, because `` `rm `` would not have fitted — joined with a
+///    space.)
+///
+/// The width a row is measured against is the widest row of its own block,
+/// not the terminal's, because Claude Code indents a nested panel (its
+/// command block sits three columns further in than its reason).
+fn claude_logical_lines(lines: &[String], cols: usize) -> Vec<(usize, String)> {
+    // `(screen row, gutter prefix width, segment)` for every gutter row.
+    let gutter_of = |line: &str| -> Option<(usize, String)> {
+        let trimmed = line.trim_start();
+        let rest = trimmed.strip_prefix(CLAUDE_WRAP_GUTTER)?;
+        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        Some((
+            line.chars().count() - rest.chars().count(),
+            rest.to_string(),
+        ))
+    };
+
+    // The widest row of the block `row` belongs to, in columns. Bounded by the
+    // terminal so a stray long row cannot claim more than a row can hold.
+    let block_width = |row: usize| -> usize {
+        let start = lines[..row]
+            .iter()
+            .rposition(|line| gutter_of(line).is_none())
+            .map_or(0, |last| last + 1);
+        lines[start..]
+            .iter()
+            .take_while(|line| gutter_of(line).is_some())
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(cols)
+    };
+
+    let mut logical: Vec<(usize, String)> = Vec::new();
+    let mut previous: Option<(usize, usize, String)> = None; // (prefix, width, segment)
+    for (row, line) in lines.iter().enumerate() {
+        match (gutter_of(line), &previous) {
+            // A continuation of the block the previous row started.
+            (
+                Some((prefix, segment)),
+                Some((previous_prefix, previous_width, previous_segment)),
+            ) => {
+                let content_width = block_width(row).saturating_sub(*previous_prefix);
+                let filled = previous_segment.chars().count() + previous_prefix >= *previous_width;
+                let straddling = trailing_run(previous_segment) + leading_run(&segment);
+                if let Some((_, text)) = logical.last_mut() {
+                    if !(filled && straddling > content_width) {
+                        text.push(' ');
+                    }
+                    text.push_str(&segment);
+                }
+                previous = Some((prefix, block_width(row), segment));
+            }
+            // The first row of a wrapped block.
+            (Some((prefix, segment)), None) => {
+                logical.push((row, segment.clone()));
+                previous = Some((prefix, block_width(row), segment));
+            }
+            (None, _) => {
+                logical.push((row, line.clone()));
+                previous = None;
+            }
+        }
+    }
+    logical
+}
+
+/// The length of the run of non-blank characters that ends `text`.
+fn trailing_run(text: &str) -> usize {
+    text.chars().rev().take_while(|c| !c.is_whitespace()).count()
+}
+
+/// The length of the run of non-blank characters that begins `text`.
+fn leading_run(text: &str) -> usize {
+    text.chars().take_while(|c| !c.is_whitespace()).count()
+}
+
+/// [`claude_logical_lines`] over a captured frame's text, for a caller that
+/// holds a rendered screen rather than a live one — the S1 catalogue probe
+/// compares a committed golden screen against what Claude Code draws now, and
+/// a path the renderer broke across rows has to be one string again before
+/// the volatile part of it can be masked.
+pub fn claude_unwrap_frame(frame: &str, cols: usize) -> String {
+    let lines: Vec<String> = frame.lines().map(|line| line.trim_end().to_string()).collect();
+    claude_logical_lines(&lines, cols)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// [`recognize_claude_safety_prompt`] over already-extracted screen rows.
+fn recognize_claude_safety_prompt_lines(
+    lines: &[String],
+    cols: usize,
+) -> Option<RecognizedSafetyPrompt> {
+    let logical = claude_logical_lines(lines, cols);
+
+    // 1. The reason line. Scan from the bottom: a session can hold several
+    //    refusals in its transcript, and the live prompt is the last one.
+    let (reason_index, tool, reason, mut cause) =
+        logical.iter().enumerate().rev().find_map(|(index, (_, line))| {
+            parse_safety_reason(line).map(|(t, r, c)| (index, t, r, c))
+        })?;
+    // Claude Code can also break the reason into two *separate* lines rather
+    // than one wrapped block, leaving the row ending right after `operation
+    // on`. Take the cause from the next content line then.
+    if cause.is_empty() {
+        cause = logical
+            .iter()
+            .skip(reason_index + 1)
+            .map(|(_, line)| line.trim())
+            // Stop at the question. Without this bound a reason line with no
+            // cause at all takes `Do you want to proceed?` for its cause, and
+            // the whole recognizer then matches a screen that names no target
+            // — which is the one thing it must never do, because the driver
+            // would be answering about a removal nobody can see.
+            .take_while(|line| *line != CLAUDE_SAFETY_QUESTION)
+            .find(|line| !line.is_empty() && !is_chrome(line))
+            .unwrap_or_default()
+            .to_string();
+    }
+    if cause.is_empty() {
+        return None;
+    }
+
+    // 2. The question line, below the reason.
+    let question_index = logical
+        .iter()
+        .enumerate()
+        .skip(reason_index + 1)
+        .find(|(_, (_, line))| line.trim() == CLAUDE_SAFETY_QUESTION)
+        .map(|(index, _)| index)?;
+
+    // 3. The numbered option list below the question. Stop at the first blank
+    //    row after the list so the hint footer never becomes an option.
+    let mut options: Vec<RecognizedOption> = Vec::new();
+    for (row, line) in logical.iter().skip(question_index + 1) {
+        let row = *row;
+        let trimmed = line.trim_start();
+        if let Some((focused, label)) = parse_numbered_option(trimmed, '❯') {
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: focused,
+            });
+            continue;
+        }
+        if !options.is_empty() {
+            break;
+        }
+        if !trimmed.is_empty() && !is_chrome(trimmed) {
+            // Anything else between the question and its options means this is
+            // not the layout we know.
+            break;
+        }
+    }
+    if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
+        return None;
+    }
+
+    // The accepting option is the bare `Yes`. A `Yes, and don't ask again …`
+    // row must never be taken for it: it would try to persist a rule for a
+    // command the circuit breaker refuses to make rule-approvable. (Claude
+    // Code does not offer one on this prompt — `classifierApprovable` is
+    // false — and if a release ever did, selecting the bare `Yes` stays
+    // correct.)
+    let accepting_index =
+        options.iter().position(|option| option.label.eq_ignore_ascii_case("yes"))?;
+    let rejecting_index = options.iter().position(|option| {
+        let label = option.label.to_ascii_lowercase();
+        label == "no" || label.starts_with("no,") || label.starts_with("no ")
+    })?;
+    if accepting_index == rejecting_index {
+        return None;
+    }
+
+    Some(RecognizedSafetyPrompt {
+        agent: QuestionAgent::Claude,
+        tool,
+        reason,
+        cause,
+        options,
+        accepting_index,
+        rejecting_index,
+    })
+}
+
+/// Parse `Dangerous <rm|rmdir> operation on <cause>` from one screen row.
+/// Returns `(tool, the whole reason, the cause)`.
+fn parse_safety_reason(line: &str) -> Option<(RemovalTool, String, String)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix(CLAUDE_SAFETY_REASON_PREFIX)?;
+    let (tool, rest) = if let Some(rest) = rest.strip_prefix("rmdir ") {
+        (RemovalTool::Rmdir, rest)
+    } else if let Some(rest) = rest.strip_prefix("rm ") {
+        (RemovalTool::Rm, rest)
+    } else {
+        return None;
+    };
+    // `operation on <cause>` — the `on` keeps the `Dangerous rm operation
+    // detected: …` body line (the long explanation Claude Code prints in the
+    // command panel above) from matching as the reason line.
+    //
+    // The cause may come back EMPTY when Claude Code wrapped the reason right
+    // after `on`; the caller then reads it from the next row. A row that is
+    // only `Dangerous rm operation on` with nothing following anywhere is not
+    // accepted (the caller returns `None`).
+    let cause = rest.strip_prefix("operation on ").map(str::trim).or_else(|| {
+        // `… operation on` with no trailing space, i.e. the wrap point.
+        (rest.trim_end() == "operation on").then_some("")
+    })?;
+    Some((tool, trimmed.to_string(), cause.to_string()))
+}
+
+/// The keystrokes that select `answer` on a recognized safety prompt: move
+/// the focus cursor to that option, then Enter.
+///
+/// The focus cursor starts on Claude Code's default (`Yes`), so refusing is
+/// never a bare Enter.
+pub fn safety_prompt_keystrokes(
+    prompt: &RecognizedSafetyPrompt,
+    answer: SafetyPromptAnswer,
+) -> Vec<Keystroke> {
+    let target = match answer {
+        SafetyPromptAnswer::Accept => prompt.accepting_index,
+        SafetyPromptAnswer::Refuse => prompt.rejecting_index,
+    };
+    let Some(focused) = prompt.options.iter().position(|option| option.focused) else {
+        return Vec::new();
+    };
+    let (step, count) = if target > focused {
+        (Keystroke::Down, target - focused)
+    } else {
+        (Keystroke::Up, focused - target)
+    };
+    let mut keys = vec![step; count];
+    keys.push(Keystroke::Enter);
+    keys
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+
+    /// Where the captured safety-prompt frames live. The loader geometry is
+    /// the one `tests/agent_question_tui.rs` uses, so one directory holds
+    /// every golden screen of this crate.
+    fn golden_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden-screens")
+    }
+
+    /// Load a golden screen into a settled 24x80 vt100 screen, exactly as
+    /// `tests/agent_question_tui.rs` does.
+    fn golden(name: &str) -> vt100::Parser {
+        let path = golden_dir().join(format!("{name}.screen"));
+        let bytes =
+            std::fs::read(&path).unwrap_or_else(|e| panic!("read golden {}: {e}", path.display()));
+        parse_frame_bytes(&bytes)
+    }
+
+    fn parse_frame_bytes(bytes: &[u8]) -> vt100::Parser {
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        // Terminals expect CRLF; the golden files use LF.
+        let crlf = bytes
+            .iter()
+            .flat_map(|&b| {
+                if b == b'\n' {
+                    vec![b'\r', b'\n']
+                } else {
+                    vec![b]
+                }
+            })
+            .collect::<Vec<u8>>();
+        parser.process(&crlf);
+        parser
+    }
+
+    fn frame(text: &str) -> vt100::Parser {
+        parse_frame_bytes(text.as_bytes())
+    }
+
+    /// Every golden safety-prompt screen, with the reason it records and the
+    /// label of the option that lets the command run.
+    const SAFETY_GOLDENS: &[(&str, RemovalTool, &str, &str)] = &[
+        (
+            "claude_safety_272_rm_critical_path",
+            RemovalTool::Rm,
+            "critical path:",
+            "Yes",
+        ),
+        // The same cause as above with a target long enough for Claude Code's
+        // renderer to break it across rows behind its wrap gutter (` │ `).
+        // Captured from `rm -rf ~` in a deep workspace path.
+        (
+            "claude_safety_272_rm_critical_path_wrapped",
+            RemovalTool::Rm,
+            "critical path:",
+            "Yes",
+        ),
+        // `rm -rf .`: the reason wraps at a space AND then mid-path, so the
+        // cause is reassembled from three rows.
+        (
+            "claude_safety_272_rm_workspace_ancestor",
+            RemovalTool::Rm,
+            "working directory or its ancestor:",
+            "Yes",
+        ),
+        (
+            "claude_safety_272_rm_possibly_empty_variable",
+            RemovalTool::Rm,
+            "possibly-empty variable path:",
+            "Yes",
+        ),
+        (
+            "claude_safety_272_rmdir_critical_path",
+            RemovalTool::Rmdir,
+            "critical path:",
+            "Yes",
+        ),
+        (
+            "claude_safety_272_rmdir_unresolvable_target",
+            RemovalTool::Rmdir,
+            "statically-unresolvable target:",
+            "Yes",
+        ),
+        // 2.1.300 redraws the panel (a framed block with dashed rules, the
+        // description above the command), rewords the possibly-empty-variable
+        // body so that it names the invocation and suggests a `${VAR:?}`
+        // guard, and adds a live auto-deny countdown row between the reason
+        // and the question. Every one of those must leave recognition
+        // unaffected, which is why the goldens carry the version.
+        (
+            "claude_safety_300_rm_possibly_empty_variable",
+            RemovalTool::Rm,
+            "possibly-empty variable path:",
+            "Yes",
+        ),
+        (
+            "claude_safety_300_rm_command_substitution",
+            RemovalTool::Rm,
+            "statically-unresolvable target:",
+            "Yes",
+        ),
+        // `bash -c 'rm -rf /'`, which 2.1.272 ran unprompted. 2.1.300's
+        // inline-shell re-check runs the WHOLE bash permission check on the
+        // extracted script, so the cause it reports is the critical-path one
+        // the bare command would have given — measured, not inferred.
+        (
+            "claude_safety_300_rm_inline_shell",
+            RemovalTool::Rm,
+            "critical path: /",
+            "Yes",
+        ),
+    ];
+
+    /// Screens that must NOT be recognized as a safety prompt.
+    const SAFETY_NEGATIVE_GOLDENS: &[&str] = &[
+        // `AskUserQuestion` pickers: a question for the person, answered by
+        // the `permissions`/question path, never by the safety gate.
+        "claude_single_choice",
+        "claude_multi_choice",
+        // An ordinary Claude Code tool-permission prompt: the same
+        // "Do you want to proceed?" and the same numbered options, but no
+        // `dangerousRemoval` reason line. `--auto-answer permissions` covers
+        // it; the safety gate must not.
+        "claude_safety_negative_permission_prompt",
+        // A transcript that quotes the reason line with no live option list.
+        "claude_safety_negative_transcript_mention",
+    ];
+
+    /// This is the S1 verification test
+    /// `test_claude_safety_prompt_recognizer_goldens`.
+    ///
+    /// @tag safety-prompts
+    /// @spec specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md
+    #[test]
+    fn test_claude_safety_prompt_recognizer_goldens() {
+        // 1. Every captured safety-prompt screen is identified, with its
+        //    cause and its accepting option.
+        for (name, tool, cause_prefix, accepting_label) in SAFETY_GOLDENS {
+            let parser = golden(name);
+            let recognized = recognize_claude_safety_prompt(parser.screen()).unwrap_or_else(|| {
+                panic!(
+                    "{name}: the recognizer did not identify the captured safety prompt. \
+                         Frame:\n{}",
+                    parser.screen().contents()
+                )
+            });
+            assert_eq!(recognized.agent, QuestionAgent::Claude, "{name}");
+            assert_eq!(recognized.tool, *tool, "{name}: {recognized:?}");
+            assert!(
+                recognized.cause.starts_with(cause_prefix),
+                "{name}: cause {:?} does not start with {cause_prefix:?}",
+                recognized.cause
+            );
+            assert!(
+                recognized
+                    .reason
+                    .starts_with(&format!("Dangerous {} operation on ", tool.as_str())),
+                "{name}: reason {:?}",
+                recognized.reason
+            );
+            // The accepting option: named, and distinct from the refusing one.
+            assert_eq!(
+                recognized.accepting_option().label,
+                *accepting_label,
+                "{name}: {recognized:?}"
+            );
+            let refusing = recognized.rejecting_option().label.to_ascii_lowercase();
+            assert!(
+                refusing == "no" || refusing.starts_with("no,") || refusing.starts_with("no "),
+                "{name}: the refusing option is {:?}",
+                recognized.rejecting_option().label
+            );
+            assert_ne!(
+                recognized.accepting_index, recognized.rejecting_index,
+                "{name}"
+            );
+            // Claude Code focuses "Yes" by default, so refusing is never a
+            // bare Enter and accepting is never a blind keystroke sequence.
+            let accept = safety_prompt_keystrokes(&recognized, SafetyPromptAnswer::Accept);
+            let refuse = safety_prompt_keystrokes(&recognized, SafetyPromptAnswer::Refuse);
+            assert_eq!(accept.last(), Some(&Keystroke::Enter), "{name}: {accept:?}");
+            assert_eq!(refuse.last(), Some(&Keystroke::Enter), "{name}: {refuse:?}");
+            assert_ne!(accept, refuse, "{name}: both answers send the same keys");
+            let focused = recognized.focused_index();
+            assert_eq!(
+                accept.len() - 1,
+                recognized.accepting_index.abs_diff(focused),
+                "{name}: {accept:?}"
+            );
+            assert_eq!(
+                refuse.len() - 1,
+                recognized.rejecting_index.abs_diff(focused),
+                "{name}: {refuse:?}"
+            );
+
+            // The generic question recognizer must NOT claim this screen: it
+            // belongs to the `safety-prompts` category, and a generic answer
+            // driver selecting its focused option would select "Yes".
+            assert!(
+                recognize(QuestionAgent::Claude, parser.screen()).is_none(),
+                "{name}: the AskUserQuestion recognizer matched a safety prompt"
+            );
+        }
+
+        // 2. Negative goldens.
+        for name in SAFETY_NEGATIVE_GOLDENS {
+            let parser = golden(name);
+            assert!(
+                recognize_claude_safety_prompt(parser.screen()).is_none(),
+                "{name}: recognized as a safety prompt. Frame:\n{}",
+                parser.screen().contents()
+            );
+        }
+        // The AskUserQuestion goldens must still be recognized as questions:
+        // the safety recognizer's existence must not have blinded the
+        // question path.
+        for name in ["claude_single_choice", "claude_multi_choice"] {
+            let parser = golden(name);
+            assert!(
+                recognize(QuestionAgent::Claude, parser.screen()).is_some(),
+                "{name}: the AskUserQuestion recognizer stopped matching"
+            );
+        }
+
+        // 3. Ordinary output: a transcript, a blank screen, and a composer.
+        for (label, text) in [
+            ("empty", ""),
+            (
+                "transcript",
+                "● I removed the build directory.\n  ⎿  Done\n\n❯ \n",
+            ),
+            (
+                "compiler diagnostics",
+                "error[E0308]: mismatched types\n  --> src/lib.rs:12:5\n   |\n12 |     Ok(())\n",
+            ),
+            (
+                "the words without the layout",
+                "Do you want to proceed?\nDangerous rm operation on critical path: /\n",
+            ),
+        ] {
+            let parser = frame(text);
+            assert!(
+                recognize_claude_safety_prompt(parser.screen()).is_none(),
+                "ordinary output ({label}) was recognized as a safety prompt"
+            );
+        }
+    }
+
+    /// The reason-line parser, which is the discriminator the whole
+    /// recognizer rests on.
+    #[test]
+    fn safety_reason_line_parsing() {
+        let (tool, reason, cause) =
+            parse_safety_reason("  Dangerous rm operation on critical path: /  ")
+                .expect("a critical-path reason");
+        assert_eq!(tool, RemovalTool::Rm);
+        assert_eq!(reason, "Dangerous rm operation on critical path: /");
+        assert_eq!(cause, "critical path: /");
+
+        let (tool, _, cause) = parse_safety_reason(
+            "Dangerous rmdir operation on working directory or its ancestor: ..",
+        )
+        .expect("an rmdir reason");
+        assert_eq!(tool, RemovalTool::Rmdir);
+        assert_eq!(cause, "working directory or its ancestor: ..");
+
+        // Not the reason line: another tool, the long explanation body, and
+        // unrelated text.
+        for line in [
+            "Dangerous shred operation on critical path: /",
+            "Dangerous rm operation detected: '/'",
+            "Dangerous",
+            "rm operation on critical path: /",
+            "",
+        ] {
+            assert!(
+                parse_safety_reason(line).is_none(),
+                "{line:?} parsed as a reason line"
+            );
+        }
+
+        // A wrapped reason line: the row carries no cause, and the recognizer
+        // reads it from the next row.
+        let (tool, _, cause) =
+            parse_safety_reason("Dangerous rm operation on").expect("a wrapped reason");
+        assert_eq!(tool, RemovalTool::Rm);
+        assert!(cause.is_empty());
+        let wrapped = frame(concat!(
+            " Dangerous rm operation on\n",
+            " possibly-empty variable path: $V/*\n",
+            "\n",
+            " Do you want to proceed?\n",
+            " \u{276f} 1. Yes\n",
+            "   2. No\n",
+        ));
+        let recognized = recognize_claude_safety_prompt(wrapped.screen())
+            .expect("a wrapped reason line is still recognized");
+        assert_eq!(recognized.cause, "possibly-empty variable path: $V/*");
+
+        // A reason line with no cause anywhere is not a prompt.
+        let truncated = frame(concat!(
+            " Dangerous rm operation on\n",
+            "\n",
+            " Do you want to proceed?\n",
+            " \u{276f} 1. Yes\n",
+            "   2. No\n",
+        ));
+        assert!(recognize_claude_safety_prompt(truncated.screen()).is_none());
+    }
+
+    /// The wrap gutter, which is what the reason line is actually drawn
+    /// behind whenever the resolved target does not fit on one row. The real
+    /// captures (`claude_safety_272_rm_critical_path_wrapped` and
+    /// `..._rm_workspace_ancestor`) are the goldens for it; this pins the two
+    /// join rules in isolation, because getting either wrong silently
+    /// corrupts the reported cause rather than failing to match.
+    #[test]
+    fn claude_wrap_gutter_is_reassembled() {
+        // A filled row whose straddling token could not have fitted on a row
+        // of its own is a mid-token break, so the next segment joins with
+        // nothing. These are the exact rows `rm -rf ~` produced on 2.1.272:
+        // a 97-column path, filled to 79 and split.
+        let filled = " \u{2502} Dangerous rm operation on critical path: /home/zahary/.cache/ah/cargo-target";
+        assert_eq!(filled.chars().count(), 79);
+        let wrapped = frame(&format!(
+            "{filled}\n \u{2502} /da79f0fade0122b5/tmp/ah-safety-S9rx19/rw/runs/home_tilde/home\n\
+             \n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n"
+        ));
+        let recognized =
+            recognize_claude_safety_prompt(wrapped.screen()).expect("a mid-token wrap");
+        assert_eq!(
+            recognized.cause,
+            "critical path: /home/zahary/.cache/ah/cargo-target/da79f0fade0122b5/tmp/\
+             ah-safety-S9rx19/rw/runs/home_tilde/home",
+            "{recognized:?}"
+        );
+
+        // A row the renderer left short broke at a break it chose, so the next
+        // segment joins with a space — even though the token that follows is
+        // itself too long for a row, which is what makes this the case the
+        // rule above must not claim. (`rm -rf .` on 2.1.272.)
+        let short = frame(concat!(
+            " \u{2502} Dangerous rm operation on working directory or its ancestor:\n",
+            " \u{2502} /home/zahary/.cache/ah/cargo-target/da79f0fade0122b5/tmp/ah-safety-S9rx19/rw\n",
+            " \u{2502} /runs/cwd_dot/work\n",
+            "\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n",
+        ));
+        let recognized = recognize_claude_safety_prompt(short.screen()).expect("a space wrap");
+        assert_eq!(
+            recognized.cause,
+            "working directory or its ancestor: /home/zahary/.cache/ah/cargo-target/\
+             da79f0fade0122b5/tmp/ah-safety-S9rx19/rw/runs/cwd_dot/work",
+            "{recognized:?}"
+        );
+
+        // A FILLED row that nonetheless broke at a space, because the next
+        // token would not have fitted in what was left. This is 2.1.300's
+        // possibly-empty-variable wording, and it is the case a
+        // width-only rule gets wrong.
+        let space_at_full_width = frame(concat!(
+            " \u{2502} Dangerous rm operation on possibly-empty variable path: $AH_PROBE_EMPTY/* in\n",
+            " \u{2502} `rm -rf $AH_PROBE_EMPTY/*` (rewrite it as \"${AH_PROBE_EMPTY:?}\"/* or use a\n",
+            " \u{2502} literal path)\n",
+            "\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n",
+        ));
+        let recognized = recognize_claude_safety_prompt(space_at_full_width.screen())
+            .expect("a space wrap on a filled row");
+        assert_eq!(
+            recognized.cause,
+            "possibly-empty variable path: $AH_PROBE_EMPTY/* in `rm -rf $AH_PROBE_EMPTY/*` \
+             (rewrite it as \"${AH_PROBE_EMPTY:?}\"/* or use a literal path)",
+            "{recognized:?}"
+        );
+
+        // A row without the gutter ends the block. 2.1.300 draws its auto-deny
+        // countdown immediately below the reason with NO blank row between
+        // them and no gutter of its own, so this is the layout that decides
+        // whether the countdown gets swallowed into the cause.
+        let countdown = frame(concat!(
+            " \u{2502} Dangerous rm operation on statically-unresolvable target: command\n",
+            " \u{2502} substitution output\n",
+            " \u{26a0} Claude Code will automatically deny this request in 1:58, to avoid\n",
+            " progress on an unattended session\n",
+            "\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n",
+        ));
+        let recognized = recognize_claude_safety_prompt(countdown.screen())
+            .expect("a countdown below the reason");
+        assert_eq!(
+            recognized.cause, "statically-unresolvable target: command substitution output",
+            "{recognized:?}"
+        );
+        // The options still carry their real screen rows, which is what the
+        // keystroke driver moves the cursor over.
+        assert_eq!(recognized.options[0].row, 6);
+        assert_eq!(recognized.options[1].row, 7);
+    }
+
+    /// A screen that has the reason line and the question but whose option
+    /// list is broken (no focus, one option, two focused rows, a missing
+    /// "No") is not a recognizable prompt: the driver could not answer it.
+    #[test]
+    fn safety_prompt_needs_a_well_formed_option_list() {
+        let head = "\
+ Bash command
+
+ rm -rf /
+ Clean up
+
+ Dangerous rm operation on critical path: /
+
+ Do you want to proceed?
+";
+        for (label, options) in [
+            ("no options", ""),
+            ("one option", " \u{276f} 1. Yes\n"),
+            ("no focus", "   1. Yes\n   2. No\n"),
+            ("two focused rows", " \u{276f} 1. Yes\n \u{276f} 2. No\n"),
+            ("no refusal", " \u{276f} 1. Yes\n   2. Amend\n"),
+            ("no acceptance", " \u{276f} 1. Maybe\n   2. No\n"),
+        ] {
+            let parser = frame(&format!("{head}{options}\n Esc to cancel\n"));
+            assert!(
+                recognize_claude_safety_prompt(parser.screen()).is_none(),
+                "a prompt with {label} was recognized"
+            );
+        }
+        // The control: the same head with a well-formed list IS recognized,
+        // so the cases above fail for the reason claimed.
+        let parser = frame(&format!(
+            "{head} \u{276f} 1. Yes\n   2. No\n\n Esc to cancel\n"
+        ));
+        let recognized =
+            recognize_claude_safety_prompt(parser.screen()).expect("the control prompt");
+        assert_eq!(recognized.accepting_option().label, "Yes");
+        assert_eq!(recognized.rejecting_option().label, "No");
+        assert_eq!(
+            safety_prompt_keystrokes(&recognized, SafetyPromptAnswer::Refuse),
+            vec![Keystroke::Down, Keystroke::Enter]
+        );
+        assert_eq!(
+            safety_prompt_keystrokes(&recognized, SafetyPromptAnswer::Accept),
+            vec![Keystroke::Enter]
+        );
+    }
+
+    /// Pin the golden directory contract: every name the test names exists,
+    /// so a renamed capture fails here rather than in a confusing read error.
+    #[test]
+    fn safety_goldens_are_present() {
+        let dir = golden_dir();
+        for name in SAFETY_GOLDENS
+            .iter()
+            .map(|(name, ..)| *name)
+            .chain(SAFETY_NEGATIVE_GOLDENS.iter().copied())
+        {
+            let path: PathBuf = dir.join(format!("{name}.screen"));
+            assert!(
+                Path::new(&path).is_file(),
+                "missing golden screen {}",
+                path.display()
+            );
+        }
+    }
 }

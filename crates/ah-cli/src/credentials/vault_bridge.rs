@@ -118,6 +118,15 @@ pub fn rotating_credential_warning(label: &str) -> String {
     )
 }
 
+/// The notice `ah credentials import` prints when it keeps a rotating login
+/// out of the vault.
+pub fn rotating_import_kept_local_note(label: &str) -> String {
+    format!(
+        "{label} was not sealed into the vault: it stays on this device unless you push it \
+         with `ah credentials push --include-rotating`."
+    )
+}
+
 /// Read a registry entry and build its envelope. `Err` carries a user-facing
 /// skip reason (missing/undecryptable file), never secret material.
 async fn registry_payload(
@@ -204,8 +213,9 @@ pub async fn seal_account(
 ///
 /// Rotating OAuth credentials (see [`RegistryVaultPayload::is_rotating`]) are
 /// only re-sealed when an object for them **already exists** — i.e. the user
-/// opted that account into sync by minting/adding/importing it with a vault, or
-/// by passing `include_rotating`. Fanning a rotating token out to every device
+/// opted that account into sync by minting/adding it with a vault, or by
+/// passing `include_rotating`. `import` never seals a rotating login, so an
+/// imported one is uploaded only with `include_rotating`. Fanning a rotating token out to every device
 /// silently would break it the first time two devices refresh.
 pub async fn reconcile_registry_into_vault(
     vault: &mut Vault,
@@ -735,7 +745,11 @@ impl BrowserProfileVaultPayload {
     }
 }
 
-fn open_browser_profile_payload(
+/// Open the local vault object `id` as a [`BrowserProfileVaultPayload`]:
+/// `Ok(None)` when there is no such personal object or it holds something
+/// else. The copy this device last pushed or pulled; the stale-session check
+/// of `ah chat-history backfill` falls back to it when the relay is unreachable.
+pub(crate) fn open_browser_profile_payload(
     vault: &mut Vault,
     id: &str,
 ) -> Result<Option<BrowserProfileVaultPayload>> {

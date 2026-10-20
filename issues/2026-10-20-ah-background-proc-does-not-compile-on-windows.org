@@ -1,0 +1,60 @@
+#+TITLE: ah-background-proc does not compile on Windows: resolve() names the Unix-only InteractError
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ bba146358 (origin/agents); introduced by 64f117adc
+  :area: crates/ah-background-proc/src/manager.rs (BackgroundProcessManager::resolve); crates/ah-background-proc/src/lib.rs
+  :END:
+
+* Observed
+
+  =cargo check --workspace --all-targets --keep-going= on native Windows:
+
+  #+begin_example
+  error[E0425]: cannot find type `InteractError` in this scope
+     --> crates\ah-background-proc\src\manager.rs:413:53
+      |
+  413 |     pub fn resolve(&self, id: &str) -> Result<Uuid, InteractError> {
+      |                                                     ^^^^^^^^^^^^^ not found in this scope
+  note: found an item that was configured out
+     --> crates\ah-background-proc\src\lib.rs:193:19
+  192 | #[cfg(unix)]
+  193 | pub use manager::{InteractError, PreparedTakeover, TakeoverError};
+  error: could not compile `ah-background-proc` (lib) due to 4 previous errors
+  #+end_example
+
+  =InteractError= is =#[cfg(unix)]=, =BackgroundProcessManager::resolve=,
+  which returns it, is not. ah-agents depends on ah-background-proc, and
+  ah-rest-server, ah-server, ah-tui and ah-cli on ah-agents, so none of them
+  builds on Windows at this commit. Adding =#[cfg(unix)]= to =resolve= alone
+  makes the crate and its dependents compile (checked locally, not
+  committed).
+
+  Separately, a Windows build now needs a Windows Perl: openssl-sys builds
+  OpenSSL from source (=libsqlite3-sys= -> =openssl-sys=, since the SQLCipher
+  link in 0759321f4), and Git for Windows' MSYS =perl= fails its =Configure=
+  ("Can't locate Locale/Maketext/Simple.pm in @INC"). CI got a Strawberry
+  Perl action (44dd194d5); a developer machine needs one first on =PATH=
+  (scoop's =perl= works). Not a defect if documented; noted here because
+  nothing a developer reads says so.
+
+* Expected
+
+  =AGENTS.md= "Testing your changes": builds and tests run on native
+  Windows. Proposed: gate =resolve= with =#[cfg(unix)]= like the type it
+  returns (or ungate the type), and name the Perl requirement where the
+  Windows development environment is described (=repro.nim= or the
+  contributor docs).
+
+* Evidence
+
+  Measured during the second review of Batch E1 on a tree whose
+  =ah-background-proc= is byte-identical to =origin/agents= at bba146358.
+
+* Related
+
+  64f117adc =feat(anti-halting): crash-recovery lease reaping and the ah agent
+  background commands (M11 phase 3)=;
+  =issues/2026-10-20-ah-cli-and-ah-agents-unit-tests-do-not-compile-on-windows.org=.

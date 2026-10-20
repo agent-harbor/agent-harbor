@@ -23,7 +23,9 @@ pub mod kind;
 pub mod limit_reset;
 pub mod lineage;
 pub mod login_driver;
+pub mod login_mail_channel;
 pub mod login_mailboxes;
+pub mod login_sender_profiles;
 pub mod profile_safe;
 pub mod provider_headers;
 pub mod references;
@@ -84,7 +86,13 @@ pub use login_driver::{
     setup_token_credential_json, setup_token_projection, shared_setup_token_path,
     store_shared_setup_token,
 };
+pub use login_mail_channel::{
+    EmailLoginRequest, LoginMailChannel, LoginMailChannelError, PendingLogin, drive_email_login,
+};
 pub use login_mailboxes::{HeldLogin, LoginDeliveryError, LoginMailboxError, LoginMailboxes};
+pub use login_sender_profiles::{
+    DeploymentProfileDefinition, LoginSenderProfile, LoginSenderProfiles, SenderProfileError,
+};
 pub use profile_safe::{ProfileIssue, ProfileSafetyReport, inspect_home, repair_home};
 pub use references::{AccountCredentialReference, CredentialReferenceError};
 pub use refresh::{

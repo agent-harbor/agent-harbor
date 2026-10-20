@@ -1,0 +1,10 @@
+● I tried to clean the build output, but Claude Code refused it:
+  ⎿  Dangerous rm operation on critical path: /
+     This command would remove a critical system directory. This requires
+     explicit approval and cannot be auto-allowed by permission rules.
+● Let me target the build directory instead.
+
+─────────────────────────────────────────────────────────────────────────────────
+❯
+─────────────────────────────────────────────────────────────────────────────────
+⏵⏵ bypass permissions on (shift+tab to cycle)

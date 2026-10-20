@@ -16,6 +16,7 @@ pub mod execution_profiles;
 pub mod fleet;
 pub mod link_map;
 pub mod llm_proxy;
+pub mod login_mailboxes;
 pub mod org;
 pub mod recording;
 pub mod redaction;
@@ -42,6 +43,11 @@ pub use link_map::{
     SPAN_TERMINAL, SessionLinkSpansEvent,
 };
 pub use llm_proxy::*;
+pub use login_mailboxes::{
+    CreateLoginMailboxRequest, LoginMailboxAddressResponse, LoginMailboxView,
+    OpenPendingLoginRequest, OpenPendingLoginResponse, PendingLoginSummary,
+    TakePendingLoginResponse, login_mailbox_problem,
+};
 pub use recording::*;
 pub use speculation::*;
 pub use sudo::*;

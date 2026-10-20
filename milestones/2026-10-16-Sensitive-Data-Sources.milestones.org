@@ -6,7 +6,7 @@
 :last_updated: 2026-10-20
 :current_milestone: SDS2
 :executive_summary: Treat chat, session, message and e-mail history as sensitive data sources: page-level encrypted storage with an on-disk FTS5 index, keys only in the OS store, daemon-authenticated access with grants, read budgets, step-up, masking and audit, composed with sandbox profiles and repository LLM routing.
-:next_steps: SDS1 is completed (verified on Linux; the macOS and Windows code paths are covered by platform-parameterized tests and were not compiled for those targets). Execute SDS2 (SQLCipher compatibility spike) next.
+:next_steps: SDS2 is in progress. The Linux part is done and verified on 2026-10-20: =just test-sqlcipher-compat= passes 10/10 (including the key-never-logged test), lint is clean, the SQLite-using crates fail only Postgres-gated and pre-existing tests, and a native and a static Nix package build. Remaining SDS2 work: (1) get the macOS and Windows CI runs of the probe pull request #660 (branch =sds2-sqlcipher-ci=, against =dev=, not for merging) to pass =just test-sqlcipher-compat= and the Rust suites, plus the complete Linux suite with Postgres and AgentHarborFS, which this host could not run (no usable sudo for the snapshot daemon). This also exercises the new Windows perl action for the first time (x64 and, in a release run, arm64 under emulation). That makes the decision final on macOS and Windows. The run in progress on #660 predates the foreign-database hardening, so a later CI run on macOS and Windows must also cover the =ah-foreign-sqlite= tests and the call-site regressions. (2) Done: the platform workspace consumes =ah-local-db=, which now depends on =ah-foreign-sqlite=, so its lock gained =ah-foreign-sqlite=, =rusqlite= and the crates =rusqlite= pulls in; that refresh landed on platform =agents= and the gitlink moved with its pin followers. The foreign-database hardening the spec's SDS2 security note requires before SDS3 was done on Linux on 2026-10-20 (deliverable below). Still open: harden the opens that write into a third-party agent's live store (the Goose and OpenCode session writers, the carried Goose session import, the Cursor credential copy). SDS3 must also keep the history key out of every process that reads foreign databases, which the =ah_foreign_sqlite::isolation= tripwire now enforces.
 :END:
 
 * Introduction
@@ -28,10 +28,11 @@ sources with the repository LLM routing model.
 | Host              | Milestones                                                        |
 |-------------------+-------------------------------------------------------------------|
 | nixos-ci-bare-002 | SDS1, SDS2 (Linux), SDS3, SDS11, SDS12, SDS4, SDS5, SDS6, SDS7, SDS8, SDS9, SDS10 |
-| m1                | SDS2 (macOS)                                                      |
+| CI (pull request) | SDS2 (macOS, Windows)                                             |
 
-The Windows part of SDS2 runs on the Windows CI runners through a pull
-request's checks, not on a campaign host. SDS3 and later change the history
+The macOS and Windows parts of SDS2 run through a pull request's checks, not
+on a campaign host: the =test= job on =aarch64-darwin=, =test-rust-windows=
+and =build-electron-windows=. Host =m1= is not used. SDS3 and later change the history
 store that the History Sidebar Filters (HSF) and History Backfill Robustness
 (HBR) campaigns are also changing: SDS3 starts only after HSF2 and HBR4 are
 =completed= in their milestone files.
@@ -92,7 +93,7 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 ** SDS2: SQLCipher compatibility spike
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on:
 :complexity: medium
 :requires: os.macos os.linux os.windows
@@ -100,17 +101,94 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 *** Deliverables
 
-- [ ] Enable =libsqlite3-sys= =bundled-sqlcipher= on macOS (CommonCrypto) and =bundled-sqlcipher-vendored-openssl= on Linux and Windows. Run the full Rust test suites on all three platforms.
-- [ ] Prove: FTS5 with =unicode61= and =trigram= tokenizers works under SQLCipher; =PRAGMA key= as the first statement works in sqlx's migration pool and in the runtime =AnyPool= =after_connect=; WAL works and the =-wal= file contains no plaintext; unkeyed connections (cookie import, agent adapter databases) are unaffected.
-- [ ] Benchmark insert, FTS query and open latency against the current engine on a 10k-conversation corpus.
-- [ ] Record the decision (SQLCipher or the SQLite3 Multiple Ciphers fallback) in =specs/Encrypted-Chat-History-Database.md=.
+- [-] Enable =libsqlite3-sys= =bundled-sqlcipher= on macOS (CommonCrypto) and =bundled-sqlcipher-vendored-openssl= on Linux and Windows. Run the full Rust test suites on all three platforms. — Enabled in =crates/ah-local-db/Cargo.toml= (target-specific). Linux 2026-10-20: the whole workspace compiles and =just lint-rust= is clean (both workspaces). The package tests of the 10 SQLite-using crates (=ah-local-db=, =ah-db-migrations=, =ah-browser-detect=, =agent-browser-profiles-utils=, =ah-domain-types=, =browser-credentials-migration=, =ah-semantic-index=, =ah-scheduled-tasks-runtime=, =ah-execution-profiles=, =ah-notification-routing=), run through =scripts/run-test-suite.sh= without Postgres: 1295 run, 1234 passed, 61 failed, 2 skipped. 59 of the failures are tests that refuse to run without the ephemeral PostgreSQL (=DATABASE_URL= unset). The other 2 (=ah-notification-routing= =test_no_event_while_the_ladder_is_escalating=, which sees =stall.concluded= published during escalation, and =test_a_response_reaches_the_queue_only_when_nothing_else_tells_the_agent=, HTTP 404 where 200 was expected) fail identically at =3a5a9dcb0= and, in the review on 2026-10-20, in a full package run on =origin/agents= =64f117adc=, both on plain SQLite, so they predate SDS2 (the second passes when run alone). Not run on this host: the Postgres-backed tests, every AgentHarborFS, snapshot and daemon suite, and the complete =just test-rust= suite, because the snapshot daemon needs sudo and none was usable. These run in the pull request's CI (=test= Linux/macOS, =test-rust-windows=), as do macOS and Windows.
+- [-] Prove: FTS5 with =unicode61= and =trigram= tokenizers works under SQLCipher; =PRAGMA key= as the first statement works in sqlx's migration pool and in the runtime =AnyPool= =after_connect=; WAL works and the =-wal= file contains no plaintext; unkeyed connections (cookie import, agent adapter databases) are unaffected. — Proven on Linux 2026-10-20 by =crates/ah-local-db/tests/sqlcipher_compat.rs= (=just test-sqlcipher-compat=, 10/10). The suite also proves that the key never reaches a log. macOS and Windows pending CI.
+- [x] Benchmark insert, FTS query and open latency against the current engine on a 10k-conversation corpus. — =just bench-sqlite-engines= (=crates/ah-sqlite-engine-bench=), Linux 2026-10-20; results in the spec.
+- [x] Record the decision (SQLCipher or the SQLite3 Multiple Ciphers fallback) in =specs/Encrypted-Chat-History-Database.md=. — SQLCipher; final for Linux, final for macOS and Windows when their CI runs pass (spec § "SDS2 spike results").
+- [-] Before SDS3, harden every open of a foreign SQLite database, as the spec's SDS2 security note requires, and keep foreign opens out of any process that holds the history key. Done on Linux 2026-10-20. =crates/ah-foreign-sqlite= provides =open_foreign_sqlite=. It opens the file read-only (or with =immutable=1=), sets =SQLITE_DBCONFIG_DEFENSIVE=, =trusted_schema = OFF=, =cell_size_check = ON= and =mmap_size = 0=, and disables =ATTACH=. It reads every setting back and runs =PRAGMA quick_check= first; polling readers skip only the scan. Callers: =cookie_check=, the =ah-browser-detect= Linux classifier, the Chromium and Firefox readers of =browser-credentials-migration=, the =ah-cli= importer's source-store validation, Cursor's =state.vscdb=, agy metadata, the OpenCode and Goose session readers and watchers, the recorder's session discovery, the resumed-session source stores, and the =ah-semantic-index= docset ingester (a downloaded Dash or Zeal =docSet.dsidx=). =rookie= opens files itself, so the importer hands it only a validated private copy (=PrivateSnapshot=) whose =cookies= is a plain table, not a view or a virtual table. The =isolation= tripwire is wired into =keyed_sqlite_connect_options= and =key_connection=. It refuses foreign opens in a process that has keyed a history connection, and refuses keying in a process that has opened a foreign database. Not yet hardened: the read-write opens of agent stores for session resume (spec § "SDS2 spike results"). macOS and Windows pending the pull request's CI.
 
 *** Verification
 
 - test_name: test_sqlcipher_fts5_trigram_roundtrip_and_no_plaintext_on_disk
+  file: crates/ah-local-db/tests/sqlcipher_compat.rs
   description: Creates a keyed database with an FTS5 trigram table, indexes a known sentinel phrase, finds it by substring, and asserts the sentinel bytes appear nowhere in the database, WAL or SHM files.
-  status: pending
-  negative_control: The same test against an unkeyed database finds the sentinel bytes on disk.
+  status: passing on Linux only, 2026-10-20 (SQLCipher 4.5.3 / OpenSSL provider, through just test-sqlcipher-compat); macOS and Windows pending CI (just test-sqlcipher-compat in ci.yml test aarch64-darwin and test-rust-windows)
+  vacuity_guard: Asserts the WAL is non-empty while the pages are only there and the main file holds them after the checkpoint; scans the main, -wal and -shm files at three points (in WAL, after checkpoint, after close).
+  negative_control: The same test against an unkeyed database finds the sentinel bytes on disk. (test_unkeyed_fts5_database_leaves_sentinel_on_disk, passing 2026-10-20 on Linux)
+  falsifying_mutation: Dropping the key pragma from keyed_sqlite_connect_options. (Applied 2026-10-20: this test and four others failed; reverted.)
+- test_name: just test-sqlcipher-compat
+  file: Justfile
+  description: The whole spike suite (9 integration tests plus the sqlcipher module's unit test) against the platform's engine and crypto provider (CommonCrypto on macOS, vendored OpenSSL on Linux and Windows): FTS5 unicode61 and trigram with bm25 weights, no plaintext on disk with the unkeyed negative control, PRAGMA key first in the migration pool (all daemon migrations) and in an AnyPool after_connect, unkeyed rusqlite and SQLx connections unaffected, wrong or missing key refused, sqlcipher_export of a plaintext database, the key absent from every tracing event.
+  status: passing on Linux 2026-10-20 (just test-sqlcipher-compat: 10 tests run, 10 passed); macOS and Windows pending CI.
+- test_name: test_sqlcipher_key_never_reaches_statement_logs
+  file: crates/ah-local-db/tests/sqlcipher_compat.rs
+  description: Installs a capturing global tracing subscriber (sqlx-sqlite logs from its per-connection worker thread). It then keys a SqlitePool through keyed_sqlite_connect_options and an AnyPool through keyed_any_connect_options plus key_connection in after_connect, both after requesting statement logging at INFO, runs statements through both, and asserts that no captured event contains the key in hex.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  vacuity_guard: A control AnyPool keys with key_connection on options that log statements; its key must appear in the capture, which proves the search would find a leaked key.
+  falsifying_mutation: Removing disable_statement_logging() from keyed_any_connect_options, and separately from keyed_sqlite_connect_options. (Applied 2026-10-20: the test failed both times with "the key must not appear in any tracing event"; reverted.)
+- test_name: test_trusted_schema_off_blocks_view_calling_unsafe_function
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: A fixture store has a planted view that calls sqlcipher_export(). The engine registers that function without the innocuous flag, and it can write a whole database into an attached file. The hardened connection refuses to compile the view ("unsafe use of sqlcipher_export()"), and the legitimate table stays readable.
+  status: passing on Linux 2026-10-20 (SQLite 3.39.4 / SQLCipher 4.5.3); macOS and Windows pending CI
+  negative_control: An unhardened read-only connection compiles the same view.
+  falsifying_mutation: Setting trusted_schema to 1 in the hardening. (Applied 2026-10-20: this test and test_hardened_open_reads_valid_fixture_with_every_setting_in_effect failed; reverted.)
+- test_name: test_quick_check_rejects_page_corrupted_file
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: One leaf page of the cookies table, located with dbstat, gets an invalid b-tree page type. The hardened open rejects the file with IntegrityCheckFailed ("Page N: btreeInitPage() returns error code 11"). A polling open, which skips the scan, turns the corrupt page into SQLITE_CORRUPT on the first query instead of returning data.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  negative_control: An unhardened connection opens the corrupted file and reads its schema without error.
+  falsifying_mutation: Skipping quick_check. (Applied 2026-10-20 together with the trusted_schema mutation: this test and test_hardened_open_rejects_non_database_file failed; reverted.)
+- test_name: test_hardened_connection_cannot_write
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: On a hardened connection, INSERT and CREATE TABLE fail with SQLITE_READONLY. ATTACH of an existing writable database fails ("too many attached databases - max 0"). A direct write to sqlite_schema with writable_schema ON fails. The file is byte-identical afterwards.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  negative_control: An unhardened connection attaches the same database.
+- test_name: test_hardened_open_reads_valid_fixture_with_every_setting_in_effect
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: A valid invented cookie store opens read-only and immutable, reads all of its rows, and reports trusted_schema 0, cell_size_check 1, mmap_size 0, DEFENSIVE on and read-only. It also asserts that the tests run on the SQLCipher engine.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_key_holder_process_refuses_foreign_open, test_foreign_open_process_cannot_become_key_holder, test_keyed_options_make_process_refuse_foreign_opens, test_process_that_opened_foreign_database_refuses_to_key
+  file: crates/ah-foreign-sqlite/tests/isolation_key_holder_first.rs, crates/ah-foreign-sqlite/tests/isolation_foreign_first.rs, crates/ah-local-db/tests/sqlcipher_key_holder_isolation.rs, crates/ah-local-db/tests/sqlcipher_foreign_first_isolation.rs
+  description: The tripwire in both directions, alone and through the keying helpers. Each test is the only test in its binary, because the flags are process-global. After keyed_sqlite_connect_options, foreign opens fail with KeyHolderProcess. After a foreign open, keyed_sqlite_connect_options and key_connection refuse.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  falsifying_mutation: Removing declare_history_key_holder() from keyed_sqlite_connect_options. (Applied 2026-10-20: both ah-local-db tests failed; reverted.)
+- test_name: test_non_database_cookie_store_is_rejected_by_hardened_open, test_classify_refuses_non_database_store_through_hardened_open, test_read_cookies_refuses_non_database_store, test_read_firefox_cookies_refuses_non_database_store, source_store_validation_refuses_non_database_through_hardened_open, rookie_backend_validates_store_before_rookie_reads_it, test_extract_cursor_auth_data_uses_hardened_open, test_sqlite_reads_refuse_non_database_store, test_ingest_docset_refuses_non_database_index_through_hardened_open
+  file: crates/agent-browser-profiles-utils/src/cookie_check.rs, crates/ah-browser-detect/src/linux.rs, crates/browser-credentials-migration/src/chromium.rs, crates/browser-credentials-migration/src/firefox.rs, crates/ah-cli/src/login_acquisition/import.rs, crates/ah-agents/src/cursor.rs, crates/ah-agents/src/session_watchers/opencode.rs, crates/ah-semantic-index/src/docset_ingester.rs
+  description: Call-site regressions. Each test proves that its site goes through the hardened open. The error is the hardening's quick_check rejection, not a plain SQLite error from the first query. ah-browser-detect's browser_detect_skips_browser_whose_cookie_store_is_refused shows that the survey still reports the other browsers.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_sqlite_polling_read_keeps_trusted_schema_off
+  file: crates/ah-agents/src/session_watchers/opencode.rs
+  description: The OpenCode polling read skips quick_check, so a non-database file cannot show that it is hardened (the first query fails the same way without the hardening). A planted session view whose id calls sqlcipher_export() is refused with "unsafe use of sqlcipher_export".
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  negative_control: An unhardened read-only connection runs the same query past the function check.
+  falsifying_mutation: Replacing the polling open with a plain read-only rusqlite open. (Applied 2026-10-20: the test failed with "unknown database planted", the error of sqlcipher_export actually running; reverted.)
+- test_name: test_private_snapshot_refuses_virtual_table_masquerade
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: A store whose cookies is an FTS5 virtual table is refused by PrivateSnapshot::validated_copy with MissingTable, so rookie never runs a virtual-table module in its unhardened connection.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  negative_control: sqlite_schema reports the virtual table with type 'table'.
+  falsifying_mutation: Looking the table up in sqlite_schema instead of pragma_table_list. (Applied 2026-10-20: the test failed; reverted.)
+
+*** Implementation Details
+
+- =ah_local_db::sqlcipher= holds the keying helpers SDS3 builds on: =keyed_sqlite_connect_options= (key pragma, which SQLx sends first, and statement logging off because the pragma text carries the key) =keyed_any_connect_options= (statement logging off for an =AnyPool= that keys in =after_connect=; =key_connection= cannot see a connection's logging settings, so such a pool must use it), and =key_connection= for =AnyPool::after_connect=, which refuses an engine that does not answer =PRAGMA cipher_version= (plain SQLite ignores =PRAGMA key=) and reads the schema so a wrong key fails at connect time. Keys are raw (=x'…'=); a passphrase open costs about 100 ms of PBKDF2.
+- The engine is SQLCipher 4.5.3 community on SQLite 3.39.4 (=libsqlite3-sys= 0.28). SQL written for SDS3 must stay within 3.39.4: no FTS5 =contentless_delete=, so the FTS indexes are external-content tables.
+- Build: Linux and Windows compile OpenSSL (=openssl-src=, needs perl). The Nix package builds get perl from =nix/workspace-rust-platform.nix= (pinned by =tests/cargo_registry_contract.py=, passing 2026-10-20). Verified 2026-10-20 with one native and one static package whose graph reaches =ah-local-db=: =nix build .#ah-fs-snapshot-daemon= and =nix build .#ah-fs-snapshots-daemon-musl= both succeed and compile =openssl-src=, and the musl binary is static-pie linked. Windows CI jobs install a pinned Strawberry Perl (5.42.3.1, SHA-256 checked) with =.github/actions/setup-strawberry-perl=, which exports =OPENSSL_SRC_PERL= and verifies it with =scripts/select-native-windows-perl-ci.ps1= (OpenSSL's MSVC =Configure= refuses Git's MSYS perl). arm64 runs the x64 perl under emulation. The long-term fix is a Windows download realization in Reprobuild's stdlib =perl= package (recorded in =reprobuild-specs/issues/2026-10-20-stdlib-perl-tarball-realization-is-a-source-tree-not-a-perl.md=). =platform/Cargo.lock= gains =openssl-src= because the platform workspace consumes =ah-local-db=; that is platform commit =7743531= on its =agents= branch, and the gitlink and its pin followers point at it.
+- CI: =ci.yml= runs =just test-sqlcipher-compat= in shard 1 of the =test= job on Linux and on macOS, and as a named step in shard 1 of =test-rust-windows=. The perl action is in =build-electron-windows=, =test-rust-windows=, and =release.yml='s =build-windows-x64= and =build-windows-arm64=. The workflow contract tests (=test-agents-branch-ci-contract=, =test-extras-ci-coverage-contract=, =test-private-submodule-checkout-contract=, =test-publish-release-workflow-contract=, =test-collect-windows-artifacts=) pass on 2026-10-20.
+- =SQLITE_RUNTIME_CONNECTION_PRAGMAS= in =connection.rs= is public, so the spike suite (and SDS3's keyed pool) applies the production pragma sequence instead of a copy.
+
+*** Key Source Files
+
+- crates/ah-local-db/src/sqlcipher.rs - keying helpers, engine identity, fail-closed check
+- crates/ah-foreign-sqlite/src/lib.rs - hardened foreign-database open and the rookie private snapshot
+- crates/ah-foreign-sqlite/src/isolation.rs - the history-key / foreign-database process tripwire
+- crates/ah-foreign-sqlite/tests/hardened_open.rs - hardening tests
+- crates/ah-local-db/tests/sqlcipher_compat.rs - the spike suite
+- crates/ah-local-db/Cargo.toml - per-platform SQLCipher features
+- crates/ah-sqlite-engine-bench/src/main.rs - plain SQLite vs SQLCipher benchmark
+- .github/actions/setup-strawberry-perl/action.yml - pinned, hash-checked Strawberry Perl for Windows CI
+- scripts/select-native-windows-perl-ci.ps1 - verifies a native perl for the Windows OpenSSL build
+- nix/workspace-rust-platform.nix - perl on the Nix Rust package build PATH
 
 ** SDS3: Page-encrypted history.sqlite with FTS5, encrypted daemon.sqlite
 :PROPERTIES:

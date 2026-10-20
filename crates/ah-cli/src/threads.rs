@@ -115,13 +115,14 @@ pub struct ThreadsGetArgs {
 }
 
 impl ThreadsArgs {
-    /// Execute the `ah threads` command.
-    pub async fn run(self) -> Result<()> {
+    /// Execute the `ah threads` command. `config` is the resolved configuration;
+    /// the backfill's stale-session check reads the vault relay settings from it.
+    pub async fn run(self, config: &crate::config::ConfigResult) -> Result<()> {
         match self.command {
             ThreadsCommands::List(args) => args.run().await,
             ThreadsCommands::Get(args) => args.run().await,
             ThreadsCommands::Backfill(args) => {
-                crate::chat_history_cmd::execute_backfill(args).await
+                crate::chat_history_cmd::execute_backfill(args, config).await
             }
         }
     }

@@ -210,6 +210,9 @@ impl RegistryVaultPayload {
             status: self.account.status.clone(),
             telemetry: HealthTelemetry::default(),
             credential_kind: self.account.credential_kind,
+            // Which server holds a login mailbox is this device's record of
+            // its own setup, not part of the synced credential.
+            login_mailbox_server: None,
         }
     }
 }
@@ -403,6 +406,18 @@ mod tests {
         assert!(rotating(
             json!({"oauth_creds.json": {"refresh_token": "r"}})
         ));
+        // `grok login` keys its `auth.json` by `<issuer>::<client id>`, with
+        // the refresh token one level down.
+        assert!(rotating(json!({
+            "https://auth.x.ai::fixture-client": {
+                "key": "a", "auth_mode": "oidc", "refresh_token": "r"
+            }
+        })));
+        // AntiGravity's go-keyring / token-file StoredToken shape.
+        assert!(rotating(json!({
+            "auth_method": "consumer",
+            "token": {"access_token": "a", "refresh_token": "r"}
+        })));
         assert!(!rotating(
             json!({"CLAUDE_CODE_OAUTH_TOKEN": "t", "token_kind": "setup-token"})
         ));

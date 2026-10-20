@@ -55,6 +55,13 @@ path = "src/bin/deferred_delete_probe.rs"
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 signal-hook = "0.3"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# `tests/common/fake_secret_service.rs` serves a fake freedesktop Secret
+# Service on a private bus. The `ah` binary's real `secret-service` client
+# (zbus 3) reads an agy keyring entry from it. zbus 3 is already in the graph
+# through `ah-browser-detect` and `secret-service`.
+zbus = "3"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 agentharborfs = { workspace = true }
 ah-macos-launcher = { workspace = true }
@@ -389,6 +396,9 @@ ah-extensions = { workspace = true }
 ah-file-ref = { workspace = true }
 ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
+# SDS2: the cookie importer opens browser stores with the untrusted-database
+# hardening and hands `rookie` only a validated private copy.
+ah-foreign-sqlite = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 # `ah agent evidence show` reads the Anti-Halting Monitor's persisted
@@ -402,6 +412,10 @@ ah-logging = { workspace = true }
 
 # UI and TUI dependencies
 ah-analytics = { workspace = true }
+# `ah agent pty-snapshot|send-keys|kill|list-background`: the recorder control
+# protocol they speak, the key sequences they render, and the crash-recovery
+# sweep `ah` runs at startup (Agent Notification Channel M11 phase 3).
+ah-background-proc = { workspace = true }
 # WA2: the plain Git project materializer `ah` serves as its built-in
 # `plain-git` (`ah __project-materializer plain-git`).
 ah-git-materializer = { workspace = true }
@@ -468,7 +482,10 @@ anyhow = { workspace = true }
 async-trait = "0.1"
 atty = "0.2"
 base64 = { workspace = true }
+blake3 = "1.8"
 browser-credentials-migration = { workspace = true }
+cap-fs-ext = { workspace = true }
+cap-std = { workspace = true }
 
 # Time handling
 chrono = { workspace = true }
@@ -632,8 +649,16 @@ assert_cmd = "2.0"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["tokio", "macros"] }
 bytes = "1"
+# Inbound Email M3B: `credentials_email_forwarding` reuses ah-rest-server's
+# inbound-email test fixtures (DKIM-signed forwarded mail over the fixture
+# DNS), which sign with cfdkim's signer over an Ed25519 test key.
+cfdkim = { workspace = true }
 ci-skip-tracker = { workspace = true }
 dockerfile-parser = { workspace = true }
+ed25519-dalek = { version = "2.2", default-features = false, features = [
+  "std",
+  "rand_core",
+] }
 # `dunce` (used by tests to compute the expected repo path spelling, avoiding
 # the Windows \\?\ extended-length prefix) now lives in [dependencies], which
 # test targets inherit — see the comment there.
@@ -643,6 +668,7 @@ ethereum_ssz = { workspace = true }
 # `AcceptancePath`, so a run with a mocked executor or a hand-rolled enrollment
 # is refused at setup rather than passing and proving nothing.
 fleet-connect-e2e = { path = "../../tests/fleet-connect-e2e" }
+futures = { workspace = true }
 futures-core = "0.3"
 http = "1"
 http-body = "1"
@@ -651,6 +677,7 @@ hyper-util = { version = "0.1", features = ["client"] }
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
 ] }
+mailparse = "0.14"
 # M13 access-point handshake test parses the SVID PEMs returned by
 # the rest-server's `/enroll` endpoint.
 pem = "3"
@@ -658,6 +685,7 @@ prost = "0.14"
 prost-types = "0.14"
 serde_yaml = "0.9"
 serial_test = "3"
+slog = "2.7"
 spiffe = { version = "0.11", default-features = false, features = [
   "workload-api",
 ] }
@@ -667,6 +695,10 @@ syn = { workspace = true, features = ["visit"] }
 tempdir = "0.3"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# Remote LLM proxy M4 (`tests/remote_proxy_client.rs`): the TLS-terminating
+# recording relay in front of the real `serve-remote` and the hostile CA
+# stand-in. Same version as llm-api-proxy, so no new lockfile entry.
+tokio-rustls = "0.26"
 tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = { workspace = true }

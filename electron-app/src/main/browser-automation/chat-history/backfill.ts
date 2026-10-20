@@ -13,12 +13,19 @@
  * endpoint yields nothing the conversation pages are scraped instead
  * (without a source capture).
  *
+ * A listing that fails or comes back empty is never reported as an empty
+ * account on its own: the login is checked again ({@link settleListing}),
+ * because a signed-out page lists nothing too. Conversations whose reads
+ * fail are returned as `failures`, so the CLI can report the sweep as
+ * `partial` or `throttled` instead of `ok`.
+ *
  * The RPC contract (`backfillThreads`) and the stored turn schema are
  * specified in `specs/Encrypted-Chat-History-Database.md`.
  */
 
 import type { Frame, Page } from 'playwright';
 import type { ChatServiceAdapter } from '../adapters/base-adapter.js';
+import type { ChatSummary, LoginStatus } from '../adapters/types.js';
 import { GeminiAdapter } from '../adapters/gemini/index.js';
 import {
   assignExchangeTimesToTurns,
@@ -67,10 +74,148 @@ export interface DiscoveredThread {
   workspaceId?: string;
 }
 
+/** A listed conversation that could not be read. */
+export interface BackfillFailure {
+  id: string;
+  /** HTTP status of the last attempt (0 when the request never completed). */
+  status: number;
+  error?: string;
+}
+
 export interface BackfillResult {
   accountEmail?: string;
   discovered: DiscoveredThread[];
   threads: BackfillThread[];
+  /** Listed conversations (not skipped) whose reads failed. */
+  failures: BackfillFailure[];
+  /** How many of `failures` were refused by rate limiting (see {@link countThrottled}). */
+  throttledCount: number;
+}
+
+/**
+ * The profile turned out to be signed out after the listing (see
+ * {@link settleListing}). The automation host reports it as JSON-RPC
+ * `AuthenticationFailed` (-32003), like a failed login check before the
+ * listing.
+ */
+export class BackfillNotAuthenticatedError extends Error {
+  readonly provider: string;
+  readonly listing: 'empty' | 'failed';
+  readonly loginStatus: LoginStatus['status'];
+
+  constructor(provider: string, listing: 'empty' | 'failed', loginStatus: LoginStatus['status']) {
+    super(
+      `Not authenticated with ${provider}: the conversation listing ${
+        listing === 'empty' ? 'came back empty' : 'failed'
+      } and the login check found a signed-out page (status=${loginStatus})`,
+    );
+    this.name = 'BackfillNotAuthenticatedError';
+    this.provider = provider;
+    this.listing = listing;
+    this.loginStatus = loginStatus;
+  }
+}
+
+/**
+ * The listing failed, or came back empty on a page whose login could not be
+ * confirmed. Never turned into an empty list: the CLI reports it as `error`.
+ */
+export class BackfillListingError extends Error {
+  readonly provider: string;
+  readonly reason: string;
+  readonly loginStatus: LoginStatus['status'];
+
+  constructor(provider: string, reason: string, loginStatus: LoginStatus['status']) {
+    super(`Listing ${provider} conversations failed: ${reason} (login status=${loginStatus})`);
+    this.name = 'BackfillListingError';
+    this.provider = provider;
+    this.reason = reason;
+    this.loginStatus = loginStatus;
+  }
+}
+
+/** How a provider's conversation listing ended. */
+export type ListingState =
+  | { kind: 'listed' }
+  /** The listing answered, with no conversations. */
+  | { kind: 'empty' }
+  /** The listing got no answer, or threw. */
+  | { kind: 'failed'; error: string };
+
+/** The {@link ListingState} for `count` conversations found. */
+export function listingState(count: number, answered: boolean, error: string): ListingState {
+  if (count > 0) return { kind: 'listed' };
+  return answered ? { kind: 'empty' } : { kind: 'failed', error };
+}
+
+/**
+ * Decide what an empty or failed listing means, by checking the login again.
+ *
+ * - a signed-out page: {@link BackfillNotAuthenticatedError};
+ * - a failed listing on a page that still looks signed in (or whose login is
+ *   unknown): {@link BackfillListingError};
+ * - an empty listing on a page confirmed signed in: an empty account, so the
+ *   sweep goes on and reports zero conversations;
+ * - an empty listing whose login cannot be confirmed: {@link BackfillListingError}.
+ *
+ * Specified in `specs/Encrypted-Chat-History-Database.md` §6.5.
+ */
+export async function settleListing(
+  ctx: Pick<BackfillContext, 'checkLogin' | 'log'>,
+  provider: string,
+  state: ListingState,
+): Promise<void> {
+  if (state.kind === 'listed') return;
+  const login = await ctx.checkLogin().catch((): LoginStatus => ({ status: 'unknown' }));
+  ctx.log?.(
+    `[backfill] ${provider} listing ${state.kind}; login re-check: ${login.status}` +
+      (state.kind === 'failed' ? ` (${state.error})` : ''),
+  );
+  if (login.status === 'not_authenticated') {
+    throw new BackfillNotAuthenticatedError(provider, state.kind, login.status);
+  }
+  if (state.kind === 'failed') {
+    throw new BackfillListingError(provider, state.error, login.status);
+  }
+  if (login.status !== 'authenticated') {
+    throw new BackfillListingError(
+      provider,
+      'the listing came back empty and the login check could not confirm a signed-in page',
+      login.status,
+    );
+  }
+}
+
+/**
+ * Failures refused by rate limiting: every HTTP 429, and every 403 once the
+ * sweep has seen a 429 (ChatGPT turns a throttled burst into 403s).
+ */
+export function countThrottled(failures: readonly BackfillFailure[]): number {
+  const saw429 = failures.some(f => f.status === 429);
+  return failures.filter(f => f.status === 429 || (saw429 && f.status === 403)).length;
+}
+
+function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** The {@link BackfillFailure} of a target whose read returned no body. */
+function fetchFailure(id: string, result: PageFetchResult | undefined): BackfillFailure {
+  return {
+    id,
+    status: result?.status ?? 0,
+    error: result?.error ?? (result ? `HTTP ${result.status}` : 'not requested'),
+  };
+}
+
+/** Assemble a {@link BackfillResult}, counting the throttled failures. */
+function backfillResult(
+  accountEmail: string | undefined,
+  discovered: DiscoveredThread[],
+  threads: BackfillThread[],
+  failures: BackfillFailure[],
+): BackfillResult {
+  return { accountEmail, discovered, threads, failures, throttledCount: countThrottled(failures) };
 }
 
 export interface BackfillContext {
@@ -81,6 +226,12 @@ export interface BackfillContext {
   maxThreads: number;
   /** Conversation ids already stored (skipped unless re-extraction is forced). */
   skip: ReadonlySet<string>;
+  /**
+   * The provider's login check, re-run when a listing fails or comes back
+   * empty ({@link settleListing}). The automation host polls the adapter's
+   * `verifyLogin` until it settles.
+   */
+  checkLogin: () => Promise<LoginStatus>;
   /** Progress lines (stderr in the automation host). */
   log?: (line: string) => void;
 }
@@ -172,11 +323,13 @@ export function markdownToTurns(md: string): NormalizedTurn[] {
 /**
  * Page-scraping fallback for providers whose listing endpoint returned
  * nothing: list from the sidebar and extract each opened conversation.
+ * A conversation that fails to open or extract is added to `failures`.
  */
 async function domFallback(
   ctx: BackfillContext,
   discovered: Map<string, DiscoveredThread>,
   extracted: Map<string, BackfillThread>,
+  failures: BackfillFailure[],
   urlFor: (id: string) => string,
 ): Promise<void> {
   const listed = await ctx.adapter
@@ -205,8 +358,8 @@ async function domFallback(
         markdownToTurns(await ctx.adapter.extractConversationMarkdown(ctx.frame)),
       );
       if (thread) extracted.set(target.id, thread);
-    } catch {
-      /* skip a conversation that fails to open or extract */
+    } catch (e) {
+      failures.push({ id: target.id, status: 0, error: errorMessage(e) });
     }
   }
 }
@@ -218,12 +371,15 @@ async function domFallback(
 /** In-page: the account email and every conversation of every workspace. */
 async function listChatGptConversations(): Promise<{
   email?: string;
+  /** A conversations request returned 2xx (possibly with no items). */
+  answered: boolean;
   discovered: DiscoveredThread[];
 }> {
   const discovered: DiscoveredThread[] = [];
   const seen = new Set<string>();
   let email: string | undefined;
   let token: string | undefined;
+  let answered = false;
   for (let attempt = 0; attempt < 15 && !token; attempt++) {
     try {
       const resp = await fetch('/api/auth/session', { credentials: 'include' });
@@ -238,7 +394,7 @@ async function listChatGptConversations(): Promise<{
     }
     await new Promise(r => setTimeout(r, 2000));
   }
-  if (!token) return { email, discovered };
+  if (!token) return { email, answered, discovered };
   const toIso = (val: unknown): string | undefined => {
     if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
       return new Date(val > 1e11 ? val : val * 1000).toISOString();
@@ -286,6 +442,7 @@ async function listChatGptConversations(): Promise<{
           { headers, credentials: 'include' },
         );
         if (!resp.ok) break;
+        answered = true;
         const data = (await resp.json()) as {
           items?: Array<{
             id?: string;
@@ -314,15 +471,18 @@ async function listChatGptConversations(): Promise<{
       }
     }
   }
-  return { email, discovered };
+  return { email, answered, discovered };
 }
 
 export async function backfillChatGpt(ctx: BackfillContext): Promise<BackfillResult> {
-  const listing = await ctx.frame
-    .evaluate(listChatGptConversations)
-    .catch(() => ({ email: undefined, discovered: [] as DiscoveredThread[] }));
+  let listingError = 'the conversations endpoint did not answer (no session token, or HTTP error)';
+  const listing = await ctx.frame.evaluate(listChatGptConversations).catch((e: unknown) => {
+    listingError = errorMessage(e);
+    return { email: undefined, answered: false, discovered: [] as DiscoveredThread[] };
+  });
   const discovered = new Map(listing.discovered.map(d => [d.id, d]));
   const extracted = new Map<string, BackfillThread>();
+  const failures: BackfillFailure[] = [];
   const targets = listing.discovered.filter(d => !ctx.skip.has(d.id)).slice(0, ctx.maxThreads);
   const fetched = await fetchInBatches(
     ctx,
@@ -336,6 +496,10 @@ export async function backfillChatGpt(ctx: BackfillContext): Promise<BackfillRes
   );
   for (const target of targets) {
     const body = fetched.get(target.id)?.text;
+    if (body === undefined) {
+      failures.push(fetchFailure(target.id, fetched.get(target.id)));
+      continue;
+    }
     const detail = parseJson(body) as Record<string, unknown> | undefined;
     if (!body || !detail) continue;
     const { turns, model } = parseChatGptConversation(detail);
@@ -356,13 +520,14 @@ export async function backfillChatGpt(ctx: BackfillContext): Promise<BackfillRes
     if (thread) extracted.set(target.id, thread);
   }
   if (listing.discovered.length === 0) {
-    await domFallback(ctx, discovered, extracted, id => `https://chatgpt.com/c/${id}`);
+    await domFallback(ctx, discovered, extracted, failures, id => `https://chatgpt.com/c/${id}`);
   }
-  return {
-    accountEmail: listing.email,
-    discovered: [...discovered.values()],
-    threads: [...extracted.values()],
-  };
+  await settleListing(
+    ctx,
+    'chatgpt',
+    listingState(discovered.size, listing.answered, listingError),
+  );
+  return backfillResult(listing.email, [...discovered.values()], [...extracted.values()], failures);
 }
 
 // ---------------------------------------------------------------------------
@@ -372,11 +537,14 @@ export async function backfillChatGpt(ctx: BackfillContext): Promise<BackfillRes
 /** In-page: the account email and every conversation of every organization. */
 async function listClaudeConversations(): Promise<{
   email?: string;
+  /** The organizations endpoint returned a list (possibly empty). */
+  answered: boolean;
   discovered: Array<DiscoveredThread & { model?: string }>;
 }> {
   const discovered: Array<DiscoveredThread & { model?: string }> = [];
   const seen = new Set<string>();
   let email: string | undefined;
+  let answered = false;
   const getJson = async (url: string): Promise<unknown> => {
     const resp = await fetch(url, {
       credentials: 'include',
@@ -394,6 +562,7 @@ async function listClaudeConversations(): Promise<{
   }
   try {
     const orgs = await getJson('/api/organizations');
+    answered = Array.isArray(orgs);
     for (const org of Array.isArray(orgs) ? (orgs as Array<{ uuid?: string }>) : []) {
       if (!org?.uuid) continue;
       const list = await getJson(`/api/organizations/${org.uuid}/chat_conversations`).catch(
@@ -417,16 +586,22 @@ async function listClaudeConversations(): Promise<{
   } catch {
     /* listing failed; the caller falls back to the sidebar */
   }
-  return { email, discovered };
+  return { email, answered, discovered };
 }
 
 export async function backfillClaude(ctx: BackfillContext): Promise<BackfillResult> {
-  const listing = await ctx.frame.evaluate(listClaudeConversations).catch(() => ({
-    email: undefined,
-    discovered: [] as Array<DiscoveredThread & { model?: string }>,
-  }));
+  let listingError = 'the organizations endpoint did not answer';
+  const listing = await ctx.frame.evaluate(listClaudeConversations).catch((e: unknown) => {
+    listingError = errorMessage(e);
+    return {
+      email: undefined,
+      answered: false,
+      discovered: [] as Array<DiscoveredThread & { model?: string }>,
+    };
+  });
   const discovered = new Map<string, DiscoveredThread>(listing.discovered.map(d => [d.id, d]));
   const extracted = new Map<string, BackfillThread>();
+  const failures: BackfillFailure[] = [];
   const targets = listing.discovered.filter(d => !ctx.skip.has(d.id)).slice(0, ctx.maxThreads);
   const base = (t: DiscoveredThread) =>
     `/api/organizations/${encodeURIComponent(t.workspaceId ?? '')}/chat_conversations/${encodeURIComponent(t.id)}`;
@@ -450,6 +625,10 @@ export async function backfillClaude(ctx: BackfillContext): Promise<BackfillResu
   }
   for (const target of targets) {
     const body = fetched.get(target.id)?.text;
+    if (body === undefined) {
+      failures.push(fetchFailure(target.id, fetched.get(target.id)));
+      continue;
+    }
     const detail = parseJson(body) as Record<string, unknown> | undefined;
     if (!body || !detail) continue;
     const { turns, model } = parseClaudeConversation(detail);
@@ -470,23 +649,23 @@ export async function backfillClaude(ctx: BackfillContext): Promise<BackfillResu
     if (thread) extracted.set(target.id, thread);
   }
   if (listing.discovered.length === 0) {
-    await domFallback(ctx, discovered, extracted, id => `https://claude.ai/chat/${id}`);
+    await domFallback(ctx, discovered, extracted, failures, id => `https://claude.ai/chat/${id}`);
   }
-  return {
-    accountEmail: listing.email,
-    discovered: [...discovered.values()],
-    threads: [...extracted.values()],
-  };
+  await settleListing(ctx, 'claude', listingState(discovered.size, listing.answered, listingError));
+  return backfillResult(listing.email, [...discovered.values()], [...extracted.values()], failures);
 }
 
 // ---------------------------------------------------------------------------
 // Grok
 // ---------------------------------------------------------------------------
 
-/** In-page: every conversation of the account. */
-async function listGrokConversations(maxItems: number): Promise<DiscoveredThread[]> {
+/** In-page: every conversation of the account, and whether the endpoint answered. */
+async function listGrokConversations(
+  maxItems: number,
+): Promise<{ answered: boolean; discovered: DiscoveredThread[] }> {
   const discovered: DiscoveredThread[] = [];
   const seen = new Set<string>();
+  let answered = false;
   try {
     let pageToken: string | undefined;
     for (let page = 0; page < 25 && discovered.length < maxItems; page++) {
@@ -498,6 +677,7 @@ async function listGrokConversations(maxItems: number): Promise<DiscoveredThread
         headers: { Accept: 'application/json' },
       });
       if (!resp.ok) break;
+      answered = true;
       const data = (await resp.json()) as {
         conversations?: Array<Record<string, string | undefined>>;
         nextPageToken?: string;
@@ -522,15 +702,20 @@ async function listGrokConversations(maxItems: number): Promise<DiscoveredThread
   } catch {
     /* listing failed; the caller falls back to the sidebar */
   }
-  return discovered;
+  return { answered, discovered };
 }
 
 export async function backfillGrok(ctx: BackfillContext): Promise<BackfillResult> {
-  const listing = await ctx.frame
+  let listingError = 'the conversations endpoint did not answer';
+  const { answered, discovered: listing } = await ctx.frame
     .evaluate(listGrokConversations, ctx.maxThreads)
-    .catch(() => [] as DiscoveredThread[]);
+    .catch((e: unknown) => {
+      listingError = errorMessage(e);
+      return { answered: false, discovered: [] as DiscoveredThread[] };
+    });
   const discovered = new Map(listing.map(d => [d.id, d]));
   const extracted = new Map<string, BackfillThread>();
+  const failures: BackfillFailure[] = [];
   const targets = listing.filter(d => !ctx.skip.has(d.id)).slice(0, ctx.maxThreads);
   const path = (id: string) => `/rest/app-chat/conversations/${encodeURIComponent(id)}`;
   const nodes = await fetchInBatches(
@@ -539,6 +724,9 @@ export async function backfillGrok(ctx: BackfillContext): Promise<BackfillResult
     targets.map(t => ({ key: t.id, url: `${path(t.id)}/response-node?includeThreads=true` })),
   );
   const loadable = targets.filter(t => nodes.get(t.id)?.text !== undefined);
+  for (const t of targets) {
+    if (nodes.get(t.id)?.text === undefined) failures.push(fetchFailure(t.id, nodes.get(t.id)));
+  }
   const responses = await fetchInBatches(
     ctx,
     'grok responses',
@@ -564,6 +752,10 @@ export async function backfillGrok(ctx: BackfillContext): Promise<BackfillResult
     const responsesBody = responses.get(target.id)?.text;
     const node = parseJson(nodeBody);
     const loaded = parseJson(responsesBody);
+    const responsesResult = responses.get(target.id);
+    if (responsesResult && responsesBody === undefined) {
+      failures.push(fetchFailure(target.id, responsesResult));
+    }
     if (!nodeBody || !responsesBody || node === undefined || loaded === undefined) continue;
     const { turns, model } = parseGrokConversation(loaded, node);
     const thread = finishThread(
@@ -586,9 +778,10 @@ export async function backfillGrok(ctx: BackfillContext): Promise<BackfillResult
     if (thread) extracted.set(target.id, thread);
   }
   if (listing.length === 0) {
-    await domFallback(ctx, discovered, extracted, id => `https://grok.com/chat/${id}`);
+    await domFallback(ctx, discovered, extracted, failures, id => `https://grok.com/chat/${id}`);
   }
-  return { discovered: [...discovered.values()], threads: [...extracted.values()] };
+  await settleListing(ctx, 'grok', listingState(discovered.size, answered, listingError));
+  return backfillResult(undefined, [...discovered.values()], [...extracted.values()], failures);
 }
 
 // ---------------------------------------------------------------------------
@@ -599,14 +792,35 @@ export async function backfillGrok(ctx: BackfillContext): Promise<BackfillResult
  * Gemini: list through the sidebar and `MaZiqc` (the adapter merges both),
  * read each conversation through `hNvQHb`, and fall back to the rendered page
  * when the RPC yields nothing. Other providers use the page path only.
+ *
+ * A listing that throws or returns nothing is settled by
+ * {@link settleListing}: a signed-out Gemini page has an empty sidebar and
+ * may even answer `MaZiqc` with no rows, so an empty listing is an empty
+ * account only after the login check confirms a signed-in page.
  */
 export async function backfillThroughPage(
   ctx: BackfillContext,
   provider: string,
 ): Promise<BackfillResult> {
+  // A holder rather than a `let`: TypeScript does not see assignments made
+  // inside the callback and would narrow a `let` to `undefined` here.
+  const listingFailure: { error?: string } = {};
   const listed = await ctx.adapter
     .listThreads(ctx.frame, { limit: ctx.maxThreads })
-    .catch(() => []);
+    .catch((e: unknown): ChatSummary[] => {
+      listingFailure.error = errorMessage(e);
+      return [];
+    });
+  if (listed.length === 0) {
+    await settleListing(
+      ctx,
+      provider,
+      listingFailure.error === undefined
+        ? { kind: 'empty' }
+        : { kind: 'failed', error: listingFailure.error },
+    );
+  }
+  const failures: BackfillFailure[] = [];
   const discovered: DiscoveredThread[] = listed.map(t => ({
     id: t.id,
     title: t.title,
@@ -690,12 +904,13 @@ export async function backfillThroughPage(
         turns,
       );
       if (thread) threads.push(thread);
-    } catch {
-      /* continue with the next conversation */
+    } catch (e) {
+      // Continue with the next conversation; the CLI reports the sweep as partial.
+      failures.push({ id: target.id, status: 0, error: errorMessage(e) });
     }
     if ((i + 1) % 10 === 0 || i + 1 === targets.length) {
       ctx.log?.(`[backfill] ${provider} conversations: ${i + 1}/${targets.length}`);
     }
   }
-  return { discovered, threads };
+  return backfillResult(undefined, discovered, threads, failures);
 }

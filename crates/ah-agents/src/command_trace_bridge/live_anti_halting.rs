@@ -612,6 +612,15 @@ enum LiveInput {
     /// The agent reported that a command it started keeps running after the
     /// tool call that started it returned.
     BackgroundLaunch(BackgroundLaunch),
+    /// An `ah agent pty-snapshot|send-keys|kill|list-background` in another
+    /// process asked the session's background manager to do something. The
+    /// answer goes back on the reply channel, which the endpoint's
+    /// connection thread is blocked on.
+    #[cfg(unix)]
+    Control(
+        ah_background_proc::ControlOp,
+        std::sync::mpsc::Sender<ah_background_proc::ControlAnswer>,
+    ),
     Shutdown(Option<oneshot::Sender<()>>),
 }
 
@@ -711,6 +720,13 @@ impl LiveAntiHaltingInput {
 pub struct LiveAntiHalting {
     input: LiveAntiHaltingInput,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// The session's background-process control endpoint
+    /// (`~/.agent-harbor/run/background/<session_id>.sock`), which the
+    /// `ah agent pty-snapshot|send-keys|kill|list-background` the
+    /// `[AH-ANTI-HALT]` block advertises connect to. Dropped with the
+    /// monitor, so a session that has ended leaves no socket behind.
+    #[cfg(unix)]
+    _control: Option<ah_background_proc::ControlEndpoint>,
 }
 
 impl LiveAntiHalting {
@@ -736,11 +752,15 @@ impl LiveAntiHalting {
             queued_output: Arc::clone(&queued_output),
             output_dropped: Arc::new(AtomicBool::new(false)),
         };
+        #[cfg(unix)]
+        let control = bind_control_endpoint(&setup.session_id, &input);
         let commands = LiveCommands::new(setup, queued_output);
         let task = tokio::spawn(commands.run(receiver));
         Some(Self {
             input,
             task: Some(task),
+            #[cfg(unix)]
+            _control: control,
         })
     }
 
@@ -782,6 +802,81 @@ impl Drop for LiveAntiHalting {
         }
     }
 }
+
+/// Bind the session's background-process control endpoint, so the commands
+/// the `[AH-ANTI-HALT]` block names work from any `ah` process of this user.
+///
+/// Best effort: a session with no endpoint still takes commands over and
+/// still terminates them, but the agent cannot drive them, so a failure is
+/// reported at `warn` rather than hidden. A session id that cannot name a
+/// socket (an empty one, one with a path separator) gets none, silently —
+/// such a recording has no stable identity to publish under anyway.
+#[cfg(unix)]
+fn bind_control_endpoint(
+    session_id: &str,
+    input: &LiveAntiHaltingInput,
+) -> Option<ah_background_proc::ControlEndpoint> {
+    let handler = Arc::new(ControlBridge {
+        input: input.clone(),
+    });
+    match ah_background_proc::ControlEndpoint::bind(session_id, handler) {
+        Ok(endpoint) => Some(endpoint),
+        Err(error) => {
+            warn!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id,
+                "the session's background-process control socket could not be bound \
+                 ({error}); a command taken over in this session can still be inspected in \
+                 its logs and is still terminated at session end, but `ah agent \
+                 pty-snapshot|send-keys|kill` will not reach it"
+            );
+            None
+        }
+    }
+}
+
+/// The control endpoint's handler: it hands each operation to the monitor
+/// task, which owns the [`BackgroundProcessManager`], and waits for the
+/// answer.
+///
+/// The endpoint serves each connection on a thread of its own, so blocking
+/// here blocks that one connection and nothing else. The wait is bounded, so
+/// a monitor task wedged in a diagnosis answers "the recorder did not
+/// answer" rather than leaving the agent's command hanging.
+#[cfg(unix)]
+struct ControlBridge {
+    input: LiveAntiHaltingInput,
+}
+
+#[cfg(unix)]
+impl ah_background_proc::BackgroundControl for ControlBridge {
+    fn answer(&self, op: ah_background_proc::ControlOp) -> ah_background_proc::ControlAnswer {
+        let (reply, answer) = std::sync::mpsc::channel();
+        if self.input.sender.send(LiveInput::Control(op, reply)).is_err() {
+            return ah_background_proc::ControlAnswer::Refused {
+                message: "this session's anti-halting monitor has stopped; its background \
+                          processes were terminated with it"
+                    .to_string(),
+            };
+        }
+        match answer.recv_timeout(CONTROL_ANSWER_TIMEOUT) {
+            Ok(answer) => answer,
+            Err(_) => ah_background_proc::ControlAnswer::Refused {
+                message: format!(
+                    "this session's anti-halting monitor did not answer within {}s",
+                    CONTROL_ANSWER_TIMEOUT.as_secs()
+                ),
+            },
+        }
+    }
+}
+
+/// How long the control endpoint waits for the monitor task to answer. Long
+/// enough for a sampling tick that is running a diagnosis, short enough that
+/// a wedged monitor does not hold the agent's command open.
+#[cfg(unix)]
+const CONTROL_ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Hands every concluded stall to the monitor task (which opens its
 /// incident), beside the ladder forwarder.
@@ -1093,6 +1188,25 @@ impl LiveCommands {
         let background = ah_background_proc::BackgroundProcessManager::new(
             config.interactive_background.to_manager_config(),
         );
+        // The session's crash-recovery lease exists from here on, before
+        // anything is taken over: a recorder killed with `SIGKILL` leaves a
+        // restarted Agent Harbor the session to look for, and every
+        // subsequent takeover adds its tree's identities to it
+        // (`specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees" item 3).
+        #[cfg(unix)]
+        let background = match ah_background_proc::LeaseJournal::open(&session_id) {
+            Some(lease) => background.with_lease(lease),
+            None => {
+                warn!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %session_id,
+                    "no crash-recovery lease for this session; a command it takes over \
+                     would outlive an Agent Harbor killed with SIGKILL"
+                );
+                background
+            }
+        };
         let process_timeouts = config.process_timeouts;
         Self {
             config,
@@ -1179,6 +1293,14 @@ impl LiveCommands {
                 bytes_written,
             } => self.file_written(command_id, &path, bytes_written),
             LiveInput::BackgroundLaunch(launch) => self.background_launched(launch),
+            #[cfg(unix)]
+            LiveInput::Control(op, reply) => {
+                let session_id = self.session_id.clone();
+                let answer = self.background.answer_control(&session_id, op);
+                // The caller may have given up (its deadline, a Ctrl-C);
+                // the work is done either way.
+                let _ = reply.send(answer);
+            }
             LiveInput::Shutdown(_) => {}
         }
         self.take_conclusions();
@@ -2086,6 +2208,11 @@ impl LiveCommands {
     /// half-detached; see [`CommandTakeover`] and `specs/Agent-Anti-Halting.md`.
     fn deliver_in_band(&mut self, conclusion: &StallConclusion, stalled: u64) {
         if self.try_take_over(conclusion, stalled) {
+            // The command is Agent Harbor's now, which is what lets the
+            // reminders that follow name the commands that drive it.
+            if let Some(command) = self.commands.get_mut(&stalled) {
+                command.monitor.record_taken_over();
+            }
             info!(
                 component = "ah-agents",
                 operation = "live_anti_halting",
@@ -2199,10 +2326,12 @@ impl LiveCommands {
         }
         match reserved {
             Some(prepared) => {
-                self.background.adopt_prepared(prepared, block.command);
+                // Adopted under the id the block just printed, so every
+                // `ah agent …` command the agent was told to run resolves it.
+                self.background.adopt_prepared_as(prepared, block.command, command_id);
                 true
             }
-            None => self.adopt_unreserved(pid, block.command),
+            None => self.adopt_unreserved(pid, command_id, block.command),
         }
     }
 
@@ -2221,7 +2350,7 @@ impl LiveCommands {
     /// (a contract breach). The command has left the agent, so it must not be
     /// left unowned: adopt it, and terminate it if even that fails.
     #[cfg(unix)]
-    fn adopt_unreserved(&mut self, pid: u32, name: String) -> bool {
+    fn adopt_unreserved(&mut self, pid: u32, command_id: &str, name: String) -> bool {
         warn!(
             component = "ah-agents",
             operation = "live_anti_halting",
@@ -2230,7 +2359,7 @@ impl LiveCommands {
             "the takeover transport released the agent's call without reserving ownership of \
              the command; adopting it late"
         );
-        match self.background.take_over(pid, name, None) {
+        match self.background.take_over_as(pid, name, command_id, None) {
             Ok(_) => true,
             Err(error) => {
                 warn!(
@@ -5253,6 +5382,8 @@ mod tests {
                 &mut slave_fd,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
+                // `&mut`: macOS declares the size `*mut`, Linux `*const`, and a
+                // `&mut` coerces to either.
                 &mut size,
             )
         };

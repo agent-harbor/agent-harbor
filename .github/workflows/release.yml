@@ -1565,6 +1565,13 @@ jobs:
         shell: bash
         run: dev-exec node --dns-result-order=ipv4first .yarn/releases/yarn-4.13.0.cjs install --immutable
 
+      # SDS2: `ah-local-db` links SQLCipher over a vendored OpenSSL on Windows,
+      # and OpenSSL's MSVC `Configure` refuses the MSYS perl Git puts on PATH.
+      # Install the pinned Strawberry Perl and export it as OPENSSL_SRC_PERL, or
+      # fail with the remedy before the build does.
+      - name: Install a native Windows perl for the vendored OpenSSL build
+        uses: ./.github/actions/setup-strawberry-perl
+
       - name: Verify MSVC and Windows SDK tools
         shell: bash
         run: |
@@ -1732,6 +1739,14 @@ jobs:
         timeout-minutes: 180
         shell: bash
         run: dev-exec node --dns-result-order=ipv4first .yarn/releases/yarn-4.13.0.cjs install --immutable
+
+      # SDS2: `ah-local-db` links SQLCipher over a vendored OpenSSL on Windows,
+      # and OpenSSL's MSVC `Configure` refuses the MSYS perl Git puts on PATH.
+      # Strawberry Perl publishes no arm64 build, so this installs the pinned x64
+      # one, which runs under Windows 11's x64 emulation; perl only runs
+      # OpenSSL's `Configure`, and the arm64 MSVC toolchain does the compiling.
+      - name: Install a native Windows perl for the vendored OpenSSL build
+        uses: ./.github/actions/setup-strawberry-perl
 
       - name: Verify MSVC and Windows SDK tools
         timeout-minutes: 120

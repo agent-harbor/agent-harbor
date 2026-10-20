@@ -173,10 +173,32 @@ pub async fn stash_buffer(
         ));
     }
 
+    // The stash lives under the task's workspace `.ah/`. A hosted task's
+    // workspace is on its executor, which stores it there.
+    if crate::hosted_workspace::served_by_executors(&state) {
+        let (task_id, workspace) = hosted_editor_workspace(&tenant_ctx, &state, &id).await?;
+        let basename = sanitize_stash_basename(&query.path);
+        workspace
+            .write(
+                &hosted_stash_path(&task_id, &basename, query.editor_pid),
+                &body,
+                false,
+                None,
+                ah_executor_control_proto::workspace::MAX_WORKSPACE_WRITE_BYTES,
+            )
+            .await?;
+        return Ok((
+            StatusCode::CREATED,
+            Json(EditorStashResponse {
+                task_id,
+                editor_pid: query.editor_pid,
+                basename,
+                size_bytes: body.len() as u64,
+                stored: true,
+            }),
+        ));
+    }
     let scope = resolve_editor_scope(&tenant_ctx, &state, &id).await?;
-    // The stash lives under the task's workspace on THIS server. A hosted
-    // task's workspace is a tenant-chosen path on its executor.
-    crate::hosted_placement::refuse_server_filesystem(&state.config, "The editor stash")?;
     let workspace = scope.workspace_path.as_ref().ok_or_else(|| {
         ServerError::BadRequest(format!(
             "task/session '{}' does not have a workspace path for editor stash storage",
@@ -247,20 +269,40 @@ pub async fn get_stash_buffer(
         ));
     }
 
-    let scope = resolve_editor_scope(&tenant_ctx, &state, &id).await?;
-    // The stash lives under the task's workspace on THIS server. A hosted
-    // task's workspace is a tenant-chosen path on its executor.
-    crate::hosted_placement::refuse_server_filesystem(&state.config, "The editor stash")?;
-    let workspace = scope.workspace_path.as_ref().ok_or_else(|| {
-        ServerError::BadRequest(format!(
-            "task/session '{}' does not have a workspace path for editor stash storage",
-            id
-        ))
-    })?;
-    let basename = sanitize_stash_basename(&query.path);
-    let parent = stash_directory(workspace, &scope.task_id, &basename, false)?;
-    let target = stash_file_path(&parent, query.editor_pid);
-    let bytes = read_stash_file(&target, &basename, query.editor_pid)?;
+    // The stash lives under the task's workspace `.ah/`, which for a hosted
+    // task is on its executor.
+    let (task_id, basename, bytes) = if crate::hosted_workspace::served_by_executors(&state) {
+        let (task_id, workspace) = hosted_editor_workspace(&tenant_ctx, &state, &id).await?;
+        let basename = sanitize_stash_basename(&query.path);
+        let bytes = workspace
+            .read(
+                ah_executor_control_proto::WorkspaceScope::TaskState,
+                &hosted_stash_path(&task_id, &basename, query.editor_pid),
+                ah_executor_control_proto::workspace::MAX_WORKSPACE_READ_BYTES,
+            )
+            .await?
+            .ok_or_else(|| {
+                ServerError::NotFound(format!(
+                    "editor stash '{}' for pid {} was not found",
+                    basename, query.editor_pid
+                ))
+            })?
+            .bytes;
+        (task_id, basename, bytes)
+    } else {
+        let scope = resolve_editor_scope(&tenant_ctx, &state, &id).await?;
+        let workspace = scope.workspace_path.as_ref().ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "task/session '{}' does not have a workspace path for editor stash storage",
+                id
+            ))
+        })?;
+        let basename = sanitize_stash_basename(&query.path);
+        let parent = stash_directory(workspace, &scope.task_id, &basename, false)?;
+        let target = stash_file_path(&parent, query.editor_pid);
+        let bytes = read_stash_file(&target, &basename, query.editor_pid)?;
+        (scope.task_id, basename, bytes)
+    };
     let total_size_bytes = bytes.len() as u64;
 
     raw_file_response(
@@ -269,11 +311,61 @@ pub async fn get_stash_buffer(
         "application/octet-stream",
         total_size_bytes,
         &[
-            ("x-ah-task-id", scope.task_id),
+            ("x-ah-task-id", task_id),
             ("x-ah-editor-pid", query.editor_pid.to_string()),
             ("x-ah-stash-basename", basename),
         ],
     )
+}
+
+/// The stash file of `editor_pid`, relative to the task's workspace: the
+/// path [`stash_directory`] and [`stash_file_path`] build locally.
+fn hosted_stash_path(task_id: &str, basename: &str, editor_pid: u32) -> String {
+    format!(
+        ".ah/stash/{}/{basename}/{editor_pid}.buf",
+        sanitize_stash_component(task_id)
+    )
+}
+
+/// The task the editor stash of `id` belongs to, and the workspace it lives
+/// in on that task's executor (a hosted deployment): `id` names a task, or a
+/// session whose workspace is used.
+async fn hosted_editor_workspace(
+    tenant_ctx: &TenantContext,
+    state: &AppState,
+    id: &str,
+) -> ServerResult<(String, crate::hosted_workspace::HostedWorkspace)> {
+    let task_store = TaskStore::for_database(state.db.as_ref(), tenant_ctx);
+    if let Some(task) = task_store.get(&TaskId::from_string(id)).await? {
+        let workspace =
+            crate::hosted_workspace::HostedWorkspace::for_task(state, tenant_ctx, &task).await?;
+        return Ok((id.to_string(), workspace));
+    }
+    let db_session = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx).get(id).await?;
+    let Some(record) = db_session else {
+        return Err(ServerError::NotFound(format!(
+            "task/session '{}' not found",
+            id
+        )));
+    };
+    let workspace_path = record
+        .workspace_path
+        .clone()
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "task/session '{}' does not have a workspace path for editor stash storage",
+                id
+            ))
+        })?;
+    let workspace = crate::hosted_workspace::HostedWorkspace::for_session(
+        state,
+        tenant_ctx,
+        id,
+        &workspace_path,
+    )
+    .await?;
+    Ok((record.task_id.unwrap_or_else(|| id.to_string()), workspace))
 }
 
 async fn resolve_editor_scope(

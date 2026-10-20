@@ -126,6 +126,9 @@ members = [
   "crates/ah-fleet-orchestrator",
   "crates/ah-fleetctl",
   "crates/ah-followerd",
+  # SDS2: hardened read-only opens of SQLite databases Agent Harbor did not
+  # create (browser cookie stores, third-party agent session stores).
+  "crates/ah-foreign-sqlite",
   "crates/ah-fs-snapshots",
   "crates/ah-fs-snapshots-daemon",
   "crates/ah-fs-snapshots-traits",
@@ -260,6 +263,8 @@ members = [
   "crates/ah-session-supervision",
   "crates/ah-snapshot-service",
   "crates/ah-source-snapshot",
+  # SDS2: plain SQLite vs SQLCipher insert/FTS5/open benchmark (`just bench-sqlite-engines`).
+  "crates/ah-sqlite-engine-bench",
   "crates/ah-ssh-bridge",
   # Agent stall detector for anti-halting system (thinking progress watchdog)
   "crates/ah-stall-detector",
@@ -483,6 +488,7 @@ ah-file-ref = { path = "./crates/ah-file-ref" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }
 ah-followerd = { path = "./crates/ah-followerd" }
+ah-foreign-sqlite = { path = "./crates/ah-foreign-sqlite" }
 ah-fs-snapshots = { path = "./crates/ah-fs-snapshots", default-features = false }
 ah-fs-snapshots-daemon = { path = "./crates/ah-fs-snapshots-daemon" }
 ah-fs-snapshots-traits = { path = "./crates/ah-fs-snapshots-traits" }

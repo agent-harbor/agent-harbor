@@ -12,8 +12,9 @@
 | Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                    |
 | Master key in the OS Keychain                                  | ✓      | OS store first, no fallback key (SDS1); see [Key storage](#key-storage)                                                                  |
 | `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                              |
+| Backfill sweep outcomes and stale-session report (§6.5)        | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                           |
 | Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state)) |
-| Page-level database encryption, lockable history key           | ☐      | [Planned Changes](#planned-changes)                                                                                                      |
+| Page-level database encryption, lockable history key           | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned      |
 | History sidebar filter language                                | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                 |
 
 ## Known Defects
@@ -635,6 +636,131 @@ the valid profiles have been swept and the report printed, the command exits
 non-zero, naming each skipped directory, as `ah credentials push` does for the
 profiles it cannot push.
 
+### 6.5 Sweep Outcomes and Stale Sessions
+
+Every `(provider, profile)` sweep of `ah chat-history backfill` ends with
+exactly one **outcome**. A sweep that could not read the account never ends
+as `ok` with zero conversations; an empty account and a signed-out page are
+different outcomes.
+
+| `outcome`           | Meaning                                                                                                                                                       |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ok`                | The listing answered and every listed conversation that was not skipped was read (zero is a valid count: a signed-in account with no conversations)           |
+| `not-authenticated` | The profile is not signed in to the provider. Carries `staleness` (below)                                                                                     |
+| `throttled`         | Some reads were refused by the provider's rate limiting (HTTP 429, or 403 after a 429 in the same sweep); `failedCount` counts the conversations not read     |
+| `partial`           | The listing answered, but `failedCount` listed conversations could not be read for another reason                                                             |
+| `error`             | The sweep failed for another reason (the automation host failed, the listing failed while the login check still saw a signed-in page, the store write failed) |
+| `no-cookies`        | Not attempted: in a multi-profile sweep the profile holds no cookies for the provider at all, so no browser is started                                        |
+
+**Login check after the listing.** The automation host checks the login
+before listing (`requireAuthenticated`), and checks it **again whenever the
+listing fails or comes back empty**: a provider can serve a usable but
+signed-out page (Gemini does), whose sidebar and listing are empty. When the
+re-check sees a signed-out page, the sweep is `not-authenticated`; when the
+listing failed and the page still looks signed in, it is `error`; only a
+listing that answered "no conversations" on a page the re-check confirms as
+signed in is `ok` with zero. A listing error is never turned into an empty
+list. Gemini's listing tells a `MaZiqc` request that answered with no rows
+apart from one that got no answer (no XSRF token, an HTTP error, no
+`wrb.fr` envelope for `MaZiqc`).
+
+Each provider's login check (`verifyLogin`) reports `authenticated` only on
+a signed-in page and `not_authenticated` on a signed-out one, checking
+signed-out markers (a sign-in link or button) before signed-in ones. For
+Gemini, `accounts.google.com` is signed out, any other Google host (for
+example a consent interstitial) is `unknown`, and a Gemini page is signed in
+only when it carries an account control whose `aria-label` names the account
+(`Google Account: <name>`, on any element) and no sign-in control.
+
+**Wire contract.** A sign-in failure reaches the CLI as the JSON-RPC error
+code `-32003` (`AuthenticationFailed`); the CLI decides the outcome from the
+code, not from the message text. A listing failure is `-32603` with the
+listing's error in the message. The `backfillThreads` result additionally
+carries `failures` (`[{ id, status, error? }]`), one entry per listed
+conversation the chunk could not read (`status` is the HTTP status, 0 when
+the request never completed), and `throttledCount`. Later chunks skip the
+conversations earlier chunks failed to read, so one sweep reads each
+conversation at most once; a conversation that fails in one chunk and is read
+in a later one is not counted as failed.
+
+**Report.** `--json` prints one object whose `sweeps` array has an entry per
+sweep, printed even when a single-profile sweep fails:
+
+```json
+{
+  "provider": "gemini",
+  "profileName": "dana.example@example.test",
+  "accountEmail": null,
+  "outcome": "not-authenticated",
+  "status": "not-authenticated",
+  "discoveredCount": 0,
+  "syncedCount": 0,
+  "skippedExistingCount": 0,
+  "failedCount": 0,
+  "throttledCount": 0,
+  "error": "Not authenticated with gemini …",
+  "errorCode": -32003,
+  "staleness": {
+    "state": "stale",
+    "profile": "dana.example@example.test",
+    "profileNewestSessionCookieAt": "2026-10-18T09:00:00Z",
+    "newerCopies": [
+      {
+        "copy": "source-browser",
+        "newestSessionCookieAt": "2026-10-19T08:10:00Z",
+        "refreshCommand": "ah browser-profiles import-cookies --profile dana.example@example.test --from \"Google Chrome:Default\""
+      }
+    ],
+    "notes": []
+  }
+}
+```
+
+`status` repeats `outcome` for readers of the earlier report. Text mode
+prints one line per sweep after the totals (`gemini/<profile>:
+not-authenticated (discovered=0 synced=0 failed=0) - session is stale for
+profile '<profile>': …; refresh with: …`). A
+single-profile, single-provider run exits non-zero after printing the report
+when its outcome is `not-authenticated` or `error`; a multi-profile sweep
+reports every outcome and fails only for skipped profile directories (§6.4).
+
+**Stale sessions.** A copied session goes stale when the browser it came from
+rotates its session cookies (Google rotates `__Secure-1PSIDTS` while the
+browser is in use), or when another device refreshed the profile and pushed
+it. For a `not-authenticated` sweep the CLI compares the managed profile's
+newest **session cookie** (the provider's sign-in cookies: ChatGPT's
+`__Secure-next-auth.session-token*`, Claude's `sessionKey`, Google's
+`SID`/`HSID`/`SSID`/`APISID`/`SAPISID`/`__Secure-1PSID`/`__Secure-3PSID`/`__Secure-1PSIDTS`/`__Secure-3PSIDTS`,
+Grok's and X's `sso`/`sso-rw`/`auth_token`) creation time with two other
+copies of the same session. A rotated cookie is set anew, so a newer creation
+time means a newer session.
+
+- **The vault's latest push.** The relay keeps object versions, not times, so
+  the CLI fetches the profile's `acct_…_browser-profile` object from the vault
+  relay (`--vault-server <NAME|URL>`, default: the server `ah credentials
+push` uses), opens it with the unlocked vault (non-interactively:
+  `AH_VAULT_PASSPHRASE`, the passphrase file or the OS keystore) and reads
+  its cookies' creation times. When the relay cannot be reached, the copy this
+  device last synced is used and a note says so. Refresh:
+  `ah credentials pull`.
+- **The source browser.** `ah browser-profiles import-cookies` records where
+  the cookies came from as `sourceBrowserProfile` in the profile's
+  `metadata.json` ([Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md)).
+  On the device that recorded it, the CLI reads the source browser's cookie
+  database read-only, without decrypting any value (creation times are not
+  encrypted). Refresh: `ah browser-profiles import-cookies --profile <name>
+--from "<browser>:<profile>"`. On another device, a note names the device
+  to refresh on (then `ah credentials push` there and `ah credentials pull`
+  here).
+
+`staleness.state` is `stale` when either copy holds a newer session cookie
+than the managed profile (each is listed in `newerCopies` with its refresh
+command), `current` when at least one copy was compared and neither is newer
+(the account itself is signed out and needs a new login), and `unknown` when
+neither could be compared. The check is best effort: an unreachable or locked
+vault, a missing provenance record or an unreadable cookie database adds a
+note (`notes`) and never fails the run.
+
 ---
 
 ## 7. REST API & WebUI Unified Session Sidebar + Conversation History View
@@ -690,7 +816,7 @@ profiles it cannot push.
 
 ## Planned Changes
 
-<!-- cspell:ignore sqlcipher -->
+<!-- cspell:ignore sqlcipher contentless unhex DBCONFIG cpan -->
 
 ### Why not encrypt the trigrams themselves
 
@@ -731,13 +857,287 @@ encryption that hides its structure. That means encrypting the database pages.
   test suite on all three platforms with the swapped engine before the switch
   is committed. If it fails, the fallback is SQLite3 Multiple Ciphers: MIT
   license, no OpenSSL, a SQLCipher-compatible scheme, linked through
-  `LIBSQLITE3_SYS_USE_PKG_CONFIG` or a patched `libsqlite3-sys`.
+  `LIBSQLITE3_SYS_USE_PKG_CONFIG` or a patched `libsqlite3-sys`. The spike's
+  results and the decision are in
+  [SDS2 spike results](#sds2-spike-results-sqlcipher-compatibility).
 - Under sqlx, `PRAGMA key` must be the first statement of every connection. For
   the runtime `AnyPool` that means the first statement in `after_connect`.
   Keys are passed raw (`x'…'`) to skip PBKDF2 on every open.
+  `crates/ah-local-db/src/sqlcipher.rs` holds the helpers:
+  `keyed_sqlite_connect_options` for SQLx pools built from
+  `SqliteConnectOptions` (the migration pool), and `key_connection` for the
+  `AnyPool` hook. `key_connection` fails closed: it refuses a connection whose
+  engine does not answer `PRAGMA cipher_version` (plain SQLite ignores
+  `PRAGMA key` and would write plaintext), and reads the schema so a wrong key
+  fails at connect time.
 - Migration: existing chat rows are decrypted with the current key hierarchy
   and copied into `history.sqlite`. The old tables are then dropped and
   `VACUUM`ed.
+
+#### SDS2 spike results (SQLCipher compatibility)
+
+Run on 2026-10-20. **Linux: verified** with `just test-sqlcipher-compat`
+(10 of 10 tests passed). **macOS and Windows: pending.** They run through
+the macOS and Windows CI jobs of a pull request against `dev`
+(`just test-sqlcipher-compat`, wired into `ci.yml`). Windows CI installs its
+native perl with a pinned action (see "Build consequences" below).
+
+**Decision: SQLCipher**, as specified above. It is final for Linux. It becomes
+final for macOS and Windows when their CI runs pass `just test-sqlcipher-compat`
+and build the workspace. The fallback to SQLite3 Multiple Ciphers applies to a
+platform where either fails for a reason other than runner provisioning, or
+where its crypto provider cannot be built (CommonCrypto on macOS, the vendored
+OpenSSL on Windows).
+
+What is linked: `libsqlite3-sys` 0.28 (the version the workspace's sqlx 0.8.0
+and rusqlite 0.31 pin) bundles SQLCipher **4.5.3 community** on SQLite
+**3.39.4**. The features are declared in `crates/ah-local-db/Cargo.toml` as
+target-specific dependencies, so every build that includes `ah-local-db` links
+SQLCipher. A `cargo -p` build of a crate that does not depend on `ah-local-db`
+still links the plain bundled SQLite 3.45.0. That is safe, because only
+`ah-local-db` opens keyed databases, and `key_connection` refuses a plain
+engine.
+
+What was proven on Linux (`crates/ah-local-db/tests/sqlcipher_compat.rs`, no
+mocks, real files):
+
+- FTS5 with `unicode61` (word) and `trigram` (substring, also through `LIKE`)
+  works on a keyed WAL database. `bm25()` honours per-column weights: swapping
+  the title and body weights swaps the order of a title hit and a body hit.
+- No plaintext on disk. A unique sentinel phrase and its indexed word appear in
+  none of the main, `-wal` and `-shm` files. The files are scanned three
+  times: while the pages are only in the WAL (auto-checkpoint off), after a
+  checkpoint, and after close. The main file has no plaintext `SQLite format 3`
+  header. The same scenario on an unkeyed database finds the sentinel in the
+  WAL and the main file (the negative control). Removing the key from
+  `keyed_sqlite_connect_options` makes the test fail (falsifying mutation,
+  2026-10-20).
+- `PRAGMA key` first in the migration pool: the full daemon migration set (31
+  migrations) applies through a keyed `SqlitePool` with the production
+  migration pragmas. The file then holds no readable schema text, and every
+  migration is recorded in the ledger. SQLx sends a `key` pragma before every
+  other pragma it is configured with.
+- `PRAGMA key` in the runtime `AnyPool`: keying in `after_connect`, followed by
+  the runtime pragmas, works on every physical connection of the pool. The
+  only statement SQLx runs before the hook is `PRAGMA foreign_keys = ON`, which
+  does not read the file. The same pool without the hook gets "file is not a
+  database".
+- Unkeyed connections are plain SQLite: a Chromium-style cookie database
+  written and reopened read-only through rusqlite keeps its plaintext header
+  and rows, and an unkeyed SQLx pool reads it. The 10 SQLite-using crates
+  (`ah-local-db`, `ah-db-migrations`, `ah-browser-detect`,
+  `agent-browser-profiles-utils`, `ah-domain-types`,
+  `browser-credentials-migration`, `ah-semantic-index`,
+  `ah-scheduled-tasks-runtime`, `ah-execution-profiles`,
+  `ah-notification-routing`) fail exactly the tests they fail on plain SQLite.
+  All but two of those tests need the ephemeral Postgres that this run had
+  no access to. The two others are `ah-notification-routing` tests that fail
+  the same way on plain SQLite at `origin/agents`, so they predate SDS2.
+  The complete workspace compiles with the engine.
+- A wrong key, or no key, fails with "file is not a database". Keying a
+  plaintext database also fails that way. A plaintext database therefore has
+  to be converted, and `sqlcipher_export` into an attached keyed database does
+  it. That is the SDS3 path for `daemon.sqlite`.
+- Opening with a passphrase costs about 100 ms (PBKDF2, 256,000 iterations).
+  Opening with a raw key costs 0.17 ms, which confirms the raw-key decision.
+
+Benchmark (`just bench-sqlite-engines`, `crates/ah-sqlite-engine-bench`;
+Linux x86-64, 32 cores, release build). The corpus is 10,000
+conversations of 6 turns (60,000 turns of 30–80 generated words), stored
+in the SDS3 layout: a `turns` table with two external-content FTS5 indexes.
+Inserts run in transactions of 100 conversations, WAL, `synchronous = FULL`.
+Each query type runs 200 times with `LIMIT 20`, ranked by `bm25(10, 1)`.
+Open is open + key + schema read, the median of 50 opens.
+
+| Engine                   | Mode    | Insert 10k (s) | Word query p50 / p95 (ms) | Substring query p50 / p95 (ms) | Open p50 (ms) | File (MiB) |
+| ------------------------ | ------- | -------------- | ------------------------- | ------------------------------ | ------------- | ---------- |
+| SQLite 3.45.0 (current)  | unkeyed | 9.11           | 0.96 / 3.04               | 7.10 / 20.00                   | 0.12          | 156.6      |
+| SQLCipher 4.5.3 (3.39.4) | unkeyed | 9.39           | 1.07 / 3.05               | 7.40 / 21.11                   | 0.10          | 155.6      |
+| SQLCipher 4.5.3 (3.39.4) | keyed   | 13.66          | 2.05 / 3.49               | 14.24 / 28.81                  | 0.17          | 171.3      |
+
+The engine downgrade costs nothing measurable. Encryption costs about 50% on
+inserts (1.4 ms per conversation), roughly doubles median query latency (still
+2 ms for words and 14 ms for substrings over 60,000 turns), and adds 9% to the
+file size: each 4 KiB page reserves 80 bytes for its IV and HMAC-SHA512, and
+the extra page splits that causes. Every figure is well inside interactive
+budgets. The page cache size (`PRAGMA cache_size`) is the first tuning knob
+for SDS3, because the query overhead is decryption on cache misses.
+
+Constraints this places on SDS3 and later work:
+
+- SQL must stay within SQLite **3.39.4** while the workspace is on
+  `libsqlite3-sys` 0.28. That rules out FTS5 `contentless_delete` (3.43),
+  `trigram` `remove_diacritics` (3.45), `jsonb` (3.45), `concat`/`string_agg`
+  (3.44) and `unhex` (3.41). FTS indexes are therefore external-content tables
+  over the turns table, kept in step with explicit inserts and `'delete'`
+  commands. Moving to a newer SQLCipher needs a newer `libsqlite3-sys`, which
+  is blocked by the same `rookie`/sqlx 0.8.0 pin described in the workspace
+  `Cargo.toml`.
+- **Security fixes are lost with the downgrade, and the cookie importer is
+  the exposed path.** Feature unification gives every binary that links
+  `ah-local-db` (the CLI and the daemon among them) SQLite 3.39.4 (September 2022) instead of 3.45.0 (January 2024). Both are well behind current SQLite.
+  Evaluated against the [SQLite CVE list](https://www.sqlite.org/cves.html)
+  (re-check it when this is revisited):
+  - The engine CVEs fixed in that window need either attacker-controlled SQL
+    or an extension that is not compiled in. CVE-2025-7458 (3.39.2–3.41.1,
+    `ORDER BY` integer overflow) affects 3.39.4 and not 3.45.0.
+    CVE-2025-6965 (before 3.50.2) affects both. CVE-2025-29087 (`concat_ws`,
+    3.44–3.49.0) affects only 3.45.0. CVE-2023-7104 is in the session
+    extension, which `rusqlite`'s `bundled-full` does not enable.
+    CVE-2022-46908 is in the CLI shell. Agent Harbor runs only fixed SQL
+    with bound parameters, so none of these is reachable today. A future
+    query that splices user text into SQL would make them reachable.
+  - The real exposure is a **malformed foreign database file**. The cookie
+    readers (`agent-browser-profiles-utils` `cookie_check`,
+    `browser-credentials-migration`, `ah-browser-detect`, and `rookie`) open
+    browser databases that same-user malware can write, and that attacker is
+    in scope (§2.1). SQLite fixes defects in parsing corrupt b-trees and
+    records in nearly every release, mostly without CVEs. The downgrade
+    gives up about 16 months of those fixes. The SQLite
+    [security guidance](https://www.sqlite.org/security.html) for untrusted
+    database files therefore applies to every such open, whatever the engine
+    version: read-only, `PRAGMA trusted_schema = OFF`,
+    `PRAGMA cell_size_check = ON`, `SQLITE_DBCONFIG_DEFENSIVE`, and ideally
+    `PRAGMA quick_check` before any query.
+  - Decision: the downgrade is accepted for SDS2 and SDS3, on two
+    conditions. First, the foreign-database opens adopt the hardening above
+    before SDS3 lands. Second, no foreign database is opened in a process
+    that holds the unlocked history key, so a memory-corruption bug in the
+    importer cannot reach the key. Moving to SQLCipher 4.6 or later
+    (SQLite 3.46+) is tracked as follow-up work. It is unblocked by the same
+    `libsqlite3-sys` bump as the previous item.
+  - First condition, implemented 2026-10-20 (verified on Linux). Every
+    read of a foreign database goes through `open_foreign_sqlite` in
+    `crates/ah-foreign-sqlite`. The function opens the file read-only, or
+    with `immutable=1` when the caller asks for it. It sets
+    `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
+    `cell_size_check = ON` and `mmap_size = 0`, and disables `ATTACH`
+    (`SQLITE_LIMIT_ATTACHED = 0`). It reads every setting back and runs
+    `PRAGMA quick_check` before it returns the connection. The crate is
+    separate from `ah-local-db`, so the cookie readers do not pull in SQLx,
+    the vault or the key store. These opens use it:
+    - browser cookie stores: `cookie_check`, the `ah-browser-detect` Linux
+      classifier, the Chromium and Firefox readers of
+      `browser-credentials-migration`, and the importer's source-store
+      validation in `ah-cli`;
+    - third-party agent stores: Cursor's `state.vscdb`, agy's conversation
+      database, the OpenCode and Goose session readers and watchers, the
+      recorder's session discovery, and the source stores of resumed
+      sessions;
+    - third-party documentation: the SQLite index of a downloaded Dash or
+      Zeal docset, read by `ah-semantic-index`.
+
+    Pollers reopen a store every 50 ms, so the session watchers and the
+    recorder's discovery skip the whole-file scan
+    (`IntegrityScan::PerPageChecksOnly`). `cell_size_check` still checks
+    each page as it is read, and every other setting applies. `rookie`
+    opens its file itself (`mode=ro&immutable=1`, no other setting). The
+    importer therefore hands it only a `PrivateSnapshot`: a copy of the
+    store in a fresh 0700 directory. Before rookie reads the copy, the copy
+    passes the hardened open and `quick_check`, and its `cookies` table
+    must be a plain table, not a view or a virtual table, that can be read
+    under `trusted_schema = OFF`. A
+    writer of the original cannot swap the file between that check and
+    rookie's read. Rookie's own connection is still unhardened. Same-user
+    malware could rewrite the private copy in that window, but it would
+    have to win a race against a randomly named directory. Routing rookie's
+    Chromium decryption through the crate's own reader would remove this
+    gap. That is follow-up work.
+
+    Not hardened yet: the opens that write into a third-party agent's live
+    store to resume a session. These are the Goose and OpenCode session
+    writers, the import of a carried Goose session, and the Cursor
+    credential copy. Their open cannot be read-only. They need the same
+    settings on a read-write connection, with `quick_check` before the
+    first write. This remains open, and it is listed in the SDS2 next
+    steps. The tests are in
+    `crates/ah-foreign-sqlite/tests/hardened_open.rs`. A valid fixture
+    opens with every setting in effect. The connection can write no row,
+    no schema and no attached file. A planted view that calls
+    `sqlcipher_export()` is refused, while an unhardened control runs it. A
+    file with one corrupt page fails `quick_check`, and a polling open
+    turns the same page into a query error. A non-database file is
+    rejected. A view or a virtual table that poses as the `cookies` table
+    cannot be snapshotted. The browser cookie sites, the rookie snapshot
+    gate, Cursor, the OpenCode session selection and the docset import
+    also have regression tests in which a non-database store is refused.
+    The OpenCode polling read has one in which a planted `session` view
+    that calls `sqlcipher_export()` is refused, with an unhardened control.
+    The Goose watcher, the recorder's
+    discovery, agy and the resumed-session sources are covered only by
+    their existing tests on valid stores.
+
+  - Second condition, enforced by a tripwire (verified on Linux). The
+    rule is a property of a process, so `ah_foreign_sqlite::isolation`
+    keeps two process-global flags that are never reset.
+    `keyed_sqlite_connect_options` and `key_connection` declare the process
+    the holder of the history key. Every later foreign open in that process
+    fails with `KeyHolderProcess`. A process that has already opened a
+    foreign database cannot key a history connection: both helpers refuse
+    before the key reaches SQLite. Today no production process keys a
+    history connection, so the condition holds trivially.
+
+    The tripwire turns a violation into an error. It does not isolate the
+    processes. SDS3 must host the history store in a process that runs none
+    of the foreign readers above. Those readers run in the `ah` CLI, in the
+    recorder (`ah agent record` and `ah session-file`) and in the in-VM
+    local services. If the history store's process also discovers or
+    ingests agent sessions, those reads move to a child process. SDS3 must
+    also call `declare_history_key_holder` when it unwraps the key, not
+    only when it keys a connection. Two later milestones would put a foreign
+    read next to the key if they ran in the history store's process. SDS11
+    backfills from browser profiles, and SDS12 reads coding sessions from
+    agent stores. Their foreign reads run in a child process, or in a
+    process that writes only to the SDS4 sealed spool, which needs the
+    recipient's public key and not the history key.
+
+- Keyed SQLx options must disable statement logging. SQLx logs the text of
+  every statement (target `sqlx::query`), and the `PRAGMA key` text contains
+  the key. `keyed_sqlite_connect_options` turns logging off, and so does
+  `keyed_any_connect_options` for an `AnyPool` that keys in `after_connect`.
+  An `AnyPool` that uses `key_connection` must be built from
+  `keyed_any_connect_options`, because `key_connection` cannot see the
+  logging settings of the connection it is handed.
+  `test_sqlcipher_key_never_reaches_statement_logs` captures every tracing
+  event of both pool shapes and finds no key. Its control pool does log
+  statements, and there the key shows up. Removing
+  `disable_statement_logging()` from either helper makes the test fail
+  (falsifying mutations, 2026-10-20).
+- Build consequences. On Linux and Windows the build compiles OpenSSL from
+  source (`openssl-src`), so it needs perl. The Nix dev shell has it. The Nix
+  package builds get it through `nix/workspace-rust-platform.nix`. Windows
+  needs a native Windows perl (Strawberry Perl), because OpenSSL's MSVC
+  `Configure` refuses the MSYS perl that Git for Windows provides. In CI,
+  the composite action `.github/actions/setup-strawberry-perl` installs a
+  pinned Strawberry Perl portable zip and checks its SHA-256. It exports
+  `OPENSSL_SRC_PERL`, and `scripts/select-native-windows-perl-ci.ps1` then
+  verifies that perl is native. The runner images carry no perl. Every
+  Windows job that compiles `ah-local-db` runs the action:
+  `build-electron-windows`, `test-rust-windows`, and release
+  `build-windows-x64` and `build-windows-arm64`. Strawberry publishes no arm64
+  build, so arm64 runs the x64 perl under Windows 11's x64 emulation. That
+  works because perl only runs OpenSSL's `Configure`; the arm64 MSVC
+  toolchain does the compiling. The same requirement applies to **Windows
+  developers**. Every Cargo build of the workspace on Windows (`just`
+  recipes, `cargo build`, `cargo test`) fails without a native perl, and the
+  Reprobuild dev environment (`repro.nim`) does not provision one yet. Until
+  it does, a Windows developer installs Strawberry Perl and sets
+  `OPENSSL_SRC_PERL` to its `perl.exe` (or puts it ahead of Git's perl on
+  `PATH`). **The long-term fix is in Reprobuild's stdlib `perl` package**
+  (`repro_dsl_stdlib/packages/perl.nim`). Its only `tarball` realization is
+  the cpan source tree, whose executable is `Configure`, so this repository's
+  `defaultToolProvisioning "tarball"` cannot get a perl from it. A Windows
+  download realization of the Strawberry portable zip there would let
+  `repro.nim` declare `perl` for CI and developers alike and retire the
+  action. That defect is recorded in `reprobuild-specs/issues/`
+  (`2026-10-20-stdlib-perl-tarball-realization-is-a-source-tree-not-a-perl.md`).
+  Enabling
+  `openssl-sys/vendored` also moves the Linux `native-tls` users (the
+  `fastembed` model download) onto the same static OpenSSL. On macOS, setting
+  `OPENSSL_DIR` (or both `OPENSSL_LIB_DIR` and `OPENSSL_INCLUDE_DIR`) at build
+  time silently replaces CommonCrypto with a dynamically linked OpenSSL. The
+  provider assertion in `test_sqlcipher_engine_reports_platform_crypto_provider`
+  catches that.
 
 ### ☐ Encrypting `daemon.sqlite` (SDS3)
 

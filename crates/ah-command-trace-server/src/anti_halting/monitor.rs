@@ -251,6 +251,13 @@ struct MonitoredProcess {
 
     /// The diagnosis running for this command, if any.
     diagnosis: Option<InFlightDiagnosis>,
+
+    /// The `auto_background` takeover detached this command from the agent
+    /// and the session's background manager owns its tree
+    /// ([`AntiHaltingMonitor::record_taken_over`]). Carried on every
+    /// reminder, which is what decides whether the reminder may name the
+    /// commands that drive a background process.
+    taken_over: bool,
 }
 
 impl MonitoredProcess {
@@ -274,6 +281,7 @@ impl MonitoredProcess {
             output_counter: Arc::new(AtomicU64::new(0)),
             output_tail: VecDeque::with_capacity(OUTPUT_TAIL_BYTES),
             diagnosis: None,
+            taken_over: false,
         }
     }
 
@@ -510,6 +518,27 @@ impl AntiHaltingMonitor {
     #[must_use]
     pub fn active_command_id(&self) -> Option<&str> {
         self.active_process.as_ref().map(|p| p.command_id.as_str())
+    }
+
+    /// Record that the monitored command was **taken over**: the
+    /// `auto_background` transport detached it from the agent's tool call and
+    /// the session's background manager owns its tree.
+    ///
+    /// The owner of the takeover calls this on success (`ah_agents`'
+    /// `LiveCommands::deliver_in_band`), and it is what lets the reminders
+    /// that follow name the commands that drive a background process. A
+    /// command that merely resolved to `auto_background` and was never
+    /// detached — no transport, a manager that refused, a takeover that
+    /// failed — is still the agent's, and its reminders say nothing about a
+    /// process nothing owns.
+    ///
+    /// Returns whether a command was being monitored to record it against.
+    pub fn record_taken_over(&mut self) -> bool {
+        let Some(process) = self.active_process.as_mut() else {
+            return false;
+        };
+        process.taken_over = true;
+        true
     }
 
     /// Starts monitoring a command execution.
@@ -1106,10 +1135,13 @@ impl AntiHaltingMonitor {
             return Err(MonitorError::NotConcluded);
         };
         let subject = conclusion.subject.clone();
+        let stalled_for = conclusion.stalled_for;
+        // Whether the command is one Agent Harbor owns, which decides
+        // whether this reminder may name the commands that drive a background
+        // process or only its evidence bundle.
+        let background_managed = process.taken_over;
         let concluded_at = *process.concluded_at.get_or_insert(now);
-        let running_for = conclusion
-            .stalled_for
-            .saturating_add(now.saturating_duration_since(concluded_at));
+        let running_for = stalled_for.saturating_add(now.saturating_duration_since(concluded_at));
 
         redact_evidence_bundle_with(&mut bundle, &redaction);
         let bundle_path = persist_evidence(&evidence_dir, store_artifacts, &bundle, &subject);
@@ -1125,6 +1157,7 @@ impl AntiHaltingMonitor {
                 running_for,
                 StallDelivery::Monitor,
             ),
+            background_managed,
             reminder: number,
             next_in,
         };

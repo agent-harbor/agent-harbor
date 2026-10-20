@@ -279,6 +279,7 @@ pub fn settings(max_message_bytes: usize) -> InboundEmailSettings {
         address_template: Some(AddressTemplate::for_mail_domain(MAIL_DOMAIN).expect("template")),
         adapter_requests_per_minute:
             ah_config_types::inbound_email::DEFAULT_ADAPTER_REQUESTS_PER_MINUTE,
+        ..InboundEmailSettings::default()
     }
 }
 

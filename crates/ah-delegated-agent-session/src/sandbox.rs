@@ -1291,64 +1291,7 @@ mod linux_native_tests {
     /// no name resolves.  Teardown retires the handle (idempotently) and
     /// leaves no process, mount or stray file behind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    /// Whether this host lets the sandbox RUN a command, not merely be
-    /// provisioned. `provision` only records a handle; the private mount tree
-    /// is built on first `run`, and that is where a host without the needed
-    /// privilege fails:
-    ///
-    /// ```text
-    /// Failed to establish the sandbox's private mount tree:
-    /// Failed to mount /proc: EPERM: Operation not permitted
-    /// ```
-    ///
-    /// The dedicated `Sandbox isolation` job asks for
-    /// `[self-hosted, linux, x64, ephemeral]` -- a fresh guest, for cgroup
-    /// delegation -- while the unit shard runs on a persistent runner that
-    /// need not have any of it. So probe with the real provisioner and let
-    /// the caller record a tracked skip, the way `agent_launch_developer_
-    /// caches`, `wa5_confined_fetch_e2e`, `wa2_materializer_e2e` and
-    /// `workspace_feed_commits` already skip when `ah sandbox` cannot start.
-    async fn sandbox_run_available() -> Result<(), String> {
-        let tmp = match tempfile::tempdir() {
-            Ok(dir) => dir,
-            Err(error) => return Err(format!("no temporary workspace: {error}")),
-        };
-        let ws = match std::fs::canonicalize(tmp.path()) {
-            Ok(path) => path,
-            Err(error) => return Err(format!("workspace is not canonical: {error}")),
-        };
-        let provisioner = LinuxSandboxProvisioner::new();
-        let handle = match provisioner.provision(DEFAULT_TIGHT_PROFILE, &ws).await {
-            Ok(handle) => handle,
-            Err(error) => return Err(format!("provision: {error}")),
-        };
-        let probe = provisioner.run(&handle, &sh("true"), Some(Duration::from_secs(30))).await;
-        let _ = provisioner.teardown(&handle).await;
-        match probe {
-            Ok(output) if output.success() => Ok(()),
-            Ok(output) => Err(output
-                .stderr_lossy()
-                .lines()
-                .last()
-                .unwrap_or("the sandbox could not run a command")
-                .to_string()),
-            Err(error) => Err(format!("run: {error}")),
-        }
-    }
-
     async fn native_default_tight_session_runs_isolated_and_tears_down_cleanly() {
-        // This host may not be able to give the sandbox its own mount tree;
-        // see `sandbox_run_available`.
-        if let Err(reason) = sandbox_run_available().await {
-            ci_skip_tracker::skip_void!(
-                format!(
-                    "the sandbox cannot run a command on this host ({reason}). Needs a Linux \
-                     host that permits a private mount tree, as the ephemeral `Sandbox \
-                     isolation` runner does."
-                )
-                .as_str()
-            );
-        }
         let mut log =
             TestLog::new("native_default_tight_session_runs_isolated_and_tears_down_cleanly");
         let mounts_before = own_mount_table();
@@ -1454,18 +1397,6 @@ mod linux_native_tests {
     /// hosts-only allowlist; `example.com` does not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_mastodon_egress_session_resolves_only_mastodon_social() {
-        // This host may not be able to give the sandbox its own mount tree;
-        // see `sandbox_run_available`.
-        if let Err(reason) = sandbox_run_available().await {
-            ci_skip_tracker::skip_void!(
-                format!(
-                    "the sandbox cannot run a command on this host ({reason}). Needs a Linux \
-                     host that permits a private mount tree, as the ephemeral `Sandbox \
-                     isolation` runner does."
-                )
-                .as_str()
-            );
-        }
         let mut log = TestLog::new("native_mastodon_egress_session_resolves_only_mastodon_social");
         let tmp = tempfile::TempDir::new().expect("workspace");
         let ws = workspace_of(&tmp);
@@ -1538,18 +1469,6 @@ mod linux_native_tests {
     /// its sandbox would leave the sleeping processes unsignalled.
     #[tokio::test(flavor = "current_thread")]
     async fn native_teardown_kills_running_commands() {
-        // This host may not be able to give the sandbox its own mount tree;
-        // see `sandbox_run_available`.
-        if let Err(reason) = sandbox_run_available().await {
-            ci_skip_tracker::skip_void!(
-                format!(
-                    "the sandbox cannot run a command on this host ({reason}). Needs a Linux \
-                     host that permits a private mount tree, as the ephemeral `Sandbox \
-                     isolation` runner does."
-                )
-                .as_str()
-            );
-        }
         let mut log = TestLog::new("native_teardown_kills_running_commands");
         let tmp = tempfile::TempDir::new().expect("workspace");
         let ws = workspace_of(&tmp);
@@ -1607,18 +1526,6 @@ mod linux_native_tests {
     /// out (an output, not an error); its processes are gone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_run_timeout_kills_the_sandbox() {
-        // This host may not be able to give the sandbox its own mount tree;
-        // see `sandbox_run_available`.
-        if let Err(reason) = sandbox_run_available().await {
-            ci_skip_tracker::skip_void!(
-                format!(
-                    "the sandbox cannot run a command on this host ({reason}). Needs a Linux \
-                     host that permits a private mount tree, as the ephemeral `Sandbox \
-                     isolation` runner does."
-                )
-                .as_str()
-            );
-        }
         let mut log = TestLog::new("native_run_timeout_kills_the_sandbox");
         let tmp = tempfile::TempDir::new().expect("workspace");
         let token = unique_token();
@@ -1730,18 +1637,6 @@ mod linux_native_tests {
     /// again is left to its session row.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_persisted_handle_is_adopted_after_restart_with_an_identical_boundary() {
-        // This host may not be able to give the sandbox its own mount tree;
-        // see `sandbox_run_available`.
-        if let Err(reason) = sandbox_run_available().await {
-            ci_skip_tracker::skip_void!(
-                format!(
-                    "the sandbox cannot run a command on this host ({reason}). Needs a Linux \
-                     host that permits a private mount tree, as the ephemeral `Sandbox \
-                     isolation` runner does."
-                )
-                .as_str()
-            );
-        }
         let mut log = TestLog::new(
             "native_persisted_handle_is_adopted_after_restart_with_an_identical_boundary",
         );
@@ -2155,18 +2050,6 @@ mod linux_native_tests {
     /// path named and the writes landed in the swap target.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_workspace_swapped_after_provisioning_is_never_written() {
-        // This host may not be able to give the sandbox its own mount tree;
-        // see `sandbox_run_available`.
-        if let Err(reason) = sandbox_run_available().await {
-            ci_skip_tracker::skip_void!(
-                format!(
-                    "the sandbox cannot run a command on this host ({reason}). Needs a Linux \
-                     host that permits a private mount tree, as the ephemeral `Sandbox \
-                     isolation` runner does."
-                )
-                .as_str()
-            );
-        }
         let mut log = TestLog::new("native_workspace_swapped_after_provisioning_is_never_written");
         let root = tempfile::TempDir::new().expect("workspace root");
         let root_path = std::fs::canonicalize(root.path()).expect("canonical root");
@@ -2258,18 +2141,6 @@ mod linux_native_tests {
     /// leave the sleeping processes unsignalled.
     #[tokio::test(flavor = "current_thread")]
     async fn native_concurrent_teardowns_each_wait_for_the_kills() {
-        // This host may not be able to give the sandbox its own mount tree;
-        // see `sandbox_run_available`.
-        if let Err(reason) = sandbox_run_available().await {
-            ci_skip_tracker::skip_void!(
-                format!(
-                    "the sandbox cannot run a command on this host ({reason}). Needs a Linux \
-                     host that permits a private mount tree, as the ephemeral `Sandbox \
-                     isolation` runner does."
-                )
-                .as_str()
-            );
-        }
         let mut log = TestLog::new("native_concurrent_teardowns_each_wait_for_the_kills");
         let tmp = tempfile::TempDir::new().expect("workspace");
         let token = unique_token();

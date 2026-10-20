@@ -76,6 +76,44 @@ pub use types::{
     SyscallInfo, ThreadInfo,
 };
 
+/// The value `pid`'s **initial** environment (the one `execve` gave it) gives
+/// `key`, or `None` when it carries no such variable.
+///
+/// This is the OS-level process association the crash-recovery sweep is built
+/// on (`specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees" item 3):
+/// a descendant that double-forked and was reparented to `launchd` / `init`
+/// has lost every link back to the session that started it except this one,
+/// and it cannot shed the tag, because the kernel keeps the environment the
+/// process was executed with whatever the process does to its own copy.
+///
+/// `KERN_PROCARGS2` on macOS, `/proc/<pid>/environ` on Linux. Both serve only
+/// a reader privileged for the target (same uid on macOS; `ptrace` access on
+/// Linux), so another user's process is a [`InspectError::PermissionDenied`],
+/// never data. Only `key`'s value is returned, and no implementation logs any
+/// part of the block: a process's environment routinely carries credentials.
+///
+/// # Errors
+///
+/// [`InspectError::ProcessNotFound`] when the process is gone,
+/// [`InspectError::PermissionDenied`] when its environment may not be read,
+/// and [`InspectError::UnsupportedPlatform`] where there is no such
+/// interface.
+pub fn process_env_var(pid: u32, key: &str) -> Result<Option<String>, InspectError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::libproc::process_env_var(pid, key)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::procfs::environ::process_env_var(pid, key)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pid, key);
+        Err(InspectError::UnsupportedPlatform)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

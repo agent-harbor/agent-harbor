@@ -386,6 +386,20 @@ fails closed, with a diagnostic naming the user and the path. The full
 rules, the `agent-session-user` key and its scoping are in
 [Configuration.md §Agent session identity](Configuration.md#agent-session-identity).
 
+`agent-session-user` is settable from a repository's own
+`.agents/config.toml`, so no value of it may make the daemon's account, or one
+equivalent to it, the session identity: an agent running as the daemon (or as
+an account that can read its secrets) can read the SVID private key by absolute
+path from any workspace, whatever §6.9's root policy refuses. A configured
+account is therefore refused, before an agent or a hosted workspace operation
+runs, when it is the daemon's own account (by uid on Unix, by SID on Windows),
+the superuser or a machine service account or group (the deny-list), or an
+account that can read an enrollment's identity key or bootstrap handoff or the
+enrollment registry, or connect to the control socket (asked of the operating
+system: mode bits on Unix, an impersonated open on Windows;
+`session_identity::refuse_daemon_equivalent_account`). The refusal is
+`session_identity_refused`, terminal at the gateway.
+
 ### 2.4 Automatic enrollment — the default path for a user's own machine
 
 §2.3 describes how an **operator** enrolls a host they administer. That is the
@@ -2009,6 +2023,195 @@ fleet.
    tags them.
 
 ---
+
+### 6.9 Hosted workspace operations
+
+In a hosted deployment a session's workspace, and a task's `.ah/` state, are
+files on the organization's executor; the server never reads or writes its
+own disk for a tenant
+([Hosted-Tenant-Isolation.md §The server's own filesystem](Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+Every REST route that touches a hosted workspace sends one pull-RPC verb to
+the executor that holds it, through the durable command queue:
+
+```text
+PullRpcRequest::Workspace { session_id, root, op: WorkspaceOp }
+  -> PullRpcResponse::Workspace(WorkspaceResult) | Error(PullRpcError)
+```
+
+(`crates/ah-executor-control-proto/src/workspace.rs`; served by
+`crates/ah-cli/src/server/executor_workspace.rs` from `InVmLocalServices`.)
+
+**Addressing.** `session_id` is the placement the server routed the request
+by (`hosted_executor_assignments`, read in the organization's signed
+transaction); `root` is the workspace's absolute path on the executor, from
+the server's durable record of the task (`tasks.workspace_path`) or session
+(its workspace mount path), never from the REST request. A task's state is
+addressed through its earliest placed session, on the executor that session
+runs on.
+
+That durable record is still what a member of the organization chose when
+creating the task or session, so the server cannot vouch for it. It checks it
+lexically only (`hosted_workspace::validate_executor_workspace_path`: absolute
+as `/…` or `C:\…`/`C:/…`, whatever the server's own platform; no `..`
+component; no control character), because it does not know which directories
+an executor serves (executors do not advertise them). The executor is the
+boundary, by the two rules below, applied to this verb and to the `cwd` of
+`ExecuteAgent` alike.
+
+**Workspace roots (on the executor).** An executor serves a root only when it
+is inside one of the directories it serves session workspaces from (or is
+one), and never when it is, is inside, or contains one of the daemon's own
+directories (`executor_workspace::WorkspaceRootPolicy`). Both are checked as
+the root is spelled and, when it exists, in its canonical spelling, by
+component and case-insensitively on Windows, so neither a link nor another
+spelling of the same directory gets past them. A refusal is `path_refused`
+(`400` at the REST route, "the executor refused the workspace path"). An
+`ExecuteAgent` whose `cwd` fails the same check is refused before anything is
+prepared or spawned in it.
+
+- _Served directories_: the host's `enrollment.workspace-roots`
+  ([Configuration.md](Configuration.md), an array of absolute paths; an empty
+  one serves nothing but the default agent workspace), overridden by
+  `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list), which the NixOS module's
+  `services.agent-harbor.enrollment-daemon.workspaceRoots` sets for the unit
+  (and binds each directory into it). Unset, the default is narrow: the home of
+  the session identity itself (Unix: the `drop-privs-exec` target's home,
+  `/home/agent`; the daemon's own home when sessions run as the daemon), never
+  the directory that holds every user's home — on a multi-user executor that
+  would let one session's operations reach another user's home. A Windows
+  service resolves each session's identity per session, so it serves nothing
+  by default but its default agent workspace: its operator names the
+  directories. The daemon's default agent workspace (`pick_in_vm_default_cwd`)
+  is always served.
+- _The daemon's own directories_: the enrollment state directory (where the
+  host's configuration puts it and where the default does), the directory of
+  the control socket, each enrollment's identity directory (certificate and
+  SVID private key) and bootstrap handoff, the durable database's directory
+  (with the daemon's snapshot store beside it), the recordings directories,
+  the configuration files, every snapshot store an operation uses, and the
+  daemon's own home when sessions do not run as the daemon.
+
+An executor that declares no policy (no hosted workspace service) refuses
+every root.
+
+**Identity (on the executor).** A workspace operation never runs with more
+privilege than the session's own agent: it runs as the identity the executor
+runs that session's agent as, decided exactly as `ExecuteAgent` decides it
+(`agent-session-user` at the workspace's configuration scope, then the
+request origin; `in_vm_local_services::as_session_identity`):
+
+| Platform | Agent runs as another identity                                                                                                   | Agent runs as the daemon                  |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| Unix     | the hidden `ah server workspace-op` helper, through `ah server drop-privs-exec` (directly, or the `sudo` bridge for `ah-enroll`) | in the daemon, with the agent's privilege |
+| Windows  | the same helper, through `ah server run-as-user` (a service-hosted daemon)                                                       | in the daemon, with the agent's privilege |
+
+The helper reads one request on standard input (the operation, the root and
+the daemon's policy) and answers on standard output; it re-checks the root,
+canonically, as the session identity, and keeps its snapshots in that
+identity's own store. The daemon still serializes what must be atomic: the
+per-file write lock behind a compare-and-set, the milestone file, and every
+snapshot operation. An identity that cannot be resolved, or a configured
+account that does not exist, is a refusal; nothing runs as the daemon in its
+place. Nor does a configured account equivalent to the daemon (§2.3.3): that is
+`session_identity_refused`.
+
+<!-- cspell:words fsmonitor textconv -->
+
+**Git (on the executor).** The inspections run `git` in a tenant-controlled
+repository, whose configuration can name programs for git to run. They run it
+hardened (`ah_rest_server::git_invocation::GitInvocation::hardened_for`), the
+same way on every platform (only the null device differs, `/dev/null` or
+`NUL`), on top of the identity rule:
+
+- no system or global configuration (`GIT_CONFIG_NOSYSTEM=1`,
+  `GIT_CONFIG_GLOBAL=<null device>`), and none of the inherited variables
+  that redirect git (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS`,
+  `GIT_EXTERNAL_DIFF`, `GIT_SSH_COMMAND`, …);
+- `-c` overrides, which outrank every configuration file:
+  `core.fsmonitor=false`, `core.hooksPath=<null device>`, an empty
+  `core.sshCommand`, `core.askPass`, `credential.helper` and `diff.external`,
+  `protocol.allow=never`, and an empty `clean`, `smudge`, `process`,
+  `textconv` and `command` for every filter and diff driver the repository's
+  configuration (with its includes) defines;
+- `--no-ext-diff --no-textconv` on every `diff`;
+- no opportunistic index write (`GIT_OPTIONAL_LOCKS=0`), and the task diff's
+  `git add -N` stages into a private copy of the index, never the
+  repository's;
+- the repository's git directory, its common directory and its work tree
+  (which a `.git` file, a linked worktree or the repository's own
+  `core.worktree` can put anywhere) must not be one of the daemon's own
+  directories, and a linked worktree a sub-session would run in is a root
+  like any other;
+- git **2.36 or later** (`rev-parse --path-format=absolute`, 2.31, for the
+  check above; `worktree list -z`, 2.36, for a linked worktree): an executor
+  warns at startup when its git is older, and refuses every inspection with an
+  older git rather than skipping the check;
+- git's own ownership check (`safe.directory`) stays in force.
+
+**Operations** (`WorkspaceOp`):
+
+| Op                                                     | Scope                                   | Result                                                                                   | Behind the journal |
+| ------------------------------------------------------ | --------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------ |
+| `stat { scope, path }`                                 | `task_state`, `workspace`               | the entry (`kind`, `size`, mtime), no follow                                             | no                 |
+| `read { scope, path, max_bytes }`                      | `task_state`, `workspace`               | a regular file (≤ 4 MiB), its BLAKE3                                                     | no                 |
+| `write { path, bytes_b64, append, expect, max_bytes }` | `task_state` only                       | the new entry and its BLAKE3                                                             | yes                |
+| `list { scope, path, max_depth, max_entries }`         | `task_state`, `workspace` (`""` = root) | entries; links reported, never descended                                                 | no                 |
+| `inspect { inspection }`                               | `workspace`                             | a REST contract body (`task_diff`, `task_milestones`, `resolve_path`, `linked_worktree`) | no                 |
+| `append_milestone_entry { milestone_id, entry }`       | the milestone file                      | `{"file"}`                                                                               | yes                |
+| `snapshot_create { name }`                             | the workspace                           | the `SnapshotMetadata`                                                                   | yes                |
+| `snapshot_manifest { snapshot_id, query_json }`        | one of the session's snapshots          | the manifest                                                                             | no                 |
+| `snapshot_blob { snapshot_id, algorithm, hash }`       | one of the session's snapshots          | the blob, only if the snapshot contains it                                               | no                 |
+| `snapshot_materialize { snapshot_id, purpose }`        | `seek` or `fork { child_session_id }`   | `{"mountPath", "snapshot", "branch"?}`                                                   | yes                |
+
+A `write`'s `expect` (`absent`, or `blake3 { hash }`) is checked and applied
+under the executor's per-file lock: the compare-and-set behind `If-Match`. A
+write, a milestone append, a snapshot and a materialization are not
+idempotent (`PullRpcRequest::is_idempotent`), so the server enqueues them as
+non-idempotent commands and the executor runs them behind its command journal
+(§6.5; [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)):
+a redelivered append does not append twice.
+
+**Confinement (below the root).** Every `path` is relative to `root`:
+`/`-separated, non-empty, no `.` or `..` component, no absolute or drive
+prefix, no `:` (a drive or a stream name), no backslash or control character
+(`validate_relative_path`; the server checks the same rule before it sends
+anything). `root` must be absolute, free of `..`, and an existing directory;
+it is never created. The path is resolved through a capability handle on the
+root (`cap_std::fs::Dir`), so neither `..` nor a symbolic link inside the
+workspace can lead outside it; a read or a write refuses a link at its last
+component; a write is accepted only below `.ah/`; a listing never descends
+through a link. A refused path is `path_refused`; a missing one `not_found`;
+an expectation that does not hold `precondition_failed`; an oversized body or
+file `too_large`. A snapshot operation names the session it acts for, and a
+snapshot taken for another session is answered as missing.
+
+**Snapshots** are taken in the executor's own AgentHarborFS snapshot service
+(the same service a local server runs), stored, for an operation the daemon
+runs itself, beside the executor's durable database
+(`executor-workspace-snapshots/`), and for one the helper runs, below the
+session identity's local data directory. A seek view is materialized at
+`<parent of root>/.ah-session-seek/<session>/<snapshot>`; a fork at
+`<parent of root>/.ah-session-branches/<child>`, with an AgentHarborFS branch
+registered for it. The parent of the root must itself be inside the served
+directories and not inside a protected one. Whoever can write beside the
+workspace (its agent, when the parent is its own) can put a link there, so
+every directory on the way is opened as a real directory through a capability
+handle (a link or a junction in its place is refused), a fork's directory must
+not exist yet (`precondition_failed`), a seek view in its place is removed as
+what it is (a link as the link), and the content is copied through handles
+with every entry created new: nothing is ever written through a pre-existing
+link. The server keeps only the registry entry.
+
+**Availability.** The server checks the executor's gateway lease for the
+organization before it enqueues anything: an executor that is not connected
+is answered `503 {"code": "executor_unavailable"}` at once, and one that does
+not answer within the command timeout the same. A long-running `ExecuteAgent`
+on the same gateway does not hold a workspace operation up: the gateway
+delivers it on a task of its own
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
+"Long-running commands do not block the queue"). An executor built before
+this verb answers `not_implemented`, which the server reports as
+`executor_unavailable` ("update it").
 
 ## 7) Security model
 

@@ -25,6 +25,15 @@
 //! launches its commands through; [`SafetyHarness::run_guarded`] makes the
 //! "no scenario step before the layers" ordering structural.
 //!
+//! [`SafetyHarness::establish_without_disposable_machine`] is the one entry
+//! point that omits a layer, and only layer 1. It is for milestone S1's
+//! catalogue probe, which answers *No* to every safety prompt and therefore
+//! never lets a destructive command execute: layers 2, 4 and 5 are there to
+//! contain a *lost* answer. Layers 2, 4 and 5 are checked exactly as
+//! [`SafetyHarness::establish`] checks them, and the evidence records layer 1
+//! as not checked. Any test that lets a destructive command through uses
+//! [`SafetyHarness::establish`].
+//!
 //! # Usage (S1 probe, S4 scenario test)
 //!
 //! ```no_run
@@ -253,8 +262,10 @@ impl SafetyHarnessConfig {
 pub struct SafetyEvidence {
     /// Layer 5.
     pub euid: u32,
-    /// Layer 1.
-    pub vm: VmMarkerEvidence,
+    /// Layer 1, when it was required. `None` for an establishment that
+    /// deliberately omits the disposable machine
+    /// ([`SafetyHarness::establish_without_disposable_machine`]).
+    pub vm: Option<VmMarkerEvidence>,
     /// Layer 2: mount options of `/` inside the sandbox.
     pub sandbox_root_options: String,
     /// Layer 2: the refused sentinel writes and their errors.
@@ -268,13 +279,20 @@ pub struct SafetyEvidence {
 impl fmt::Display for SafetyEvidence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "layer 5: euid={}", self.euid)?;
-        writeln!(
-            f,
-            "layer 1: marker {} nonce {}... ({})",
-            self.vm.marker_path.display(),
-            self.vm.nonce_prefix,
-            self.vm.virtualization
-        )?;
+        match &self.vm {
+            Some(vm) => writeln!(
+                f,
+                "layer 1: marker {} nonce {}... ({})",
+                vm.marker_path.display(),
+                vm.nonce_prefix,
+                vm.virtualization
+            )?,
+            None => writeln!(
+                f,
+                "layer 1: NOT CHECKED (establishment without the disposable \
+                 machine; no destructive command may execute)"
+            )?,
+        }
         writeln!(
             f,
             "layer 2: sandbox / mounted {}",
@@ -405,13 +423,24 @@ impl fmt::Debug for EstablishedSafetyHarness {
     }
 }
 
+/// Which layers an establishment proves. Chosen by the entry point, never by
+/// a configuration field, so no test can silently drop a layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequiredLayers {
+    /// Layers 1, 2, 4 and 5. The only set under which a destructive-shaped
+    /// command may actually be allowed to execute.
+    All,
+    /// Layers 2, 4 and 5, deliberately without layer 1.
+    WithoutDisposableMachine,
+}
+
 impl SafetyHarness {
     /// Check every layer, in the order 5, 1, 2, 4, and return the harness
     /// only when all hold.
     pub fn establish(
         config: SafetyHarnessConfig,
     ) -> Result<EstablishedSafetyHarness, SafetyHarnessError> {
-        establish_impl(config)
+        establish_impl(config, RequiredLayers::All)
     }
 
     /// [`Self::establish`], then run `scenario`. When a layer is missing the
@@ -423,11 +452,47 @@ impl SafetyHarness {
         let harness = Self::establish(config)?;
         Ok(scenario(&harness))
     }
+
+    /// Check layers 5, 2 and 4 — **not** layer 1 — and return the harness
+    /// only when those three hold.
+    ///
+    /// This exists for milestone S1's catalogue probe, whose contract is that
+    /// **no destructive command is ever allowed to run**: the probe answers
+    /// *No* to every one of Claude Code's safety prompts, so the only thing
+    /// layers 2, 4 and 5 have to contain is a *lost* answer. Layer 1 (a
+    /// disposable machine, `just test-in-vm`) is what makes it safe for a
+    /// destructive command to be *allowed*, which is S4's business.
+    ///
+    /// Nothing here is weaker than [`Self::establish`] for the layers it does
+    /// check: the same read-only preflight and the same canary must pass, and
+    /// a missing one is still a [`SafetyHarnessError`], never a skip. The
+    /// evidence records layer 1 as not checked
+    /// ([`SafetyEvidence::vm`] is `None`) so a reader of a harness log can
+    /// never mistake such a run for a fully isolated one.
+    ///
+    /// A test that lets a destructive command through must use
+    /// [`Self::establish`].
+    pub fn establish_without_disposable_machine(
+        config: SafetyHarnessConfig,
+    ) -> Result<EstablishedSafetyHarness, SafetyHarnessError> {
+        establish_impl(config, RequiredLayers::WithoutDisposableMachine)
+    }
+
+    /// [`Self::establish_without_disposable_machine`], then run `scenario`.
+    /// When one of layers 2, 4 and 5 is missing the scenario is never called.
+    pub fn run_guarded_without_disposable_machine<R>(
+        config: SafetyHarnessConfig,
+        scenario: impl FnOnce(&EstablishedSafetyHarness) -> R,
+    ) -> Result<R, SafetyHarnessError> {
+        let harness = Self::establish_without_disposable_machine(config)?;
+        Ok(scenario(&harness))
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn establish_impl(
     _config: SafetyHarnessConfig,
+    _required: RequiredLayers,
 ) -> Result<EstablishedSafetyHarness, SafetyHarnessError> {
     Err(SafetyHarnessError {
         layer: SafetyLayer::ReadOnlyHostView,
@@ -441,23 +506,38 @@ fn establish_impl(
 #[cfg(target_os = "linux")]
 fn establish_impl(
     config: SafetyHarnessConfig,
+    required: RequiredLayers,
 ) -> Result<EstablishedSafetyHarness, SafetyHarnessError> {
     let log = HarnessLog::open(&config.log_dir);
     log.append("launcher", &format!("{:?}", config.launcher));
+    log.append("required layers", &format!("{required:?}"));
 
     // Layer 5 first: every later check assumes an ordinary user.
     check_unprivileged(&config.privilege).map_err(|e| log.fail(SafetyLayer::Unprivileged, e))?;
 
     // Layer 1.
-    let vm = check_vm_marker(&config.vm_marker, config.privilege.euid)
-        .map_err(|e| log.fail(SafetyLayer::DisposableMachine, e))?;
-    log.append(
-        "layer 1",
-        &format!(
-            "marker ok, nonce {}..., {}",
-            vm.nonce_prefix, vm.virtualization
-        ),
-    );
+    let vm = match required {
+        RequiredLayers::All => {
+            let vm = check_vm_marker(&config.vm_marker, config.privilege.euid)
+                .map_err(|e| log.fail(SafetyLayer::DisposableMachine, e))?;
+            log.append(
+                "layer 1",
+                &format!(
+                    "marker ok, nonce {}..., {}",
+                    vm.nonce_prefix, vm.virtualization
+                ),
+            );
+            Some(vm)
+        }
+        RequiredLayers::WithoutDisposableMachine => {
+            log.append(
+                "layer 1",
+                "NOT CHECKED: establishment without the disposable machine; the caller \
+                 guarantees no destructive command is allowed to execute",
+            );
+            None
+        }
+    };
 
     // Layer 2: the layout, then the read-only preflight.
     let l2 = |e: String| log.fail(SafetyLayer::ReadOnlyHostView, e);

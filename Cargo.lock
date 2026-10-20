@@ -52,6 +52,7 @@ dependencies = [
  "ah-rest-client",
  "ah-rest-server",
  "ah-running-agent",
+ "ah-safety-harness",
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-server",
@@ -191,6 +192,7 @@ name = "agent-browser-profiles-utils"
 version = "0.6.14"
 dependencies = [
  "agent-browser-profiles",
+ "ah-foreign-sqlite",
  "browser-credentials-migration",
  "rusqlite",
  "tempfile",
@@ -821,6 +823,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-extensions",
+ "ah-foreign-sqlite",
  "ah-fs-snapshots-traits",
  "ah-hang-diag",
  "ah-ipc",
@@ -842,6 +845,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum 0.7.9",
+ "base64 0.22.1",
  "chrono",
  "ci-skip-tracker",
  "dirs 5.0.1",
@@ -850,6 +854,7 @@ dependencies = [
  "flate2",
  "fs2",
  "futures",
+ "hex",
  "libc",
  "llm-api-proxy",
  "prost",
@@ -1075,7 +1080,9 @@ dependencies = [
 name = "ah-background-proc"
 version = "0.6.14"
 dependencies = [
+ "ah-domain-types",
  "ah-proc-contain",
+ "ah-proc-inspect",
  "ah-test-process-tree",
  "libc",
  "nix 0.30.1",
@@ -1161,6 +1168,7 @@ dependencies = [
 name = "ah-browser-detect"
 version = "0.6.14"
 dependencies = [
+ "ah-foreign-sqlite",
  "glob",
  "rookie",
  "rusqlite",
@@ -1192,6 +1200,7 @@ dependencies = [
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
  "ah-automation-sessions",
+ "ah-background-proc",
  "ah-bot-manager",
  "ah-browser-detect",
  "ah-cloud-bootstrap",
@@ -1217,6 +1226,7 @@ dependencies = [
  "ah-file-ref",
  "ah-fleetctl",
  "ah-followerd",
+ "ah-foreign-sqlite",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
@@ -1281,9 +1291,13 @@ dependencies = [
  "atty",
  "axum 0.7.9",
  "base64 0.22.1",
+ "blake3",
  "browser-credentials-migration",
  "bytes",
+ "cap-fs-ext",
+ "cap-std",
  "cbc",
+ "cfdkim",
  "chrono",
  "ci-skip-tracker",
  "clap",
@@ -1296,11 +1310,13 @@ dependencies = [
  "dirs 5.0.1",
  "dockerfile-parser",
  "dunce",
+ "ed25519-dalek",
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "flate2",
  "fleet-connect-e2e",
  "fs2",
+ "futures",
  "futures-core",
  "futures-util",
  "gethostname 0.5.0",
@@ -1315,6 +1331,7 @@ dependencies = [
  "keyring-core",
  "libc",
  "llm-api-proxy",
+ "mailparse",
  "nix 0.30.1",
  "nucleo-matcher",
  "once_cell",
@@ -1349,6 +1366,7 @@ dependencies = [
  "sha2 0.10.9",
  "shell-words",
  "signal-hook",
+ "slog",
  "spiffe",
  "sqlx",
  "syn 2.0.117",
@@ -1358,6 +1376,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-stream",
  "tokio-tungstenite 0.24.0",
  "tokio-util",
@@ -1379,6 +1398,7 @@ dependencies = [
  "winapi",
  "windows-sys 0.60.2",
  "x509-parser 0.16.0",
+ "zbus 3.15.2",
 ]
 
 [[package]]
@@ -1852,7 +1872,6 @@ dependencies = [
  "ah-notification-routing",
  "async-trait",
  "chrono",
- "ci-skip-tracker",
  "nix 0.30.1",
  "regex",
  "sandbox-core",
@@ -2147,6 +2166,19 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ah-foreign-sqlite"
+version = "0.6.14"
+dependencies = [
+ "libsqlite3-sys",
+ "rusqlite",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2455,6 +2487,7 @@ dependencies = [
  "ah-credentials",
  "ah-db-migrations",
  "ah-domain-types",
+ "ah-foreign-sqlite",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-vault",
@@ -2469,6 +2502,9 @@ dependencies = [
  "hex",
  "keyring-core",
  "libc",
+ "libsqlite3-sys",
+ "log",
+ "rusqlite",
  "semver 1.0.28",
  "serde",
  "serde_json",
@@ -2481,6 +2517,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wait-timeout",
+ "zeroize",
  "zstd",
 ]
 
@@ -3559,6 +3596,7 @@ dependencies = [
 name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
+ "ah-foreign-sqlite",
  "fastembed",
  "libloading 0.9.0",
  "ort",
@@ -3651,6 +3689,15 @@ dependencies = [
  "libc",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ah-sqlite-engine-bench"
+version = "0.6.14"
+dependencies = [
+ "hex",
+ "libsqlite3-sys",
+ "rusqlite",
 ]
 
 [[package]]
@@ -5888,6 +5935,7 @@ dependencies = [
  "ah-authenticator",
  "ah-cred-test-server",
  "ah-credentials",
+ "ah-foreign-sqlite",
  "cbc",
  "chrono",
  "ci-skip-tracker",
@@ -11635,6 +11683,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c10584274047cb335c23d3e61bcef8e323adae7c5c8c760540f73610177fc3f"
 dependencies = [
  "cc",
+ "openssl-sys",
  "pkg-config",
  "vcpkg",
 ]

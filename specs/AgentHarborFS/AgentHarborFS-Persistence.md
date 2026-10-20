@@ -161,7 +161,11 @@ a descriptor onto the stream's blob, after the copy-on-write clone above.
 - Ordering: blob data written in a transaction is made durable (`fsync` of
   the blobs, or one sync of the whole filesystem the store is on) before the metadata
   transaction commits. A committed transaction therefore never references
-  content that is not on disk.
+  content that is not on disk. On Windows a blob is flushed through a handle
+  opened for writing: `FlushFileBuffers` refuses a read-only handle with
+  `ERROR_ACCESS_DENIED`, which once failed every commit of a persistent store
+  there, and so every snapshot of the REST snapshot service. The store's
+  persistence tests run on Windows as well.
 - After a crash the store reopens at the last committed transaction.
   Changes after it are lost; nothing before it is. A snapshot or branch
   whose creation returned to the caller exists after the crash.

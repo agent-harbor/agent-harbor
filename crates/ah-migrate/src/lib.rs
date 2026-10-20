@@ -375,11 +375,21 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   owning org's signed tenant transaction; nothing deletes one, so the
 ///   request role gets SELECT, INSERT and UPDATE. Its text key has no
 ///   sequence.
+/// * `inbound_login_mailbox_owners`: the owners of the inbound email
+///   bridge's login mailboxes (Email-Login-Link-Forwarding.md "Production
+///   Login-Mailbox Entry Point"). `InboundLoginMailboxOwners` sets a mailbox
+///   up, reads and lists the caller's mailboxes, rotates (an UPDATE), records
+///   the open pending login's sender profile (an UPDATE) and revokes (a
+///   DELETE), each in the owning org's signed tenant transaction from the
+///   `/api/v1/login-mailboxes` routes, so the request role gets SELECT,
+///   INSERT, UPDATE and DELETE. Its text key has no sequence. The two
+///   tenant-less login tables it keys (`inbound_login_addresses`,
+///   `inbound_login_requests`) carry no `org_id` and are not tenant relations.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 14] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 15] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("cloud_image_intents", "SELECT"),
     ("conversation_dispatches", "SELECT, INSERT, UPDATE"),
@@ -391,6 +401,10 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 14] = [
     ("execution_profile_revisions", "SELECT, INSERT"),
     ("fs_snapshots", "SELECT, INSERT"),
     ("image_gc_reconciliation_runs", "SELECT"),
+    (
+        "inbound_login_mailbox_owners",
+        "SELECT, INSERT, UPDATE, DELETE",
+    ),
     ("login_requests", "SELECT, INSERT, UPDATE"),
     ("org_executor_policies", "SELECT"),
     ("policy_decision_log", "SELECT, INSERT"),

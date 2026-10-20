@@ -31,10 +31,13 @@ pub async fn ingest_docset(index: &impl SemanticIndex, docset_path: &Path) -> Re
 
     let docset_name = docset_path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
 
-    // Open the docset's SQLite database (read-only)
-    let conn = rusqlite::Connection::open_with_flags(
+    // A docset is downloaded from a third party, so its index is a foreign
+    // database: open it with the untrusted-database hardening (read-only,
+    // `trusted_schema = OFF`, defensive, `quick_check` first; see
+    // `ah-foreign-sqlite`).
+    let conn = ah_foreign_sqlite::open_foreign_sqlite(
         &db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ah_foreign_sqlite::ForeignOpenOptions::new(),
     )?;
 
     // Read entries from the searchIndex table
@@ -223,5 +226,39 @@ mod tests {
         let total = ingest_all_docsets(&index, root).await.unwrap();
         assert_eq!(total, 3);
         assert_eq!(index.document_count().await.unwrap(), 3);
+    }
+
+    /// SDS2: a docset is downloaded from a third party, so its index goes
+    /// through the hardened foreign open. A `docSet.dsidx` that is not a
+    /// database is refused by `quick_check` (`ForeignDatabase`, not the plain
+    /// `Sqlite` error an unhardened open would give at the first query), and
+    /// nothing is indexed from it.
+    #[tokio::test]
+    async fn test_ingest_docset_refuses_non_database_index_through_hardened_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let docset_path = root.join("Invented.docset");
+        let resources_dir = docset_path.join("Contents/Resources");
+        fs::create_dir_all(&resources_dir).unwrap();
+        fs::write(
+            resources_dir.join("docSet.dsidx"),
+            b"invented non-database bytes ".repeat(300),
+        )
+        .unwrap();
+
+        let index = SqliteSemanticIndex::open(&root.join("test-index.db")).await.unwrap();
+        let error = ingest_docset(&index, &docset_path)
+            .await
+            .expect_err("a non-database docset index must be refused");
+        assert!(
+            matches!(
+                error,
+                crate::SemanticIndexError::ForeignDatabase(
+                    ah_foreign_sqlite::ForeignSqliteError::IntegrityCheckFailed { .. }
+                )
+            ),
+            "{error}"
+        );
+        assert_eq!(index.document_count().await.unwrap(), 0);
     }
 }

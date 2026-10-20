@@ -21,6 +21,9 @@ ah-activation-store = { workspace = true }
 # and its `MigrationConfig` (see `src/migrations.rs`).
 ah-db-migrations = { workspace = true }
 ah-domain-types = { workspace = true }
+# SDS2: keying a history connection declares the process the history-key
+# holder, which the foreign-database tripwire then enforces (`sqlcipher.rs`).
+ah-foreign-sqlite = { workspace = true }
 # M8c: envelope-encrypted + key-committing-AEAD-checksummed executor spool
 # segments reuse the vault's AEAD/seal/open layer rather than rolling new crypto.
 ah-vault = { workspace = true }
@@ -68,6 +71,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+# Wiped on drop: the hex form of a SQLCipher key while a `PRAGMA key` statement
+# is built (`src/sqlcipher.rs`). Same release line as `ah-vault-crypto`.
+zeroize = "1.8"
 
 [dev-dependencies]
 # M8.d simulated-executor integration test: builds the same `Hello`
@@ -93,8 +99,33 @@ ah-rest-api-contract = { workspace = true }
 # `secret_file` tests set a zero umask to prove that the key-file mode does not
 # depend on it.
 libc = { workspace = true }
+# SDS2: `tests/sqlcipher_compat.rs` asks keyed pools for statement logging
+# (`ConnectOptions::log_statements` takes a `log::LevelFilter`) to prove the
+# keying helpers still turn it off.
+log = { workspace = true }
+# SDS2: the cookie importer and the agent adapters open their databases through
+# rusqlite; `tests/sqlcipher_compat.rs` proves those unkeyed connections still
+# behave as plain SQLite on the SQLCipher engine.
+rusqlite = { workspace = true }
 # Enabled-Practices EP1 review: the PostgreSQL `extensions_fragment` migration
 # reports the legacy rows it leaves behind with `RAISE WARNING`, which sqlx
 # surfaces only as a `tracing` event (target `sqlx::postgres::notice`); the
 # migration test captures it with a `tracing-subscriber` layer.
 tracing-subscriber = { workspace = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libsqlite3-sys = { version = "0.28", features = [
+  "bundled-sqlcipher-vendored-openssl",
+] }
+
+# SDS2: the SQLite engine of the whole build is SQLCipher. `libsqlite3-sys`
+# links exactly one SQLite (`links = "sqlite3"`), so enabling SQLCipher here
+# swaps the engine of sqlx-sqlite and rusqlite in every build that includes this
+# crate; unkeyed connections behave as plain SQLite (SQLCipher 4.5.3 is SQLite
+# 3.39.4). macOS uses Apple CommonCrypto (no OpenSSL in the binary) unless
+# OPENSSL_DIR is set at build time; Linux and Windows build a vendored, static
+# OpenSSL (`openssl-src`, which needs perl at build time and, on MSVC, a native
+# Windows perl). See specs/Encrypted-Chat-History-Database.md, "Page-level
+# encryption of the history database".
+[target.'cfg(target_os = "macos")'.dependencies]
+libsqlite3-sys = { version = "0.28", features = ["bundled-sqlcipher"] }

@@ -942,6 +942,12 @@ impl Server {
                 "/credentials/:id/reset",
                 post(handlers::credentials::reset_credential),
             )
+            // Production login-mailbox entry point (Inbound Email M3B, the
+            // CM5 broker wiring): owner-scoped login mailboxes — set up,
+            // rotate, revoke, open/take/close a pending login. Every route
+            // answers 404 inbound-mailboxes-not-configured on a server
+            // without [inbound-email]. See handlers/login_mailboxes.rs.
+            .merge(handlers::login_mailboxes::routes())
             // General admin-gated config reload (EX15) — reload server
             // configuration without a restart, reporting per-subsystem effects.
             // The `marketplace` subsystem re-scans the signed registry + offered

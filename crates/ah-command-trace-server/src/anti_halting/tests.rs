@@ -697,6 +697,7 @@ fn test_every_monitor_event_is_classified_for_the_ladder() {
     // outcome, never a second conclusion.
     let reminder = ah_hang_diag::StallReminder {
         diagnosis: conclusion,
+        background_managed: false,
         reminder: 1,
         next_in: Duration::from_secs(120),
     };

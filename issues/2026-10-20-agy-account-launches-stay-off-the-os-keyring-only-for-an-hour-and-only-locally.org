@@ -1,0 +1,91 @@
+#+TITLE: =agy= account launches stay off the OS keyring only for an hour and only locally, and the storage model they rely on is unverified on a live =agy= 1.4.x
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ b2480d4e00 (code reading; no =agy= was run)
+  :area: crates/ah-agents/src/antigravity.rs (=mark_os_keyring_unavailable=, =keyring_unavailable_marker_paths=, =AGY_KEYRING_UNAVAILABLE_MARKER_TTL=), crates/ah-cli/src/agent/start.rs (the account-projection step that calls =mark_os_keyring_unavailable=, the remote credential files), specs/3rd-Party-Agents/AntiGravity.md §Credentials
+  :END:
+
+* Observed
+
+  =ah agy --account <name>= keeps =agy= off the host user's OS keyring by touching
+  =agy='s two keyring-unavailable markers in the managed home
+  (=<home>/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable= and
+  =<home>/.gemini/cache/antigravity-keyring-unavailable=). =agy= runs file-only while a
+  marker's mtime is less than one hour old. That lever has four gaps:
+
+  1. *The markers expire after one hour.* =mark_os_keyring_unavailable= sets the mtime
+     once, when the launch configuration is built (not at spawn), and nothing refreshes
+     it. A session that outlives =AGY_KEYRING_UNAVAILABLE_MARKER_TTL= may go back to the
+     keyring. Its next token refresh is then saved into the *host* keyring entry
+     (service =gemini=, account =antigravity=), which overwrites the host login with the
+     projected account's token. The rotated token is also missing from the projected
+     files, so the next launch's freshest-copy re-import
+     (=freshest_agent_home_credentials=) re-imports the older token, whose refresh token
+     the provider may already have invalidated.
+  2. *Remote executors get no markers.* Remote launches send the login under both token
+     paths, but no marker. A remote =agy= in an environment with a working keyring is
+     not kept off it. =agy='s own environment detectors (container, SSH, no D-Bus
+     session bus) may already make many remote executors file-only, but nothing in
+     Agent Harbor guarantees it.
+  3. *A stale marker can affect a later no-account launch.* A no-account launch that
+     reuses the same managed home within the hour also runs file-only, so it does not
+     see the host's keyring login.
+  4. *Not verified against a live =agy= 1.4.x.* The storage model (keyring entry,
+     marker names and paths, the one-hour window, the file-only triggers) comes from
+     static analysis of the =agy= 1.3.5 binary. =strings= of 1.4.2 shows the same storage
+     types and functions. The tests use fixture tokens and a fake Secret Service. The
+     closed import issue also left open whether the Antigravity desktop app's Hub
+     (=AntigravityHubAuthProvider= in the binary) is a third login source.
+
+* Expected
+
+  [[file:../specs/3rd-Party-Agents/AntiGravity.md][3rd-Party-Agents/AntiGravity.md]]
+  §"Launching a stored account" requires that an account launch run file-only, so that
+  =agy= "neither reads the host user's keyring login ahead of the projected account nor
+  saves the account's refreshed token into the host keyring", and that a token rotated
+  by either stack is kept. Gaps 1 and 2 break that requirement for a session longer
+  than an hour and for a remote executor. §"Known limitations" records all four gaps
+  as ⚠; nothing in the spec accepts them as permanent.
+
+  Gaps 3 and 4 are not specified. Proposed: the file-only mode does not leak into a
+  later no-account launch, and the storage model is confirmed on a host running 1.4.x
+  before the ⚠ and the "Evidence basis" caveat are removed.
+
+* Evidence
+
+  - Code reading at =b2480d4e00=: =mark_os_keyring_unavailable= is called once per
+    account launch while the launch configuration is built; no code path re-touches
+    the markers; the remote credential-file builder adds no marker file.
+  - The one-hour window and marker paths: =keyringRecentlyUnavailable= and
+    =DefaultKeyringMarkerPath= in the 1.3.5 binary (static analysis, not a run), and the
+    1.1.3 changelog entry embedded in 1.4.2 ("skips it for an hour after a timeout").
+  - Gap 3 is inferred from the code; it was not reproduced.
+
+* Suggested direction
+
+  - Gap 1: re-touch both markers periodically (well inside the hour) for as long as the
+    launched =agy= runs, from the process that supervises it. The cost is a timer in the
+    launcher. Alternatively, prefer a run-wide environment trigger where one is safe
+    (for example a private, empty =XDG_RUNTIME_DIR= with =DBUS_SESSION_BUS_ADDRESS=
+    unset), at the cost of breaking D-Bus users among the agent's commands; the spec
+    explains why that was not done.
+  - Gap 2: include both markers in the remote credential files, or have the remote
+    launcher touch them, with the same periodic refresh.
+  - Gap 3: remove the markers when an account session ends, or touch them only for the
+    duration of the session they belong to.
+  - Gap 4: on a macOS host and a Linux desktop with 1.4.x signed in, list the keyring
+    entries by service and account name only, and run =ah agy --account= for longer
+    than an hour to confirm gap 1. Record the result in AntiGravity.md and drop the
+    "Evidence basis" caveat. Check whether the Hub is a login source.
+
+* Related
+
+  - Closed by the import and projection commits:
+    =issues/2026-10-18-ah-credentials-import-agy-reads-only-the-file-that-agy-uses-when-the-os-keyring-is-unavailable.org=
+    (its keyring-entry and Hub questions are carried over here as gap 4).
+  - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org HL6 (=agy=
+    credential projection).
+  - Archive search: =git log -i -S'keyring-unavailable' -- issues/= finds nothing.

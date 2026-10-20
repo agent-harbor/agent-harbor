@@ -385,6 +385,80 @@ pub fn get_default_fuse_runtime_dir() -> PathBuf {
     DaemonPaths::default().fuse_runtime_dir()
 }
 
+/// The per-user directory Agent Harbor keeps its own host state under, as
+/// `specs/State-Persistence.md` resolves it:
+///
+/// 1. `AH_HOME`, when it is set to a non-empty path (an explicit override,
+///    used as-is and never worktree-isolated: the caller said where);
+/// 2. the platform default — `${XDG_STATE_HOME:-~/.local/state}/agent-harbor`
+///    on Linux, `~/Library/Application Support/agent-harbor` on macOS,
+///    `%LOCALAPPDATA%\agent-harbor` on Windows — with the dev-mode worktree
+///    suffix ([`get_worktree_suffix`]) appended, so two worktrees never share
+///    one state directory.
+///
+/// `None` when the platform's home (or `%LOCALAPPDATA%`) is not set: an empty
+/// base would turn every `base.join(…)` into a path relative to the process's
+/// working directory, which is never what a state path means. This is the one
+/// resolver; `ah_local_db::DatabaseConnection::default_base_dir` is its
+/// database-facing wrapper, and [`ah_run_dir`] its runtime-state one.
+#[must_use]
+pub fn ah_state_base_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("AH_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    let base = platform_state_base_dir()?;
+    Some(match get_worktree_suffix() {
+        Some(suffix) => base.join(suffix),
+        None => base,
+    })
+}
+
+/// The platform state base of [`ah_state_base_dir`], before worktree
+/// isolation and without the `AH_HOME` override.
+fn platform_state_base_dir() -> Option<PathBuf> {
+    fn non_empty(key: &str) -> Option<PathBuf> {
+        std::env::var_os(key).filter(|value| !value.is_empty()).map(PathBuf::from)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let state = non_empty("XDG_STATE_HOME")
+            .or_else(|| non_empty("HOME").map(|home| home.join(".local").join("state")))?;
+        Some(state.join("agent-harbor"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(
+            non_empty("HOME")?
+                .join("Library")
+                .join("Application Support")
+                .join("agent-harbor"),
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(non_empty("LOCALAPPDATA")?.join("agent-harbor"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Some(non_empty("HOME")?.join(".agent-harbor"))
+    }
+}
+
+/// The directory holding Agent Harbor's **runtime** state for this user: the
+/// state that describes processes that are running right now and is
+/// meaningless once they are gone — the crash-recovery process leases
+/// (`run/leases/<session_id>.json`) and the recorders' background-process
+/// control sockets (`run/background/<session_id>.sock`), both specified in
+/// `specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees".
+///
+/// It is `run/` under [`ah_state_base_dir`], so an `AH_HOME` that isolates a
+/// test (or a second installation) isolates these too — without which a test
+/// would reap another test's, or the developer's own, live session.
+#[must_use]
+pub fn ah_run_dir() -> Option<PathBuf> {
+    Some(ah_state_base_dir()?.join("run"))
+}
+
 /// Get the default log directory for the current platform and mode.
 ///
 /// This is a convenience function that uses `DaemonPaths::default().log_dir()`.

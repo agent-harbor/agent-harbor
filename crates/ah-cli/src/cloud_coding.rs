@@ -663,6 +663,51 @@ pub(crate) struct JsonRpcErrorObject {
     pub(crate) data: Option<serde_json::Value>,
 }
 
+/// JSON-RPC `AuthenticationFailed`: the automation host found the profile signed
+/// out (`JsonRpcErrorCode.AuthenticationFailed` in
+/// `electron-app/src/main/automation-rpc.ts`).
+pub(crate) const RPC_AUTHENTICATION_FAILED: i32 = -32003;
+
+/// A JSON-RPC error the Electron automation host answered a request with.
+///
+/// Carried as the source of the `anyhow::Error` a call returns, so callers can
+/// branch on [`AutomationRpcError::code`] instead of matching message text
+/// (see [`automation_rpc_error`]). Its `Display` is the message every caller
+/// printed before the type existed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AutomationRpcError {
+    pub(crate) code: i32,
+    pub(crate) message: String,
+    pub(crate) data: Option<serde_json::Value>,
+}
+
+impl std::fmt::Display for AutomationRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RPC error (code {}): {}", self.code, self.message)?;
+        if let Some(data) = &self.data {
+            write!(f, "\nDetails: {data}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for AutomationRpcError {}
+
+impl From<JsonRpcErrorObject> for AutomationRpcError {
+    fn from(error: JsonRpcErrorObject) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+            data: error.data,
+        }
+    }
+}
+
+/// The JSON-RPC error anywhere in `error`'s chain, if the host answered with one.
+pub(crate) fn automation_rpc_error(error: &anyhow::Error) -> Option<&AutomationRpcError> {
+    error.chain().find_map(|cause| cause.downcast_ref::<AutomationRpcError>())
+}
+
 /// JSON-RPC 2.0 notification (no id field).
 #[derive(Debug, Deserialize)]
 pub(crate) struct JsonRpcNotification {
@@ -1451,6 +1496,26 @@ pub(crate) struct BackfillExtractedThread {
     pub(crate) source: Option<ah_local_db::ChatSourceCapture>,
 }
 
+/// A listed conversation a `backfillThreads` call could not read.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackfillFailure {
+    pub(crate) id: String,
+    /// HTTP status of the last attempt (0 when the request never completed).
+    #[serde(default)]
+    pub(crate) status: u16,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
+}
+
+impl BackfillFailure {
+    /// Whether rate limiting refused this read: HTTP 429, or 403 once the same
+    /// sweep has seen a 429 (`saw_429`), as ChatGPT answers throttled bursts.
+    pub(crate) fn is_throttled(&self, saw_429: bool) -> bool {
+        self.status == 429 || (saw_429 && self.status == 403)
+    }
+}
+
 /// Response from the `backfillThreads` RPC.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1463,6 +1528,9 @@ pub(crate) struct BackfillThreadsResponse {
     pub(crate) discovered_threads: Vec<ThreadSummary>,
     #[serde(default)]
     pub(crate) threads: Vec<BackfillExtractedThread>,
+    /// Listed conversations this call could not read (absent from older hosts).
+    #[serde(default)]
+    pub(crate) failures: Vec<BackfillFailure>,
 }
 
 fn append_cdp_loopback_flags(cmd: &mut Command) {
@@ -1636,12 +1704,7 @@ impl ElectronRpcClient {
             return Ok(None);
         }
         if let Some(error) = response.error {
-            return Err(anyhow!(
-                "RPC error (code {}): {}{}",
-                error.code,
-                error.message,
-                error.data.map(|d| format!("\nDetails: {}", d)).unwrap_or_default()
-            ));
+            return Err(anyhow::Error::new(AutomationRpcError::from(error)));
         }
         let result = response
             .result
@@ -2665,7 +2728,15 @@ fn query_chat_service_once(
     result
 }
 
+/// Whether `error` says the profile is not signed in to the provider.
+///
+/// The JSON-RPC code decides when the host answered with one
+/// ([`RPC_AUTHENTICATION_FAILED`]); the message text is consulted only for
+/// errors that carry no code (older paths that format their own messages).
 pub(crate) fn is_authentication_error(error: &anyhow::Error) -> bool {
+    if let Some(rpc) = automation_rpc_error(error) {
+        return rpc.code == RPC_AUTHENTICATION_FAILED;
+    }
     let message = error.to_string();
     message.contains("Not authenticated") || message.contains("AuthenticationFailed")
 }
@@ -2778,6 +2849,37 @@ mod authentication_error_tests {
         assert!(!is_authentication_error(&anyhow!(
             "Timed out waiting for provider response"
         )));
+    }
+
+    /// The JSON-RPC code decides, whatever the message says, and survives
+    /// context added on the way up.
+    #[test]
+    fn the_json_rpc_code_decides_over_the_message() {
+        use super::{AutomationRpcError, RPC_AUTHENTICATION_FAILED, automation_rpc_error};
+
+        let signed_out = anyhow::Error::new(AutomationRpcError {
+            code: RPC_AUTHENTICATION_FAILED,
+            message: "Signed out of gemini".to_string(),
+            data: None,
+        })
+        .context("backfillThreads");
+        assert!(is_authentication_error(&signed_out));
+        assert_eq!(
+            automation_rpc_error(&signed_out).map(|e| e.code),
+            Some(RPC_AUTHENTICATION_FAILED)
+        );
+
+        let listing_failed = anyhow::Error::new(AutomationRpcError {
+            code: -32603,
+            message: "Listing gemini conversations failed: Not authenticated? unknown".to_string(),
+            data: Some(serde_json::json!({ "provider": "gemini" })),
+        });
+        assert!(!is_authentication_error(&listing_failed));
+        assert_eq!(
+            listing_failed.to_string(),
+            "RPC error (code -32603): Listing gemini conversations failed: Not authenticated? \
+             unknown\nDetails: {\"provider\":\"gemini\"}"
+        );
     }
 }
 

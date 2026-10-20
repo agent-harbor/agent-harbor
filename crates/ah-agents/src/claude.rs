@@ -21,6 +21,14 @@ use tracing::{debug, info, warn};
 
 const AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_FILE";
 
+/// The Keychain item the Claude desktop app stores its OAuth login in. It is
+/// matched by service alone, as `security find-generic-password -s` does.
+#[cfg(target_os = "macos")]
+const CLAUDE_KEYCHAIN_ENTRY: crate::os_keyring::KeyringEntry = crate::os_keyring::KeyringEntry {
+    service: "Claude Code-credentials",
+    account: None,
+};
+
 /// Credential paths for Claude Code and claude-code-acp.
 /// These paths are relative to the HOME directory.
 pub fn credential_paths() -> Vec<PathBuf> {
@@ -104,36 +112,13 @@ async fn home_has_native_claude_config(home: &Path) -> bool {
 // (otherwise it is dead code on macOS and `-D warnings` fails the crate).
 #[cfg(all(target_os = "macos", test))]
 async fn retrieve_macos_keychain_credentials_json() -> Option<String> {
-    let mut cmd = Command::new("/usr/bin/security");
-    cmd.args([
-        "find-generic-password",
-        "-s",
-        "Claude Code-credentials",
-        "-w",
-    ]);
-    if let Some(real_home) = ah_core::resolve_real_user_home() {
-        cmd.env("HOME", real_home);
-    }
-    for key in [
-        "DYLD_INSERT_LIBRARIES",
-        "LD_PRELOAD",
-        "AH_CMDTRACE_CONNECT_REDIRECTS",
-        "AH_NODE_CONNECT_REDIRECTS",
-        "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
-        "AH_NODE_CONNECT_REDIRECT_DEBUG",
-        "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
-        "AH_NODE_CONNECT_REDIRECT_LOG",
-    ] {
-        cmd.env_remove(key);
-    }
-
-    let output = cmd.output().await.ok()?;
-
-    if !output.status.success() {
+    use crate::os_keyring::{KeyringLookup, KeyringReader as _, SecurityCli};
+    let KeyringLookup::Found(secret) =
+        SecurityCli::system().read_secret(&CLAUDE_KEYCHAIN_ENTRY).await
+    else {
         return None;
-    }
-
-    let json_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    };
+    let json_str = secret.expose().trim().to_string();
     is_valid_oauth_credentials_json(&json_str).then_some(json_str)
 }
 
@@ -590,37 +575,24 @@ impl ClaudeAgent {
 
             // On macOS, fall back to Keychain for compatibility with the Electron desktop app.
             // The Claude Code CLI uses file-based storage, but the desktop app uses Keychain.
-            // Tests can set AH_DISABLE_KEYCHAIN_FALLBACK=1 to skip this fallback, since the
+            // `SystemKeyring` reads nothing when AH_DISABLE_KEYCHAIN_FALLBACK is set
+            // (`os_keyring::DISABLE_OS_KEYRING_ENV`): tests set it, because the
             // Keychain is system-wide and cannot be isolated with a temp home_dir.
             #[cfg(target_os = "macos")]
             {
-                if std::env::var("AH_DISABLE_KEYCHAIN_FALLBACK").is_ok() {
-                    debug!("Keychain fallback disabled via AH_DISABLE_KEYCHAIN_FALLBACK");
-                } else {
-                    debug!("No file-based credentials found, trying macOS Keychain fallback");
-                    match Command::new("security")
-                        .args([
-                            "find-generic-password",
-                            "-s",
-                            "Claude Code-credentials",
-                            "-w",
-                        ])
-                        .output()
-                        .await
-                    {
-                        Ok(output) => {
-                            if output.status.success() {
-                                let json_str =
-                                    String::from_utf8_lossy(&output.stdout).trim().to_string();
-                                if is_valid_oauth_credentials_json(&json_str) {
-                                    debug!("Retrieved credentials from macOS Keychain");
-                                    return Ok(Some(json_str));
-                                }
-                            }
+                use crate::os_keyring::{KeyringLookup, KeyringReader as _, SystemKeyring};
+                debug!("No file-based credentials found, trying macOS Keychain fallback");
+                match SystemKeyring.read_secret(&CLAUDE_KEYCHAIN_ENTRY).await {
+                    KeyringLookup::Found(secret) => {
+                        let json_str = secret.expose().trim().to_string();
+                        if is_valid_oauth_credentials_json(&json_str) {
+                            debug!("Retrieved credentials from macOS Keychain");
+                            return Ok(Some(json_str));
                         }
-                        Err(e) => {
-                            debug!("Keychain fallback failed: {}", e);
-                        }
+                    }
+                    KeyringLookup::NotFound => {}
+                    KeyringLookup::Unavailable(reason) => {
+                        debug!("Keychain fallback unavailable: {reason}");
                     }
                 }
             }
@@ -926,6 +898,7 @@ impl AgentExecutor for ClaudeAgent {
 
         let output = crate::binary_resolver::agent_command(&self.binary_path)
             .arg("--version")
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| {

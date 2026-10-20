@@ -779,6 +779,7 @@ Examples:
 - `daemon.autostart`: boolean (default `true` after onboarding, `false` on a machine that never ran onboarding) — whether the per-user daemon starts when the computer starts. Records the user's **intent**; the platform supervisor's own registration is the source of truth for whether it is in effect, reported by `ah server autostart status`. The mechanism is a per-user LaunchAgent / `systemd --user` unit / logon task and never requires elevation. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Autostart_.
 - `daemon.accept-remote-tasks`: boolean (default `true` after onboarding) — the "Let me start tasks on this computer from anywhere" mode. When true and a platform session exists, the daemon keeps an automatic executor enrollment live so work can be placed on this machine. When false, the platform session, credential sync, and remote-fleet access (including attaching to sessions on other machines) all keep working; this machine simply contributes no capacity. It does not affect `ah enroll install` rows. Toggled with `ah server remote-tasks`. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
 - `enrollment.state-dir`: string (absolute path; default `$STATE/agent-harbor/enrollment-daemon`) — the host's enrollment state directory: `enrollments.toml`, the per-enrollment identity subdirectories, and the daemon's `config.toml`. Declared here rather than only as a `--state-dir` flag because two processes share that directory: the per-host enrollment daemon owns the `operator` rows in it and the per-user daemon owns the `auto` rows (see [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)), and a per-invocation flag leaves no record the other process can read. `ah enroll --state-dir` and `ah server enrollment-agent --state-dir` still override it for one invocation; an enrollment daemon started with a `--state-dir` that disagrees with this key logs a warning naming both paths, because the result is two registries rather than one. The value must be absolute: a relative path would resolve against each reading process's working directory, which is the divergence this key exists to prevent, so a relative value is logged and ignored.
+- `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the daemon's own home when sessions run as the daemon; nothing for a Windows service, whose sessions' identities are resolved per session) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `editor`: string — editor command.
@@ -1671,6 +1672,45 @@ bridge is the process that runs and it has no system-prompt flag of its own.
 `rendezvous.url` (string) — base URL of the AH rendezvous directory server
 (`RendezvousConfig`, `crates/ah-config-types/src/rendezvous.rs`).
 
+### `[llm-proxy]` Section
+
+The remote LLM API proxy agent launches route through
+([Remote-LLM-Proxy.md § "Client side"](Remote-LLM-Proxy.md#client-side);
+`LlmProxyConfig`, `crates/ah-config-types/src/llm_proxy.rs`; `deny_unknown_fields`).
+Any configuration layer may set it.
+
+| Key                   | Type   | Purpose                                                                                                                                                                                             | Default                        |
+| --------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `llm-proxy.url`       | string | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.      | none (remote mode off)         |
+| `llm-proxy.server`    | string | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands. | the server `ah login` resolves |
+| `llm-proxy.ca-sha256` | string | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                | none                           |
+
+```toml
+[llm-proxy]
+url = "https://proxy.example.com:18443"
+server = "home"
+# ca-sha256 = "…"
+```
+
+- Remote mode is active when `llm-proxy.url` is set, or when `--llm-api-proxy-url` is given
+  while the section sets `llm-proxy.url`, `llm-proxy.server` or `llm-proxy.ca-sha256`. The
+  flag's URL then overrides `llm-proxy.url`, and must itself be an `https://` origin (anything
+  else fails the launch); the server and the pin always come from this section. A bare
+  `--llm-api-proxy-url`, with none of these keys configured, keeps its `/prepare-session`
+  managed-proxy behaviour. The section has no command-line flags of its own.
+- Before a remote-mode launch, the device reads the fingerprint report from the server
+  over its authenticated session, fetches the CA certificate from the proxy
+  (`/.well-known/agent-harbor/proxy-ca.pem`, never with a token), and requires the served
+  certificate's fingerprint to equal the report and the CA to be name-constrained. A
+  configured pin that disagrees with the report fails the launch, as does every other
+  mismatch, an unreachable proxy or server, or a refused token. There is no fallback to
+  direct provider access.
+- The verified certificate and the device proxy token are cached under
+  `$XDG_STATE_HOME/agent-harbor/llm-proxy/` (default `~/.local/state/agent-harbor/llm-proxy/`),
+  one owner-only (`0700`) directory per vouching server: `proxy-ca.pem` is fetched again when
+  the report's fingerprint changes, and `device-token.json` (mode `0600`) is issued once and
+  reused until it expires or the proxy refuses it (then exactly one new token is issued).
+
 ### `[experimental]` Section
 
 `experimental.plugins` (boolean, off) — master gate for the Plugin Framework
@@ -1753,6 +1793,25 @@ address-template = "{slug}.{purpose}@ah.example.com"
 [inbound-email.imap]
 host = "imap.gmail.com"
 username = "catchall@mailhost.example.com"
+```
+
+Two keys govern the login mailboxes users set up through `/api/v1/login-mailboxes`
+([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
+The server validates them at startup and refuses to start on a malformed entry.
+
+| Key                                          | Type            | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                              | Default |
+| -------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------- |
+| `inbound-email.max-login-mailboxes-per-user` | integer         | How many login mailboxes one user may set up; bounds `inbound_login_addresses`, which has no expiry of its own. 1 to 1000.                                                                                                                                                                                                                                                                                                           | 50      |
+| `inbound-email.login-sender-profiles`        | array of tables | Deployment-defined sender profiles a pending login may name, added to the built-in `claude`, `openai`, `cursor` and `google-forwarding-confirmation` (which cannot be redefined). Each entry (`deny_unknown_fields`) has `name` (lowercase `[a-z0-9]` joined by single `-`, at most 64), `sender-domains` (1 to 16 authenticated DKIM signing domains, matched exactly) and an optional `subject-contains` (at most 200 characters). | none    |
+
+```toml
+[inbound-email]
+mail-domain = "mail.agent-harbor.com"
+max-login-mailboxes-per-user = 50
+
+[[inbound-email.login-sender-profiles]]
+name = "acceptance"
+sender-domains = ["agent-harbor.com"]
 ```
 
 The adapter keys that sign requests to the API, the key that encrypts login mail
@@ -2296,6 +2355,27 @@ can skip it — the identity resolver, the `run-as-user` wrapper, the
 `drop-privs-exec` wrapper, and the privilege-drop target used by the daemon's
 ancillary `git` invocations, which narrows to the built-in `agent` account
 rather than honouring a denied name.
+
+**An account equivalent to the executor daemon is refused too.** On an
+executor, a configured `agent-session-user` must not be the account the
+executor daemon itself runs as (`ah-enroll`, or the account a user-mode daemon
+runs as: on Unix the privilege drop would see "already running as the target"
+and drop nothing), nor an account that can read the daemon's identity key or
+bootstrap handoff or its enrollment registry, or connect to its control
+socket. An agent running as such an account could read the executor's SVID
+private key by absolute path from any workspace
+([Executor-Enrollment.md §2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)).
+The deny-list cannot know these accounts by name, so the operating system is
+asked: on Unix by uid (the daemon's, uid 0) and by the account's uid and groups
+against the owner, group and mode of each of those files and of every directory
+on the way to it (POSIX ACLs are not consulted); on Windows by SID (the daemon
+process's own account) and by opening each file while impersonating the
+account's logon token. A named administrator is therefore refused only when its
+logon token can actually read the daemon's identity (an unfiltered token); a
+UAC-filtered one passes, as above. The refusal is checked before an agent or a
+hosted workspace operation runs, answers `session_identity_refused` (terminal:
+a redelivery is refused the same way), and, like the deny-list, has no
+configuration switch.
 
 The deny-list bounds the damage; it does not replace the pin. A repo-scoped
 value naming another _ordinary_ account on the host is still a redirection, and
