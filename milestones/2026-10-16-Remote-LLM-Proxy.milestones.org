@@ -3,10 +3,10 @@
 * Document
 :PROPERTIES:
 :status: in_progress
-:last_updated: 2026-10-18
-:current_milestone: M4
-:executive_summary: Remote llm-api-proxy with a name-constrained, server-vouched CA and per-device tokens. M0 done (intercept hosts, constrained CA, trust env); M1 done (serve-remote: TLS-first listener, persistent CA with rotate-ca, well-known CA endpoints, device-token auth, deny-by-default CONNECT, /p/<host>/ base-URL routing); M2 done (shared provider-header mapping in ah-credentials, injection from the proxy host's registry with every agent credential dropped, rotating credentials refused, intercepted hosts without an injection rule refused, device-bound capture sessions with per-session logs, idle/max-age expiry and a per-device cap); M3 done (server: device tokens, device revocation, proxy service token, introspection and the CA fingerprint registration under /api/v1/llm-proxy, open server only, with SQLite/PostgreSQL storage holding only token digests; proxy: ServerIntrospectionVerifier with a positive-only TTL cache that fails closed, capture sessions closed on revocation and open tunnels revalidated, registration pushed at start and after rotation, service token from an owner-only file; `ah servers proxy` CLI over the shared server_access resolution); M4 next.
-:next_steps: M3 is complete. Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md (in particular Q2's per-host account selection, the capture-session refusal codes recorded in M2, and M3's open-server-only routes, self-reported device ids and introspection reasons), then execute M4: the [llm-proxy] configuration section and RemoteProxyClient, which obtains a device token with POST /api/v1/llm-proxy/device-tokens (or reuses the `ah servers proxy register` output), verifies the CA served at /.well-known/agent-harbor/proxy-ca.pem against GET /api/v1/llm-proxy/registration and the optional pin, and fails closed on every mismatch.
+:last_updated: 2026-10-20
+:current_milestone: M5
+:executive_summary: Remote llm-api-proxy with a name-constrained, server-vouched CA and per-device tokens. M0 done (intercept hosts, constrained CA, trust env); M1 done (serve-remote: TLS-first listener, persistent CA with rotate-ca, well-known CA endpoints, device-token auth, deny-by-default CONNECT, /p/<host>/ base-URL routing); M2 done (shared provider-header mapping in ah-credentials, injection from the proxy host's registry with every agent credential dropped, rotating credentials refused, intercepted hosts without an injection rule refused, device-bound capture sessions with per-session logs, idle/max-age expiry and a per-device cap); M3 done (server: device tokens, device revocation, proxy service token, introspection and the CA fingerprint registration under /api/v1/llm-proxy, open server only, with SQLite/PostgreSQL storage holding only token digests; proxy: ServerIntrospectionVerifier with a positive-only TTL cache that fails closed, capture sessions closed on revocation and open tunnels revalidated, registration pushed at start and after rotation, service token from an owner-only file; `ah servers proxy` CLI over the shared server_access resolution); M4 done (the [llm-proxy] section with url/server/ca-sha256, remote mode when [llm-proxy] url is set or when --llm-api-proxy-url overrides it with an [llm-proxy] trust anchor configured, no new flags; RemoteProxyClient: CA verified against the server's fingerprint report and the optional pin, name-constrained, cached by fingerprint and never written on a failed check, fetched without any credential; device token cached 0600, reused, re-issued exactly once after revocation, a revoked device fails closed; token-authenticated capture session over TLS trusting only the verified CA); M5 next.
+:next_steps: M4 is complete. Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md (in particular the amended Q5: --llm-api-proxy-url selects remote mode only when [llm-proxy] configures a trust anchor or url, overriding the url, and a bare flag keeps /prepare-session; no trust-anchor flags; Q2's per-host account selection; M3's open-server-only routes), then execute M5: the device relay (raw-tls-mitm-launch --remote-proxy), ah-cli launch wiring that calls select_llm_proxy_mode and RemoteProxyClient::prepare before the agent starts, session metadata and the end-to-end tests.
 :END:
 
 * Introduction
@@ -36,7 +36,7 @@ The spec leaves the following points open. Each entry records the conservative r
 - *Q2 Source of upstream credentials.* The proxy resolves upstream credentials from its own host's =ah-credentials= registry. The server's credential vault is zero-knowledge (ciphertext only) and cannot supply plaintext, so the spec's "resolved from the server's credential store" is realised by the proxy host's registry, selected per the device's account and the routing policy.
 - *Q3 Proxy-to-server authentication.* The proxy authenticates to the server with a scoped service token minted by an operator and stored with mode =0600= on the proxy host.
 - *Q4 Fingerprint report.* The proxy pushes ={url, sha256, not_after, rotated_at, name_constraints}= to the server (=PUT /api/v1/llm-proxy/registration=) at start and after every rotation. Devices read it (=GET=) over their authenticated server session; that response is the fingerprint report the spec requires.
-- *Q5 Remote mode selection.* Remote mode is active iff =[llm-proxy] url= is set, or =--llm-api-proxy-url= is given together with a trust anchor (=--llm-proxy-server= or =--llm-proxy-ca-sha256=). A bare =--llm-api-proxy-url= keeps its existing =/prepare-session= behaviour, which benchmarks rely on.
+- *Q5 Remote mode selection.* Remote mode is active when =[llm-proxy] url= is set (in any configuration layer), or when =--llm-api-proxy-url= is given while =[llm-proxy]= configures =url=, =server= or =ca-sha256=. In the second case the flag's URL overrides =[llm-proxy] url= (flag over configuration), the trust anchors still come from =[llm-proxy]=, and a flag value that is not an =https://= origin fails the launch rather than falling back to =/prepare-session=. A bare =--llm-api-proxy-url=, with none of those keys configured, keeps its existing =/prepare-session= behaviour, which benchmarks rely on. This realises the spec's "when =[llm-proxy] url= is set (or =--llm-api-proxy-url= is given)" in § Client side, narrowed so the flag means the remote proxy only where the configuration names something to verify it against. /Amended in M4 (2026-10-18, revised 2026-10-20):/ the earlier draft selected remote mode for =--llm-api-proxy-url= plus new trust-anchor flags =--llm-proxy-server= / =--llm-proxy-ca-sha256=. Those flags were dropped because the spec defines no such flags (it names only the existing =--llm-api-proxy-url=), and the campaign adds no CLI surface beyond the spec; the server and the pin are configured only in =[llm-proxy]= (=server=, =ca-sha256=). An intermediate M4 version refused =--llm-api-proxy-url= together with =[llm-proxy] url=; the review replaced that refusal with the flag-over-configuration rule above, which is closer to the spec and still fails closed.
 - *Q6 Device-side relay.* =llm-api-proxy raw-tls-mitm-launch --remote-proxy ...= binds the existing local loopback listener as a relay: no local CA, no TLS termination. The relay adds =Proxy-Authorization= itself on the connection to the remote proxy, so the device token never enters the agent's environment, argv or files. The agent's trust environment points at the verified remote CA certificate. This refines spec step 3 ("points the agent at the proxy ... with the token"): the agent is pointed at the local relay, and only the relay holds the token.
 - *Q7 Base-URL mode.* On the remote listener, base-URL clients use the path prefix =/p/<provider-host>/...=, which selects the upstream host.
 - *Q8 Non-provider =CONNECT=.* The remote proxy answers a =CONNECT= to a host outside its route table with =403= and never dials it. The device relay tunnels non-provider =CONNECT= targets locally, so agent traffic to other hosts does not traverse the remote proxy.
@@ -515,7 +515,7 @@ Add the server side: device proxy tokens, the proxy service token, introspection
 
 ** M4: Client: Configuration and RemoteProxyClient
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M3
 :complexity: medium
 :END:
@@ -524,64 +524,80 @@ Give =ah= a configuration section and a client that obtains a device token and a
 
 *** Deliverables
 
-- [ ] =[llm-proxy]= section (=url=, =server=, =ca-sha256=) in =crates/ah-config-types=, =config-core= =SchemaRoot= (unknown keys rejected), =specs/Configuration.md= and =specs/configuration-keys-inventory.md=; =just regen-config-schema= if mirrored.
-- [ ] Flags =--llm-proxy-server= and =--llm-proxy-ca-sha256=; remote mode selection per Q5.
-- [ ] =RemoteProxyClient=: device token cache (mode =0600=, issued once and reused), CA fetch without sending the token, fingerprint check against the pin and the server report (Q14), =require_name_constrained=, verified-certificate cache refetched on rotation, capture-session request.
-- [ ] Typed fail-closed errors (unreachable proxy, unreachable server, fingerprint mismatch, pin/report disagreement, unconstrained CA, token refused).
+- [x] =[llm-proxy]= section (=url=, =server=, =ca-sha256=) in =crates/ah-config-types=, =config-core= =SchemaRoot= (unknown keys rejected), =specs/Configuration.md= and =specs/configuration-keys-inventory.md=; =just regen-config-schema= if mirrored.
+- [x] Remote mode selection per Q5 (=select_llm_proxy_mode=): =[llm-proxy] url=, or =--llm-api-proxy-url= overriding it while =[llm-proxy]= configures a trust anchor; a bare flag keeps =/prepare-session=. The planned flags =--llm-proxy-server= and =--llm-proxy-ca-sha256= were dropped: the spec defines no such flags, and the server and the pin are configured only in =[llm-proxy]= (see the Q5 amendment).
+- [x] =RemoteProxyClient=: device token cache (mode =0600=, issued once and reused), CA fetch without sending the token, fingerprint check against the pin and the server report (Q14), =require_name_constrained=, verified-certificate cache refetched on rotation, capture-session request.
+- [x] Typed fail-closed errors (unreachable proxy, unreachable server, fingerprint mismatch, pin/report disagreement, unconstrained CA, token refused).
 
 *** Verification
 
 - test_name: llm_proxy_config_section_validates_and_rejects_unknown_keys
-  description: (Planned file: crates/ah-config-types/src/llm_proxy.rs.) A valid [llm-proxy] section parses into url, server and ca-sha256; an unknown key, a malformed URL and a non-hex ca-sha256 are rejected.
-  status: pending
+  file: crates/ah-config-types/src/llm_proxy.rs
+  description: A valid [llm-proxy] section parses into url, server and ca-sha256; an unknown key, a malformed URL and a non-hex ca-sha256 are rejected.
+  status: passing 2026-10-20
   vacuity_guard: Asserts all three parsed values in the valid case.
   negative_control: A configuration without the section parses with remote mode off.
   falsifying_mutation: Removing deny_unknown_fields accepts the unknown key.
   allowed_mocks: none
 
+- test_name: mode_selection_follows_decision_q5
+  file: crates/ah-config-types/src/llm_proxy.rs
+  description: select_llm_proxy_mode covers the four Q5 cases: [llm-proxy] url alone selects remote mode at that URL; --llm-api-proxy-url with url, server or ca-sha256 configured selects remote mode at the flag's URL with the section's anchors; a bare flag selects /prepare-session; no URL selects off. A non-https flag value under a configured section is refused.
+  status: passing 2026-10-20
+  vacuity_guard: Asserts the selected origin, server and pin in every remote case.
+  negative_control: A bare flag (no section, or a section with none of its keys) selects PrepareSession, and no URL selects Off.
+  falsifying_mutation: Ignoring the flag whenever [llm-proxy] url is set keeps the configured URL; returning PrepareSession for a non-https flag under a configured section accepts the fallback.
+  allowed_mocks: none
+
 - test_name: remote_proxy_ca_fetch_fails_closed_on_fingerprint_mismatch
-  description: (Planned file: crates/ah-cli/tests/remote_proxy_client.rs.) When the proxy serves a CA whose fingerprint differs from the server report, the client returns the fingerprint-mismatch error and writes nothing to the CA cache.
-  status: pending
+  file: crates/ah-cli/tests/remote_proxy_client.rs
+  description: When the proxy serves a CA whose fingerprint differs from the server report, the client returns the fingerprint-mismatch error and writes nothing to the CA cache.
+  status: passing 2026-10-20
   vacuity_guard: Asserts the matching case succeeds and populates the cache first.
   negative_control: The matching CA is accepted.
   falsifying_mutation: Skipping the comparison accepts the tampered certificate.
   allowed_mocks: none (real serve-remote and RestHarness server on loopback)
 
 - test_name: remote_proxy_ca_pin_must_agree_with_server_report
-  description: (Planned file: crates/ah-cli/tests/remote_proxy_client.rs.) A configured ca-sha256 that disagrees with the server report fails closed even when it matches the served certificate.
-  status: pending
+  file: crates/ah-cli/tests/remote_proxy_client.rs
+  description: A configured ca-sha256 that disagrees with the server report fails closed even when it matches the served certificate.
+  status: passing 2026-10-20
   vacuity_guard: Asserts a pin equal to both succeeds.
   negative_control: Without a pin, the server report alone is used.
   falsifying_mutation: Letting the pin override the report accepts the disagreement.
   allowed_mocks: none
 
 - test_name: remote_proxy_ca_refuses_unconstrained_ca_even_when_fingerprint_matches
-  description: (Planned file: crates/ah-cli/tests/remote_proxy_client.rs.) A proxy serving an unconstrained throwaway CA, with a server report matching it, is refused with the unconstrained-CA error.
-  status: pending
+  file: crates/ah-cli/tests/remote_proxy_client.rs
+  description: A proxy serving an unconstrained throwaway CA, with a server report matching it, is refused with the unconstrained-CA error.
+  status: passing 2026-10-20
   vacuity_guard: Asserts the fingerprints match, so the refusal can only come from the constraint check.
   negative_control: A constrained CA with a matching report is accepted.
   falsifying_mutation: Removing the require_name_constrained call accepts the unconstrained CA.
-  allowed_mocks: none
+  allowed_mocks: Deviation from the planned "none": the proxy is a loopback TLS stand-in serving the CA at the well-known path, because the real serve-remote refuses to load an unconstrained CA (=remote/state.rs=), so a proxy that serves one cannot be the real one; the server report is the real RestHarness server's.
 
 - test_name: remote_proxy_ca_cache_refetches_after_rotation
-  description: (Planned file: crates/ah-cli/tests/remote_proxy_client.rs.) After rotate-ca and the registration push, the next client call refetches and caches the new certificate; without rotation the cache is used without a fetch.
-  status: pending
+  file: crates/ah-cli/tests/remote_proxy_client.rs
+  description: After rotate-ca and the registration push, the next client call refetches and caches the new certificate; without rotation the cache is used without a fetch.
+  status: passing 2026-10-20
   vacuity_guard: Asserts the proxy's well-known request count in each phase.
   negative_control: An unchanged report leads to no fetch.
   falsifying_mutation: Comparing only the cache timestamp, not the fingerprint, keeps the old certificate.
-  allowed_mocks: none
+  allowed_mocks: none (the count is taken by a TLS-terminating recording relay that forwards every request unchanged to the real serve-remote)
 
 - test_name: remote_proxy_ca_fetch_never_sends_device_token
-  description: (Planned file: crates/ah-cli/tests/remote_proxy_client.rs.) The requests to the well-known CA endpoints carry no Proxy-Authorization, Authorization or token query parameter.
-  status: pending
+  file: crates/ah-cli/tests/remote_proxy_client.rs
+  description: The requests to the well-known CA endpoints carry no Proxy-Authorization, Authorization or token query parameter.
+  status: passing 2026-10-20
   vacuity_guard: Asserts the recorded well-known request list is non-empty.
   negative_control: The capture-session request does carry the token.
   falsifying_mutation: Reusing the authenticated client for the CA fetch turns the test red.
-  allowed_mocks: none
+  allowed_mocks: none (recording relay as above)
 
 - test_name: remote_proxy_token_store_is_owner_only_and_reissues_once
-  description: (Planned file: crates/ah-cli/tests/remote_proxy_client.rs.) The token cache file is created with mode 0600; repeated launches reuse the cached token; after server-side revocation the client issues exactly one new token.
-  status: pending
+  file: crates/ah-cli/tests/remote_proxy_client.rs
+  description: The token cache file is created with mode 0600; repeated launches reuse the cached token; after server-side revocation the client issues exactly one new token.
+  status: passing 2026-10-20
   vacuity_guard: Asserts the server's issue count in each phase.
   negative_control: A revoked device (not just a revoked token) cannot re-issue and fails closed.
   falsifying_mutation: Issuing a token on every launch makes the issue count grow.
@@ -589,13 +605,26 @@ Give =ah= a configuration section and a client that obtains a device token and a
 
 *** Key Source Files
 
-- crates/ah-config-types/src/llm_proxy.rs - new =[llm-proxy]= section
-- crates/config-core/src/schema.rs - =SchemaRoot=
-- crates/ah-cli/src/config.rs - =Config=
+- crates/ah-config-types/src/llm_proxy.rs - new =[llm-proxy]= section (=LlmProxyConfig=, =LlmProxyUrl=, =select_llm_proxy_mode=)
+- crates/config-core/src/schema.rs - =SchemaRoot= (=llm-proxy=); crates/config-core/build.rs - schema mirror; specs/config.schema.expected.json - regenerated
+- crates/ah-cli/src/config.rs - =Config::llm_proxy=
 - crates/ah-cli/src/llm_proxy_client.rs - new =RemoteProxyClient=
-- crates/ah-cli/src/credentials/sync.rs - =resolve_sync_target= server-auth pattern
-- crates/ah-device-id - =DeviceId::for_host=
+- crates/ah-cli/src/rest_cli.rs - new =RestTarget::send_json_status=
+- crates/ah-cli/src/servers_proxy.rs - =this_device_id= made public for the client
+- crates/ah-cli/tests/remote_proxy_client.rs - new integration tests
 - specs/Configuration.md, specs/configuration-keys-inventory.md
+
+*** Implementation Details
+
+- *No new flags (Q5 amended).* Remote mode is =select_llm_proxy_mode(section, llm_api_proxy_url)=: =Remote= at =[llm-proxy] url= when it is set and no flag is given; =Remote= at the flag's URL when =--llm-api-proxy-url= is given and the section sets any of =url=, =server=, =ca-sha256= (the flag overrides =url=; the anchors come from the section; a non-=https://= flag value is =InvalidFlagUrl=, never a =/prepare-session= fallback); =PrepareSession= for a bare flag (no section, or a section with none of its keys), unchanged; =Off= otherwise, including trust anchors without any URL. The function lives in =ah-config-types= so it is testable without =ah-cli=. No launcher or =AgentStartArgs= flag definition was touched; M5 calls the function.
+- *Validation.* =url= must be an =https://= origin (lowercase scheme; DNS name, IPv4 or bracketed IPv6 host; port 1-65535, default 443; no user info, path other than =/=, query or fragment); it is normalised (host lowercased, trailing slash and =:443= dropped). =ca-sha256= is 64 hex digits, stored lowercase. =server= is non-empty without whitespace. The same rules run when the section is deserialised (=deserialize_with=) and, in a weaker form, in the JSON schema every layer is validated with (=pattern= / =minLength=, plus =additionalProperties: false=); the schema test asserts the schema patterns equal the published constants. Plain =http://= is refused because =serve-remote= is TLS-first.
+- *Server and device.* =RemoteProxyClient::for_config= resolves =[llm-proxy] server= (else the server =ah login= resolves) through =crate::server_access= and =RestTargetArgs::client_for_server_in=, exactly as =ah servers proxy= does, and uses this host's =DeviceId= (=servers_proxy::this_device_id=). =RestTarget::send_json_status= was added so the client can tell =404= (not registered), =403 llm_proxy_device_revoked= and transport failures apart instead of parsing error strings; an =Err= from it is =ServerUnreachable=.
+- *CA verification order.* Report (=GET /api/v1/llm-proxy/registration=; =404= -> =NotRegistered=) -> pin compared with the report before any cache read or fetch (Q14; the pin can only add a refusal) -> cache used iff the SHA-256 recomputed from the cached bytes equals the report and the CA still passes =require_name_constrained= -> otherwise fetch =proxy-ca.pem= -> =inspect= -> fingerprint equals report (=FingerprintMismatch=) -> =require_name_constrained= with the proxy URL's host as the one public name (=UnconstrainedCa=) -> only then the atomic cache write. The cache is keyed by fingerprint, never by timestamps: the spec's "older than its rotated_at" condition is subsumed, because a rotation always changes the fingerprint (new key) and a timestamp cannot say which certificate the bytes are.
+- *The CA fetch's TLS.* The fetch uses a separate =reqwest= client with no default headers, no environment proxy, no redirects and HTTP/1.1 only, whose TLS accepts any listener certificate (handshake signatures are still verified). It cannot authenticate the listener: before the first fetch there is no verified CA, and after a rotation the cached CA no longer matches it. The bytes are authenticated by the server-vouched fingerprint, and nothing secret crosses that connection. Every token-bearing request (the capture session) uses a client that trusts only the verified CA. Response bodies are capped at 64 KiB.
+- *Token cache.* =<state>/<first 16 hex of SHA-256(server URL)>/device-token.json= (=0600=; directory =0700=, refused if group/other-accessible or owned by another user; a symlink is refused, not followed). It records server, device, token id, token and expiry; a token within five minutes of expiry, or issued by another server or for another device, is replaced. A =401= from the proxy on the capture-session request discards the cached token and issues exactly one new token; a =401= for a token issued in the same call is =TokenRefused(RejectedAfterReissue)=; =403 llm_proxy_device_revoked= on issue is =TokenRefused(DeviceRevoked)=. The default state root is =$XDG_STATE_HOME/agent-harbor/llm-proxy= (else =~/.local/state/agent-harbor/llm-proxy=); one directory per vouching server because the server keeps one registration per organization. =DeviceProxyToken= redacts its value in =Debug=, and no error carries it.
+- *Not checked: the registration URL.* The client does not require the configured =url= to equal the registration's =url=. The fingerprint already binds the CA to the server's report, and the advertised URL may legitimately differ (port forwarding, another name for the same host); a proxy at another URL serving another CA fails the fingerprint check.
+- *Test topology.* Real =RestHarness= server (owner API key, service token minted over HTTP) and the real =llm-api-proxy serve-remote= binary with =--token-verifier server:<URL>= (TTL 0), which registers its own CA. Request counts and headers are observed outside the client by a TLS-terminating =RecordingRelay= that issues a leaf from the test's throwaway proxy CA and forwards each request unchanged to the real proxy (the M3 =CountingRelay= role); the issue count is the server's own token list for the device. The tampered reports are pushed with the service token exactly as a proxy pushes one. The unconstrained-CA test uses a hostile loopback stand-in (see its =allowed_mocks=). =tokio-rustls= was added as an =ah-cli= dev-dependency (same version as =llm-api-proxy=, no new lockfile package).
+- *Mutation checks (2026-10-20).* Each mutation was applied alone by a script, the named test run with =just test-rust-package-focused=, and the file restored and =cmp=-checked: (1) dropping =deny_unknown_fields= from =LlmProxyConfig= failed =llm_proxy_config_section_validates_and_rejects_unknown_keys= ("the section type accepted a unknown key"); (2) skipping the served-vs-reported comparison failed =remote_proxy_ca_fetch_fails_closed_on_fingerprint_mismatch= (the tampered report was accepted); (3) using the pin in place of the report failed =remote_proxy_ca_pin_must_agree_with_server_report= (accepted from the cache); (4) removing the =require_name_constrained= call on the fetch path failed =remote_proxy_ca_refuses_unconstrained_ca_even_when_fingerprint_matches= (the unconstrained CA was accepted); (5) using the cache whenever it exists, without the fingerprint comparison (the planned "timestamp only" mutation in its strongest form: a timestamp rule still refetches after a rotation, so the mutation drops the fingerprint test instead) failed =remote_proxy_ca_cache_refetches_after_rotation= ("verified.fetched" after the rotation); (6) adding the cached token as =Proxy-Authorization= to the CA fetch failed =remote_proxy_ca_fetch_never_sends_device_token= ("the CA fetch carried proxy-authorization"); (7) never reading the token cache failed =remote_proxy_token_store_is_owner_only_and_reissues_once= ("launch 2 reuses the token"). All seven passed before and after. The review re-ran three further mutations the same way (2026-10-20): ignoring =--llm-api-proxy-url= whenever =[llm-proxy] url= is set failed =mode_selection_follows_decision_q5=; skipping the pin-versus-report comparison failed =remote_proxy_ca_pin_must_agree_with_server_report=; writing the token cache with mode =0640= failed =remote_proxy_token_store_is_owner_only_and_reissues_once=.
 
 ** M5: Launch Integration and End-to-End Verification
 :PROPERTIES:

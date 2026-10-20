@@ -268,6 +268,29 @@ Configuration keys:
 
 Additional configuration structures for multi-environment setups:
 
+### 6a. Remote LLM Proxy Configuration (ah-config-types, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`LlmProxyConfig`, `select_llm_proxy_mode`);
+consumed by `ah-cli` (`llm_proxy_client::RemoteProxyClient`)
+
+Configuration keys:
+
+- `llm-proxy.url` (string: `https://host[:port]`) - The remote LLM proxy's origin;
+  setting it turns remote mode on for agent launches. `--llm-api-proxy-url` overrides it, and
+  selects remote mode also when only `server` or `ca-sha256` is configured; with none of the
+  section's keys set, a bare `--llm-api-proxy-url` keeps its `/prepare-session` behaviour
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy.md §"Client side"
+- `llm-proxy.server` (string: catalog name or URL) - The Agent Harbor server that issues the
+  device proxy token and reports the proxy's CA fingerprint (default: the server `ah login`
+  resolves)
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy.md §"Client side"
+- `llm-proxy.ca-sha256` (string: 64 hex digits) - Optional pin of the proxy CA's SHA-256
+  fingerprint; must agree with the server's report
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy.md
+    §"Certificate distribution"
+
+**Subsystem Config Type**: `LlmProxyConfig`
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays

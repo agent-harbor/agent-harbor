@@ -24,6 +24,7 @@ pub mod history;
 pub mod inbound_email;
 pub mod llm_policy;
 pub mod llm_provider;
+pub mod llm_proxy;
 pub mod milestones;
 pub mod monitoring;
 pub mod network;

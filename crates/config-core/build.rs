@@ -462,6 +462,26 @@ mod schema {
         pub key_storage: Option<HistoryKeyStorage>,
     }
 
+    /// Minimal remote LLM proxy section for schema generation
+    /// (mirrors `ah_config_types::llm_proxy::LlmProxyConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct LlmProxy {
+        /// The remote LLM proxy's https:// origin (`llm-api-proxy serve-remote`).
+        /// Setting it turns remote mode on for agent launches.
+        #[schemars(regex(pattern = r"^https://[^/?#@\s]+/?$"))]
+        pub url: Option<String>,
+        /// The Agent Harbor server that issues this device's proxy token and
+        /// vouches for the proxy's CA fingerprint: a [servers.<name>] catalog name
+        /// or a server URL. Default: the server `ah login` resolves.
+        #[schemars(length(min = 1))]
+        pub server: Option<String>,
+        /// Optional pin of the proxy CA certificate's fingerprint (hex SHA-256 of
+        /// its DER encoding); it must agree with the fingerprint the server reports.
+        #[schemars(regex(pattern = r"^[0-9A-Fa-f]{64}$"))]
+        pub ca_sha256: Option<String>,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case")]
@@ -485,6 +505,8 @@ mod schema {
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
         pub history: Option<History>,
+        #[serde(rename = "llm-proxy")]
+        pub llm_proxy: Option<LlmProxy>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }
