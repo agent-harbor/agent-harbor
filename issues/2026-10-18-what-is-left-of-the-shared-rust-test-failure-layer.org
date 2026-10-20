@@ -2,19 +2,57 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- a worklist, not a defect
+  :status: open -- the darwin layer is closed; what remains is not this file's to fix
   :recorded: 2026-10-18
-  :observed_in: promotion PR #658, run 39134145983 (Linux 30 failures, darwin 44)
+  :observed_in: promotion PR #658, runs 39134145983 -> 39432778389
   :END:
+
+* STATE AS OF 2026-10-20 (read this first; the sections below are chronological)
+
+  *The darwin layer is closed: 22 -> 0.* Every failure in the darwin inventory is fixed or
+  Linux-gated with its reason stated, each verified locally before landing, all upstream
+  through =edef09170a= on =agents= and =agents-to-dev-2026-10-14=.
+
+  | cause                                                            |  n | where it went                       |
+  |------------------------------------------------------------------+----+-------------------------------------|
+  | =/proc= does not exist on macOS                                   | 11 | Linux-gated, scope documented        |
+  | an =FsCore= defect: an NT prefix over a POSIX-absolute target     |  3 | =vfs.rs= =link_target_host_spelling= |
+  | =is_zombie= unimplemented off Linux (also a product defect)       |  2 | =ah-server= via =ah-proc-inspect=    |
+  | assertions that contradicted their own specs                      |  3 | catalog, codex model, store root     |
+  | macOS 26.5.1 turning pointer auth on for all ten Apple tools      |  1 | =exec-image-compat=                  |
+  | harness bugs (=Path::join=; a socket closed with unread data)     |  2 | daemon fixture, =serve_once=         |
+
+  Three CI changes outlive the layer: the cargo-target disk sweep (confirmed on the runner,
+  "103GiB free >= 40GiB floor"), collecting =ah-w6f=/=ah-report=/=sandbox-core-tests= so
+  failures in those suites are readable at all, and =!cancelled()= so a flaky early suite
+  cannot skip the library-unit shard.
+
+  *What is NOT closed, and is not a test-layer problem:*
+
+  1. =Sandbox isolation= failed with 11 =ah-cli= sandbox-boundary failures in run
+     39398329158, inside a 65-commit range that is almost entirely another session's. Ruled
+     out from here *by construction*, not by assertion: the only non-test production change
+     is =link_target_host_spelling=, whose new arm is reachable only after a successful
+     =strip_prefix= of =\??\= or =\\?\=, which a POSIX sandbox path has not. Needs its
+     owner plus the =ah-w6f= artifact, which no run has produced since (the job has failed
+     earlier each time).
+  2. The gate is *capacity-bound*. In run 39416216194 all three required jobs that reported
+     failed environmentally: a flaky =ah-extensions= race, a 45-minute timeout overrun by
+     33 seconds, and =ld returned 139= on an ephemeral guest. None is fixed by editing tests.
+  3. Open items with owners, each recorded with why it was left: the =ah-extensions= race
+     (its own issue), the =Commercial platform= timeout, =mandatory()='s guarantee that it
+     does not give, =ah-native-root='s 40 integration tests that run in no CI job, and
+     =test-agents-branch-ci-contract= being unrunnable on macOS.
 
 * Why this exists
 
   The =Rust tests= legs fail on a layer of tests in crates the plugin-host campaign does not
-  own. Seventeen of the Linux thirty are now fixed or gated; this records what is known about
-  the rest, so the next person starts from evidence rather than from the failure list.
+  own. This records what is known about each, so the next person starts from evidence rather
+  than from the failure list.
 
-  Everything below was read from the Linux leg of run 39134145983 and its
-  =test-logs-x86_64-linux-1= artifact.
+  The sections below are in the order they were learned, oldest first; the state above is
+  what they add up to. The earliest numbers (Linux 30, darwin 44) come from run 39134145983
+  and its =test-logs-x86_64-linux-1= artifact.
 
 * Fixed or gated already
 
