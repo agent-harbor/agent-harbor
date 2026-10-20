@@ -141,3 +141,49 @@
    Adding a dev-dependency without refreshing =Cargo.lock= fails CI before a single test runs,
    because the Rust legs build =--locked=. It reads exactly like a fresh regression. Check
    with =cargo metadata --locked= (0 = consistent).
+
+* 2026-10-20: measured again on run 39246155416, and six more causes found
+
+  The Linux leg went *30 -> 26* with ah-plugin-host at 157/157 for the third run. What the
+  fixes actually did, per crate:
+
+  | crate                     | was | now | cause                                            |
+  |---------------------------+-----+-----+--------------------------------------------------|
+  | ah-proc-contain           |   7 |   2 | =hidepid= gates worked; the 2 left are the ones   |
+  |                           |     |     | this note already said were NOT =hidepid=         |
+  | llm-api-proxy             |   2 |   0 | central model constants                           |
+  | ah-server                 |   2 |   0 | -                                                 |
+  | ah-domain-types           |   1 |   0 | prefix-matching allowlist                         |
+  | ah-command-trace-server   |   2 |   1 | fixture build; the last one fixed since           |
+  | ah-delegated-agent-session|   7 |   7 | =iproute2= cleared ONE blocker, not the failure   |
+  | ah-background-proc        | new |   5 | =perl= absent from the dev shell (fixed since)    |
+
+** Corrected: "iproute2 fixes seven" was wrong
+
+  The =ip (iproute2)= error is gone from the log entirely, so that fix worked -- but the same
+  seven tests now fail one step later:
+
+  #+begin_example
+  agent-harbor sandbox: Failed to establish the sandbox's private mount tree:
+      Process execution failed: Failed to mount /proc: EPERM: Operation not permitted
+  #+end_example
+
+  Mounting =/proc= inside the sandbox's namespace is denied on these runners. That is a
+  capability question for whoever owns =ah-delegated-agent-session='s native sandbox, and it
+  sits *underneath* the tool gap, so clearing the tool only revealed it.
+
+** ah-agents =live_anti_halting= (2) -- examined, not solved
+
+  =test_in_band_takeover_adopts_the_tree_and_session_end_reaps_it= and
+  =test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick= fail on "the taken-over
+  tree keeps running". They spawn =/bin/sh -c "sleep 100000"= through
+  =ah_test_process_tree::ProcessTree=, so the tree starts; what fails is adoption or
+  termination. Ruled out: =perl= (they do not use it) and =hidepid= hiding the
+  =/proc/*/environ= scan the helper describes -- =hidepid=invisible= hides OTHER users'
+  processes, and these are the test's own children. Needs its own look.
+
+** Still untouched
+
+  =agentharborfs-core windows_links= (3, both platforms, owner's intent),
+  =agentharborfs-daemon= (1, same Windows-semantics family), =ah-cli= (3, one already tracked),
+  =ah-background fetches_the_tray_feedback_list= (1, =Connection reset by peer=).
