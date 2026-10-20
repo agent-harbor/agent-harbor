@@ -64,6 +64,86 @@ pub fn credential_paths() -> Vec<PathBuf> {
     ]
 }
 
+/// The file whose freshness tells `agy` that the OS keyring cannot be used.
+///
+/// When `agy` (1.3.5, and 1.4.x as far as is known) fails to reach the
+/// keyring it touches this file and, for the next hour, skips the keyring and
+/// keeps its login in the token files only. Only the file's mtime matters.
+pub const AGY_KEYRING_UNAVAILABLE_MARKER_NAME: &str = "antigravity-keyring-unavailable";
+
+/// How long `agy` honours a [`AGY_KEYRING_UNAVAILABLE_MARKER_NAME`] marker
+/// after its mtime. Older markers are ignored and the keyring is tried again.
+pub const AGY_KEYRING_UNAVAILABLE_MARKER_TTL: std::time::Duration =
+    std::time::Duration::from_secs(60 * 60);
+
+/// The two keyring-unavailable markers `agy` consults for a launch whose
+/// `HOME` is `home` and whose `GEMINI_DIR` is `<home>/.gemini` (the value
+/// [`AntiGravityAgent::prepare_launch`] sets).
+///
+/// Each of `agy`'s two credential stacks has its own marker:
+///
+/// - the CLI stack: `<GEMINI_DIR>/antigravity-cli/cache/<marker>`;
+/// - the login / language-server stack: `$HOME/.gemini/cache/<marker>`
+///   (that stack ignores `GEMINI_DIR`).
+pub fn keyring_unavailable_marker_paths(home: &Path) -> [PathBuf; 2] {
+    [
+        home.join(AGY_STATE_SUBDIR)
+            .join("cache")
+            .join(AGY_KEYRING_UNAVAILABLE_MARKER_NAME),
+        home.join(".gemini").join("cache").join(AGY_KEYRING_UNAVAILABLE_MARKER_NAME),
+    ]
+}
+
+/// Make an `agy` launched with `HOME=home` keep its login in the token files
+/// under `home` and never read or write the OS keyring.
+///
+/// The keyring is per login session, not per `HOME`: an `agy` whose `HOME`
+/// is an Agent Harbor managed home still reaches the host user's keyring
+/// entry, reads the host login *ahead of* any projected token file, and saves
+/// a refreshed token back into the host entry. For a launch that projects a
+/// stored account that defeats account isolation twice over: the session
+/// runs as the host login, and a refresh overwrites the host login with the
+/// projected account's token.
+///
+/// `agy` has no setting or variable that disables the keyring. It does skip
+/// the keyring while a [`keyring_unavailable_marker_paths`] marker is fresh,
+/// so both markers are created or have their mtime set to now. Call this
+/// immediately before every launch: a marker expires after
+/// [`AGY_KEYRING_UNAVAILABLE_MARKER_TTL`], so a session that outlives it may
+/// resume using the keyring (for its next save, and for any read).
+///
+/// The environment-based fallbacks `agy` also has (SSH, container, WSL, no
+/// D-Bus session bus) are deliberately not used. Clearing
+/// `DBUS_SESSION_BUS_ADDRESS` alone is insufficient, because `agy` also
+/// treats an existing `/run/user/<uid>/bus` as a usable session bus, and it
+/// would break D-Bus users among the commands the agent runs (a libsecret
+/// git credential helper, desktop notifications, `xdg-open` portals).
+pub async fn mark_os_keyring_unavailable(home: &Path) -> std::io::Result<()> {
+    for marker in keyring_unavailable_marker_paths(home) {
+        if let Some(parent) = marker.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&marker)
+            .await?
+            .into_std()
+            .await;
+        // Opening an existing file does not change its mtime, so set it.
+        tokio::task::spawn_blocking(move || file.set_modified(std::time::SystemTime::now()))
+            .await
+            .map_err(std::io::Error::other)??;
+    }
+    Ok(())
+}
+
+/// Whether `value` is a `StoredToken` `agy` can authenticate with: auth
+/// method `consumer` or `gcp` and a non-empty `token.access_token`.
+pub fn is_usable_stored_token(value: &serde_json::Value) -> bool {
+    AntiGravityAgent::oauth_access_token(value).is_some()
+}
+
 /// Where an `agy` login was found, or was looked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyCredentialLocation {
@@ -815,6 +895,58 @@ mod tests {
             PathBuf::from(".gemini/jetski-standalone-oauth-token")
         );
         assert_eq!(paths[2], PathBuf::from(".gemini/config/config.json"));
+    }
+
+    /// Both stacks' keyring-unavailable markers are created under the given
+    /// home (never the real one), and a stale marker is made fresh again, so
+    /// every launch restarts `agy`'s one-hour file-only window.
+    #[tokio::test]
+    async fn antigravity_keyring_markers_are_created_and_refreshed() {
+        let fx = ResolverFixture::new("keyring-markers");
+        let home = fx._dir.path();
+        let markers = keyring_unavailable_marker_paths(home);
+        assert_eq!(
+            markers,
+            [
+                home.join(".gemini/antigravity-cli/cache/antigravity-keyring-unavailable"),
+                home.join(".gemini/cache/antigravity-keyring-unavailable"),
+            ]
+        );
+
+        mark_os_keyring_unavailable(home).await.expect("create markers");
+        let fresh = |path: &Path| {
+            let modified = std::fs::metadata(path).expect("marker").modified().expect("mtime");
+            std::time::SystemTime::now().duration_since(modified).unwrap_or_default()
+                < std::time::Duration::from_secs(60)
+        };
+        for marker in &markers {
+            assert!(
+                fresh(marker),
+                "{} must be fresh; {}",
+                marker.display(),
+                fx.context()
+            );
+        }
+
+        // Age both markers past agy's one-hour window, then mark again.
+        let stale = std::time::SystemTime::now() - 2 * AGY_KEYRING_UNAVAILABLE_MARKER_TTL;
+        for marker in &markers {
+            std::fs::File::options()
+                .write(true)
+                .open(marker)
+                .and_then(|file| file.set_modified(stale))
+                .expect("age marker");
+            assert!(!fresh(marker), "{}", fx.context());
+        }
+        mark_os_keyring_unavailable(home).await.expect("refresh markers");
+        for marker in &markers {
+            assert!(
+                fresh(marker),
+                "{} must be refreshed; {}",
+                marker.display(),
+                fx.context()
+            );
+        }
     }
 
     /// A token file must match the structured credential schema written by agy;
