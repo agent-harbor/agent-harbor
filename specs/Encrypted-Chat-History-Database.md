@@ -1289,13 +1289,86 @@ Constraints this places on SDS3 and later work:
     Chromium decryption through the crate's own reader would remove this
     gap. That is follow-up work.
 
-    Not hardened yet: the opens that write into a third-party agent's live
-    store to resume a session. These are the Goose and OpenCode session
-    writers, the import of a carried Goose session, and the Cursor
-    credential copy. Their open cannot be read-only. They need the same
-    settings on a read-write connection, with `quick_check` before the
-    first write. This remains open, and it is listed in the SDS2 next
-    steps. The tests are in
+    Read-write opens, implemented 2026-10-20 (verified on Linux). Some
+    opens write into a store Agent Harbor did not create, so they cannot
+    be read-only. They go through `open_foreign_sqlite_read_write` in the
+    same crate, which shares the read-only open's code. It sets the same
+    settings, including the blocked `ATTACH`, and reads them back. It
+    checks that the connection really is writable, and it always runs
+    `quick_check` before it returns, so nothing is written into a file
+    that fails the scan. It observes the isolation tripwire like a
+    read-only open. It never creates a missing file. It honours the
+    store's locks and `-wal` file, so it writes consistently into a store
+    that a running agent keeps in WAL mode, and an optional busy timeout
+    waits out that agent's lock. `trusted_schema = OFF` matters most on
+    this path, because a write fires the file's triggers. A planted
+    trigger that calls a function that is not innocuous is refused, while
+    the built-in functions of ordinary agent triggers still run. These
+    sites use it:
+    - the carried Goose session import (`carry_goose_session`) writes into
+      the `sessions.db` that goose runs with. The import used to `ATTACH`
+      the seed; it now reads the seed's rows through the hardened
+      read-only open and inserts them with bound parameters;
+    - the OpenCode session writer, when it rebuilds a trimmed or extended
+      session from a stored `opencode.db` that serves as its schema
+      template;
+    - the Cursor credential copy, which writes `cursorAuth/*` rows into the
+      `state.vscdb` in the agent's home;
+    - the Chromium cookie writer of `browser-credentials-migration`, which
+      writes into a browser profile's `Cookies` store. The grep audit for
+      other read-write opens found this site; every other read-write open
+      in the workspace is of a database Agent Harbor creates.
+
+    The Goose and OpenCode session writers also read a stored database
+    back. They opened that copy read-write, and now open it read-only and
+    immutable through `open_foreign_sqlite`, because the staged copy is
+    private and nothing else writes it.
+
+    The cost of `quick_check` on a large store was measured for the Cursor
+    credential lookup, which reads a few `cursorAuth/*` rows from
+    `ItemTable` of a `state.vscdb` that a long-used Cursor profile grows to
+    hundreds of megabytes, almost all of it chat state in `cursorDiskKV`.
+    `crates/ah-foreign-sqlite/examples/quick_check_cost.rs` builds a
+    synthetic 202 MB store of that shape and times the lookup in a release
+    build (SQLite 3.39.4 / SQLCipher 4.5.3, Linux, NVMe, 2026-10-20, two
+    runs of five). With the whole-file scan the lookup takes 76–80 ms. With
+    the scan bounded to `ItemTable` it takes about 0.09 ms, and with no
+    scan about 0.05 ms. The whole-file figure is a warm read. The host's
+    ZFS cache ignores the request to drop the file from memory, so a cold
+    read could not be measured without root. A cold read of the whole file
+    on a slower disk costs a full 200 MB read. The scan grows with the
+    file, and the lookup runs on every Cursor launch and status check, so
+    the lookup now uses a bounded scan, `IntegrityScan::QuickCheckTables`.
+    It runs `PRAGMA quick_check('sqlite_master')` and then
+    `PRAGMA quick_check('ItemTable')` (SQLite 3.33+). The second verifies
+    every page of the table's b-tree, its indexes and its overflow chains.
+    It does not check the schema b-tree or the free-page list: SQLite's
+    partial check covers the free-page list only when root page 1 is among
+    its roots. Every statement on the connection parses the schema, so the
+    first check covers it, and with it the free-page list. The scan then
+    requires `ItemTable` to be a plain table that can be read under
+    `trusted_schema = OFF`. The security property holds for this reader:
+    every page its connection parses has been checked before the caller's
+    first query, and no other page of the file is read. As with the
+    whole-file scan, SQLite parses the schema to compile the first pragma,
+    before any check has run; `cell_size_check` covers that parse. A view
+    or a virtual table under the checked name would make the bounded scan
+    check nothing, so it is refused. An empty table list falls back to the
+    whole-file scan. Re-measured with the schema check included (same
+    host, five runs), the bounded lookup takes 0.096 ms warm and 0.091 ms
+    with the file evicted, against 73 ms for the whole-file scan. The
+    tests `test_bounded_quick_check_verifies_the_named_tables_only`,
+    `test_bounded_quick_check_refuses_masquerade_and_non_database` and
+    `test_bounded_quick_check_checks_the_schema_table` cover it. A corrupt
+    page in another table is not read, a corrupt page in the named table
+    is refused, a schema b-tree whose keys are out of order is refused
+    (it still loads and reads without a scan), and a view, a virtual table
+    or a non-database file is refused. The Cursor test refuses an
+    `ItemTable` that is a view.
+    The read-write opens keep the whole-file scan, because a write can
+    touch any page.
+
+    The read-only tests are in
     `crates/ah-foreign-sqlite/tests/hardened_open.rs`. A valid fixture
     opens with every setting in effect. The connection can write no row,
     no schema and no attached file. A planted view that calls
@@ -1311,6 +1384,35 @@ Constraints this places on SDS3 and later work:
     The Goose watcher, the recorder's
     discovery, agy and the resumed-session sources are covered only by
     their existing tests on valid stores.
+
+    The read-write tests are in
+    `crates/ah-foreign-sqlite/tests/hardened_write_open.rs`. A valid
+    store opens with every setting in effect, is writable, and takes the
+    write, and its own trigger, which uses only built-in functions, still
+    fires. The write also lands in a store whose owner holds it open in WAL
+    mode with frames not yet checkpointed, and the owner's connection sees
+    it. A planted trigger that calls `sqlcipher_export()` is refused on the
+    insert that would fire it. An unhardened control fires the same trigger
+    and exports the whole store into an attached file. `ATTACH` is refused.
+    A store with one corrupt page is refused before any write, and it is
+    left byte for byte unchanged with no journal beside it. An unhardened
+    control writes into the same file. A missing file is not created, and
+    a file the process cannot write is refused. The isolation tests cover
+    the read-write open in both directions. Each routed site has a
+    regression test that fails when the site goes back to a plain open:
+    `goose_carry_writes_the_store_through_hardened_open` and
+    `goose_session_is_imported_into_a_store_in_wal_use` (carried Goose
+    import), `test_trim_uses_hardened_opens_for_the_stored_database`
+    (OpenCode writer),
+    `test_trim_and_inject_read_the_stored_database_through_hardened_open`
+    (Goose writer),
+    `test_populate_database_with_credentials_uses_hardened_read_write_open`
+    (Cursor) and
+    `test_write_cookies_refuses_planted_unsafe_trigger_through_hardened_open`
+    (Chromium writer). The planted-trigger tests first check that the
+    engine is SQLCipher. On plain SQLite `sqlcipher_export` does not exist,
+    so a plain open would fail with the same error and the test could not
+    tell the two opens apart.
 
   - Second condition, enforced by a tripwire (verified on Linux). The
     rule is a property of a process, so `ah_foreign_sqlite::isolation`
