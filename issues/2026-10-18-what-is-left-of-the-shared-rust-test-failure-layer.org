@@ -71,7 +71,31 @@
      this session was cancelled by my own pushes, so the first lint result I ever read was
      this one -- the queue depth had hidden two trivially fixable failures behind a story
      about fleet capacity.
-  3. Open items with owners, each recorded with why it was left: the =ah-extensions= race
+  3. =Commercial platform Postgres tests= is *out of clock, not broken*, and the job's own
+     comment already predicted why. Measured from run 39433389667 (killed at the 45-minute
+     mark, 45m46s wall):
+
+     | 16:32:22 -> 16:37:04 |  4m42s | devshell + yarn + dep alignment                   |
+     | 16:37:04 -> 16:50:22 | 13m18s | =check-cross-tree-generated-artifacts= (dev build) |
+     | 16:50:22 -> 16:57:13 |  6m39s | =test-platform= (test-profile build)              |
+     | 16:57:14 -> 17:17:36 | 20m22s | nextest, 1508 tests / 95 binaries -- killed       |
+
+     *19m52s of the 45-minute budget is two cold cargo builds of the same workspace in two
+     different profiles*, and nextest emitted no =FAIL= before the kill -- it was still
+     making progress. The run that passed took 35m14s. So the variable is how warm that
+     runner slot's =CARGO_TARGET_DIR= is, exactly as =timeout-minutes: 45= was written to
+     signal. Raising the timeout stays declined: it would convert a cold-cache signal into
+     a longer occupancy of the host that caused it.
+
+     *A red herring to not repeat:* the Postgres log looks like catastrophic I/O
+     starvation -- a checkpoint writing 2665 buffers (21 MiB) with =write=269.393 s=, i.e.
+     79 KiB/s. It is not. That is a =checkpoint starting: time= checkpoint, which Postgres
+     throttles on purpose, and 269.393s is =checkpoint_completion_target= 0.9 x
+     =checkpoint_timeout= 300s = 270s almost to the decimal. The =immediate force wait=
+     checkpoints in the same log run at 100-290 MiB/s on the same disk. I read this as
+     contention first; the budget table above is the honest measurement.
+
+  4. Open items with owners, each recorded with why it was left: the =ah-extensions= race
      (its own issue), the =Commercial platform= timeout, =mandatory()='s guarantee that it
      does not give, =ah-native-root='s 40 integration tests that run in no CI job, and
      =test-agents-branch-ci-contract= being unrunnable on macOS.
