@@ -2379,11 +2379,23 @@ impl SpecRefineArgs {
     /// dedicated branch (best-effort). For `no-commit`, remind the operator the
     /// applied edits are uncommitted. Other modes need nothing here.
     fn finalize_delivery(&self, project_dir: &Path, delivery_branch: Option<&str>) {
+        self.finalize_delivery_with_gh(project_dir, delivery_branch, "gh");
+    }
+
+    /// [`Self::finalize_delivery`] with the `gh` program named, so a test can
+    /// name one that does not exist instead of emptying `PATH` — which hid
+    /// `git` from every concurrently running test.
+    fn finalize_delivery_with_gh(
+        &self,
+        project_dir: &Path,
+        delivery_branch: Option<&str>,
+        gh: &str,
+    ) {
         match self.delivery {
             DeliveryMode::Pr => {
                 if let Some(branch) = delivery_branch {
                     if let Ok(repo_root) = infer_refinement_repo_root(project_dir) {
-                        prepare_pull_request(&repo_root, branch);
+                        prepare_pull_request(&repo_root, branch, gh);
                     }
                 }
             }
@@ -5434,10 +5446,10 @@ fn ensure_delivery_branch(repo: &Path, branch: &str) -> Result<()> {
 /// PR; otherwise it degrades gracefully to `branch` behavior by printing the
 /// exact `gh pr create` command and the branch to push. Never hard-fails the
 /// campaign — a missing/erroring `gh` is reported, not propagated.
-fn prepare_pull_request(repo: &Path, branch: &str) {
+fn prepare_pull_request(repo: &Path, branch: &str, gh: &str) {
     use std::process::Command;
 
-    let gh_available = Command::new("gh")
+    let gh_available = Command::new(gh)
         .arg("--version")
         .current_dir(repo)
         .output()
@@ -5455,7 +5467,7 @@ fn prepare_pull_request(repo: &Path, branch: &str) {
     }
 
     let title = format!("spec(refine): applied refinement findings for {branch}");
-    let status = Command::new("gh")
+    let status = Command::new(gh)
         .args([
             "pr", "create", "--head", branch, "--fill", "--title", &title,
         ])
@@ -6948,20 +6960,16 @@ mod tests {
             "pr switched to the refinement branch"
         );
 
-        // Force `gh` to be absent by pointing PATH at an empty dir, then confirm
-        // the finalize step degrades gracefully (no panic).
-        let empty_bin = tmp.path().join("empty-bin");
-        std::fs::create_dir_all(&empty_bin).unwrap();
-        let prev_path = std::env::var("PATH").unwrap_or_default();
-        // SAFETY: single-threaded test; restored immediately after the call.
-        unsafe {
-            std::env::set_var("PATH", &empty_bin);
-        }
+        // Name a `gh` that does not exist, then confirm the finalize step
+        // degrades gracefully (no panic). Emptying PATH instead hid `git` from
+        // every test running alongside this one.
+        let missing_gh = tmp.path().join("no-such-dir").join("gh");
         // Must not panic; best-effort PR prep prints a fallback instruction.
-        args.finalize_delivery(&project_dir, branch.as_deref());
-        unsafe {
-            std::env::set_var("PATH", prev_path);
-        }
+        args.finalize_delivery_with_gh(
+            &project_dir,
+            branch.as_deref(),
+            &missing_gh.to_string_lossy(),
+        );
     }
 
     // `test_refine_resumes_from_ledger` lived here. M36 re-homed it onto the
