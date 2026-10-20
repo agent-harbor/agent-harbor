@@ -8040,6 +8040,25 @@ impl AgentStartArgs {
                 // comparing the two paths (`branch_context::view_presence`) —
                 // without this it could only refuse.
                 extended_mount_rw.extend(crate::branch_context::provider_path_to_keep_visible());
+                // The AH-managed agent home (`config.home_dir`, under
+                // `AH_HOME/agents/<agent>`) is a launch input: it holds the
+                // agent's seeded configuration and credentials and the prompt
+                // hand-off file its stdin is redirected from. An `AH_HOME`
+                // under `/tmp` puts it under the sandbox's private `/tmp`,
+                // where it would not exist for the agent: the prompt
+                // redirect then fails before the agent starts.
+                // Binding it carries it across that tmpfs; elsewhere it is a
+                // self-bind of a directory the dynamic posture already lets the
+                // agent write, as the macOS arm grants it. A host-home launch
+                // runs against the caller's real home, which is not ours to
+                // bind.
+                if self.home_isolation.enabled() && config.home_dir.is_dir() {
+                    tracing::info!(
+                        home_dir = %config.home_dir.display(),
+                        "Linux sandbox: binding the managed agent home read-write"
+                    );
+                    extended_mount_rw.push(config.home_dir.clone());
+                }
 
                 let allow_vms = self.allow_vms.unwrap_or(true) || self.allow_kvm == Some(true);
                 let allow_kvm = self.allow_kvm.unwrap_or_else(|| {
