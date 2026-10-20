@@ -232,11 +232,15 @@ class RealtimeTalker(Talker):
         if data:
             await self._send({"type": "input_audio_buffer.append", "audio": base64.b64encode(data).decode()})
 
-    async def commit_and_respond(self):
+    async def commit_and_respond(self, respond=True):
         tail = self.resample(b"", last=True)
         if tail:
             await self._send({"type": "input_audio_buffer.append", "audio": base64.b64encode(tail).decode()})
         await self._send({"type": "input_audio_buffer.commit"})
+        if respond:
+            await self.respond()
+
+    async def respond(self):
         await self._send({"type": "response.create"})
 
     async def cancel(self, response_id=None, item_id=None, audio_end_ms=None):
@@ -391,9 +395,14 @@ class GeminiTalker(Talker):
         await self._send({"realtimeInput": {"audio": {
             "data": base64.b64encode(pcm16k).decode(), "mimeType": f"audio/pcm;rate={IN_RATE}"}}})
 
-    async def commit_and_respond(self):
+    async def commit_and_respond(self, respond=True):
+        # activityEnd both ends the user's turn and starts the reply; a
+        # cancelled reply ends at once here, so there is never a deferral.
         self._expect()
         await self._send({"realtimeInput": {"activityEnd": {}}})
+
+    async def respond(self):
+        pass
 
     async def cancel(self, response_id=None, item_id=None, audio_end_ms=None):
         # The server stops on the next activityStart; report the end now and

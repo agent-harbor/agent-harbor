@@ -4,7 +4,8 @@
 
     POST {brain}/v1/brain/events
     {"name": "Harbor",
-     "events": [{"type": "user",   "text": "which repositories are here?"},
+     "events": [{"type": "conversation_start"},
+                {"type": "user",   "text": "which repositories are here?"},
                 {"type": "talker", "text": "Let me check.", "interrupted": false},
                 {"type": "note",   "text": "...", "status": "spoken"}]}
     -> {"note": "There are five: ..." | null, "raw": "<agent reply>", "elapsed": 4.2}

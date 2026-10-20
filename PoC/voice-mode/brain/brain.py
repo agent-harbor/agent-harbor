@@ -298,14 +298,17 @@ class Brain:
     def think(self, events, name):
         """One conductor update in, (note or None, raw reply) out.
 
-        events: [{"type": "user", "text"}, {"type": "talker", "text",
+        events: [{"type": "conversation_start"}, {"type": "user", "text"}, {"type": "talker", "text",
         "interrupted"?}, {"type": "talker_interrupted", "heard"},
         {"type": "note", "text", "status": "spoken" | "interrupted"}]
         """
         lines = []
         for e in events:
             kind = e.get("type")
-            if kind == "user":
+            if kind == "conversation_start":
+                lines.append("(A new voice conversation has started: the user has not heard anything said in "
+                             "earlier conversations, so answer again what they ask again.)")
+            elif kind == "user":
                 lines.append(f'User: "{e.get("text", "")}"')
             elif kind == "talker":
                 cut = " (the user interrupted it here)" if e.get("interrupted") else ""

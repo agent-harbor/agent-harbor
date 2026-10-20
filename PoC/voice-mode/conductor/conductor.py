@@ -130,6 +130,7 @@ class Conductor:
         self.responses = {}  # id -> {"kind", "turn", "text", "audio_bytes", ...}
         self.active = None  # id of the response being generated
         self.cancelled = set()
+        self.deferred = deque()  # responses to ask for once the active (cancelled) one ends
         self.last_play_start = 0.0
         self.quiet_since = time.time()
         # turns
@@ -138,7 +139,7 @@ class Conductor:
         self.cur = None
         self.turn_audio = bytearray()
         # brain
-        self.brain_events = []
+        self.brain_events = [{"type": "conversation_start", "turn": 0}]
         self.brain_trigger = asyncio.Event()
         self.brain_busy = False
         self.brain_pending_user = False
@@ -148,7 +149,7 @@ class Conductor:
     # -- state ------------------------------------------------------------
     @property
     def talker_busy(self):
-        return bool(self.requests) or self.active is not None or self.player.playing
+        return bool(self.requests or self.deferred) or self.active is not None or self.player.playing
 
     def conditions(self):
         return Conditions(user_speaking=self.detector.speaking, user_turn_open=self.detector.turn_open,
@@ -208,6 +209,7 @@ class Conductor:
         tag, played = self.player.flush()
         for request in self.requests:
             request["cancel"] = True  # cancel it as soon as it starts
+        self.deferred.clear()  # its audio is committed; the new turn's response covers it
         rid = self.active or tag
         resp = self.responses.get(rid)
         if resp is not None:
@@ -239,8 +241,15 @@ class Conductor:
         self.cur["turn_end"] = now
         self.tl.event(f"turn complete ({how}) -> talker + STT")
         n = self.turn_no
-        self.requests.append({"kind": "reply", "turn": n})
-        await self.talker.commit_and_respond()
+        if self.active is not None and self.active in self.cancelled:
+            # The talker is still winding down a cancelled response; a second
+            # response.create would be refused. Commit now, respond after.
+            await self.talker.commit_and_respond(respond=False)
+            self.deferred.append({"kind": "reply", "turn": n})
+            self.tl.event("talker still stopping its cancelled reply: the answer waits for it")
+        else:
+            self.requests.append({"kind": "reply", "turn": n})
+            await self.talker.commit_and_respond()
         self.quiet_since = now
         if self.stt is not None:
             asyncio.create_task(self._transcribe(n, bytes(self.turn_audio)))
@@ -293,11 +302,18 @@ class Conductor:
                 if resp is not None:
                     resp["text"] += ev.text
             elif ev.kind == "response_done":
-                self._response_done(ev.response_id or self.active, ev.status, now)
+                await self._response_done(ev.response_id or self.active, ev.status, now)
             elif ev.kind == "error":
                 self.tl.event(f"talker error: {ev.text}")
                 if "active response" in (ev.text or "") and self.requests:
-                    self.requests.pop()  # that response.create was refused
+                    # That response.create was refused: ask again once the active one ends.
+                    request = self.requests.pop()
+                    if self.active is None:
+                        self.requests.append(request)
+                        await asyncio.sleep(0.2)
+                        await self.talker.respond()
+                    else:
+                        self.deferred.append(request)
             elif ev.kind == "user_transcript" and ev.text:
                 self.tl.event(f"talker heard: {ev.text.strip()!r}")
             elif ev.kind == "closed":
@@ -306,10 +322,13 @@ class Conductor:
                 return
             await self.maybe_deliver()
 
-    def _response_done(self, rid, status, now):
+    async def _response_done(self, rid, status, now):
         resp = self.responses.get(rid)
         if self.active == rid:
             self.active = None
+            if self.deferred:
+                self.requests.append(self.deferred.popleft())
+                await self.talker.respond()
         if resp is None or resp.get("done"):
             return
         resp["done"] = now
@@ -333,6 +352,9 @@ class Conductor:
                 event["interrupted"] = True
             self._brain_event(event)
         if not self.player.playing:
+            if resp.get("ran_dry") and not cut:
+                resp["play_end"] = resp.pop("ran_dry")
+                self.tl.event(f"talker finished speaking{self._stalls(resp)}", now)
             self.quiet_since = now
 
     def _on_play_start(self, tag, now):
@@ -340,6 +362,14 @@ class Conductor:
         if resp is None:
             return
         self.last_play_start = now
+        if "play_start" in resp:
+            gap = now - resp.pop("ran_dry", now)
+            resp["gaps"] = resp.get("gaps", 0) + gap
+            resp["stalls"] = resp.get("stalls", 0) + 1
+            if resp["stalls"] == 1:
+                self.tl.event(f"talker audio resumes after a {gap:.2f}s gap (further stalls are summed up "
+                              "at the end)", now)
+            return
         resp["play_start"] = now
         if resp["kind"] == "note":
             waited = now - resp["injected"]
@@ -350,11 +380,23 @@ class Conductor:
                 t.setdefault("first_audio", now)
             self.tl.event(f"talker first audio{self._eos_offset(now, resp['turn'])}", now)
 
+    @staticmethod
+    def _stalls(resp):
+        if not resp.get("stalls"):
+            return ""
+        return f" (playback stalled {resp['stalls']}x, {resp['gaps']:.1f}s in all, waiting for the talker)"
+
     def _on_play_drained(self, tag, now):
         resp = self.responses.get(tag)
+        if resp is not None and not resp.get("done"):
+            # The talker streams slower than real time: playback ran dry mid-reply.
+            resp["ran_dry"] = now
+            if not resp.get("stalls"):
+                self.tl.event("talker audio ran dry: it streams slower than real time", now)
+            return
         if resp is not None:
             resp["play_end"] = now
-            self.tl.event("talker finished speaking", now)
+            self.tl.event(f"talker finished speaking{self._stalls(resp)}", now)
         self.quiet_since = now
 
     # -- brain ---------------------------------------------------------------
@@ -384,7 +426,7 @@ class Conductor:
             self.brain_trigger.clear()
             if not any(e["type"] == "user" for e in self.brain_events):
                 continue  # already sent with the previous request
-            order = {"user": 0, "talker": 1, "talker_interrupted": 2, "note": 3}
+            order = {"conversation_start": -1, "user": 0, "talker": 1, "talker_interrupted": 2, "note": 3}
             events = sorted(self.brain_events, key=lambda e: (e.get("turn", 0), order.get(e["type"], 9)))
             self.brain_events = []
             self.brain_pending_user = False

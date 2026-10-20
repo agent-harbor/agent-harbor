@@ -89,6 +89,7 @@ async def test_note_waits_for_the_talker_then_is_spoken():
     c, lines = await converse({0: "start", 40: "end"}, 60, brain, ["Which repositories are here?"])
     # The brain heard the user and what the talker said.
     sent = brain.requests[0]
+    assert sent[0]["type"] == "conversation_start"
     assert {"type": "user", "turn": 1, "text": "Which repositories are here?"} in sent
     assert any(e["type"] == "talker" and e["text"] == "Let me check that for you." for e in sent)
     # The note arrived during or after "let me check" and was injected only once the talker finished.

@@ -42,11 +42,12 @@ def make_brain(reply):
 
 def test_think_primes_once_and_describes_events():
     b = make_brain("NOTE: Five.")
-    note, raw = b.think([{"type": "user", "text": "which repos?"},
+    note, raw = b.think([{"type": "conversation_start"}, {"type": "user", "text": "which repos?"},
                          {"type": "talker", "text": "Let me check."}], "Harbor")
     assert note == "Five." and raw == "NOTE: Five."
     first = b.agent.prompts[0]
     assert "silent thinking partner" in first and "named Harbor" in first
+    assert "new voice conversation" in first
     assert 'User: "which repos?"' in first and 'Talker: "Let me check."' in first
     b.think([{"type": "note", "text": "Five.", "status": "spoken"},
              {"type": "talker", "text": "Once upon", "interrupted": True}], "Harbor")
