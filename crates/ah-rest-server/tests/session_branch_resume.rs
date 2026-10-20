@@ -199,9 +199,29 @@ fn task_request(
     }
 }
 
+/// The agent version [`history`] records for an agent whose fork writer
+/// stamps one.
+fn recorded_version(agent_type: &AgentType) -> Option<&'static str> {
+    match agent_type {
+        AgentType::Codex => Some("0.128.0"),
+        AgentType::ClaudeCode => Some("2.1.0"),
+        _ => None,
+    }
+}
+
 /// A two-turn history: one user turn, one agent reply.
+///
+/// The Codex and Claude Code fork writers stamp the version the forked
+/// session recorded, else the installed agent's, and otherwise refuse
+/// (`specs/Native-Session-Migration.md` R5). The history records one (as the
+/// Codex rollout hook does from `session_meta.cli_version`), so the branch
+/// does not depend on whichever agents the machine happens to have
+/// installed.
 fn history(agent_type: AgentType, cwd: &Path) -> ObservedEventTimeline {
-    let metadata = SessionMetadata::new(Uuid::new_v4().to_string(), cwd.to_path_buf());
+    let mut metadata = SessionMetadata::new(Uuid::new_v4().to_string(), cwd.to_path_buf());
+    if let Some(version) = recorded_version(&agent_type) {
+        metadata = metadata.with_agent_version(version);
+    }
     let mut timeline = ObservedEventTimeline::new(agent_type, metadata);
     timeline.push_event(ObservedEvent::new(
         "e1".into(),
@@ -424,6 +444,12 @@ async fn a_branch_of_a_resumable_agent_resumes_the_seeded_session() -> anyhow::R
             !seeded.contains(INJECTED),
             "{name}: the injected message is not a turn of the seeded session"
         );
+        if let Some(version) = recorded_version(&agent_type) {
+            assert!(
+                seeded.contains(&format!("\"{version}\"")),
+                "{name}: the seeded session is stamped with the recorded version {version}"
+            );
+        }
     }
 
     server.stop().await;
