@@ -244,6 +244,36 @@ pub enum TakeoverError {
     Containment(#[from] crate::containment::ContainmentError),
 }
 
+/// Ownership of a tree reserved by
+/// [`BackgroundProcessManager::prepare_take_over`] and not yet adopted.
+///
+/// Holding one means the tree is **contained**: dropping it without adopting
+/// it releases the containment handle (which terminates nothing on its own),
+/// so a caller that cannot go through with the takeover must either adopt it
+/// or terminate the tree itself.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct PreparedTakeover {
+    root_pid: u32,
+    entry: TakenOver,
+}
+
+#[cfg(unix)]
+impl PreparedTakeover {
+    /// The pid the reserved tree is rooted at.
+    #[must_use]
+    pub fn root_pid(&self) -> u32 {
+        self.root_pid
+    }
+
+    /// Terminate the reserved tree instead of adopting it (the takeover could
+    /// not be completed after all). Returns the pids still alive afterwards.
+    #[must_use]
+    pub fn terminate(self) -> Vec<u32> {
+        self.entry.terminate()
+    }
+}
+
 /// Why an interaction with a taken-over process failed.
 #[cfg(unix)]
 #[derive(Debug, thiserror::Error)]
@@ -648,6 +678,58 @@ impl BackgroundProcessManager {
         Ok(id)
     }
 
+    /// Reserve ownership of the tree rooted at `root_pid` **before** anything
+    /// detaches it from the agent: the configuration is checked and the
+    /// `ah-proc-contain` handle is attached here, so the only step left is
+    /// [`Self::adopt_prepared`], which cannot fail.
+    ///
+    /// This is what makes "never half-detached" hold. Attaching the
+    /// containment after the agent's call has already been released would
+    /// leave a running, detached command in no manager — not terminated at
+    /// session end, not reachable by `kill` — whenever the attach failed.
+    ///
+    /// The caller is the live monitor's single task, so no second takeover can
+    /// take the capacity between this call and the adoption.
+    ///
+    /// # Errors
+    ///
+    /// - [`TakeoverError::Disabled`] when interactive background management is
+    ///   off;
+    /// - [`TakeoverError::AtCapacity`] at `max_concurrent`;
+    /// - [`TakeoverError::Containment`] when the tree cannot be contained.
+    #[cfg(unix)]
+    pub fn prepare_take_over(
+        &self,
+        root_pid: u32,
+        terminal: Option<TerminalSession>,
+    ) -> Result<PreparedTakeover, TakeoverError> {
+        self.ensure_can_take_over()?;
+        Ok(PreparedTakeover {
+            root_pid,
+            entry: TakenOver {
+                containment: TreeContainment::attach(root_pid)?,
+                terminal,
+            },
+        })
+    }
+
+    /// Adopt a tree [`Self::prepare_take_over`] already reserved. Infallible
+    /// by construction: the containment is attached and the capacity checked.
+    #[cfg(unix)]
+    pub fn adopt_prepared(&mut self, prepared: PreparedTakeover, name: String) -> Uuid {
+        let PreparedTakeover { root_pid, entry } = prepared;
+        let id = self.register(root_pid, name);
+        self.taken_over.insert(id, entry);
+        tracing::info!(
+            component = "ah-background-proc",
+            operation = "take_over",
+            pid = root_pid,
+            background_id = %id,
+            "took a hung foreground command over; Agent Harbor now owns its tree"
+        );
+        id
+    }
+
     /// Whether [`Self::take_over`] would accept another tree right now, as far
     /// as the configuration goes (enabled, below `max_concurrent`).
     ///
@@ -725,7 +807,9 @@ impl BackgroundProcessManager {
             .terminal
             .as_ref()
             .ok_or(InteractError::NoTerminal(id))?;
-        terminal.send(&keys.to_bytes())?;
+        // A terminal's line discipline interprets the keys; a pipe-backed
+        // process gets what a terminal would have done with them.
+        terminal.send_keys(keys)?;
         if let Some(process) = self.processes.get_mut(&id) {
             // Interaction resets the auto-termination timer.
             process.refresh_timeout();
@@ -1361,7 +1445,7 @@ exit 0;
         let pid = child.id();
         drop(slave); // only the child needs the slave
 
-        let terminal = TerminalSession::new(master, 80, 24).expect("terminal session");
+        let terminal = TerminalSession::new(master, 80, 24, b"").expect("terminal session");
         let mut manager = BackgroundProcessManager::default();
         let id = manager
             .take_over(pid, "sh -c <echo reader>".to_string(), Some(terminal))
@@ -1456,7 +1540,7 @@ exit 0;
         let root = child.id();
         drop(slave);
 
-        let terminal = TerminalSession::new(master, 80, 24).expect("terminal session");
+        let terminal = TerminalSession::new(master, 80, 24, b"").expect("terminal session");
         let mut manager = BackgroundProcessManager::default();
         let id = manager
             .take_over(root, "sh -c <read>".to_string(), Some(terminal))
@@ -1496,6 +1580,123 @@ exit 0;
         );
         let survivors = manager.terminate_all();
         assert!(survivors.is_empty(), "{survivors:?} {log}");
+    }
+
+    /// A command taken over from an agent that gave it pipes (or a file) runs
+    /// on pipes the recorder holds: its outputs are shown as lines on the
+    /// snapshot (a pipe's bare newlines rendered as a terminal would print
+    /// them, not as a staircase), text and Enter reach its standard input as a
+    /// line, Ctrl-C reaches its process group as `SIGINT` (no line discipline
+    /// would turn the key into one), and Ctrl-D closes its input.
+    #[test]
+    fn test_pipe_backed_takeover_snapshot_send_keys_ctrl_c_and_ctrl_d() {
+        use std::os::fd::OwnedFd;
+
+        let mut log = TestLog::new("pipe_backed_takeover");
+        let mut tree = ProcessTree::new("bgproc_pipes");
+        let spawn_reader = |tree: &mut ProcessTree| {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    "echo READY; while IFS= read -r line; do echo \"GOT:$line\"; done; echo EOF-SEEN; \
+                     sleep 100000",
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            let child = tree.spawn(&mut command).expect("spawn the pipe reader");
+            let pid = child.id();
+            let stdin: OwnedFd = child.stdin.take().expect("stdin").into();
+            let stdout: OwnedFd = child.stdout.take().expect("stdout").into();
+            // The tree's root leads its own process group, as a taken-over
+            // command leads its own session.
+            let terminal =
+                TerminalSession::from_pipes(Some(stdin), vec![stdout], pid, 80, 24, b"earlier: ")
+                    .expect("pipe-backed session");
+            (pid, terminal)
+        };
+        let lines = |manager: &BackgroundProcessManager, id| {
+            manager.pty_snapshot(id).map(|snap| snap.recent_output).unwrap_or_default()
+        };
+
+        let (pid, terminal) = spawn_reader(&mut tree);
+        assert!(!terminal.is_terminal() && terminal.master_fd().is_none());
+        let mut manager = BackgroundProcessManager::default();
+        let id = manager
+            .take_over(pid, "sh -c <pipe reader>".to_string(), Some(terminal))
+            .expect("take over the pipe-backed process");
+        manager
+            .send_keys(id, &KeySequence::from_text("hello").enter())
+            .expect("send keys");
+        let echoed = poll_until(Instant::now() + Duration::from_secs(5), || {
+            lines(&manager, id).iter().any(|line| line == "GOT:hello")
+        });
+        log.line(format!("after hello: {:?}", lines(&manager, id)));
+        assert!(
+            echoed,
+            "the line reached the process, and its answer is a line of its own (no staircase): \
+             {:?}: {log}",
+            lines(&manager, id)
+        );
+        assert_eq!(
+            lines(&manager, id)[0],
+            "earlier: READY",
+            "the screen starts with what the process printed before the takeover: {log}"
+        );
+        manager
+            .send_keys(id, &KeySequence::new().key(crate::keys::SpecialKey::CtrlC))
+            .expect("send Ctrl-C");
+        let interrupted = poll_until(Instant::now() + Duration::from_secs(5), || terminated(pid));
+        log.line(format!("after Ctrl-C: {:?}", lines(&manager, id)));
+        assert!(
+            interrupted,
+            "Ctrl-C (SIGINT to the group) ended the reader: {log}"
+        );
+        assert!(
+            !lines(&manager, id).iter().any(|line| line == "EOF-SEEN"),
+            "it was interrupted, not given end-of-file: {log}"
+        );
+        assert!(manager.terminate_all().is_empty(), "{log}");
+
+        // Ctrl-D: end of input.
+        let (pid, terminal) = spawn_reader(&mut tree);
+        let id = manager
+            .take_over(pid, "sh -c <pipe reader>".to_string(), Some(terminal))
+            .expect("take over the second reader");
+        manager
+            .send_keys(id, &KeySequence::new().key(crate::keys::SpecialKey::CtrlD))
+            .expect("send Ctrl-D");
+        let eof = poll_until(Instant::now() + Duration::from_secs(5), || {
+            lines(&manager, id).iter().any(|line| line == "EOF-SEEN")
+        });
+        log.line(format!("after Ctrl-D: {:?}", lines(&manager, id)));
+        assert!(eof, "Ctrl-D closed the process's input: {log}");
+        assert!(
+            manager.send_keys(id, &KeySequence::from_text("late")).is_err(),
+            "nothing more can be typed once the input is closed: {log}"
+        );
+        assert!(manager.terminate_all().is_empty(), "{log}");
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(5), || terminated(pid)),
+            "{log}"
+        );
+    }
+
+    /// The block's "LAST OUTPUT" lines are what a terminal would show of the
+    /// bytes: a pipe's bare newlines start new lines, carriage-return progress
+    /// redraws collapse, escape sequences are interpreted rather than quoted.
+    #[test]
+    fn test_rendered_lines_show_output_as_a_terminal_would() {
+        let piped = b"step 1\nprogress 10%\rprogress 99%\n\x1b[1mbold\x1b[0m prompt> ";
+        assert_eq!(
+            crate::pty_screen::rendered_lines(piped, true, 80, 10),
+            vec!["step 1", "progress 99%", "bold prompt> "]
+        );
+        assert_eq!(
+            crate::pty_screen::rendered_lines(b"a\r\nb\r\nc", false, 80, 2),
+            vec!["b", "c"]
+        );
+        assert!(crate::pty_screen::rendered_lines(b"", true, 80, 10).is_empty());
     }
 
     fn set_cloexec(fd: i32) {

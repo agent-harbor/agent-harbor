@@ -204,6 +204,23 @@ pub fn recorded_agent_capability(agent_software: Option<&str>) -> ForegroundDeli
         .foreground_delivery()
 }
 
+/// The harness the takeover transport was verified against that the recorded
+/// agent (`agent_software`, the recorder's `--agent-software`) runs its
+/// commands through ([`ah_agents::command_trace_bridge::live_anti_halting::TAKEOVER_VERIFIED_HARNESSES`]),
+/// if it is one.
+#[must_use]
+pub fn takeover_harness(agent_software: Option<&str>) -> Option<&'static str> {
+    let named = agent_software.map(str::trim).filter(|name| !name.is_empty())?;
+    match named.parse::<AgentSoftware>().ok()? {
+        AgentSoftware::Claude => Some("claude_code"),
+        AgentSoftware::Codex => Some("codex"),
+        AgentSoftware::Gemini => Some("gemini_cli"),
+        AgentSoftware::Opencode => Some("opencode"),
+        AgentSoftware::Goose => Some("goose"),
+        _ => None,
+    }
+}
+
 /// Say once per process each `[anti_halting]` key that is set but not
 /// honoured (or unusable), with the milestone that honours it or why it is
 /// refused (`ah_command_trace_server::anti_halting::settings_notices`).
@@ -307,17 +324,41 @@ pub async fn setup_for_recording(
         agent_capability = %capability.basis,
         "stalls in the session's commands are delivered per [anti_halting.process_timeouts]"
     );
-    if config.process_timeouts.mode == ProcessTimeoutMode::AutoBackground {
-        info!(
+    let harness = takeover_harness(agent_software);
+    let mut setup = LiveAntiHaltingSetup::new(config, session_id)
+        .with_agent_capability(capability)
+        .with_takeover_harness(harness);
+    match setup.takeover_interposition() {
+        Ok(harness) => debug!(
             component = "ah-cli",
             operation = "live_anti_halting",
             session_id,
-            "[anti_halting.process_timeouts] mode = \"auto_background\": the in-band takeover \
-             is Agent Notification Channel M11 phase 2; until it lands, those stalls are \
-             delivered on the session's queue"
-        );
+            harness,
+            "a hung foreground command of this session can be taken over (auto_background): \
+             its commands run under ah-command-relay"
+        ),
+        Err(reason) => {
+            let level_is_info =
+                setup.config().process_timeouts.mode == ProcessTimeoutMode::AutoBackground;
+            if level_is_info {
+                info!(
+                    component = "ah-cli",
+                    operation = "live_anti_halting",
+                    session_id,
+                    "[anti_halting.process_timeouts] mode = \"auto_background\", but this \
+                     session's hung commands cannot be taken over ({reason}); they are delivered \
+                     on the session's queue"
+                );
+            } else {
+                debug!(
+                    component = "ah-cli",
+                    operation = "live_anti_halting",
+                    session_id,
+                    "the session's commands are not interposed on: {reason}"
+                );
+            }
+        }
     }
-    let mut setup = LiveAntiHaltingSetup::new(config, session_id).with_agent_capability(capability);
     match session_channel(session_id).await {
         Some(channel) => setup = setup.with_channel(channel.anti_halting_channel(session_id)),
         None => debug!(
@@ -633,5 +674,76 @@ mod tests {
             ProcessTimeoutMode::Auto
         );
         assert_eq!(setup.agent_capability(), &claude);
+    }
+
+    /// A session's commands run under the takeover transport's relay only
+    /// when a stall can be taken over: a mode other than `monitor`,
+    /// `[anti_halting.interactive_background]` enabled, and an agent whose
+    /// harness the transport was verified against (never Copilot CLI, Cursor,
+    /// an unnamed or unknown agent).
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_takeover_interposition_follows_the_mode_and_the_harness() {
+        use ah_agents::command_trace_bridge::live_anti_halting::TAKEOVER_VERIFIED_HARNESSES;
+
+        for (agent, harness) in [
+            ("claude", "claude_code"),
+            ("codex", "codex"),
+            ("gemini", "gemini_cli"),
+            ("opencode", "opencode"),
+            ("goose", "goose"),
+        ] {
+            assert_eq!(takeover_harness(Some(agent)), Some(harness), "{agent}");
+            assert!(TAKEOVER_VERIFIED_HARNESSES.contains(&harness), "{harness}");
+        }
+        for agent in [
+            None,
+            Some(""),
+            Some("copilot"),
+            Some("cursor"),
+            Some("qwen"),
+            Some("x"),
+        ] {
+            assert_eq!(takeover_harness(agent), None, "{agent:?}");
+        }
+
+        let setup = |settings: &str, agent: Option<&str>| {
+            let table: serde_json::Value = toml::from_str::<toml::Value>(settings)
+                .map_or(serde_json::Value::Null, |value| {
+                    serde_json::to_value(value).unwrap_or_default()
+                });
+            let settings = settings_from_resolved(&serde_json::json!({ "anti_halting": table }));
+            LiveAntiHaltingSetup::new(settings.to_monitor_config(), "ses_takeover")
+                .with_takeover_harness(takeover_harness(agent))
+        };
+        assert_eq!(
+            setup("", Some("claude")).takeover_interposition(),
+            Ok("claude_code")
+        );
+        assert_eq!(
+            setup(
+                "[process_timeouts]\nmode = \"auto_background\"\n",
+                Some("gemini")
+            )
+            .takeover_interposition(),
+            Ok("gemini_cli")
+        );
+        let refused = |setup: LiveAntiHaltingSetup, why: &str| {
+            let reason = setup.takeover_interposition().expect_err("not interposed");
+            assert!(reason.contains(why), "{reason}");
+        };
+        refused(
+            setup("[process_timeouts]\nmode = \"monitor\"\n", Some("claude")),
+            "monitor",
+        );
+        refused(
+            setup(
+                "[interactive_background]\nenabled = false\n",
+                Some("claude"),
+            ),
+            "enabled = false",
+        );
+        refused(setup("", Some("copilot")), "not one the takeover transport");
+        refused(setup("", None), "not one the takeover transport");
     }
 }

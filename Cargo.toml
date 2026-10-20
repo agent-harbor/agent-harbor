@@ -73,6 +73,7 @@ members = [
   "crates/ah-cloud-vm",
   # Shared per-command allowlist (proxy-driven command routing, M20)
   "crates/ah-cmdtrace-allowlist",
+  "crates/ah-command-relay",
   "crates/ah-command-trace-client",
   "crates/ah-command-trace-e2e-tests",
   # Command trace shim
@@ -448,6 +449,7 @@ ah-cloud-adapter-proto = { path = "./crates/ah-cloud-adapter-proto" }
 ah-cloud-bootstrap = { path = "./crates/ah-cloud-bootstrap" }
 ah-cloud-vm = { path = "./crates/ah-cloud-vm" }
 ah-cmdtrace-allowlist = { path = "./crates/ah-cmdtrace-allowlist" }
+ah-command-relay = { path = "./crates/ah-command-relay" }
 ah-command-trace-client = { path = "./crates/ah-command-trace-client" }
 ah-command-trace-e2e-tests = { path = "./crates/ah-command-trace-e2e-tests" }
 ah-command-trace-proto = { path = "./crates/ah-command-trace-proto" }

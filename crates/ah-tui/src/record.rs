@@ -5153,6 +5153,92 @@ fn pty_spawn_runs(
     false
 }
 
+/// The session's `auto_background` takeover transport (Agent Notification
+/// Channel M11 phase 2b, `ah-command-relay`): its socket, and the scoped
+/// directory the socket lives in, which must outlive it.
+struct TakeoverTransport {
+    #[cfg(unix)]
+    transport: Arc<ah_agents::RelayTakeover>,
+    #[cfg(unix)]
+    _socket: ah_core::task_manager_wire::ScopedSocketPath,
+}
+
+impl TakeoverTransport {
+    /// The variables that run the agent's commands under the relay (added to
+    /// the agent's environment with the shim's).
+    fn agent_environment(&self) -> Vec<(String, String)> {
+        #[cfg(unix)]
+        {
+            self.transport.agent_environment()
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
+    }
+}
+
+/// Install the takeover transport in `setup` when its session's hung commands
+/// can be taken over ([`ah_agents::LiveAntiHaltingSetup::takeover_interposition`]):
+/// a takeover socket in a scoped recorder directory, and the relay binary
+/// beside this executable. Without either, in-band conclusions are delivered
+/// on the session's queue.
+fn with_takeover_transport(
+    setup: ah_agents::LiveAntiHaltingSetup,
+) -> (ah_agents::LiveAntiHaltingSetup, Option<TakeoverTransport>) {
+    let harness = match setup.takeover_interposition() {
+        Ok(harness) => harness,
+        Err(reason) => {
+            debug!(%reason, "No auto_background takeover transport for this session");
+            return (setup, None);
+        }
+    };
+    #[cfg(unix)]
+    {
+        let Some(relay) = ah_agents::find_relay_binary() else {
+            warn!(
+                harness,
+                "The ah-command-relay binary is not installed beside ah; hung foreground commands \
+                 of this session are delivered on its queue instead of being taken over"
+            );
+            return (setup, None);
+        };
+        let socket = match allocate_scoped_recorder_socket("takeover-", "takeover.sock") {
+            Ok(socket) => socket,
+            Err(error) => {
+                warn!(%error, "No takeover socket; hung commands are delivered on the queue");
+                return (setup, None);
+            }
+        };
+        match ah_agents::RelayTakeover::bind(socket.path(), relay) {
+            Ok(transport) => {
+                let transport = Arc::new(transport);
+                info!(
+                    harness,
+                    socket = %socket.path().display(),
+                    "Hung foreground commands of this session can be taken over (auto_background)"
+                );
+                (
+                    setup.with_takeover(transport.clone()),
+                    Some(TakeoverTransport {
+                        transport,
+                        _socket: socket,
+                    }),
+                )
+            }
+            Err(error) => {
+                warn!(%error, "Could not bind the takeover socket; hung commands are delivered on the queue");
+                (setup, None)
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = harness;
+        (setup, None)
+    }
+}
+
 async fn start_passthrough_anti_halting(
     setup: ah_agents::LiveAntiHaltingSetup,
     events: mpsc::UnboundedSender<SessionEvent>,
@@ -5160,6 +5246,7 @@ async fn start_passthrough_anti_halting(
 ) -> Option<(
     ah_core::task_manager_wire::ScopedSocketPath,
     CommandTraceBridge,
+    Option<TakeoverTransport>,
 )> {
     let socket = match allocate_scoped_recorder_socket("trace-", "cmdtrace.sock") {
         Ok(socket) => socket,
@@ -5168,6 +5255,7 @@ async fn start_passthrough_anti_halting(
             return None;
         }
     };
+    let (setup, takeover) = with_takeover_transport(setup);
     let mut config = CommandTraceBridgeConfig::new(socket.path())
         .with_anti_halting(setup.with_session_events(events).with_agent_host(std::process::id()));
     // A bridge the launcher set up for the session (the REST executor's, with
@@ -5181,11 +5269,14 @@ async fn start_passthrough_anti_halting(
     match CommandTraceBridge::start(config, trace_events).await {
         Ok(bridge) => {
             env_vars.extend(command_trace_shim_env_vars(socket.path()));
+            if let Some(takeover) = &takeover {
+                env_vars.extend(takeover.agent_environment());
+            }
             info!(
                 socket_path = %socket.path().display(),
                 "Command trace bridge started for the live anti-halting monitor"
             );
-            Some((socket, bridge))
+            Some((socket, bridge, takeover))
         }
         Err(error) => {
             warn!(%error, "Failed to start the command trace bridge; commands are not monitored for stalls");
@@ -5465,7 +5556,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     };
     let anti_halting_input = anti_halting_bridge
         .as_ref()
-        .and_then(|(_, bridge)| bridge.anti_halting())
+        .and_then(|(_, bridge, _)| bridge.anti_halting())
         .map(ah_agents::LiveAntiHalting::input);
 
     let passthrough_session_id = args.session_id.clone();
@@ -5830,7 +5921,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
 
     // Session end for the live Anti-Halting Monitor: every monitored command
     // stops and each standing stall notification is retracted.
-    if let Some((_socket_scope, bridge)) = anti_halting_bridge {
+    // The monitor's shutdown terminates the commands it took over; their
+    // takeover transport goes after it.
+    if let Some((_socket_scope, bridge, _takeover)) = anti_halting_bridge {
         bridge.shutdown().await;
     }
     if let Some(forwarder) = anti_halting_forwarder {
@@ -6496,16 +6589,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // false` makes the bridge start none (`LiveAntiHalting::start`). Its
     // `AntiHaltingResumeConfirmed` events come back here to be recorded with
     // the session (AHR + daemon), like every other session event.
-    let (anti_halting_setup, mut anti_halting_events_rx) =
+    let (anti_halting_setup, mut anti_halting_events_rx, takeover_transport) =
         match args.anti_halting.clone().filter(|_| !args.no_monitoring) {
             Some(setup) => {
                 let (events_tx, events_rx) = mpsc::unbounded_channel::<SessionEvent>();
+                // M11 phase 2b: hung foreground commands can be taken over.
+                let (setup, takeover) = with_takeover_transport(*setup);
                 (
                     Some(setup.with_session_events(events_tx).with_agent_host(std::process::id())),
                     Some(events_rx),
+                    takeover,
                 )
             }
-            None => (None, None),
+            None => (None, None, None),
         };
     let mut cmdtrace_bridge_config = CommandTraceBridgeConfig::new(cmdtrace_socket_path.clone());
     if let Some(setup) = anti_halting_setup {
@@ -6596,6 +6692,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     }
     if inject_command_trace_shim {
         pty_config.env_vars.extend(command_trace_shim_env_vars(&cmdtrace_socket_path));
+        // The shim runs the agent's commands under the takeover relay.
+        if let Some(takeover) = takeover_transport.as_ref().filter(|_| monitor_wants_shim) {
+            pty_config.env_vars.extend(takeover.agent_environment());
+        }
     } else if args.hooks_available {
         debug!("Native snapshot hooks available; command trace shim injection skipped");
     } else {
@@ -9665,6 +9765,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     if let Some(bridge) = cmdtrace_bridge.take() {
         bridge.shutdown().await;
     }
+    // The monitor's shutdown terminated the commands it took over; their
+    // takeover transport goes after it.
+    drop(takeover_transport);
     if let Some(rx) = anti_halting_events_rx.as_mut() {
         while let Ok(event) = rx.try_recv() {
             record_anti_halting_event(&session, &mut daemon_client, &mut agent_event_idx, event)

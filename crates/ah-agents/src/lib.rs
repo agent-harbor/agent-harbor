@@ -344,12 +344,14 @@ pub use terminal_interceptor::{
 
 // Re-export command trace bridge types
 pub use command_trace_bridge::{
-    AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch, CommandTraceBridge,
-    CommandTraceBridgeConfig, EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput,
-    LiveAntiHaltingSetup, agent_shim_incompatibility, convert_command_end,
+    AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch, CommandTakeover,
+    CommandTraceBridge, CommandTraceBridgeConfig, EnvScriptLaunch, LiveAntiHalting,
+    LiveAntiHaltingInput, LiveAntiHaltingSetup, agent_shim_incompatibility, convert_command_end,
     convert_request_to_session_event, env_script_launch, recorded_image_blocker,
     recorded_image_blocker_in, shim_environment_vars,
 };
+#[cfg(unix)]
+pub use command_trace_bridge::{RelayTakeover, find_relay_binary};
 
 // Re-export message detector types
 pub use message_detector::{AgentMessageDetector, DetectedAgentMessage};

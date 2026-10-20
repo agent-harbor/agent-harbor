@@ -5,6 +5,7 @@
 
 #![allow(clippy::too_many_arguments)] // libc interpose signatures exceed clippy thresholds
 
+use crate::command_relay::{RelayConfig, spawner};
 use crate::core::{self, ShimState};
 #[cfg(target_os = "macos")]
 use crate::hook_safe_io::HookSafeIO;
@@ -670,6 +671,16 @@ stackable_hooks::hook! {
                 unsafe { emit_exec_command_start(path, argv, env_buffers.env_ptr()) };
                 return stackable_hooks::call_next!(path, argv, env_buffers.env_ptr());
             }
+        } else if let Some(relay) = RelayConfig::from_env() {
+            // The takeover transport: an agent's command runs under the relay.
+            if let Some(buffers) = unsafe { relay.rewrite(path, argv, envp, false, spawner(true)) } {
+                unsafe { emit_exec_command_start(relay.relay().as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
+                return stackable_hooks::call_next!(
+                    relay.relay().as_ptr(),
+                    buffers.argv_ptr(),
+                    buffers.env_ptr()
+                );
+            }
         }
         // Send CommandStart before exec replaces the process image
         unsafe { emit_exec_command_start(path, argv, envp) };
@@ -701,6 +712,16 @@ stackable_hooks::hook! {
                     buffers.env_ptr() as *const *const libc::c_char,
                 );
             }
+        } else if let Some(relay) = RelayConfig::from_env() {
+            // The takeover transport: an agent's command runs under the relay.
+            if let Some(buffers) = unsafe { relay.rewrite(file, argv, envp_ptr, true, spawner(true)) } {
+                unsafe { emit_exec_command_start(relay.relay().as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
+                return libc::execve(
+                    relay.relay().as_ptr(),
+                    buffers.argv_ptr() as *const *const libc::c_char,
+                    buffers.env_ptr() as *const *const libc::c_char,
+                );
+            }
         }
         // Send CommandStart before exec replaces the process image
         unsafe { emit_exec_command_start(file, argv, envp_ptr) };
@@ -728,6 +749,16 @@ stackable_hooks::hook! {
                 unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return libc::execve(
                     cfg.ah_path.as_ptr(),
+                    buffers.argv_ptr() as *const *const libc::c_char,
+                    buffers.env_ptr() as *const *const libc::c_char,
+                );
+            }
+        } else if let Some(relay) = RelayConfig::from_env() {
+            // The takeover transport: an agent's command runs under the relay.
+            if let Some(buffers) = unsafe { relay.rewrite(file, argv, envp_ptr, false, spawner(true)) } {
+                unsafe { emit_exec_command_start(relay.relay().as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
+                return libc::execve(
+                    relay.relay().as_ptr(),
                     buffers.argv_ptr() as *const *const libc::c_char,
                     buffers.env_ptr() as *const *const libc::c_char,
                 );
@@ -800,6 +831,16 @@ stackable_hooks::hook! {
                 unsafe { emit_exec_command_start(file, argv, env_buffers.env_ptr()) };
                 return stackable_hooks::call_next!(file, argv, env_buffers.env_ptr());
             }
+        } else if let Some(relay) = RelayConfig::from_env() {
+            // The takeover transport: an agent's command runs under the relay.
+            if let Some(buffers) = unsafe { relay.rewrite(file, argv, envp, true, spawner(true)) } {
+                unsafe { emit_exec_command_start(relay.relay().as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
+                return stackable_hooks::call_next!(
+                    relay.relay().as_ptr(),
+                    buffers.argv_ptr(),
+                    buffers.env_ptr()
+                );
+            }
         }
         unsafe { emit_exec_command_start(file, argv, envp) };
         stackable_hooks::call_next!(file, argv, envp)
@@ -818,6 +859,20 @@ stackable_hooks::hook! {
         let rewrite_cfg = passthrough_config_for_spawn();
         let mut _rewrite_buffers: Option<RewriteBuffers> = None;
         let mut _rewrite_env_buffers: Option<EnvBuffers> = None;
+        // The takeover transport (when neither rewrite above applies): an
+        // agent's command runs under the relay.
+        let relay_cfg = if rewrite_cfg.is_none() { RelayConfig::from_env() } else { None };
+        let mut _relay_buffers: Option<RewriteBuffers> = None;
+        let mut relay_or_original = |p: *const libc::c_char, a: *const *mut libc::c_char, e: *const *mut libc::c_char| {
+            if let Some(relay) = relay_cfg.as_ref() {
+                if let Some(buffers) = unsafe { relay.rewrite(p, a, e, false, spawner(false)) } {
+                    _relay_buffers = Some(buffers);
+                    let buf_ref = _relay_buffers.as_ref().unwrap();
+                    return (relay.relay().as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr());
+                }
+            }
+            (p, a, e)
+        };
 
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         let (exec_path, exec_argv, exec_envp) = if let Some(cfg) = sudo_cfg.as_ref() {
@@ -826,7 +881,7 @@ stackable_hooks::hook! {
                 let buf_ref = _sudo_buffers.as_ref().unwrap();
                 (cfg.broker_client.as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr())
             } else {
-                (path, argv, envp)
+                relay_or_original(path, argv, envp)
             }
         } else if let Some(cfg) = rewrite_cfg.as_ref() {
             if let Some(buffers) = unsafe { cfg.rewrite(path, argv, envp) } {
@@ -841,7 +896,7 @@ stackable_hooks::hook! {
                 (path, argv, envp)
             }
         } else {
-            (path, argv, envp)
+            relay_or_original(path, argv, envp)
         };
 
         // Call the real posix_spawn first
@@ -926,6 +981,20 @@ stackable_hooks::hook! {
         let rewrite_cfg = passthrough_config_for_spawn();
         let mut _rewrite_buffers: Option<RewriteBuffers> = None;
         let mut _rewrite_env_buffers: Option<EnvBuffers> = None;
+        // The takeover transport (when neither rewrite above applies): an
+        // agent's command runs under the relay.
+        let relay_cfg = if rewrite_cfg.is_none() { RelayConfig::from_env() } else { None };
+        let mut _relay_buffers: Option<RewriteBuffers> = None;
+        let mut relay_or_original = |p: *const libc::c_char, a: *const *mut libc::c_char, e: *const *mut libc::c_char| {
+            if let Some(relay) = relay_cfg.as_ref() {
+                if let Some(buffers) = unsafe { relay.rewrite(p, a, e, true, spawner(false)) } {
+                    _relay_buffers = Some(buffers);
+                    let buf_ref = _relay_buffers.as_ref().unwrap();
+                    return (relay.relay().as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr());
+                }
+            }
+            (p, a, e)
+        };
 
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         let (exec_path, exec_argv, exec_envp) = if let Some(cfg) = sudo_cfg.as_ref() {
@@ -934,7 +1003,7 @@ stackable_hooks::hook! {
                 let buf_ref = _sudo_buffers.as_ref().unwrap();
                 (cfg.broker_client.as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr())
             } else {
-                (file, argv, envp)
+                relay_or_original(file, argv, envp)
             }
         } else if let Some(cfg) = rewrite_cfg.as_ref() {
             if let Some(buffers) = unsafe { cfg.rewrite(file, argv, envp) } {
@@ -949,7 +1018,7 @@ stackable_hooks::hook! {
                 (file, argv, envp)
             }
         } else {
-            (file, argv, envp)
+            relay_or_original(file, argv, envp)
         };
 
         // Call the real posix_spawnp first

@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3, M4, M5, M6, M7, M8, M9, and M10 are completed; M11 phase 1 is done: `[anti_halting.process_timeouts]` is honoured (validated, file → `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` → `ah agent record --process-timeouts-mode`), each live command's delivery is resolved per command (`ProcessTimeouts::resolve` against the capability record of the agent and version the command reports, and the agent's own background reports, `AgentBackgroundLaunches`) and recorded on its conclusion, and `monitor` delivery's backoff reminders are published as `process.timeout`, each replacing the standing entry (`AgentEventQueue::supersede`) and saying so to every reader — `supersession: replacement` on the stream, "replaces event N: the same condition still holds" in the hook's and proxy note's header — so a reminder never reads as a retraction. M11 phase 2a is done: `ah-background-proc` attaches an `ah-proc-contain` `TreeContainment` to every taken-over command (`BackgroundProcessManager::take_over`) and terminates the whole tree — `setsid()` grandchildren included — on `cleanup_expired()` (a wall-clock deadline, checked by the live monitor's sampling tick), `terminate_all()`, `remove()`/`kill_taken_over()` and `Drop`, with the `SIGSTOP`→`SIGTERM`→`SIGKILL` sequence; it provides a `PtyScreenBuffer`-backed `TerminalSession` (snapshot) and `KeySequence` (send-keys, Ctrl-C proven against a real process) and renders the `[AH-ANTI-HALT]` block with synthetic exit 130 (the process's output quoted, control characters escaped); `[anti_halting.interactive_background]` is honoured; `in_band_takeover_fallback` is replaced by `LiveCommands::deliver_in_band`, which asks the manager first, drives a `CommandTakeover` transport, adopts the surviving tree and terminates it at session end. **Phase 2b (pending) is the transport itself:** no `CommandTakeover` is installed yet, so every in-band conclusion still degrades to `monitor` delivery on the queue (phase 1's behaviour); `specs/Agent-Anti-Halting.md` § "Interactive Process Background Management" → "Implementation" records what each harness (Claude Code 2.1.272, Codex, Gemini CLI, opencode, Goose) waits for before its tool call completes. Next on `m4`: M11 phase 2b (a per-command Agent Harbor wrapper interposed on agent-spawned foreground commands, or a takeover in the shim's wait path, implementing `CommandTakeover`; then `test_process_timeouts_mode_selects_monitor_vs_auto_background` against a real waiting parent), then phase 3 (crash-recovery leases with `reap_orphaned_leases()` and the `ah agent pty-snapshot|send-keys|kill|list-background` CLI over a recorder control socket, whose commands then join the reminders' `follow_up`) → M12; M6 (next-turn TUI injection for Claude Code and, through installed turn-boundary hooks, Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; Codex steers; Amp recorded unqualified) is completed on Linux host `gpu-server-001`, which runs M13 next in parallel for full multi-platform coverage (M13 runs the engine's `LinuxBackend`, the M10 bridge and recorder tests on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
+  :next_steps: M1, M2, M3, M4, M5, M6, M7, M8, M9, and M10 are completed; M11 phase 1 is done: `[anti_halting.process_timeouts]` is honoured (validated, file → `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` → `ah agent record --process-timeouts-mode`), each live command's delivery is resolved per command (`ProcessTimeouts::resolve` against the capability record of the agent and version the command reports, and the agent's own background reports, `AgentBackgroundLaunches`) and recorded on its conclusion, and `monitor` delivery's backoff reminders are published as `process.timeout`, each replacing the standing entry (`AgentEventQueue::supersede`) and saying so to every reader — `supersession: replacement` on the stream, "replaces event N: the same condition still holds" in the hook's and proxy note's header — so a reminder never reads as a retraction. M11 phase 2 is done. Phase 2a: `ah-background-proc` attaches an `ah-proc-contain` `TreeContainment` to every taken-over command and terminates the whole tree — `setsid()` grandchildren included — on `cleanup_expired()`, `terminate_all()`, `remove()`/`kill_taken_over()` and `Drop`; it provides a `TerminalSession` (snapshot, send-keys) and renders the `[AH-ANTI-HALT]` block with synthetic exit 130; `[anti_halting.interactive_background]` is honoured; `LiveCommands::deliver_in_band` asks the manager first, drives a `CommandTakeover` transport, adopts the surviving tree and terminates it at session end. **Phase 2b is the transport, `crates/ah-command-relay`:** because a running process's descriptors cannot be moved from outside it and an exec'd process cannot change session, the takeover is prepared at spawn time — the command-trace shim rewrites every command the agent spawns (the live monitor's own selection, now shared as `ah_command_trace_proto::command_selection`) into `ah-command-relay --exec <program> -- <argv…>`, whose **keeper** runs the command in a session of its own on descriptors of its own (a PTY for a PTY, a pipe for a pipe, a socket pair for a socket, one object kept one object, a regular file becoming a pipe) and relays them to the agent's, so that at a takeover it can hand them to the recorder over `SCM_RIGHTS` while the **relay** — the agent's direct child — writes the block and exits normally with 130. Everything else is unchanged: exit codes and signal deaths are mirrored, signals forwarded, the inherited signal mask and ignored dispositions restored (captured in a global constructor, before the Rust runtime sets `SIGPIPE` to `SIG_IGN`, so `… | head` and every other pipeline behaves as it does without the relay), the harness kill paths (Codex's post-call group `SIGKILL`, opencode's `SIGTERM` on a non-zero exit, Goose's `SIGKILL` of the relay alone) still reach the command, a command the agent backgrounded or a Claude Code `Monitor`-tool command is never interposed on, ownership is reserved before the agent's call is released so nothing is ever detached and unowned, and any failure leaves the command relayed and degrades the conclusion to the queue. Cost ≈3–5 ms per command (Apple M4; release — what `ah` ships — and debug indistinguishable), with interposition on by default for the five verified harnesses. Verified end to end through the real recorder against stand-in harnesses replicating Claude Code's Bash tool, Codex's unified exec, Gemini CLI's child_process path and opencode's shell tool. Next on `m4`: M11 phase 3 (crash-recovery leases with `reap_orphaned_leases()` and the `ah agent pty-snapshot|send-keys|kill|list-background` CLI over a recorder control socket, whose commands then join the reminders' `follow_up`) → M12; M6 (next-turn TUI injection for Claude Code and, through installed turn-boundary hooks, Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; Codex steers; Amp recorded unqualified) is completed on Linux host `gpu-server-001`, which runs M13 next in parallel for full multi-platform coverage (M13 runs the engine's `LinuxBackend`, the M10 bridge and recorder tests on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
   :last_updated: 2026-10-19
   :current_milestone: M11
   :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling, and wiring the Anti-Halting Monitor, proxy first-response `ah agent monitor` bootstrap, `[anti_halting.process_timeouts]`, and crash-resilient process reaping across macOS and Linux.
@@ -2566,8 +2566,9 @@
     `auto_background` takeover — 2a: `ah-proc-contain` handles with
     auto-termination and session-end teardown, the terminal, the
     `[AH-ANTI-HALT]` block and the monitor's takeover seam, done; 2b: the
-    transport that detaches a hung command from the agent's tool call, pending),
-    phase 3 (crash-recovery leases and the `ah agent` background-process CLI).
+    transport that detaches a hung command from the agent's tool call,
+    `crates/ah-command-relay`, done), phase 3 (crash-recovery leases and the
+    `ah agent` background-process CLI) — which is all that keeps M11 open.
 
     - [X] `[anti_halting.process_timeouts]` configuration (`mode = "auto" | "monitor" | "auto_background"`,
       `initial_timeout`, `backoff_multiplier`, `max_notification_interval`)
@@ -2642,7 +2643,7 @@
       `auto_background` records `InBand` and, until the phase-2 takeover exists, is
       published on the queue through one named fallback
       (`LiveCommands::in_band_takeover_fallback`) — nothing is dropped
-    - [ ] `auto_background` delivery mode: wires `ah-background-proc`
+    - [X] `auto_background` delivery mode: wires `ah-background-proc`
       (`BackgroundProcessManager`, `PtyScreenBuffer`, `KeySequence`) into
       `ah-recorder` / command execution so hung foreground commands detach with
       synthetic exit code `130` and `[AH-ANTI-HALT]` tool output, then transition
@@ -2657,7 +2658,6 @@
       takeover needs their verified versions first; and a background report that
       arrives after the conclusion (a late Ctrl+B) cannot undo a takeover already
       made.
-      **Phase 2a done; phase 2b (the transport) pending — so left unticked.**
       Phase 2a replaced `in_band_takeover_fallback` with
       `LiveCommands::deliver_in_band`: it asks the session's
       `BackgroundProcessManager` whether it would accept another tree
@@ -2671,18 +2671,63 @@
       hands the command to a `CommandTakeover` transport and adopts the
       surviving tree (named by its command) into the manager; with no
       transport, a refusal or a failed transport it degrades to `monitor` queue
-      delivery, so the agent's call never hangs. **Phase 2b builds the
-      transport** — nothing yet detaches a command from the agent's tool call
-      (the agent runs `bash -c <cmd>` on its own pipes or output file, the shim
-      only observing), so no `CommandTakeover` is installed and every in-band
-      conclusion still degrades to the queue, exactly phase 1's behaviour.
-      What each harness waits for before its tool call completes — and so what
-      the transport must do (the agent's child exits normally with 130; a
-      supervising process stays between the agent and the kept tree; the tree
-      leaves the shell's group and session and moves fds 0/1/2 onto a
-      recorder-owned PTY) — is recorded with sources and versions in
-      `specs/Agent-Anti-Halting.md` § "Interactive Process Background
-      Management" → "Implementation"
+      delivery, so the agent's call never hangs.
+      **Phase 2b built the transport** (`crates/ah-command-relay`): a running
+      process's descriptors cannot be moved from outside it and an exec'd
+      process cannot change session, so the takeover is prepared **at spawn
+      time**. In a session that can take commands over, the recorder exports
+      `AH_ANTI_HALT_TAKEOVER` (its takeover socket) and `AH_COMMAND_RELAY`
+      beside the shim's variables, and the command-trace shim's exec/spawn
+      hooks rewrite every **command** the agent spawns into
+      `ah-command-relay --exec <program> -- <argv…>`. What a command is is the
+      live monitor's own selection, moved to
+      `ah_command_trace_proto::command_selection` and applied at spawn time by
+      the shim, so the two cannot disagree; the relay strips both variables, so
+      nothing inside a command is interposed on. The relay is the agent's
+      direct child and forks a **keeper**, which runs the command in a session
+      of its own on descriptors of its own — a PTY for a PTY (termios and size
+      copied), a pipe for a pipe, a socket pair for a socket, a device handed
+      through, one object kept one object for merged stdout/stderr, a regular
+      file becoming a pipe, since a kept command must never write into the
+      agent's file again) — and relays them to the
+      agent's. Argument vector, environment, working directory and the
+      agent's signal mask and ignored signals are preserved — the latter
+      captured in a global constructor, before this process's own Rust
+      runtime sets `SIGPIPE` to `SIG_IGN`, since `execve` keeps ignored
+      dispositions and a later capture would hand every command an ignored
+      `SIGPIPE` and break `… | head`, `yes | head -1` and any command whose
+      reader goes away; the relay mirrors the command's exit exactly (code,
+      or death by the same signal) and forwards the signals it is sent to the
+      command's group. Three differences remain and are documented in the
+      spec: a regular-file stdout becomes a pipe, the command's parent is the
+      keeper (`getppid`/`$PPID`/`ps` ancestry), and the pid the agent's spawn
+      returns is the relay's. A command that cannot be
+      taken over is `execve`d **in place** (no takeover socket, a Claude Code
+      command whose output is not its Bash tool's file — its `Monitor` tool
+      reads pipes as the command writes —, a terminal the command does not own,
+      or a standard stream another inherited descriptor duplicates). The
+      takeover is two-phase (`Detach` → the command's I/O over `SCM_RIGHTS`
+      with the tail it printed, which seeds the `TerminalSession`'s screen;
+      `Commit` → the keeper restores the agent's terminal, `setsid`s out of the
+      harness's group, closes every copy of the agent's descriptors and has the
+      relay write the block and exit normally with 130), so any failure leaves
+      the command relayed and nothing reaches the agent. **Ownership is
+      reserved between the two phases** (`TakeoverRequest::reserve` attaches
+      the containment handle before the commit), so a manager that would
+      refuse the tree refuses it while the command is still the agent's and no
+      released command can end up with no owner. The harness kill paths
+      keep working: the keeper is the sentinel in the relay's group (Codex's
+      post-call group `SIGKILL`, opencode's `SIGTERM` on a non-zero exit), the
+      recorder kills the command's group when a keeper's connection ends
+      without its goodbye, and a relay killed alone (Goose's timeout) has its
+      keeper kill the command — so a command never outlives its call unless it
+      was taken over. Measured cost: **≈3–5 ms per command** on an Apple M4,
+      measured outside any test harness and indistinguishable between the
+      release binary `ah` ships and a debug build; interposition is **on by default** for every session recording
+      one of the five verified harnesses. What each harness waits for before its tool call completes
+      — the contract the transport meets — is recorded with sources and
+      versions in `specs/Agent-Anti-Halting.md` § "Interactive Process
+      Background Management" → "Implementation"
     - [X] Attach an `ah-proc-contain` containment handle to each
       `BackgroundProcess` in `ah-background-proc` so `cleanup_expired()` and
       session teardown (`BackgroundProcessManager::terminate_all()` / `Drop`)
@@ -2721,15 +2766,169 @@
 
 *** Verification
     - test_name: test_process_timeouts_mode_selects_monitor_vs_auto_background
-      description: With process_timeouts.mode configured or resolved from the agent capability model, a non-terminating command either publishes Class 1 process-timeout events to `ah agent monitor` (`monitor` mode) or detaches into BackgroundProcessManager with synthetic exit code 130 and `[AH-ANTI-HALT]` tool output (`auto_background` mode). Written with phase 2b's transport, against a real command whose waiting parent (a stand-in harness) is released with exit 130 and the block while the command's tree keeps running, taken over. Pending on phase 2b: phase 1's `test_process_timeouts_resolve_the_delivery_and_monitor_publishes` covers the selection, and phase 2a's `test_auto_background_block_and_containment_without_a_transport` the block and the containment — neither detaches anything
-      status: pending
-      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+      description: With process_timeouts.mode configured or resolved from the agent capability model, a non-terminating command either publishes Class 1 process-timeout events to `ah agent monitor` (`monitor` mode) or detaches into BackgroundProcessManager with synthetic exit code 130 and `[AH-ANTI-HALT]` tool output (`auto_background` mode). Written with phase 2b's transport: the **same** real command, blocked on its input and spawned under a real `ah-command-relay` the way every surveyed harness spawns one (its own session, pipes), is run twice. Under `monitor` exactly one class-1 `stall.concluded` reaches the session's queue, nothing is taken over, and the process the agent waits on is still waiting; under `auto_background` that process exits **normally** with 130 and the `[AH-ANTI-HALT]` block as its output, the command keeps running under the manager, nothing reaches the queue, and session end terminates it. Moved out of `crates/ah-command-trace-server/src/anti_halting/tests.rs`, where the milestone first placed it: the transport sits **above** that crate — `ah-agents` owns both the live monitor that drives it and the `RelayTakeover` that implements `CommandTakeover` — so the mode's two outcomes can only be driven where the monitor and a real relay are both reachable; `ah-command-trace-server`'s `test_process_timeouts_resolve_the_delivery_and_monitor_publishes` and `test_auto_background_block_and_containment_without_a_transport` keep covering the resolution and the block at that layer
+      status: passing
+      falsifying_mutation: Never asking the transport (`if false && self.try_take_over(…)` in `deliver_in_band`, phase 2a's behaviour): "the agent's call must be released within 30s of the conclusion" — the `auto_background` half's command was never detached. The mutation first showed the test could *hang* instead of failing, so the wait on the agent's child is bounded; before that it failed only once the process tree's teardown killed the relay, left (None, Some(9)) right (Some(130), None)
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
 
     - test_name: test_auto_background_block_and_containment_without_a_transport
       description: Phase 2a, the parts of `auto_background` that exist before the transport. A command resolved to `monitor` (a real scripted monitor) publishes exactly one class-1 `stall.concluded` to a real queue and takes nothing over; for one resolved to `auto_background`, the `[AH-ANTI-HALT]` block is rendered with `Exit code: 130 (synthetic - process backgrounded)`, the pid, classification and confidence and the `ah agent pty-snapshot|send-keys|kill <id>` commands, and a real `sh` process tree handed to `BackgroundProcessManager::take_over` is managed and then reaped by `terminate_all()`; nothing but the monitor conclusion reaches the queue. Detaches nothing from a waiting parent (that is the pending selection test above)
       status: passing
       falsifying_mutation: Changing `ah_background_proc::SYNTHETIC_EXIT_CODE` 130 → 137: "the synthetic exit code is 130", left 137 right 130; the containment half is falsified by `test_session_end_terminates_all_taken_over_background_processes`'s mutations
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_a_relayed_command_starts_with_the_signal_state_the_agent_gave_it
+      description: A command run through the relay starts with exactly the signal state the agent gave it, interposed and run in place alike — both directions: a signal the agent left alone reaches the command at its default, and one the agent ignored (or blocked) reaches it ignored (or blocked), so a relay that simply reset everything fails. The probe is the command's own view (`trap -p` for the dispositions a POSIX shell inherited as ignored, `pthread_sigmask` for the mask), compared with the same command run directly. This is the defect the review found: Rust sets `SIGPIPE` to `SIG_IGN` before `main` and `execve` keeps ignored dispositions, so a capture taken in `main` handed every command an ignored `SIGPIPE`; the capture is now a global constructor
+      status: passing
+      falsifying_mutation: Capturing in `main` again (`SignalState::capture_now()` in `relay::main`): "nothing inherited: an interposed command's signal state is the agent's", left `PIPE=[trap -- '' SIGPIPE]` right `PIPE=[]`; separately, restoring nothing before `execve` in `exec_in_place`: "nothing inherited: a command run in place is the command the agent would have run"
+      file: crates/ah-command-relay/tests/relay.rs
+
+    - test_name: test_a_command_whose_reader_goes_away_dies_as_it_would_directly
+      description: When the agent stops reading a command's output the command dies the way it would have without the relay — by `SIGPIPE` — rather than writing into a pipe nobody reads. Two everyday shapes: the agent drops the read end of the command's standard output (the command dies in ~0.4 s and the call ends, where before the fix it ran to completion and the call hung past 20 s), and a pipeline inside the command (`… | head -1`) whose reader exits first (the writer dies quietly instead of emitting 8.5 MB of `write error: Broken pipe`). Both are compared against the same command run directly
+      status: passing
+      falsifying_mutation: The same two mutations as the entry above — with `SIGPIPE` ignored the reader-gone case fails "through the relay it must die the same way, and the call must end" and the pipeline case fails "the writer must die by SIGPIPE when `head` exits"
+      file: crates/ah-command-relay/tests/relay.rs
+
+    - test_name: test_the_transport_reserves_ownership_before_it_releases_the_call
+      description: A takeover is all or nothing. Driven directly against the real transport and a real relayed command: ownership is offered **while the agent's call is still waiting**, a refused reservation abandons the takeover (the call is still waiting three seconds later and the command is still relayed), and an accepted one is held before the call is released — so adopting the tree afterwards cannot fail and no detached command can be left with no owner
+      status: passing
+      falsifying_mutation: Taking ownership after the commit instead of before it (dropping the `reserve` call in `RelayTakeover::take_over`): "ownership is offered while the agent's call is still waiting", left None right Some((pid, true)) — nothing was reserved at all, which is the ordering the review rejected
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_a_goose_shaped_call_without_a_terminal_is_released_by_the_takeover
+      description: Goose's shape, which the other stand-ins do not cover: `bash -c <line>` in the agent's **own** process group (Goose creates neither a session nor a group for a command), stdin null, two pipes, the call completing on `wait()` plus a 500 ms output drain. A Goose **with** a terminal has its commands run in place, because moving one into a session of its own would take `/dev/tty` away from it; this is the other half — a Goose with no controlling terminal (a service, a headless run), whose command is interposed on, taken over, and whose call ends with the synthetic exit code and the block while the command keeps running in a session of its own
+      status: passing
+      falsifying_mutation: Covered by the release mutations recorded on the Claude Code entry (the same commit path releases this call); the shape-specific half — that a command inheriting a controlling terminal is NOT interposed on — is falsified by disabling the `/dev/tty` check, recorded on `test_a_relayed_sessions_ordinary_commands_are_unchanged`
+      file: crates/ah-command-relay/tests/relay.rs
+
+    - test_name: descriptors_a_peer_attaches_are_bounded_and_discardable
+      description: The takeover socket's reader bounds what a peer can hand it: descriptors past `MAX_FDS` are closed at once and the peer is marked as not following the protocol (a truncated control message counts too), and a message that announces none leaves none queued. Without the bound a peer that can reach the socket — any process of the same user, which includes the commands the agent runs — could hand over descriptors faster than they are taken and exhaust the recorder
+      status: passing
+      file: crates/ah-command-relay/src/protocol.rs
+
+    - test_name: a_stale_helper_binary_is_reported
+      description: `testing::stale_against` reports a helper binary older than the newest source of the crate that builds it, missing, or unreadable, and names the command that refreshes it. This closes the gap the review found: the live recorder tests run the `ah-command-relay` binary and the command-trace shim from the build directory, which a focused `cargo nextest run -p ah-cli` does not rebuild, so a mutation of the relay's source passed until the binary was rebuilt. Both consumers now refuse to run against a stale one (`require_fresh`), which was verified by re-running the review's exact scenario: mutating `relay::release` without rebuilding now fails with the rebuild command instead of passing
+      status: passing
+      file: crates/ah-command-relay/src/testing.rs
+
+    - test_name: test_the_relay_transport_detaches_a_blocked_command_and_the_manager_drives_it
+      description: The production transport end to end at the monitor's layer. A real command blocked on its input, spawned under a real `ah-command-relay` the way a harness spawns one, is detached from the process waiting on it — which exits normally with 130, its output the command's own bytes then the `[AH-ANTI-HALT]` block on a line of its own, quoting what the command last printed — while the command keeps running, owned by the manager: the `pty_snapshot` shows the prompt it is waiting at (the screen starts where the agent's view ended), `send_keys` reaches its standard input and it answers, nothing reaches the queue, and `finish` terminates it
+      status: passing
+      falsifying_mutation: Starting the taken-over command's screen blank instead of with what it printed before the takeover (`TerminalSession::from_pipes(…, b"")` in `relay_takeover::terminal_of`): "the snapshot shows the prompt the command is waiting at — what it printed before the takeover, with the cursor after it", left [] right ["Proceed? [y/N] "]
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_a_takeover_on_a_terminal_starts_the_screen_where_the_agent_s_view_ended
+      description: The other half of the transport's screen handover — the agent gave its command a **pseudo-terminal** (the shape node-pty and Codex produce), so the keeper hands the monitor the command's terminal rather than pipes. The relay interposes (`stdin/stdout/stderr Terminal`), the keeper detaches `Terminal { cols: 80, rows: 24 }`, the agent's call is released normally with 130 after the whole `[AH-ANTI-HALT]` block reaches its terminal, and the screen the manager drives starts with what the command had already printed rather than blank; `send_keys` then goes through the real line discipline, which echoes it, and the command answers. Added after the review: the pipe-backed seeding was covered but the terminal-backed one was not, so its falsifying mutation had nothing to kill
+      status: passing
+      falsifying_mutation: Starting the handed-over terminal's screen blank instead of with what the command printed before the takeover (`TerminalSession::new(master, …, b"")` in `relay_takeover::terminal_of`): "the handed-over terminal's screen starts with what the command had already printed, not blank", left [] right ["Proceed? [y/N] "]
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_the_relay_transport_is_not_asked_for_a_backgrounded_command
+      description: With the real transport, a command the agent reported it left running in the background is never detached — no tool call waits on it — so nothing is taken over, the process the agent started is untouched, the command keeps running relayed, and the stall is delivered on the session's queue instead
+      status: passing
+      falsifying_mutation: Ignoring the agent's background reports (`if true || matches!(command.launch, CommandLaunch::Background { .. })` in `mark_background`): "a backgrounded command is never taken over", left 1 right 0
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_a_real_transport_refusal_leaves_the_call_and_degrades_to_the_queue
+      description: With the real transport, a takeover it cannot complete — a command of the session that no relay runs (an image the shim could not load into, a command started before the transport was installed) — adopts nothing, leaves the command untouched, and degrades the conclusion to the session's queue
+      status: passing
+      falsifying_mutation: Dropping the degradation (an early `return` before `ladder.emit(AntiHaltingEvent::StallConcluded …)` in `deliver_in_band`): "the conclusion degrades to the queue: []" — the stall reached no one
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_a_claude_code_bash_tool_call_is_released_by_the_takeover
+      description: The whole path through the real `ah agent record`, the real command-trace shim and the real `ah-command-relay`, against a stand-in harness that replicates Claude Code 2.1.272's Bash tool from the bundle (spawned `detached` as `bash -c -l` running `eval '<cmd>' < /dev/null && pwd -P`, stdout **and** stderr on one regular file, stdin a pipe, the call completing on the shell's `exit` event alone, the output file then re-read from offset 0 and deleted, a signal death reported as 144/1): the tool call completes while the command still runs, with exit 130 and the block as its output, the command keeps running in a session of its own, nothing is published on the queue, and session end terminates it
+      status: passing
+      falsifying_mutation: Releasing with an ordinary failure instead of the synthetic code (`_exit(1)` in `relay::release`): "the tool call reports the synthetic exit code", left Some(1) right Some(130); separately, dying by a signal instead of exiting normally (restoring `SIGTERM`'s default action and raising it, undoing the release path's signal block): "the agent's direct child must exit normally, never die by a signal"; separately, taking the relay itself for the command in the live monitor (dropping the `is_command_relay` guard in `started`): "the claude tool call must complete once its command is taken over" — the real command was never monitored, so nothing was ever concluded
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_a_codex_unified_exec_call_is_released_by_the_takeover
+      description: The same path against a stand-in replicating Codex's unified exec (`openai/codex` 6b991972c5: `<shell> -lc <cmd>` in a new session, stdin `/dev/null`, two pipes, completion on exit plus the 50 ms `POST_EXIT_CLOSE_WAIT_CAP`, then a `SIGKILL` of the command's process group when the call's handle drops, a signal death reported as 128 + signal) — the post-call group `SIGKILL` must not reach the kept command
+      status: passing
+      falsifying_mutation: Covered by the `keeper_no_setsid` mutation recorded on the opencode entry, which is the same mechanism (the keeper leaving the harness's process group at the commit) exercised by the harness that signals that group
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_a_gemini_cli_child_process_call_is_released_by_the_takeover
+      description: The same path against a stand-in replicating Gemini CLI's `ShellExecutionService` child_process path (0.66.0-nightly: `bash -c "( <cmd> ); exit $?"` spawned `detached`, stdin `/dev/null`, two pipes, the call completing on **`close`** — the exit *and* end-of-file on both pipes, with no cap), which is what proves the kept command no longer holds the agent's pipes
+      status: passing
+      falsifying_mutation: Keeping the keeper's copies of the agent's descriptors at the commit (dropping `self.agent_fds.clear()`): "the gemini tool call must complete once its command is taken over" — the call never completed, failing at the test's 90 s deadline because `close` never fired
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_an_opencode_shell_call_is_released_by_the_takeover
+      description: The same path against a stand-in replicating opencode 1.19.0's shell tool (`$SHELL -c <cmd>` spawned `detached`, stdin ignored, two pipes, completion on `close`, and **one `SIGTERM` to the command's process group after a non-zero exit** — which the synthetic 130 is; the model is shown no exit code at all, so the block's wording is the whole message)
+      status: passing
+      falsifying_mutation: Leaving the keeper in the harness's process group at the commit (`if false && unsafe { libc::setsid() } < 0` in `Keeper::commit`): "the taken-over command keeps running after the call returned" — opencode's post-call group `SIGTERM` reached the keeper, which ended the command it had just handed over
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_a_relayed_sessions_ordinary_commands_are_unchanged
+      description: A session whose commands run under the takeover relay is otherwise the session it would be without one, through the real recorder and shim: an ordinary command's exit code, its output and the **order** of what it wrote to its two streams (one regular file) reach the harness unchanged; a command that dies by a signal is reported as that harness reports a signal death (Claude Code: 144 for `SIGTERM`); the harness's own timeout kill (the process group, then the tree) still kills a relayed command **and its child**; a `Monitor`-tool-shaped command — the same Claude Code tag but pipes the tool reads as the command writes — is run in place, with no relay between the agent and it; and a **Goose-shaped** command (`bash -c <line>` with no new session or process group, so it inherits the agent's controlling terminal) is run in place too, and still reports exactly what it did
+      status: passing
+      falsifying_mutation: Giving the command two separate pipes where the agent gave one object (`let merged = false` in `Keeper::plan_streams`): "its two streams reach the one object it was given, in the order it wrote them"; separately, interposing on a Claude Code command whose output is not its Bash tool's file (disabling `check_claude_code_bash_tool`): "a Monitor-shaped command is run in place, not interposed on"; separately, interposing on a command that inherits the agent's controlling terminal (disabling the `/dev/tty` check in `check_terminals`): "a command that inherits the agent's controlling terminal (Goose's shape) is run in place, so it never loses /dev/tty"
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_relay_mirrors_exit_codes_and_signal_deaths
+      description: A relayed command's end is the command's own: eight shells (exit 0, 3, 255 and death by `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGUSR1`, `SIGKILL`) end the relay with exactly the code or the signal they ended with, and every one of them was interposed on rather than run in place
+      status: passing
+      falsifying_mutation: Mirroring a signal death as a plain exit code (`if false && libc::WIFSIGNALED(wait_status)` in `signals::exit_like`): "kill -TERM $$: the relay ends as the command does", left (Some(1), None) right (None, Some(15))
+      file: crates/ah-command-relay/tests/relay.rs
+
+    - test_name: test_relay_is_transparent_for_streams_and_descriptor_types
+      description: What a relayed command reads, writes and is given matches the same command run directly: separate outputs keep their content, one shared output keeps the command's interleaving over 400 alternating writes, a megabyte through `cat` arrives byte for byte with its end-of-file, and the descriptor **types** the command sees (`isatty`, socket, FIFO, device, closed) are the same — except a regular file, which becomes a pipe (one of the three differences the spec documents, with the command's parent being the keeper and the pid the agent's spawn returns being the relay's)
+      status: passing
+      falsifying_mutation: Covered by `keeper_splits_merged_output` on the recorder-level entry above (the same merge logic); the descriptor-type half is falsified by `stdio::classify` itself, whose unit test `standard_stream_kinds_are_classified` fails if a kind is misread
+      file: crates/ah-command-relay/tests/relay.rs
+
+    - test_name: test_relay_is_transparent_on_a_terminal
+      description: A command run on its own pseudo-terminal (node-pty's and Codex's `tty: true` shape) sees a terminal of the same size and settings through the relay, and the agent sees exactly the bytes it would have: one echo of what it types (the agent's terminal is raw while the command's does the echoing), the command's output with the terminal's newline translation applied once, and the same exit code
+      status: passing
+      falsifying_mutation: Not forwarding the signals the relay is sent to the command's group (`relay::forward` made a no-op) breaks the terminal's group semantics in the sibling kill test below; the terminal transparency itself is falsified by `keeper_splits_merged_output`, which splits the terminal's single object
+      file: crates/ah-command-relay/tests/relay.rs
+
+    - test_name: test_harness_kills_still_kill_a_relayed_command
+      description: The kills the surveyed harnesses use still kill a relayed command — a `SIGKILL` of the harness's process group (Codex after every call: the relay and keeper die and the recorder kills the command in their place), a `SIGKILL` of the relay alone (Goose's timeout: the keeper kills the command), and a group `SIGTERM` (opencode's and Gemini CLI's timeouts: forwarded to the command, and the relay then dies by that same signal)
+      status: passing
+      falsifying_mutation: Dropping the recorder's watchdog kill (`link_ended`'s `kill(-command_pid, SIGKILL)` removed): "a group SIGKILL of the relay kills the command too"; separately, dropping the keeper's orphan kill (its `kill(-self.command, SIGKILL)` when the relay dies first): "a SIGKILL of the relay alone kills the command"; separately, not forwarding signals (`relay::forward` made a no-op): "the relay dies by the signal that killed the command", left (Some(0), None) right (None, Some(15))
+      file: crates/ah-command-relay/tests/relay.rs
+
+    - test_name: test_a_takeover_releases_the_waiting_parent_with_the_block
+      description: The takeover at the transport's own layer, in Claude Code's Bash-tool shape (stdout and stderr one regular file, stdin a pipe): the parent waiting on the relay is released with exit 130 and the block after the command's own output on a line of its own, the command keeps running in a session of its own outside the relay's process group, and the recorder's side holds its I/O — what it writes reaches the command and what the command answers reaches it, never the agent's file; a command already taken over is not taken over twice
+      status: passing
+      falsifying_mutation: Releasing with `_exit(1)` instead of the synthetic code, and separately dying by a signal — both recorded on the Claude Code entry above, which asserts the same release through the real harness shape
+      file: crates/ah-command-relay/tests/relay.rs
+
+    - test_name: test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal
+      description: A takeover of a command running on a pseudo-terminal (Codex `tty: true`, Gemini CLI's node-pty path): the agent's terminal gets the block on a new line and is handed back with the settings the agent set, the relay exits 130, and the recorder's side gets the command's own terminal — whose line discipline still turns a typed Ctrl-C into `SIGINT` for it
+      status: passing
+      falsifying_mutation: Covered by the release mutations on the Claude Code entry (the same commit path) and by `keeper_no_setsid`; the terminal hand-back is what the test's own `tcgetattr` comparison asserts
+      file: crates/ah-command-relay/tests/relay.rs
+
+    - test_name: test_a_failed_takeover_leaves_the_command_relayed
+      description: A takeover that cannot be prepared changes nothing: the keeper resumes relaying and the command's prompt, the answer typed to it and its exit code all reach the agent as if nothing had happened; a takeover of a command that has already ended is refused
+      status: passing
+      falsifying_mutation: Covered at the monitor's layer by `no_degradation_to_the_queue` on `test_a_real_transport_refusal_leaves_the_call_and_degrades_to_the_queue`; at this layer the keeper's `Abort` path is what the test exercises directly
+      file: crates/ah-command-relay/tests/relay.rs
+
+    - test_name: test_a_command_that_cannot_be_taken_over_runs_in_place
+      description: The relay `execve`s a command it cannot take over in its own process, with nothing left between the agent and the command: no takeover socket, a Claude Code command whose output is not its Bash tool's file (its `Monitor` tool), and a terminal the command does not own — while any other command on pipes is interposed on
+      status: passing
+      falsifying_mutation: Interposing on a Claude Code command whose output is not its Bash tool's file (disabling `check_claude_code_bash_tool`), recorded on `test_a_relayed_sessions_ordinary_commands_are_unchanged`, which asserts the same exclusion through the real recorder
+      file: crates/ah-command-relay/tests/relay.rs
+
+    - test_name: test_the_relays_per_command_overhead_is_small
+      description: A regression guard on what the interposition costs per command — one extra `fork`, one `execve` of a small binary, a socket connection and a handshake — measured against the same command run directly (40 runs of `/bin/sh -c :` each way) and written to the test's log. It fails only on a collapse (over 250 ms), so host load cannot fail it. **It is not the published figure:** inside the test harness both sides also pay its per-spawn bookkeeping (a new session, identity tracking, piped output), which is larger than what is being measured. The published cost is measured outside any harness, with direct and relayed spawns interleaved: ≈3–5 ms a command on an Apple M4 (runs of 60–80 spawns each way: 4.2–4.8 ms direct against 7.1–9.3 ms relayed), indistinguishable between the **release** binary `ah` ships and a debug build
+      status: passing
+      file: crates/ah-command-relay/tests/relay.rs
+
+    - test_name: test_pipe_backed_takeover_snapshot_send_keys_ctrl_c_and_ctrl_d
+      description: A command taken over from an agent that gave it pipes (or a file) runs on pipes the recorder holds: its output is shown as lines on the snapshot (a pipe's bare newlines rendered as a terminal would print them, not as a staircase), the screen starts with what it printed before the takeover, text and Enter reach its standard input as a line, Ctrl-C reaches its process group as `SIGINT` (no line discipline would turn the key into one), and Ctrl-D closes its input so nothing more can be typed
+      status: passing
+      falsifying_mutation: Writing Ctrl-C as a byte on the pipe instead of signalling the process group (`self.send(b"\x03")` in `TerminalSession::send_keys`): "Ctrl-C (SIGINT to the group) ended the reader"
+      file: crates/ah-background-proc/src/manager.rs
+
+    - test_name: test_takeover_interposition_follows_the_mode_and_the_harness
+      description: A session's commands run under the relay only when a stall could be taken over: a mode other than `monitor`, `[anti_halting.interactive_background]` enabled, and a recorded agent whose harness the transport was verified against (Claude Code, Codex, Gemini CLI, opencode, Goose — never Copilot CLI, Cursor, Qwen, an unknown or an unnamed agent), each refusal naming its reason
+      status: passing
+      falsifying_mutation: Interposing whatever agent the session records (`Ok(self.takeover_harness.unwrap_or("claude_code"))` in `takeover_interposition`): the `copilot` case panicked "not interposed: \"claude_code\""
+      file: crates/ah-cli/src/live_anti_halting.rs
 
     - test_name: test_process_timeouts_resolve_the_delivery_and_monitor_publishes
       description: Phase 1 of the selection test. The resolution matrix of `ProcessTimeouts::resolve` — explicit `monitor` and `auto_background`; `auto` for a foreground command against Claude Code verified (→ `auto_background`), a record that acts during a foreground command (→ `monitor`), an unverified version and an unknown agent (→ `auto_background`); a background-launched command (→ `monitor` whatever the mode) — and, on two real monitors concluded through their deadline, the resolved delivery recorded on the conclusion and on the forwarded `StallConcluded`, the `monitor` one published as one class-1 `stall.concluded` by the production consumer into a real queue and the in-band one publishing nothing there
