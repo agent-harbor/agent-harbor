@@ -1,0 +1,11 @@
+# MiniCPM-o 4.5's remote code is tested with transformers 4.51 and torch <= 2.8
+# (model card); the base image provides torch 2.8.0 + CUDA 12.8.
+transformers==4.51.0
+accelerate==1.10.1
+minicpmo-utils[all]==1.0.6
+numpy<2
+scipy
+soundfile==0.12.1
+librosa==0.9.0
+websockets==15.0.1
+huggingface_hub<1.0
