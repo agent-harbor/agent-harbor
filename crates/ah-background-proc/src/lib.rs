@@ -186,8 +186,9 @@ pub use control::{
 };
 #[cfg(unix)]
 pub use lease::{
-    LeaseJournal, ProcessIdentity, ReapReport, SESSION_ID_ENV, SessionLease, reap_orphaned_leases,
-    reap_orphaned_leases_in,
+    LeaseJournal, Liveness, OWNER_PROBE_ATTEMPTS, ProcessIdentity, REAP_BUDGET_OVERRUN, ReapReport,
+    SESSION_ID_ENV, SESSION_START_REAP_BUDGET, STARTUP_REAP_BUDGET, SessionLease, current_boot_id,
+    reap_orphaned_leases, reap_orphaned_leases_in,
 };
 #[cfg(unix)]
 pub use manager::{InteractError, PreparedTakeover, TakeoverError};

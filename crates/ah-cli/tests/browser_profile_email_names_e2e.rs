@@ -219,8 +219,9 @@ fn strings(value: &Value) -> Vec<String> {
 
 /// Write the stand-in Electron automation host (see the module docs). It only
 /// answers a `backfillThreads` request whose `profilePath` is `profile_dir`:
-/// the first chunk returns one conversation, the follow-up chunk (which skips
-/// it) returns nothing.
+/// the first chunk returns one conversation, read as through its endpoint (so
+/// with a source capture; a page-scraped one would make the sweep `partial`,
+/// §6.6), and the follow-up chunk (which skips it) returns nothing.
 fn write_fake_automation_host(dir: &Path, profile_dir: &Path) -> PathBuf {
     let host = dir.join("fake-automation-host");
     let script = format!(
@@ -239,7 +240,7 @@ id="$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')"
 test -n "$id" || exit 13
 case "$request" in
   *'"skipSessionIds":[]'*)
-    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"provider":"chatgpt","accountEmail":"{email}","discoveredThreads":[{{"id":"{conv}","title":"Email-named profile"}}],"threads":[{{"id":"{conv}","title":"Email-named profile","turns":[{{"role":"user","content":"hello from an email-named profile"}},{{"role":"assistant","content":"stored for the email-named profile"}}]}}]}}}}\n' "$id"
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"provider":"chatgpt","accountEmail":"{email}","discoveredThreads":[{{"id":"{conv}","title":"Email-named profile"}}],"threads":[{{"id":"{conv}","title":"Email-named profile","turns":[{{"role":"user","content":"hello from an email-named profile"}},{{"role":"assistant","content":"stored for the email-named profile"}}],"source":{{"provider":"chatgpt","schema":"chatgpt.backend-api.conversation/v1","capturedAt":"2026-10-18T09:00:00Z","body":"{{}}"}}}}]}}}}\n' "$id"
     ;;
   *)
     printf '{{"jsonrpc":"2.0","id":%s,"result":{{"provider":"chatgpt","discoveredThreads":[{{"id":"{conv}"}}],"threads":[]}}}}\n' "$id"

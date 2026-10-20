@@ -511,6 +511,11 @@
           ORT_PREFER_DYNAMIC_LINK = "1";
         };
         cargoBuildFlags = [
+          # `--bin` alone resolves only within the workspace's default members
+          # (`default-members = ["crates/ah-cli"]`), so each binary names its
+          # own package the way every other derivation here does.
+          "--package"
+          "ah-cli"
           "--bin"
           "ah"
           # The `auto_background` takeover transport (Agent Notification
@@ -518,6 +523,8 @@
           # this binary and looks for it beside its own executable, so it has
           # to land in the same `bin/`; without it a session degrades to
           # delivering hung-command stalls on its notification queue.
+          "--package"
+          "ah-command-relay"
           "--bin"
           "ah-command-relay"
         ];
@@ -555,6 +562,11 @@
           pkgs.alsa-lib
         ];
         cargoBuildFlags = [
+          # `--bin` alone resolves only within the workspace's default members
+          # (`default-members = ["crates/ah-cli"]`), so each binary names its
+          # own package the way every other derivation here does.
+          "--package"
+          "ah-cli"
           "--bin"
           "ah"
           # The `auto_background` takeover transport (Agent Notification
@@ -562,6 +574,8 @@
           # this binary and looks for it beside its own executable, so it has
           # to land in the same `bin/`; without it a session degrades to
           # delivering hung-command stalls on its notification queue.
+          "--package"
+          "ah-command-relay"
           "--bin"
           "ah-command-relay"
         ];

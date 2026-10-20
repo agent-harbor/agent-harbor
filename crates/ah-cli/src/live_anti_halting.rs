@@ -418,18 +418,24 @@ async fn session_channel(session_id: &str) -> Option<ProgressChannel> {
 }
 
 /// How long the sweep at `ah` startup may spend. Every `ah` invocation runs
-/// it, so it is bounded to what a user cannot notice — and the ordinary
-/// case, where no Agent Harbor has crashed and the lease directory is empty,
-/// costs one `read_dir` rather than anything near this budget.
+/// it, so it is bounded to what a user cannot notice.
+///
+/// This is a **wall-clock** bound, not a start-work one: the sweep clamps
+/// every wait inside it to what is left of the budget, so the worst case an
+/// `ah` invocation pays after a crash is this plus the one step in flight
+/// when the budget expires (`ah_background_proc::REAP_BUDGET_OVERRUN`) —
+/// under a second in total. The ordinary case, where no Agent Harbor has
+/// crashed and the lease directory is empty, costs one `read_dir`.
 #[cfg(unix)]
-pub const CLI_STARTUP_REAP_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+pub const CLI_STARTUP_REAP_BUDGET: std::time::Duration = ah_background_proc::STARTUP_REAP_BUDGET;
 
 /// How long the sweep at session initialization may spend. A session is about
 /// to start processes of its own, and five seconds of its startup is worth
 /// not leaving a crashed predecessor's tree running beside it; what the
 /// budget does not finish, the next sweep does.
 #[cfg(unix)]
-pub const SESSION_START_REAP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+pub const SESSION_START_REAP_BUDGET: std::time::Duration =
+    ah_background_proc::SESSION_START_REAP_BUDGET;
 
 /// Reap the processes a crashed Agent Harbor left behind, spending at most
 /// `budget` (`ah_background_proc::reap_orphaned_leases`).
@@ -442,7 +448,12 @@ pub const SESSION_START_REAP_BUDGET: std::time::Duration = std::time::Duration::
 #[cfg(unix)]
 pub fn reap_orphaned_processes(budget: std::time::Duration) {
     let report = ah_background_proc::reap_orphaned_leases(budget);
-    if report.reaped == 0 && report.processes_terminated == 0 && !report.budget_exhausted {
+    if report.reaped == 0
+        && report.processes_terminated == 0
+        && report.owners_unreadable == 0
+        && report.from_other_boot == 0
+        && !report.budget_exhausted
+    {
         return;
     }
     info!(
@@ -451,6 +462,8 @@ pub fn reap_orphaned_processes(budget: std::time::Duration) {
         leases_seen = report.leases_seen,
         reaped = report.reaped,
         incomplete = report.incomplete,
+        owners_unreadable = report.owners_unreadable,
+        from_other_boot = report.from_other_boot,
         processes_terminated = report.processes_terminated,
         budget_exhausted = report.budget_exhausted,
         "swept the crash-recovery process leases of Agent Harbor instances that are no longer \

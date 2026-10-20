@@ -333,6 +333,26 @@ mod tests {
                     neighbor.0.try_wait().map_err(|e| e.to_string())?.is_none(),
                     "excluded neighbor alive"
                 );
+                // `RetirementState::Complete` requires `guard.members_complete()`,
+                // which is `!members_lost` -- and `remember_where` sets
+                // `members_lost` the moment `list()` answers `Listing::Partial`,
+                // which a `hidepid` `/proc` always does (`proc_restricted()`).
+                // Nothing ever clears the flag, so on the CI runners'
+                // `hidepid=invisible` mounts `Complete` is unreachable by
+                // construction. Everything this test is really about -- that
+                // CONT delivers the pending TERM, that the handler ran, and that
+                // the excluded neighbour was left alone -- is asserted above and
+                // runs on every host; here the honest assertion is the reason the
+                // conclusion is out of reach, not the conclusion.
+                #[cfg(target_os = "linux")]
+                if crate::walk::proc_restricted() {
+                    ensure!(
+                        log,
+                        !guard.members_complete(),
+                        "a hidepid /proc is why retirement cannot complete"
+                    );
+                    return Ok(());
+                }
                 let state =
                     retirement.step(&mut walker, &mut guard, |candidate| candidate.pid() == pid);
                 ensure!(

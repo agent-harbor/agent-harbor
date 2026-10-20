@@ -721,7 +721,9 @@ pub struct LiveAntiHalting {
     input: LiveAntiHaltingInput,
     task: Option<tokio::task::JoinHandle<()>>,
     /// The session's background-process control endpoint
-    /// (`~/.agent-harbor/run/background/<session_id>.sock`), which the
+    /// (`<state base>/run/background/<session_id>.sock`, the state root
+    /// [`ah_domain_types::ah_state_base_dir`] resolves — `~/Library/Application
+    /// Support/agent-harbor` on macOS), which the
     /// `ah agent pty-snapshot|send-keys|kill|list-background` the
     /// `[AH-ANTI-HALT]` block advertises connect to. Dropped with the
     /// monitor, so a session that has ended leaves no socket behind.

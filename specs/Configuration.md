@@ -850,6 +850,10 @@ stream = true                # Enable streaming output
 thinking-level = "instant"   # instant | think | xthink | deep-think
 allow-login = false           # Permit managed login acquisition
 browser-profile = "default"  # Browser profile for auth
+backfill-history = false     # Opt in to background chat history backfill
+backfill-interval-secs = 900 # Seconds between background sweeps
+backfill-batch-limit = 50    # Conversations per background sweep
+backfill-request-spacing-ms = 2000  # Least ms between two backfill requests to a provider
 ```
 
 - `ask.service-preference`: Ordered list of chat services to try. First with an authenticated profile is used.
@@ -864,6 +868,14 @@ browser-profile = "default"  # Browser profile for auth
   survey, and best-effort session-import flow, but interactive login still
   fails closed until M9 lands (default: false).
 - `ask.browser-profile`: Browser profile name for authentication.
+- `ask.backfill-history`, `ask.backfill-interval-secs`, `ask.backfill-batch-limit`:
+  background chat history backfill, off by default
+  ([Encrypted-Chat-History-Database.md §6.1](Encrypted-Chat-History-Database.md#61-configuration-ask-in-configtoml)).
+- `ask.backfill-request-spacing-ms`: least time in milliseconds between the
+  starts of two requests a chat history backfill (`ah chat-history backfill`)
+  sends to a provider; `--request-spacing-ms` overrides it. `0` turns the
+  spacing off; values above 600000 are rejected. Default: 2000
+  ([Encrypted-Chat-History-Database.md §6.6](Encrypted-Chat-History-Database.md#66-paced-resumable-reads-and-reported-fallbacks)).
 
 ### `[history]` Section
 

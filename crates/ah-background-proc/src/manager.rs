@@ -1127,16 +1127,29 @@ impl BackgroundProcessManager {
         Ok((snapshot.recent_output.clone(), snapshot.total_bytes))
     }
 
-    /// Record a newly adopted tree in the session's lease: its root and every
-    /// member the containment can see right now.
+    /// Record a newly adopted tree in the session's lease: its root, every
+    /// member the containment can see right now, and the kernel-side
+    /// container directory the containment tier created for it, if any.
+    ///
+    /// The directory is the crash-recovery sweep's first and strongest
+    /// recovery — `cgroup.kill` ends everything inside a cgroup whatever it
+    /// forked into — so it is recorded at the moment the tree is taken over,
+    /// before anything can be detached. Only a cgroup tier reports one, and
+    /// the Linux cgroup v2 tier is Agent Notification Channel M13
+    /// ([`TreeContainment::cgroup_dir`]), so on this build it records nothing
+    /// and the sweep's cgroup pass is a no-op.
     #[cfg(unix)]
     fn record_in_lease(&mut self, id: Uuid) {
         let Some(entry) = self.taken_over.get(&id) else {
             return;
         };
         let members = Self::identities_of(entry);
+        let cgroup = entry.containment.cgroup_dir();
         if let Some(lease) = self.lease.as_mut() {
             lease.track(members);
+            if let Some(cgroup) = cgroup {
+                lease.track_cgroup(cgroup);
+            }
         }
     }
 
@@ -2269,10 +2282,157 @@ exit 0;
             ps_stat(foreign)
         );
 
-        // The lease is gone, so the next `ah` does no work for it.
+        // The lease is gone, so the next `ah` does no work for it — and so
+        // is the lock file beside it, which would otherwise be the one thing
+        // a finished session left in the directory for ever.
         assert!(
             !leases.path().join(format!("{session_id}.json")).exists(),
             "a reaped lease is removed: {log}"
+        );
+        assert!(
+            !leases.path().join(format!("{session_id}.lock")).exists(),
+            "and so is the lock file it was reaped under: {log}"
+        );
+        let left_behind: Vec<PathBuf> = std::fs::read_dir(leases.path())
+            .expect("read the lease directory")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json" || ext == "lock"))
+            .collect();
+        assert!(
+            left_behind.is_empty(),
+            "a reaped session leaves nothing in the lease directory: {left_behind:?} {log}"
+        );
+    }
+
+    /// The `ah` startup budget is a **wall-clock** bound, not a start-work
+    /// one: this is the worst case an `ah` invocation pays after a crash.
+    ///
+    /// `terminate_identified_tree` would otherwise spend
+    /// `DEFAULT_GRACEFUL_TIMEOUT + DEFAULT_FORCE_TIMEOUT` (1 s + 1 s) inside
+    /// one seed whatever the budget said, which is where the ~1.0–1.1 s a
+    /// real reap used to cost came from. Every wait is now clamped to what is
+    /// left of the budget, and the signal sequence still runs through to
+    /// `SIGKILL`, so a clamped reap leaves a dying tree rather than a frozen
+    /// one — and what it could not *observe* it does not claim: the lease is
+    /// kept and the next sweep, for which the tree is already gone, removes
+    /// it.
+    #[test]
+    fn the_reap_of_a_live_tree_stays_inside_its_wall_clock_budget() {
+        let mut log = TestLog::new("the_reap_of_a_live_tree_stays_inside_its_wall_clock_budget");
+        let mut tree = ProcessTree::new("bgproc_reap_budget");
+        let leases = tempfile::tempdir().expect("scratch lease dir");
+        let session_id = format!("ses_budget_{}", std::process::id());
+        let path = leases.path().join(format!("{session_id}.json"));
+
+        // The scene of a crash: a live tree whose leaf ignores `SIGTERM`, so
+        // only the `SIGKILL` stage can end it, and a lease whose owner is
+        // gone.
+        let root = spawn_tree(&mut tree, &mut log);
+        let members = TreeContainment::attach(root).expect("attach").members();
+        let own = crate::lease::ProcessIdentity::current().expect("own identity");
+        let mut lease = crate::lease::SessionLease::new(
+            &session_id,
+            crate::lease::ProcessIdentity {
+                pid: own.pid,
+                start_time: own.start_time.wrapping_add(1),
+            },
+        );
+        lease.tracked_members =
+            vec![crate::lease::ProcessIdentity::of(root).expect("the tree root is running")];
+        std::fs::write(&path, serde_json::to_vec(&lease).expect("serialize")).expect("write");
+
+        let started = Instant::now();
+        let report = crate::lease::reap_orphaned_leases_in(
+            leases.path(),
+            ah_background_proc_startup_budget(),
+        );
+        let elapsed = started.elapsed();
+        log.line(format!("startup-budget sweep took {elapsed:?}: {report:?}"));
+
+        let bound = ah_background_proc_startup_budget() + crate::lease::REAP_BUDGET_OVERRUN;
+        assert!(
+            elapsed <= bound,
+            "an `ah` invocation that finds a crashed session's lease must cost at most \
+             {bound:?}; this one cost {elapsed:?}: {report:?} {log}"
+        );
+
+        // The tree is dead anyway: the clamp shortens the waiting, never the
+        // signalling, and `SIGKILL` cannot be blocked or ignored.
+        assert_tree_dead(root, &members, &mut log);
+
+        // Whatever the first sweep could not observe, the next one finishes:
+        // the lease is removed and nothing is left in the directory.
+        let second = crate::lease::reap_orphaned_leases_in(leases.path(), Duration::from_secs(30));
+        log.line(format!("second sweep: {second:?}"));
+        assert!(
+            !path.exists(),
+            "the next sweep removes the lease of a tree that is now gone: {second:?} {log}"
+        );
+    }
+
+    /// `ah_background_proc::STARTUP_REAP_BUDGET`, named here so the bound the
+    /// test asserts is the one `ah` actually uses.
+    fn ah_background_proc_startup_budget() -> Duration {
+        crate::lease::STARTUP_REAP_BUDGET
+    }
+
+    /// The environment tag sweep never reaps a process this one descends
+    /// from.
+    ///
+    /// After a recorder crash the agent it launched is itself an orphan of
+    /// pid 1 carrying the session's `AH_SESSION_ID`, so the sweep an `ah`
+    /// **the agent runs** performs would otherwise find and kill its own
+    /// parent — the process waiting for that command's output. The tagged
+    /// orphan is left running and reported as a survivor, which keeps the
+    /// session's lease for an `ah` that does not descend from it; the same
+    /// orphan with nothing claiming to be an ancestor is reaped, so the guard
+    /// is what spares it rather than anything else about the scene.
+    #[test]
+    fn test_the_tag_sweep_never_reaps_a_process_the_sweeper_descends_from() {
+        let mut log = TestLog::new("the_tag_sweep_never_reaps_a_process_the_sweeper_descends_from");
+        let mut tree = ProcessTree::new("bgproc_tag_ancestor");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let session_id = format!("ses_ancestor_{}", std::process::id());
+        let orphan =
+            spawn_tagged_orphan(&mut tree, scratch.path(), "ancestor", &session_id, &mut log);
+
+        // The sweep as an `ah` run *by* that orphan would see the world.
+        let mut as_descendant = crate::lease::SweepContext::new(
+            Duration::from_secs(30),
+            crate::lease::current_boot_id().as_deref(),
+        );
+        as_descendant.pretend_ancestor(orphan);
+        let spared = crate::lease::reap_by_session_tag(&session_id, &as_descendant);
+        log.line(format!("sweep from inside the orphan's tree: {spared:?}"));
+        assert_eq!(
+            spared.terminated, 0,
+            "a sweep running inside the orphan's own tree signals nothing: {spared:?} {log}"
+        );
+        assert!(
+            spared.survivors.contains(&orphan),
+            "the spared orphan is reported as a survivor, so its lease is kept: {spared:?} {log}"
+        );
+        assert!(
+            !terminated(orphan),
+            "the orphan is still running (pid {orphan}, stat={:?}): {log}",
+            ps_stat(orphan)
+        );
+
+        // The same orphan, swept by an `ah` that does not descend from it.
+        let outside = crate::lease::SweepContext::new(
+            Duration::from_secs(30),
+            crate::lease::current_boot_id().as_deref(),
+        );
+        let reaped = crate::lease::reap_by_session_tag(&session_id, &outside);
+        log.line(format!("sweep from outside the orphan's tree: {reaped:?}"));
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(10), || terminated(
+                orphan
+            )),
+            "an `ah` outside the orphan's tree reaps it (pid {orphan}, stat={:?}): \
+             {reaped:?} {log}",
+            ps_stat(orphan)
         );
     }
 
@@ -2329,6 +2489,18 @@ exit 0;
             reports.iter().map(|report| report.unreadable).sum::<usize>(),
             0,
             "a lease another sweep removed is not 'unreadable': {reports:#?} {log}"
+        );
+        // Whichever sweep won the race, the directory is empty afterwards:
+        // the loser that recreated the lock file while taking it cleans up
+        // after itself rather than leaving a `.lock` with no lease.
+        let left_behind: Vec<PathBuf> = std::fs::read_dir(leases.path())
+            .expect("read the lease directory")
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert!(
+            left_behind.is_empty(),
+            "concurrent sweeps leave nothing in the lease directory: {left_behind:?} {log}"
         );
         assert_tree_dead(root, &members, &mut log);
     }
@@ -2411,6 +2583,21 @@ exit 0;
                 "every member the containment saw is a seed: {member} {recorded:?} {log}"
             );
         }
+        // And the kernel-side container the tier created, which is what the
+        // sweep's `cgroup.kill` backstop acts on. No tier in this build
+        // creates one (the Linux cgroup v2 tier is Agent Notification Channel
+        // M13), so this asserts the wiring against what the tier reports
+        // rather than against a constant: when M13 lands, the same assertion
+        // pins the directory it creates.
+        let reported: Vec<PathBuf> = TreeContainment::attach(root)
+            .expect("attach")
+            .cgroup_dir()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            recorded.cgroup_paths, reported,
+            "the lease records exactly the cgroup directories the containment created: {log}"
+        );
 
         let survivors = manager.terminate_all();
         assert!(

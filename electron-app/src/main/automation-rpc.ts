@@ -101,6 +101,9 @@ import {
   type BackfillResult,
   type BackfillThread,
   type DiscoveredThread,
+  MAX_REQUEST_SPACING_MS,
+  type ListingSource,
+  type ThrottleStop,
 } from './browser-automation/chat-history/backfill';
 
 // ============================================================================
@@ -1614,9 +1617,17 @@ export class AutomationRpcServer {
     /** Listed conversations this call could not read (see backfill.ts). */
     failures: BackfillFailure[];
     throttledCount: number;
+    /** Listed conversations left unread because the call stopped early (§6.6). */
+    deferred: string[];
+    throttleStop?: ThrottleStop;
+    listingSource: ListingSource;
   }> {
+    const startedAt = Date.now();
     const req = this.validateBackfillThreadsRequest(params);
     const timeoutMs = Math.max(30000, (req.timeout ?? 600) * 1000);
+    // No wait may cross this, so the call returns before the CLI's timeout
+    // for it: the reserve covers one request's own timeout and the reply.
+    const deadlineMs = startedAt + timeoutMs - Math.min(45_000, Math.floor(timeoutMs / 3));
     const maxThreads = req.limit !== undefined && req.limit > 0 ? req.limit : 2000;
     const skipSet = new Set<string>(req.skipSessionIds ?? []);
     const adapter = this.createAdapter(req.provider);
@@ -1651,6 +1662,9 @@ export class AutomationRpcServer {
         skip: skipSet,
         checkLogin: () => this.pollLoginStatus(adapter, frame),
         log: line => this.stdio.writeDiagnostic(line),
+        requestSpacingMs: req.requestSpacingMs,
+        throttledEarlier: req.throttledEarlier,
+        deadlineMs,
       };
       let result: BackfillResult;
       try {
@@ -1716,6 +1730,9 @@ export class AutomationRpcServer {
         threads: result.threads,
         failures: result.failures,
         throttledCount: result.throttledCount,
+        deferred: result.deferred,
+        throttleStop: result.throttleStop,
+        listingSource: result.listingSource,
       };
     } finally {
       await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
@@ -1728,6 +1745,8 @@ export class AutomationRpcServer {
     limit?: number;
     skipSessionIds?: string[];
     timeout?: number;
+    requestSpacingMs?: number;
+    throttledEarlier?: boolean;
   } {
     const base = this.validateThreadsRequest(params, 'backfillThreads', false);
     const obj = params as Record<string, unknown>;
@@ -1744,7 +1763,30 @@ export class AutomationRpcServer {
       }
       skipSessionIds = obj.skipSessionIds as string[];
     }
-    return { ...base, skipSessionIds };
+    // §6.6: the least time between two request starts, in milliseconds.
+    let requestSpacingMs: number | undefined;
+    if (obj.requestSpacingMs !== undefined) {
+      if (
+        typeof obj.requestSpacingMs !== 'number' ||
+        !Number.isInteger(obj.requestSpacingMs) ||
+        obj.requestSpacingMs < 0 ||
+        obj.requestSpacingMs > MAX_REQUEST_SPACING_MS
+      ) {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          `requestSpacingMs must be an integer from 0 to ${MAX_REQUEST_SPACING_MS}`,
+        );
+      }
+      requestSpacingMs = obj.requestSpacingMs;
+    }
+    let throttledEarlier: boolean | undefined;
+    if (obj.throttledEarlier !== undefined) {
+      if (typeof obj.throttledEarlier !== 'boolean') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'throttledEarlier must be a boolean');
+      }
+      throttledEarlier = obj.throttledEarlier;
+    }
+    return { ...base, skipSessionIds, requestSpacingMs, throttledEarlier };
   }
 
   /**

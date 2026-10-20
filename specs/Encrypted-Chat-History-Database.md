@@ -13,6 +13,7 @@
 | Master key in the OS Keychain                                  | ✓      | OS store first, no fallback key (SDS1); see [Key storage](#key-storage)                                                                  |
 | `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                              |
 | Backfill sweep outcomes and stale-session report (§6.5)        | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                           |
+| Paced, resumable reads; fallback reported `partial` (§6.6)     | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                        |
 | Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state)) |
 | Page-level database encryption, lockable history key           | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned      |
 | History sidebar filter language                                | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                 |
@@ -545,6 +546,9 @@ backfill-history = false
 backfill-interval-secs = 900
 # Optional maximum number of historical conversations to fetch per sync batch (default: 50).
 backfill-batch-limit = 50
+# Least time in milliseconds between two requests a backfill sends to a
+# provider (default: 2000; 0 turns it off; at most 600000). See §6.6.
+backfill-request-spacing-ms = 2000
 ```
 
 In `crates/ah-config-types/src/ask.rs`:
@@ -552,6 +556,7 @@ In `crates/ah-config-types/src/ask.rs`:
 - `AskConfig::backfill_history: Option<bool>` with `AskConfig::backfill_history_enabled(&self) -> bool` returning `self.backfill_history.unwrap_or(false)`.
 - `AskConfig::backfill_interval_secs: Option<u64>` (`DEFAULT_BACKFILL_INTERVAL_SECS = 900`).
 - `AskConfig::backfill_batch_limit: Option<usize>` (`DEFAULT_BACKFILL_BATCH_LIMIT = 50`).
+- `AskConfig::backfill_request_spacing_ms: Option<u64>` (`DEFAULT_BACKFILL_REQUEST_SPACING_MS = 2000`); `backfill_request_spacing_ms_or_default(flag)` applies `--request-spacing-ms` over it and rejects values above 600 000.
 
 ### 6.2 Reuse of Existing Provider Automation (`listThreads` & `getThread`)
 
@@ -614,15 +619,18 @@ bearer token is read in the page and never leaves it):
 | Grok     | `/rest/app-chat/conversations`                              | `…/response-node?includeThreads=true` then `…/load-responses`; the newest branch         |
 | Gemini   | sidebar merged with the `MaZiqc` RPC                        | the `hNvQHb` RPC; the rendered page when it yields nothing                               |
 
-Requests run in batches of 12 with 3 in flight and are retried with
-exponential backoff that honours `Retry-After`: ChatGPT answers bursts with
-HTTP 429. When a listing endpoint returns nothing, the provider's sidebar and
-rendered pages are scraped instead (without a source capture). Each returned
+Requests run one at a time, spaced, and are retried with exponential backoff
+that honours `Retry-After`; a throttled account stops the sweep (§6.6):
+ChatGPT answers bursts with HTTP 429 and then 403. When a listing endpoint
+fails for another reason on a signed-in page, the provider's sidebar and
+rendered pages are scraped instead (without a source capture), and the sweep
+is `partial` (§6.6). Each returned
 thread carries its turns as in §3.4 (with `index`, `timestamp`, `turnId`,
 `model` and `citations`), the conversation `model`, the whole conversation as
 `## User` / `## Assistant` Markdown (`markdown`), and its `source` capture.
-`ah chat-history backfill --force` re-extracts conversations already stored,
-replacing their turns and source captures.
+`ah chat-history backfill --force` re-extracts conversations already
+captured, replacing their turns and source captures; without it a sweep skips
+every conversation with a stored source capture (§6.6 "Resuming").
 The CLI requests a sweep in chunks of 50 conversations, storing each chunk
 before requesting the next (and skipping what earlier chunks returned): a
 rate-limited account can take hours, and one long RPC would lose all of it
@@ -643,14 +651,14 @@ exactly one **outcome**. A sweep that could not read the account never ends
 as `ok` with zero conversations; an empty account and a signed-out page are
 different outcomes.
 
-| `outcome`           | Meaning                                                                                                                                                       |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ok`                | The listing answered and every listed conversation that was not skipped was read (zero is a valid count: a signed-in account with no conversations)           |
-| `not-authenticated` | The profile is not signed in to the provider. Carries `staleness` (below)                                                                                     |
-| `throttled`         | Some reads were refused by the provider's rate limiting (HTTP 429, or 403 after a 429 in the same sweep); `failedCount` counts the conversations not read     |
-| `partial`           | The listing answered, but `failedCount` listed conversations could not be read for another reason                                                             |
-| `error`             | The sweep failed for another reason (the automation host failed, the listing failed while the login check still saw a signed-in page, the store write failed) |
-| `no-cookies`        | Not attempted: in a multi-profile sweep the profile holds no cookies for the provider at all, so no browser is started                                        |
+| `outcome`           | Meaning                                                                                                                                                                                                                                 |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ok`                | The listing answered and every listed conversation that was not skipped was read (zero is a valid count: a signed-in account with no conversations)                                                                                     |
+| `not-authenticated` | The profile is not signed in to the provider. Carries `staleness` (below)                                                                                                                                                               |
+| `throttled`         | Some reads were refused by the provider's rate limiting (HTTP 429, or 403 after a 429 in the same sweep), or a throttle stop ended the sweep (§6.6: `deferredCount`, `retryNotBefore`); `failedCount` counts the conversations not read |
+| `partial`           | The listing answered, but `failedCount` listed conversations could not be read for another reason, or page-scraped conversations were stored (`scrapedCount`), or the conversations were listed from the page (§6.6)                    |
+| `error`             | The sweep failed for another reason (the automation host failed, the listing failed while the login check still saw a signed-in page, the store write failed)                                                                           |
+| `no-cookies`        | Not attempted: in a multi-profile sweep the profile holds no cookies for the provider at all, so no browser is started                                                                                                                  |
 
 **Login check after the listing.** The automation host checks the login
 before listing (`requireAuthenticated`), and checks it **again whenever the
@@ -698,6 +706,11 @@ sweep, printed even when a single-profile sweep fails:
   "skippedExistingCount": 0,
   "failedCount": 0,
   "throttledCount": 0,
+  "deferredCount": 0,
+  "scrapedCount": 0,
+  "keptCapturedCount": 0,
+  "listingSource": null,
+  "retryNotBefore": null,
   "error": "Not authenticated with gemini …",
   "errorCode": -32003,
   "staleness": {
@@ -718,7 +731,7 @@ sweep, printed even when a single-profile sweep fails:
 
 `status` repeats `outcome` for readers of the earlier report. Text mode
 prints one line per sweep after the totals (`gemini/<profile>:
-not-authenticated (discovered=0 synced=0 failed=0) - session is stale for
+not-authenticated (discovered=0 synced=0 failed=0 deferred=0 scraped=0) - session is stale for
 profile '<profile>': …; refresh with: …`). A
 single-profile, single-provider run exits non-zero after printing the report
 when its outcome is `not-authenticated` or `error`; a multi-profile sweep
@@ -760,6 +773,261 @@ command), `current` when at least one copy was compared and neither is newer
 neither could be compared. The check is best effort: an unreachable or locked
 vault, a missing provenance record or an unreadable cookie database adds a
 note (`notes`) and never fails the run.
+
+### 6.6 Paced, Resumable Reads and Reported Fallbacks
+
+> **Status: ✓ Implemented (HBR3).** The queue is `pageFetchTexts` /
+> `PacedQueue` in `electron-app/src/main/browser-automation/chat-history/`
+> (`page-fetch.ts`, `backfill.ts`); the resume, the throttle window and the
+> outcomes are in `crates/ah-cli/src/chat_history_cmd.rs`; the store reads
+> and writes are `captured_conversation_ids`, `get_backfill_sweep_state` and
+> `record_backfill_sweep_outcome` in `crates/ah-local-db/src/chat_history.rs`.
+> This section replaces §6.4's sentence on batching and adds to the
+> `throttled` and `partial` rows of §6.5. Milestone: HBR3 in
+> [milestones/2026-10-18-History-Backfill-Robustness.milestones.org](../milestones/2026-10-18-History-Backfill-Robustness.milestones.org).
+
+A throttled account must be read more slowly, not harder. A sweep that
+reads less than a full capture must also say so. ChatGPT answered bursts of
+detail reads with 429 and then 403. After that the backfill scraped the
+newest ~50 conversations from the page and reported `ok`.
+
+#### Pacing
+
+Every request a `backfillThreads` call sends to the provider's endpoints
+goes through one queue: listing pages and conversation reads alike. The
+queue sends **one request at a time**, and two requests start at least the
+**spacing** apart. The CLI's chunks run one after the other, each in a new
+host, so the gap between two chunks is longer than the spacing anyway; what
+crosses from one chunk to the next is only `throttledEarlier` (below).
+Sweeps run one after the other too, so two profiles signed in to the same
+account are never read at once. Work outside the endpoints is spaced the
+same way, but not retried by the queue: opening a page to scrape it, and
+each Gemini conversation (its `hNvQHb` reads start at least the spacing
+after the previous conversation's, and a conversation they cannot read is
+read from the rendered page instead).
+
+| Setting                    | Flag / config key                                                 | Default | Meaning                                                                                       |
+| -------------------------- | ----------------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------- |
+| Spacing                    | `--request-spacing-ms <MS>` / `[ask] backfill-request-spacing-ms` | `2000`  | Least time between the starts of two requests, plus a random 0 to 50 % (2.0–3.0 s by default) |
+| Backoff base               | fixed                                                             | 2 s     | Wait before the first retry                                                                   |
+| Backoff cap                | fixed                                                             | 120 s   | Longest computed wait                                                                         |
+| Attempts per request       | fixed                                                             | 6       | The first attempt and five retries                                                            |
+| `Retry-After` ceiling      | fixed                                                             | 900 s   | Longest `Retry-After` slept inside a sweep                                                    |
+| Throttle window, no header | fixed                                                             | 900 s   | `retryNotBefore` after a throttle stop without `Retry-After`                                  |
+
+The flag overrides the config key ([Configuration.md](Configuration.md#ask-section)).
+`0` turns the spacing off, which tests use; values above 600 000 are
+rejected, by the CLI and by the host (`requestSpacingMs`).
+
+**Retries.** A 429, a 5xx or a request that never completed (status 0) is
+retried. Before attempt _n_ + 1 the queue waits
+`max(Retry-After, min(120 s, 2 s × 2^(n−1)))`, plus a random 0 to 1 s.
+`Retry-After` (delta-seconds or an HTTP-date,
+[RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110#field.retry-after))
+is honoured exactly: no request goes out before it expires. The whole queue
+waits, not only the refused request. A 403 that does not follow a 429, a
+404 and any other 4xx are final. They are recorded as failures without a
+retry, and the sweep goes on.
+
+**Throttle stop.** The call stops reading the account, as `throttled`,
+when any of these happens:
+
+1. a request is still answered 429 on its last attempt;
+2. a `Retry-After` exceeds the 900 s ceiling;
+3. a 403 arrives after the sweep has seen a 429. The 429 may have come in
+   an earlier chunk; the CLI then sends `throttledEarlier: true`;
+4. the wait before retrying a 429 (its backoff, then the spacing) would end
+   after the call's time budget (below). The stop's `retryAfterSecs` is
+   then the backoff.
+
+After a stop, no further request goes to the provider in that call, and
+the CLI asks for no further chunks. The refused conversation is a throttled
+failure. Every listed conversation (not skipped) that was not attempted is
+**deferred** to the next run; it is not a failure. `retryNotBefore` is the
+time the `Retry-After` ends, or the stop time plus 900 s without one; it
+is never recorded more than 366 days ahead, whatever the header says. A 5xx
+or status-0 request that runs out of attempts is an ordinary failure, and
+the sweep goes on.
+
+**Time budget.** A call must answer before the CLI's `--timeout` for it
+(each chunk is one call), or everything the chunk read is lost. The host
+therefore gives the queue a deadline: the call's start plus its timeout,
+less a reserve of a third of the timeout, at most 45 s (one request's own
+30 s timeout and the reply). No wait that would end after the deadline is
+started. A retry of a 429 that does not fit is a throttle stop (item 4
+above). Anything else that does not fit ends the call early without a
+stop: the rest is `deferred`, and the CLI goes on with the next chunk if
+this one read anything. A sweep that ends with conversations deferred this
+way is `partial`.
+
+A listing request is paced and retried the same way. If a throttle stop
+happens while listing, the sweep ends `throttled` with what the listing
+found so far (all of it deferred), and the page is **not** scraped.
+
+#### Resuming
+
+A throttled sweep continues on a later run without reading again what it
+already captured.
+
+- **What is stored.** The progress is the store itself: every conversation
+  committed with a source capture (§3.4). Each chunk is committed before the
+  next is requested, so a stopped or killed sweep keeps every chunk it
+  stored. Three columns are added to `chat_backfill_cursors`
+  (`(provider, profile_name)`), with the same idempotent migration guard as
+  the other added columns, and read and written as a `BackfillSweepState`
+  of their own. `BackfillCursor`, its queries and the REST `cursors`
+  response do not change.
+  - `throttled_until` (RFC 3339): the `retryNotBefore` of the last throttle
+    stop. A sweep that ends `ok` or `partial` clears it; one that ends
+    `error` or `not-authenticated` leaves it as it was.
+  - `last_outcome`: the last sweep's outcome (§6.5).
+  - `deferred_count`: the listed conversations the last sweep left unread.
+
+  The CLI writes them when the sweep's report entry is made; a failed write
+  makes the sweep `error` (below). A sweep that
+  never started (`no-cookies`, or the throttle window below) leaves them
+  unchanged.
+
+- **Why not a listing position.** The listing is ordered by last activity,
+  and its order changes whenever the user keeps chatting. An offset or a
+  "last conversation read" id would skip or repeat conversations. The set of
+  captured conversations is exact.
+- **What a resumed sweep skips.** It skips every listed conversation of
+  that provider that already has a stored source capture, in any profile.
+  The skip set is per provider, not per profile, as it was before: the
+  managed profiles carry the same accounts, so skipping per profile would
+  only read the same conversations again for a second profile, which then
+  never gets rows of its own. The CLI reads the ids from the store without
+  decrypting anything (`provider_conversation_id` where
+  `encrypted_source_blob` is not null), with no row limit. If that read
+  fails the sweep is `error`; it never falls back to an empty skip set. A
+  **page-scraped row (no source capture) is not skipped**: the conversation
+  is read through the endpoint again, and the captured copy replaces the
+  scraped one. Conversations are read in listing order, most recently
+  active first.
+- **Every chunk lists again.** Each chunk is a new host, which lists the
+  whole account before reading; a later chunk does not reuse the first
+  chunk's listing. Pacing bounds the extra listing traffic, and the wire
+  contract stays one self-contained request per chunk.
+- **Throttle window.** A sweep whose `throttled_until` is still in the
+  future is not started. It is reported `throttled` with `retryNotBefore`
+  (the stored `throttled_until`) and the stored `deferredCount`, and no
+  browser is started. `--ignore-throttle` starts it anyway.
+- **An unreadable sweep state fails closed.** If the `BackfillSweepState`
+  cannot be read, the window cannot be checked, and it is never taken to be
+  closed. The sweep is `error`, its `error` naming the failed read, and no
+  browser is started; the stored state stays as it is. `--ignore-throttle`
+  starts the sweep anyway, since the user has opted out of the window, and
+  prints a warning naming the failed read on stderr (in `--json` mode too).
+  Such a sweep does not overwrite the state with a guess: one that ends
+  `error` or `not-authenticated`, which would keep the old window, records
+  nothing; one that ends otherwise records its own state, which does not
+  depend on the old one.
+- **A sweep state not recorded fails closed.** If the store fails to
+  record a sweep's `BackfillSweepState`, the sweep is `error`, as a failed
+  store write is (§6.5): a throttle stop whose window is not stored would
+  let the next run read the account again at once. Its `error` starts with
+  the outcome it would have had and names the failed write and its cause.
+  A throttled sweep's `error` reads
+  `throttled, but the throttle window could not be recorded: <cause>`.
+  Another outcome's reads
+  `<outcome>, but the backfill sweep state could not be recorded: <cause>`,
+  followed by the sweep's own error, if it had one.
+  The rest of the entry is reported as the sweep ended: its counts, the
+  `retryNotBefore` of the stop, and a signed-out profile's `staleness`. The
+  report is still printed, and a single-profile run fails as for any
+  `error`. The stored state is whatever it was before the write.
+- **`--force`** sends an empty skip set, so every listed conversation is
+  read again and its turns and source capture are replaced. It is still
+  paced. It never stores a page-scraped copy over a captured row (§3.4), and
+  it does not override the throttle window.
+- **Known limitations.** A conversation the user continued after it was
+  captured stays skipped, with its old turns, until `--force`; comparing the
+  listing's update time with the stored one would re-read only those, and
+  is not done. A Gemini conversation whose `hNvQHb` read yields nothing is
+  stored from the rendered page without a capture, so it is read again on
+  every run; that is accepted.
+
+#### Page-scraped fallback is `partial`
+
+The page is scraped only when both of these hold: the listing endpoint
+failed for a reason other than throttling (or the time budget), and §6.5's
+login re-check confirms a signed-in page. A listing that answered with no
+conversations is never scraped (it is settled by §6.5). A scraped
+conversation has no source capture, and ChatGPT's sidebar shows only its
+newest ~50 conversations, so `discoveredCount` is then a lower bound. Gemini
+conversations read from the rendered page because `hNvQHb` yielded nothing
+are scraped conversations too. `listingSource` is `page` for a scraped
+listing, and for any provider without an endpoint path (it lists from the
+page only); Gemini's merged sidebar and `MaZiqc` listing is `api`.
+
+A sweep that stored any scraped conversation, or listed from the page, ends
+`partial`. A stronger outcome takes precedence, in this order: `error`,
+`not-authenticated`, `throttled`, `partial`, `ok`. The count of scraped
+conversations is reported. A scraped copy is never stored over a row that
+has a source capture (the existing guard). It is counted in
+`keptCapturedCount` and not in `syncedCount`. The guard fails closed: if the
+store cannot tell whether the row has a capture, the scraped copy is not
+stored and the sweep ends `error`, as a failed store write does (§6.5), its
+`error` naming the session and the failed check. Chunks stored before it
+stay stored, and no further chunk is requested.
+
+#### ChatGPT account context
+
+ChatGPT scopes a conversation to an account: the personal account or a
+Team/Enterprise workspace. The scope travels in the `ChatGPT-Account-Id`
+header, and a read under another account answers 404. So every
+conversation is read under exactly the account context in which the
+listing returned it:
+
+- The listing names its contexts explicitly. First comes the `_account`
+  cookie's account, then every account of
+  `/backend-api/accounts/check/v4-2023-04-27`. A listing without the header
+  runs only when no account could be resolved; it then counts as the
+  `default` context. (Before HBR3 the header-less listing ran first and
+  claimed every id of the session's default context for "no header", and a
+  header-less read can resolve to another account than a header-less
+  listing: the diagnosis of a profile whose reads all answered 404, to be
+  confirmed on that profile in HBR5.)
+- An id that several contexts list belongs to the first explicit one. A
+  detail read sends that context's header. Only on a 404 is it retried once
+  under each other context that listed the same id.
+- Each failure carries `accountContext` (the account id, or `default`), and
+  a read thread's `workspaceId` is the context that read it. Per context,
+  the host logs how many conversations the listing returned and how many
+  reads answered 404. It logs counts only, never conversation or account
+  ids: a context is named `cookie account`, `account <n>` or `default`.
+- If no bearer token can be read from `/api/auth/session`, no other request
+  is sent: every request of the call fails with status 0 and
+  `no session token`, the listing counts as failed, and §6.5's login re-check
+  decides. Requests are never sent without the token. The token is cached
+  inside the page for five minutes, so a call does not read the session
+  once per request; it never leaves the page.
+
+#### Wire contract and report additions
+
+| Where                     | Field                       | Meaning                                                                             |
+| ------------------------- | --------------------------- | ----------------------------------------------------------------------------------- |
+| `backfillThreads` request | `requestSpacingMs`          | The spacing above (an integer from 0 to 600 000; default 2000)                      |
+| `backfillThreads` request | `throttledEarlier`          | A previous chunk of this sweep saw a 429, so a 403 is a throttle stop               |
+| `backfillThreads` result  | `throttleStop`              | `{ status, retryAfterSecs? }` when the chunk stopped as throttled                   |
+| `backfillThreads` result  | `deferred`                  | Ids listed (not skipped) but not attempted after a throttle stop or the time budget |
+| `backfillThreads` result  | `listingSource`             | `api` or `page`                                                                     |
+| `backfillThreads` result  | `failures[].accountContext` | ChatGPT only: the context the read used                                             |
+| `--json` sweep entry      | `deferredCount`             | Listed conversations left for the next run                                          |
+| `--json` sweep entry      | `scrapedCount`              | Page-scraped conversations stored                                                   |
+| `--json` sweep entry      | `keptCapturedCount`         | Page-scraped copies not stored over a captured row                                  |
+| `--json` sweep entry      | `listingSource`             | `api` or `page` (`null` when no chunk answered)                                     |
+| `--json` sweep entry      | `retryNotBefore`            | For `throttled`: the earliest time to sweep the account again (`null` otherwise)    |
+
+Every new field is optional on the wire: a host or CLI that predates HBR3
+reads and writes the earlier contract. Text mode adds `deferred=` and
+`scraped=` to the sweep line. A throttled line ends
+`- throttled; retry after <retryNotBefore>`. `throttled` and `partial` still
+do not fail a single-profile run (§6.5). An `error` entry whose throttle
+window could not be recorded keeps its `retryNotBefore`, and its text line
+ends with the `error` (the first line of it), not with the retry time
+("A sweep state not recorded fails closed" above).
 
 ---
 

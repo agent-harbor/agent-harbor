@@ -887,13 +887,23 @@ fn the_launch_path_refuses_a_deployment_writable_policy() {
     // location check PASSES and the refusal moves to the content. Without this
     // half, "the location check refuses" is equally consistent with a check
     // that refuses everything.
-    let external = NativeRootConfig::new("/proc/version", StoreRoot::nix());
-    match load_pinned_verifier(&external) {
-        Err(GateRefusal::Policy(ah_native_root::policy::PolicyRefusal::Unparseable {
-            path,
-            ..
-        })) => assert_eq!(path, std::path::Path::new("/proc/version")),
-        other => panic!("an externally owned path must reach the parse; got {other:?}"),
+    //
+    // Linux only, because the anchor IS `/proc/version`: macOS has no `/proc`,
+    // and the crate's deliverables are "Met on a Linux/Nix host" with macOS
+    // measurement explicitly QUALIFIED as not implemented (see the crate docs,
+    // and `current_uid`, which is `/proc`-based by design). The unit test
+    // `policy::tests::an_externally_owned_policy_path_passes_the_location_check`
+    // is the same subject and carries the same gate.
+    #[cfg(target_os = "linux")]
+    {
+        let external = NativeRootConfig::new("/proc/version", StoreRoot::nix());
+        match load_pinned_verifier(&external) {
+            Err(GateRefusal::Policy(ah_native_root::policy::PolicyRefusal::Unparseable {
+                path,
+                ..
+            })) => assert_eq!(path, std::path::Path::new("/proc/version")),
+            other => panic!("an externally owned path must reach the parse; got {other:?}"),
+        }
     }
 }
 

@@ -210,3 +210,235 @@
    whatever is checked out now. On a branch this busy they drift within hours, and following
    them lands in an unrelated helper -- which is how a confident wrong reading gets written
    down. Check out the run's own revision before chasing a line, or read the message alone.
+
+* 2026-10-20: the darwin leg's full inventory, by cause
+
+  Twenty-two unique failures, read from =gh run view --job 118120650036 --log-failed= on run
+  39246155416 (the last run that produced a darwin result; every run since has been
+  =cancelled= by a superseding push). Grouped by cause rather than by crate, because the
+  crate list hides that half of the leg is one thing.
+
+** =/proc= does not exist on macOS (11 of 22)
+
+   | crate                           |  n | what it reads                                   |
+   |---------------------------------+----+-------------------------------------------------|
+   | ah-native-root                  |  4 | =/proc/self/status=, =/proc/version=            |
+   | llm-api-proxy =credential_broker= |  5 | pid -> real uid, dumpable, core-dump limit      |
+   | ah-credential-broker =isolation=  |  2 | =/proc/self/status=, =/proc/self/environ=       |
+
+   The =ah-native-root= four are one root cause: =current_uid()= reads only
+   =/proc/self/status= and *deliberately* answers =u32::MAX= where =/proc= is absent, so
+   that "a downstream comparison cannot silently succeed" (its own doc). That makes
+   =PathOwnership::classify= unable to reach its =OwnedByThisUser= arm on macOS, which is
+   what =the_resistance_predicate_classifies_all_three_real_cases= observed. It is the
+   crate's documented scope -- "Met on a Linux/Nix host", with macOS codesign explicitly
+   QUALIFIED as not implemented -- so the three =/proc=-subject tests are now
+   =#[cfg(target_os = "linux")]= rather than =#[cfg(unix)]=, and the limit is written into
+   the crate's QUALIFIED section instead of being rediscovered from a macOS failure.
+
+   The fourth, =a_writable_store_root_is_not_a_measurement_source=, was *not* a platform
+   issue. It read =/proc/version= to obtain a regular file that is "root-owned and
+   unwritable, so it reaches the directory check rather than being refused for writability
+   first" -- but =require_external= tests =is_dir= at measurement.rs:332 and writability
+   only at :341, so that ordering no longer holds and any readable regular file is a
+   subject. It now writes one into the test's own tempdir and stays portable.
+
+   The broker seven are a *scope question*, not a test question, and want M18's owner:
+   =pub mod credential_broker= and =pub mod isolation= are both unconditional, and two of
+   the five llm-api-proxy failures are about the production gate's reason --
+   =broker_gate_handshake_unreadable= where the decision table expects
+   =broker_colocated_with_agent=. It refuses either way, so it is fail-closed, but it means
+   the credential broker cannot be used on macOS at all. Either those modules are Linux-only
+   like =ah-native-root= says it is, and should say so, or they need a macOS uid/dumpable
+   reader. Both are answers; guessing is not.
+
+** Windows path spellings on a POSIX host (4)
+
+   - =agentharborfs-core tests::windows_links= (3):
+     =a_junction_is_a_link_node_and_never_a_reparse_point_in_the_backstore=,
+     =a_link_out_of_the_workspace_is_classified_by_its_target=,
+     =absolute_windows_targets_are_accepted_and_followed=. Twelve tests in that file use
+     NT-form =\??\= targets and *nine pass*, so "NT form is Windows-only" is false. The three
+     that fail are exactly the ones that *traverse* an absolute NT target; creation and
+     =link_query= work everywhere.
+   - =agentharborfs-daemon shared_opens= (1): expected =C:\backstore\ws\Kept=, got
+     =C:\backstore\ws/Kept= -- a =Path::join= on a Windows-shaped string, which separates
+     with =/= on a POSIX host. The same family, and the smallest instance of it.
+
+** Each its own cause (7)
+
+   | test                                                               | observed                                                            |
+   |--------------------------------------------------------------------+---------------------------------------------------------------------|
+   | ah-cli =test_list_models_for_grok=                                   | catalog listed the xAI API default, not the CLI's ids (fixed below) |
+   | ah-cli =test_codex_stored_account_...=                               | has its own note, issues/2026-10-15-codex-stored-account-...org     |
+   | ah-server =live_pid_with_mismatched_version_is_replaced_before_reuse= | a daemon pid under =/Users/Shared/.aht-*= "is still running and     |
+   | ah-server =live_pid_with_missing_control_socket_is_terminated_...=    | cannot be reached or replaced from here" -- leaked state, both      |
+   | ah-background =fetches_the_tray_feedback_list=                       | =Io(Connection reset by peer (os error 54))=                        |
+   | ah-hang-diag =macos::tests::test_macos_socket_connecting=            | classified =Unknown=, expected =Network=                            |
+   | exec-image-compat =test_system_tools_follow_the_kernels_...=         | =/bin/sh=: =Incompatible(PointerAuthentication)=, expected =Compatible= |
+
+   The two =ah-server= ones share a cause, and it IS a code defect -- my first reading of
+   them as leaked test state was wrong. The client sends SIGTERM
+   (=terminate_unreachable_daemon=) and then waits in =ensure_daemon_stopped=, whose own
+   comment says "a zombie has exited: neither is a daemon still running". But
+   =pidfile::is_zombie= is =#[cfg(target_os = "linux")]= over =/proc/<pid>/stat= and returns
+   =false= on every other OS, while =is_pid_alive= uses =kill(pid, 0)=, which *succeeds for
+   a zombie*. So on macOS a SIGTERM'd daemon whose parent has not reaped it is alive
+   forever as far as this check is concerned, and the client refuses to replace it. Both
+   tests spawn =sh -c "exec sleep 30"= and never reap it before the assertion, so they hit
+   exactly that.
+
+   The intent is platform-neutral and only the Linux implementation exists, so the fix is
+   to finish =is_zombie= on macOS rather than to change the tests. macOS reports =p_stat=
+   through =KERN_PROC_PID=, and this repo already decodes it: =BsdStatus::Zombie= in
+   =ah-proc-inspect='s =macos::libproc::task_info=. Reusing that is the choice this
+   codebase's "one implementation" rule asks for; it needs an =ah-server= -> =ah-proc-inspect=
+   dependency edge, which is the open question, since =ah-server= currently reaches for
+   =libc= directly.
+
+** The Grok catalog entry named the wrong kind of model
+
+   =ah agent models --agent grok= listed one model, =grok-4.7=, because the catalog entry
+   filled =supported_models= and =default_model= from
+   =model_defaults::agent_model(AgentSoftware::Grok)= -- which is =provider_model("xai")=,
+   the *provider API* default (specs/Configuration.md's table, overridable with
+   =AH_MODEL_DEFAULT_XAI=). specs/CLI/server.md:2236 states what the command must return:
+   =grok-build= (default) and =grok-composer-2.5-fast=, the Grok Build *CLI's* own ids, both
+   of which already exist as =model_defaults::identifiers::{GROK_BUILD,
+   GROK_COMPOSER_2_5_FAST}= and are both handled by the catalog's own display-name mapper.
+   So the ids were already central; only the entry read the wrong one.
+
+   The launcher keeps =grok-4.7= (=ah-agents/src/grok.rs:35=), which is not a contradiction:
+   server.md says the listing "is NOT authoritative for account entitlement" and "an
+   unlisted model ... is NOT rejected". The two are different questions with different
+   spec'd answers.
+
+   My earlier note here said =grok-build= being both a model id and a Cargo feature of
+   =ah-agents= made the obvious explanation not hold. That was a wrong lead: the feature has
+   nothing to do with it, and the catalog never listed the id under any feature set.
+
+* 2026-10-20: =retirement_filtered_stopped_child...= IS the =hidepid= cause after all
+
+  This file said it was "not the =hidepid= cause", reasoning that =command_supervisor= sets
+  =retired = empty= on Linux so =Pending= must mean a child really remains. That was the
+  wrong function. =Retirement::step= (retirement.rs:231) returns =Complete= only when
+
+  #+begin_src rust
+  guard.armed() && guard.members_complete() && guard.members_have_exited()
+  #+end_src
+
+  and =members_complete()= is =!members_lost= (walk.rs:409). =remember_where= sets
+  =guard.members_lost = true= the moment =list()= answers =Listing::Partial= (walk.rs:1008),
+  which is exactly what =proc_restricted()= produces on a =hidepid= mount. Nothing ever
+  clears the flag. So on the CI runners =Complete= is unreachable *by construction*, and the
+  observation that "every step passes and only =state == Complete= fails" is precisely what
+  that predicts -- the excluded neighbour is a red herring, because =remember_where= only
+  remembers candidates that pass =include=.
+
+  Fixed by keying the last assertion to its premise rather than skipping the test: on a
+  restricted host it asserts =!guard.members_complete()= -- the reason the conclusion is out
+  of reach -- and everything the test is actually about (CONT delivers the pending TERM, the
+  handler ran, the excluded neighbour survived) still runs on every host. Asserting
+  =Pending= instead would have been flaky: =abandon_at= is two seconds away and a loaded
+  runner can reach =TimedOut=.
+
+  The crate's other failure, =a_stopped_leftover_is_continued_so_it_can_act_on_sigterm=,
+  still has no captured per-test log, so which of its five assertions failed is unknown.
+  =hidepid=invisible= hides only processes of OTHER uids, and that test reads its own
+  child's =/proc/<pid>/stat=, so the same cause does not obviously apply. It needs the log
+  from the next complete run; guessing is what produced the wrong note above.
+
+* 2026-10-20: what the local darwin runs actually said
+
+** =windows_links= is fixed, and the cause was one missing arm
+
+   =just test-rust-package-focused agentharborfs-core -E "test(windows_links)"= ->
+   *21 tests run: 21 passed*, so all three failures are gone and none of the nine NT-form
+   tests that already passed regressed.
+
+   =FsCore::link_target_host_spelling= recognized "this target is absolute" only by a drive
+   letter. Off Windows an absolute host path starts with =/=, so =\??\/ws/tdir= fell past
+   that check into the verbatim-Win32 fallback and became =\\?\/ws/tdir=. That string is
+   *not absolute on POSIX*, so =link_target_path='s =parent.join(spelled)= APPENDED it to
+   the link's directory instead of replacing it -- which is exactly why creating and
+   querying such a link worked while following it answered =NotFound=. One
+   =#[cfg(not(windows))]= arm returning =rest= when it starts with =/= closes it; Windows
+   is untouched because the drive-letter arm already handled it there.
+
+** =exec-image-compat=: all ten Apple tools are pointer-auth ENABLED on macOS 26.5.1
+
+   My first attempt moved only =/bin/sh= to "recorded, not asserted". Running it said that
+   was wrong -- =/bin/bash=, =/bin/zsh= and =/usr/bin/perl= answer =Enabled= too, so the
+   whole "loads arm64 libraries" half of the list has gone away on this OS version:
+
+   #+begin_example
+   /bin/bash: expected Compatible, got Incompatible(PointerAuthentication)
+   /bin/zsh: expected Compatible, got Incompatible(PointerAuthentication)
+   /usr/bin/perl: expected Compatible, got Incompatible(PointerAuthentication)
+   #+end_example
+
+   Which tools Apple gives the exemption to is not a property this crate can be right or
+   wrong about -- the probe starts each binary suspended and reads the kernel's own flag --
+   so the test now asserts what the crate does own: every tool must come back as one of the
+   two REAL verdicts (never =NotJudged=, =ForeignArchitecture= or
+   =PointerAuthenticationUnobserved=, each of which means the measurement itself failed),
+   and at least one must be =Enabled= so that arm keeps a real binary behind it. The gap
+   this leaves is written into the test rather than left to be inferred: on macOS 26.5.1
+   nothing in the list reaches the =Disabled= arm, and a =cargo= test binary is plain
+   =arm64= so it answers =Compatible= without probing. That is the same shape of gap census
+   row =L02= recorded for the probe's file branch.
+
+   Collecting every tool's answer before reporting is what produced this in one run instead
+   of three: =assert_eq!= in a loop names only the first that moved.
+
+** The daemon fixture change broke a second test, and that was informative
+
+   Spelling the deferred object =C:\backstore\ws\a.txt= instead of
+   =PathBuf::from(r"C:\backstore\ws").join("a.txt")= made
+   =a_deferred_delete_a_handle_cancelled_completes_nothing= fail, because its
+   =settle_deferred= callback tests =object.ends_with("a.txt")= -- and =Path::ends_with=
+   compares whole COMPONENTS. A Windows path is one opaque component on a POSIX host, so
+   that callback matched only while =Path::join= was injecting a =/= into the middle of the
+   string. It was passing for the wrong reason. The callback now takes a string suffix,
+   which is right on both hosts.
+
+** Not mine, and not in the gate: an =ah-native-root= integration test times out
+
+   =ah-native-root::tpwi_m24_measured_launch t_native_measured_launch_declares_the_root_end_to_end=
+   hit nextest's 600 s limit on this host. It is a =tests/= target, so the CI unit shard
+   does not run it and it is absent from the darwin inventory above; recorded here because a
+   ten-minute hang in a package test is worth someone's attention even though it is not
+   blocking PR #658.
+
+** A fourth way to get a wrong number: the runners are saturated, not failing
+
+   =gh run view= showed =cancelled= for three consecutive runs and =pending= for a fourth,
+   and I read all four as "superseded by a push". Only the first three were. At 11:5x the
+   org had *22 runners, 21 busy, and 19 runs queued or pending* -- run 39392099354 had been
+   =pending= since 08:15 with its matrix never expanded, and 39389113238 =queued= since
+   07:49. A run that never started looks exactly like a run that was cancelled if you only
+   read its conclusion.
+
+   Two consequences worth writing down:
+
+   - =pending= with no jobs listed is not evidence about the code. Check
+     =gh api /orgs/<org>/actions/runners= before concluding anything from a run's state.
+   - There are only two macOS runners (=m3-agent-harbor-00{1,2}=) and they are on the same
+     host a darwin campaign runs its own =cargo= on. A local =just test-rust-package-focused=
+     competes with the darwin leg it is trying to predict -- which is the load effect this
+     file already records for the 69-failure reading, seen from the other side.
+
+*** The same macOS change has a product consequence, not just a test one
+
+    =exec_image_compat::injection_verdict= is not only a test subject.
+    =ah-agents='s =command_trace_bridge::live_anti_halting= calls it (live_anti_halting.rs
+    :2970) to decide whether a shell command can be traced on macOS, and
+    =stackable-hooks::propagation_hooks= calls =can_load_injected_libraries= before
+    injecting. With =/bin/sh=, =/bin/bash= and =/bin/zsh= all pointer-auth ENABLED on macOS
+    26.5.1, every one of those decisions now answers "withheld" where it previously
+    answered "injectable" for the shells an agent actually runs commands through.
+
+    Both consumers handle the arm correctly -- nothing is broken by the change in this repo
+    -- so this is an OS-driven loss of capability on macOS 26, not a defect here, and it is
+    out of scope for PR #658. Recorded because whoever owns the anti-halting bridge will
+    care about it considerably more than about the test that found it.

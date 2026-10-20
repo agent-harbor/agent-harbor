@@ -9,15 +9,22 @@
  * from inside the signed-in page (see `page-fetch.ts`). The raw response
  * bodies are kept verbatim as the thread's {@link ChatSourceCapture}, and the
  * per-provider normalizers (`chatgpt.ts`, `claude.ts`, `grok.ts`,
- * `gemini.ts`) turn them into Markdown turns with citations. When an
- * endpoint yields nothing the conversation pages are scraped instead
- * (without a source capture).
+ * `gemini.ts`) turn them into Markdown turns with citations.
+ *
+ * Every request to the provider, listing pages included, goes through one
+ * {@link PacedQueue} per call: one request at a time, spaced, retried with
+ * backoff, and stopped as soon as the provider throttles the account. What
+ * the stop leaves unread is returned as `deferred`, for a later run
+ * (`specs/Encrypted-Chat-History-Database.md` §6.6).
  *
  * A listing that fails or comes back empty is never reported as an empty
  * account on its own: the login is checked again ({@link settleListing}),
- * because a signed-out page lists nothing too. Conversations whose reads
- * fail are returned as `failures`, so the CLI can report the sweep as
- * `partial` or `throttled` instead of `ok`.
+ * because a signed-out page lists nothing too. Only a listing endpoint that
+ * failed for a reason other than throttling, on a page confirmed signed in,
+ * falls back to scraping the sidebar and the rendered conversations (without
+ * a source capture); the result then says `listingSource: 'page'`.
+ * Conversations whose reads fail are returned as `failures`, so the CLI can
+ * report the sweep as `partial` or `throttled` instead of `ok`.
  *
  * The RPC contract (`backfillThreads`) and the stored turn schema are
  * specified in `specs/Encrypted-Chat-History-Database.md`.
@@ -38,7 +45,18 @@ import { CLAUDE_SOURCE_SCHEMA, parseClaudeConversation } from './claude.js';
 import { GEMINI_SOURCE_SCHEMA, parseGeminiConversationTurns } from './gemini.js';
 import { GROK_SOURCE_SCHEMA, parseGrokConversation } from './grok.js';
 import { formatTurnsMarkdown, type ChatSourceCapture, type NormalizedTurn } from './markdown.js';
-import { pageFetchTexts, type PageFetchRequest, type PageFetchResult } from './page-fetch.js';
+import {
+  NO_SESSION_TOKEN,
+  pageFetchTexts,
+  type PacingConfig,
+  type PacingState,
+  type PageFetchBatch,
+  type PageFetchRequest,
+  type PageFetchResult,
+  type ThrottleStop,
+} from './page-fetch.js';
+
+export type { ThrottleStop } from './page-fetch.js';
 
 /** A turn in the `backfillThreads` response. */
 export interface BackfillTurn extends NormalizedTurn {
@@ -80,7 +98,12 @@ export interface BackfillFailure {
   /** HTTP status of the last attempt (0 when the request never completed). */
   status: number;
   error?: string;
+  /** ChatGPT only: the account context of the last read (an account id, or `default`). */
+  accountContext?: string;
 }
+
+/** Where the conversation list came from. */
+export type ListingSource = 'api' | 'page';
 
 export interface BackfillResult {
   accountEmail?: string;
@@ -90,6 +113,12 @@ export interface BackfillResult {
   failures: BackfillFailure[];
   /** How many of `failures` were refused by rate limiting (see {@link countThrottled}). */
   throttledCount: number;
+  /** Listed conversations (not skipped) not attempted because the call stopped early. */
+  deferred: string[];
+  /** Set when the call stopped because the provider throttles the account. */
+  throttleStop?: ThrottleStop;
+  /** `page` when the endpoint listing failed and the page was scraped instead. */
+  listingSource: ListingSource;
 }
 
 /**
@@ -189,10 +218,12 @@ export async function settleListing(
 /**
  * Failures refused by rate limiting: every HTTP 429, and every 403 once the
  * sweep has seen a 429 (ChatGPT turns a throttled burst into 403s).
+ * `saw429` covers a 429 that was retried successfully or came in an earlier
+ * chunk.
  */
-export function countThrottled(failures: readonly BackfillFailure[]): number {
-  const saw429 = failures.some(f => f.status === 429);
-  return failures.filter(f => f.status === 429 || (saw429 && f.status === 403)).length;
+export function countThrottled(failures: readonly BackfillFailure[], saw429 = false): number {
+  const seen = saw429 || failures.some(f => f.status === 429);
+  return failures.filter(f => f.status === 429 || (seen && f.status === 403)).length;
 }
 
 function errorMessage(e: unknown): string {
@@ -208,23 +239,13 @@ function fetchFailure(id: string, result: PageFetchResult | undefined): Backfill
   };
 }
 
-/** Assemble a {@link BackfillResult}, counting the throttled failures. */
-function backfillResult(
-  accountEmail: string | undefined,
-  discovered: DiscoveredThread[],
-  threads: BackfillThread[],
-  failures: BackfillFailure[],
-): BackfillResult {
-  return { accountEmail, discovered, threads, failures, throttledCount: countThrottled(failures) };
-}
-
 export interface BackfillContext {
   frame: Frame;
   page: Page;
   adapter: ChatServiceAdapter;
   /** Most conversations to extract. */
   maxThreads: number;
-  /** Conversation ids already stored (skipped unless re-extraction is forced). */
+  /** Conversation ids already captured (skipped unless re-extraction is forced). */
   skip: ReadonlySet<string>;
   /**
    * The provider's login check, re-run when a listing fails or comes back
@@ -234,14 +255,201 @@ export interface BackfillContext {
   checkLogin: () => Promise<LoginStatus>;
   /** Progress lines (stderr in the automation host). */
   log?: (line: string) => void;
+  /** Least time between the starts of two requests (§6.6); {@link DEFAULT_REQUEST_SPACING_MS} when absent. */
+  requestSpacingMs?: number;
+  /** A previous chunk of this sweep saw an HTTP 429, so a 403 stops the call. */
+  throttledEarlier?: boolean;
+  /** `Date.now()` value no wait may cross, so the call returns before its RPC times out. */
+  deadlineMs?: number;
+  /**
+   * Overrides of the fixed pacing constants. Only tests set these, to keep
+   * backoffs short; production uses {@link DEFAULT_PACING}.
+   */
+  pacing?: Partial<Omit<PacingConfig, 'spacingMs'>>;
 }
 
-/** Conversations fetched per in-page batch; bounds the size of one evaluate result. */
+/** Default least time between two request starts (`[ask] backfill-request-spacing-ms`). */
+export const DEFAULT_REQUEST_SPACING_MS = 2000;
+
+/** Largest accepted spacing (10 minutes); a larger value is a mistake, not a policy. */
+export const MAX_REQUEST_SPACING_MS = 600_000;
+
+/** The fixed pacing constants of §6.6. */
+export const DEFAULT_PACING: Omit<PacingConfig, 'spacingMs'> = {
+  spacingJitter: 0.5,
+  maxAttempts: 6,
+  backoffBaseMs: 2000,
+  backoffCapMs: 120_000,
+  retryJitterMs: 1000,
+  retryAfterCeilingSecs: 900,
+  timeoutMs: 30_000,
+};
+
+/** Requests per in-page call; bounds the size of one evaluate result. */
 const DETAIL_BATCH = 12;
-/** Concurrent requests within a batch. */
-const DETAIL_CONCURRENCY = 3;
-const FETCH_ATTEMPTS = 6;
-const FETCH_TIMEOUT_MS = 30000;
+
+/**
+ * The request queue of one `backfillThreads` call: every request to the
+ * provider goes through it, one at a time, in in-page batches of
+ * {@link pageFetchTexts}. It carries the pacing state between those calls
+ * and remembers why it stopped; once stopped it sends nothing more.
+ */
+export class PacedQueue {
+  private state: PacingState;
+  private readonly pacing: PacingConfig;
+  /** Set once the provider throttled the account; nothing is sent after it. */
+  throttleStop?: ThrottleStop;
+  /** Set once the next request would not have finished before the deadline. */
+  outOfTime = false;
+  /** ChatGPT only: the email of the signed-in session. */
+  sessionEmail?: string;
+
+  constructor(private readonly ctx: BackfillContext) {
+    this.state = { lastStartMs: 0, saw429: ctx.throttledEarlier === true };
+    this.pacing = {
+      ...DEFAULT_PACING,
+      ...ctx.pacing,
+      spacingMs: ctx.requestSpacingMs ?? DEFAULT_REQUEST_SPACING_MS,
+    };
+  }
+
+  /** Whether the queue stopped sending (throttled, or out of time). */
+  get stopped(): boolean {
+    return this.throttleStop !== undefined || this.outOfTime;
+  }
+
+  /** Whether this call saw an HTTP 429, or was told an earlier chunk did. */
+  get saw429(): boolean {
+    return this.state.saw429;
+  }
+
+  /**
+   * Send `requests` in order, logging progress under `label`. The map holds
+   * a result for every request that was attempted; after a stop the rest
+   * are absent.
+   */
+  async fetch(
+    label: string,
+    requests: PageFetchRequest[],
+    chatgptAuth = false,
+  ): Promise<Map<string, PageFetchResult>> {
+    const out = new Map<string, PageFetchResult>();
+    for (let i = 0; i < requests.length && !this.stopped; i += DETAIL_BATCH) {
+      const batch = requests.slice(i, i + DETAIL_BATCH);
+      const answer: PageFetchBatch = await this.ctx.frame
+        .evaluate(pageFetchTexts, {
+          requests: batch,
+          pacing: this.pacing,
+          state: this.state,
+          deadlineMs: this.ctx.deadlineMs,
+          chatgptAuth,
+        })
+        .catch(
+          (e: unknown): PageFetchBatch => ({
+            // The page went away mid-call (a navigation, a crash): every
+            // request of the batch counts as attempted and failed.
+            results: batch.map(r => ({ key: r.key, status: 0, error: errorMessage(e) })),
+            state: { ...this.state, lastStartMs: Date.now() },
+          }),
+        );
+      this.state = answer.state;
+      this.sessionEmail = answer.sessionEmail ?? this.sessionEmail;
+      if (answer.throttleStop) this.throttleStop = answer.throttleStop;
+      if (answer.outOfTime) this.outOfTime = true;
+      for (const r of answer.results) out.set(r.key, r);
+      const failed = answer.results.filter(r => r.text === undefined);
+      if (requests.length > 1) {
+        this.ctx.log?.(
+          `[backfill] ${label}: ${Math.min(i + answer.results.length, requests.length)}/${requests.length}` +
+            (failed.length
+              ? ` (${failed.length} failed: ${[...new Set(failed.map(f => f.error))].join(', ')})`
+              : ''),
+        );
+      }
+    }
+    if (this.throttleStop) {
+      this.ctx.log?.(
+        `[backfill] ${label}: throttled (HTTP ${this.throttleStop.status}` +
+          (this.throttleStop.retryAfterSecs !== undefined
+            ? `, retry after ${this.throttleStop.retryAfterSecs} s`
+            : '') +
+          '); no further requests in this call',
+      );
+    } else if (this.outOfTime) {
+      this.ctx.log?.(`[backfill] ${label}: out of time for this call; the rest is deferred`);
+    }
+    return out;
+  }
+
+  /** Send one request; `undefined` when the queue had stopped before it was sent. */
+  async fetchOne(
+    request: PageFetchRequest,
+    chatgptAuth = false,
+  ): Promise<PageFetchResult | undefined> {
+    return (await this.fetch(request.key, [request], chatgptAuth)).get(request.key);
+  }
+
+  /**
+   * For work outside {@link pageFetchTexts} (opening a page, a Gemini RPC):
+   * wait until the spacing since the last request start has passed, and
+   * count this as a start. False when the queue stopped or the wait would
+   * cross the deadline.
+   */
+  async space(): Promise<boolean> {
+    if (this.stopped) return false;
+    const gap = this.pacing.spacingMs * (1 + Math.random() * this.pacing.spacingJitter);
+    const wait = this.state.lastStartMs > 0 ? this.state.lastStartMs + gap - Date.now() : 0;
+    if (this.ctx.deadlineMs !== undefined && Date.now() + Math.max(0, wait) > this.ctx.deadlineMs) {
+      this.outOfTime = true;
+      return false;
+    }
+    if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+    this.state = { ...this.state, lastStartMs: Date.now() };
+    return true;
+  }
+}
+
+/** Listed ids (not skipped) that `settled` does not cover, once the queue stopped. */
+function deferredIds(
+  ctx: BackfillContext,
+  queue: PacedQueue,
+  listed: Iterable<string>,
+  settled: ReadonlySet<string>,
+): string[] {
+  if (!queue.stopped) return [];
+  return [...listed].filter(id => !ctx.skip.has(id) && !settled.has(id));
+}
+
+/** Ids whose processing finished: a result, a thread, or a failure. */
+function settledIds(
+  results: Iterable<string>,
+  threads: Iterable<string>,
+  failures: readonly BackfillFailure[],
+): Set<string> {
+  return new Set([...results, ...threads, ...failures.map(f => f.id)]);
+}
+
+/** Assemble a {@link BackfillResult}, counting the throttled failures. */
+function backfillResult(
+  queue: PacedQueue,
+  accountEmail: string | undefined,
+  discovered: DiscoveredThread[],
+  threads: BackfillThread[],
+  failures: BackfillFailure[],
+  deferred: string[],
+  listingSource: ListingSource,
+): BackfillResult {
+  return {
+    accountEmail,
+    discovered,
+    threads,
+    failures,
+    throttledCount: countThrottled(failures, queue.saw429),
+    deferred,
+    throttleStop: queue.throttleStop,
+    listingSource,
+  };
+}
 
 function parseJson(text: string | undefined): unknown {
   if (text === undefined) return undefined;
@@ -266,45 +474,6 @@ function finishThread(
   return { ...base, turns: numbered, markdown: formatTurnsMarkdown(numbered) };
 }
 
-/** Run same-origin requests in the page, in batches, logging progress. */
-async function fetchInBatches(
-  ctx: BackfillContext,
-  label: string,
-  requests: PageFetchRequest[],
-  chatgptAuth = false,
-): Promise<Map<string, PageFetchResult>> {
-  const out = new Map<string, PageFetchResult>();
-  for (let i = 0; i < requests.length; i += DETAIL_BATCH) {
-    const batch = requests.slice(i, i + DETAIL_BATCH);
-    const results: PageFetchResult[] = await ctx.frame
-      .evaluate(pageFetchTexts, {
-        requests: batch,
-        concurrency: DETAIL_CONCURRENCY,
-        maxAttempts: FETCH_ATTEMPTS,
-        timeoutMs: FETCH_TIMEOUT_MS,
-        chatgptAuth,
-      })
-      .catch((e: unknown) =>
-        batch.map(
-          (r): PageFetchResult => ({
-            key: r.key,
-            status: 0,
-            error: e instanceof Error ? e.message : String(e),
-          }),
-        ),
-      );
-    for (const r of results) out.set(r.key, r);
-    const failed = results.filter(r => r.text === undefined);
-    ctx.log?.(
-      `[backfill] ${label}: ${Math.min(i + DETAIL_BATCH, requests.length)}/${requests.length}` +
-        (failed.length
-          ? ` (${failed.length} failed: ${[...new Set(failed.map(f => f.error))].join(', ')})`
-          : ''),
-    );
-  }
-  return out;
-}
-
 /** Turn a stored `## User` / `## Assistant` document back into turns. */
 export function markdownToTurns(md: string): NormalizedTurn[] {
   const turns: NormalizedTurn[] = [];
@@ -321,12 +490,13 @@ export function markdownToTurns(md: string): NormalizedTurn[] {
 }
 
 /**
- * Page-scraping fallback for providers whose listing endpoint returned
- * nothing: list from the sidebar and extract each opened conversation.
- * A conversation that fails to open or extract is added to `failures`.
+ * Page-scraping fallback: list from the sidebar and extract each opened
+ * conversation, spaced like the endpoint reads. A conversation that fails to
+ * open or extract is added to `failures`.
  */
 async function domFallback(
   ctx: BackfillContext,
+  queue: PacedQueue,
   discovered: Map<string, DiscoveredThread>,
   extracted: Map<string, BackfillThread>,
   failures: BackfillFailure[],
@@ -344,6 +514,7 @@ async function domFallback(
     .filter(d => !ctx.skip.has(d.id) && !extracted.has(d.id))
     .slice(0, Math.max(0, ctx.maxThreads - extracted.size));
   for (const target of targets) {
+    if (!(await queue.space())) break;
     try {
       await ctx.adapter.openConversation(ctx.frame, target.id);
       await ctx.page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => undefined);
@@ -364,140 +535,290 @@ async function domFallback(
   }
 }
 
+/**
+ * Settle an endpoint listing before any conversation is read
+ * (§6.5, and §6.6 "Page-scraped fallback is `partial`"):
+ *
+ * - something listed, or the listing was throttled: `api`, nothing more to
+ *   do (a throttled listing is never followed by a scrape);
+ * - the listing answered with no conversations: {@link settleListing};
+ * - the listing failed: the login is checked again. A signed-out page is
+ *   {@link BackfillNotAuthenticatedError}; only a page confirmed signed in is
+ *   scraped ({@link domFallback}), giving `page`; anything else, or a scrape
+ *   that finds nothing, is {@link BackfillListingError}.
+ */
+async function settleEndpointListing(
+  ctx: BackfillContext,
+  queue: PacedQueue,
+  provider: string,
+  listing: { answered: boolean; error: string },
+  discovered: Map<string, DiscoveredThread>,
+  extracted: Map<string, BackfillThread>,
+  failures: BackfillFailure[],
+  urlFor: (id: string) => string,
+): Promise<ListingSource> {
+  if (discovered.size > 0 || queue.throttleStop) return 'api';
+  if (listing.answered) {
+    await settleListing(ctx, provider, { kind: 'empty' });
+    return 'api';
+  }
+  const error = queue.outOfTime
+    ? 'the listing did not finish within the call timeout'
+    : listing.error;
+  const login = await ctx.checkLogin().catch((): LoginStatus => ({ status: 'unknown' }));
+  ctx.log?.(`[backfill] ${provider} listing failed; login re-check: ${login.status} (${error})`);
+  if (login.status === 'not_authenticated') {
+    throw new BackfillNotAuthenticatedError(provider, 'failed', login.status);
+  }
+  if (login.status !== 'authenticated' || queue.outOfTime) {
+    throw new BackfillListingError(provider, error, login.status);
+  }
+  await domFallback(ctx, queue, discovered, extracted, failures, urlFor);
+  if (discovered.size === 0) {
+    throw new BackfillListingError(
+      provider,
+      `${error}; the page's sidebar listed nothing either`,
+      login.status,
+    );
+  }
+  ctx.log?.(`[backfill] ${provider}: listed ${discovered.size} conversations from the page`);
+  return 'page';
+}
+
 // ---------------------------------------------------------------------------
 // ChatGPT
 // ---------------------------------------------------------------------------
 
-/** In-page: the account email and every conversation of every workspace. */
-async function listChatGptConversations(): Promise<{
-  email?: string;
-  /** A conversations request returned 2xx (possibly with no items). */
+/** A listed ChatGPT conversation and every account context that listed it, in listing order. */
+interface ChatGptListed extends DiscoveredThread {
+  /** Account ids; `undefined` is the header-less `default` context. */
+  contexts: (string | undefined)[];
+}
+
+/** The `accountContext` spelling of a context. */
+function chatGptContextName(context: string | undefined): string {
+  return context ?? 'default';
+}
+
+function chatGptHeaders(context: string | undefined): Record<string, string> | undefined {
+  return context ? { 'ChatGPT-Account-Id': context } : undefined;
+}
+
+function chatGptTimeFromListing(val: unknown): string | undefined {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    return new Date(val > 1e11 ? val : val * 1000).toISOString();
+  }
+  if (typeof val === 'string' && val.trim()) {
+    const d = new Date(val);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  return undefined;
+}
+
+/**
+ * Every conversation of every account context (§6.6 "ChatGPT account
+ * context"). ChatGPT scopes a conversation to the personal account or a
+ * workspace, named by the `ChatGPT-Account-Id` header, and a read under
+ * another context answers 404. So the listing names its contexts
+ * explicitly: the `_account` cookie's account first, then every account of
+ * `accounts/check`. The header-less listing runs only when none resolves;
+ * listing it first claimed every id of the session's default context for
+ * "no header", and a header-less read can resolve to a different account.
+ */
+async function listChatGptConversations(
+  ctx: BackfillContext,
+  queue: PacedQueue,
+): Promise<{
   answered: boolean;
-  discovered: DiscoveredThread[];
+  error: string;
+  listed: Map<string, ChatGptListed>;
+  /** A log label per context that names no account id. */
+  contextLabels: Map<string | undefined, string>;
 }> {
-  const discovered: DiscoveredThread[] = [];
-  const seen = new Set<string>();
-  let email: string | undefined;
-  let token: string | undefined;
+  const contextLabels = new Map<string | undefined, string>();
+  const listed = new Map<string, ChatGptListed>();
   let answered = false;
-  for (let attempt = 0; attempt < 15 && !token; attempt++) {
-    try {
-      const resp = await fetch('/api/auth/session', { credentials: 'include' });
-      if ((resp.headers.get('content-type') ?? '').includes('json')) {
-        const session = (await resp.json()) as { accessToken?: string; user?: { email?: string } };
-        token = session.accessToken;
-        email = session.user?.email;
-        break;
-      }
-    } catch {
-      /* retry */
-    }
-    await new Promise(r => setTimeout(r, 2000));
-  }
-  if (!token) return { email, answered, discovered };
-  const toIso = (val: unknown): string | undefined => {
-    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-      return new Date(val > 1e11 ? val : val * 1000).toISOString();
-    }
-    if (typeof val === 'string' && val.trim()) {
-      const d = new Date(val);
-      if (!Number.isNaN(d.getTime())) return d.toISOString();
-    }
-    return undefined;
-  };
+  let error = 'the conversations endpoint did not answer';
 
-  // Personal account first, then any team workspaces the account belongs to.
-  const workspaceIds: (string | undefined)[] = [undefined];
-  try {
-    const cookie = document.cookie.match(/(?:^|;\s*)_account=([^;]+)/)?.[1];
-    const fromCookie = cookie ? decodeURIComponent(cookie).trim() : '';
-    if (fromCookie && !workspaceIds.includes(fromCookie)) workspaceIds.push(fromCookie);
-    const resp = await fetch('/backend-api/accounts/check/v4-2023-04-27', {
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-      credentials: 'include',
-    });
-    if (resp.ok) {
-      const data = (await resp.json()) as {
-        accounts?: Record<string, { account?: { account_id?: string } }>;
-      };
-      for (const key of Object.keys(data.accounts ?? {})) {
-        const id = data.accounts?.[key]?.account?.account_id || key;
-        if (id && id !== 'default' && !workspaceIds.includes(id)) workspaceIds.push(id);
-      }
-    }
-  } catch {
-    /* personal account only */
-  }
-
-  for (const wsId of workspaceIds) {
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
+  const cookieAccount = await ctx.frame
+    .evaluate(() => {
+      const raw = document.cookie.match(/(?:^|;\s*)_account=([^;]+)/)?.[1];
+      return raw ? decodeURIComponent(raw).trim() : '';
+    })
+    .catch(() => '');
+  const contexts: string[] = cookieAccount ? [cookieAccount] : [];
+  const check = await queue.fetchOne(
+    { key: 'accounts/check', url: '/backend-api/accounts/check/v4-2023-04-27' },
+    true,
+  );
+  if (check?.error === NO_SESSION_TOKEN) {
+    return {
+      answered,
+      error: 'no session token could be read from /api/auth/session',
+      listed,
+      contextLabels,
     };
-    if (wsId) headers['ChatGPT-Account-Id'] = wsId;
+  }
+  const accounts = parseJson(check?.text) as
+    | { accounts?: Record<string, { account?: { account_id?: string } } | undefined> }
+    | undefined;
+  for (const [key, entry] of Object.entries(accounts?.accounts ?? {})) {
+    const id = entry?.account?.account_id || key;
+    if (id && id !== 'default' && !contexts.includes(id)) contexts.push(id);
+  }
+  const listings: (string | undefined)[] = contexts.length > 0 ? contexts : [undefined];
+  listings.forEach((context, i) =>
+    contextLabels.set(
+      context,
+      context === undefined
+        ? 'default'
+        : context === cookieAccount
+          ? 'cookie account'
+          : `account ${i + 1}`,
+    ),
+  );
+
+  const counts = new Map<string | undefined, number>();
+  listing: for (const context of listings) {
     for (const archived of [false, true]) {
       for (let offset = 0; offset < 5000; ) {
-        const resp = await fetch(
-          `/backend-api/conversations?offset=${offset}&limit=100&order=updated${archived ? '&is_archived=true' : ''}`,
-          { headers, credentials: 'include' },
+        const result = await queue.fetchOne(
+          {
+            key: 'conversations',
+            url: `/backend-api/conversations?offset=${offset}&limit=100&order=updated${archived ? '&is_archived=true' : ''}`,
+            headers: chatGptHeaders(context),
+          },
+          true,
         );
-        if (!resp.ok) break;
+        if (result?.text === undefined) {
+          if (result) error = result.error ?? `HTTP ${result.status}`;
+          if (queue.stopped) break listing;
+          break;
+        }
         answered = true;
-        const data = (await resp.json()) as {
-          items?: Array<{
-            id?: string;
-            title?: string;
-            create_time?: unknown;
-            update_time?: unknown;
-          }>;
-          total?: number;
-        };
-        const items = Array.isArray(data.items) ? data.items : [];
+        const data = parseJson(result.text) as
+          | {
+              items?: Array<{
+                id?: string;
+                title?: string;
+                create_time?: unknown;
+                update_time?: unknown;
+              }>;
+              total?: number;
+            }
+          | undefined;
+        const items = Array.isArray(data?.items) ? data.items : [];
         if (items.length === 0) break;
         for (const item of items) {
-          if (!item?.id || seen.has(item.id)) continue;
-          seen.add(item.id);
-          discovered.push({
+          if (!item?.id) continue;
+          counts.set(context, (counts.get(context) ?? 0) + 1);
+          const known = listed.get(item.id);
+          if (known) {
+            if (!known.contexts.includes(context)) known.contexts.push(context);
+            continue;
+          }
+          listed.set(item.id, {
             id: item.id,
             title: item.title?.trim() || undefined,
             url: `https://chatgpt.com/c/${item.id}`,
-            createdAt: toIso(item.create_time),
-            updatedAt: toIso(item.update_time),
-            workspaceId: wsId,
+            createdAt: chatGptTimeFromListing(item.create_time),
+            updatedAt: chatGptTimeFromListing(item.update_time),
+            workspaceId: context,
+            contexts: [context],
           });
         }
         offset += items.length;
-        if ((typeof data.total === 'number' && offset >= data.total) || items.length < 100) break;
+        if ((typeof data?.total === 'number' && offset >= data.total) || items.length < 100) break;
       }
     }
   }
-  return { email, answered, discovered };
+  // Counts only, never ids (§6.6): enough to tell which context holds what.
+  for (const context of listings) {
+    ctx.log?.(
+      `[backfill] chatgpt context ${contextLabels.get(context)}: listed ${counts.get(context) ?? 0}`,
+    );
+  }
+  return { answered, error, listed, contextLabels };
 }
 
 export async function backfillChatGpt(ctx: BackfillContext): Promise<BackfillResult> {
-  let listingError = 'the conversations endpoint did not answer (no session token, or HTTP error)';
-  const listing = await ctx.frame.evaluate(listChatGptConversations).catch((e: unknown) => {
-    listingError = errorMessage(e);
-    return { email: undefined, answered: false, discovered: [] as DiscoveredThread[] };
-  });
-  const discovered = new Map(listing.discovered.map(d => [d.id, d]));
+  const queue = new PacedQueue(ctx);
+  const listing = await listChatGptConversations(ctx, queue);
+  const discovered = new Map<string, DiscoveredThread>(
+    [...listing.listed.values()].map(({ contexts: _contexts, ...d }) => [d.id, d]),
+  );
   const extracted = new Map<string, BackfillThread>();
   const failures: BackfillFailure[] = [];
-  const targets = listing.discovered.filter(d => !ctx.skip.has(d.id)).slice(0, ctx.maxThreads);
-  const fetched = await fetchInBatches(
+  const listingSource = await settleEndpointListing(
     ctx,
+    queue,
+    'chatgpt',
+    listing,
+    discovered,
+    extracted,
+    failures,
+    id => `https://chatgpt.com/c/${id}`,
+  );
+
+  const targets = [...listing.listed.values()]
+    .filter(d => !ctx.skip.has(d.id))
+    .slice(0, ctx.maxThreads);
+  const detailRequest = (t: ChatGptListed, context: string | undefined): PageFetchRequest => ({
+    key: t.id,
+    url: `/backend-api/conversation/${encodeURIComponent(t.id)}`,
+    headers: chatGptHeaders(context),
+  });
+  // Each read goes under the first context that listed the conversation.
+  const usedContext = new Map<string, string | undefined>(targets.map(t => [t.id, t.contexts[0]]));
+  const notFound = new Map<string | undefined, number>();
+  const countNotFound = (results: Map<string, PageFetchResult>) => {
+    for (const [id, r] of results) {
+      if (r.status === 404) {
+        const context = usedContext.get(id);
+        notFound.set(context, (notFound.get(context) ?? 0) + 1);
+      }
+    }
+  };
+  const fetched = await queue.fetch(
     'chatgpt conversations',
-    targets.map(t => ({
-      key: t.id,
-      url: `/backend-api/conversation/${encodeURIComponent(t.id)}`,
-      headers: t.workspaceId ? { 'ChatGPT-Account-Id': t.workspaceId } : undefined,
-    })),
+    targets.map(t => detailRequest(t, t.contexts[0])),
     true,
   );
+  countNotFound(fetched);
+  // A 404 is retried once under each other context that listed the same id.
+  let pending = targets.filter(t => fetched.get(t.id)?.status === 404);
+  for (let alt = 1; pending.length > 0 && !queue.stopped; alt++) {
+    const round = pending.filter(t => t.contexts.length > alt);
+    if (round.length === 0) break;
+    const retried = await queue.fetch(
+      'chatgpt conversations (other account context)',
+      round.map(t => detailRequest(t, t.contexts[alt])),
+      true,
+    );
+    // Only the reads that were sent change context: after a stop the rest
+    // keep the 404 of the context they were read under.
+    for (const t of round) if (retried.has(t.id)) usedContext.set(t.id, t.contexts[alt]);
+    countNotFound(retried);
+    for (const [id, r] of retried) fetched.set(id, r);
+    pending = round.filter(t => retried.get(t.id)?.status === 404);
+  }
+  if (notFound.size > 0) {
+    ctx.log?.(
+      `[backfill] chatgpt reads answered 404: ${[...notFound]
+        .map(([context, n]) => `${listing.contextLabels.get(context) ?? 'default'}=${n}`)
+        .join(', ')}`,
+    );
+  }
+
   for (const target of targets) {
-    const body = fetched.get(target.id)?.text;
+    const result = fetched.get(target.id);
+    if (!result) continue;
+    const body = result.text;
     if (body === undefined) {
-      failures.push(fetchFailure(target.id, fetched.get(target.id)));
+      failures.push({
+        ...fetchFailure(target.id, result),
+        accountContext: chatGptContextName(usedContext.get(target.id)),
+      });
       continue;
     }
     const detail = parseJson(body) as Record<string, unknown> | undefined;
@@ -512,101 +833,102 @@ export async function backfillChatGpt(ctx: BackfillContext): Promise<BackfillRes
         createdAt: chatGptTimeToIso(detail.create_time) ?? target.createdAt,
         updatedAt: chatGptTimeToIso(detail.update_time) ?? target.updatedAt,
         model,
-        workspaceId: target.workspaceId,
+        workspaceId: usedContext.get(target.id),
         source: capture('chatgpt', CHATGPT_SOURCE_SCHEMA, body),
       },
       turns,
     );
     if (thread) extracted.set(target.id, thread);
   }
-  if (listing.discovered.length === 0) {
-    await domFallback(ctx, discovered, extracted, failures, id => `https://chatgpt.com/c/${id}`);
-  }
-  await settleListing(
-    ctx,
-    'chatgpt',
-    listingState(discovered.size, listing.answered, listingError),
+  return backfillResult(
+    queue,
+    queue.sessionEmail,
+    [...discovered.values()],
+    [...extracted.values()],
+    failures,
+    deferredIds(
+      ctx,
+      queue,
+      discovered.keys(),
+      settledIds(fetched.keys(), extracted.keys(), failures),
+    ),
+    listingSource,
   );
-  return backfillResult(listing.email, [...discovered.values()], [...extracted.values()], failures);
 }
 
 // ---------------------------------------------------------------------------
 // Claude
 // ---------------------------------------------------------------------------
 
-/** In-page: the account email and every conversation of every organization. */
-async function listClaudeConversations(): Promise<{
+/** The account email and every conversation of every organization. */
+async function listClaudeConversations(queue: PacedQueue): Promise<{
   email?: string;
   /** The organizations endpoint returned a list (possibly empty). */
   answered: boolean;
+  error: string;
   discovered: Array<DiscoveredThread & { model?: string }>;
 }> {
   const discovered: Array<DiscoveredThread & { model?: string }> = [];
   const seen = new Set<string>();
-  let email: string | undefined;
-  let answered = false;
-  const getJson = async (url: string): Promise<unknown> => {
-    const resp = await fetch(url, {
-      credentials: 'include',
-      headers: { Accept: 'application/json' },
-    });
-    return resp.ok ? resp.json() : undefined;
-  };
-  try {
-    const boot = (await getJson('/api/bootstrap')) as
-      | { account?: { email_address?: string } }
-      | undefined;
-    email = boot?.account?.email_address;
-  } catch {
-    /* email stays unknown */
+  let error = 'the organizations endpoint did not answer';
+  const boot = parseJson(
+    (await queue.fetchOne({ key: 'bootstrap', url: '/api/bootstrap' }))?.text,
+  ) as { account?: { email_address?: string } } | undefined;
+  const email = boot?.account?.email_address;
+  const orgsResult = await queue.fetchOne({ key: 'organizations', url: '/api/organizations' });
+  if (orgsResult && orgsResult.text === undefined) {
+    error = orgsResult.error ?? `HTTP ${orgsResult.status}`;
   }
-  try {
-    const orgs = await getJson('/api/organizations');
-    answered = Array.isArray(orgs);
-    for (const org of Array.isArray(orgs) ? (orgs as Array<{ uuid?: string }>) : []) {
-      if (!org?.uuid) continue;
-      const list = await getJson(`/api/organizations/${org.uuid}/chat_conversations`).catch(
-        () => undefined,
-      );
-      if (!Array.isArray(list)) continue;
-      for (const c of list as Array<Record<string, string | undefined>>) {
-        if (!c?.uuid || seen.has(c.uuid)) continue;
-        seen.add(c.uuid);
-        discovered.push({
-          id: c.uuid,
-          title: (c.name || c.summary || '').trim() || undefined,
-          url: `https://claude.ai/chat/${c.uuid}`,
-          createdAt: c.created_at,
-          updatedAt: c.updated_at,
-          model: c.model,
-          workspaceId: org.uuid,
-        });
-      }
+  const orgs = parseJson(orgsResult?.text);
+  const answered = Array.isArray(orgs);
+  for (const org of Array.isArray(orgs) ? (orgs as Array<{ uuid?: string }>) : []) {
+    if (!org?.uuid || queue.stopped) continue;
+    const list = parseJson(
+      (
+        await queue.fetchOne({
+          key: 'chat_conversations',
+          url: `/api/organizations/${encodeURIComponent(org.uuid)}/chat_conversations`,
+        })
+      )?.text,
+    );
+    if (!Array.isArray(list)) continue;
+    for (const c of list as Array<Record<string, string | undefined>>) {
+      if (!c?.uuid || seen.has(c.uuid)) continue;
+      seen.add(c.uuid);
+      discovered.push({
+        id: c.uuid,
+        title: (c.name || c.summary || '').trim() || undefined,
+        url: `https://claude.ai/chat/${c.uuid}`,
+        createdAt: c.created_at,
+        updatedAt: c.updated_at,
+        model: c.model,
+        workspaceId: org.uuid,
+      });
     }
-  } catch {
-    /* listing failed; the caller falls back to the sidebar */
   }
-  return { email, answered, discovered };
+  return { email, answered, error, discovered };
 }
 
 export async function backfillClaude(ctx: BackfillContext): Promise<BackfillResult> {
-  let listingError = 'the organizations endpoint did not answer';
-  const listing = await ctx.frame.evaluate(listClaudeConversations).catch((e: unknown) => {
-    listingError = errorMessage(e);
-    return {
-      email: undefined,
-      answered: false,
-      discovered: [] as Array<DiscoveredThread & { model?: string }>,
-    };
-  });
+  const queue = new PacedQueue(ctx);
+  const listing = await listClaudeConversations(queue);
   const discovered = new Map<string, DiscoveredThread>(listing.discovered.map(d => [d.id, d]));
   const extracted = new Map<string, BackfillThread>();
   const failures: BackfillFailure[] = [];
+  const listingSource = await settleEndpointListing(
+    ctx,
+    queue,
+    'claude',
+    listing,
+    discovered,
+    extracted,
+    failures,
+    id => `https://claude.ai/chat/${id}`,
+  );
   const targets = listing.discovered.filter(d => !ctx.skip.has(d.id)).slice(0, ctx.maxThreads);
   const base = (t: DiscoveredThread) =>
     `/api/organizations/${encodeURIComponent(t.workspaceId ?? '')}/chat_conversations/${encodeURIComponent(t.id)}`;
-  const fetched = await fetchInBatches(
-    ctx,
+  const fetched = await queue.fetch(
     'claude conversations',
     targets.map(t => ({
       key: t.id,
@@ -614,19 +936,23 @@ export async function backfillClaude(ctx: BackfillContext): Promise<BackfillResu
     })),
   );
   // Some conversation kinds reject the rendering options; retry those plainly.
-  const retry = targets.filter(t => fetched.get(t.id)?.text === undefined);
-  if (retry.length > 0) {
-    const plain = await fetchInBatches(
-      ctx,
+  const retry = targets.filter(t => {
+    const r = fetched.get(t.id);
+    return r !== undefined && r.text === undefined;
+  });
+  if (retry.length > 0 && !queue.stopped) {
+    const plain = await queue.fetch(
       'claude conversations (plain)',
       retry.map(t => ({ key: t.id, url: base(t) })),
     );
     for (const [key, result] of plain) if (result.text !== undefined) fetched.set(key, result);
   }
   for (const target of targets) {
-    const body = fetched.get(target.id)?.text;
+    const result = fetched.get(target.id);
+    if (!result) continue;
+    const body = result.text;
     if (body === undefined) {
-      failures.push(fetchFailure(target.id, fetched.get(target.id)));
+      failures.push(fetchFailure(target.id, result));
       continue;
     }
     const detail = parseJson(body) as Record<string, unknown> | undefined;
@@ -648,111 +974,128 @@ export async function backfillClaude(ctx: BackfillContext): Promise<BackfillResu
     );
     if (thread) extracted.set(target.id, thread);
   }
-  if (listing.discovered.length === 0) {
-    await domFallback(ctx, discovered, extracted, failures, id => `https://claude.ai/chat/${id}`);
-  }
-  await settleListing(ctx, 'claude', listingState(discovered.size, listing.answered, listingError));
-  return backfillResult(listing.email, [...discovered.values()], [...extracted.values()], failures);
+  return backfillResult(
+    queue,
+    listing.email,
+    [...discovered.values()],
+    [...extracted.values()],
+    failures,
+    deferredIds(
+      ctx,
+      queue,
+      discovered.keys(),
+      settledIds(fetched.keys(), extracted.keys(), failures),
+    ),
+    listingSource,
+  );
 }
 
 // ---------------------------------------------------------------------------
 // Grok
 // ---------------------------------------------------------------------------
 
-/** In-page: every conversation of the account, and whether the endpoint answered. */
+/** Every conversation of the account, and whether the endpoint answered. */
 async function listGrokConversations(
+  queue: PacedQueue,
   maxItems: number,
-): Promise<{ answered: boolean; discovered: DiscoveredThread[] }> {
+): Promise<{ answered: boolean; error: string; discovered: DiscoveredThread[] }> {
   const discovered: DiscoveredThread[] = [];
   const seen = new Set<string>();
   let answered = false;
-  try {
-    let pageToken: string | undefined;
-    for (let page = 0; page < 25 && discovered.length < maxItems; page++) {
-      const url = pageToken
+  let error = 'the conversations endpoint did not answer';
+  let pageToken: string | undefined;
+  for (let page = 0; page < 25 && discovered.length < maxItems; page++) {
+    const result = await queue.fetchOne({
+      key: 'conversations',
+      url: pageToken
         ? `/rest/app-chat/conversations?pageSize=100&pageToken=${encodeURIComponent(pageToken)}`
-        : '/rest/app-chat/conversations?pageSize=100';
-      const resp = await fetch(url, {
-        credentials: 'include',
-        headers: { Accept: 'application/json' },
-      });
-      if (!resp.ok) break;
-      answered = true;
-      const data = (await resp.json()) as {
-        conversations?: Array<Record<string, string | undefined>>;
-        nextPageToken?: string;
-      };
-      const list = Array.isArray(data.conversations) ? data.conversations : [];
-      if (list.length === 0) break;
-      for (const c of list) {
-        const id = c?.conversationId || c?.id;
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        discovered.push({
-          id,
-          title: (c.title || '').trim() || undefined,
-          url: `https://grok.com/chat/${id}`,
-          createdAt: c.createTime,
-          updatedAt: c.modifyTime,
-        });
-      }
-      if (!data.nextPageToken) break;
-      pageToken = data.nextPageToken;
+        : '/rest/app-chat/conversations?pageSize=100',
+    });
+    if (result?.text === undefined) {
+      if (result) error = result.error ?? `HTTP ${result.status}`;
+      break;
     }
-  } catch {
-    /* listing failed; the caller falls back to the sidebar */
+    answered = true;
+    const data = parseJson(result.text) as
+      | { conversations?: Array<Record<string, string | undefined>>; nextPageToken?: string }
+      | undefined;
+    const list = Array.isArray(data?.conversations) ? data.conversations : [];
+    if (list.length === 0) break;
+    for (const c of list) {
+      const id = c?.conversationId || c?.id;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      discovered.push({
+        id,
+        title: (c.title || '').trim() || undefined,
+        url: `https://grok.com/chat/${id}`,
+        createdAt: c.createTime,
+        updatedAt: c.modifyTime,
+      });
+    }
+    if (!data?.nextPageToken) break;
+    pageToken = data.nextPageToken;
   }
-  return { answered, discovered };
+  return { answered, error, discovered };
 }
 
 export async function backfillGrok(ctx: BackfillContext): Promise<BackfillResult> {
-  let listingError = 'the conversations endpoint did not answer';
-  const { answered, discovered: listing } = await ctx.frame
-    .evaluate(listGrokConversations, ctx.maxThreads)
-    .catch((e: unknown) => {
-      listingError = errorMessage(e);
-      return { answered: false, discovered: [] as DiscoveredThread[] };
-    });
-  const discovered = new Map(listing.map(d => [d.id, d]));
+  const queue = new PacedQueue(ctx);
+  const listing = await listGrokConversations(queue, ctx.maxThreads);
+  const discovered = new Map(listing.discovered.map(d => [d.id, d]));
   const extracted = new Map<string, BackfillThread>();
   const failures: BackfillFailure[] = [];
-  const targets = listing.filter(d => !ctx.skip.has(d.id)).slice(0, ctx.maxThreads);
-  const path = (id: string) => `/rest/app-chat/conversations/${encodeURIComponent(id)}`;
-  const nodes = await fetchInBatches(
+  const listingSource = await settleEndpointListing(
     ctx,
+    queue,
+    'grok',
+    listing,
+    discovered,
+    extracted,
+    failures,
+    id => `https://grok.com/chat/${id}`,
+  );
+  const targets = listing.discovered.filter(d => !ctx.skip.has(d.id)).slice(0, ctx.maxThreads);
+  const path = (id: string) => `/rest/app-chat/conversations/${encodeURIComponent(id)}`;
+  const nodes = await queue.fetch(
     'grok response trees',
     targets.map(t => ({ key: t.id, url: `${path(t.id)}/response-node?includeThreads=true` })),
   );
+  // Conversations whose reads finished (failed, read, or with nothing to load).
+  const settled = new Set<string>();
   const loadable = targets.filter(t => nodes.get(t.id)?.text !== undefined);
   for (const t of targets) {
-    if (nodes.get(t.id)?.text === undefined) failures.push(fetchFailure(t.id, nodes.get(t.id)));
+    const node = nodes.get(t.id);
+    if (node && node.text === undefined) {
+      failures.push(fetchFailure(t.id, node));
+      settled.add(t.id);
+    }
   }
-  const responses = await fetchInBatches(
-    ctx,
-    'grok responses',
-    loadable.flatMap(t => {
-      const node = parseJson(nodes.get(t.id)?.text) as
-        | { responseNodes?: Array<{ responseId?: string }> }
-        | undefined;
-      const responseIds = (node?.responseNodes ?? []).map(n => n.responseId).filter(Boolean);
-      return responseIds.length
-        ? [
-            {
-              key: t.id,
-              url: `${path(t.id)}/load-responses`,
-              method: 'POST' as const,
-              jsonBody: JSON.stringify({ responseIds }),
-            },
-          ]
-        : [];
-    }),
-  );
+  const responseRequests = loadable.flatMap(t => {
+    const node = parseJson(nodes.get(t.id)?.text) as
+      | { responseNodes?: Array<{ responseId?: string }> }
+      | undefined;
+    const responseIds = (node?.responseNodes ?? []).map(n => n.responseId).filter(Boolean);
+    if (responseIds.length === 0) settled.add(t.id);
+    return responseIds.length
+      ? [
+          {
+            key: t.id,
+            url: `${path(t.id)}/load-responses`,
+            method: 'POST' as const,
+            jsonBody: JSON.stringify({ responseIds }),
+          },
+        ]
+      : [];
+  });
+  const responses = await queue.fetch('grok responses', responseRequests);
   for (const target of loadable) {
     const nodeBody = nodes.get(target.id)?.text;
-    const responsesBody = responses.get(target.id)?.text;
+    const responsesResult = responses.get(target.id);
+    if (responsesResult) settled.add(target.id);
+    const responsesBody = responsesResult?.text;
     const node = parseJson(nodeBody);
     const loaded = parseJson(responsesBody);
-    const responsesResult = responses.get(target.id);
     if (responsesResult && responsesBody === undefined) {
       failures.push(fetchFailure(target.id, responsesResult));
     }
@@ -777,11 +1120,16 @@ export async function backfillGrok(ctx: BackfillContext): Promise<BackfillResult
     );
     if (thread) extracted.set(target.id, thread);
   }
-  if (listing.length === 0) {
-    await domFallback(ctx, discovered, extracted, failures, id => `https://grok.com/chat/${id}`);
-  }
-  await settleListing(ctx, 'grok', listingState(discovered.size, answered, listingError));
-  return backfillResult(undefined, [...discovered.values()], [...extracted.values()], failures);
+  for (const id of extracted.keys()) settled.add(id);
+  return backfillResult(
+    queue,
+    undefined,
+    [...discovered.values()],
+    [...extracted.values()],
+    failures,
+    deferredIds(ctx, queue, discovered.keys(), settled),
+    listingSource,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -793,6 +1141,10 @@ export async function backfillGrok(ctx: BackfillContext): Promise<BackfillResult
  * read each conversation through `hNvQHb`, and fall back to the rendered page
  * when the RPC yields nothing. Other providers use the page path only.
  *
+ * Conversations start at least the spacing apart (§6.6); the RPCs are not
+ * retried through the queue, because a conversation the RPC cannot read is
+ * read from the rendered page instead.
+ *
  * A listing that throws or returns nothing is settled by
  * {@link settleListing}: a signed-out Gemini page has an empty sidebar and
  * may even answer `MaZiqc` with no rows, so an empty listing is an empty
@@ -802,6 +1154,7 @@ export async function backfillThroughPage(
   ctx: BackfillContext,
   provider: string,
 ): Promise<BackfillResult> {
+  const queue = new PacedQueue(ctx);
   // A holder rather than a `let`: TypeScript does not see assignments made
   // inside the callback and would narrow a `let` to `undefined` here.
   const listingFailure: { error?: string } = {};
@@ -834,8 +1187,11 @@ export async function backfillThroughPage(
   const isGemini = provider === 'gemini';
   const targets = discovered.filter(t => !ctx.skip.has(t.id)).slice(0, ctx.maxThreads);
   const threads: BackfillThread[] = [];
+  const settled = new Set<string>();
 
   for (const [i, target] of targets.entries()) {
+    if (!(await queue.space())) break;
+    settled.add(target.id);
     try {
       let turns: NormalizedTurn[] = [];
       let model: string | undefined;
@@ -912,5 +1268,20 @@ export async function backfillThroughPage(
       ctx.log?.(`[backfill] ${provider} conversations: ${i + 1}/${targets.length}`);
     }
   }
-  return backfillResult(undefined, discovered, threads, failures);
+  return backfillResult(
+    queue,
+    undefined,
+    discovered,
+    threads,
+    failures,
+    deferredIds(
+      ctx,
+      queue,
+      discovered.map(d => d.id),
+      settled,
+    ),
+    // Gemini lists through its own RPC (merged with the sidebar); any other
+    // provider on this path lists from the page only.
+    isGemini ? 'api' : 'page',
+  );
 }

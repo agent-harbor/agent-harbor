@@ -1279,6 +1279,20 @@ pub struct BackfillCursor {
     pub next_eligible_sync_at: Option<String>,
 }
 
+/// How the last `ah chat-history backfill` sweep of a `(provider, profile_name)`
+/// ended, kept in `chat_backfill_cursors` beside the [`BackfillCursor`]
+/// (`specs/Encrypted-Chat-History-Database.md` §6.6 "Resuming").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillSweepState {
+    /// RFC 3339: no sweep of this pair starts before it (the end of the last
+    /// throttle stop's `Retry-After`).
+    pub throttled_until: Option<String>,
+    /// The last sweep's outcome (`ok`, `throttled`, `partial`, …).
+    pub last_outcome: Option<String>,
+    /// Listed conversations the last sweep left unread.
+    pub deferred_count: u64,
+}
+
 /// Concrete execution plan for a single background backfill sweep over one
 /// `(provider, profile_name)` sidebar listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1616,6 +1630,10 @@ impl EncryptedChatHistoryStore {
             "ALTER TABLE chat_sessions ADD COLUMN source_uncompressed_bytes INTEGER",
             "ALTER TABLE chat_sessions ADD COLUMN source_compressed_bytes INTEGER",
             "CREATE INDEX IF NOT EXISTS idx_chat_sessions_kind_updated ON chat_sessions (session_kind, updated_at DESC)",
+            // The last backfill sweep's outcome (`BackfillSweepState`, HBR3).
+            "ALTER TABLE chat_backfill_cursors ADD COLUMN throttled_until TEXT",
+            "ALTER TABLE chat_backfill_cursors ADD COLUMN last_outcome TEXT",
+            "ALTER TABLE chat_backfill_cursors ADD COLUMN deferred_count INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = sqlx::query(alter).execute(pool).await;
         }
@@ -2741,6 +2759,88 @@ impl EncryptedChatHistoryStore {
         }
         Ok(out)
     }
+
+    /// Provider conversation ids of every stored conversation of `provider`
+    /// (any profile) that has a source capture: the conversations a resumed
+    /// backfill sweep skips (§6.6 "Resuming"). Nothing is decrypted and there
+    /// is no row limit; a page-scraped row (no capture) is not included, so
+    /// it is read through the endpoint again.
+    pub async fn captured_conversation_ids(
+        &self,
+        provider: &str,
+    ) -> ChatHistoryResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT provider_conversation_id FROM chat_sessions \
+             WHERE provider = ? AND provider_conversation_id IS NOT NULL \
+             AND encrypted_source_blob IS NOT NULL \
+             ORDER BY provider_conversation_id",
+        )
+        .bind(provider)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            ids.push(row.try_get::<String, _>("provider_conversation_id")?);
+        }
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// The last sweep's [`BackfillSweepState`] for `(provider, profile_name)`;
+    /// the default (nothing recorded) when there is no cursor row.
+    pub async fn get_backfill_sweep_state(
+        &self,
+        provider: &str,
+        profile_name: &str,
+    ) -> ChatHistoryResult<BackfillSweepState> {
+        let row = sqlx::query(
+            "SELECT throttled_until, last_outcome, deferred_count FROM chat_backfill_cursors \
+             WHERE provider = ? AND profile_name = ?",
+        )
+        .bind(provider)
+        .bind(profile_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(BackfillSweepState::default());
+        };
+        Ok(BackfillSweepState {
+            throttled_until: row.try_get("throttled_until")?,
+            last_outcome: row.try_get("last_outcome")?,
+            deferred_count: u64::try_from(row.try_get::<i64, _>("deferred_count")?).unwrap_or(0),
+        })
+    }
+
+    /// Record how a sweep of `(provider, profile_name)` ended, replacing the
+    /// previous [`BackfillSweepState`] and leaving the cursor columns as they
+    /// are. The caller decides `throttled_until`: the new window for a
+    /// throttled sweep, `None` to clear it.
+    pub async fn record_backfill_sweep_outcome(
+        &self,
+        provider: &str,
+        profile_name: &str,
+        state: &BackfillSweepState,
+    ) -> ChatHistoryResult<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO chat_backfill_cursors (
+                provider, profile_name, throttled_until, last_outcome, deferred_count
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(provider, profile_name) DO UPDATE SET
+                throttled_until = excluded.throttled_until,
+                last_outcome    = excluded.last_outcome,
+                deferred_count  = excluded.deferred_count
+            "#,
+        )
+        .bind(provider)
+        .bind(profile_name)
+        .bind(&state.throttled_until)
+        .bind(&state.last_outcome)
+        .bind(i64::try_from(state.deferred_count).unwrap_or(i64::MAX))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 // ===========================================================================
@@ -3630,6 +3730,100 @@ mod tests {
                 extra_metadata: BTreeMap::new(),
             },
         }
+    }
+
+    /// HBR3 (§6.6 "Resuming"): a resumed sweep skips the conversations with a
+    /// source capture, of every profile, and no page-scraped row; the sweep
+    /// state round-trips without touching the cursor columns, and creates the
+    /// row for a pair that has none.
+    #[tokio::test]
+    async fn test_captured_ids_and_backfill_sweep_state() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::generate(),
+        )
+        .await
+        .unwrap();
+        let t = "2026-10-20T08:00:00Z";
+        let with_source = |mut req: UpsertChatSessionRequest| {
+            req.source = Some(ChatSourceCapture {
+                provider: req.provider.clone(),
+                schema: "invented.capture/v1".to_string(),
+                captured_at: t.to_string(),
+                body: "{}".to_string(),
+            });
+            req
+        };
+        let captured = with_source(backfill_request("conv-a", t, t));
+        store.upsert_session(&captured).await.unwrap();
+        // The same conversation under a second profile is listed once.
+        let mut second_profile = captured.clone();
+        second_profile.session_id = "gemini:home:conv-a".to_string();
+        second_profile.profile_name = "home".to_string();
+        store.upsert_session(&second_profile).await.unwrap();
+        store.upsert_session(&backfill_request("conv-scraped", t, t)).await.unwrap();
+        let mut other_provider = with_source(backfill_request("conv-b", t, t));
+        other_provider.provider = "chatgpt".to_string();
+        other_provider.session_id = "chatgpt:work:conv-b".to_string();
+        store.upsert_session(&other_provider).await.unwrap();
+
+        assert_eq!(
+            store.captured_conversation_ids("gemini").await.unwrap(),
+            vec!["conv-a".to_string()]
+        );
+        assert_eq!(
+            store.captured_conversation_ids("chatgpt").await.unwrap(),
+            vec!["conv-b".to_string()]
+        );
+        assert!(store.captured_conversation_ids("grok").await.unwrap().is_empty());
+
+        assert_eq!(
+            store.get_backfill_sweep_state("gemini", "work").await.unwrap(),
+            BackfillSweepState::default()
+        );
+        let plan = BackfillSyncPlanner::plan_sweep(&[], None, 10);
+        store
+            .record_backfill_sweep_success("gemini", "work", &plan, 4, 900, Utc::now())
+            .await
+            .unwrap();
+        let cursor = store.get_backfill_cursor("gemini", "work").await.unwrap();
+        let throttled = BackfillSweepState {
+            throttled_until: Some("2026-10-20T09:00:00Z".to_string()),
+            last_outcome: Some("throttled".to_string()),
+            deferred_count: 3,
+        };
+        store.record_backfill_sweep_outcome("gemini", "work", &throttled).await.unwrap();
+        assert_eq!(
+            store.get_backfill_sweep_state("gemini", "work").await.unwrap(),
+            throttled
+        );
+        assert_eq!(
+            store.get_backfill_cursor("gemini", "work").await.unwrap(),
+            cursor
+        );
+        let cleared = BackfillSweepState {
+            throttled_until: None,
+            last_outcome: Some("ok".to_string()),
+            deferred_count: 0,
+        };
+        store.record_backfill_sweep_outcome("gemini", "work", &cleared).await.unwrap();
+        assert_eq!(
+            store.get_backfill_sweep_state("gemini", "work").await.unwrap(),
+            cleared
+        );
+
+        store
+            .record_backfill_sweep_outcome("gemini", "fresh", &throttled)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_backfill_sweep_state("gemini", "fresh").await.unwrap(),
+            throttled
+        );
+        let fresh = store.get_backfill_cursor("gemini", "fresh").await.unwrap().unwrap();
+        assert_eq!(fresh.total_synced_conversations, 0);
+        assert_eq!(fresh.consecutive_failures, 0);
     }
 
     #[test]
