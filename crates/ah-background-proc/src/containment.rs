@@ -242,8 +242,13 @@ mod imp {
     /// containment is Agent Notification Channel M13; this path already reaches
     /// `setsid()` grandchildren because the walk follows parent links and
     /// re-checks `(pid, start_time)` before every signal.
+    ///
+    /// The guard signals the tree **below** its anchor, so the root itself —
+    /// the taken-over command — is signalled here, by the same identity
+    /// check: only while its pid still names the process that was adopted.
     pub(super) struct Inner {
         root_pid: u32,
+        root_start: u64,
         state: Mutex<State>,
     }
 
@@ -266,16 +271,30 @@ mod imp {
             pid,
             reason: "pid out of range".to_string(),
         })?;
-        let start = walk::start_time(signed).ok_or_else(|| ContainmentError::Attach {
-            pid,
-            reason: "process is not running".to_string(),
-        })?;
+        // SAFETY: plain syscall.
+        if signed == unsafe { libc::getpid() } {
+            return Err(ContainmentError::Attach {
+                pid,
+                reason: "the calling process is not a container root".to_string(),
+            });
+        }
+        // A zombie has exited: there is nothing left to own, as on macOS.
+        let start = match walk::probe(signed) {
+            walk::Probe::Live(stat) if !stat.zombie => stat.start,
+            _ => {
+                return Err(ContainmentError::Attach {
+                    pid,
+                    reason: "process is not running".to_string(),
+                });
+            }
+        };
         let guard = Guard::new(signed, start).ok_or_else(|| ContainmentError::Attach {
             pid,
             reason: "pid is not a legal container root".to_string(),
         })?;
         Ok(Inner {
             root_pid: pid,
+            root_start: start,
             state: Mutex::new(State {
                 guard,
                 walker: Walker::with_capacity(64),
@@ -291,6 +310,29 @@ mod imp {
 
         pub(super) fn root_pid(&self) -> u32 {
             self.root_pid
+        }
+
+        /// The adopted root's pid while it still names that process and has
+        /// not exited: gone, a zombie or a recycled pid is not it.
+        fn live_root(&self) -> Option<i32> {
+            let pid = i32::try_from(self.root_pid).ok()?;
+            match walk::probe(pid) {
+                walk::Probe::Live(stat) if !stat.zombie && stat.start == self.root_start => {
+                    Some(pid)
+                }
+                _ => None,
+            }
+        }
+
+        /// Signal the root, identity-checked immediately before the signal.
+        fn signal_root(&self, signal: libc::c_int) {
+            if let Some(pid) = self.live_root() {
+                // SAFETY: a pid > 1 that is not this process (attach refused
+                // both), checked to name the adopted process just before.
+                unsafe {
+                    libc::kill(pid, signal);
+                }
+            }
         }
 
         pub(super) fn members(&self) -> Vec<u32> {
@@ -309,6 +351,7 @@ mod imp {
 
         pub(super) fn freeze(&self) {
             self.with_state(|state| {
+                self.signal_root(libc::SIGSTOP);
                 state.walker.remember(&mut state.guard);
                 let _ = state.guard.signal_members(libc::SIGSTOP);
             });
@@ -323,22 +366,29 @@ mod imp {
 
         pub(super) fn terminate(&self, graceful: Duration, force: Duration) -> Vec<u32> {
             self.with_state(|state| {
+                // Root first, so it forks nothing past the walk; a stopped
+                // process keeps a SIGTERM pending, so the root (unlike a
+                // member, which `kill_tree` collects) is continued to act on
+                // it, and is SIGKILLed with the tree if it does not.
+                self.signal_root(libc::SIGSTOP);
                 state.walker.remember(&mut state.guard);
                 let _ = state.guard.signal_members(libc::SIGSTOP);
                 let _ = state.guard.signal_members(libc::SIGTERM);
+                self.signal_root(libc::SIGTERM);
+                self.signal_root(libc::SIGCONT);
                 sleep_until(graceful, || {
                     state.walker.remember(&mut state.guard);
-                    state.guard.survivors().is_empty()
+                    state.guard.survivors().is_empty() && self.live_root().is_none()
                 });
                 state.walker.kill_tree(&mut state.guard);
+                self.signal_root(libc::SIGKILL);
                 sleep_until(force, || {
                     state.walker.remember(&mut state.guard);
-                    state.guard.survivors().is_empty()
+                    state.guard.survivors().is_empty() && self.live_root().is_none()
                 });
-                state
-                    .guard
-                    .survivors()
+                self.live_root()
                     .into_iter()
+                    .chain(state.guard.survivors())
                     .filter_map(|pid| u32::try_from(pid).ok())
                     .collect()
             })
