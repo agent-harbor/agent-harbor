@@ -109,6 +109,16 @@ pub struct SchemaRoot {
     #[serde(default)]
     pub history: Option<ah_config_types::history::HistoryConfig>,
 
+    /// `[llm-proxy]`: the remote LLM API proxy agent launches route through
+    /// (`url`), the Agent Harbor server that vouches for it (`server`) and an
+    /// optional CA fingerprint pin (`ca-sha256`). See
+    /// `specs/Remote-LLM-Proxy.md` § "Client side" and `specs/Configuration.md`
+    /// §"`[llm-proxy]` Section". The section's own schema (not `anyOf
+    /// [section, null]`), so a misspelled key is reported by name.
+    #[serde(default, rename = "llm-proxy")]
+    #[schemars(with = "ah_config_types::llm_proxy::LlmProxyConfig")]
+    pub llm_proxy: Option<ah_config_types::llm_proxy::LlmProxyConfig>,
+
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.
     /// See `specs/Plugin-Framework.md`.

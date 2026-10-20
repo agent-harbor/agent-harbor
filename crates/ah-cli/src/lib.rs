@@ -63,6 +63,7 @@ pub mod line_endpoint;
 pub mod lint;
 /// M10: the live Anti-Halting Monitor of a recorded session.
 pub mod live_anti_halting;
+pub mod llm_proxy_client;
 pub mod login;
 pub mod login_acquisition;
 pub mod logout;
