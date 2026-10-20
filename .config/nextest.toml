@@ -1507,6 +1507,16 @@ filter = 'package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolati
 test-group = 'agentharborfs-shared-mount'
 
 [[profile.single.overrides]]
+# Milestone S1 (Agent-Safety-Prompts): the same budget as the default-profile
+# entry for `claude_safety_prompt_catalogue`. Without it the focused run — the
+# one an implementer and a reviewer actually use — would inherit this profile's
+# generic ten-minute ceiling, which a ~30-entry real-agent PTY matrix (measured
+# at 5-6 minutes warm on gpu-server-002) can cross on a cold or loaded host.
+filter = 'package(acp-client-runs-scenario) & binary(claude_safety_prompt_catalogue)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 15, grace-period = "20s" }
+
+[[profile.single.overrides]]
 filter = 'package(agentharborfs) & test(/case_1_interpose/)'
 test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
@@ -1794,6 +1804,22 @@ slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
 filter = 'package(acp-client-runs-scenario) & binary(agent_compaction)'
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# Milestone S1 (Agent-Safety-Prompts): `claude_safety_prompt_catalogue` drives
+# the REAL Claude Code TUI in a PTY once per catalogue entry — about 30 entries
+# — each a full launch of the scenario mock plus the agent inside an
+# `sbx-helper --static-mode` sandbox, one scripted turn, and (for the entries
+# that prompt) the answer and the wait for Claude Code to act on it. Measured
+# on gpu-server-002 on 2026-10-20: 6s for an entry with no prompt, 20s for one
+# that prompts, so the whole binary is 8-10 minutes. 120s x 15 = 30 minutes
+# leaves ~3x headroom over that while still printing a SLOW notice every two
+# minutes and killing a genuinely wedged agent. Serialized under
+# acp-spawn-heavy, like every other real-agent binary here, so the PTYs do not
+# starve each other's rendering.
+filter = 'package(acp-client-runs-scenario) & binary(claude_safety_prompt_catalogue)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 15, grace-period = "20s" }
 
 [[profile.default.overrides]]
 # Agent Notification Channel M4: `notification_hook_matrix` builds `ah` (a

@@ -52,6 +52,7 @@ dependencies = [
  "ah-rest-client",
  "ah-rest-server",
  "ah-running-agent",
+ "ah-safety-harness",
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-server",
