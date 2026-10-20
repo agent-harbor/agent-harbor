@@ -3012,12 +3012,15 @@ dependencies = [
 name = "ah-recorder"
 version = "0.6.14"
 dependencies = [
+ "ah-command-trace-proto",
+ "ah-command-trace-server",
  "ah-core",
  "ah-domain-types",
  "ah-ipc",
  "ah-passthrough-protocol",
  "ah-proc-contain",
  "ah-rest-api-contract",
+ "ah-safety-harness",
  "anyhow",
  "brotli 7.0.0",
  "byteorder",
