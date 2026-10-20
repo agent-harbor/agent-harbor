@@ -23,7 +23,10 @@
 //!   open (no whole-file scan) contains the same corruption as a query error;
 //! - a file that is not a database is rejected;
 //! - `PrivateSnapshot` validates a private copy and refuses a store whose
-//!   `cookies` is a view or a virtual table.
+//!   `cookies` is a view or a virtual table;
+//! - the bounded scan (`quick_check(<table>)`) verifies the named table and
+//!   leaves the rest of the file unread, refuses a corrupt page in that
+//!   table, and cannot be emptied by a view or virtual table under the name.
 //!
 //! No mocks: every test drives the real linked engine against real files in a
 //! temporary directory. Every fixture is invented (hosts under `.test`, no real
@@ -464,6 +467,243 @@ fn test_private_snapshot_refuses_virtual_table_masquerade() {
     log.record(format!("virtual table: {error}"));
     assert!(
         matches!(error, ForeignSqliteError::MissingTable { .. }),
+        "{error}"
+    );
+}
+
+/// Add a `bulk` table of `rows` invented rows beside `cookies`, the shape of a
+/// store whose reader needs only a small table of a large file (Cursor's
+/// `ItemTable` in a `state.vscdb` dominated by chat state).
+fn add_bulk_table(path: &Path, rows: usize) {
+    let conn = Connection::open(path).expect("open fixture to add bulk");
+    conn.execute_batch("CREATE TABLE bulk (key TEXT UNIQUE, value BLOB)")
+        .expect("create bulk table");
+    let mut insert = conn
+        .prepare("INSERT INTO bulk (key, value) VALUES (?1, ?2)")
+        .expect("prepare bulk insert");
+    for index in 0..rows {
+        insert
+            .execute(rusqlite::params![
+                format!("invented-bulk-{index:06}"),
+                "y".repeat(900)
+            ])
+            .expect("insert bulk row");
+    }
+}
+
+/// Overwrite the page header of the last leaf page of `table`.
+fn corrupt_one_leaf_page(path: &Path, table: &str) -> i64 {
+    let (page_size, leaf_page): (i64, i64) = {
+        let conn = Connection::open(path).expect("open fixture to find a leaf page");
+        let page_size = pragma_i64(&conn, "page_size");
+        let leaf_page = conn
+            .query_row(
+                "SELECT pageno FROM dbstat WHERE name = ?1 AND pagetype = 'leaf'
+                 ORDER BY pageno DESC LIMIT 1",
+                [table],
+                |row| row.get(0),
+            )
+            .expect("find a leaf page");
+        (page_size, leaf_page)
+    };
+    let mut bytes = std::fs::read(path).expect("read fixture");
+    let offset = usize::try_from((leaf_page - 1) * page_size).expect("offset fits usize");
+    // https://www.sqlite.org/fileformat.html#b_tree_pages
+    bytes[offset] = 0xEE;
+    std::fs::write(path, bytes).expect("write corrupted fixture");
+    leaf_page
+}
+
+/// The bounded scan (`IntegrityScan::QuickCheckTables`) verifies exactly the
+/// tables the reader queries. A corrupt page in another table is not read:
+/// the whole-file scan refuses the store (the control), the bounded scan
+/// opens it and the named table reads. A corrupt page in the named table is
+/// refused like the whole-file scan refuses it.
+#[test]
+fn test_bounded_quick_check_verifies_the_named_tables_only() {
+    let mut log = TestLog::new("test_bounded_quick_check_verifies_the_named_tables_only");
+    let dir = temp_dir();
+    let bounded = ForeignOpenOptions::new().checking_tables(&["cookies"]);
+
+    let other_corrupt = dir.path().join("other");
+    std::fs::create_dir(&other_corrupt).expect("dir");
+    let path = write_cookie_fixture(&other_corrupt, 400);
+    add_bulk_table(&path, 300);
+    let page = corrupt_one_leaf_page(&path, "bulk");
+    log.record(format!("corrupted bulk leaf page {page}"));
+    let whole = open_foreign_sqlite(&path, ForeignOpenOptions::new())
+        .expect_err("control: the whole-file scan refuses the corrupt bulk page");
+    assert!(
+        matches!(whole, ForeignSqliteError::IntegrityCheckFailed { .. }),
+        "{whole}"
+    );
+    // An empty list checks the whole file instead of nothing.
+    let empty = open_foreign_sqlite(&path, ForeignOpenOptions::new().checking_tables(&[]))
+        .expect_err("an empty table list must fall back to the whole-file scan");
+    assert!(
+        matches!(empty, ForeignSqliteError::IntegrityCheckFailed { .. }),
+        "{empty}"
+    );
+    let conn = open_foreign_sqlite(&path, bounded).expect("the bounded scan skips bulk");
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM cookies", [], |row| row
+            .get::<_, i64>(0))
+            .expect("read cookies"),
+        400
+    );
+    drop(conn);
+
+    let own_corrupt = dir.path().join("own");
+    std::fs::create_dir(&own_corrupt).expect("dir");
+    let path = write_cookie_fixture(&own_corrupt, 400);
+    add_bulk_table(&path, 300);
+    let page = corrupt_one_leaf_page(&path, "cookies");
+    log.record(format!("corrupted cookies leaf page {page}"));
+    let error = open_foreign_sqlite(&path, bounded)
+        .expect_err("the bounded scan must refuse a corrupt page in its table");
+    log.record(format!("bounded, own table corrupt: {error}"));
+    assert!(
+        matches!(error, ForeignSqliteError::IntegrityCheckFailed { .. }),
+        "{error}"
+    );
+}
+
+/// The bounded scan cannot be emptied by a view or virtual table posing under
+/// the checked name (a view's `quick_check` checks nothing), and it refuses a
+/// file that is not a database.
+#[test]
+fn test_bounded_quick_check_refuses_masquerade_and_non_database() {
+    let mut log = TestLog::new("test_bounded_quick_check_refuses_masquerade_and_non_database");
+    let dir = temp_dir();
+    let bounded = ForeignOpenOptions::new().checking_tables(&["cookies"]);
+
+    let view = dir.path().join("view.sqlite");
+    Connection::open(&view)
+        .and_then(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE bulk (host_key TEXT, name TEXT);
+                 CREATE VIEW cookies AS SELECT host_key, name FROM bulk;",
+            )
+        })
+        .expect("create a view named cookies");
+    let error = open_foreign_sqlite(&view, bounded).expect_err("a view must be refused");
+    log.record(format!("view: {error}"));
+    assert!(
+        matches!(error, ForeignSqliteError::MissingTable { .. }),
+        "{error}"
+    );
+
+    let virtual_table = dir.path().join("virtual.sqlite");
+    Connection::open(&virtual_table)
+        .and_then(|conn| conn.execute_batch("CREATE VIRTUAL TABLE cookies USING fts5(host_key)"))
+        .expect("create a virtual table named cookies");
+    let error =
+        open_foreign_sqlite(&virtual_table, bounded).expect_err("a virtual table must be refused");
+    log.record(format!("virtual table: {error}"));
+    assert!(
+        matches!(error, ForeignSqliteError::MissingTable { .. }),
+        "{error}"
+    );
+
+    let not_a_database = dir.path().join("not-a-database");
+    std::fs::write(&not_a_database, b"invented filler bytes ".repeat(300))
+        .expect("write non-database file");
+    let error = open_foreign_sqlite(&not_a_database, bounded).expect_err("must be refused");
+    log.record(format!("non-database: {error}"));
+    assert!(
+        matches!(error, ForeignSqliteError::IntegrityCheckFailed { .. }),
+        "{error}"
+    );
+}
+
+/// Read the SQLite varint at `bytes[at..]`; return its value and length.
+/// <https://www.sqlite.org/fileformat.html#varint>
+fn read_varint(bytes: &[u8], at: usize) -> (u64, usize) {
+    let mut value = 0u64;
+    for index in 0..9 {
+        let byte = bytes[at + index];
+        if index == 8 {
+            return ((value << 8) | u64::from(byte), 9);
+        }
+        value = (value << 7) | u64::from(byte & 0x7F);
+        if byte & 0x80 == 0 {
+            return (value, index + 1);
+        }
+    }
+    unreachable!("a varint is at most nine bytes")
+}
+
+/// Swap the rowids of the first two cells of page 1, the root (and here the
+/// only) page of the schema table. Every schema row still parses and the
+/// schema still loads, because loading reads the rows in any order; only an
+/// integrity check of the schema b-tree notices that its keys are out of
+/// order. <https://www.sqlite.org/fileformat.html#b_tree_pages>
+fn swap_first_two_schema_rowids(path: &Path) {
+    let mut bytes = std::fs::read(path).expect("read fixture");
+    // Page 1's b-tree header follows the 100-byte database header.
+    assert_eq!(
+        bytes[100], 0x0D,
+        "premise: the schema fits in one leaf page"
+    );
+    let cells = u16::from_be_bytes([bytes[103], bytes[104]]);
+    assert!(cells >= 2, "premise: the schema has at least two rows");
+    let rowid_at = |bytes: &[u8], cell: usize| -> usize {
+        let pointer = 108 + 2 * cell;
+        let offset = usize::from(u16::from_be_bytes([bytes[pointer], bytes[pointer + 1]]));
+        let (_, payload_len) = read_varint(bytes, offset);
+        offset + payload_len
+    };
+    let first = rowid_at(&bytes, 0);
+    let second = rowid_at(&bytes, 1);
+    let (first_rowid, first_len) = read_varint(&bytes, first);
+    let (second_rowid, second_len) = read_varint(&bytes, second);
+    assert!(
+        first_len == 1 && second_len == 1 && first_rowid < second_rowid,
+        "premise: small ascending rowids ({first_rowid}, {second_rowid})"
+    );
+    bytes.swap(first, second);
+    std::fs::write(path, bytes).expect("write corrupted fixture");
+}
+
+/// The bounded scan also checks the schema b-tree, which every statement on
+/// the connection parses. With the schema's keys out of order the store still
+/// opens and reads without a scan (the corruption is invisible to reading,
+/// the negative control) and the whole-file scan refuses it; the bounded scan
+/// refuses it too, although its corruption lies in no named table.
+#[test]
+fn test_bounded_quick_check_checks_the_schema_table() {
+    let mut log = TestLog::new("test_bounded_quick_check_checks_the_schema_table");
+    let dir = temp_dir();
+    let path = write_cookie_fixture(dir.path(), 50);
+    add_bulk_table(&path, 20);
+    swap_first_two_schema_rowids(&path);
+
+    let unscanned = open_foreign_sqlite(&path, ForeignOpenOptions::new().polling())
+        .expect("control: without a scan the corrupt schema opens");
+    assert_eq!(
+        unscanned
+            .query_row("SELECT count(*) FROM cookies", [], |row| row
+                .get::<_, i64>(0))
+            .expect("control: the named table reads"),
+        50
+    );
+    drop(unscanned);
+    let whole = open_foreign_sqlite(&path, ForeignOpenOptions::new())
+        .expect_err("control: the whole-file scan refuses the schema b-tree");
+    log.record(format!("whole-file: {whole}"));
+    assert!(
+        matches!(whole, ForeignSqliteError::IntegrityCheckFailed { .. }),
+        "{whole}"
+    );
+
+    let error = open_foreign_sqlite(
+        &path,
+        ForeignOpenOptions::new().checking_tables(&["cookies"]),
+    )
+    .expect_err("the bounded scan must check the schema b-tree");
+    log.record(format!("bounded: {error}"));
+    assert!(
+        matches!(error, ForeignSqliteError::IntegrityCheckFailed { .. }),
         "{error}"
     );
 }

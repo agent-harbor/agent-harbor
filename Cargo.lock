@@ -2166,6 +2166,7 @@ dependencies = [
 name = "ah-foreign-sqlite"
 version = "0.6.14"
 dependencies = [
+ "libc",
  "libsqlite3-sys",
  "rusqlite",
  "tempfile",
