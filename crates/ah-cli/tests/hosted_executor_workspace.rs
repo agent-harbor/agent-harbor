@@ -3079,3 +3079,84 @@ async fn a_hosted_branch_carries_its_parents_conversation() {
     cell.assert_server_disk_untouched(&[&workspace], "e2 first user turn");
     cell.finish().await;
 }
+
+/// Batch E2 (`specs/Hosted-Tenant-Isolation.md` §"Branches"): a branch whose
+/// child cannot be placed after its parent's executor forked the snapshot
+/// leaves no fork behind on the executor; a later branch still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_hosted_branch_whose_placement_fails_leaves_no_fork_behind() {
+    let cell = Cell::new("branch-rollback").await;
+    let a = &cell.a;
+    let workspace = shared_workspace_path("rollback");
+    let a_workspace = a.on_disk(&workspace);
+    put_file(
+        &a_workspace.join("state.txt"),
+        "e2-secret at the snapshot\n",
+    );
+    let (_task, parent) = cell.create_task(a, &workspace, json!({})).await;
+    let snapshot = cell
+        .post(
+            &format!("/api/v1/sessions/{parent}/fs-snapshots"),
+            Auth::Member(a),
+            json!({"label": "e2 snapshot"}),
+        )
+        .await;
+    assert_eq!(snapshot.status, StatusCode::CREATED, "{}", snapshot.text);
+    let snapshot_id = snapshot.body["id"].as_str().unwrap().to_string();
+    let forks = a_workspace.parent().unwrap().join(".ah-session-branches");
+
+    // The database refuses the child's placement after the fork.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.e2_refuse_placement() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'e2: the placement is refused'; END $$; \
+         CREATE TRIGGER e2_refuse_placement BEFORE INSERT ON public.hosted_executor_assignments \
+         FOR EACH ROW EXECUTE FUNCTION public.e2_refuse_placement();",
+    )
+    .execute(&cell.admin)
+    .await
+    .expect("install the refusing trigger");
+    let refused = cell
+        .post(
+            &format!("/api/v1/sessions/{parent}/branch"),
+            Auth::Member(a),
+            json!({"snapshotId": snapshot_id, "name": "e2-refused"}),
+        )
+        .await;
+    assert!(
+        refused.status.is_server_error(),
+        "the branch fails: {} {}",
+        refused.status,
+        refused.text
+    );
+    cell.wait_until("the refused branch's fork is discarded", || {
+        std::fs::read_dir(&forks).map(|entries| entries.count()).unwrap_or(0) == 0
+    })
+    .await;
+
+    sqlx::raw_sql(
+        "DROP TRIGGER e2_refuse_placement ON public.hosted_executor_assignments; \
+         DROP FUNCTION public.e2_refuse_placement();",
+    )
+    .execute(&cell.admin)
+    .await
+    .expect("remove the refusing trigger");
+    let branch = cell
+        .post(
+            &format!("/api/v1/sessions/{parent}/branch"),
+            Auth::Member(a),
+            json!({"snapshotId": snapshot_id, "name": "e2-placed"}),
+        )
+        .await;
+    assert_eq!(branch.status, StatusCode::CREATED, "{}", branch.text);
+    let child = branch.body["id"].as_str().unwrap().to_string();
+    assert!(
+        forks.join(&child).is_dir(),
+        "a placed branch keeps its fork"
+    );
+    assert_eq!(
+        std::fs::read_dir(&forks).unwrap().count(),
+        1,
+        "only the placed branch's fork exists"
+    );
+    cell.finish().await;
+}

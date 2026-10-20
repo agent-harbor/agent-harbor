@@ -4630,6 +4630,10 @@ async fn create_hosted_session_branch(
             },
         )
         .await?;
+    // Until the child's row exists the fork is the child's alone, and is
+    // discarded on the executor when the branch fails (or the request is
+    // dropped) before that.
+    let rollback = HostedForkRollback::new(tenant_ctx, &workspace, &child_session_id);
     let executor_branch = forked.branch.ok_or_else(|| {
         ServerError::Internal(format!(
             "executor {} forked snapshot '{}' without a branch",
@@ -4786,6 +4790,8 @@ async fn create_hosted_session_branch(
         },
     )
     .await?;
+    // The child's row exists: the fork is its workspace from here on.
+    rollback.keep();
     if let Err(err) = state
         .session_store
         .register_parent_session(&child_session_id, parent_session_id)
@@ -4868,6 +4874,89 @@ fn hosted_branch_replay(
     }
     Some((turns.join("\n\n"), warning))
 }
+
+/// The fork a hosted branch made on its parent's executor, discarded there
+/// when the branch fails before the child's session row exists
+/// (`specs/Hosted-Tenant-Isolation.md` §"Branches").
+///
+/// The discard runs on drop unless [`Self::keep`] was called, so every way out
+/// of the handler before the row is written is covered: an early return, and a
+/// request whose future is dropped (the client went away). It is an
+/// executor-side operation, so it runs as its own task: the AgentHarborFS
+/// branch registered for the fork, then the fork's directory
+/// (`WorkspaceOp::ForkDiscard`). A failure is logged, not returned: the
+/// caller is already reporting the error that made the branch fail.
+struct HostedForkRollback {
+    tenant: TenantContext,
+    workspace: crate::hosted_workspace::HostedWorkspace,
+    child_session_id: String,
+    armed: bool,
+}
+
+impl HostedForkRollback {
+    fn new(
+        tenant: &TenantContext,
+        workspace: &crate::hosted_workspace::HostedWorkspace,
+        child_session_id: &str,
+    ) -> Self {
+        Self {
+            tenant: tenant.clone(),
+            workspace: workspace.clone(),
+            child_session_id: child_session_id.to_string(),
+            armed: true,
+        }
+    }
+
+    /// The child's session row exists: its fork goes with the child.
+    fn keep(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HostedForkRollback {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let workspace = self.workspace.clone();
+        let child_session_id = self.child_session_id.clone();
+        let tenant = self.tenant.clone();
+        let discard = async move {
+            let result = workspace
+                .call_json::<serde_json::Value>(
+                    ah_executor_control_proto::WorkspaceOp::ForkDiscard {
+                        child_session_id: child_session_id.clone(),
+                    },
+                )
+                .await;
+            match result {
+                Ok(answer) => tracing::info!(
+                    child_session_id,
+                    executor_id = %workspace.executor_id(),
+                    org_id = %tenant.org_id().as_str(),
+                    discarded = %answer,
+                    "discarded the fork of a hosted branch that was not created"
+                ),
+                Err(err) => tracing::warn!(
+                    child_session_id,
+                    executor_id = %workspace.executor_id(),
+                    error = %err,
+                    "failed to discard the fork of a hosted branch that was not created"
+                ),
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(discard);
+            }
+            Err(_) => tracing::warn!(
+                child_session_id = %self.child_session_id,
+                "no runtime to discard the fork of a hosted branch that was not created"
+            ),
+        }
+    }
+}
+
 async fn create_session_branch_from_request(
     state: &AppState,
     tenant_ctx: &TenantContext,
