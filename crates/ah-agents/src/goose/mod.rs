@@ -859,6 +859,7 @@ mod tests {
     /// goose runs with, beside the store's other sessions, and runs `goose
     /// run --resume` without `--no-session`, which goose refuses with it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_resumed_launch_carries_the_seeded_session_and_persists_it() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -905,6 +906,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_prepare_launch_openai_noninteractive_flags_and_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -964,6 +966,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_api_key_preserves_operator_key_in_goose_environment() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -987,6 +990,7 @@ mod tests {
     /// those inherited host values could bypass an isolated `HOME` and mutate
     /// the developer's real `sessions.db`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_prepare_launch_isolates_every_state_root() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1040,6 +1044,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_prepare_launch_interactive_prompt_uses_tui_session_flags() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1062,6 +1067,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_prepare_launch_accepts_openai_host_and_base_path_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1100,6 +1106,7 @@ mod tests {
     /// --resume --session-id <id>`, the session forker's resume arguments)
     /// keeps the session store: goose refuses `--resume` with `--no-session`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_noninteractive_resume_omits_no_session() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1118,6 +1125,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_prepare_launch_rejects_noninteractive_without_prompt() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();

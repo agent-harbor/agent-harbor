@@ -1384,6 +1384,7 @@ mod tests {
     /// agy has no ACP mode, so an ACP launch must fail fast instead of falling
     /// through to the interactive TUI and blocking on /dev/tty.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agy_rejects_acp_launch() {
         let agent = AntiGravityAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1402,6 +1403,7 @@ mod tests {
     /// session workspace, point GEMINI_DIR at the projected home, and carry no
     /// invented AGY_* environment.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agy_prepare_launch_noninteractive() {
         let agent = AntiGravityAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();

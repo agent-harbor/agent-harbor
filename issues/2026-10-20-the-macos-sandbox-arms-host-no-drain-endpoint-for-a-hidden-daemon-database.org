@@ -1,0 +1,91 @@
+#+TITLE: The macOS sandbox arms host no drain endpoint, and `ah sandbox`'s hides the daemon database from what needs one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ 44687bd638 (read from the code; not measured on macOS)
+  :area: `crates/ah-cli/src/sandbox.rs` (macOS arm), `crates/ah-cli/src/agent/start.rs` (macOS Seatbelt arm), `crates/ah-macos-launcher/src/lib.rs` (`launch_in_sandbox`)
+  :END:
+
+* Observed
+
+  This issue first recorded two cases a sandboxed `ah agent monitor` had no route
+  for, once SDS1 hid the daemon database in every sandbox profile. One is settled
+  and the other was misread.
+
+** Settled: a sandboxed monitor following another session
+
+  `ah agent monitor --session <child>` inside a sandbox is now refused with its
+  reason (`specs/Agent-Notification-Channel.md` § "The command"): the sandbox hides
+  the database, the monitor endpoint serves only the launch's own session, and a
+  launched session publishes its progress to the launching agent's own queue. The
+  refusal replaces SQLite's =disk I/O error (2570)=. Covered by
+  =notification_drain_endpoint.rs=
+  =test_a_sandboxed_monitor_following_another_session_is_refused_with_its_reason=
+  (Linux) and the =monitor.rs= unit tests.
+
+** Misread: `ah agent start`'s macOS Seatbelt arm does not hide the database
+
+  The issue said the Seatbelt deny rules hide =daemon.sqlite= under
+  `ah agent start`'s macOS arm. They do not. That arm builds its profile with
+  =configure_macos_launcher= (=sandbox.rs=), which allows reading =/= and adds
+  no deny rule, and =start.rs= adds only write carve-outs. The SDS1 deny rules
+  (=host_agent_harbor_sensitive_paths=) are in `ah sandbox`'s macOS arm only. So
+  the own monitor there still reads its queue from the database. The gap is
+  what remains below.
+
+** What remains
+
+  Both macOS arms =exec= their workload in place:
+  =ah_macos_launcher::launch_in_sandbox= applies the Seatbelt profile to the
+  calling process and calls =execv=. No process outside the sandbox outlives the
+  launch, so neither arm can host a drain endpoint (the hook's, the Active Proxy
+  note's or the monitor's) or the supervisor channel's append-only endpoint. The
+  Linux arms host the workload as a child and serve them all.
+
+  - `ah sandbox`'s macOS arm hides the daemon database (SDS1) and hosts
+    nothing. A session it sandboxes on macOS has no route to its queue: the
+    own monitor refuses with "handed this monitor no monitor endpoint", the
+    hook and the note find the database denied.
+  - `ah agent start`'s Seatbelt arm hides nothing, so its agent keeps the
+    database route. That contradicts
+    =specs/Sensitive-Data-Sources.md= § "Session availability" ("All profiles
+    hide a sensitive-data path set … macOS (Seatbelt deny rules)") and
+    =specs/Sandboxing/Local-Sandboxing-on-macOS.md= § 5.2. Adding the deny rules
+    alone would take the database route away from its hook, note and monitor
+    with nothing to replace it.
+
+* Expected
+
+  The macOS arms host the workload as a child of a process that stays outside the
+  Seatbelt profile (for example by spawning it through a launcher that applies
+  the profile and then =exec=s, instead of applying it to `ah` itself). That
+  process binds the drain endpoints and the supervisor endpoint the Linux arms
+  bind, keeps their directory unwritable to the workload, and forwards the
+  workload's exit status and signals. `ah agent start`'s Seatbelt arm then gets
+  the SDS1 deny rules too.
+
+* Evidence
+
+  Read from the code at 44687bd638; nothing here was measured on macOS.
+
+  - =ah_macos_launcher::launch_in_sandbox= ends in =execv=; its doc says it
+    "does not return on success (the process is replaced via exec)". `ah sandbox`
+    calls it directly under approach 2 (the default) and as the fallback of
+    approach 1; =start.rs= calls it and then =unreachable!=.
+  - The SDS1 deny loop over =host_agent_harbor_sensitive_paths= is in
+    =SandboxRunArgs='s macOS arm (=sandbox.rs=); =configure_macos_launcher= and
+    `ah agent start`'s arm add no =deny_read=.
+  - The cross-session refusal is measured on Linux: the cell above fails on the
+    unfixed monitor with the hidden file's =disk I/O error= and passes with the
+    refusal.
+
+* Related
+
+  - =specs/Agent-Notification-Channel.md= § "Implementation gap" (this gap), § "The
+    drain endpoint" ("In both postures"), § "A sandboxed sub-session cannot be
+    handed a path, so it is handed a capability" (the same gap for the supervisor
+    endpoint)
+  - =specs/Sensitive-Data-Sources.md= § "Session availability: three conditions, all required"
+  - =milestones/2026-10-16-Sensitive-Data-Sources.milestones.org= (SDS1)

@@ -38,7 +38,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Arguments for the `ah spec` lifecycle command.
 #[derive(Args, Clone)]
@@ -396,6 +396,16 @@ pub struct SpecRefineArgs {
     /// accepted ones. A sub-tool: it runs the same way under every `--loop`.
     #[arg(long, conflicts_with = "apply_findings")]
     pub review_only: bool,
+
+    /// With `--review-only`: reuse the raw reviewer answers (and the
+    /// frame-challenge answer) already on disk for the round being recorded,
+    /// instead of dispatching the reviewers again. This resumes a round whose
+    /// reviews finished but whose triage or recording failed, so a parse
+    /// error after an hour of deep-think reviews does not cost that hour
+    /// twice. Only answers that pass the same substance and on-topic checks a
+    /// fresh answer must pass are reused; anything else is dispatched anew.
+    #[arg(long, requires = "review_only")]
+    pub reuse_reviews: bool,
 
     /// Apply-only: skip review/triage and apply ONLY the `:verdict: accept`
     /// findings from a primed-evaluation org document (as produced by
@@ -803,6 +813,7 @@ impl SpecConsolidateArgs {
             until_converged: false,
             rounds: Some(1),
             review_only: false,
+            reuse_reviews: false,
             apply_findings: None,
             auto_answer: None,
             domain: self.domain,
@@ -2209,31 +2220,58 @@ impl SpecRefineArgs {
             // operator picked for it.
             let lens_providers: Vec<provider_discovery::Provider> =
                 providers.iter().map(|reviewer| reviewer.provider.clone()).collect();
-            let frame_open_challenges = measure_frame_challenge(
-                bundle_name,
-                bundle_content,
-                &lens_providers,
-                query_config,
-                query,
-                &review_dir,
-            )
-            .await?;
+            let frame_open_challenges = match self
+                .reuse_reviews
+                .then(|| reusable_frame_challenge(bundle_name, &review_dir))
+                .flatten()
+            {
+                Some(count) => count,
+                None => {
+                    measure_frame_challenge(
+                        bundle_name,
+                        bundle_content,
+                        &lens_providers,
+                        query_config,
+                        query,
+                        &review_dir,
+                    )
+                    .await?
+                }
+            };
 
             let mut counter = 0usize;
             for reviewer in providers {
-                let review = match query_reviewer_with_retry(
-                    bundle_name,
-                    bundle_content,
-                    &topic,
-                    reviewer,
-                    query_config,
-                    query,
-                    &review_dir,
-                    self.domain,
-                    self.guidance.as_deref(),
-                )
-                .await?
-                {
+                let reused = if self.reuse_reviews {
+                    reusable_review(
+                        bundle_name,
+                        bundle_content,
+                        &topic,
+                        reviewer,
+                        &review_dir,
+                        self.domain,
+                        self.guidance.as_deref(),
+                    )
+                } else {
+                    None
+                };
+                let outcome = match reused {
+                    Some(review) => ReviewOutcome::Accepted(review),
+                    None => {
+                        query_reviewer_with_retry(
+                            bundle_name,
+                            bundle_content,
+                            &topic,
+                            reviewer,
+                            query_config,
+                            query,
+                            &review_dir,
+                            self.domain,
+                            self.guidance.as_deref(),
+                        )
+                        .await?
+                    }
+                };
+                let review = match outcome {
                     ReviewOutcome::Accepted(review) => review,
                     // A stub is not a clean review. Sent to triage it reads as
                     // "nothing to report" and becomes a vote for convergence.
@@ -2259,7 +2297,27 @@ impl SpecRefineArgs {
                 )
                 .await;
                 let triage = first_successful_result(&triage_results)?;
-                let triaged_findings = match parse_triaged_findings(&triage.content) {
+                // The triage answer is the only record of how a review became
+                // findings — or failed to. An unreadable triage with no artifact
+                // left the operator a one-line reason and nothing to read.
+                std::fs::write(
+                    review_dir.join(format!(
+                        "{bundle_name}--{}.triage.md",
+                        reviewer.artifact_slug
+                    )),
+                    &triage.content,
+                )?;
+                let parsed = if answer_echoes_prompt(&triage.content, &triage_prompt) {
+                    TriageOutcome::Unreadable {
+                        reason: "the triage answer is the triage prompt echoed back — the chat \
+                                 automation returned the question instead of the reply"
+                            .to_string(),
+                        findings: Vec::new(),
+                    }
+                } else {
+                    parse_triaged_findings(&triage.content)
+                };
+                let triaged_findings = match parsed {
                     TriageOutcome::Unreadable {
                         reason,
                         findings: salvaged,
@@ -3532,6 +3590,11 @@ where
     for provider in providers {
         let results = query(&frame_prompt, std::slice::from_ref(provider), query_config).await;
         if let Ok(result) = first_successful_result(&results) {
+            // A scraped piece of the lens's own prompt is no answer; ask the
+            // next provider rather than count it.
+            if answer_is_prompt_fragment(&result.content, &frame_prompt) {
+                continue;
+            }
             answer = Some(result.content.clone());
             break;
         }
@@ -3896,6 +3959,68 @@ fn render_review_prompt(
     prompt
 }
 
+/// The frame-challenge answer already on disk for this round, if `--reuse-reviews`
+/// can stand on it: the file the lens writes, read back through the same
+/// counter a fresh answer goes through.
+fn reusable_frame_challenge(
+    bundle_name: &str,
+    review_dir: &Path,
+) -> Option<MeasuredFrameChallenges> {
+    let path = review_dir.join(format!("{bundle_name}--frame-challenge.txt"));
+    let content = std::fs::read_to_string(&path).ok()?;
+    info!(
+        bundle = %bundle_name,
+        path = %path.display(),
+        "reusing the frame-challenge answer already on disk for this round"
+    );
+    Some(MeasuredFrameChallenges(frame_challenge_open_count(
+        &content,
+    )))
+}
+
+/// The raw review already on disk for this round and reviewer, if
+/// `--reuse-reviews` can stand on it.
+///
+/// Reuse is held to exactly the checks a fresh answer must pass — substance and
+/// on-topic — so a stub or an off-topic answer left behind by a failed round is
+/// dispatched anew rather than recorded. Only the first attempt's file is
+/// considered: a `.attempt-2` file means the first was rejected.
+fn reusable_review(
+    bundle_name: &str,
+    bundle_content: &str,
+    bundle_topic: &BundleTopic,
+    reviewer: &ResolvedReviewer,
+    review_dir: &Path,
+    domain: RefinementDomain,
+    guidance: Option<&str>,
+) -> Option<AcceptedReview> {
+    let path = review_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug));
+    let content = std::fs::read_to_string(&path).ok()?;
+    let review_prompt = render_review_prompt(bundle_content, reviewer, domain, guidance);
+    if let Some(reason) = review_substance_shortfall(&content, &review_prompt) {
+        warn!(
+            reviewer = %reviewer.distinct_perspective_key,
+            path = %path.display(),
+            "not reusing the review on disk: {reason}"
+        );
+        return None;
+    }
+    if !review_is_on_topic(&content, bundle_topic) {
+        warn!(
+            reviewer = %reviewer.distinct_perspective_key,
+            path = %path.display(),
+            "not reusing the review on disk: it reviews a different subsystem"
+        );
+        return None;
+    }
+    info!(
+        reviewer = %reviewer.distinct_perspective_key,
+        path = %path.display(),
+        "reusing the review already on disk for this round"
+    );
+    Some(AcceptedReview { content })
+}
+
 async fn query_reviewer_with_retry<F, Fut>(
     bundle_name: &str,
     bundle_content: &str,
@@ -3985,15 +4110,38 @@ fn review_substance_shortfall(review: &str, prompt: &str) -> Option<String> {
              with its mandatory sections needs — most likely a truncated or mis-extracted answer"
         ));
     }
+    answer_echoes_prompt(review, prompt).then(|| {
+        "the answer begins with the review prompt itself — the chat automation returned \
+         the question instead of the reply"
+            .to_string()
+    })
+}
+
+/// Whether `answer` is `prompt` scraped back as the reply.
+///
+/// The probe is taken from the ANSWER and looked up in the prompt, not the
+/// other way round: a scraped echo does not start where the prompt starts.
+/// Seen live, the chat automation returned the user turn with the prompt's
+/// `# External Design Review` heading dropped by rendering, so an answer
+/// compared against the prompt's own first characters passed as a review and
+/// its triage certified a reviewer that had said nothing. The same scrape has
+/// returned the TRIAGE prompt as the triage answer, whose embedded format
+/// template then parsed as one placeholder finding.
+/// Whether `answer` is a scraped FRAGMENT of `prompt` too short for the echo
+/// probe — the frame-challenge lens has come back as just its prompt's heading,
+/// `Frame Challenge` — or a longer echo [`answer_echoes_prompt`] recognises.
+fn answer_is_prompt_fragment(answer: &str, prompt: &str) -> bool {
     let squeeze = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let probe: String = squeeze(prompt).chars().take(PROMPT_ECHO_PROBE_CHARS).collect();
-    (probe.chars().count() == PROMPT_ECHO_PROBE_CHARS && squeeze(review).starts_with(&probe)).then(
-        || {
-            "the answer begins with the review prompt itself — the chat automation returned \
-             the question instead of the reply"
-                .to_string()
-        },
-    )
+    let answer_squeezed = squeeze(answer);
+    let prompt_squeezed = squeeze(prompt);
+    (!answer_squeezed.is_empty() && prompt_squeezed.contains(&answer_squeezed))
+        || answer_echoes_prompt(answer, prompt)
+}
+
+fn answer_echoes_prompt(answer: &str, prompt: &str) -> bool {
+    let squeeze = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+    let probe: String = squeeze(answer).chars().take(PROMPT_ECHO_PROBE_CHARS).collect();
+    probe.chars().count() == PROMPT_ECHO_PROBE_CHARS && squeeze(prompt).contains(&probe)
 }
 
 /// What one reviewer dispatch produced.
@@ -4143,7 +4291,6 @@ enum TriageOutcome {
 }
 
 impl TriageOutcome {
-    #[cfg(test)]
     fn findings(&self) -> &[TriagedFinding] {
         match self {
             Self::Read(findings) => findings,
@@ -4151,9 +4298,27 @@ impl TriageOutcome {
         }
     }
 
-    #[cfg(test)]
     fn is_unreadable(&self) -> bool {
         matches!(self, Self::Unreadable { .. })
+    }
+}
+
+impl TriagedFinding {
+    /// Whether this is the triage prompt's format template rather than a
+    /// finding: an angle-bracket placeholder where a value belongs, or the
+    /// severity alternatives `critical|high|medium|low` where one severity
+    /// belongs. Only the severity is held to the `|` test: a real summary may
+    /// quote a table cell or a type union.
+    fn is_template_placeholder(&self) -> bool {
+        let angle = |value: &str| {
+            let value = value.trim();
+            value.starts_with('<') && value.ends_with('>')
+        };
+        angle(&self.location)
+            || angle(&self.section)
+            || angle(&self.summary)
+            || angle(&self.severity)
+            || self.severity.contains('|')
     }
 }
 
@@ -4237,6 +4402,58 @@ fn enforce_round_eligibility(
 /// at all is a reviewer nobody can count, and it is reported as such rather than
 /// returned as an empty finding list.
 fn parse_triaged_findings(content: &str) -> TriageOutcome {
+    let outcome = parse_triaged_findings_as_lines(content);
+    if !outcome.is_unreadable() {
+        return outcome;
+    }
+    // The chat transports that carry a triage answer through a browser hand
+    // back the rendered text, and rendering a markdown list drops the `- `
+    // bullets and the line breaks: `- STATUS: ACCEPT\n  SEVERITY: high\n
+    // LOCATION: A.md …` arrives as `STATUS: ACCEPTSEVERITY: highLOCATION: A.md…`
+    // on ONE line. The line parser then sees a single `STATUS: ACCEPT` block
+    // with no fields and reports every reviewer unreadable, which is a whole
+    // round of deep-think reviews thrown away over a formatting accident.
+    // Reflowing the known field keys back onto their own lines recovers the
+    // answer exactly; a well-formed answer is never reflowed, so this cannot
+    // change what a legible triage says.
+    let reflowed = reflow_collapsed_triage(content);
+    if reflowed == content {
+        return outcome;
+    }
+    let retried = parse_triaged_findings_as_lines(&reflowed);
+    if retried.is_unreadable() && retried.findings().len() <= outcome.findings().len() {
+        return outcome;
+    }
+    retried
+}
+
+/// The field keys a triage block carries, in the order the prompt asks for
+/// them. `STATUS` is handled separately because it also opens a block.
+const TRIAGE_BLOCK_FIELDS: [&str; 5] =
+    ["SEVERITY", "LOCATION", "SECTION", "SUMMARY", "INSTRUCTION"];
+
+/// Put every triage field key at the start of its own line.
+///
+/// Keys are matched as `KEY: ` anywhere in the text — a collapsed answer has no
+/// whitespace between a value and the next key, so a word-boundary test would
+/// miss exactly the case this exists for. A value that itself contains an
+/// upper-case key followed by a colon is split wrongly, which is the same
+/// outcome the line parser already had for that value.
+fn reflow_collapsed_triage(content: &str) -> String {
+    let mut text = content.replace("- STATUS: ", "STATUS: ");
+    text = text.replace("STATUS: ", "\n- STATUS: ");
+    for key in TRIAGE_BLOCK_FIELDS {
+        let marker = format!("{key}: ");
+        text = text.replace(&marker, &format!("\n  {marker}"));
+    }
+    // Each replacement may have produced a line that is only indentation;
+    // `lines()` + `trim()` in the field extractor ignores those, but the block
+    // splitter keys on `\n- STATUS: ` and a leading newline would leave an
+    // empty first block. Trim it; empty blocks are skipped anyway.
+    text.trim_start_matches('\n').to_string()
+}
+
+fn parse_triaged_findings_as_lines(content: &str) -> TriageOutcome {
     let mut findings = Vec::new();
     let normalized = if content.contains("\n- STATUS: ") {
         content.to_string()
@@ -4274,13 +4491,20 @@ fn parse_triaged_findings(content: &str) -> TriageOutcome {
         // either. Reporting it unreadable keeps it out of both counts; the old
         // hard error aborted the whole campaign over one malformed block.
         let parsed = (|| {
-            Ok::<_, anyhow::Error>(TriagedFinding {
+            let finding = TriagedFinding {
                 location: extract_triage_field(&block, "LOCATION")?,
                 section: extract_triage_field(&block, "SECTION")?,
                 summary: extract_triage_field(&block, "SUMMARY")?,
                 instruction: extract_triage_field(&block, "INSTRUCTION")?,
                 severity,
-            })
+            };
+            // The prompt's own format template, echoed back, parses as a
+            // finding located at `<document path>` with severity
+            // `critical|high|medium|low`. That is nobody's verdict.
+            if finding.is_template_placeholder() {
+                anyhow::bail!("the block is the prompt's own format template, not a finding");
+            }
+            Ok::<_, anyhow::Error>(finding)
         })();
         match parsed {
             Ok(finding) => findings.push(finding),
@@ -8281,6 +8505,40 @@ write-off transition.\n";
         );
     }
 
+    /// An echo that does not begin where the prompt begins is still an echo.
+    ///
+    /// Seen live: the scraped user turn lost the prompt's `# External Design
+    /// Review` heading, so it started at "You are a rigorous…" and the old
+    /// prefix comparison against the prompt's own first characters let it
+    /// through; its triage then said NO_FINDINGS and the round counted a
+    /// reviewer that had said nothing as clean.
+    ///
+    /// DISCRIMINATING: with the probe taken from the prompt instead of the
+    /// answer, the first assertion fails.
+    #[test]
+    fn an_echo_missing_the_prompt_heading_is_still_refused() {
+        let prompt = render_review_prompt(
+            "# Architecture\n\n## Reliability\n\nKeep the first release simple.\n",
+            &test_reviewers(&["mock:architecture"])[0],
+            RefinementDomain::Spec,
+            None,
+        );
+        // Everything after the first heading line, whitespace collapsed the way
+        // a rendered chat turn comes back, and truncated.
+        let body = prompt.split_once('\n').map(|(_, rest)| rest).unwrap_or(&prompt);
+        let echoed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let echoed: String = echoed.chars().take(2_000).collect();
+        assert!(
+            review_substance_shortfall(&echoed, &prompt).is_some(),
+            "a headless echo of the prompt is not a review"
+        );
+        // CONTROL: a review that merely names the same subsystem is not an echo.
+        assert!(
+            review_substance_shortfall(&padded_review("SEVERITY: LOW\nArchitecture.md\n"), &prompt)
+                .is_none()
+        );
+    }
+
     /// Round N+1 must not erase round N. The raw reviews and the findings
     /// document are the campaign's only record of what was rejected and why, and
     /// the next round's judge needs them to tell a repeat from a new finding.
@@ -8336,6 +8594,50 @@ write-off transition.\n";
             std::fs::read_to_string(findings.join("full-spec.round-2.findings.org")).unwrap();
         assert!(first.contains("Define retry budgets"), "{hint}");
         assert!(!second.contains("Define retry budgets"), "{hint}");
+    }
+
+    /// A frame-challenge answer that is only a piece of the lens's own prompt
+    /// (seen live: `Frame Challenge`, the prompt's heading) is not an answer;
+    /// the lens moves on to the next provider.
+    #[tokio::test]
+    async fn a_frame_challenge_answer_that_is_its_own_prompt_heading_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers: Vec<provider_discovery::Provider> =
+            test_reviewers(&["mock:security", "mock:sre"])
+                .into_iter()
+                .map(|reviewer| reviewer.provider)
+                .collect();
+        let calls = Arc::new(Mutex::new(0usize));
+        let record = Arc::clone(&calls);
+        let query = move |_prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let mut calls = record.lock().unwrap();
+            *calls += 1;
+            let content = if *calls == 1 {
+                "Frame Challenge".to_string()
+            } else {
+                FRAME_CHALLENGE_CLEAN.to_string()
+            };
+            let result = mock_result(content);
+            async move { vec![result] }
+        };
+        let measured = measure_frame_challenge(
+            "demo",
+            "bundle body",
+            &providers,
+            &test_query_config(),
+            &query,
+            tmp.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            2,
+            "the fragment is skipped, the next provider asked"
+        );
+        assert_eq!(measured.0, 0);
     }
 
     /// The frame-challenge lens asks its providers one at a time and stops at
@@ -8883,6 +9185,7 @@ write-off transition.\n";
             until_converged: true,
             rounds: None,
             review_only: false,
+            reuse_reviews: false,
             apply_findings: None,
             auto_answer: None,
             domain: RefinementDomain::Spec,
@@ -9760,6 +10063,206 @@ write-off transition.\n";
         // unreadable, not a clean review.
         let truncated = "- STATUS: ACCEPT\n  SEVERITY: high\n  LOCATION: A.md\n";
         assert!(parse_triaged_findings(truncated).is_unreadable());
+    }
+
+    /// A triage answer whose line breaks and bullets were stripped by a browser
+    /// transport still parses — field by field, exactly as the well-formed
+    /// answer would have.
+    ///
+    /// Seen live: ChatGPT's chat automation returns the RENDERED answer text,
+    /// and rendering the markdown list the prompt asks for drops every `- `
+    /// bullet and every newline. Both reviewers of a deep-think round then came
+    /// back "unreadable: triage output missing LOCATION field", and the round
+    /// was thrown away with its hour of reviews.
+    ///
+    /// DISCRIMINATING: with the reflow fallback removed, every assertion on the
+    /// collapsed inputs fails with an unreadable outcome.
+    #[test]
+    fn a_newline_collapsed_triage_answer_still_parses() {
+        // No whitespace at all between a value and the next key, bullets gone.
+        let glued = "STATUS: ACCEPTSEVERITY: highLOCATION: spec/A.mdSECTION: §6 Leases\
+                     SUMMARY: Define retry budgets.INSTRUCTION: Specify bounded retries.\
+                     STATUS: ALREADY_PRESENTSEVERITY: lowLOCATION: spec/A.mdSECTION: §1\
+                     SUMMARY: Covered.INSTRUCTION: None.";
+        let outcome = parse_triaged_findings(glued);
+        assert!(
+            !outcome.is_unreadable(),
+            "collapsed answer is legible: {outcome:?}"
+        );
+        assert_eq!(outcome.findings().len(), 1, "{outcome:?}");
+        let finding = &outcome.findings()[0];
+        assert_eq!(finding.location, "spec/A.md");
+        assert_eq!(finding.section, "§6 Leases");
+        assert_eq!(finding.summary, "Define retry budgets.");
+        assert_eq!(finding.instruction, "Specify bounded retries.");
+        assert_eq!(finding.severity, "high");
+
+        // Soft breaks rendered as spaces, bullets kept.
+        let spaced = "- STATUS: ACCEPT  SEVERITY: medium  LOCATION: spec/B.md  \
+                      SECTION: NEW SECTION  SUMMARY: Add a budget.  INSTRUCTION: Add it.  \
+                      - STATUS: NO_FINDINGS";
+        let outcome = parse_triaged_findings(spaced);
+        assert!(!outcome.is_unreadable(), "{outcome:?}");
+        assert_eq!(outcome.findings().len(), 1, "{outcome:?}");
+        assert_eq!(outcome.findings()[0].location, "spec/B.md");
+        assert_eq!(outcome.findings()[0].summary, "Add a budget.");
+
+        // A collapsed clean verdict is READ and CLEAN.
+        assert_eq!(
+            parse_triaged_findings("STATUS: NO_FINDINGS"),
+            TriageOutcome::Read(Vec::new())
+        );
+
+        // CONTROL: the reflow cannot invent fields. A genuinely truncated block
+        // is still unreadable after it.
+        let truncated = "STATUS: ACCEPTSEVERITY: highLOCATION: spec/A.md";
+        assert!(parse_triaged_findings(truncated).is_unreadable());
+    }
+
+    /// The triage prompt echoed back carries its own format template, and a
+    /// parser that reads the template as a finding records a reviewer that
+    /// said nothing as having raised `<one-line summary>` at `<document path>`.
+    ///
+    /// Seen live in a round-3 review-only run. DISCRIMINATING: without the
+    /// placeholder check the first assertion fails with one "finding".
+    #[test]
+    fn an_echoed_triage_template_is_not_a_finding() {
+        let echoed = "Un-primed TriageJudge each finding against the current subsystem bundle \
+                      without assuming it is already covered.Return one item per finding in \
+                      this exact format:- STATUS: ACCEPT|ALREADY_PRESENT  SEVERITY: \
+                      critical|high|medium|low  LOCATION: <document path>  SECTION: <section \
+                      heading or NEW SECTION>  SUMMARY: <one-line summary>  INSTRUCTION: \
+                      <design-as-planned update instruction>SEVERITY carries the review's \
+                      severity for that finding, lower-cased(one of critical, high, medium, \
+                      low).If NO finding survives triage, say so explicitly by returning \
+                      exactly:- STATUS: NO_FINDINGSDo not answer with prose that names no \
+                      STATUS.";
+        let outcome = parse_triaged_findings(echoed);
+        assert!(
+            outcome.findings().is_empty(),
+            "the template's placeholders are not a finding: {outcome:?}"
+        );
+        assert!(
+            outcome.is_unreadable(),
+            "an echoed template certifies nothing: {outcome:?}"
+        );
+
+        // And the dispatch-level probe catches it before parsing at all.
+        let prompt = render_unprimed_triage_prompt("# Architecture\n", "SEVERITY: HIGH\n");
+        let collapsed: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let collapsed: String = collapsed.chars().skip(2).take(3_000).collect();
+        assert!(answer_echoes_prompt(&collapsed, &prompt));
+        assert!(!answer_echoes_prompt(
+            "- STATUS: ACCEPT\n  SEVERITY: high\n  LOCATION: A.md\n  SECTION: S\n  \
+             SUMMARY: s\n  INSTRUCTION: i\n",
+            &prompt
+        ));
+    }
+
+    /// `--reuse-reviews` resumes a round from the raw answers already on disk:
+    /// the reviewers and the frame-challenge lens are NOT dispatched again, the
+    /// triage runs over the stored reviews, its raw answer is kept beside them,
+    /// and the round is recorded.
+    ///
+    /// DISCRIMINATING: without reuse, the query double panics on the first
+    /// review prompt.
+    #[tokio::test]
+    async fn reuse_reviews_resumes_a_round_from_the_reviews_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.review_only = true;
+        args.reuse_reviews = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // The failed round left its answers behind.
+        let round_dir = round_artifact_dir(&ledger_root, "full-spec", 1);
+        std::fs::create_dir_all(&round_dir).unwrap();
+        std::fs::write(
+            round_dir.join("full-spec--mock-security.md"),
+            padded_review(
+                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\n\
+                 Problem: Architecture.md omits bounded retries.\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            round_dir.join("full-spec--mock-sre.md"),
+            padded_review(
+                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: none.\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            round_dir.join("full-spec--frame-challenge.txt"),
+            FRAME_CHALLENGE_CLEAN,
+        )
+        .unwrap();
+
+        let query =
+            |prompt: &str, _providers: &[provider_discovery::Provider], _config: &QueryConfig| {
+                let prompt = prompt.to_string();
+                async move {
+                    if prompt.starts_with("# Frame Challenge")
+                        || prompt.contains("# External Design Review")
+                    {
+                        panic!("--reuse-reviews must not dispatch the reviewers or the lens again");
+                    }
+                    // The triage comes back the way a browser transport delivers
+                    // it: one line, no bullets.
+                    let response = if prompt.contains("SEVERITY: HIGH") {
+                        "STATUS: ACCEPTSEVERITY: highLOCATION: Architecture.md\
+                         SECTION: ReliabilitySUMMARY: Define retry budgets.\
+                         INSTRUCTION: Specify bounded retries."
+                            .to_string()
+                    } else {
+                        "STATUS: NO_FINDINGS".to_string()
+                    };
+                    vec![mock_result(response)]
+                }
+            };
+
+        args.run_review_only_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &query,
+        )
+        .await
+        .unwrap();
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger.subsystems.iter().find(|s| s.bundle_name == "full-spec").unwrap();
+        let round = subsystem.rounds.last().unwrap();
+        assert_eq!(
+            round.new_must_fix_count, 1,
+            "the stored review's finding is recorded"
+        );
+        assert_eq!(
+            round.reviewers,
+            vec!["mock:security".to_string(), "mock:sre".to_string()],
+            "both stored reviews were READ"
+        );
+        for file in [
+            "full-spec--mock-security.triage.md",
+            "full-spec--mock-sre.triage.md",
+        ] {
+            assert!(
+                round_dir.join(file).is_file(),
+                "the raw triage answer {file} is kept"
+            );
+        }
+        let findings = std::fs::read_to_string(
+            ledger_root.join("findings").join("full-spec.round-1.findings.org"),
+        )
+        .unwrap();
+        assert!(findings.contains("Define retry budgets."), "{findings}");
     }
 
     /// An unreadable frame-challenge answer is ONE open challenge, not zero.

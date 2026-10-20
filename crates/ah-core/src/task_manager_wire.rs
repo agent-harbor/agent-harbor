@@ -1041,6 +1041,19 @@ fn is_shared_sticky_directory(metadata: &std::fs::Metadata) -> bool {
 /// revalidated. Invalid names, an overlong fallback, or an unsafe selected base
 /// fail closed at bind/connect rather than being followed.
 pub fn portable_socket_path(file_name: &str) -> std::path::PathBuf {
+    portable_socket_path_in(&configured_socket_dir(), file_name)
+}
+
+/// [`portable_socket_path`] under an explicit preferred base directory instead
+/// of the one the process environment configures (`AH_SOCKET_DIR`, the
+/// platform runtime directory).
+///
+/// A component that owns its IPC endpoints -- the REST server's task executor,
+/// for one -- takes its base this way so that what it binds does not depend on
+/// process-wide environment another component (or a concurrently running test)
+/// may change. The base receives exactly the validation, relocation and
+/// fail-closed treatment [`portable_socket_path`] gives the configured one.
+pub fn portable_socket_path_in(base_dir: &std::path::Path, file_name: &str) -> std::path::PathBuf {
     #[cfg(unix)]
     if let Err(error) = validate_socket_path_component(file_name, "socket file name") {
         tracing::warn!(%error, "Refusing invalid portable socket file name");
@@ -1048,7 +1061,7 @@ pub fn portable_socket_path(file_name: &str) -> std::path::PathBuf {
     }
 
     let relative_path = std::path::Path::new(file_name);
-    portable_socket_base_dir(relative_path).join(relative_path)
+    portable_socket_base_dir(base_dir, relative_path).join(relative_path)
 }
 
 // `relative_path` is consumed only by the `#[cfg(unix)]` arm below, which
@@ -1057,8 +1070,11 @@ pub fn portable_socket_path(file_name: &str) -> std::path::PathBuf {
 // warning only where the parameter is genuinely dead. `prek` runs clippy with
 // `-D warnings`, so an unused parameter fails the lint gate on Windows.
 #[cfg_attr(not(unix), allow(unused_variables))]
-fn portable_socket_base_dir(relative_path: &std::path::Path) -> std::path::PathBuf {
-    let configured_base = configured_socket_dir();
+fn portable_socket_base_dir(
+    configured_base: &std::path::Path,
+    relative_path: &std::path::Path,
+) -> std::path::PathBuf {
+    let configured_base = configured_base.to_path_buf();
 
     #[cfg(unix)]
     {

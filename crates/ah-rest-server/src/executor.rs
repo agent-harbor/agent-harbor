@@ -175,15 +175,30 @@ fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     std::env::temp_dir().join(format!("ah-rest-{}-{suffix}", std::process::id()))
 }
 
-fn rest_session_socket_path(session_id: &str) -> PathBuf {
+/// The follower socket a REST-launched session's recorder listens on, under
+/// `socket_dir` when the executor was given one ([`TaskExecutor::with_socket_dir`])
+/// and under the process-configured socket directory otherwise.
+fn rest_session_socket_path(socket_dir: Option<&Path>, session_id: &str) -> PathBuf {
     let short = session_id.chars().take(20).collect::<String>();
     #[cfg(unix)]
     {
-        portable_socket_path(&format!("sess-{short}.sock"))
+        executor_socket_path(socket_dir, &format!("sess-{short}.sock"))
     }
     #[cfg(windows)]
     {
+        // A named pipe has no directory to place it under.
+        let _ = socket_dir;
         std::path::PathBuf::from(format!(r"\\.\pipe\agent-harbor-session-{short}"))
+    }
+}
+
+/// A portable IPC socket path for `file_name`: under `socket_dir` when the
+/// executor was given one, under the process-configured socket directory
+/// (`AH_SOCKET_DIR`, the platform runtime directory) otherwise.
+fn executor_socket_path(socket_dir: Option<&Path>, file_name: &str) -> PathBuf {
+    match socket_dir {
+        Some(dir) => ah_core::task_manager_wire::portable_socket_path_in(dir, file_name),
+        None => portable_socket_path(file_name),
     }
 }
 
@@ -1874,6 +1889,12 @@ pub struct TaskExecutor {
     accept_loop_running: Arc<Mutex<bool>>,
     task_socket_hub: Arc<crate::task_socket::TaskSocketHub>,
     task_manager_socket_path: PathBuf,
+    /// The directory the executor allocates its own IPC endpoints under (the
+    /// task-manager socket, each session's follower socket, the command-trace
+    /// sockets), when it was given one ([`Self::with_socket_dir`]). `None`: the
+    /// process-configured socket directory (`AH_SOCKET_DIR`, the platform
+    /// runtime directory), read when each endpoint is allocated.
+    socket_dir: Option<PathBuf>,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// What [`Self::attach_recorder_control`] registered per session, so a
     /// live registration is only replaced by its own owner and
@@ -2105,17 +2126,12 @@ impl TaskExecutor {
         };
 
         let agent_executor = Arc::new(AgentExecutor::new(config));
-        // Keep UDS path short to satisfy SUN_LEN (104 on macOS).
-        let short_uuid = uuid::Uuid::new_v4().as_simple().to_string();
-        let short_uuid = &short_uuid[..8];
-        let task_manager_socket_path =
-            portable_socket_path(&format!("tm-{}-{}.sock", std::process::id(), short_uuid));
+        let task_manager_socket_path = Self::task_manager_socket_path_under(None);
 
         // Debug: trace socket path creation to diagnose potential executor reuse issues
         debug!(
             socket_path = %task_manager_socket_path.display(),
             process_id = std::process::id(),
-            uuid_prefix = short_uuid,
             "TaskExecutor::with_options: created new task manager socket path"
         );
 
@@ -2150,6 +2166,7 @@ impl TaskExecutor {
             accept_loop_running: Arc::new(Mutex::new(false)),
             task_socket_hub: Arc::new(crate::task_socket::TaskSocketHub::new()),
             task_manager_socket_path,
+            socket_dir: None,
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             recorder_control_attachments: Arc::new(Mutex::new(HashMap::new())),
             enable_command_tracing,
@@ -2174,6 +2191,49 @@ impl TaskExecutor {
             session_database_path: None,
             #[cfg(test)]
             completion_sweep_test_probe: None,
+        }
+    }
+
+    /// A fresh task-manager socket path under `socket_dir` (or the
+    /// process-configured socket directory). Kept short to satisfy SUN_LEN
+    /// (104 on macOS).
+    fn task_manager_socket_path_under(socket_dir: Option<&Path>) -> PathBuf {
+        let short_uuid = uuid::Uuid::new_v4().as_simple().to_string();
+        let short_uuid = &short_uuid[..8];
+        executor_socket_path(
+            socket_dir,
+            &format!("tm-{}-{}.sock", std::process::id(), short_uuid),
+        )
+    }
+
+    /// Allocate this executor's IPC endpoints under `socket_dir` instead of
+    /// the process-configured socket directory (`AH_SOCKET_DIR`, the platform
+    /// runtime directory).
+    ///
+    /// The executor otherwise reads that process-wide setting whenever it
+    /// allocates an endpoint, so what it binds can change under it when
+    /// anything else in the process changes the environment. Call this before
+    /// the task-manager listener is started; the listener's path is chosen
+    /// again here.
+    pub fn with_socket_dir(mut self, socket_dir: impl Into<PathBuf>) -> Self {
+        let socket_dir = socket_dir.into();
+        self.task_manager_socket_path = Self::task_manager_socket_path_under(Some(&socket_dir));
+        self.socket_dir = Some(socket_dir);
+        self
+    }
+
+    /// The directory this executor allocates IPC endpoints directly under:
+    /// the one it was given ([`Self::with_socket_dir`]), created if missing, or
+    /// the process-configured socket directory.
+    fn socket_dir(&self) -> PathBuf {
+        match &self.socket_dir {
+            Some(dir) => {
+                if let Err(error) = std::fs::create_dir_all(dir) {
+                    warn!(socket_dir = %dir.display(), %error, "could not create the executor socket directory");
+                }
+                dir.clone()
+            }
+            None => socket_dir(),
         }
     }
 
@@ -2496,6 +2556,7 @@ impl TaskExecutor {
             accept_loop_running: Arc::clone(&self.accept_loop_running),
             task_socket_hub: Arc::clone(&self.task_socket_hub),
             task_manager_socket_path: self.task_manager_socket_path.clone(),
+            socket_dir: self.socket_dir.clone(),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             recorder_control_attachments: Arc::clone(&self.recorder_control_attachments),
             enable_command_tracing: self.enable_command_tracing,
@@ -3516,7 +3577,7 @@ impl TaskExecutor {
         // separate runtimes, and let the later insertion orphan the first one.
         let mut running_tasks = self.acquire_resumed_launch_slot(session_id).await?;
 
-        let session_socket_path = rest_session_socket_path(session_id);
+        let session_socket_path = rest_session_socket_path(self.socket_dir.as_deref(), session_id);
         #[cfg(unix)]
         let _ = std::fs::remove_file(&session_socket_path);
         self.session_socket_paths
@@ -4880,7 +4941,7 @@ impl TaskExecutor {
         // Allocate a follower session socket path for this task. Keep the name short
         // to satisfy platform sockaddr length limits.
         let session_socket_path = {
-            let path = rest_session_socket_path(session_id);
+            let path = rest_session_socket_path(self.socket_dir.as_deref(), session_id);
             #[cfg(unix)]
             let _ = std::fs::remove_file(&path);
             {
@@ -5785,7 +5846,7 @@ impl TaskExecutor {
         // Create a unique socket path for this session's command trace.
         // Keep the path short to satisfy Unix socket path length limits (108 bytes on Linux).
         let short = session_id.chars().take(12).collect::<String>();
-        let socket_path = socket_dir().join(format!("ct-{short}.sock"));
+        let socket_path = self.socket_dir().join(format!("ct-{short}.sock"));
 
         // Remove any stale socket file
         let _ = std::fs::remove_file(&socket_path);
@@ -12303,13 +12364,8 @@ mod tests {
         let socket_dir = temp.path().join(long_component).join("sockets");
         std::fs::create_dir_all(&socket_dir).expect("create long socket dir");
 
-        let prior_socket_dir = std::env::var_os("AH_SOCKET_DIR");
-        std::env::set_var("AH_SOCKET_DIR", &socket_dir);
-        let path = rest_session_socket_path("e74e41ff-0ac6-4d70-ba30-2d446e4228ea");
-        match prior_socket_dir {
-            Some(value) => std::env::set_var("AH_SOCKET_DIR", value),
-            None => std::env::remove_var("AH_SOCKET_DIR"),
-        }
+        let path =
+            rest_session_socket_path(Some(&socket_dir), "e74e41ff-0ac6-4d70-ba30-2d446e4228ea");
 
         assert!(
             !path.starts_with(&socket_dir),
@@ -15752,9 +15808,8 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
-        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_socket_dir(socket_dir.path());
 
         let ids = session_store.create_session(&make_request()).await?;
         let session_id = ids.first().cloned().expect("session id");
@@ -15793,12 +15848,6 @@ mod tests {
             other => panic!("Unexpected message {:?}", other),
         }
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
-
         Ok(())
     }
 
@@ -15817,14 +15866,12 @@ mod tests {
         let mut log =
             ExecutorFailureLog::new("direct-noninteractive-delivery-reaches-recorder-terminal");
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-        let executor = Arc::new(TaskExecutor::new(
-            Arc::clone(&db),
-            Arc::clone(&session_store),
-            None,
-        ));
+        let executor = Arc::new(
+            TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+                .with_socket_dir(socket_dir.path()),
+        );
         let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
         let mut session = session_store.get_session(&session_id).await?.unwrap();
         session.session.status = SessionStatus::Running;
@@ -15928,14 +15975,12 @@ mod tests {
             "direct-noninteractive-feedback-answer-consumed-by-pending-request",
         );
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-        let executor = Arc::new(TaskExecutor::new(
-            Arc::clone(&db),
-            Arc::clone(&session_store),
-            None,
-        ));
+        let executor = Arc::new(
+            TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+                .with_socket_dir(socket_dir.path()),
+        );
         let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
         let mut session = session_store.get_session(&session_id).await?.unwrap();
         session.session.status = SessionStatus::Running;
@@ -16077,18 +16122,16 @@ mod tests {
         let mut log =
             ExecutorFailureLog::new("terminal-delivery-reaches-passthrough-session-socket");
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-        let executor = Arc::new(TaskExecutor::new(
-            Arc::clone(&db),
-            Arc::clone(&session_store),
-            None,
-        ));
+        let executor = Arc::new(
+            TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+                .with_socket_dir(socket_dir.path()),
+        );
         let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
 
         // Stand in for the passthrough recorder's follower socket.
-        let socket_path = rest_session_socket_path(&session_id);
+        let socket_path = rest_session_socket_path(Some(socket_dir.path()), &session_id);
         #[cfg(unix)]
         let _ = std::fs::remove_file(&socket_path);
         let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket_path)?;
@@ -16385,14 +16428,12 @@ mod tests {
             "rest-executor-prompt-subscriber-delivers-structured-turn-once",
         );
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-        let executor = Arc::new(TaskExecutor::new(
-            Arc::clone(&db),
-            Arc::clone(&session_store),
-            None,
-        ));
+        let executor = Arc::new(
+            TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+                .with_socket_dir(socket_dir.path()),
+        );
         let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
         let mut session = session_store.get_session(&session_id).await?.unwrap();
         session.session.status = SessionStatus::Running;
@@ -16519,7 +16560,6 @@ mod tests {
         );
         let mut result_log = ExecutorResultLog::new(&log);
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let database_dir = tempfile::tempdir()?;
         let database_url = format!(
             "sqlite:{}?mode=rwc",
@@ -16527,11 +16567,10 @@ mod tests {
         );
         let db = Arc::new(Database::open(&database_url, &PoolConfig::default()).await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-        let executor = Arc::new(TaskExecutor::new(
-            Arc::clone(&db),
-            Arc::clone(&session_store),
-            None,
-        ));
+        let executor = Arc::new(
+            TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+                .with_socket_dir(socket_dir.path()),
+        );
         let mut request = make_request();
         request.org_id = Some(uuid::Uuid::new_v4().to_string());
         let session_id = session_store.create_session(&request).await?.pop().unwrap();
@@ -17134,8 +17173,12 @@ mod tests {
         client.write_all(&payload).await?;
         client.shutdown().await?;
 
+        // A bound against a handler that never closes the connection, not a
+        // latency requirement: before it closes, the handler records the
+        // terminal status and captures the workspace (a `git` run), which took
+        // over a second in a full-suite run on a loaded host.
         let reverse_result = timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             TaskManagerMessage::read_from(&mut client),
         )
         .await
@@ -17195,9 +17238,8 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
-        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_socket_dir(socket_dir.path());
 
         let ids = session_store.create_session(&make_request()).await?;
         let session_id = ids.first().cloned().expect("session id");
@@ -17241,12 +17283,6 @@ mod tests {
             live,
             TaskManagerMessage::PtyData(ref bytes) if bytes == b"tail"
         ));
-
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
 
         Ok(())
     }
@@ -17330,10 +17366,10 @@ mod tests {
     async fn the_executor_socket_cannot_take_a_sessions_recorder_route() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("executor-socket-recorder-route");
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_socket_dir(socket_dir.path());
         executor.ensure_task_manager_listener().await?;
         let socket = executor.task_manager_socket_path.clone();
         let _ = writeln!(log.file, "executor socket: {}", socket.display());
@@ -17600,9 +17636,8 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
-        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_socket_dir(socket_dir.path());
 
         let ids = session_store.create_session(&make_request()).await?;
         let session_id = ids.first().cloned().expect("session id");
@@ -17628,12 +17663,6 @@ mod tests {
             other => panic!("Unexpected message {:?}", other),
         }
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
-
         Ok(())
     }
 
@@ -17644,8 +17673,6 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing enabled
         let executor = TaskExecutor::with_options(
@@ -17655,7 +17682,8 @@ mod tests {
             true,
             false,
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         assert!(
             executor.is_command_tracing_enabled(),
@@ -17716,12 +17744,6 @@ mod tests {
                 !socket_path.exists(),
                 "Socket file should be removed after cleanup"
             );
-        }
-
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
         }
 
         Ok(())
@@ -17880,8 +17902,6 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing enabled
         let executor = TaskExecutor::with_options(
@@ -17891,7 +17911,8 @@ mod tests {
             true,
             false,
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         // Create a session
         let ids = session_store.create_session(&make_request()).await?;
@@ -17935,12 +17956,6 @@ mod tests {
                 !adapters.contains_key(&session_id),
                 "ShimEventAdapter should be removed after cleanup"
             );
-        }
-
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
         }
 
         Ok(())
@@ -18120,8 +18135,6 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing enabled
         let executor = TaskExecutor::with_options(
@@ -18131,7 +18144,8 @@ mod tests {
             true,
             false,
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         // Create a session
         let ids = session_store.create_session(&make_request()).await?;
@@ -18180,12 +18194,6 @@ mod tests {
         let timeline = stored_timeline.unwrap();
         assert_eq!(timeline.len(), 1, "Timeline should have one event");
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
-
         Ok(())
     }
 
@@ -18198,6 +18206,7 @@ mod tests {
     /// is asked, and that is all the recording needs from it.
     #[cfg(unix)]
     async fn record_with_stand_in_agent(
+        socket_dir: &Path,
         software: AgentSoftware,
         binary_env: &'static str,
         version_output: &str,
@@ -18223,7 +18232,8 @@ mod tests {
             true,
             false,
             None,
-        );
+        )
+        .with_socket_dir(socket_dir);
         let mut request = make_request();
         request.agents[0].agent.software = software;
         let ids = session_store.create_session(&request).await?;
@@ -18285,12 +18295,17 @@ mod tests {
         stamped: &str,
     ) -> anyhow::Result<()> {
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let bin_dir = tempfile::tempdir()?;
 
-        let (timeline, mut parent) =
-            record_with_stand_in_agent(software, binary_env, version_output, bin_dir.path(), None)
-                .await?;
+        let (timeline, mut parent) = record_with_stand_in_agent(
+            socket_dir.path(),
+            software,
+            binary_env,
+            version_output,
+            bin_dir.path(),
+            None,
+        )
+        .await?;
         assert_eq!(
             timeline.agent_type, expected_type,
             "the recording names its agent"
@@ -18451,7 +18466,6 @@ mod tests {
     async fn a_launch_that_runs_its_agent_in_a_container_or_vm_records_no_version()
     -> anyhow::Result<()> {
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         for (sandbox_type, expected) in [
             ("vm", None),
             ("devcontainer", None),
@@ -18461,6 +18475,7 @@ mod tests {
             assert_eq!(plan.agent_runs_on_this_host, expected.is_some());
             let bin_dir = tempfile::tempdir()?;
             let (timeline, _) = record_with_stand_in_agent(
+                socket_dir.path(),
                 AgentSoftware::Codex,
                 "AH_CODEX_BINARY",
                 "codex-cli 0.128.7",
@@ -18522,7 +18537,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let bin_dir = tempfile::tempdir()?;
         let pid_file = bin_dir.path().join("version-probe.pid");
         let hanging = bin_dir.path().join("hanging-codex");
@@ -18546,7 +18560,8 @@ mod tests {
             true,
             false,
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
         let mut request = make_request();
         request.agents[0].agent.software = AgentSoftware::Codex;
         let session_id = session_store.create_session(&request).await?.pop().expect("session id");
@@ -18651,8 +18666,6 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing AND filtered snapshot policy enabled
         let executor = TaskExecutor::with_options(
@@ -18662,7 +18675,8 @@ mod tests {
             true, // enable_command_tracing
             true, // enable_filtered_snapshot_policy
             None, // expected_events_socket_path - none for this test
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         assert!(
             executor.is_command_tracing_enabled(),
@@ -18703,12 +18717,6 @@ mod tests {
             );
         }
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
-
         Ok(())
     }
 
@@ -18719,8 +18727,6 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing enabled but filtered policy disabled
         let executor = TaskExecutor::with_options(
@@ -18730,7 +18736,8 @@ mod tests {
             true,  // enable_command_tracing
             false, // enable_filtered_snapshot_policy - disabled
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         assert!(
             executor.is_command_tracing_enabled(),
@@ -18762,12 +18769,6 @@ mod tests {
             .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
             .await;
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
-
         Ok(())
     }
 
@@ -18778,8 +18779,6 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with filtered snapshot policy enabled
         let executor = TaskExecutor::with_options(
@@ -18789,7 +18788,8 @@ mod tests {
             true, // enable_command_tracing
             true, // enable_filtered_snapshot_policy
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         // Create a session
         let ids = session_store.create_session(&make_request()).await?;
@@ -18827,12 +18827,6 @@ mod tests {
             .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
             .await;
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
-
         Ok(())
     }
 
@@ -18843,8 +18837,6 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with filtered snapshot policy enabled
         let executor = TaskExecutor::with_options(
@@ -18854,7 +18846,8 @@ mod tests {
             true,
             true,
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         // Create a session
         let ids = session_store.create_session(&make_request()).await?;
@@ -18916,12 +18909,6 @@ mod tests {
             .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
             .await;
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
-
         Ok(())
     }
 
@@ -18932,8 +18919,6 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with filtered snapshot policy enabled
         let executor = TaskExecutor::with_options(
@@ -18943,7 +18928,8 @@ mod tests {
             true,
             true,
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         // Create a session
         let ids = session_store.create_session(&make_request()).await?;
@@ -18992,12 +18978,6 @@ mod tests {
         executor
             .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
             .await;
-
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
 
         Ok(())
     }

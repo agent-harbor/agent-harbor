@@ -254,6 +254,7 @@ impl ResearchRefineArgs {
             until_converged: self.until_converged,
             rounds: self.rounds,
             review_only: false,
+            reuse_reviews: false,
             apply_findings: None,
             auto_answer: self.auto_answer,
             domain: RefinementDomain::Research,

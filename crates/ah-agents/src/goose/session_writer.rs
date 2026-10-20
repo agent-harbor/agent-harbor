@@ -891,13 +891,17 @@ mod tests {
     /// variables name different directories, so the old resolver could return
     /// only the decoy (unix) or the real profile (Windows).
     #[test]
+    #[serial_test::serial(env)]
     fn storage_pattern_follows_the_effective_home() {
         let isolated = tempfile::TempDir::new().expect("create isolated home");
         let decoy = tempfile::TempDir::new().expect("create decoy home");
 
-        std::env::set_var("HOME", decoy.path());
-        std::env::set_var("USERPROFILE", decoy.path());
-        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+        // Restored on drop: a HOME left pointing at a deleted temp directory
+        // would be every later test's HOME in this process.
+        let _home = crate::test_support::EnvVarGuard::set("HOME", decoy.path());
+        let _userprofile = crate::test_support::EnvVarGuard::set("USERPROFILE", decoy.path());
+        let test_home =
+            crate::test_support::EnvVarGuard::set(ah_core::AH_TEST_HOME_ENV, isolated.path());
 
         let unredirected = dirs::home_dir();
         assert_ne!(
@@ -910,7 +914,7 @@ mod tests {
         let writer = GooseSessionWriter::new();
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
 
-        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+        drop(test_home);
 
         assert!(
             pattern.starts_with(isolated.path()),

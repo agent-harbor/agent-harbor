@@ -1692,6 +1692,7 @@ mod tests {
 
     /// Verifies prepare_launch sets correct environment variables.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_environment() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1735,6 +1736,7 @@ mod tests {
 
     /// Verifies XDG directories are set correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_xdg_dirs() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1765,6 +1767,7 @@ mod tests {
 
     /// Verifies --execute and --stream-json flags are added for streaming JSON output.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_stream_json() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1790,6 +1793,7 @@ mod tests {
 
     /// Verifies JSON output format also adds --execute and --stream-json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_json_output() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1813,6 +1817,7 @@ mod tests {
 
     /// Verifies non-interactive text launches pass the prompt through --execute.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_non_interactive_text_uses_execute_prompt() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1839,6 +1844,7 @@ mod tests {
     /// The production command must expose EOF, not an unwritten stdin pipe.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_non_interactive_execute_observes_closed_stdin() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -1923,6 +1929,7 @@ mod tests {
 
     /// Verifies unrestricted launches use Amp's documented permission bypass flag.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_unrestricted_uses_dangerously_allow_all() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1941,6 +1948,7 @@ mod tests {
 
     /// Verifies MCP config passed via --mcp-config flag.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1985,6 +1993,7 @@ mod tests {
 
     /// Verifies interactive mode with prompt uses shell wrapper.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_interactive_with_prompt() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -2030,6 +2039,7 @@ mod tests {
 
     /// Verifies interactive prompt piping still forwards later Amp flags.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_interactive_shell_wrapper_forwards_flags() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();

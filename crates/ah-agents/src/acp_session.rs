@@ -5316,6 +5316,7 @@ done
     /// self-contained and restores the prior value on exit. The env var name is
     /// specific enough that no other test in this crate touches it concurrently.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn command_redirect_precedence_over_env_fallback() {
         const ENV: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
         let prior = std::env::var_os(ENV);

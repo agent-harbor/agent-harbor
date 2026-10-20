@@ -948,6 +948,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_opencode_prepare_launch_noninteractive_uses_run_subcommand() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -972,6 +973,7 @@ mod tests {
     /// provider so OpenCode accepts the model instead of raising
     /// `ProviderModelNotFoundError`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_opencode_synthesizes_local_provider_for_bare_model() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1010,6 +1012,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_api_key_preserves_inherited_operator_key_in_inline_provider() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1053,6 +1056,7 @@ mod tests {
     /// 1.17.9 ignores OPENAI_BASE_URL, selects its built-in catalog default
     /// (`qwen3.7-plus`) and hits that provider's real endpoint (`Invalid API key`).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_opencode_synthesizes_local_provider_when_no_model() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1089,6 +1093,7 @@ mod tests {
     /// custom endpoint) must be passed through untouched — no synthesized
     /// provider block.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_opencode_prefixed_model_passes_through_unchanged() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1110,6 +1115,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_opencode_prepare_launch_interactive_uses_regular_tui_prompt() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();

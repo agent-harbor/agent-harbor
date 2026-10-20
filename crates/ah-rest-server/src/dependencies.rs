@@ -5369,19 +5369,19 @@ async fn backfill_recordings_index_from_events_ahr(
     Ok(backfilled)
 }
 
+/// Test seam: while `<recordings_dir>/.ah-test-backfill-gate` exists the
+/// backfill waits before it scans anything, so a test can hold it for as long
+/// as it needs to observe what construction did without it, whatever the load.
 #[cfg(test)]
 async fn maybe_delay_recordings_index_backfill_for_tests(recordings_dir: &Path) {
-    let delay_path = recordings_dir.join(".ah-test-backfill-delay-ms");
-    let Ok(delay_ms) = std::fs::read_to_string(delay_path) else {
-        return;
-    };
-    let Ok(delay_ms) = delay_ms.trim().parse::<u64>() else {
-        return;
-    };
-    if delay_ms > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    let gate = recordings_dir.join(RECORDINGS_INDEX_BACKFILL_TEST_GATE);
+    while gate.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
+
+#[cfg(test)]
+const RECORDINGS_INDEX_BACKFILL_TEST_GATE: &str = ".ah-test-backfill-gate";
 
 #[cfg(not(test))]
 async fn maybe_delay_recordings_index_backfill_for_tests(_recordings_dir: &Path) {}
@@ -6387,10 +6387,13 @@ mod tests {
             serde_json::to_vec(&SessionEvent::status(SessionStatus::Completed, 1))?,
         )))?;
         writer.finalize()?;
-        // Keep the injected backfill delay comfortably above the construction
-        // timeout. This preserves the "does not wait for backfill" signal while
-        // allowing full-workspace SQLite/migration contention during setup.
-        std::fs::write(recordings_dir.join(".ah-test-backfill-delay-ms"), "15000")?;
+        // Hold the backfill until construction has returned. Construction
+        // that waited for it would never return, so the bound below only has
+        // to exceed how long construction takes under a loaded full suite
+        // (migrations of a fresh database) -- not race a fixed backfill delay,
+        // which it lost on a loaded Linux host.
+        let gate = recordings_dir.join(RECORDINGS_INDEX_BACKFILL_TEST_GATE);
+        std::fs::write(&gate, b"")?;
 
         let config = ServerConfig {
             database_path: tmp.path().join("daemon.sqlite").to_string_lossy().to_string(),
@@ -6399,13 +6402,18 @@ mod tests {
         };
 
         let deps = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(120),
             DefaultServerDependencies::new(config),
         )
         .await
         .expect("production dependency construction must not wait for recordings_index backfill")?;
         let (state, abort_handles) = deps.into_state_with_abort_handles();
         let store = RecordingsIndexStore::new(state.db.pool());
+        assert!(
+            store.get(session_id).await?.is_none_or(|row| row.acknowledged_seq == 0),
+            "construction returned before the held backfill indexed anything"
+        );
+        std::fs::remove_file(&gate)?;
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
         let row = loop {

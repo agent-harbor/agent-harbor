@@ -62,6 +62,7 @@ use ah_rest_server::{
     grantee_resolver::StubGranteeResolver,
     mock_control::{MockControlState, TenantKey},
     mock_dependencies::MockServerDependencies,
+    models::SessionStore,
 };
 use chrono::Utc;
 use common::acp::set_unique_socket_dir;
@@ -133,6 +134,7 @@ async fn spawn_multi_tenant_server() -> (
     tempfile::TempDir,
     MockControlState,
     Arc<StubGranteeResolver>,
+    Arc<dyn SessionStore>,
 ) {
     spawn_multi_tenant_server_with_sharing(ah_config_types::sharing::SharingConfig::default()).await
 }
@@ -148,6 +150,7 @@ async fn spawn_multi_tenant_server_with_sharing(
     tempfile::TempDir,
     MockControlState,
     Arc<StubGranteeResolver>,
+    Arc<dyn SessionStore>,
 ) {
     let socket_dir = set_unique_socket_dir();
 
@@ -167,12 +170,9 @@ async fn spawn_multi_tenant_server_with_sharing(
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let mock_control = deps.mock_control_state.clone();
     let stub = Arc::new(StubGranteeResolver::owner());
-    let server = Server::with_state(
-        config,
-        deps.with_grantee_resolver(stub.clone()).into_state(),
-    )
-    .await
-    .expect("server");
+    let state = deps.with_grantee_resolver(stub.clone()).into_state();
+    let session_store = Arc::clone(&state.session_store);
+    let server = Server::with_state(config, state).await.expect("server");
     let bind = format!("http://{}", addr);
 
     let handle = tokio::spawn(async move {
@@ -181,7 +181,7 @@ async fn spawn_multi_tenant_server_with_sharing(
 
     wait_for_health(&bind).await;
 
-    (bind, handle, socket_dir, mock_control, stub)
+    (bind, handle, socket_dir, mock_control, stub, session_store)
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -385,7 +385,7 @@ async fn collect_sse_messages(
 #[tokio::test]
 #[serial(m9_sse)]
 async fn external_share_token_reaches_redacted_surfaces() {
-    let (base, handle, _sock, mock_control, _stub) = spawn_multi_tenant_server().await;
+    let (base, handle, _sock, mock_control, _stub, _store) = spawn_multi_tenant_server().await;
     let client = Client::new();
 
     // (1) A session owned by tenant A, whose prompt AND event stream carry
@@ -739,7 +739,7 @@ async fn content_category_file_paths_redacts_external_but_owner_keeps_path() {
         },
         ..Default::default()
     };
-    let (base, handle, _sock, mock_control, _stub) =
+    let (base, handle, _sock, mock_control, _stub, _store) =
         spawn_multi_tenant_server_with_sharing(sharing_on).await;
     let client = Client::new();
     let token_a = create_jwt_token(TENANT_A);
@@ -793,7 +793,7 @@ async fn content_category_file_paths_redacts_external_but_owner_keeps_path() {
     handle.abort();
 
     // ── Opt-in OFF: external stays secrets-only (path visible, secret scrubbed) ─
-    let (base2, handle2, _sock2, mc2, _stub2) = spawn_multi_tenant_server().await;
+    let (base2, handle2, _sock2, mc2, _stub2, _store2) = spawn_multi_tenant_server().await;
     let (session_id2, tenant_a_key2) = create_owned_session(&mc2, TENANT_A, "secrets-only default");
     if let Some(mut t) = mc2.get_tenant_mut(&tenant_a_key2) {
         let ts = Utc::now().timestamp_millis() as u64;
@@ -837,7 +837,9 @@ async fn content_category_file_paths_redacts_external_but_owner_keeps_path() {
 /// `status` then surface `deploy.sh` as modified with the secret in the hunk —
 /// exactly the content the completed-view `/diff` / `/files` builders read.
 #[cfg(unix)]
-fn seed_git_worktree(dir: &StdPath, secret: &str) {
+/// A Git worktree with one committed file, the state a session launches into.
+/// [`plant_secret_change`] then makes the change the session's diff shows.
+fn seed_git_worktree(dir: &StdPath) {
     let run = |args: &[&str]| {
         let ok = Command::new("git")
             .args(args)
@@ -853,7 +855,22 @@ fn seed_git_worktree(dir: &StdPath, secret: &str) {
     std::fs::write(dir.join("deploy.sh"), "echo start\n").expect("write base");
     run(&["add", "-A"]);
     run(&["commit", "-q", "-m", "base"]);
-    // Working-tree change (uncommitted) introduces the secret into the diff.
+}
+
+/// Record `session_id`'s launch baseline over `dir` the way a launch does
+/// (`ah_rest_server::session_git::record_start`), then make the working-tree
+/// change that introduces the secret. A session's diff is what changed since
+/// its recorded baseline; without one the server refuses to reconstruct it
+/// from HEAD and answers 404.
+async fn plant_secret_change(
+    store: &Arc<dyn SessionStore>,
+    session_id: &str,
+    dir: &StdPath,
+    secret: &str,
+) {
+    ah_rest_server::session_git::record_start(store.as_ref(), dir, session_id)
+        .await
+        .expect("record the launch baseline");
     std::fs::write(
         dir.join("deploy.sh"),
         format!("echo start\nexport AWS_KEY={secret}\n"),
@@ -875,15 +892,16 @@ async fn external_grant_redacts_diff_files_and_content() {
 
     // ── secrets-only default: secret scrubbed, path structure visible ──────────
     let repo = tempfile::tempdir().expect("repo dir");
-    seed_git_worktree(repo.path(), AWS_KEY);
+    seed_git_worktree(repo.path());
 
-    let (base, handle, _sock, mock_control, _stub) = spawn_multi_tenant_server().await;
+    let (base, handle, _sock, mock_control, _stub, store) = spawn_multi_tenant_server().await;
     let (session_id, _tenant_a_key) = create_owned_session_at(
         &mock_control,
         TENANT_A,
         "content redaction",
         &repo.path().to_string_lossy(),
     );
+    plant_secret_change(&store, &session_id, repo.path(), AWS_KEY).await;
     let minted = mint(
         &client,
         &base,
@@ -901,8 +919,13 @@ async fn external_grant_redacts_diff_files_and_content() {
         .send()
         .await
         .expect("owner diff");
-    assert_eq!(owner_diff.status(), reqwest::StatusCode::OK);
+    let owner_diff_status = owner_diff.status();
     let owner_diff_body = owner_diff.text().await.unwrap_or_default();
+    assert_eq!(
+        owner_diff_status,
+        reqwest::StatusCode::OK,
+        "owner /diff: {owner_diff_body}"
+    );
     assert!(
         owner_diff_body.contains(AWS_KEY),
         "owner /diff MUST show the real secret; got {owner_diff_body}"
@@ -986,8 +1009,8 @@ async fn external_grant_redacts_diff_files_and_content() {
         ..Default::default()
     };
     let repo2 = tempfile::tempdir().expect("repo dir 2");
-    seed_git_worktree(repo2.path(), AWS_KEY);
-    let (base2, handle2, _sock2, mc2, _stub2) =
+    seed_git_worktree(repo2.path());
+    let (base2, handle2, _sock2, mc2, _stub2, store2) =
         spawn_multi_tenant_server_with_sharing(sharing_on).await;
     let (session_id2, _k2) = create_owned_session_at(
         &mc2,
@@ -995,6 +1018,7 @@ async fn external_grant_redacts_diff_files_and_content() {
         "path category",
         &repo2.path().to_string_lossy(),
     );
+    plant_secret_change(&store2, &session_id2, repo2.path(), AWS_KEY).await;
     let minted2 = mint(
         &client,
         &base2,

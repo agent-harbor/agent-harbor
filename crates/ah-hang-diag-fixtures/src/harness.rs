@@ -98,11 +98,7 @@ impl FixtureCommand {
         let path =
             crate::fixture_binary_path(&self.name).ok_or_else(|| FixtureError::BinaryNotFound {
                 name: self.name.clone(),
-                path: format!(
-                    "$CARGO_TARGET_DIR/debug/{0} or target/debug/{0} (run `just \
-                     build-rust-test-binaries`)",
-                    self.name
-                ),
+                path: crate::fixture_binary_locations(&self.name),
             })?;
         let ready_file = unique_ready_file(&self.name);
         let _ = std::fs::remove_file(&ready_file);

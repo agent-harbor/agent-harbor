@@ -844,7 +844,6 @@ mod tests {
         ExtResponse,
     };
     use serde_json::value::RawValue;
-    use serial_test::serial;
     use std::collections::HashMap;
     use std::future;
     use tempfile::TempDir;
@@ -923,6 +922,7 @@ mod tests {
 
     /// Verifies ACP client initializes with custom binary and detects version.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn acp_client_initialization() {
         let temp = TempDir::new().expect("tempdir");
         let binary_path =
@@ -958,7 +958,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[serial]
+    #[serial_test::serial(env)]
     async fn acp_wrapper_retains_requested_direct_task_manager_route() {
         let log_path = create_test_log("acp-wrapper-direct-task-manager-route");
         let temp = TempDir::new().expect("tempdir");
@@ -1041,6 +1041,7 @@ mod tests {
     /// state before delegating to `ah tui acp-client`.
     #[cfg(feature = "grok-build")]
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn acp_prepare_launch_sets_up_grok_home_and_proxy() {
         let home = TempDir::new().expect("home tempdir");
         let work = TempDir::new().expect("work tempdir");
@@ -1184,6 +1185,7 @@ mod tests {
 
     /// Verifies prepare_launch forwards model selection to `ah tui acp-client`.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn acp_client_prepare_launch_propagates_model() {
         let temp = TempDir::new().expect("tempdir");
         let binary_path = temp.path().join("fake-acp-agent-model");

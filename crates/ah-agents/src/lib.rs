@@ -664,6 +664,7 @@ mod tests {
     /// set `current_dir` and never touched `PWD`, so `child_pwd_override` returned
     /// `None`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn pwd_sensitive_agents_pin_the_workspace_through_cwd_and_pwd() {
         let mut checked: Vec<&str> = Vec::new();
         let mut unavailable: Vec<(&str, String)> = Vec::new();
@@ -725,6 +726,7 @@ mod tests {
     /// The ACP bridge and the GUI-class agents have no agent command line for
     /// these arguments and are refused upstream, so they are not listed.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn every_cli_adapter_forwards_passthrough_args_verbatim() {
         const CLI_AGENTS: &[&str] = &[
             #[cfg(feature = "claude")]

@@ -1,0 +1,60 @@
+#+TITLE: The Linux hang-diagnosis ladder concludes a CPU busy loop at 0.5, below the 0.9 the fixture table documents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ 44687bd638 plus the fixes of this date (linux-builder VM, aarch64 NixOS)
+  :area: `crates/ah-hang-diag/src/linux/` (L1 `l1_wait.rs`, L2 kernel stacks), `crates/ah-command-trace-server/src/anti_halting/tests.rs`
+  :END:
+
+* Observed
+
+  =ah-command-trace-server= =anti_halting::tests::test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process=
+  fails on Linux for =hang_busyloop_cpu= (=hang_stdin_block= and =hang_deadlock= pass):
+
+  #+begin_example
+  hang_busyloop_cpu: confidence 0.5 is below the documented 0.9
+  #+end_example
+
+  The bundle reaches L2 and is marked degraded ("Linux L2: kernel stacks from
+  /proc (no user-space frames without perf)"). Every level reads 0.5: L0's
+  "running with no syscall/wchan evidence -> possible CPU-bound loop", which L1
+  and L2 leave as it is.
+
+  - L1 on Linux classifies threads by syscall and wait channel only. A spinning
+    thread has neither, so L1 has nothing to add. It does not measure the CPU the
+    thread used over an interval or count its system calls, which is what lifts
+    the macOS L1 to 0.8 (=specs/Agent-Anti-Halting.md=, the confidence table).
+  - L2 on Linux reads =/proc/<pid>/task/*/stack=, the kernel stack. A thread
+    spinning in user space has no informative kernel stack, so there is no
+    "same stack in every sample" for L2 to judge.
+
+  Before this date's fix to =L1Classifier::aggregate_thread_classifications=,
+  the result was worse: the one running thread, classified =Unknown=, "agreed"
+  on =Unknown= at confidence 1.0. That overrode L0's busy-loop reading and
+  stopped the ladder at L1 (=left: Unknown, right: BusyLoop=). The test failed
+  either way. Before the fixtures were built, it failed earlier still, on
+  =BinaryNotFound=.
+
+* Expected
+
+  =specs/Agent-Anti-Halting.md= § "Required Test Fixtures" requires =BusyLoop= at
+  ≥ 0.9 for =hang_busyloop_cpu=. On Linux that needs a level that measures the
+  thread's CPU demand and its system-call rate (=/proc/<pid>/task/<tid>/stat=
+  utime/stime, and =/proc/<pid>/task/<tid>/syscall= or =io= across two
+  snapshots), as the macOS L1 does, or user-space stacks (=perf=, ptrace) for
+  L2. Without that, the spec should state the lower Linux figure, and the test
+  should take its minimum from that.
+
+* Evidence
+
+  The failing run's log (VM path, removed with the run directory) showed L0, L1
+  and L2 all at 0.5 for =BusyLoop=, =degraded: true=, and kernel-stack evidence
+  only. =ah-hang-diag= has no Linux engine fixture test for =hang_busyloop_cpu=;
+  its fixture tests are =engine/tests_macos.rs= and =macos/tests.rs=.
+
+* Related
+
+  - =specs/Agent-Anti-Halting.md= § "Required Test Fixtures", and the macOS confidence-by-level table
+  - =crates/ah-hang-diag/src/linux/l1_wait.rs= (=aggregate_thread_classifications=)

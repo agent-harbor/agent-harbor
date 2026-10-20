@@ -2725,6 +2725,7 @@ mod tests {
     /// Regression: generated review prompts can include sensitive context and
     /// must not be exposed through `/proc/<pid>/cmdline` or `ps`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_uses_stdin_file_for_non_interactive_prompt() {
         let agent = GeminiAgent::new();
@@ -2815,6 +2816,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_trusts_workspace_for_non_interactive_mode() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2852,6 +2854,7 @@ mod tests {
     /// with "Invalid auth method selected" — which is how every per-version
     /// gemini record-matrix cell failed on Windows.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_isolates_home_under_both_windows_and_unix_vars() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2891,6 +2894,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_uses_prompt_interactive_for_interactive_mode() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2910,6 +2914,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_selects_gemini_api_key_auth_when_api_key_is_configured() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2934,6 +2939,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_after_agent_launch_config_preserves_and_normalizes_gemini_alias() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2969,6 +2975,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_preserves_existing_gemini_auth_selection() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3005,6 +3012,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_replaces_oauth_selection_when_api_key_is_available() {
         use crate::test_support::EnvVarGuard;
 
@@ -3047,6 +3055,7 @@ mod tests {
 
     /// Verifies prepare_launch includes --allowed-mcp-server-names flag.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_servers() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3125,6 +3134,7 @@ mod tests {
 
     /// Verifies no --allowed-mcp-server-names when no servers configured.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_without_mcp_servers() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();

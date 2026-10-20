@@ -1574,21 +1574,64 @@ exit 0;
     }
 
     fn ps_field(pid: u32, field: &str) -> Option<u32> {
-        let output = Command::new("/bin/ps")
-            .args(["-o", field, "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        text.split_whitespace().next()?.parse().ok()
+        #[cfg(target_os = "linux")]
+        {
+            let index = match field {
+                "ppid=" => 1,
+                "pgid=" => 2,
+                other => panic!("ps_field: no /proc/<pid>/stat field for {other}"),
+            };
+            proc_stat_fields(pid)?.get(index)?.parse().ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let output =
+                Command::new(ps()).args(["-o", field, "-p", &pid.to_string()]).output().ok()?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            text.split_whitespace().next()?.parse().ok()
+        }
     }
 
     /// `ps`'s state letters for `pid` (`S`, `T`, `Z`, …), empty when gone.
+    ///
+    /// On Linux the state is read from `/proc/<pid>/stat` (NixOS has no
+    /// `/bin/ps`): one letter, the one `ps` puts first.
     fn ps_stat(pid: u32) -> Option<String> {
-        let output = Command::new("/bin/ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        #[cfg(target_os = "linux")]
+        {
+            Some(
+                proc_stat_fields(pid)
+                    .and_then(|fields| fields.into_iter().next())
+                    .unwrap_or_default(),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let output =
+                Command::new(ps()).args(["-o", "stat=", "-p", &pid.to_string()]).output().ok()?;
+            Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        }
+    }
+
+    /// The fields of `/proc/<pid>/stat` after the parenthesized command name
+    /// (which may itself contain spaces and parentheses): state, ppid, pgrp,
+    /// …; `None` when the process is gone.
+    #[cfg(target_os = "linux")]
+    fn proc_stat_fields(pid: u32) -> Option<Vec<String>> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        Some(rest.split_whitespace().map(str::to_string).collect())
+    }
+
+    /// `/bin/ps` where the system has one (macOS, the BSDs), else the `ps` on
+    /// `PATH`.
+    #[cfg(not(target_os = "linux"))]
+    fn ps() -> &'static str {
+        if std::path::Path::new("/bin/ps").is_file() {
+            "/bin/ps"
+        } else {
+            "ps"
+        }
     }
 
     /// Whether `pid` has terminated: gone from the table, or a zombie not yet
@@ -1618,26 +1661,33 @@ exit 0;
         let child = tree.spawn(&mut command).expect("spawn the perl tree");
         let root = child.id();
         log.line(format!("spawned root pid {root}"));
-        // Wait for the containment to discover all three members.
+        // Wait for the containment to discover all three members, and for the
+        // leaf to have called `setsid()`: it is a member from its `fork()`,
+        // before it escapes the root's process group.
         let containment = TreeContainment::attach(root).expect("attach the root tree");
+        let root_pgid = process_group(root);
+        // Prove the leaf really escaped the process group via setsid: one
+        // member leads its own process group and is not in the root's group,
+        // which is exactly the escapee `killpg` would miss.
+        let escaped_among = |members: &[u32]| {
+            members.iter().any(|&pid| {
+                pid != root && process_group(pid) == Some(pid) && process_group(pid) != root_pgid
+            })
+        };
+        let mut escaped = false;
         let members_up = poll_until(Instant::now() + Duration::from_secs(10), || {
-            containment.members().len() >= 3
+            let members = containment.members();
+            escaped = escaped_among(&members);
+            members.len() >= 3 && escaped
         });
         let members = containment.members();
         log.line(format!("members: {members:?}"));
         assert!(
-            members_up,
+            members.len() >= 3,
             "the perl tree did not reach three processes: {members:?} {log}"
         );
-        // Prove the leaf really escaped the process group via setsid: one
-        // member leads its own process group and is not in the root's group,
-        // which is exactly the escapee `killpg` would miss.
-        let root_pgid = process_group(root);
-        let escaped = members.iter().any(|&pid| {
-            pid != root && process_group(pid) == Some(pid) && process_group(pid) != root_pgid
-        });
         assert!(
-            escaped,
+            members_up && escaped,
             "no member is a setsid process-group leader escaped from the root's group \
              (root_pgid={root_pgid:?}, members={members:?}): {log}"
         );

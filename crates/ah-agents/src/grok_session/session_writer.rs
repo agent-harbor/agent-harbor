@@ -970,9 +970,8 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_grok_storage_pattern_respects_grok_home_as_base() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().expect("env lock");
         let dir = tempfile::tempdir().expect("tempdir");
         let grok_home = dir.path().join("synthetic-grok-home");
         let previous_grok_home = std::env::var_os("GROK_HOME");

@@ -204,15 +204,32 @@ impl AgentMonitorArgs {
             "attaching to the agent notification queue"
         );
 
-        if let Some(socket) =
-            own_monitor_read_endpoint(&session_id, |name| std::env::var(name).ok())
-        {
+        let own_endpoint = own_monitor_read_endpoint(&session_id, |name| std::env::var(name).ok());
+        if let Some(socket) = own_endpoint.as_deref() {
             if let Some(streamed) = self
-                .run_through_endpoint(&socket, &session_id, &authenticated_org, &database)
+                .run_through_endpoint(socket, &session_id, &authenticated_org, &database)
                 .await
             {
                 return streamed;
             }
+        }
+
+        if let Some(hidden) = database_hidden_here(&database) {
+            let reader = if enclosing_session_from(|name| std::env::var(name).ok())
+                .is_some_and(|enclosing| enclosing == session_id)
+            {
+                MonitorReader::Own {
+                    endpoint: own_endpoint.as_deref(),
+                }
+            } else {
+                MonitorReader::OtherSession
+            };
+            return Err(refusal_for_hidden_database(
+                &session_id,
+                &database,
+                hidden,
+                reader,
+            ));
         }
 
         let pool = open_session_pool(&database).await?;
@@ -405,6 +422,94 @@ fn own_monitor_read_endpoint(
     use crate::notification_drain::{DrainReader, inherited_endpoint_for};
     enclosing_session_from(&variable).filter(|enclosing| enclosing == session_id)?;
     inherited_endpoint_for(DrainReader::Monitor, session_id, &variable)
+}
+
+/// How a sandbox hides the daemon database from this process, when it does
+/// (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every other
+/// path"): the Linux sandbox binds `/dev/null` over it, so the path is there
+/// but is not a regular file; Seatbelt denies reading it, metadata included.
+/// `None` for a database this process can see, and for a missing one (which
+/// [`open_session_pool`] reports as such).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HiddenDatabase {
+    /// The path is not a regular file here (a Linux sandbox's `/dev/null`).
+    NotARegularFile,
+    /// Reading it is denied here (a macOS Seatbelt deny rule).
+    ReadDenied,
+}
+
+pub(crate) fn database_hidden_here(database: &Path) -> Option<HiddenDatabase> {
+    match std::fs::metadata(database) {
+        Ok(metadata) if metadata.is_file() => None,
+        Ok(_) => Some(HiddenDatabase::NotARegularFile),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Some(HiddenDatabase::ReadDenied)
+        }
+        Err(_) => None,
+    }
+}
+
+/// The error `ah agent monitor` answers with when the daemon database is
+/// hidden here and no monitor endpoint serves the session, instead of the
+/// SQLite I/O error opening it would give
+/// (`specs/Agent-Notification-Channel.md` § "The command").
+///
+/// A monitor inside a sandbox reads a queue only through the monitor
+/// endpoint its launch binds, and that endpoint is scoped to the launch's own
+/// session. Following **another** session from inside a sandbox is therefore
+/// refused: no route reads another session's queue there, and none is given,
+/// because the sessions an agent launches publish their progress to the
+/// agent's own queue. The session's **own** monitor is refused only when its
+/// launch handed it no endpoint.
+pub(crate) fn refusal_for_hidden_database(
+    session_id: &str,
+    database: &Path,
+    hidden: HiddenDatabase,
+    reader: MonitorReader<'_>,
+) -> anyhow::Error {
+    let how = match hidden {
+        HiddenDatabase::NotARegularFile => "it is not a regular file here",
+        HiddenDatabase::ReadDenied => "reading it is denied here",
+    };
+    match reader {
+        MonitorReader::Own {
+            endpoint: Some(endpoint),
+        } => anyhow::anyhow!(
+            "cannot read session `{session_id}`'s notification queue: the sandbox hides the \
+             daemon database ({} — {how}) and nothing listens on the monitor endpoint its \
+             launch handed this monitor ({}); that launch has ended or never served it",
+            database.display(),
+            endpoint.display(),
+        ),
+        MonitorReader::Own { endpoint: None } => anyhow::anyhow!(
+            "cannot read session `{session_id}`'s notification queue: the sandbox hides the \
+             daemon database ({} — {how}) and the launch that built it handed this monitor no \
+             monitor endpoint ({} with {}). Launch the agent through a launcher that hosts one: \
+             `ah sandbox --session-id <ID>` on Linux, or `ah agent start`'s Linux local sandbox",
+            database.display(),
+            crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET,
+            crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+        ),
+        MonitorReader::OtherSession => anyhow::anyhow!(
+            "cannot follow session `{session_id}` from inside this sandbox: the sandbox hides the \
+             daemon database ({} — {how}), and a monitor inside a sandbox reads only its own \
+             session's queue, through the monitor endpoint its launch binds. The sessions this \
+             agent launched publish their progress (session.finished, session.slow, \
+             issue.confirmed) to this agent's own queue: stream it with `ah agent monitor` and \
+             no --session, or follow the session from outside the sandbox",
+            database.display(),
+        ),
+    }
+}
+
+/// Whose queue a refused monitor was reading ([`refusal_for_hidden_database`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MonitorReader<'a> {
+    /// The session's own monitor, with the monitor endpoint its launch handed
+    /// it, if any.
+    Own { endpoint: Option<&'a Path> },
+    /// A monitor following a session other than the one it runs inside.
+    OtherSession,
 }
 
 /// The session this process runs inside, as an agent launch told it: the
@@ -2124,5 +2229,89 @@ mod tests {
             None,
             "no endpoint, the database"
         );
+    }
+
+    /// How a sandbox hides the daemon database is told apart from a database
+    /// this process can read and from one that does not exist: the Linux
+    /// sandbox's `/dev/null` bind is not a regular file, and a path whose
+    /// metadata cannot be read for permission (Seatbelt's deny) is denied.
+    #[cfg(unix)]
+    #[test]
+    fn a_hidden_daemon_database_is_told_apart_from_a_missing_or_readable_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let readable = dir.path().join("daemon.sqlite");
+        std::fs::write(&readable, b"").expect("write");
+        assert_eq!(database_hidden_here(&readable), None, "a readable database");
+        assert_eq!(
+            database_hidden_here(&dir.path().join("missing.sqlite")),
+            None,
+            "a missing database is reported as missing, not as hidden"
+        );
+        assert_eq!(
+            database_hidden_here(Path::new("/dev/null")),
+            Some(HiddenDatabase::NotARegularFile),
+            "the Linux sandbox's /dev/null bind"
+        );
+        let sealed = dir.path().join("sealed");
+        std::fs::create_dir(&sealed).expect("mkdir");
+        std::fs::write(sealed.join("daemon.sqlite"), b"").expect("write");
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let denied = database_hidden_here(&sealed.join("daemon.sqlite"));
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert_eq!(denied, Some(HiddenDatabase::ReadDenied), "a denied read");
+    }
+
+    /// A monitor that cannot read a hidden daemon database says why, and what
+    /// route it lacks, instead of failing on SQLite's I/O error: following
+    /// another session from inside a sandbox is refused (the monitor endpoint
+    /// serves only the launch's own session), and the session's own monitor
+    /// names the endpoint its launch did not hand it, or the one nothing
+    /// serves.
+    #[test]
+    fn a_monitor_refused_by_a_hidden_database_names_the_route_it_lacks() {
+        let database = Path::new("/home/u/.local/share/agent-harbor/daemon.sqlite");
+        let other = refusal_for_hidden_database(
+            "ses_child",
+            database,
+            HiddenDatabase::NotARegularFile,
+            MonitorReader::OtherSession,
+        )
+        .to_string();
+        assert!(
+            other.contains("cannot follow session `ses_child` from inside this sandbox"),
+            "{other}"
+        );
+        assert!(other.contains("this agent's own queue"), "{other}");
+        assert!(other.contains(&database.display().to_string()), "{other}");
+
+        let own = refusal_for_hidden_database(
+            "ses_own",
+            database,
+            HiddenDatabase::ReadDenied,
+            MonitorReader::Own { endpoint: None },
+        )
+        .to_string();
+        assert!(
+            own.contains("handed this monitor no monitor endpoint"),
+            "{own}"
+        );
+        assert!(own.contains("AH_NOTIFICATION_MONITOR_SOCKET"), "{own}");
+        assert!(own.contains("reading it is denied here"), "{own}");
+
+        let dead = refusal_for_hidden_database(
+            "ses_own",
+            database,
+            HiddenDatabase::NotARegularFile,
+            MonitorReader::Own {
+                endpoint: Some(Path::new("/run/ah/mon-x/drain.sock")),
+            },
+        )
+        .to_string();
+        assert!(
+            dead.contains("nothing listens on the monitor endpoint"),
+            "{dead}"
+        );
+        assert!(dead.contains("/run/ah/mon-x/drain.sock"), "{dead}");
     }
 }
