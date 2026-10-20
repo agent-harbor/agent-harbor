@@ -40,6 +40,11 @@ pub mod pull_rpc_dispatcher;
 // `ExecuteAgent` results, so a mid-run QUIC reconnect resumes the agent's work
 // instead of discarding it.
 pub mod agent_result_retention;
+// The executor side of the hosted workspace verb: a hosted task's `.ah/` state,
+// a hosted session's workspace inspection, snapshots, seek views and forks,
+// confined below the workspace root (Hosted-Tenant-Isolation §"The server's own
+// filesystem").
+pub mod executor_workspace;
 // SC7 — in-VM `LocalServices` impl that spawns the agent CLI when the
 // dispatcher routes an `ExecuteAgent` request to it.
 pub mod in_vm_local_services;
@@ -151,6 +156,15 @@ pub enum ServerCommands {
     /// already the agent user.
     #[command(name = "read-workspace-file", hide = true)]
     ReadWorkspaceFile(in_vm_local_services::ReadWorkspaceFileArgs),
+    /// Internal helper: perform one hosted workspace operation (JSON on
+    /// stdin, JSON on stdout).
+    ///
+    /// The executor daemon runs it through `drop-privs-exec` (Unix) or
+    /// `run-as-user` (Windows) so a tenant's workspace operation runs as the
+    /// session's own identity, never with the daemon's privilege
+    /// (`specs/Executor-Enrollment.md` §6.9).
+    #[command(name = "workspace-op", hide = true)]
+    WorkspaceOp(executor_workspace::WorkspaceOpArgs),
     /// SC22 C2 — Install the unified Agent Harbor server as a macOS
     /// LaunchAgent (per-user) or LaunchDaemon (system-wide). Copies
     /// `com.agent-harbor.server.plist` into the matching launchd
@@ -198,6 +212,7 @@ impl ServerArgs {
             Some(ServerCommands::NativeSessionEvents(args)) => args.run().await,
             Some(ServerCommands::CollectOutputFiles(args)) => args.run().await,
             Some(ServerCommands::ReadWorkspaceFile(args)) => args.run().await,
+            Some(ServerCommands::WorkspaceOp(args)) => args.run().await,
             #[cfg(target_os = "macos")]
             Some(ServerCommands::Install(args)) => args.run().await,
             Some(ServerCommands::Autostart(args)) => args.run(json).await,

@@ -1283,11 +1283,15 @@ impl CursorAgent {
     pub fn extract_all_cursor_auth_data(
         db_path: &Path,
     ) -> AgentResult<std::collections::HashMap<String, String>> {
-        use rusqlite::Connection;
-
-        let conn = Connection::open(db_path).map_err(|e| {
-            AgentError::Other(anyhow::anyhow!("Failed to open Cursor database: {}", e))
-        })?;
+        // Cursor's state database is a foreign file: open it read-only with
+        // the untrusted-database hardening (`ah-foreign-sqlite`). A
+        // read-write open would also have created an empty database at a
+        // missing path.
+        let conn = ah_foreign_sqlite::open_foreign_sqlite(
+            db_path,
+            ah_foreign_sqlite::ForeignOpenOptions::new(),
+        )
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("Failed to open Cursor database: {}", e)))?;
 
         let mut stmt = conn
             .prepare("SELECT key, value FROM ItemTable WHERE key LIKE 'cursorAuth/%'")
@@ -2235,6 +2239,37 @@ mod tests {
         // Should return appropriate response when database doesn't exist
         assert_eq!(auth_method, "Unknown");
         assert_eq!(auth_source, "Database not found");
+    }
+
+    /// SDS2: Cursor's state database is opened with the untrusted-database
+    /// hardening: a valid store yields its `cursorAuth` rows through a
+    /// read-only connection, and a file that is not a database is refused by
+    /// `quick_check` before any query.
+    #[test]
+    fn test_extract_cursor_auth_data_uses_hardened_open() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let valid = temp.path().join("state.vscdb");
+        {
+            let conn = rusqlite::Connection::open(&valid).expect("create fixture");
+            conn.execute_batch(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);
+                 INSERT INTO ItemTable VALUES ('cursorAuth/fixtureKey', 'invented-value');
+                 INSERT INTO ItemTable VALUES ('other/key', 'ignored');",
+            )
+            .expect("populate fixture");
+        }
+        let rows = CursorAgent::extract_all_cursor_auth_data(&valid).expect("valid store");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows.get("cursorAuth/fixtureKey").map(String::as_str),
+            Some("invented-value")
+        );
+
+        let invalid = temp.path().join("invalid.vscdb");
+        std::fs::write(&invalid, b"invented non-database bytes ".repeat(300)).expect("write");
+        let error = CursorAgent::extract_all_cursor_auth_data(&invalid)
+            .expect_err("a non-database store must be refused");
+        assert!(error.to_string().contains("quick_check"), "{error}");
     }
 
     /// Verifies successful status with session token from database.

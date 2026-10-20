@@ -42,7 +42,18 @@
 //! `AnyPool` that uses it must be built from [`keyed_any_connect_options`];
 //! `tests/sqlcipher_compat.rs` captures every tracing event of a keyed pool and
 //! asserts that the key never appears.
+//!
+//! A process that keys a history connection holds the unlocked history key,
+//! and the SDS2 decision in the spec forbids such a process to open a foreign
+//! SQLite database (a browser cookie store, a third-party agent's session
+//! store): a memory-corruption bug triggered by a malformed foreign file must
+//! not be able to reach the key. [`keyed_sqlite_connect_options`] and
+//! [`key_connection`] therefore declare the process the history-key holder
+//! through `ah_foreign_sqlite::isolation`, which makes every later foreign open
+//! in the process fail, and they refuse to key at all in a process that has
+//! already opened a foreign database.
 
+use ah_foreign_sqlite::isolation::{ForeignDatabaseAlreadyOpened, declare_history_key_holder};
 use ah_vault_crypto::SymmetricKey;
 use sqlx::any::AnyConnectOptions;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -103,13 +114,18 @@ fn key_statement(key: &SymmetricKey) -> Zeroizing<String> {
 /// text, which contains the key. The options keep a (non-zeroizing) copy of
 /// the literal for as long as the pool lives, because the pool re-runs the
 /// pragmas for every connection it opens.
+///
+/// Declares this process the history-key holder (see the module
+/// documentation), and fails if the process has already opened a foreign
+/// SQLite database.
 pub fn keyed_sqlite_connect_options(
     options: SqliteConnectOptions,
     key: &SymmetricKey,
-) -> SqliteConnectOptions {
-    options
+) -> Result<SqliteConnectOptions, ForeignDatabaseAlreadyOpened> {
+    declare_history_key_holder()?;
+    Ok(options
         .pragma("key", raw_key_literal(key).to_string())
-        .disable_statement_logging()
+        .disable_statement_logging())
 }
 
 /// Prepare `AnyPool` connect options for a pool whose connections are keyed in
@@ -179,6 +195,10 @@ where
 /// must be the first thing the caller runs on the connection, and the
 /// connection's options must have statement logging off (build an `AnyPool`'s
 /// options with [`keyed_any_connect_options`]), or SQLx logs the key.
+///
+/// Declares this process the history-key holder (see the module
+/// documentation), and refuses, before the key touches the connection, if the
+/// process has already opened a foreign SQLite database.
 pub async fn key_connection<DB, C>(
     connection: &mut C,
     key: &SymmetricKey,
@@ -191,6 +211,7 @@ where
     Option<String>: for<'r> Decode<'r, DB> + Type<DB>,
     usize: ColumnIndex<DB::Row>,
 {
+    declare_history_key_holder().map_err(|refusal| sqlx::Error::Protocol(refusal.to_string()))?;
     let statement = key_statement(key);
     // `fetch_optional`, not `execute`: SQLCipher 4 answers `PRAGMA key` with
     // a one-row result ("ok"), and the row must be consumed either way.

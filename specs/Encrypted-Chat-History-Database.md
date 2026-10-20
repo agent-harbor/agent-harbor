@@ -1243,8 +1243,7 @@ Constraints this places on SDS3 and later work:
     database files therefore applies to every such open, whatever the engine
     version: read-only, `PRAGMA trusted_schema = OFF`,
     `PRAGMA cell_size_check = ON`, `SQLITE_DBCONFIG_DEFENSIVE`, and ideally
-    `PRAGMA quick_check` before any query. Today `cookie_check` opens
-    read-only and sets none of the others.
+    `PRAGMA quick_check` before any query.
   - Decision: the downgrade is accepted for SDS2 and SDS3, on two
     conditions. First, the foreign-database opens adopt the hardening above
     before SDS3 lands. Second, no foreign database is opened in a process
@@ -1252,6 +1251,91 @@ Constraints this places on SDS3 and later work:
     importer cannot reach the key. Moving to SQLCipher 4.6 or later
     (SQLite 3.46+) is tracked as follow-up work. It is unblocked by the same
     `libsqlite3-sys` bump as the previous item.
+  - First condition, implemented 2026-10-20 (verified on Linux). Every
+    read of a foreign database goes through `open_foreign_sqlite` in
+    `crates/ah-foreign-sqlite`. The function opens the file read-only, or
+    with `immutable=1` when the caller asks for it. It sets
+    `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
+    `cell_size_check = ON` and `mmap_size = 0`, and disables `ATTACH`
+    (`SQLITE_LIMIT_ATTACHED = 0`). It reads every setting back and runs
+    `PRAGMA quick_check` before it returns the connection. The crate is
+    separate from `ah-local-db`, so the cookie readers do not pull in SQLx,
+    the vault or the key store. These opens use it:
+    - browser cookie stores: `cookie_check`, the `ah-browser-detect` Linux
+      classifier, the Chromium and Firefox readers of
+      `browser-credentials-migration`, and the importer's source-store
+      validation in `ah-cli`;
+    - third-party agent stores: Cursor's `state.vscdb`, agy's conversation
+      database, the OpenCode and Goose session readers and watchers, the
+      recorder's session discovery, and the source stores of resumed
+      sessions;
+    - third-party documentation: the SQLite index of a downloaded Dash or
+      Zeal docset, read by `ah-semantic-index`.
+
+    Pollers reopen a store every 50 ms, so the session watchers and the
+    recorder's discovery skip the whole-file scan
+    (`IntegrityScan::PerPageChecksOnly`). `cell_size_check` still checks
+    each page as it is read, and every other setting applies. `rookie`
+    opens its file itself (`mode=ro&immutable=1`, no other setting). The
+    importer therefore hands it only a `PrivateSnapshot`: a copy of the
+    store in a fresh 0700 directory. Before rookie reads the copy, the copy
+    passes the hardened open and `quick_check`, and its `cookies` table
+    must be a plain table, not a view or a virtual table, that can be read
+    under `trusted_schema = OFF`. A
+    writer of the original cannot swap the file between that check and
+    rookie's read. Rookie's own connection is still unhardened. Same-user
+    malware could rewrite the private copy in that window, but it would
+    have to win a race against a randomly named directory. Routing rookie's
+    Chromium decryption through the crate's own reader would remove this
+    gap. That is follow-up work.
+
+    Not hardened yet: the opens that write into a third-party agent's live
+    store to resume a session. These are the Goose and OpenCode session
+    writers, the import of a carried Goose session, and the Cursor
+    credential copy. Their open cannot be read-only. They need the same
+    settings on a read-write connection, with `quick_check` before the
+    first write. This remains open, and it is listed in the SDS2 next
+    steps. The tests are in
+    `crates/ah-foreign-sqlite/tests/hardened_open.rs`. A valid fixture
+    opens with every setting in effect. The connection can write no row,
+    no schema and no attached file. A planted view that calls
+    `sqlcipher_export()` is refused, while an unhardened control runs it. A
+    file with one corrupt page fails `quick_check`, and a polling open
+    turns the same page into a query error. A non-database file is
+    rejected. A view or a virtual table that poses as the `cookies` table
+    cannot be snapshotted. The browser cookie sites, the rookie snapshot
+    gate, Cursor, the OpenCode session selection and the docset import
+    also have regression tests in which a non-database store is refused.
+    The OpenCode polling read has one in which a planted `session` view
+    that calls `sqlcipher_export()` is refused, with an unhardened control.
+    The Goose watcher, the recorder's
+    discovery, agy and the resumed-session sources are covered only by
+    their existing tests on valid stores.
+
+  - Second condition, enforced by a tripwire (verified on Linux). The
+    rule is a property of a process, so `ah_foreign_sqlite::isolation`
+    keeps two process-global flags that are never reset.
+    `keyed_sqlite_connect_options` and `key_connection` declare the process
+    the holder of the history key. Every later foreign open in that process
+    fails with `KeyHolderProcess`. A process that has already opened a
+    foreign database cannot key a history connection: both helpers refuse
+    before the key reaches SQLite. Today no production process keys a
+    history connection, so the condition holds trivially.
+
+    The tripwire turns a violation into an error. It does not isolate the
+    processes. SDS3 must host the history store in a process that runs none
+    of the foreign readers above. Those readers run in the `ah` CLI, in the
+    recorder (`ah agent record` and `ah session-file`) and in the in-VM
+    local services. If the history store's process also discovers or
+    ingests agent sessions, those reads move to a child process. SDS3 must
+    also call `declare_history_key_holder` when it unwraps the key, not
+    only when it keys a connection. Two later milestones would put a foreign
+    read next to the key if they ran in the history store's process. SDS11
+    backfills from browser profiles, and SDS12 reads coding sessions from
+    agent stores. Their foreign reads run in a child process, or in a
+    process that writes only to the SDS4 sealed spool, which needs the
+    recipient's public key and not the history key.
+
 - Keyed SQLx options must disable statement logging. SQLx logs the text of
   every statement (target `sqlx::query`), and the `PRAGMA key` text contains
   the key. `keyed_sqlite_connect_options` turns logging off, and so does

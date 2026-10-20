@@ -848,6 +848,144 @@ struct TimelineSnapshotMetadata {
     content_id: Option<String>,
     #[serde(rename = "type", default)]
     type_: Option<String>,
+    /// A hosted session's snapshot is taken on its executor and held there;
+    /// this record is the server's registry entry for it
+    /// ([`EXECUTOR_SNAPSHOT_PROVIDER`]). Absent for a snapshot of this
+    /// server's own snapshot service, so a local record is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executor: Option<ExecutorHeldSnapshot>,
+}
+
+/// The `fs_snapshots.provider` of a snapshot held by a hosted session's
+/// executor (`specs/Hosted-Tenant-Isolation.md` §"The server's own
+/// filesystem"): the record is the registry entry, the content is on the
+/// executor.
+pub(crate) const EXECUTOR_SNAPSHOT_PROVIDER: &str = "agentharborfs-executor";
+
+/// Where an executor-held snapshot is, and what its executor said about it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecutorHeldSnapshot {
+    executor_id: String,
+    snapshot: SnapshotMetadata,
+}
+
+/// A hosted snapshot located through its registry entry: the workspace, on
+/// its executor, of the session it was taken for.
+pub(crate) struct LocatedExecutorSnapshot {
+    pub(crate) workspace: crate::hosted_workspace::HostedWorkspace,
+}
+
+/// Find the executor-held snapshot `snapshot_id` of `tenant_ctx`'s
+/// organization; `None` when it has no such registry entry (another
+/// organization's snapshot included, which the signed read cannot see).
+pub(crate) async fn locate_executor_snapshot(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    snapshot_id: &str,
+) -> ServerResult<Option<LocatedExecutorSnapshot>> {
+    let record = FsSnapshotStore::new(state.db.as_ref(), tenant_ctx)
+        .find_by_ref(EXECUTOR_SNAPSHOT_PROVIDER, snapshot_id)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to look up a snapshot: {err}")))?;
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    // The session is authorized like every session route: a team-owned
+    // session needs the caller's team.
+    let internal_session = require_tenant_session(state, tenant_ctx, &record.session_id).await?;
+    let workspace = crate::hosted_workspace::HostedWorkspace::for_session(
+        state,
+        tenant_ctx,
+        &record.session_id,
+        &internal_session.session.workspace.mount_path,
+    )
+    .await?;
+    Ok(Some(LocatedExecutorSnapshot { workspace }))
+}
+
+/// Take a timeline snapshot of `internal_session`'s workspace: on this
+/// server's snapshot service, or, in a hosted deployment, on the session's
+/// executor (whose id is returned with it).
+async fn take_session_snapshot(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    internal_session: &InternalSession,
+    branch_id: Option<String>,
+    name: String,
+) -> ServerResult<(SnapshotMetadata, Option<String>)> {
+    let session = &internal_session.session;
+    if crate::hosted_workspace::served_by_executors(state) {
+        let workspace = crate::hosted_workspace::HostedWorkspace::for_session(
+            state,
+            tenant_ctx,
+            &session.id,
+            &session.workspace.mount_path,
+        )
+        .await?;
+        let snapshot: SnapshotMetadata = workspace
+            .call_json(ah_executor_control_proto::WorkspaceOp::SnapshotCreate { name: Some(name) })
+            .await?;
+        return Ok((snapshot, Some(workspace.executor_id().to_string())));
+    }
+    let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
+        workspace_path: session.workspace.mount_path.clone(),
+        session_id: Some(session.id.clone()),
+        branch_id,
+        name: Some(name),
+        org_id: Some(tenant_id_string(tenant_ctx)),
+    })?;
+    Ok((snapshot, None))
+}
+
+/// `POST /api/v1/snapshots` in its `sessionId` form, for a hosted session:
+/// snapshot the session's workspace on its executor and record the registry
+/// entry, as a session's `fs-snapshots` route does.
+pub(crate) async fn create_hosted_session_snapshot(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    name: Option<String>,
+) -> ServerResult<SnapshotMetadata> {
+    let internal_session = require_tenant_session(state, tenant_ctx, session_id).await?;
+    let label = name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| format!("Snapshot {}", Utc::now().format("%H:%M:%S")));
+    let (snapshot, executor_id) =
+        take_session_snapshot(state, tenant_ctx, &internal_session, None, label.clone()).await?;
+    let (event_index, event_timestamp) = event_anchor_for_session(state, session_id).await;
+    persist_timeline_snapshot_record(
+        state,
+        tenant_ctx,
+        session_id,
+        &snapshot,
+        TimelineSnapshotMetadata {
+            kind: Some("snapshot".to_string()),
+            label: Some(label),
+            description: None,
+            moment_id: snapshot.name.clone(),
+            event_index,
+            event_timestamp,
+            snapshot_id: Some(snapshot.id.clone()),
+            content_id: Some(snapshot.content_id.clone()),
+            type_: Some("snapshot".to_string()),
+            executor: None,
+        },
+        executor_id.as_deref(),
+    )
+    .await?;
+    Ok(snapshot)
+}
+
+/// The snapshots an executor holds for a hosted session, from their registry
+/// entries.
+fn executor_snapshots_from_records(records: &[FsSnapshotRecord]) -> Vec<SnapshotMetadata> {
+    records
+        .iter()
+        .filter(|record| record.provider == EXECUTOR_SNAPSHOT_PROVIDER)
+        .filter_map(|record| parse_timeline_metadata(record).executor)
+        .map(|held| held.snapshot)
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -2705,8 +2843,19 @@ async fn persist_timeline_snapshot_record(
     tenant_ctx: &TenantContext,
     session_id: &str,
     snapshot: &SnapshotMetadata,
-    metadata: TimelineSnapshotMetadata,
+    mut metadata: TimelineSnapshotMetadata,
+    executor_id: Option<&str>,
 ) -> ServerResult<()> {
+    let provider = match executor_id {
+        Some(executor_id) => {
+            metadata.executor = Some(ExecutorHeldSnapshot {
+                executor_id: executor_id.to_string(),
+                snapshot: snapshot.clone(),
+            });
+            EXECUTOR_SNAPSHOT_PROVIDER
+        }
+        None => "agentharborfs",
+    };
     let has_session_row = state
         .session_store
         .get_session_for_tenant(
@@ -2730,7 +2879,7 @@ async fn persist_timeline_snapshot_record(
         id: 0,
         session_id: session_id.to_string(),
         ts: snapshot.created_at.to_rfc3339(),
-        provider: "agentharborfs".to_string(),
+        provider: provider.to_string(),
         ref_: Some(snapshot.id.clone()),
         path: Some(snapshot.workspace_path.clone()),
         parent_id: None,
@@ -2770,23 +2919,29 @@ async fn build_timeline_data(
     ));
     events.sort_by_key(SessionEvent::timestamp);
 
-    let mut snapshots = state
-        .agentharborfs_snapshots
-        .list_snapshots_for_tenant(
-            &ListSnapshotsQuery {
-                workspace_path: None,
-                session_id: Some(session_id.to_string()),
-                branch_id: None,
-            },
-            &tenant_id_string(tenant_ctx),
-            false,
-        )?
-        .snapshots;
+    let records = session_snapshot_records(state, tenant_ctx, session_id).await?;
+    // A hosted session's snapshots are held by its executor; the server holds
+    // only their registry entries.
+    let mut snapshots = if crate::hosted_workspace::served_by_executors(state) {
+        executor_snapshots_from_records(&records)
+    } else {
+        state
+            .agentharborfs_snapshots
+            .list_snapshots_for_tenant(
+                &ListSnapshotsQuery {
+                    workspace_path: None,
+                    session_id: Some(session_id.to_string()),
+                    branch_id: None,
+                },
+                &tenant_id_string(tenant_ctx),
+                false,
+            )?
+            .snapshots
+    };
     snapshots.sort_by(|left, right| {
         left.created_at.cmp(&right.created_at).then_with(|| left.id.cmp(&right.id))
     });
 
-    let records = session_snapshot_records(state, tenant_ctx, session_id).await?;
     let metadata_by_ref = timeline_metadata_keyed_by_ref(&records);
     let base_time = choose_base_time(&internal_session, &events, &snapshots);
 
@@ -3301,9 +3456,16 @@ pub async fn create_session(
 
     // Validate workspace path if provided. A hosted session's workspace is a
     // path on its executor, which this server neither reads nor checks against
-    // its own filesystem layout (the same rule `POST /api/v1/tasks` applies).
-    if let Some(ws_path) = workspace_path.as_ref().filter(|_| !hosted) {
-        validate_workspace_path(ws_path, &state.config.execution).map_err(|e| {
+    // its own filesystem layout: it is checked lexically, and the executor
+    // checks it against the roots it serves (the same rule `POST
+    // /api/v1/tasks` applies).
+    if let Some(ws_path) = workspace_path.as_ref() {
+        let checked = if hosted {
+            crate::hosted_workspace::validate_executor_workspace_path(ws_path)
+        } else {
+            validate_workspace_path(ws_path, &state.config.execution)
+        };
+        checked.map_err(|e| {
             tracing::warn!(
                 workspace_path = %ws_path,
                 error = %e,
@@ -4344,42 +4506,292 @@ async fn resolve_branch_envelope(
     }))
 }
 
-/// A hosted deployment does not branch a session on this server.
-///
-/// A branch forks its parent's workspace at a snapshot and runs there. Locally
-/// this server materializes the snapshot into a sibling directory of the
-/// parent's workspace (`materialize_snapshot`). A hosted session's workspace
-/// is a path on its organization's executor, and the server "does NOT mutate
-/// user filesystems" (`specs/REST-Service/API.md`, *Single-topology
-/// architecture*): materializing there would write a tenant-chosen path on the
-/// hosted server, and the session would then have to run on the PARENT's
-/// executor, which holds the workspace, not on this server.
-///
-/// The placement half is decided — a hosted branch runs on its parent's
-/// executor (`Hosted-Tenant-Isolation.md` §"Hosted session placement") — but
-/// the executor protocol cannot yet ask an executor to fork a workspace at a
-/// snapshot (`ExecuteAgent` carries no snapshot, and `ah agent start
-/// --from-snapshot` is not wired on remote executors), so until it can, a
-/// hosted branch is refused here, after the parent is authorized and before
-/// any filesystem, branch-registry or session side effect. See
-/// `issues/2026-10-10-a-hosted-session-cannot-be-branched-on-its-executor.org`.
-async fn refuse_hosted_branch(
+/// What [`create_hosted_session_branch`] forks.
+struct HostedBranch<'a> {
+    parent: &'a InternalSession,
+    parent_session_id: &'a str,
+    parent_task_id: Option<String>,
+    parent_team: Option<ah_local_db::TeamId>,
+    request: SessionBranchRequest,
+    envelope: Option<&'a BranchEnvelope>,
+}
+
+/// The snapshot a hosted branch forks from, resolved against the parent's
+/// timeline: the registry entries of the snapshots its executor holds.
+async fn resolve_hosted_branch_snapshot(
     state: &AppState,
     tenant_ctx: &TenantContext,
     parent_session_id: &str,
-) -> ServerResult<()> {
-    if crate::hosted_placement::local_execution_allowed(&state.config) {
-        return Ok(());
+    request: &SessionBranchRequest,
+) -> ServerResult<SnapshotMetadata> {
+    if request.snapshot_id.is_none() && request.moment_id.is_none() {
+        return Err(ServerError::BadRequest(
+            "snapshotId or momentId is required".to_string(),
+        ));
     }
-    let placement = crate::hosted_placement::placed_executor(state, tenant_ctx, parent_session_id)
-        .await?
-        .map(|_| "it runs on one of your organization's executors")
-        .unwrap_or("it has no executor placement");
-    Err(ServerError::NotImplemented(format!(
-        "Branching a hosted session is not available yet: {placement}, and a hosted branch \
-         must fork the parent's workspace on that executor, which the executor protocol \
-         cannot request yet. The hosted server never materializes or runs a branch itself"
-    )))
+    let data = build_timeline_data(state, tenant_ctx, parent_session_id).await?;
+    let by_id = match request.snapshot_id.as_deref() {
+        Some(id) => Some(
+            find_snapshot_by_id(&data.snapshots, id).cloned().ok_or_else(|| {
+                ServerError::NotFound(format!(
+                    "snapshot '{id}' is not on the timeline of session '{parent_session_id}'"
+                ))
+            })?,
+        ),
+        None => None,
+    };
+    let by_moment = request
+        .moment_id
+        .as_deref()
+        .and_then(|moment_id| find_snapshot_by_moment(&data, moment_id).cloned());
+    let snapshot = match (by_id, by_moment) {
+        (Some(snapshot), Some(moment_snapshot)) => {
+            if snapshot.id != moment_snapshot.id
+                && snapshot.content_id != moment_snapshot.content_id
+            {
+                return Err(ServerError::BadRequest(format!(
+                    "snapshotId '{}' does not match momentId '{}'",
+                    snapshot.id,
+                    request.moment_id.as_deref().unwrap_or_default()
+                )));
+            }
+            snapshot
+        }
+        (Some(snapshot), None) => snapshot,
+        (None, Some(snapshot)) => snapshot,
+        (None, None) => {
+            return Err(ServerError::NotFound(format!(
+                "moment '{}' did not resolve to a snapshot for session '{}'",
+                request.moment_id.as_deref().unwrap_or_default(),
+                parent_session_id
+            )));
+        }
+    };
+    if snapshot.session_id.as_deref() != Some(parent_session_id) {
+        return Err(ServerError::BadRequest(format!(
+            "snapshot '{}' does not belong to session '{}'",
+            snapshot.id, parent_session_id
+        )));
+    }
+    Ok(snapshot)
+}
+
+/// Branch a hosted session (`Hosted-Tenant-Isolation.md` §"Hosted session
+/// placement", "Branches"): the parent's executor forks the parent's workspace
+/// at the snapshot it holds, into a new workspace beside the parent's, with an
+/// AgentHarborFS branch of its own; the child is placed on that executor, and
+/// only there, atomically with its row, exactly as every hosted session is
+/// placed; the hosted server materializes, writes and runs nothing.
+///
+/// The branch inherits the parent's placement: the executor already passed the
+/// owner predicate for the parent's work, and it holds the snapshot.
+async fn create_hosted_session_branch(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    branch: HostedBranch<'_>,
+) -> ServerResult<SessionBranchResponse> {
+    let HostedBranch {
+        parent,
+        parent_session_id,
+        parent_task_id,
+        parent_team,
+        request,
+        envelope,
+    } = branch;
+    let snapshot =
+        resolve_hosted_branch_snapshot(state, tenant_ctx, parent_session_id, &request).await?;
+    let workspace = crate::hosted_workspace::HostedWorkspace::for_session(
+        state,
+        tenant_ctx,
+        parent_session_id,
+        &parent.session.workspace.mount_path,
+    )
+    .await?;
+    let child_session_id = uuid::Uuid::new_v4().to_string();
+    let branch_name = request
+        .name
+        .clone()
+        .or_else(|| request.moment_id.as_ref().map(|moment| format!("branch-{moment}")))
+        .unwrap_or_else(|| format!("branch-{}", &child_session_id[..8]));
+    let forked: MaterializedSnapshot = workspace
+        .call_json(
+            ah_executor_control_proto::WorkspaceOp::SnapshotMaterialize {
+                snapshot_id: snapshot.id.clone(),
+                purpose: ah_executor_control_proto::MaterializePurpose::Fork {
+                    child_session_id: child_session_id.clone(),
+                    branch_name: Some(branch_name.clone()),
+                },
+            },
+        )
+        .await?;
+    let executor_branch = forked.branch.ok_or_else(|| {
+        ServerError::Internal(format!(
+            "executor {} forked snapshot '{}' without a branch",
+            workspace.executor_id(),
+            snapshot.id
+        ))
+    })?;
+    let workspace_mount = forked.mount_path;
+
+    let now = chrono::Utc::now();
+    let status_event = SessionEvent::status(SessionStatus::Queued, now.timestamp_millis() as u64);
+    let base_snapshot = executor_branch.base_snapshot.clone();
+    let head_snapshot = executor_branch.head_snapshot.clone();
+    let injected_message_id = request
+        .injected_message
+        .as_ref()
+        .map(|_| format!("msg-{}", uuid::Uuid::new_v4()));
+    let prompt = request
+        .injected_message
+        .clone()
+        .unwrap_or_else(|| parent.session.task.prompt.clone());
+    let child_labels = envelope.map(|envelope| envelope.labels.clone()).unwrap_or_else(|| {
+        crate::sub_session_workspace::inherited_by_branch(&parent.session.task.labels)
+    });
+    let child_agent = envelope
+        .map(|envelope| envelope.agent.clone())
+        .unwrap_or_else(|| parent.session.agent.clone());
+
+    let child_session = Session {
+        id: child_session_id.clone(),
+        org_id: parent.session.org_id.clone(),
+        project_id: parent.session.project_id.clone(),
+        task: TaskInfo {
+            prompt: prompt.clone(),
+            attachments: parent.session.task.attachments.clone(),
+            labels: child_labels.clone(),
+        },
+        agent: child_agent,
+        runtime: parent.session.runtime.clone(),
+        workspace: WorkspaceInfo {
+            snapshot_provider: parent.session.workspace.snapshot_provider.clone(),
+            snapshot_preference: parent.session.workspace.snapshot_preference.clone(),
+            mount_path: workspace_mount.clone(),
+            host: parent.session.workspace.host.clone(),
+            devcontainer_details: parent.session.workspace.devcontainer_details.clone(),
+        },
+        vcs: parent.session.vcs.clone(),
+        sandbox: parent.session.sandbox.clone(),
+        llm_provider: parent.session.llm_provider.clone(),
+        status: SessionStatus::Queued,
+        created_at: now,
+        updated_at: now,
+        started_at: None,
+        ended_at: None,
+        parent_session_ids: vec![parent_session_id.to_string()],
+        continues_from: None,
+        forked_from: Some(SessionForkPoint {
+            parent_session_id: parent_session_id.to_string(),
+            moment_id: request.moment_id.clone(),
+            snapshot: snapshot_reference(&snapshot),
+            branch_id: Some(executor_branch.id.clone()),
+        }),
+        agentharborfs_branch_id: Some(executor_branch.id.clone()),
+        base_snapshot: Some(base_snapshot.clone()),
+        starting_point_selection: None,
+        starting_point_fallback_reason: None,
+        head_snapshot: Some(head_snapshot.clone()),
+        activity: Default::default(),
+        links: SessionLinks {
+            self_link: format!("/api/v1/sessions/{}", child_session_id),
+            events: format!("/api/v1/sessions/{}/events", child_session_id),
+            logs: format!("/api/v1/sessions/{}/logs", child_session_id),
+        },
+    };
+    let child_internal = InternalSession {
+        session: child_session,
+        logs: vec![],
+        events: vec![status_event],
+        observed_timeline: None,
+        output: None,
+        fleet_assignment: None,
+    };
+    let labels = if child_labels.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&child_labels).unwrap_or_default())
+    };
+    let launch_params = TaskLaunchParamsRecord {
+        id: 0,
+        session_id: child_session_id.clone(),
+        prompt: prompt.clone(),
+        repo_url: parent.session.vcs.repo_url.as_deref().and_then(redact_remote_url),
+        branch: parent.session.vcs.branch.clone(),
+        commit: parent.session.vcs.commit.clone(),
+        delivery: None,
+        instances: Some(1),
+        labels,
+        browser_automation: 1,
+        browser_profile: None,
+        chatgpt_username: None,
+        codex_workspace: Some(workspace_mount.clone()),
+    };
+    let record = crate::models::DatabaseSessionStore::record_for_insert(
+        &child_internal,
+        parent_task_id.clone(),
+    )
+    .map_err(|err| ServerError::Internal(format!("failed to build the branched session: {err}")))?;
+    let agent = &child_internal.session.agent;
+    let execute = crate::hosted_placement::execute_agent_request(
+        &child_session_id,
+        &agent.agent.software.to_string(),
+        &agent.model,
+        &prompt,
+        Some(workspace_mount.clone()),
+        None,
+        Vec::new(),
+    );
+    let job = crate::hosted_placement::place_session(
+        state,
+        tenant_ctx,
+        crate::hosted_placement::PlacedSession {
+            internal: child_internal,
+            record,
+            launch_params: Some(launch_params),
+            task_id: parent_task_id,
+            team: parent_team,
+            executor_id: workspace.executor_id().to_string(),
+            request: execute,
+        },
+    )
+    .await?;
+    if let Err(err) = state
+        .session_store
+        .register_parent_session(&child_session_id, parent_session_id)
+        .await
+    {
+        crate::hosted_placement::withdraw_placement(state, tenant_ctx, &child_session_id).await;
+        return Err(ServerError::Internal(format!(
+            "failed to register session DAG parent: {err}"
+        )));
+    }
+    crate::hosted_placement::spawn_jobs(state, tenant_ctx, vec![job]);
+    tracing::info!(
+        parent_session_id = %parent_session_id,
+        child_session_id = %child_session_id,
+        executor_id = %workspace.executor_id(),
+        snapshot_id = %snapshot.id,
+        "branched a hosted session on its parent's executor"
+    );
+
+    Ok(SessionBranchResponse {
+        id: child_session_id,
+        name: Some(branch_name),
+        parent_session_id: parent_session_id.to_string(),
+        parent_session_ids: vec![parent_session_id.to_string()],
+        moment_id: request.moment_id,
+        snapshot_id: snapshot.id,
+        branch_id: executor_branch.id,
+        base_snapshot,
+        head_snapshot,
+        workspace_mount,
+        status: SessionStatus::Queued,
+        injected_message_id,
+        // A hosted branch does not seed its parent's agent conversation yet
+        // (it starts fresh on the fork), so no context is reconstructed.
+        context_reconstruction: None,
+        context_reconstruction_warning: None,
+    })
 }
 
 async fn create_session_branch_from_request(
@@ -4395,7 +4807,6 @@ async fn create_session_branch_from_request(
     // needs it, not to decide whether the caller may have one — which is why
     // the two reads below may come back empty for a session this one admits.
     let parent = require_tenant_session(state, tenant_ctx, parent_session_id).await?;
-    refuse_hosted_branch(state, tenant_ctx, parent_session_id).await?;
     let parent_team = state
         .session_store
         .session_team_scope_for_tenant(
@@ -4499,6 +4910,23 @@ async fn create_session_branch_from_request(
     )
     .await?;
 
+    if crate::hosted_workspace::served_by_executors(state) {
+        // A hosted branch runs on its parent's executor, forked there from the
+        // parent's snapshot, which that executor holds.
+        return create_hosted_session_branch(
+            state,
+            tenant_ctx,
+            HostedBranch {
+                parent: &parent,
+                parent_session_id,
+                parent_task_id,
+                parent_team,
+                request,
+                envelope: envelope.as_ref(),
+            },
+        )
+        .await;
+    }
     let snapshot = resolve_branch_snapshot(state, tenant_ctx, parent_session_id, &request).await?;
     let child_session_id = uuid::Uuid::new_v4().to_string();
     let workspace_path =
@@ -4931,18 +5359,18 @@ pub async fn create_session_fs_snapshot(
     Json(request): Json<CreateSessionFsSnapshotRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionFsSnapshot>)> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    crate::hosted_placement::refuse_server_filesystem(&state.config, "A session snapshot")?;
     let label = request
         .label
         .filter(|label| !label.trim().is_empty())
         .unwrap_or_else(|| format!("Snapshot {}", Utc::now().format("%H:%M:%S")));
-    let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
-        workspace_path: internal_session.session.workspace.mount_path.clone(),
-        session_id: Some(session_id.clone()),
-        branch_id: internal_session.session.agentharborfs_branch_id.clone(),
-        name: Some(label.clone()),
-        org_id: Some(tenant_id_string(&tenant_ctx)),
-    })?;
+    let (snapshot, executor_id) = take_session_snapshot(
+        &state,
+        &tenant_ctx,
+        &internal_session,
+        internal_session.session.agentharborfs_branch_id.clone(),
+        label.clone(),
+    )
+    .await?;
     let (event_index, event_timestamp) = event_anchor_for_session(&state, &session_id).await;
     persist_timeline_snapshot_record(
         &state,
@@ -4959,7 +5387,9 @@ pub async fn create_session_fs_snapshot(
             snapshot_id: Some(snapshot.id.clone()),
             content_id: Some(snapshot.content_id.clone()),
             type_: Some("snapshot".to_string()),
+            executor: None,
         },
+        executor_id.as_deref(),
     )
     .await?;
 
@@ -4985,7 +5415,6 @@ pub async fn create_session_moment(
     Json(request): Json<CreateSessionMomentRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionMoment>)> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    crate::hosted_placement::refuse_server_filesystem(&state.config, "A session moment")?;
     let label = request
         .label
         .filter(|label| !label.trim().is_empty())
@@ -4995,13 +5424,14 @@ pub async fn create_session_moment(
         slugify_label(&label),
         Utc::now().timestamp_millis()
     );
-    let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
-        workspace_path: internal_session.session.workspace.mount_path.clone(),
-        session_id: Some(session_id.clone()),
-        branch_id: internal_session.session.agentharborfs_branch_id.clone(),
-        name: Some(moment_id.clone()),
-        org_id: Some(tenant_id_string(&tenant_ctx)),
-    })?;
+    let (snapshot, executor_id) = take_session_snapshot(
+        &state,
+        &tenant_ctx,
+        &internal_session,
+        internal_session.session.agentharborfs_branch_id.clone(),
+        moment_id.clone(),
+    )
+    .await?;
     let (event_index, event_timestamp) = event_anchor_for_session(&state, &session_id).await;
     persist_timeline_snapshot_record(
         &state,
@@ -5018,7 +5448,9 @@ pub async fn create_session_moment(
             snapshot_id: Some(snapshot.id.clone()),
             content_id: Some(snapshot.content_id.clone()),
             type_: request.type_.or_else(|| Some("user".to_string())),
+            executor: None,
         },
+        executor_id.as_deref(),
     )
     .await?;
 
@@ -5040,13 +5472,18 @@ pub async fn create_session_checkpoint(
     Json(request): Json<CreateSessionCheckpointRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateSessionCheckpointResponse>)> {
     let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    crate::hosted_placement::refuse_server_filesystem(&state.config, "A session checkpoint")?;
     let message = request
         .message
         .map(|message| message.trim().to_string())
         .filter(|message| !message.is_empty())
         .unwrap_or_else(|| "Agent Harbor checkpoint".to_string());
-    let branch = resolve_session_checkpoint_branch(&state, &tenant_ctx, &internal_session).await?;
+    // A hosted session's branches are on its executor, which this server's
+    // branch registry does not hold: its checkpoint names no branch.
+    let branch = if crate::hosted_workspace::served_by_executors(&state) {
+        None
+    } else {
+        resolve_session_checkpoint_branch(&state, &tenant_ctx, &internal_session).await?
+    };
     let branch_id = branch.as_ref().map(|branch| branch.id.clone());
     let base_snapshot = branch
         .as_ref()
@@ -5057,13 +5494,14 @@ pub async fn create_session_checkpoint(
         slugify_label(&message),
         Utc::now().timestamp_millis()
     );
-    let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
-        workspace_path: internal_session.session.workspace.mount_path.clone(),
-        session_id: Some(session_id.clone()),
-        branch_id: branch_id.clone(),
-        name: Some(snapshot_name.clone()),
-        org_id: Some(tenant_id_string(&tenant_ctx)),
-    })?;
+    let (snapshot, executor_id) = take_session_snapshot(
+        &state,
+        &tenant_ctx,
+        &internal_session,
+        branch_id.clone(),
+        snapshot_name.clone(),
+    )
+    .await?;
 
     let snapshot_ref = snapshot_reference(&snapshot);
     internal_session.session.agentharborfs_branch_id = branch_id.clone();
@@ -5098,7 +5536,9 @@ pub async fn create_session_checkpoint(
             snapshot_id: Some(snapshot.id.clone()),
             content_id: Some(snapshot.content_id.clone()),
             type_: Some("checkpoint".to_string()),
+            executor: None,
         },
+        executor_id.as_deref(),
     )
     .await?;
 
@@ -5145,6 +5585,18 @@ async fn resolve_session_checkpoint_branch(
     }))
 }
 
+/// What an executor answers for a materialized snapshot
+/// ([`ah_executor_control_proto::WorkspaceOp::SnapshotMaterialize`]).
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MaterializedSnapshot {
+    /// The materialized directory on the executor.
+    mount_path: String,
+    /// A fork's AgentHarborFS branch on the executor.
+    #[serde(default)]
+    branch: Option<AgentHarborFsBranchInfo>,
+}
+
 /// Seek to a timeline moment/snapshot through a read-only view response.
 pub async fn seek_session(
     Extension(tenant_ctx): Extension<TenantContext>,
@@ -5153,7 +5605,6 @@ pub async fn seek_session(
     Json(request): Json<SessionSeekRequest>,
 ) -> ServerResult<Json<SessionSeekResponse>> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    crate::hosted_placement::refuse_server_filesystem(&state.config, "A session seek")?;
     let (data, snapshot, seek_time) = resolve_timeline_snapshot(
         &state,
         &tenant_ctx,
@@ -5164,13 +5615,35 @@ pub async fn seek_session(
         request.ts,
     )
     .await?;
-    let mount_path = seek_workspace_path(&data.session, &snapshot.id, &state)?;
-    state.agentharborfs_snapshots.materialize_snapshot(&snapshot.id, &mount_path)?;
+    let mount_path = if crate::hosted_workspace::served_by_executors(&state) {
+        // The view is materialized on the session's executor, beside its
+        // workspace there; the hosted server writes nothing.
+        let workspace = crate::hosted_workspace::HostedWorkspace::for_session(
+            &state,
+            &tenant_ctx,
+            &session_id,
+            &data.session.workspace.mount_path,
+        )
+        .await?;
+        let materialized: MaterializedSnapshot = workspace
+            .call_json(
+                ah_executor_control_proto::WorkspaceOp::SnapshotMaterialize {
+                    snapshot_id: snapshot.id.clone(),
+                    purpose: ah_executor_control_proto::MaterializePurpose::Seek,
+                },
+            )
+            .await?;
+        materialized.mount_path
+    } else {
+        let mount_path = seek_workspace_path(&data.session, &snapshot.id, &state)?;
+        state.agentharborfs_snapshots.materialize_snapshot(&snapshot.id, &mount_path)?;
+        mount_path.to_string_lossy().to_string()
+    };
     Ok(Json(SessionSeekResponse {
         seek_time,
         fs_snapshot_id: snapshot.id.clone(),
         snapshot_id: snapshot.id.clone(),
-        mount_path: mount_path.to_string_lossy().to_string(),
+        mount_path,
         player_paused: request.pause_player.unwrap_or(true),
         workspace_view: "readonly".to_string(),
         snapshot: snapshot_reference(&snapshot),
@@ -5184,10 +5657,10 @@ pub async fn branch_session_from_moment(
     Path(parent_session_id): Path<String>,
     Json(request): Json<SessionBranchFromMomentRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionBranchFromMomentResponse>)> {
-    // Authorize, then refuse a hosted branch before resolving anything on this
-    // server's snapshot store (see `refuse_hosted_branch`).
+    // Authorize first. A hosted parent's timeline is the registry of the
+    // snapshots its executor holds, and its branch is forked there
+    // (`create_hosted_session_branch`).
     require_tenant_session(&state, &tenant_ctx, &parent_session_id).await?;
-    refuse_hosted_branch(&state, &tenant_ctx, &parent_session_id).await?;
     let (data, snapshot, branch_from_ts) = resolve_timeline_snapshot(
         &state,
         &tenant_ctx,
@@ -5818,16 +6291,42 @@ pub async fn resolve_session_path(
 ) -> ServerResult<Json<ah_rest_api_contract::ResolvePathResponse>> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     // A hosted session's workspace is a path on its executor: indexing it here
-    // would walk whatever this server holds at that tenant-chosen path.
-    crate::hosted_placement::refuse_server_filesystem(
-        &state.config,
-        "Resolving a path in a session's workspace",
-    )?;
+    // would walk whatever this server holds at that tenant-chosen path. The
+    // executor indexes its own workspace instead (`resolve_path_in_workspace`).
+    if crate::hosted_workspace::served_by_executors(&state) {
+        let workspace = crate::hosted_workspace::HostedWorkspace::for_session(
+            &state,
+            &tenant_ctx,
+            &session_id,
+            &internal_session.session.workspace.mount_path,
+        )
+        .await?;
+        let request_json = serde_json::to_string(&request).map_err(|err| {
+            ServerError::Internal(format!("failed to encode the resolve-path request: {err}"))
+        })?;
+        let response: ah_rest_api_contract::ResolvePathResponse = workspace
+            .inspect(ah_executor_control_proto::WorkspaceInspection::ResolvePath { request_json })
+            .await?;
+        return Ok(Json(response));
+    }
     let workspace_root = PathBuf::from(&internal_session.session.workspace.mount_path);
 
+    Ok(Json(resolve_path_in_workspace(&workspace_root, &request)?))
+}
+
+/// Resolve `request` against the file index of the workspace at
+/// `workspace_root` on this machine: the body of [`resolve_session_path`].
+///
+/// A local server runs it on the session's workspace; a hosted executor runs
+/// it on the session's workspace on its own disk
+/// ([`ah_executor_control_proto::WorkspaceInspection::ResolvePath`]).
+pub fn resolve_path_in_workspace(
+    workspace_root: &std::path::Path,
+    request: &ah_rest_api_contract::ResolvePathRequest,
+) -> ServerResult<ah_rest_api_contract::ResolvePathResponse> {
     // Build the workspace filename index at the viewed snapshot (whole
     // workspace, honoring ignore rules) and resolve the token.
-    let index = ah_recorder::link_resolver::WorkspaceIndex::build(&workspace_root)
+    let index = ah_recorder::link_resolver::WorkspaceIndex::build(workspace_root)
         .map_err(|e| ServerError::Internal(format!("failed to index workspace: {e}")))?;
     let resolver = ah_recorder::link_resolver::LinkResolver::new(
         index,
@@ -5848,8 +6347,8 @@ pub async fn resolve_session_path(
         }
     }
 
-    Ok(Json(
-        ah_rest_api_contract::ResolvePathResponse::from_candidates(candidates),
+    Ok(ah_rest_api_contract::ResolvePathResponse::from_candidates(
+        candidates,
     ))
 }
 

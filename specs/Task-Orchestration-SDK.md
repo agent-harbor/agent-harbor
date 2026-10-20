@@ -509,10 +509,9 @@ also lets the Manager fork its own execution (e.g. "try two
 implementation strategies in parallel from the same review point").
 
 In a hosted deployment the inherited fleet is the source session's
-executor: the branch runs there, where the snapshot lives, and never on
-the hosted server. The executor protocol cannot yet fork a workspace at a
-snapshot, so a hosted `branchSession` is refused with `501` until it can
-([Hosted-Tenant-Isolation.md §Branches](Hosted-Tenant-Isolation.md#branches-decided-placement-not-yet-implemented)).
+executor: that executor forks the snapshot it holds into the branch's
+workspace and the branch runs there, never on the hosted server
+([Hosted-Tenant-Isolation.md §Branches](Hosted-Tenant-Isolation.md#branches)).
 
 #### `subscribeEvents`
 

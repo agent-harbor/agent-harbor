@@ -5837,6 +5837,379 @@ async fn stored_account_preserves_refreshed_agent_home_credentials() {
     assert_eq!(registry_credentials, refreshed_credentials);
 }
 
+/// A fixture agy `StoredToken`. Every value is an obviously fake fixture
+/// string; `expiry` orders refreshes the way agy's Go `oauth2.Token` does.
+fn agy_fixture_token(access: &str, expiry: &str) -> serde_json::Value {
+    serde_json::json!({
+        "auth_method": "consumer",
+        "token": {
+            "access_token": access,
+            "token_type": "Bearer",
+            "refresh_token": format!("{access}-refresh"),
+            "expiry": expiry
+        }
+    })
+}
+
+fn read_json_fixture(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).expect("credential file should exist"))
+        .expect("credential file should hold JSON")
+}
+
+/// An agy account launch in a fresh AH-managed HOME, with an empty host home
+/// so neither the real `~/.gemini` nor the host keyring is involved.
+struct AgyAccountLaunchFixture {
+    _ah_home: tempfile::TempDir,
+    host_home: tempfile::TempDir,
+    _guards: Vec<EnvVarGuard>,
+    account: ah_credentials::Account,
+    args: AgentStartArgs,
+}
+
+impl AgyAccountLaunchFixture {
+    async fn new(stored: &serde_json::Value) -> Self {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let host_home = tempfile::TempDir::new().expect("temp host HOME should be created");
+        let guards = vec![
+            EnvVarGuard::set_path("AH_HOME", ah_home.path()),
+            EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path()),
+            EnvVarGuard::remove("GEMINI_DIR"),
+        ];
+        let account = ah_credentials::Account::new(
+            "work".to_string(),
+            ah_credentials::AgentSoftware::AntiGravity,
+        );
+        ah_credentials::storage::write_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            stored,
+            None,
+            None,
+        )
+        .await
+        .expect("stored agy account should be written");
+        let args = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "agy",
+            "--account",
+            "work",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ])
+        .args;
+        Self {
+            _ah_home: ah_home,
+            host_home,
+            _guards: guards,
+            account,
+            args,
+        }
+    }
+
+    async fn launch(&self) -> AgentLaunchConfig {
+        use super::super::account_resolution::ResolvedCredentials;
+        self.args
+            .build_agent_config(
+                AgentSoftware::AntiGravity,
+                &ResolvedCredentials::Account(Box::new(self.account.clone())),
+            )
+            .await
+            .expect("agy account launch config should build")
+    }
+
+    async fn registry(&self) -> serde_json::Value {
+        ah_credentials::storage::read_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &self.account,
+            None,
+        )
+        .await
+        .expect("registry credentials should be readable")
+    }
+}
+
+/// `ah agy --account` projects the stored login into BOTH files agy reads
+/// (the CLI stack's file under `GEMINI_DIR` and the login stack's jetski
+/// file under `HOME`), owner-only, and marks the OS keyring unavailable in
+/// the managed home so agy cannot read or overwrite the host login.
+#[tokio::test]
+#[serial_test::serial(custom_llm_api_env)]
+async fn agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring() {
+    let log = create_test_log("agy-account-projection");
+    let _failure_log = FailureLog(log.clone());
+    let stored = agy_fixture_token("fixture-agy-access", "2098-01-01T00:00:00Z");
+    let fx = AgyAccountLaunchFixture::new(&stored).await;
+    // An unrelated host login with a later expiry: agy tokens carry no account
+    // identity, so it must never be imported into the selected account.
+    let host_cli_file = fx.host_home.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(host_cli_file.parent().unwrap()).expect("mkdir host");
+    std::fs::write(
+        &host_cli_file,
+        agy_fixture_token("fixture-agy-host", "2099-01-01T00:00:00Z").to_string(),
+    )
+    .expect("write host agy file");
+    let config = fx.launch().await;
+    assert_eq!(
+        fx.registry().await,
+        stored,
+        "the host agy login must not be imported"
+    );
+    let home = config.home_dir.clone();
+    append_test_log(&log, &format!("managed home: {}", home.display()));
+
+    let cli_file = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    let jetski_file = home.join(".gemini/jetski-standalone-oauth-token");
+    assert_eq!(read_json_fixture(&cli_file), stored);
+    assert_eq!(read_json_fixture(&jetski_file), stored);
+    assert!(
+        !home.join(".credentials/agy.json").exists(),
+        "the generic fallback path is never read by agy and must not be written"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |path: &Path| std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode(&cli_file), 0o600);
+        assert_eq!(mode(&jetski_file), 0o600);
+        assert_eq!(mode(&home.join(".gemini")), 0o700);
+        assert_eq!(mode(&home.join(".gemini/antigravity-cli")), 0o700);
+    }
+
+    for marker in ah_agents::antigravity::keyring_unavailable_marker_paths(&home) {
+        let modified = std::fs::metadata(&marker)
+            .unwrap_or_else(|e| panic!("{} must exist: {e}", marker.display()))
+            .modified()
+            .expect("marker mtime");
+        let age = std::time::SystemTime::now().duration_since(modified).unwrap_or_default();
+        append_test_log(&log, &format!("marker {} age {age:?}", marker.display()));
+        assert!(
+            age < std::time::Duration::from_secs(60),
+            "{} must be fresh at launch",
+            marker.display()
+        );
+    }
+    let projection_marker: serde_json::Value =
+        read_json_fixture(&AgentStartArgs::agent_home_projection_marker_path(&home));
+    assert_eq!(
+        projection_marker["credential_path"],
+        ".gemini/antigravity-cli/antigravity-oauth-token"
+    );
+
+    // The adapter launches agy with HOME and GEMINI_DIR such that the two
+    // projected files are exactly the ones agy's two stacks read.
+    let command = ah_agents::antigravity::AntiGravityAgent::new()
+        .prepare_launch(config.clone())
+        .await
+        .expect("agy launch should prepare");
+    let envs: HashMap<String, Option<String>> = command
+        .as_std()
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|v| v.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    let env_path = |name: &str| envs.get(name).cloned().flatten().map(PathBuf::from);
+    assert_eq!(env_path("HOME"), Some(home.clone()));
+    let gemini_dir = env_path("GEMINI_DIR").expect("GEMINI_DIR must be set");
+    assert_eq!(
+        gemini_dir.join("antigravity-cli/antigravity-oauth-token"),
+        cli_file
+    );
+    assert_eq!(
+        home.join(ah_agents::antigravity::AGY_JETSKI_TOKEN_RELATIVE_PATH),
+        jetski_file
+    );
+    append_test_log(
+        &log,
+        "both token files, permissions, markers and env verified",
+    );
+}
+
+/// A token agy rotated during a session is re-imported at the next launch
+/// whichever of its two stacks wrote it, and is then projected into both.
+#[tokio::test]
+#[serial_test::serial(custom_llm_api_env)]
+async fn agy_account_reimports_a_token_rotated_into_either_file() {
+    let log = create_test_log("agy-account-reimport");
+    let _failure_log = FailureLog(log.clone());
+    let fx =
+        AgyAccountLaunchFixture::new(&agy_fixture_token("fixture-agy-v1", "2030-01-01T00:00:00Z"))
+            .await;
+    let home = fx.launch().await.home_dir;
+    let cli_file = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    let jetski_file = home.join(".gemini/jetski-standalone-oauth-token");
+
+    for (step, rotated_into, expiry) in [
+        ("v2", &jetski_file, "2031-01-01T00:00:00Z"),
+        ("v3", &cli_file, "2032-01-01T00:00:00Z"),
+    ] {
+        let rotated = agy_fixture_token(&format!("fixture-agy-{step}"), expiry);
+        std::fs::write(rotated_into, serde_json::to_vec_pretty(&rotated).unwrap())
+            .expect("agy refresh should update one token file");
+        // A refresh that left a file group/world-readable is re-projected
+        // owner-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(rotated_into, std::fs::Permissions::from_mode(0o644))
+                .expect("widen rotated file mode");
+        }
+        append_test_log(
+            &log,
+            &format!("{step} rotated into {}", rotated_into.display()),
+        );
+
+        let relaunched = fx.launch().await;
+        assert_eq!(relaunched.home_dir, home);
+        assert_eq!(
+            fx.registry().await,
+            rotated,
+            "{step}: the rotated token must be re-imported into the registry"
+        );
+        assert_eq!(read_json_fixture(&cli_file), rotated, "{step}: CLI file");
+        assert_eq!(
+            read_json_fixture(&jetski_file),
+            rotated,
+            "{step}: jetski file"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in [&cli_file, &jetski_file] {
+                let mode = std::fs::metadata(file).expect("metadata").permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{step}: {}", file.display());
+            }
+        }
+    }
+
+    // A copy that holds no usable login never displaces a usable one.
+    std::fs::write(&jetski_file, r#"{"auth_method":"consumer","token":{}}"#)
+        .expect("write unusable jetski file");
+    let before = fx.registry().await;
+    fx.launch().await;
+    assert_eq!(
+        fx.registry().await,
+        before,
+        "an unusable copy must not be re-imported"
+    );
+    assert_eq!(
+        read_json_fixture(&jetski_file),
+        before,
+        "the mirror is re-projected"
+    );
+    append_test_log(&log, "rotations from both files re-imported");
+}
+
+/// The agy projection target and its mirror are agy-only: every other
+/// agent keeps its native path and gains no mirror.
+#[test]
+fn agent_home_credential_paths_for_agy_and_unchanged_for_other_agents() {
+    let _log = create_test_log("agent-home-credential-paths");
+    assert_eq!(
+        AgentStartArgs::agent_home_credential_relative_path(AgentSoftware::AntiGravity),
+        PathBuf::from(".gemini/antigravity-cli/antigravity-oauth-token")
+    );
+    assert_eq!(
+        AgentStartArgs::agent_home_credential_mirror_relative_paths(AgentSoftware::AntiGravity),
+        vec![PathBuf::from(".gemini/jetski-standalone-oauth-token")]
+    );
+    for (agent, expected) in [
+        (AgentSoftware::Claude, ".claude/.credentials.json"),
+        (AgentSoftware::Codex, ".codex/auth.json"),
+        (AgentSoftware::Cursor, ".cursor/credentials.json"),
+        (AgentSoftware::CursorCli, ".cursor/credentials.json"),
+        (AgentSoftware::Copilot, ".config/github-copilot/hosts.json"),
+        (AgentSoftware::Grok, ".grok/auth.json"),
+        (AgentSoftware::Gemini, ".credentials/gemini.json"),
+        (AgentSoftware::Goose, ".credentials/goose.json"),
+    ] {
+        assert_eq!(
+            AgentStartArgs::agent_home_credential_relative_path(agent),
+            PathBuf::from(expected),
+            "{agent:?}"
+        );
+        assert!(
+            AgentStartArgs::agent_home_credential_mirror_relative_paths(agent).is_empty(),
+            "{agent:?} must not gain a mirror"
+        );
+    }
+}
+
+/// A remote agy launch receives the projected login under both of agy's
+/// token-file paths, and a file holding no usable login is not sent. A
+/// no-account launch falls back to the host's agy token files.
+#[tokio::test]
+#[serial_test::serial(remote_credential_home)]
+async fn remote_agy_credential_files_cover_both_token_paths() {
+    let log = create_test_log("remote-agy-credential-files");
+    let _failure_log = FailureLog(log.clone());
+    let host_home = tempfile::TempDir::new().expect("host home");
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+    let _gemini_dir = EnvVarGuard::remove("GEMINI_DIR");
+    let home = tempfile::TempDir::new().expect("agent home");
+    let config = AgentLaunchConfig::new(home.path()).copy_credentials(false);
+    let cli_file = home.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(cli_file.parent().unwrap()).expect("mkdir");
+
+    std::fs::write(&cli_file, r#"{"auth_method":"consumer","token":{}}"#).expect("write");
+    let files =
+        AgentStartArgs::remote_credential_files_for_config(AgentSoftware::AntiGravity, &config)
+            .await
+            .expect("remote files");
+    assert!(files.is_empty(), "an unusable agy token must not be sent");
+
+    let token = agy_fixture_token("fixture-agy-remote", "2099-01-01T00:00:00Z");
+    std::fs::write(&cli_file, token.to_string()).expect("write");
+    let files =
+        AgentStartArgs::remote_credential_files_for_config(AgentSoftware::AntiGravity, &config)
+            .await
+            .expect("remote files");
+    let paths: Vec<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
+    append_test_log(&log, &format!("remote paths: {paths:?}"));
+    assert_eq!(
+        paths,
+        [
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            ".gemini/jetski-standalone-oauth-token"
+        ]
+    );
+    for file in &files {
+        let sent: serde_json::Value = serde_json::from_str(&file.contents_utf8).expect("json");
+        assert_eq!(sent, token, "{}", file.relative_path);
+    }
+
+    // No-account launch with an empty managed home: the host's jetski file
+    // (the only host copy here) is sent under both paths.
+    let empty_home = tempfile::TempDir::new().expect("empty agent home");
+    let host_jetski = host_home.path().join(".gemini/jetski-standalone-oauth-token");
+    std::fs::create_dir_all(host_jetski.parent().unwrap()).expect("mkdir host");
+    let host_token = agy_fixture_token("fixture-agy-host-remote", "2099-01-01T00:00:00Z");
+    std::fs::write(&host_jetski, host_token.to_string()).expect("write host jetski");
+    let fallback = AgentLaunchConfig::new(empty_home.path()).copy_credentials(true);
+    let files =
+        AgentStartArgs::remote_credential_files_for_config(AgentSoftware::AntiGravity, &fallback)
+            .await
+            .expect("remote files");
+    assert_eq!(files.len(), 2, "host fallback must cover both token paths");
+    for file in &files {
+        let sent: serde_json::Value = serde_json::from_str(&file.contents_utf8).expect("json");
+        assert_eq!(sent, host_token, "{}", file.relative_path);
+    }
+    append_test_log(&log, "managed-home and host-fallback remote files verified");
+}
+
 /// Verifies startup can import a host-home credential refreshed outside AH
 /// even when file mtimes alone would make the registry copy look newer.
 #[tokio::test]

@@ -52,6 +52,7 @@ dependencies = [
  "ah-rest-client",
  "ah-rest-server",
  "ah-running-agent",
+ "ah-safety-harness",
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-server",
@@ -191,6 +192,7 @@ name = "agent-browser-profiles-utils"
 version = "0.6.14"
 dependencies = [
  "agent-browser-profiles",
+ "ah-foreign-sqlite",
  "browser-credentials-migration",
  "rusqlite",
  "tempfile",
@@ -821,6 +823,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-extensions",
+ "ah-foreign-sqlite",
  "ah-fs-snapshots-traits",
  "ah-hang-diag",
  "ah-ipc",
@@ -842,6 +845,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum 0.7.9",
+ "base64 0.22.1",
  "chrono",
  "ci-skip-tracker",
  "dirs 5.0.1",
@@ -850,6 +854,7 @@ dependencies = [
  "flate2",
  "fs2",
  "futures",
+ "hex",
  "libc",
  "llm-api-proxy",
  "prost",
@@ -1163,6 +1168,7 @@ dependencies = [
 name = "ah-browser-detect"
 version = "0.6.14"
 dependencies = [
+ "ah-foreign-sqlite",
  "glob",
  "rookie",
  "rusqlite",
@@ -1220,6 +1226,7 @@ dependencies = [
  "ah-file-ref",
  "ah-fleetctl",
  "ah-followerd",
+ "ah-foreign-sqlite",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
@@ -1284,8 +1291,11 @@ dependencies = [
  "atty",
  "axum 0.7.9",
  "base64 0.22.1",
+ "blake3",
  "browser-credentials-migration",
  "bytes",
+ "cap-fs-ext",
+ "cap-std",
  "cbc",
  "cfdkim",
  "chrono",
@@ -1388,6 +1398,7 @@ dependencies = [
  "winapi",
  "windows-sys 0.60.2",
  "x509-parser 0.16.0",
+ "zbus 3.15.2",
 ]
 
 [[package]]
@@ -1861,7 +1872,6 @@ dependencies = [
  "ah-notification-routing",
  "async-trait",
  "chrono",
- "ci-skip-tracker",
  "nix 0.30.1",
  "regex",
  "sandbox-core",
@@ -2156,6 +2166,19 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ah-foreign-sqlite"
+version = "0.6.14"
+dependencies = [
+ "libsqlite3-sys",
+ "rusqlite",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2464,6 +2487,7 @@ dependencies = [
  "ah-credentials",
  "ah-db-migrations",
  "ah-domain-types",
+ "ah-foreign-sqlite",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-vault",
@@ -3572,6 +3596,7 @@ dependencies = [
 name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
+ "ah-foreign-sqlite",
  "fastembed",
  "libloading 0.9.0",
  "ort",
@@ -5910,6 +5935,7 @@ dependencies = [
  "ah-authenticator",
  "ah-cred-test-server",
  "ah-credentials",
+ "ah-foreign-sqlite",
  "cbc",
  "chrono",
  "ci-skip-tracker",

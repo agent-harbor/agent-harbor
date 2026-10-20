@@ -658,6 +658,15 @@ impl LocalServices for RetainingLocalServices {
         self.inner.on_heartbeat(executor_id).await;
     }
 
+    async fn workspace(
+        &self,
+        session_id: &str,
+        root: &str,
+        op: ah_executor_control_proto::WorkspaceOp,
+    ) -> Result<ah_executor_control_proto::WorkspaceResult, PullRpcError> {
+        self.inner.workspace(session_id, root, op).await
+    }
+
     async fn on_goodbye(&self, executor_id: &str, reason: &str) {
         self.inner.on_goodbye(executor_id, reason).await;
     }

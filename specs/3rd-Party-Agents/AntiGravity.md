@@ -76,10 +76,51 @@ MCP configurations translate into the global `~/.gemini/config/mcp_config.json` 
 
 ### Credentials
 
+> **Status:** ✓ Import from the OS keyring and both token files | ✓ Account
+> projection into both token files | ⚠ Not yet verified against a live `agy`
+> 1.4.x; see [Known limitations](#known-limitations)
+
 Authentication is Google Account OAuth, performed in the Antigravity desktop
-shell or by running `agy` once and signing in. The resulting token is stored at
-`~/.gemini/antigravity-cli/antigravity-oauth-token` in the structured OAuth
-shape written by `agy`:
+shell or by running `agy` once and signing in. There is no API-key environment
+variable: the `agy` binary exposes no `AGY_API_KEY`.
+
+#### Where `agy` keeps its login
+
+> **Evidence basis.** This subsection is derived from static analysis of the
+> `agy` 1.3.5 binary (symbol names, string constants and their call sites),
+> not from a running 1.4.x. `strings` of the 1.4.2 binary shows the same
+> storage types and functions, so 1.4.x is reported to share this storage code.
+> It is to be confirmed on a host running 1.4.x; until then, treat the
+> details below as the best available reading rather than as observed
+> behaviour.
+
+`agy` has two credential stacks, and each keeps its own copy of the login:
+
+- the **CLI stack** (`auth.keyringAuth`, `auth.cliFileTokenStorage`);
+- the **login / language-server stack** (`codeassistclient.compositeTokenStorage`
+  over `KeyringTokenStorage` and a file token storage).
+
+Both store the login in the same places:
+
+1. **The OS keyring** (primary), through
+   [zalando/go-keyring](https://github.com/zalando/go-keyring), with service
+   `gemini` and account `antigravity`:
+   - Linux: a [Secret Service](https://specifications.freedesktop.org/secret-service/latest/)
+     item with attributes `service=gemini` and `username=antigravity`, holding
+     the raw value;
+   - macOS: a login-Keychain generic password with service `gemini` and account
+     `antigravity`. go-keyring stores the value as `go-keyring-base64:<base64>`,
+     or `go-keyring-encoded:<hex>` in older go-keyring releases, and strips the
+     prefix when reading.
+2. **Token files** (fallback), written only when the keyring cannot be used:
+   - CLI stack: `<GEMINI_DIR or ~/.gemini>/antigravity-cli/antigravity-oauth-token`.
+     This is also the only place older `agy` releases kept the login, so it is
+     called the _legacy_ file below.
+   - Login stack: `$HOME/.gemini/jetski-standalone-oauth-token`. This stack
+     ignores `GEMINI_DIR`.
+
+Every location holds the same `StoredToken` JSON, which wraps a Go
+[`oauth2.Token`](https://pkg.go.dev/golang.org/x/oauth2#Token):
 
 ```json
 {
@@ -93,9 +134,136 @@ shape written by `agy`:
 }
 ```
 
-The observed `auth_method` values are `consumer` and `gcp`; the usable access
-token is `token.access_token`, not a string-valued top-level `token`.
+The observed `auth_method` values are `consumer` and `gcp`. The usable access
+token is `token.access_token`, not a string-valued top-level `token`, and
+`token.expiry` is RFC 3339.
 
-There is no API-key environment variable: the `agy` binary exposes no
-`AGY_API_KEY`. `GEMINI_DIR` relocates the whole state directory, and is how
-Agent Harbor projects a managed home.
+**Read and save order.** Unless the stack runs file-only (below), it reads the
+keyring first and saves a new or refreshed login to the keyring. When a keyring
+operation fails, it touches its keyring-unavailable marker and uses its token
+file instead.
+
+**File-only triggers.** A stack skips the keyring entirely, for both reads and
+saves, when either of these holds:
+
+- **Its keyring-unavailable marker is fresh**: the file
+  `antigravity-keyring-unavailable` has an mtime less than one hour old. Only
+  the mtime matters. Each stack has its own marker:
+  - CLI stack: `<GEMINI_DIR>/antigravity-cli/cache/antigravity-keyring-unavailable`;
+  - login stack: `$HOME/.gemini/cache/antigravity-keyring-unavailable`.
+- **An environment detector fires**: WSL, a container (`/.dockerenv`), an SSH
+  session (`SSH_CONNECTION`, `SSH_CLIENT` or `SSH_TTY`), Android, or no D-Bus
+  session bus (neither `DBUS_SESSION_BUS_ADDRESS` nor an existing
+  `/run/user/<uid>/bus`).
+
+`agy` has no setting or variable that disables the keyring. `GEMINI_DIR`
+relocates the CLI stack's state directory; it does not relocate the login
+stack's files, and the keyring is per login session, not per `HOME`.
+
+#### `ah credentials import agy`
+
+`ah credentials import agy [NAME]` (alias `antigravity`) resolves the host's
+login in `agy`'s own order and takes the first usable candidate:
+
+1. ✓ the OS keyring entry (service `gemini`, account `antigravity`), with the
+   go-keyring prefixes decoded. On Linux the Secret Service lookup never
+   unlocks a locked collection, never shows a prompt, and gives up after 3
+   seconds. On macOS it runs `/usr/bin/security` by absolute path with a
+   scrubbed environment;
+2. ✓ the legacy file `<GEMINI_DIR or ~/.gemini>/antigravity-cli/antigravity-oauth-token`;
+3. ✓ the jetski file `~/.gemini/jetski-standalone-oauth-token`.
+
+Every candidate goes through the same validator: auth method `consumer` or
+`gcp` and a non-empty `token.access_token`. A candidate that is missing,
+unreadable, invalid or (for the keyring) unavailable is recorded and the next
+one is tried, so a keyring failure never hides a usable file.
+
+- ✓ Setting `AH_DISABLE_KEYCHAIN_FALLBACK` (to any value) disables every OS
+  keyring read Agent Harbor makes, including this one. The import then looks
+  at the two files only.
+- ✓ When no candidate is usable, the error names every location in order with
+  the reason it was not used, and never includes token content.
+- ✓ `ah health` locates the login the same way but only checks that the keyring
+  entry exists, without reading its secret, so macOS shows no Keychain access
+  dialog. Files are read and validated as for the import.
+- ✓ The login carries `token.refresh_token`, so the imported account is
+  recorded with `credential_kind = rotating-token`. It is not sealed into the
+  vault at import, the import prints the rotating-credential warning, and
+  `ah credentials push` uploads it only with `--include-rotating` (see
+  [Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md#sync-policy-by-credential-tier)).
+
+#### Launching a stored account (`ah agy --account <name>`)
+
+Agent Harbor launches `agy` with `HOME` set to the account's managed home and
+`GEMINI_DIR=<home>/.gemini`. For an account launch:
+
+- ✓ **Projection into both token files.** The stored login is written to
+  `<home>/.gemini/antigravity-cli/antigravity-oauth-token` and to
+  `<home>/.gemini/jetski-standalone-oauth-token`, so each stack finds it. A new
+  file is created with mode 0600; an existing one is restricted to 0600 before
+  it is rewritten. Every directory between the managed home and each file is
+  restricted to 0700 first.
+- ✓ **Keyring-unavailable markers.** Both stacks' markers in the managed home
+  are created, or have their mtime set to now, so `agy` runs file-only: it
+  neither reads the host user's keyring login ahead of the projected account
+  nor saves the account's refreshed token into the host keyring. Failing to
+  write a marker fails the launch. `DBUS_SESSION_BUS_ADDRESS` is left alone,
+  because clearing it does not stop `agy` from finding `/run/user/<uid>/bus`
+  and would break D-Bus users among the agent's commands.
+- ✓ **Freshest-copy re-import.** When the account is next launched, the managed
+  home's two token files are compared and the freshest usable copy is
+  re-imported: the later `token.expiry`, then the later mtime, and the legacy
+  file on a full tie. Unusable copies are skipped. A token rotated by either
+  stack is therefore kept.
+- ✓ Host token files are never imported into a stored account, because a
+  `StoredToken` carries no account identity. They remain candidates only for a
+  no-account remote launch.
+- ✓ **Remote executors** receive the login under both token paths. Files that
+  hold no usable login are skipped.
+
+#### Known limitations
+
+- ⚠ **The markers expire after one hour.** A session that runs longer may
+  resume using the keyring. Its next refresh is then saved into the host
+  keyring, and the rotated token is missing from the projected files that the
+  next launch re-imports. The markers are touched when the launch
+  configuration is built, not at spawn.
+- ⚠ **Remote executors get no markers.** A remote `agy` whose environment has
+  a working keyring is not kept off it.
+- ⚠ **A marker can still be fresh for a later no-account launch** in the same
+  managed home within the hour, which then also runs file-only.
+- ⚠ **Not verified against a live `agy` 1.4.x.** The storage model above comes
+  from static analysis of 1.3.5, and the integration tests use fixture tokens
+  and a fake Secret Service.
+
+These gaps are tracked in
+[issues/2026-10-20-agy-account-launches-stay-off-the-os-keyring-only-for-an-hour-and-only-locally.org](../../issues/2026-10-20-agy-account-launches-stay-off-the-os-keyring-only-for-an-hour-and-only-locally.org).
+
+#### Implementation
+
+- [`crates/ah-agents/src/os_keyring.rs`](../../crates/ah-agents/src/os_keyring.rs):
+  the read-only `KeyringReader` (macOS `security`, Linux Secret Service),
+  `AH_DISABLE_KEYCHAIN_FALLBACK`, and `decode_go_keyring_value`.
+- [`crates/ah-agents/src/antigravity.rs`](../../crates/ah-agents/src/antigravity.rs):
+  `AgyCredentialResolver` (`resolve`, `locate`), `AGY_KEYRING_ENTRY`, the token
+  file constants, and `mark_os_keyring_unavailable`.
+- [`crates/ah-cli/src/credentials/commands.rs`](../../crates/ah-cli/src/credentials/commands.rs):
+  `import_account` (rotating classification, no seal at import).
+- [`crates/ah-cli/src/agent/start.rs`](../../crates/ah-cli/src/agent/start.rs):
+  account projection, `freshest_agent_home_credentials`, and the remote
+  credential files.
+
+#### Key Integration Tests
+
+- [`crates/ah-cli/tests/credentials_commands.rs`](../../crates/ah-cli/tests/credentials_commands.rs):
+  `test_credentials_import_agy_reads_keyring_only_login` runs the real `ah`
+  binary against a fake Secret Service on a private `dbus-daemon`; the
+  legacy-file-only, jetski-only and no-login cases assert the imported account
+  and the error that names every location.
+- [`crates/ah-cli/tests/vault_sync_e2e.rs`](../../crates/ah-cli/tests/vault_sync_e2e.rs):
+  `e2e_imported_rotating_logins_stay_local_until_include_rotating` and
+  `e2e_minted_long_lived_claude_token_syncs_without_include_rotating`.
+- [`crates/ah-cli/src/agent/start_tests.rs`](../../crates/ah-cli/src/agent/start_tests.rs):
+  `agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring`,
+  `agy_account_reimports_a_token_rotated_into_either_file` and
+  `remote_agy_credential_files_cover_both_token_paths`.

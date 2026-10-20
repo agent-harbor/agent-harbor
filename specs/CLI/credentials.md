@@ -56,12 +56,32 @@ OPTIONS
 ### ah credentials add / import
 
 ```text
-ah credentials add <codex|claude|cursor|gemini|grok> [NAME] [--encrypted] [--passphrase <P>]
-ah credentials import <codex|claude|cursor|gemini|grok> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials add <codex|claude|cursor|gemini|grok|agy> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini|grok|agy> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
-  Launch agent-specific acquisition in an isolated temp HOME, extract credentials, write
-  registry entry, and mark status active/expired based on extraction metadata.
+  `add` launches agent-specific acquisition in an isolated temp HOME, extracts credentials,
+  writes a registry entry, and marks status active/expired based on extraction metadata.
+  On a device with a vault it then seals the entry for `push`/`sync`, whatever its kind:
+  adding a login for Agent Harbor is the opt-in into sync. A login whose payload carries a
+  refresh token anywhere is recorded with `credential_kind` `rotating-token`, as `import`
+  records it, and when it is sealed `add` prints the concurrent-use warning, because the
+  next plain `push` uploads it without one. Other payloads (an API key such as
+  `XAI_API_KEY`) keep an unrecorded kind and print no warning.
+
+  `import` copies the login the agent already holds on this host (home directory, OS
+  keyring) into a registry entry without re-authenticating. `antigravity` is an alias of
+  `agy`; `agy` is read from the OS keyring first, then from its two token files (see
+  [3rd-Party-Agents/AntiGravity.md](../3rd-Party-Agents/AntiGravity.md#ah-credentials-import-agy)),
+  and when nothing usable is found the error names every location checked.
+
+  An imported login whose payload carries a refresh token anywhere (an agy, `grok login`,
+  Codex or Claude OAuth login) is recorded with `credential_kind` `rotating-token`, is not
+  sealed into the vault, and prints the concurrent-use warning plus a note that only
+  `ah credentials push --include-rotating` uploads it. Other imported payloads are sealed
+  on a device with a vault, as `add` does. With `--json`, the output of both `add` and
+  `import` includes `credential_kind` and `vault_object` (null when not sealed); the notes
+  go to stderr.
 
 OPTIONS
   --encrypted                   Store the new account encrypted at rest.
@@ -302,8 +322,11 @@ DESCRIPTION
 
   Shareable soft credentials (`LongLivedIssuedToken`, `StaticKey`, `Migratable`
   `SessionBundle`) and enrolled hard factors sync by default. Rotating OAuth tokens
-  (`RotatingToken`) are sealed only when opted in (`mint`/`add`/`import` on a device
-  with a vault, or `--include-rotating`) and emit a concurrent-use warning.
+  (`RotatingToken`) are sealed only when opted in (`mint`/`add` on a device with a
+  vault, or `--include-rotating`) and emit a concurrent-use warning when sealed by
+  `mint`, `add` or `push`. `import` never opts in: an imported login that carries a refresh
+  token is kept out of the vault until `push --include-rotating` (see
+  `ah credentials add / import`).
 
 OPTIONS
   --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL
@@ -427,15 +450,15 @@ DESCRIPTION
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
   and `ah credentials import <FILE.ahc> [--overwrite]`
   ([Hard-Credential-Enrollment-and-Transfer.md](../Hard-Credential-Enrollment-and-Transfer.md)).
-- ☐ **Repository-scoped account routing preview, session account affinity, and 5-hour session-limit wait-out (`RAR2`–`RAR6`):**
+- ✓ **Repository-scoped account routing preview, session account affinity, and rate/usage-limit wait-out (`RAR2`–`RAR6`):**
 
   ```text
   ah credentials resolve [--agent <AGENT>] [--repo <NAME_OR_PATH>...] [--profile <EXECUTION_PROFILE>] [--explain] [--json]
   ```
 
-  - Resolves and explains the effective `allowed-providers`, `allowed-accounts`, matched `[[credentials.routing.rules]]` per layer, and selected account for a repository set or execution profile without starting a session.
+  - ✓ (`RAR6`) Resolves and explains the effective `allowed-providers`, `allowed-accounts`, matched `[[credentials.routing.rules]]` per layer, and selected account for a repository set or execution profile without starting a session.
   - ✓ (`RAR5`) Session launch commands that run the agent through `ah agent start` (`ah agent start`, the agent launchers `ah claude`, `ah codex`, `ah gemini`, `ah grok`, …, and `ah session new`, which share the launch flags) accept `--wait-out-session-limit-up-to <DURATION>` (or integer minutes `N`; env `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO`) to override `credentials.switching.wait-out-session-limit-up-to` (default `15m`) for that session; the value reaches the LLM API proxy's credential switcher with the proxy session. `ah task` has no such flag: daemon-executed tasks run `ah agent start` without `--llm-api-proxy-url`, so they get no managed proxy session and no wait-out; the managed proxy (and with it the wait-out) applies to launches given `--llm-api-proxy-url`, which resolve the value from the flag, the environment and the configuration where they run.
-  - `ah session show <ID> [--json]` and `ah execution-profile preview` surface `associated_account`, `associated_provider`, `account_lineage`, `governed_repositories` ($\text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$), `allowed_providers`, `allowed_accounts`, and any active `rate_limit_wait` state (`reset_at`, `remaining_seconds`, `wait_out_up_to_seconds`)
+  - ✓ (`RAR6`) `ah session show <ID> [--json]` and `ah execution-profile preview` surface `associated_account`, `associated_provider`, `account_lineage`, `governed_repositories` ($\text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$), `allowed_providers`, `allowed_accounts`, and any active `rate_limit_wait` state (`reset_at`, `remaining_seconds`, `wait_out_up_to_seconds`)
     ([Credentials-Management.md](../Credentials-Management.md)).
 
 ---

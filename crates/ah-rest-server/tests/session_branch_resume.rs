@@ -36,7 +36,7 @@ use ah_rest_api_contract::{
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::branch_resume::{BranchResume, LAUNCH_RESUME_LABEL, resume_launch_for};
-use ah_rest_server::models::{InternalSession, SessionStore};
+use ah_rest_server::models::{InternalSession, SessionInsertProbe, SessionStore};
 use ah_rest_server::{
     Server, ServerConfig, dependencies::DefaultServerDependencies, state::AppState,
 };
@@ -91,6 +91,14 @@ impl RunningServer {
 /// A REST server over read-only dependencies (no task execution), with its
 /// session store, which the tests use to stage parent sessions.
 async fn start_server(temp: &Path) -> anyhow::Result<(RunningServer, Arc<dyn SessionStore>)> {
+    start_server_with(temp, None).await
+}
+
+/// [`start_server`], with `insert_probe` (when given) on its session store.
+async fn start_server_with(
+    temp: &Path,
+    insert_probe: Option<Arc<dyn SessionInsertProbe>>,
+) -> anyhow::Result<(RunningServer, Arc<dyn SessionStore>)> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,
         database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
@@ -98,7 +106,11 @@ async fn start_server(temp: &Path) -> anyhow::Result<(RunningServer, Arc<dyn Ses
         enable_cors: true,
         ..ServerConfig::default()
     };
-    let deps = DefaultServerDependencies::new_read_only(config).await?;
+    let deps = match insert_probe {
+        Some(probe) => DefaultServerDependencies::new_read_only_with_insert_probe(config, probe),
+        None => DefaultServerDependencies::new_read_only(config),
+    }
+    .await?;
     let (state, abort_handles): (AppState, _) = deps.into_state_with_abort_handles();
     assert!(
         abort_handles.is_empty(),
@@ -701,5 +713,128 @@ async fn a_refused_branch_leaves_no_workspace_copy_or_branch_record() -> anyhow:
     );
 
     branch.server.stop().await;
+    Ok(())
+}
+
+/// Fails every session insert, once armed, between its row and its commit —
+/// the last point an insert can fail at — and records which sessions it
+/// failed.
+#[derive(Debug, Default)]
+struct FailingSessionInsert {
+    armed: std::sync::atomic::AtomicBool,
+    failed: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl SessionInsertProbe for FailingSessionInsert {
+    async fn row_written(&self, session_id: &str) -> anyhow::Result<()> {
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.failed.lock().expect("failed inserts").push(session_id.to_string());
+        anyhow::bail!("injected failure of the session insert of {session_id}")
+    }
+}
+
+/// A branch whose child session cannot be persisted answers with an error and
+/// leaves nothing behind: not the child session (the store published it to
+/// its caches before the insert failed), not the workspace copy it named, and
+/// not the AgentHarborFS branch record.
+#[tokio::test]
+async fn a_branch_whose_session_insert_fails_leaves_no_session_workspace_or_branch()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("insert-failure");
+    let root = tempfile::tempdir()?;
+    let probe = Arc::new(FailingSessionInsert::default());
+    let (server, store) = start_server_with(
+        root.path(),
+        Some(Arc::clone(&probe) as Arc<dyn SessionInsertProbe>),
+    )
+    .await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+
+    let workspace = root.path().join("workspace-insert-failure");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("story.txt"), "base\n")?;
+    let task = client
+        .create_task(&task_request(
+            &workspace,
+            "insert-failure parent",
+            HashMap::new(),
+        ))
+        .await?;
+    let parent_id = task.session_ids.first().expect("parent session id").clone();
+    // A recorded version, so the branch gets as far as persisting its child.
+    stage(
+        &store,
+        &parent_id,
+        AgentSoftware::Codex,
+        Some(history(AgentType::Codex, &workspace)),
+    )
+    .await;
+    let snapshot = client
+        .create_session_fs_snapshot(
+            &parent_id,
+            &CreateSessionFsSnapshotRequest {
+                label: Some("fork point".to_string()),
+                description: None,
+            },
+        )
+        .await?;
+    let sessions_before = store.list_sessions(&Default::default()).await?;
+    let branches_before = client.list_agentharborfs_branches(None).await?.branches.len();
+
+    probe.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = client
+        .branch_session(
+            &parent_id,
+            &SessionBranchRequest {
+                snapshot_id: Some(snapshot.id.clone()),
+                name: Some("insert-failure-child".to_string()),
+                injected_message: Some(INJECTED.to_string()),
+                ..SessionBranchRequest::default()
+            },
+        )
+        .await;
+    log.record(format!("branch: {refused:?}"));
+    assert!(refused.is_err(), "the branch answers with an error");
+    let failed = probe.failed.lock().expect("failed inserts").clone();
+    log.record(format!("failed inserts: {failed:?}"));
+    let [child_id] = failed.as_slice() else {
+        panic!("the branch's child insert, and only it, failed: {failed:?}");
+    };
+
+    assert!(
+        store.get_session(child_id).await?.is_none(),
+        "the child is not served from the cache"
+    );
+    let sessions_after = store.list_sessions(&Default::default()).await?;
+    assert!(
+        !sessions_after.iter().any(|session| &session.id == child_id),
+        "the child is not listed"
+    );
+    assert_eq!(sessions_after.len(), sessions_before.len());
+
+    let copies = root.path().join(".ah-session-branches");
+    let left: Vec<_> = match fs::read_dir(&copies) {
+        Ok(entries) => {
+            entries.map(|entry| entry.map(|entry| entry.path())).collect::<Result<_, _>>()?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err.into()),
+    };
+    log.record(format!("workspace copies left: {left:?}"));
+    assert!(
+        left.is_empty(),
+        "no workspace copy is left behind: {left:?}"
+    );
+    let branches = client.list_agentharborfs_branches(None).await?.branches;
+    assert_eq!(
+        branches.len(),
+        branches_before,
+        "no branch record is left behind: {branches:?}"
+    );
+
+    server.stop().await;
     Ok(())
 }

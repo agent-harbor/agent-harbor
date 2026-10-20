@@ -1,0 +1,15 @@
+● Reading the changelog.
+● Bash(cat CHANGELOG.md)
+  ⎿  Waiting…
+─────────────────────────────────────────────────────────────────────────────────
+ Bash command
+
+ cat CHANGELOG.md
+ Read the changelog
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for cat commands in this project
+   3. No, and tell Claude what to do differently (esc)
+
+ Esc to cancel · Tab to amend

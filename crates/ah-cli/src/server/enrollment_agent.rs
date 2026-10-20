@@ -224,6 +224,11 @@ impl EnrollmentAgentArgs {
             control_socket = %paths.control_socket.display(),
             "starting enrollment-daemon"
         );
+        // The directories this daemon actually runs with are its own: no
+        // hosted workspace root or agent `cwd` may reach them, and no
+        // configured session account may read its registry or connect to its
+        // control socket (`specs/Executor-Enrollment.md` §6.9, §2.3.3).
+        crate::server::enrollment_pool::executor_workspace_state().protect_enrollment_paths(&paths);
 
         // M11: resolve §2.3.1 group GIDs up-front so a startup failure
         // is detected before we touch any persistent state. The

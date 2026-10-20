@@ -71,11 +71,5 @@ sandbox-core = { workspace = true }
 # Linux sandbox provisioner.  `sandbox-core` backs the production
 # `LinuxSandboxProvisioner` (native user/mount/PID/net namespaces,
 # seccomp; Bwrap-Retirement M2).
-# The native sandbox tests record a tracked skip where this host cannot give
-# the sandbox its own mount tree (see `sandbox_run_available` in
-# `src/sandbox.rs`), the way four other suites already skip when
-# `ah sandbox` cannot start.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-ci-skip-tracker = { workspace = true }
 # Lifecycle integration test opens an on-disk sqlite database via
 # ah-local-db; that dependency is already in `[dependencies]`.

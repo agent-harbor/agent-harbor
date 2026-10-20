@@ -55,6 +55,13 @@ path = "src/bin/deferred_delete_probe.rs"
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 signal-hook = "0.3"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# `tests/common/fake_secret_service.rs` serves a fake freedesktop Secret
+# Service on a private bus. The `ah` binary's real `secret-service` client
+# (zbus 3) reads an agy keyring entry from it. zbus 3 is already in the graph
+# through `ah-browser-detect` and `secret-service`.
+zbus = "3"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 agentharborfs = { workspace = true }
 ah-macos-launcher = { workspace = true }
@@ -389,6 +396,9 @@ ah-extensions = { workspace = true }
 ah-file-ref = { workspace = true }
 ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
+# SDS2: the cookie importer opens browser stores with the untrusted-database
+# hardening and hands `rookie` only a validated private copy.
+ah-foreign-sqlite = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 # `ah agent evidence show` reads the Anti-Halting Monitor's persisted
@@ -472,7 +482,10 @@ anyhow = { workspace = true }
 async-trait = "0.1"
 atty = "0.2"
 base64 = { workspace = true }
+blake3 = "1.8"
 browser-credentials-migration = { workspace = true }
+cap-fs-ext = { workspace = true }
+cap-std = { workspace = true }
 
 # Time handling
 chrono = { workspace = true }

@@ -111,15 +111,16 @@ pub fn refuse_unavailable_execution(config: &ServerConfig) -> ServerResult<Sessi
 
 /// Refuse to touch this server's own filesystem on a tenant's behalf.
 ///
-/// The server-side AgentHarborFS routes (a session's filesystem snapshot,
-/// moment, checkpoint and seek, and `POST /api/v1/snapshots`) read or write
-/// the session's workspace path ON THIS SERVER. In a hosted deployment that
-/// path names a directory on the organization's executor, which the server
-/// never validates: reading it here snapshots whatever the hosted server holds
-/// at that path, and the snapshot's manifest and blobs hand it to the tenant.
-/// The routes refuse with `501` after authorizing the caller and before any
-/// filesystem access, until they act on the session's executor. See
-/// `issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org`.
+/// A hosted session's workspace path, and a hosted task's, name a directory on
+/// the organization's executor, which the server never validates: reading it
+/// here would hand whatever the hosted server holds at that path to the
+/// tenant. Every route that has an executor to ask serves the workspace from
+/// that executor instead ([`crate::hosted_workspace`], Batch E1). The routes
+/// left calling this have none: the git-worktree fallback of a session with no
+/// executor placement, and the `workspacePath` filters of the snapshot and
+/// branch listings, which would probe this server's own directories. They
+/// refuse with `501` after authorizing the caller and before any filesystem
+/// access (`specs/Hosted-Tenant-Isolation.md` §"The server's own filesystem").
 pub fn refuse_server_filesystem(config: &ServerConfig, operation: &str) -> ServerResult<()> {
     if local_execution_allowed(config) {
         return Ok(());

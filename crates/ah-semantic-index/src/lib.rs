@@ -103,6 +103,11 @@ pub enum SearchMode {
 pub enum SemanticIndexError {
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    /// A docset database was refused by the untrusted-database hardening
+    /// (`ah-foreign-sqlite`): it failed `quick_check`, or a setting did not
+    /// take effect.
+    #[error("foreign database error: {0}")]
+    ForeignDatabase(#[from] ah_foreign_sqlite::ForeignSqliteError),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]

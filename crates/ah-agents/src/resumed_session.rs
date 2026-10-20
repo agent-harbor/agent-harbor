@@ -442,13 +442,22 @@ const SQLITE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// session already in the store (carried on an earlier launch of the same
 /// record, and perhaps continued since) is kept as it is.
 pub fn carry_goose_session(source_db: &Path, sessions_db: &Path) -> AgentResult<String> {
-    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    use rusqlite::{Connection, OptionalExtension};
 
     let sqlite_error = |what: &str, error: rusqlite::Error| {
         carry_error(format!("{what} (goose session store): {error}"))
     };
-    let source = Connection::open_with_flags(source_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|error| sqlite_error("opening the seeded session", error))?;
+    // The seeded store was written by the agent: open it with the
+    // untrusted-database hardening (`ah-foreign-sqlite`).
+    let source = ah_foreign_sqlite::open_foreign_sqlite(
+        source_db,
+        ah_foreign_sqlite::ForeignOpenOptions::new(),
+    )
+    .map_err(|error| {
+        carry_error(format!(
+            "opening the seeded session (goose session store): {error}"
+        ))
+    })?;
     let session_id: String = source
         .query_row(
             "SELECT id FROM sessions ORDER BY updated_at DESC, created_at DESC LIMIT 1",
@@ -597,14 +606,22 @@ fn shared_columns(
 /// missing messages and parts, so other sessions are untouched and a session
 /// continued since an earlier import keeps its later turns.
 pub fn opencode_import_document(source_db: &Path) -> AgentResult<(String, serde_json::Value)> {
-    use rusqlite::{Connection, OpenFlags};
     use serde_json::{Map, Value, json};
 
     let sqlite_error = |what: &str, error: rusqlite::Error| {
         carry_error(format!("{what} (opencode session store): {error}"))
     };
-    let source = Connection::open_with_flags(source_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|error| sqlite_error("opening the seeded session", error))?;
+    // The seeded store was written by the agent: open it with the
+    // untrusted-database hardening (`ah-foreign-sqlite`).
+    let source = ah_foreign_sqlite::open_foreign_sqlite(
+        source_db,
+        ah_foreign_sqlite::ForeignOpenOptions::new(),
+    )
+    .map_err(|error| {
+        carry_error(format!(
+            "opening the seeded session (opencode session store): {error}"
+        ))
+    })?;
     let (id, project_id, slug, directory, title, version, created, updated): (
         String,
         String,

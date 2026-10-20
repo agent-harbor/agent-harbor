@@ -2217,7 +2217,8 @@ impl TaskExecutor {
             "stopped or cancelled before its agent started; abandoning the launch"
         );
         self.cleanup_session_socket(session_id).await;
-        self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+            .await;
         if let Some(session) = self.session_store.get_session(session_id).await? {
             self.cleanup_session_snapshots(&session.session).await?;
         }
@@ -5008,7 +5009,10 @@ impl TaskExecutor {
         // from the shim (LD_PRELOAD/DYLD_INSERT_LIBRARIES) and forwards them as
         // SessionEvents to SSE clients.
         if self.enable_command_tracing {
-            match self.start_command_trace_bridge(session_id, &env_vars).await {
+            match self
+                .start_command_trace_bridge(session_id, &env_vars, launch_context.plan.as_ref())
+                .await
+            {
                 Ok(socket_path) => {
                     info!(
                         session_id = %session_id,
@@ -5768,13 +5772,15 @@ impl TaskExecutor {
     /// `AH_CMDTRACE_SOCKET` environment variable.
     ///
     /// `child_env` is the environment the launch hands the agent's process on
-    /// top of this server's: the recording's agent version is probed only
-    /// when it does not redirect the agent binary (see
+    /// top of this server's, and `plan` the launch envelope it runs under: the
+    /// recording's agent version is probed only when neither moves the agent
+    /// binary away from the one this server resolves (see
     /// [`recorded_agent_version`]).
     async fn start_command_trace_bridge(
         &self,
         session_id: &str,
         child_env: &[(String, String)],
+        plan: Option<&crate::sub_session_workspace::SubSessionLaunchPlan>,
     ) -> Result<PathBuf> {
         // Create a unique socket path for this session's command trace.
         // Keep the path short to satisfy Unix socket path length limits (108 bytes on Linux).
@@ -5820,9 +5826,12 @@ impl TaskExecutor {
             let adapters = Arc::clone(&self.shim_event_adapters);
             let session_store = Arc::clone(&self.session_store);
             let probe_session_id = session_id.to_string();
-            let child_env = child_env.to_vec();
+            let launch = RecordedAgentLaunch {
+                child_env: child_env.to_vec(),
+                runs_on_this_host: plan.is_none_or(|plan| plan.agent_runs_on_this_host),
+            };
             let probe = tokio::spawn(async move {
-                let Some(version) = recorded_agent_version(&agent, &child_env).await else {
+                let Some(version) = recorded_agent_version(&agent, &launch).await else {
                     return;
                 };
                 let mut adapters = adapters.lock().await;
@@ -6904,7 +6913,8 @@ impl TaskExecutor {
             self.cleanup_session_socket(&session_id).await;
 
             // Clean up command trace bridge if it exists
-            self.cleanup_command_trace_bridge(&session_id).await;
+            self.cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+                .await;
 
             if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
                 let already_terminal = internal_session.session.status.is_terminal();
@@ -7145,7 +7155,8 @@ impl TaskExecutor {
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
-            self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+                .await;
             self.cleanup_session_snapshots(&session.session).await?;
             self.cleanup_provisioned_workspace(session_id).await?;
             self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
@@ -7163,7 +7174,8 @@ impl TaskExecutor {
         self.cleanup_session_socket(session_id).await;
 
         // Clean up command trace bridge if it exists
-        self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+            .await;
         self.cleanup_session_snapshots(&session.session).await?;
         self.cleanup_provisioned_workspace(session_id).await?;
         self.cleanup_provider_native_image_launch(session_id).await?;
@@ -7298,7 +7310,8 @@ impl TaskExecutor {
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
-            self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+                .await;
             self.cleanup_session_snapshots(&session.session).await?;
             self.cleanup_provisioned_workspace(session_id).await?;
             self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
@@ -7314,7 +7327,8 @@ impl TaskExecutor {
         .await?;
 
         self.cleanup_session_socket(session_id).await;
-        self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+            .await;
         self.cleanup_session_snapshots(&session.session).await?;
         self.cleanup_provisioned_workspace(session_id).await?;
         self.cleanup_provider_native_image_launch(session_id).await?;
@@ -7327,13 +7341,14 @@ impl TaskExecutor {
     /// This gracefully shuts down the bridge, removes the socket file, and cleans
     /// up the ShimEventAdapter. The final ObservedEventTimeline is persisted to
     /// the session store before cleanup.
-    async fn cleanup_command_trace_bridge(&self, session_id: &str) {
-        // The final timeline carries the agent version, so the probe that
-        // records it (bounded by `RECORDED_AGENT_VERSION_PROBE_TIMEOUT`) is
-        // waited for first.
+    ///
+    /// The final timeline carries the agent version, so the probe that records
+    /// it is settled first — how, `teardown` decides
+    /// ([`settle_recording_version_probe`]).
+    async fn cleanup_command_trace_bridge(&self, session_id: &str, teardown: TraceBridgeTeardown) {
         let version_probe = self.recording_version_probes.lock().await.remove(session_id);
         if let Some(version_probe) = version_probe {
-            let _ = version_probe.await;
+            settle_recording_version_probe(session_id, version_probe, teardown).await;
         }
 
         // Clean up the ShimEventAdapter and persist final timeline
@@ -9731,6 +9746,74 @@ fn task_prompt_to_user_input_event(prompt: &str) -> SessionEvent {
 /// binary. Past it the recording records no version.
 const RECORDED_AGENT_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How much longer a session whose agent exited on its own waits for a version
+/// probe still running. A `--version` answers in well under a second; one
+/// that has not answered by the time the agent is done and this has passed is
+/// not going to, and every other finished session's cleanup is queued behind
+/// this one.
+const RECORDED_AGENT_VERSION_COMPLETION_WAIT: Duration = Duration::from_secs(5);
+
+/// Why a session's command trace bridge is being torn down, which decides how
+/// long its recording waits for the agent's version
+/// ([`settle_recording_version_probe`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceBridgeTeardown {
+    /// The agent exited on its own. The version is still worth a short wait.
+    Finished,
+    /// A stop, a cancel, or a launch withdrawn before its agent started. The
+    /// caller is waiting for the session to be torn down, and bookkeeping for
+    /// its recording must not hold that up.
+    Interrupted,
+}
+
+/// Settle `session_id`'s recording version probe before its final timeline is
+/// persisted.
+///
+/// A [`TraceBridgeTeardown::Finished`] session waits for it, at most
+/// [`RECORDED_AGENT_VERSION_COMPLETION_WAIT`]; an
+/// [`TraceBridgeTeardown::Interrupted`] one does not wait. A probe still
+/// running then is aborted, and the recording records no version. Every
+/// adapter a recording probes (the forkable agents, see
+/// [`recorded_agent_version`]) spawns its `--version` with `kill_on_drop`, so
+/// aborting the probe kills the agent binary it is waiting on; the aborted task is awaited so
+/// that has happened by the time this returns.
+async fn settle_recording_version_probe(
+    session_id: &str,
+    mut probe: tokio::task::JoinHandle<()>,
+    teardown: TraceBridgeTeardown,
+) {
+    let wait = match teardown {
+        TraceBridgeTeardown::Finished => RECORDED_AGENT_VERSION_COMPLETION_WAIT,
+        TraceBridgeTeardown::Interrupted => Duration::ZERO,
+    };
+    if !wait.is_zero() && tokio::time::timeout(wait, &mut probe).await.is_ok() {
+        // Joined: it answered (or gave up) in time.
+        return;
+    }
+    if !probe.is_finished() {
+        debug!(
+            session_id = %session_id,
+            ?teardown,
+            "the agent's --version probe had not answered; its recording records no version"
+        );
+        probe.abort();
+    }
+    let _ = probe.await;
+}
+
+/// Where a recorded launch runs its agent's binary, as far as the executor
+/// knows it when the launch starts ([`recorded_agent_version`]).
+#[derive(Clone, Debug)]
+struct RecordedAgentLaunch {
+    /// What the launch adds to this server's environment for the agent's
+    /// process.
+    child_env: Vec<(String, String)>,
+    /// Whether the agent runs on this host at all, from the launch plan
+    /// ([`crate::sub_session_workspace::SubSessionLaunchPlan::agent_runs_on_this_host`]);
+    /// `true` for a launch without one.
+    runs_on_this_host: bool,
+}
+
 /// The agent type an executor recording of a session running `agent` is
 /// labelled with: the session's own agent (the spelling `ah agent start`
 /// launches it by, mapped as a dormant resume maps it).
@@ -9749,22 +9832,27 @@ fn recorded_agent_type(agent: &ah_domain_types::AgentChoice) -> AgentType {
 /// source recorded (`specs/Native-Session-Migration.md` R5).
 ///
 /// `None` — never a placeholder — when the agent is launched through an ACP
-/// command (the binary that runs is that command, not the agent's), when
-/// `child_env` (what the launch adds to this server's environment for the
-/// agent's process) redirects the agent binary, so the binary resolved here
-/// would not be the one that runs, when no branch can fork into the agent
-/// (its version is never stamped, and some such adapters report a fallback
-/// rather than a probed version), or when the agent does not report a
-/// version in time.
+/// command (the binary that runs is that command, not the agent's), when the
+/// launch runs the agent somewhere other than this host (a container or VM
+/// sandbox, a cloud variant: `launch.runs_on_this_host`), when the launch's
+/// environment (`launch.child_env`) redirects the agent binary, so the binary
+/// resolved here would not be the one that runs, when no branch can fork into
+/// the agent (its version is never stamped, and some such adapters report a
+/// fallback rather than a probed version), or when the agent does not report
+/// a version in time.
 async fn recorded_agent_version(
     agent: &ah_domain_types::AgentChoice,
-    child_env: &[(String, String)],
+    launch: &RecordedAgentLaunch,
 ) -> Option<String> {
     if agent.acp_stdio_launch_command.is_some() {
         return None;
     }
     crate::handlers::sessions::native_fork_agent_type(agent)?;
-    if let Some((name, _)) = child_env_redirecting_agent_binary(child_env) {
+    if !launch.runs_on_this_host {
+        debug!("the launch runs its agent off this host; its recording records no version");
+        return None;
+    }
+    if let Some((name, _)) = child_env_redirecting_agent_binary(&launch.child_env) {
         debug!(
             variable = %name,
             "the agent's environment redirects its binary; its recording records no version"
@@ -12160,6 +12248,7 @@ mod tests {
         let plan = crate::sub_session_workspace::SubSessionLaunchPlan {
             args: vec!["__enable_sandbox".to_string()],
             env: Vec::new(),
+            agent_runs_on_this_host: true,
         };
         assert_eq!(
             envelope_launch(None, AgentSoftware::Gemini.cli_arg(), &mut configured),
@@ -14454,10 +14543,11 @@ mod tests {
 
     #[async_trait]
     impl crate::models::SessionInsertProbe for HeldSessionInsert {
-        async fn row_written(&self, session_id: &str) {
+        async fn row_written(&self, session_id: &str) -> anyhow::Result<()> {
             self.held.lock().expect("held sessions").push(session_id.to_string());
             self.reached.notify_one();
             self.release.notified().await;
+            Ok(())
         }
     }
 
@@ -14632,6 +14722,72 @@ mod tests {
                 .map(String::as_str),
             Some(operation_id)
         );
+        Ok(())
+    }
+
+    /// A session insert whose request is cancelled before its row commits —
+    /// the insert future is dropped while its row is written but uncommitted
+    /// — leaves no session behind in the cache it published to first, and the
+    /// rolled-back row is not in the database either.
+    #[tokio::test]
+    async fn a_cancelled_session_insert_leaves_no_cached_session() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Arc::new(
+            Database::open_sqlite_path(&dir.path().join("state.sqlite"), &PoolConfig::default())
+                .await?,
+        );
+        let probe = Arc::new(HeldSessionInsert::default());
+        let creator =
+            Arc::new(
+                DatabaseSessionStore::new(Arc::clone(&db)).with_insert_probe(
+                    Arc::clone(&probe) as Arc<dyn crate::models::SessionInsertProbe>
+                ),
+            );
+        let other_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let tenant = TenantContext::default();
+        let task = TaskId("cancelled-insert-task".to_string());
+        TaskStore::for_database(db.as_ref(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(task.clone()),
+                prompt: "a task".to_string(),
+                workspace_path: Some("/repo".to_string()),
+                created_by_user_id: None,
+            })
+            .await?;
+        let template = other_store.create_session(&make_request()).await?.pop().expect("template");
+        let mut session = other_store.get_session(&template).await?.expect("template session");
+        let session_id = uuid::Uuid::new_v4().to_string();
+        session.session.id = session_id.clone();
+        session.session.status = SessionStatus::Queued;
+        let params = launch_params_for(&session_id, "cancelled", &HashMap::new());
+
+        let insert = {
+            let creator = Arc::clone(&creator);
+            let task = task.0.clone();
+            tokio::spawn(async move {
+                creator.insert_session_for_team(session, Some(task), Some(params), None).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), probe.reached.notified())
+            .await
+            .map_err(|_| anyhow::anyhow!("the insert never reached the probe"))?;
+        assert!(
+            creator.get_session(&session_id).await?.is_some(),
+            "the insert published the session to its cache before the commit"
+        );
+
+        insert.abort();
+        assert!(insert.await.is_err_and(|error| error.is_cancelled()));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while creator.get_session(&session_id).await?.is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the cancelled insert's session is still cached"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(other_store.get_session(&session_id).await?.is_none());
         Ok(())
     }
 
@@ -17508,7 +17664,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge manually (simulating what start_task would do)
-        let socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // On Unix the IPC endpoint is a filesystem socket; on Windows it is
         // a named pipe that does not appear on the filesystem, so we only
@@ -17534,7 +17690,9 @@ mod tests {
         }
 
         // Clean up the bridge
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         // Verify cleanup removed the bridge
         {
@@ -17736,7 +17894,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Verify both the bridge and adapter were created
         {
@@ -17755,7 +17913,9 @@ mod tests {
         }
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         // Verify both were cleaned up
         {
@@ -17973,7 +18133,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Manually add an event to the adapter's timeline
         {
@@ -18001,7 +18161,9 @@ mod tests {
         }
 
         // Clean up - this should persist the timeline
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         // Verify timeline was persisted to session store
         let stored_timeline = session_store.get_observed_timeline(&session_id).await?;
@@ -18035,6 +18197,7 @@ mod tests {
         binary_env: &'static str,
         version_output: &str,
         bin_dir: &Path,
+        plan: Option<&crate::sub_session_workspace::SubSessionLaunchPlan>,
     ) -> anyhow::Result<(
         ah_core::observed_events::ObservedEventTimeline,
         InternalSession,
@@ -18061,7 +18224,7 @@ mod tests {
         let ids = session_store.create_session(&request).await?;
         let session_id = ids.first().cloned().expect("session id");
 
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], plan).await?;
         {
             let mut adapters = executor.shim_event_adapters.lock().await;
             let adapter = adapters.get_mut(&session_id).expect("the session's adapter");
@@ -18090,7 +18253,9 @@ mod tests {
                 },
             );
         }
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         let timeline = session_store
             .get_observed_timeline(&session_id)
@@ -18119,7 +18284,7 @@ mod tests {
         let bin_dir = tempfile::tempdir()?;
 
         let (timeline, mut parent) =
-            record_with_stand_in_agent(software, binary_env, version_output, bin_dir.path())
+            record_with_stand_in_agent(software, binary_env, version_output, bin_dir.path(), None)
                 .await?;
         assert_eq!(
             timeline.agent_type, expected_type,
@@ -18217,7 +18382,10 @@ mod tests {
                 .map_err(anyhow::Error::msg)?,
         );
         assert_eq!(recorded_agent_type(&agent), AgentType::Codex);
-        assert_eq!(recorded_agent_version(&agent, &[]).await, None);
+        assert_eq!(
+            recorded_agent_version(&agent, &on_this_host(&[])).await,
+            None
+        );
         Ok(())
     }
 
@@ -18234,10 +18402,235 @@ mod tests {
             child_env_redirecting_agent_binary(&child_env).map(|(name, _)| name.as_str()),
             Some("AH_CODEX_BINARY")
         );
-        assert_eq!(recorded_agent_version(&agent, &child_env).await, None);
+        assert_eq!(
+            recorded_agent_version(&agent, &on_this_host(&child_env)).await,
+            None
+        );
         // Variables that do not resolve the binary redirect nothing.
         let unrelated = vec![("AH_SOCKET_DIR".to_string(), "/tmp/elsewhere".to_string())];
         assert_eq!(child_env_redirecting_agent_binary(&unrelated), None);
+    }
+
+    /// A launch on this host whose environment adds `child_env`.
+    fn on_this_host(child_env: &[(String, String)]) -> RecordedAgentLaunch {
+        RecordedAgentLaunch {
+            child_env: child_env.to_vec(),
+            runs_on_this_host: true,
+        }
+    }
+
+    /// The launch plan a task envelope with `sandbox_type` renders.
+    fn sandboxed_launch_plan(
+        sandbox_type: &str,
+    ) -> crate::sub_session_workspace::SubSessionLaunchPlan {
+        let envelope = ah_rest_api_contract::SubSessionLaunchEnvelope {
+            sandbox: true,
+            sandbox_type: Some(sandbox_type.to_string()),
+            ..Default::default()
+        };
+        crate::sub_session_workspace::launch_plan(Some(&envelope), &HashMap::new())
+            .expect("a valid envelope")
+            .expect("an envelope yields a plan")
+    }
+
+    /// A launch whose envelope runs the agent in a container or a VM runs the
+    /// binary inside that image, not the one this server resolves, so its
+    /// recording records no version — even though this host has an agent
+    /// that answers `--version`. The host-local sandbox runs this host's
+    /// binary, and its recording carries that binary's version.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_launch_that_runs_its_agent_in_a_container_or_vm_records_no_version()
+    -> anyhow::Result<()> {
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        for (sandbox_type, expected) in [
+            ("vm", None),
+            ("devcontainer", None),
+            ("local", Some("0.128.7")),
+        ] {
+            let plan = sandboxed_launch_plan(sandbox_type);
+            assert_eq!(plan.agent_runs_on_this_host, expected.is_some());
+            let bin_dir = tempfile::tempdir()?;
+            let (timeline, _) = record_with_stand_in_agent(
+                AgentSoftware::Codex,
+                "AH_CODEX_BINARY",
+                "codex-cli 0.128.7",
+                bin_dir.path(),
+                Some(&plan),
+            )
+            .await?;
+            assert_eq!(timeline.agent_type, AgentType::Codex);
+            assert_eq!(
+                timeline.session.agent_version.as_deref(),
+                expected,
+                "--sandbox-type {sandbox_type}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Copilot has no fork writer, so no branch stamps its version, and its
+    /// recording records none — by design, not because its adapter cannot be
+    /// found: `agent_by_name` resolves the REST spelling `copilot`.
+    #[tokio::test]
+    async fn a_copilot_recording_records_no_version_because_copilot_cannot_be_forked() {
+        let mut agent = make_request().agents.remove(0);
+        agent.agent.software = AgentSoftware::Copilot;
+        assert_eq!(
+            crate::handlers::sessions::native_fork_agent_type(&agent),
+            None
+        );
+        assert!(ah_agents::agent_by_name(AgentSoftware::Copilot.cli_arg()).is_some());
+        assert_eq!(
+            recorded_agent_version(&agent, &on_this_host(&[])).await,
+            None
+        );
+    }
+
+    /// Whether `pid` is gone: no such process, or a zombie no one has reaped
+    /// yet (it has exited; only its exit status is left).
+    #[cfg(unix)]
+    fn process_is_gone(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z'))
+            .unwrap_or(false)
+    }
+
+    /// Stop (or cancel) a recorded session right after it started, while its
+    /// agent's `--version` hangs: the call returns promptly instead of waiting
+    /// out the probe, the hung binary is killed, and the final timeline is
+    /// persisted without a version.
+    #[cfg(unix)]
+    async fn tearing_down_a_session_does_not_wait_for_its_version_probe(
+        cancel: bool,
+    ) -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        let bin_dir = tempfile::tempdir()?;
+        let pid_file = bin_dir.path().join("version-probe.pid");
+        let hanging = bin_dir.path().join("hanging-codex");
+        // `exec`, so the pid it records is the process the probe waits on.
+        std::fs::write(
+            &hanging,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 120\n",
+                pid_file.display()
+            ),
+        )?;
+        std::fs::set_permissions(&hanging, std::fs::Permissions::from_mode(0o755))?;
+        let _binary = EnvVarGuard::set("AH_CODEX_BINARY", &hanging);
+
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::with_options(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+            true,
+            false,
+            None,
+        );
+        let mut request = make_request();
+        request.agents[0].agent.software = AgentSoftware::Codex;
+        let session_id = session_store.create_session(&request).await?.pop().expect("session id");
+        executor.start_command_trace_bridge(&session_id, &[], None).await?;
+
+        // The probe is running the hung binary.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the version probe never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(!process_is_gone(pid), "the probed binary is hanging");
+
+        let started = std::time::Instant::now();
+        if cancel {
+            executor.cancel_task(&session_id).await?;
+        } else {
+            executor.stop_task(&session_id).await?;
+        }
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(3),
+            "the {} returns without waiting for the version probe ({took:?})",
+            if cancel { "cancel" } else { "stop" }
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !process_is_gone(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the hung --version binary (pid {pid}) is killed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            executor.recording_version_probes.lock().await.is_empty(),
+            "no probe is left behind"
+        );
+        let timeline = session_store
+            .get_observed_timeline(&session_id)
+            .await?
+            .expect("the final timeline is persisted");
+        assert_eq!(timeline.agent_type, AgentType::Codex);
+        assert_eq!(timeline.session.agent_version, None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_session_does_not_wait_for_its_version_probe() -> anyhow::Result<()> {
+        tearing_down_a_session_does_not_wait_for_its_version_probe(false).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_session_does_not_wait_for_its_version_probe() -> anyhow::Result<()> {
+        tearing_down_a_session_does_not_wait_for_its_version_probe(true).await
+    }
+
+    /// A session whose agent exited on its own waits a bounded time for a
+    /// version probe still running, then persists its timeline without one
+    /// and kills the hung binary.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_finished_session_waits_a_bounded_time_for_its_version_probe() -> anyhow::Result<()> {
+        let hung = tokio::spawn(std::future::pending::<()>());
+        let started = std::time::Instant::now();
+        settle_recording_version_probe("finished", hung, TraceBridgeTeardown::Finished).await;
+        let took = started.elapsed();
+        assert!(
+            took >= RECORDED_AGENT_VERSION_COMPLETION_WAIT
+                && took < RECORDED_AGENT_VERSION_COMPLETION_WAIT + Duration::from_secs(3),
+            "waited {took:?}"
+        );
+        // A probe that answers in time is waited for, not aborted.
+        let (done_tx, done_rx) = oneshot::channel();
+        let answering = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = done_tx.send(());
+        });
+        settle_recording_version_probe("finished", answering, TraceBridgeTeardown::Finished).await;
+        assert!(done_rx.await.is_ok(), "the probe ran to completion");
+        Ok(())
     }
 
     /// Verifies FilteredSnapshotPolicy is instantiated when both command tracing
@@ -18274,7 +18667,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge - this should also create the policy
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Verify the policy was created for this session
         {
@@ -18286,7 +18679,9 @@ mod tests {
         }
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         // Verify policy was removed during cleanup
         {
@@ -18339,7 +18734,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Verify NO policy was created for this session
         {
@@ -18351,7 +18746,9 @@ mod tests {
         }
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         if let Some(prev) = prior_socket_dir {
             std::env::set_var("AH_SOCKET_DIR", prev);
@@ -18386,7 +18783,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge - this creates the policy
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Add an expected event
         use ah_core::expected_events::{ApiFormat, ExpectedEvent};
@@ -18413,7 +18810,9 @@ mod tests {
         }
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         if let Some(prev) = prior_socket_dir {
             std::env::set_var("AH_SOCKET_DIR", prev);
@@ -18448,7 +18847,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Add an expected event for write_file
         use ah_core::expected_events::{ApiFormat, ExpectedEvent};
@@ -18499,7 +18898,9 @@ mod tests {
         );
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         if let Some(prev) = prior_socket_dir {
             std::env::set_var("AH_SOCKET_DIR", prev);
@@ -18534,7 +18935,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Add an expected event for a specific file
         use ah_core::expected_events::{ApiFormat, ExpectedEvent};
@@ -18573,7 +18974,9 @@ mod tests {
         );
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         if let Some(prev) = prior_socket_dir {
             std::env::set_var("AH_SOCKET_DIR", prev);

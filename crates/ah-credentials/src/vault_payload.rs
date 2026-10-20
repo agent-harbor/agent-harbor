@@ -406,6 +406,18 @@ mod tests {
         assert!(rotating(
             json!({"oauth_creds.json": {"refresh_token": "r"}})
         ));
+        // `grok login` keys its `auth.json` by `<issuer>::<client id>`, with
+        // the refresh token one level down.
+        assert!(rotating(json!({
+            "https://auth.x.ai::fixture-client": {
+                "key": "a", "auth_mode": "oidc", "refresh_token": "r"
+            }
+        })));
+        // AntiGravity's go-keyring / token-file StoredToken shape.
+        assert!(rotating(json!({
+            "auth_method": "consumer",
+            "token": {"access_token": "a", "refresh_token": "r"}
+        })));
         assert!(!rotating(
             json!({"CLAUDE_CODE_OAUTH_TOKEN": "t", "token_kind": "setup-token"})
         ));
