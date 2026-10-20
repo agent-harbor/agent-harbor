@@ -404,7 +404,12 @@ impl ExecContext {
 /// (`"a goal with spaces"`, with `\"` for an embedded quote).
 ///
 /// A backslash is only an escape *inside* double quotes, so Windows paths
-/// written bare on the line survive intact.
+/// written bare on the line survive intact. Inside double quotes `\n` is a
+/// newline: a directive is one stdout line, so an argument that carries one —
+/// multi-line `--guidance`, say — must travel escaped, and before it did the
+/// directive ended at the first line break, dropping every later argument.
+/// `quoteArg` doubles every backslash it emits, so its output never contains a
+/// `\n` that meant a literal backslash.
 fn split_command_line(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -438,6 +443,10 @@ fn split_command_line(line: &str) -> Vec<String> {
                             // keeps the backslash so paths stay literal.
                             Some('"') | Some('\\') => {
                                 current.push(chars.next().expect("peeked"));
+                            }
+                            Some('n') => {
+                                chars.next();
+                                current.push('\n');
                             }
                             _ => current.push('\\'),
                         },
@@ -1288,6 +1297,21 @@ mod tests {
     fn escaped_quote_is_unescaped_inside_the_argument() {
         let parts = split_command_line(r#"s.js "a \"quoted\" goal""#);
         assert_eq!(parts, vec!["s.js", r#"a "quoted" goal"#]);
+    }
+
+    #[test]
+    fn an_escaped_newline_inside_quotes_is_a_newline() {
+        let parts = split_command_line(r#"s.js "--guidance=## Parameters\n\n- one" --domain=spec"#);
+        assert_eq!(
+            parts,
+            vec!["s.js", "--guidance=## Parameters\n\n- one", "--domain=spec"]
+        );
+        let parts = split_command_line(r#"s.js "C:\\new\\dir""#);
+        assert_eq!(
+            parts,
+            vec!["s.js", r"C:\new\dir"],
+            "a doubled backslash stays a backslash"
+        );
     }
 
     #[test]

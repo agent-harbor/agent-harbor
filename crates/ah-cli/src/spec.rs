@@ -545,6 +545,18 @@ impl SpecRefineArgs {
         parts.join(" ")
     }
 
+    /// The `ah spec status` invocation that reads this campaign's ledger. Its
+    /// `--output-dir` defaults to `specs`, so without it a campaign whose specs
+    /// live elsewhere reads "ledger not found".
+    fn status_command(&self, project_name: &str) -> String {
+        let output_dir = self.output_dir.canonicalize().unwrap_or_else(|_| self.output_dir.clone());
+        format!(
+            "ah spec status --project-name {} --output-dir {}",
+            shell_words::quote(project_name),
+            shell_words::quote(&output_dir.to_string_lossy())
+        )
+    }
+
     /// The operator's campaign parameters, rendered for the supervising agent.
     ///
     /// The agentic hand-off forwards launch knobs (agent, isolation, ledger) as
@@ -559,6 +571,10 @@ impl SpecRefineArgs {
             "- Dispatch every review round with exactly this command (add `--guidance \"<brief>\"` \
              to steer a round):\n\n  ```sh\n  {}\n  ```\n",
             self.review_only_command(project_name)
+        ));
+        brief.push_str(&format!(
+            "- Read the ledger dashboard with `{}`.\n",
+            self.status_command(project_name)
         ));
         match self.reviewers.as_ref().filter(|r| !r.is_empty()) {
             Some(reviewers) => brief.push_str(&format!(
@@ -2653,10 +2669,19 @@ impl SpecRefineArgs {
                         reviewer.provider_name
                     )
                 })?;
-            let persona = reviewer
-                .persona
-                .clone()
-                .unwrap_or_else(|| self.domain.default_reviewer_persona().to_string());
+            let persona = match &reviewer.persona {
+                // `chatgpt:security` names a LENS; the prompt reads "a rigorous,
+                // skeptical {persona} reviewing ...", so a bare lens became
+                // "a skeptical security reviewing".
+                Some(lens)
+                    if matches!(self.domain, RefinementDomain::Spec)
+                        && !lens.ends_with("reviewer") =>
+                {
+                    format!("{lens} reviewer")
+                }
+                Some(persona) => persona.clone(),
+                None => self.domain.default_reviewer_persona().to_string(),
+            };
             resolved.push(ResolvedReviewer {
                 distinct_perspective_key: match &reviewer.persona {
                     Some(persona) => format!("{}:{persona}", reviewer.provider_name),
@@ -3895,7 +3920,7 @@ where
             ))
         };
         std::fs::write(&review_path, &review.content)?;
-        if let Some(reason) = review_substance_shortfall(&review.content) {
+        if let Some(reason) = review_substance_shortfall(&review.content, &review_prompt) {
             stub_reason = Some(reason);
             continue;
         }
@@ -3930,15 +3955,33 @@ where
 /// those, sent on to triage, reads as "no findings".
 const MIN_REVIEW_CHARS: usize = 400;
 
-/// Why `review` cannot be a review, or `None` when it is long enough to be one.
-fn review_substance_shortfall(review: &str) -> Option<String> {
+/// How much of the prompt an answer must reproduce, ignoring whitespace, to be
+/// the prompt echoed back rather than an answer to it.
+const PROMPT_ECHO_PROBE_CHARS: usize = 200;
+
+/// Why `review` cannot be a review of `prompt`, or `None` when it can be one.
+///
+/// Two failures, both seen from chat automation with exit status 0: an answer
+/// too short to carry a review's mandatory sections, and the user's own message
+/// scraped back as the answer — a long, perfectly on-topic text that is the
+/// review PROMPT with its line breaks removed.
+fn review_substance_shortfall(review: &str, prompt: &str) -> Option<String> {
     let chars = review.trim().chars().count();
-    (chars < MIN_REVIEW_CHARS).then(|| {
-        format!(
+    if chars < MIN_REVIEW_CHARS {
+        return Some(format!(
             "the answer is {chars} characters, shorter than the {MIN_REVIEW_CHARS} a review \
              with its mandatory sections needs — most likely a truncated or mis-extracted answer"
-        )
-    })
+        ));
+    }
+    let squeeze = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+    let probe: String = squeeze(prompt).chars().take(PROMPT_ECHO_PROBE_CHARS).collect();
+    (probe.chars().count() == PROMPT_ECHO_PROBE_CHARS && squeeze(review).starts_with(&probe)).then(
+        || {
+            "the answer begins with the review prompt itself — the chat automation returned \
+             the question instead of the reply"
+                .to_string()
+        },
+    )
 }
 
 /// What one reviewer dispatch produced.
@@ -7301,6 +7344,11 @@ write-off transition.\n";
             )
             .unwrap();
         let names: Vec<&str> = resolved.iter().map(|r| r.provider.name()).collect();
+        // A bare lens reads as a reviewer in the prompt's "a rigorous, skeptical
+        // {persona} reviewing" sentence; the perspective key keeps the lens.
+        let gemini = resolved.iter().find(|r| r.provider.name() == "gemini").unwrap();
+        assert_eq!(gemini.persona, "security reviewer");
+        assert_eq!(gemini.distinct_perspective_key, "gemini:security");
         assert_eq!(
             resolved.len(),
             3,
@@ -8198,6 +8246,26 @@ write-off transition.\n";
         );
     }
 
+    /// The chat extractor has returned the user's own message as the answer: the
+    /// review prompt with its line breaks removed. It is long and on-topic, so
+    /// neither the length floor nor the off-topic filter catches it.
+    #[test]
+    fn an_answer_that_echoes_the_prompt_is_not_a_review() {
+        let prompt = "# External Design Review\n\nYou are a rigorous, skeptical design reviewer \
+                      looking at ONE subsystem of a larger system. Review ONLY the bundle named \
+                      below; ignore any prior conversation and any other subsystem.\n\n\
+                      For each finding give a SEVERITY, a LOCATION, the PROBLEM, a FAILURE \
+                      SCENARIO and a FIX.\n\n## Subsystem under review\n\n## `spec/A.md`\n";
+        let mut echoed: String = prompt.replace('\n', "");
+        echoed.push_str(&"spec body ".repeat(80));
+        let reason = review_substance_shortfall(&echoed, prompt).expect("an echo is refused");
+        assert!(reason.contains("prompt itself"), "{reason}");
+        assert!(
+            review_substance_shortfall(&padded_review("SEVERITY: LOW\n"), prompt).is_none(),
+            "a real review passes"
+        );
+    }
+
     /// Round N+1 must not erase round N. The raw reviews and the findings
     /// document are the campaign's only record of what was rejected and why, and
     /// the next round's judge needs them to tell a repeat from a new finding.
@@ -8481,6 +8549,13 @@ write-off transition.\n";
             "missing `{command}` in:\n{guidance}"
         );
         assert!(guidance.contains("at most 3 review round(s)"), "{guidance}");
+        assert!(
+            guidance.contains(&format!(
+                "ah spec status --project-name demo --output-dir {}",
+                output_dir.display()
+            )),
+            "{guidance}"
+        );
         assert!(guidance.contains("UNCOMMITTED"), "{guidance}");
         assert!(guidance.contains("focus on the storage seam"), "{guidance}");
     }
