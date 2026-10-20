@@ -2217,7 +2217,8 @@ impl TaskExecutor {
             "stopped or cancelled before its agent started; abandoning the launch"
         );
         self.cleanup_session_socket(session_id).await;
-        self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+            .await;
         if let Some(session) = self.session_store.get_session(session_id).await? {
             self.cleanup_session_snapshots(&session.session).await?;
         }
@@ -6912,7 +6913,8 @@ impl TaskExecutor {
             self.cleanup_session_socket(&session_id).await;
 
             // Clean up command trace bridge if it exists
-            self.cleanup_command_trace_bridge(&session_id).await;
+            self.cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+                .await;
 
             if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
                 let already_terminal = internal_session.session.status.is_terminal();
@@ -7153,7 +7155,8 @@ impl TaskExecutor {
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
-            self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+                .await;
             self.cleanup_session_snapshots(&session.session).await?;
             self.cleanup_provisioned_workspace(session_id).await?;
             self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
@@ -7171,7 +7174,8 @@ impl TaskExecutor {
         self.cleanup_session_socket(session_id).await;
 
         // Clean up command trace bridge if it exists
-        self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+            .await;
         self.cleanup_session_snapshots(&session.session).await?;
         self.cleanup_provisioned_workspace(session_id).await?;
         self.cleanup_provider_native_image_launch(session_id).await?;
@@ -7306,7 +7310,8 @@ impl TaskExecutor {
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
-            self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+                .await;
             self.cleanup_session_snapshots(&session.session).await?;
             self.cleanup_provisioned_workspace(session_id).await?;
             self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
@@ -7322,7 +7327,8 @@ impl TaskExecutor {
         .await?;
 
         self.cleanup_session_socket(session_id).await;
-        self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+            .await;
         self.cleanup_session_snapshots(&session.session).await?;
         self.cleanup_provisioned_workspace(session_id).await?;
         self.cleanup_provider_native_image_launch(session_id).await?;
@@ -7335,13 +7341,14 @@ impl TaskExecutor {
     /// This gracefully shuts down the bridge, removes the socket file, and cleans
     /// up the ShimEventAdapter. The final ObservedEventTimeline is persisted to
     /// the session store before cleanup.
-    async fn cleanup_command_trace_bridge(&self, session_id: &str) {
-        // The final timeline carries the agent version, so the probe that
-        // records it (bounded by `RECORDED_AGENT_VERSION_PROBE_TIMEOUT`) is
-        // waited for first.
+    ///
+    /// The final timeline carries the agent version, so the probe that records
+    /// it is settled first — how, `teardown` decides
+    /// ([`settle_recording_version_probe`]).
+    async fn cleanup_command_trace_bridge(&self, session_id: &str, teardown: TraceBridgeTeardown) {
         let version_probe = self.recording_version_probes.lock().await.remove(session_id);
         if let Some(version_probe) = version_probe {
-            let _ = version_probe.await;
+            settle_recording_version_probe(session_id, version_probe, teardown).await;
         }
 
         // Clean up the ShimEventAdapter and persist final timeline
@@ -9738,6 +9745,61 @@ fn task_prompt_to_user_input_event(prompt: &str) -> SessionEvent {
 /// its session — the bound `ah agent start` gives its own probe of the same
 /// binary. Past it the recording records no version.
 const RECORDED_AGENT_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How much longer a session whose agent exited on its own waits for a version
+/// probe still running. A `--version` answers in well under a second; one
+/// that has not answered by the time the agent is done and this has passed is
+/// not going to, and every other finished session's cleanup is queued behind
+/// this one.
+const RECORDED_AGENT_VERSION_COMPLETION_WAIT: Duration = Duration::from_secs(5);
+
+/// Why a session's command trace bridge is being torn down, which decides how
+/// long its recording waits for the agent's version
+/// ([`settle_recording_version_probe`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceBridgeTeardown {
+    /// The agent exited on its own. The version is still worth a short wait.
+    Finished,
+    /// A stop, a cancel, or a launch withdrawn before its agent started. The
+    /// caller is waiting for the session to be torn down, and bookkeeping for
+    /// its recording must not hold that up.
+    Interrupted,
+}
+
+/// Settle `session_id`'s recording version probe before its final timeline is
+/// persisted.
+///
+/// A [`TraceBridgeTeardown::Finished`] session waits for it, at most
+/// [`RECORDED_AGENT_VERSION_COMPLETION_WAIT`]; an
+/// [`TraceBridgeTeardown::Interrupted`] one does not wait. A probe still
+/// running then is aborted, and the recording records no version. Every
+/// adapter a recording probes (the forkable agents, see
+/// [`recorded_agent_version`]) spawns its `--version` with `kill_on_drop`, so
+/// aborting the probe kills the agent binary it is waiting on; the aborted task is awaited so
+/// that has happened by the time this returns.
+async fn settle_recording_version_probe(
+    session_id: &str,
+    mut probe: tokio::task::JoinHandle<()>,
+    teardown: TraceBridgeTeardown,
+) {
+    let wait = match teardown {
+        TraceBridgeTeardown::Finished => RECORDED_AGENT_VERSION_COMPLETION_WAIT,
+        TraceBridgeTeardown::Interrupted => Duration::ZERO,
+    };
+    if !wait.is_zero() && tokio::time::timeout(wait, &mut probe).await.is_ok() {
+        // Joined: it answered (or gave up) in time.
+        return;
+    }
+    if !probe.is_finished() {
+        debug!(
+            session_id = %session_id,
+            ?teardown,
+            "the agent's --version probe had not answered; its recording records no version"
+        );
+        probe.abort();
+    }
+    let _ = probe.await;
+}
 
 /// Where a recorded launch runs its agent's binary, as far as the executor
 /// knows it when the launch starts ([`recorded_agent_version`]).
@@ -17628,7 +17690,9 @@ mod tests {
         }
 
         // Clean up the bridge
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         // Verify cleanup removed the bridge
         {
@@ -17849,7 +17913,9 @@ mod tests {
         }
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         // Verify both were cleaned up
         {
@@ -18095,7 +18161,9 @@ mod tests {
         }
 
         // Clean up - this should persist the timeline
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         // Verify timeline was persisted to session store
         let stored_timeline = session_store.get_observed_timeline(&session_id).await?;
@@ -18185,7 +18253,9 @@ mod tests {
                 },
             );
         }
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         let timeline = session_store
             .get_observed_timeline(&session_id)
@@ -18418,6 +18488,151 @@ mod tests {
         );
     }
 
+    /// Whether `pid` is gone: no such process, or a zombie no one has reaped
+    /// yet (it has exited; only its exit status is left).
+    #[cfg(unix)]
+    fn process_is_gone(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z'))
+            .unwrap_or(false)
+    }
+
+    /// Stop (or cancel) a recorded session right after it started, while its
+    /// agent's `--version` hangs: the call returns promptly instead of waiting
+    /// out the probe, the hung binary is killed, and the final timeline is
+    /// persisted without a version.
+    #[cfg(unix)]
+    async fn tearing_down_a_session_does_not_wait_for_its_version_probe(
+        cancel: bool,
+    ) -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        let bin_dir = tempfile::tempdir()?;
+        let pid_file = bin_dir.path().join("version-probe.pid");
+        let hanging = bin_dir.path().join("hanging-codex");
+        // `exec`, so the pid it records is the process the probe waits on.
+        std::fs::write(
+            &hanging,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 120\n",
+                pid_file.display()
+            ),
+        )?;
+        std::fs::set_permissions(&hanging, std::fs::Permissions::from_mode(0o755))?;
+        let _binary = EnvVarGuard::set("AH_CODEX_BINARY", &hanging);
+
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::with_options(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+            true,
+            false,
+            None,
+        );
+        let mut request = make_request();
+        request.agents[0].agent.software = AgentSoftware::Codex;
+        let session_id = session_store.create_session(&request).await?.pop().expect("session id");
+        executor.start_command_trace_bridge(&session_id, &[], None).await?;
+
+        // The probe is running the hung binary.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the version probe never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(!process_is_gone(pid), "the probed binary is hanging");
+
+        let started = std::time::Instant::now();
+        if cancel {
+            executor.cancel_task(&session_id).await?;
+        } else {
+            executor.stop_task(&session_id).await?;
+        }
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(3),
+            "the {} returns without waiting for the version probe ({took:?})",
+            if cancel { "cancel" } else { "stop" }
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !process_is_gone(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the hung --version binary (pid {pid}) is killed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            executor.recording_version_probes.lock().await.is_empty(),
+            "no probe is left behind"
+        );
+        let timeline = session_store
+            .get_observed_timeline(&session_id)
+            .await?
+            .expect("the final timeline is persisted");
+        assert_eq!(timeline.agent_type, AgentType::Codex);
+        assert_eq!(timeline.session.agent_version, None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_session_does_not_wait_for_its_version_probe() -> anyhow::Result<()> {
+        tearing_down_a_session_does_not_wait_for_its_version_probe(false).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_session_does_not_wait_for_its_version_probe() -> anyhow::Result<()> {
+        tearing_down_a_session_does_not_wait_for_its_version_probe(true).await
+    }
+
+    /// A session whose agent exited on its own waits a bounded time for a
+    /// version probe still running, then persists its timeline without one
+    /// and kills the hung binary.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_finished_session_waits_a_bounded_time_for_its_version_probe() -> anyhow::Result<()> {
+        let hung = tokio::spawn(std::future::pending::<()>());
+        let started = std::time::Instant::now();
+        settle_recording_version_probe("finished", hung, TraceBridgeTeardown::Finished).await;
+        let took = started.elapsed();
+        assert!(
+            took >= RECORDED_AGENT_VERSION_COMPLETION_WAIT
+                && took < RECORDED_AGENT_VERSION_COMPLETION_WAIT + Duration::from_secs(3),
+            "waited {took:?}"
+        );
+        // A probe that answers in time is waited for, not aborted.
+        let (done_tx, done_rx) = oneshot::channel();
+        let answering = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = done_tx.send(());
+        });
+        settle_recording_version_probe("finished", answering, TraceBridgeTeardown::Finished).await;
+        assert!(done_rx.await.is_ok(), "the probe ran to completion");
+        Ok(())
+    }
+
     /// Verifies FilteredSnapshotPolicy is instantiated when both command tracing
     /// and filtered snapshot policy are enabled.
     #[tokio::test]
@@ -18464,7 +18679,9 @@ mod tests {
         }
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         // Verify policy was removed during cleanup
         {
@@ -18529,7 +18746,9 @@ mod tests {
         }
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         if let Some(prev) = prior_socket_dir {
             std::env::set_var("AH_SOCKET_DIR", prev);
@@ -18591,7 +18810,9 @@ mod tests {
         }
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         if let Some(prev) = prior_socket_dir {
             std::env::set_var("AH_SOCKET_DIR", prev);
@@ -18677,7 +18898,9 @@ mod tests {
         );
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         if let Some(prev) = prior_socket_dir {
             std::env::set_var("AH_SOCKET_DIR", prev);
@@ -18751,7 +18974,9 @@ mod tests {
         );
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         if let Some(prev) = prior_socket_dir {
             std::env::set_var("AH_SOCKET_DIR", prev);
