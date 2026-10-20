@@ -1115,6 +1115,33 @@ test-plugin-host *args: clean-ci-skipped-tests
 test-plugin-host-namespaces *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-plugin-host --profile single --lib --no-tests=fail -E "test(/^process::tests::namespace::/)"'"$({{quote-args}})"
 
+# Sensitive Data Sources SDS2: the SQLCipher compatibility spike. Runs
+# `ah-local-db`'s `sqlcipher_compat` suite (FTS5 `unicode61` + `trigram` on a
+# keyed database, no plaintext in the main/WAL/SHM files with an unkeyed
+# negative control, `PRAGMA key` first in the migration pool and in an
+# `AnyPool` `after_connect`, unkeyed rusqlite/SQLx connections unaffected,
+# `sqlcipher_export`) plus the `sqlcipher` module's unit tests, against the
+# engine this platform links: CommonCrypto on macOS, vendored OpenSSL on Linux
+# and Windows. Self-contained (temporary files only; no Postgres, daemon or
+# AgentHarborFS), so it runs on every platform; ci.yml runs it on Linux,
+# macOS and Windows. `--no-tests=fail`: a renamed suite cannot turn this into a
+# run of nothing.
+[positional-arguments]
+test-sqlcipher-compat *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-local-db --profile single --no-tests=fail --lib --test sqlcipher_compat -E "binary(sqlcipher_compat) | test(/^sqlcipher::/)"'"$({{quote-args}})"
+
+# Sensitive Data Sources SDS2: insert, FTS5 query and open latency of the
+# engine the workspace shipped before SDS2 (plain bundled SQLite) against
+# SQLCipher (unkeyed and keyed) on a synthetic 10k-conversation corpus. Two
+# release builds of the bench crate alone, because one build links exactly one
+# SQLite; extra arguments (`--conversations N`, `--queries N`, `--opens N`,
+# `--dir PATH`) go to both runs. Results are recorded in
+# specs/Encrypted-Chat-History-Database.md.
+[positional-arguments]
+bench-sqlite-engines *args:
+    cargo run --release --locked -p ah-sqlite-engine-bench -- "$@"
+    cargo run --release --locked -p ah-sqlite-engine-bench --features sqlcipher -- "$@"
+
 # The ah-cli integration suites that need only the `ah` binary nextest builds,
 # python3 and the ephemeral Postgres the wrapper provides -- no namespaces, no
 # cgroup delegation, no ZFS -- so they run on the generic Linux shard (ci.yml
