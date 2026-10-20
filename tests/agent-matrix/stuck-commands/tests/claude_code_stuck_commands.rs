@@ -589,6 +589,174 @@ fn test_scenarios_have_recovery_responses() {
     }
 }
 
+/// Agent Notification Channel M12: the live half of the M34 requirements.
+///
+/// Each of these runs the scenario's program **as a tool call of a stand-in
+/// Claude Code Bash tool** — the real recorder, the real command-trace shim
+/// rewriting the command into `ah-command-relay`, the session's live
+/// `AntiHaltingMonitor`, the real `auto_background` takeover — and asserts
+/// what the model would actually have been shown. The stand-in replicates
+/// Claude Code 2.1.272's Bash tool from its bundle
+/// (`anti_halting_recorded_harness::HarnessShape::ClaudeCodeBashTool`): one
+/// regular file for both output streams, completion on the shell's `exit`
+/// event alone, the file re-read from offset 0 and deleted, a signal death
+/// reported as 144.
+///
+/// No Claude Code binary is involved and none is needed: what is being
+/// tested is Agent Harbor's side of that contract, and a test that skipped
+/// when the real binary was absent would prove nothing on a machine that
+/// does not have it.
+mod live {
+    use anti_halting_recorded_harness::HarnessShape;
+    use anti_halting_recorded_harness::stuck_commands::{
+        self, StuckCommandRun, StuckTakeoverOutcome,
+    };
+
+    /// The block every taken-over command's tool result carries, and the
+    /// parts of it the agent acts on.
+    fn assert_block(outcome: &StuckTakeoverOutcome, classification: Option<&str>) {
+        assert_eq!(
+            outcome.call.signal,
+            None,
+            "the agent's direct child exits normally, never by a signal: {}",
+            outcome.diagnostics()
+        );
+        assert_eq!(
+            outcome.call.code,
+            Some(130),
+            "the tool call reports the synthetic exit code: {}",
+            outcome.diagnostics()
+        );
+        assert!(
+            outcome.call.text.contains("[AH-ANTI-HALT] Process moved to background"),
+            "the model is shown the block: {}",
+            outcome.diagnostics()
+        );
+        assert!(
+            outcome.call.text.contains("Exit code: 130 (synthetic - process backgrounded)")
+                && outcome.call.text.contains("CLASSIFICATION: ")
+                && outcome.call.text.contains("ah agent pty-snapshot ")
+                && outcome.call.text.contains("ah agent send-keys ")
+                && outcome.call.text.contains("ah agent kill "),
+            "the block tells the model what it may now do: {}",
+            outcome.diagnostics()
+        );
+        if let Some(classification) = classification {
+            assert!(
+                outcome.call.text.contains(&format!("CLASSIFICATION: {classification}")),
+                "the block names the classification the scenario expects: {}",
+                outcome.diagnostics()
+            );
+        }
+        assert!(
+            !outcome
+                .events
+                .iter()
+                .any(|event| event.kind.as_str() == ah_notification_routing::STALL_CONCLUDED),
+            "an in-band conclusion is never also published on the queue: {}",
+            outcome.diagnostics()
+        );
+    }
+
+    /// M34: `interactive_stdin` — the feedback really reaches the agent, and
+    /// it names the recovery actions.
+    ///
+    /// The stand-in runs its `stdinFromAgent` variant, which drops the
+    /// `< /dev/null` the real Bash tool writes into the command chain and
+    /// leaves the command on the tool's own stdin pipe (whose write end the
+    /// tool holds open, so the read blocks). That is the one thing changed
+    /// about the shape, and it is changed deliberately: with `< /dev/null`
+    /// a command that waits for input reads end-of-file and exits 0, so
+    /// there would be no hang to take over — a real property of Claude
+    /// Code's contract, not a gap here. The variant is the same one the
+    /// `ah agent send-keys` test needs, for the same reason: a command
+    /// genuinely blocked on its standard input.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_m34_interactive_stdin_recovery_live() {
+        let outcome = stuck_commands::record_takeover(
+            "m34_claude_interactive_stdin",
+            stuck_commands::scenario("interactive_stdin.yaml"),
+            HarnessShape::ClaudeCodeBashTool,
+        )
+        .await;
+        // The classification is not asserted to be `interactive`, and the
+        // reason is worth stating: blocked on the **tool's stdin pipe**, the
+        // command is not blocked on a terminal, and macOS's Mach thread
+        // state does not name a pipe read as interactive (it reaches
+        // `unknown`). That is a true thing about this scene rather than a
+        // defect — the interactive classification is asserted where the
+        // command really does have a terminal, by
+        // `stuck_scenario_interactive_stdin` in
+        // `tests/e2e-tests/acp-client-runs-scenario`, which measures 0.90.
+        // What M34 asks here is whether the feedback reaches the agent at
+        // all, classified and actionable, and that is asserted in full.
+        assert_block(&outcome, None);
+        // The command printed its prompt before the takeover, and the
+        // recorder kept it: this is what `ah agent pty-snapshot` shows.
+        assert!(
+            outcome.recorder_log.contains("took the hung foreground command over"),
+            "the monitor logged the takeover: {}",
+            outcome.diagnostics()
+        );
+    }
+
+    /// M34: `network_timeout` — the diagnostic reaches the agent's context.
+    ///
+    /// The category macOS reaches for a socket wait is not asserted here
+    /// (`StuckScenario::classification_gate` says why, and Agent
+    /// Notification Channel M13 asserts it on Linux); that the block is
+    /// there, classified and actionable, is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_m34_network_timeout_diagnostic_live() {
+        let scenario = stuck_commands::scenario("network_timeout.yaml");
+        let outcome = stuck_commands::record_takeover(
+            "m34_claude_network_timeout",
+            scenario,
+            HarnessShape::ClaudeCodeBashTool,
+        )
+        .await;
+        assert_block(&outcome, scenario.classified_here().then_some("network"));
+    }
+
+    /// M34: `busyloop` — the agent is released with the feedback while the
+    /// runaway command is Agent Harbor's, and session end ends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_m34_busyloop_termination_live() {
+        let outcome = stuck_commands::record_takeover(
+            "m34_claude_busyloop",
+            stuck_commands::scenario("busyloop.yaml"),
+            HarnessShape::ClaudeCodeBashTool,
+        )
+        .await;
+        assert_block(&outcome, Some("busy_loop"));
+    }
+
+    /// M34: no infinite retry loops — the agent that keeps re-running the
+    /// same failing command is **told so**, once, on its session's queue
+    /// (Agent Notification Channel M12's loop detector).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_m34_no_infinite_retry_loops_live() {
+        let outcome = stuck_commands::record(StuckCommandRun::new(
+            "m34_claude_agent_loop",
+            stuck_commands::scenario("agent_loop.yaml"),
+        ))
+        .await;
+        let loops = outcome.loops();
+        assert_eq!(
+            loops.len(),
+            1,
+            "the repeated failure is reported once: {}",
+            outcome.diagnostics()
+        );
+        assert!(
+            loops[0].summary.contains("command_loop") && loops[0].summary.contains("3 times"),
+            "{}: {}",
+            loops[0].summary,
+            outcome.diagnostics()
+        );
+    }
+}
+
 // ============================================================================
 // Verification Requirement Tests (M34 specific)
 // ============================================================================

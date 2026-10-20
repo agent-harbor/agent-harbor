@@ -2615,6 +2615,7 @@ BEHAVIOR:
   - macOS: `$TMPDIR/ah/task-manager.sock` (or `/tmp/ah/task-manager.sock` if `TMPDIR` is not set)
   - Other Unix systems: `/tmp/ah/task-manager.sock`
 - **Recorder IPC Socket**: For communication with `ah agent fs snapshot` commands, a temporary IPC socket is created in a temporary directory with the name `recorder.sock` and exposed via the `AH_RECORDER_IPC_SOCKET` environment variable.
+- **Non-interactive sessions**: a recording the launcher marks unattended — `ah agent start --non-interactive`, carried here as the hidden `--non-interactive`, or a CI environment variable — launches its command with the proactive non-interactive defaults, so every command the agent then runs inherits them: `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_NO_INPUT=1`, `NPM_CONFIG_YES=true` and the rest of the table in [Agent-Anti-Halting.md § Proactive Non-Interactive Defaults](../Agent-Anti-Halting.md#proactive-non-interactive-defaults), plus the recorded command's own prompt-suppressing flags. A value or flag the caller wrote is never overridden, and `--headless` does not imply it: that is about the live viewer, not about whether a person is there.
 
 ### ah show-sandbox-execution
 

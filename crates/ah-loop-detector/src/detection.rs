@@ -73,7 +73,7 @@ pub const DEFAULT_READ_LOOP_THRESHOLD: usize = 3;
 pub const DEFAULT_TEST_LOOP_THRESHOLD: usize = 3;
 
 /// Default number of oscillation cycles to trigger loop detection.
-pub const DEFAULT_OSCILLATION_CYCLES: usize = 2;
+pub const DEFAULT_OSCILLATION_CYCLES: usize = 3;
 
 /// Configuration for the loop detector.
 ///
@@ -255,6 +255,19 @@ impl LoopDetector {
     /// # Returns
     ///
     /// The detected loop pattern, or `None` if no loop is found.
+    /// # What a change does to a loop
+    ///
+    /// Every pattern below is counted over
+    /// [`ActionHistory::since_last_change`] — the actions since the agent
+    /// last wrote a file — because a loop is the agent getting **nowhere**
+    /// and a write is the evidence that it got somewhere
+    /// (`specs/Agent-Anti-Halting.md` § "Agent Loop Detector": a `read_loop`
+    /// is the same file read repeatedly "without edits", and the
+    /// `command_loop` evidence reads "No code changes between runs"). So
+    /// `edit → cargo build` three times over is not a command loop,
+    /// `build → test → build → test` with an edit in between is not an
+    /// oscillation, and the read-before-edit contract
+    /// (`read X → edit X → read X`) is not a read loop.
     #[must_use]
     pub fn detect(&self) -> Option<LoopPattern> {
         // Check for command loop
@@ -307,7 +320,7 @@ impl LoopDetector {
 
     /// Detects command loops (same command repeated N times).
     fn detect_command_loop(&self) -> Option<LoopPattern> {
-        let commands: Vec<&str> = self.history.commands();
+        let commands: Vec<&str> = self.history.commands_since_change();
 
         if commands.len() < self.config.command_loop_threshold {
             return None;
@@ -337,7 +350,7 @@ impl LoopDetector {
 
     /// Detects read loops (same file read repeatedly).
     fn detect_read_loop(&self) -> Option<LoopPattern> {
-        let reads: Vec<&PathBuf> = self.history.file_reads();
+        let reads: Vec<&PathBuf> = self.history.file_reads_since_change();
 
         if reads.len() < self.config.read_loop_threshold {
             return None;
@@ -367,7 +380,7 @@ impl LoopDetector {
 
     /// Detects test loops (same test run repeatedly).
     fn detect_test_loop(&self) -> Option<LoopPattern> {
-        let tests: Vec<(&str, &TestResult)> = self.history.test_runs();
+        let tests: Vec<(&str, &TestResult)> = self.history.test_runs_since_change();
 
         if tests.len() < self.config.test_loop_threshold {
             return None;
@@ -398,7 +411,7 @@ impl LoopDetector {
 
     /// Detects oscillation patterns (A→B→A→B).
     fn detect_oscillation(&self) -> Option<LoopPattern> {
-        let commands: Vec<&str> = self.history.commands();
+        let commands: Vec<&str> = self.history.commands_since_change();
 
         // Need at least 2 commands per cycle * cycles
         let min_commands = 2 * self.config.oscillation_cycles;

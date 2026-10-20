@@ -197,6 +197,21 @@ pub const SESSION_ID_ENV: &str = "AH_SESSION_ID";
 /// cannot be told from one written before the last reboot.
 pub const LEASE_VERSION: u32 = 2;
 
+/// The lease formats this build can **act on**. A version outside this set
+/// is one whose meaning this build does not know, so it is left alone.
+///
+/// Version 1 is in the set because its field set is version 2's minus
+/// `boot_id`: the same `owner`, the same `tracked_members`, the same
+/// `cgroup_paths`, and it deserializes into [`SessionLease`] with
+/// `boot_id: None`. Refusing it — which is what this build did before —
+/// achieved nothing but a warning on every sweep, for ever, while the
+/// processes it names kept running. What a missing boot id costs it is
+/// stated where it is paid, in [`lease_verdict`]: on a host with a boot id
+/// its `(pid, start_time)` identities cannot be trusted, so they are never
+/// signalled, and the sweep falls back to the recoveries that do not depend
+/// on them.
+pub const SUPPORTED_LEASE_VERSIONS: &[u32] = &[1, LEASE_VERSION];
+
 /// The most members one lease records. A session runs a handful of taken-over
 /// commands, each a small tree; the bound keeps a runaway fork bomb from
 /// growing the file without limit, and the environment tag sweep still
@@ -785,7 +800,11 @@ pub fn reap_orphaned_leases_in(dir: &Path, budget: Duration) -> ReapReport {
 /// The boot id is an input of the environment rather than of the caller, so
 /// the public entry point reads it; this form exists so the boot-rollover
 /// behaviour can be tested on a host whose boot cannot be changed.
-fn reap_orphaned_leases_within(dir: &Path, budget: Duration, boot_id: Option<&str>) -> ReapReport {
+pub(crate) fn reap_orphaned_leases_within(
+    dir: &Path,
+    budget: Duration,
+    boot_id: Option<&str>,
+) -> ReapReport {
     let sweep = SweepContext::new(budget, boot_id);
     let mut report = ReapReport::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -936,9 +955,22 @@ enum LeaseVerdict {
     LeaveUnreadable,
     /// It predates the last reboot: delete it unread.
     RemoveStale,
-    /// Its boot id cannot be compared with this host's, so the identities it
-    /// names cannot be trusted.
-    Refuse,
+    /// Its boot id cannot be compared with this host's, so the
+    /// `(pid, start_time)` identities it names cannot be trusted — but the
+    /// recoveries that do not rest on them can still run, and then the lease
+    /// is removed rather than kept for ever.
+    ///
+    /// Two leases reach this: a **version 1** lease, written before the boot
+    /// id existed, and a lease copied from a host of the other kind. For
+    /// both, the cgroup directories are paths and the `AH_SESSION_ID`
+    /// environment sweep reads the environment of a process that is **alive
+    /// right now** and matches the session exactly, so neither can ever
+    /// touch a recycled pid whatever boot the lease came from. The
+    /// identity-pinned seeds are skipped, the lease is deleted, and anything
+    /// those seeds would have reached that the tag sweep did not is left to
+    /// the operator — which is strictly more than the previous behaviour,
+    /// where nothing happened at all.
+    ReapBootIndependent,
 }
 
 /// The whole policy of what a sweep does with a lease, as a function of the
@@ -948,16 +980,45 @@ enum LeaseVerdict {
 /// The boot check comes first and does not depend on the owner: an owner
 /// probe against a pid from a previous boot describes whatever process holds
 /// that pid now, which is exactly the confusion the boot id exists to end.
-fn lease_verdict(boot: BootMatch, owner: impl FnOnce() -> Liveness) -> LeaseVerdict {
+fn lease_verdict(
+    boot: BootMatch,
+    owner: impl FnOnce() -> Liveness,
+    owner_still_this_session: impl FnOnce() -> bool,
+) -> LeaseVerdict {
     match boot {
         BootMatch::OtherBoot => LeaseVerdict::RemoveStale,
-        BootMatch::Undecidable => LeaseVerdict::Refuse,
+        // With no comparable boot id the owner's `(pid, start_time)` means
+        // nothing, so the owner probe is replaced by the one check that does
+        // not depend on it: does that pid name a process of **this session**
+        // right now? If it does, the session is alive and the lease is its
+        // owner's business.
+        BootMatch::Undecidable => {
+            if owner_still_this_session() {
+                LeaseVerdict::LeaveToOwner
+            } else {
+                LeaseVerdict::ReapBootIndependent
+            }
+        }
         BootMatch::ThisBoot => match owner() {
             Liveness::Alive => LeaseVerdict::LeaveToOwner,
             Liveness::Unreadable => LeaseVerdict::LeaveUnreadable,
             Liveness::Exited => LeaseVerdict::Reap,
         },
     }
+}
+
+/// Whether `owner` currently names a **live** process whose kernel
+/// environment carries `session_id` — the boot-independent owner check.
+///
+/// Only the pid is used: a start time measured in ticks since boot is
+/// exactly what cannot be compared here. What makes this safe instead is
+/// that the environment is read from the process that holds the pid *now*,
+/// and only a process of this very session matches.
+fn owner_is_live_session_process(owner: ProcessIdentity, session_id: &str) -> bool {
+    matches!(
+        ah_proc_inspect::process_env_var(owner.pid, SESSION_ID_ENV),
+        Ok(Some(value)) if value == session_id
+    )
 }
 
 /// The owner's liveness, re-probed while it is unreadable (see
@@ -976,20 +1037,38 @@ fn owner_liveness(owner: ProcessIdentity) -> Liveness {
     Liveness::Unreadable
 }
 
-/// Apply [`lease_verdict`] to one lease: act on everything but
-/// [`LeaseVerdict::Reap`], and report whether the caller may go on to reap.
+/// What [`verdict_allows_reaping`] tells its caller to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReapPlan {
+    /// Do nothing: the verdict was acted on here.
+    Stop,
+    /// Run every recovery, and remove the lease only once they prove the
+    /// session's processes dead.
+    Full,
+    /// Run only the recoveries that do not rest on `(pid, start_time)`, then
+    /// remove the lease whatever they found
+    /// ([`LeaseVerdict::ReapBootIndependent`]).
+    BootIndependent,
+}
+
+/// Apply [`lease_verdict`] to one lease: act on the verdicts that need no
+/// recovery, and tell the caller which recovery to run.
 fn verdict_allows_reaping(
     path: &Path,
     lease: &SessionLease,
     sweep: &SweepContext,
     report: &mut ReapReport,
-) -> bool {
+) -> ReapPlan {
     let boot = boot_match(lease.boot_id.as_deref(), sweep.boot_id.as_deref());
-    match lease_verdict(boot, || owner_liveness(lease.owner)) {
-        LeaseVerdict::Reap => true,
+    match lease_verdict(
+        boot,
+        || owner_liveness(lease.owner),
+        || owner_is_live_session_process(lease.owner, &lease.session_id),
+    ) {
+        LeaseVerdict::Reap => ReapPlan::Full,
         LeaseVerdict::LeaveToOwner => {
             report.owners_alive += 1;
-            false
+            ReapPlan::Stop
         }
         LeaseVerdict::LeaveUnreadable => {
             report.owners_unreadable += 1;
@@ -1004,7 +1083,7 @@ fn verdict_allows_reaping(
                  that pid, delete the lease file to let the next sweep reap the session's \
                  processes"
             );
-            false
+            ReapPlan::Stop
         }
         LeaseVerdict::RemoveStale => {
             tracing::info!(
@@ -1017,19 +1096,20 @@ fn verdict_allows_reaping(
             );
             remove_lease_files(path);
             report.from_other_boot += 1;
-            false
+            ReapPlan::Stop
         }
-        LeaseVerdict::Refuse => {
-            report.unreadable += 1;
-            tracing::warn!(
+        LeaseVerdict::ReapBootIndependent => {
+            tracing::info!(
                 component = "ah-background-proc",
                 operation = "reap_orphaned_leases",
                 session_id = %lease.session_id,
                 lease = %path.display(),
-                "ignoring a process lease whose boot id cannot be compared with this host's; \
-                 the processes it names cannot be identified safely"
+                version = lease.version,
+                "this process lease carries no boot id this host can compare, so its recorded \
+                 (pid, start_time) seeds cannot be trusted; reaping its cgroups and the \
+                 processes whose kernel environment still names the session, then removing it"
             );
-            false
+            ReapPlan::BootIndependent
         }
     }
 }
@@ -1049,7 +1129,7 @@ fn reap_one(path: &Path, sweep: &SweepContext, report: &mut ReapReport) {
     // file mean anything at all; the owner probe is the next cheapest check,
     // and a live owner — the overwhelmingly common case — must cost no lock
     // and no process-table walk.
-    if !verdict_allows_reaping(path, &lease, sweep, report) {
+    if verdict_allows_reaping(path, &lease, sweep, report) == ReapPlan::Stop {
         return;
     }
     let Some(_lock) = LeaseLock::acquire(&lock_path(path)) else {
@@ -1073,7 +1153,8 @@ fn reap_one(path: &Path, sweep: &SweepContext, report: &mut ReapReport) {
         }
         return;
     };
-    if !verdict_allows_reaping(path, &lease, sweep, report) {
+    let plan = verdict_allows_reaping(path, &lease, sweep, report);
+    if plan == ReapPlan::Stop {
         return;
     }
     tracing::info!(
@@ -1088,7 +1169,9 @@ fn reap_one(path: &Path, sweep: &SweepContext, report: &mut ReapReport) {
     let mut clean = reap_cgroups(&lease, sweep);
 
     let mut terminated = 0usize;
-    for member in &lease.tracked_members {
+    // A lease with no comparable boot id never signals a recorded identity:
+    // see `LeaseVerdict::ReapBootIndependent`.
+    for member in lease.tracked_members.iter().filter(|_| plan == ReapPlan::Full) {
         // A seed is either terminated through to `SIGKILL` or not started at
         // all: a tree must never be left frozen by a budget that expired
         // between the `SIGSTOP` and the `SIGKILL`.
@@ -1114,7 +1197,10 @@ fn reap_one(path: &Path, sweep: &SweepContext, report: &mut ReapReport) {
     }
 
     report.processes_terminated += terminated;
-    if clean {
+    // A boot-independent reap has done everything it will ever be able to do
+    // for this lease, so it is removed whatever the recoveries found:
+    // keeping it would only reproduce the warning-every-sweep it replaced.
+    if clean || plan == ReapPlan::BootIndependent {
         remove_lease_files(path);
         report.reaped += 1;
     } else {
@@ -1145,7 +1231,7 @@ fn read_lease(path: &Path) -> Option<SessionLease> {
             return None;
         }
     };
-    if lease.version != LEASE_VERSION {
+    if !SUPPORTED_LEASE_VERSIONS.contains(&lease.version) {
         tracing::warn!(
             component = "ah-background-proc",
             operation = "reap_orphaned_leases",
@@ -1441,8 +1527,11 @@ pub(crate) fn reap_by_session_tag(session_id: &str, sweep: &SweepContext) -> Ter
             "a process of the crashed session was reparented away from its tree; its kernel \
              environment still names the session, so it is terminated with it"
         );
+        // `terminate_identified_tree`'s snapshot already begins with the
+        // root, so its count includes this orphan: adding one for it again
+        // would report one more process ended than the sweep ended.
         let terminated = terminate_identified_tree(identity, sweep);
-        outcome.terminated += terminated.terminated + 1;
+        outcome.terminated += terminated.terminated;
         outcome.survivors.extend(terminated.survivors);
     }
     outcome
@@ -1804,19 +1893,35 @@ mod tests {
                 Liveness::Alive,
                 LeaseVerdict::RemoveStale,
             ),
+            // No comparable boot id (a version 1 lease, or one copied from
+            // a host of the other kind): the owner probe is not consulted
+            // at all — its `(pid, start_time)` is exactly what cannot be
+            // trusted — and the boot-independent recoveries run instead.
             (
                 BootMatch::Undecidable,
                 Liveness::Exited,
-                LeaseVerdict::Refuse,
+                LeaseVerdict::ReapBootIndependent,
+            ),
+            (
+                BootMatch::Undecidable,
+                Liveness::Alive,
+                LeaseVerdict::ReapBootIndependent,
             ),
         ];
         for (boot, owner, expected) in cases {
             assert_eq!(
-                lease_verdict(boot, || owner),
+                lease_verdict(boot, || owner, || false),
                 expected,
                 "{boot:?} + {owner:?}"
             );
         }
+        // …unless the owner pid still names a process of this very session,
+        // which is boot-independent evidence that the session is running.
+        assert_eq!(
+            lease_verdict(BootMatch::Undecidable, || Liveness::Exited, || true),
+            LeaseVerdict::LeaveToOwner,
+            "a live, session-tagged owner pid keeps its lease even with no boot id"
+        );
     }
 
     /// The sweep's handling of [`LeaseVerdict::LeaveUnreadable`]: nothing is
@@ -1848,12 +1953,14 @@ mod tests {
         let verdict = lease_verdict(
             boot_match(lease.boot_id.as_deref(), sweep.boot_id.as_deref()),
             || Liveness::Unreadable,
+            || false,
         );
         assert_eq!(verdict, LeaseVerdict::LeaveUnreadable);
         // And the real path for an owner that is simply gone, which proves
         // the same lease *would* have been reaped but for the probe.
-        assert!(
+        assert_eq!(
             verdict_allows_reaping(&path, &lease, &sweep, &mut report),
+            ReapPlan::Full,
             "a lease whose owner pid names nothing is reapable: {report:?}"
         );
         assert_eq!(report.owners_unreadable, 0);

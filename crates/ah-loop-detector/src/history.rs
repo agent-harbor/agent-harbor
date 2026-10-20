@@ -16,6 +16,19 @@
 //! - [`AgentAction::Command`]: Shell command execution
 //! - [`AgentAction::FileRead`]: File read operation
 //! - [`AgentAction::TestRun`]: Test execution with result
+//! - [`AgentAction::FileWrite`]: A file the agent **changed**
+//!
+//! # Why a write is an action
+//!
+//! A loop is the agent getting nowhere, and the thing that decides whether it
+//! is getting anywhere is whether it **changed** something. The spec says so
+//! twice (`specs/Agent-Anti-Halting.md` § "Agent Loop Detector"): a
+//! `read_loop` is the same file read repeatedly "without edits", and the
+//! `command_loop` intervention's evidence reads "No code changes between
+//! runs". So a write goes into the history beside the reads and the commands,
+//! and [`ActionHistory::since_last_change`] is the window every detector
+//! works in: `edit → build → edit → build → edit → build` is three builds in
+//! three different windows, not a loop.
 //!
 //! # Example
 //!
@@ -134,6 +147,20 @@ pub enum AgentAction {
         #[serde(skip)]
         timestamp: Option<Instant>,
     },
+
+    /// A file was **changed** — the agent edited or wrote it.
+    ///
+    /// Not a pattern of its own: no number of writes is a loop. It is the
+    /// boundary every other pattern is measured against
+    /// ([`ActionHistory::since_last_change`]), because an agent that changed
+    /// something is, by definition, not going in circles.
+    FileWrite {
+        /// Path to the file that was changed.
+        path: PathBuf,
+        /// When it was changed (not serialized).
+        #[serde(skip)]
+        timestamp: Option<Instant>,
+    },
 }
 
 impl AgentAction {
@@ -179,6 +206,27 @@ impl AgentAction {
         }
     }
 
+    /// Creates a new file write action — a file the agent changed.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Path to the file that was changed.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use ah_loop_detector::AgentAction;
+    ///
+    /// let action = AgentAction::file_write("/home/user/src/main.rs");
+    /// ```
+    #[must_use]
+    pub fn file_write(path: impl Into<PathBuf>) -> Self {
+        Self::FileWrite {
+            path: path.into(),
+            timestamp: Some(Instant::now()),
+        }
+    }
+
     /// Creates a new test run action.
     ///
     /// # Arguments
@@ -212,6 +260,7 @@ impl AgentAction {
             Self::Command { .. } => "command",
             Self::FileRead { .. } => "file_read",
             Self::TestRun { .. } => "test_run",
+            Self::FileWrite { .. } => "file_write",
         }
     }
 
@@ -227,7 +276,7 @@ impl AgentAction {
                     command.clone()
                 }
             }
-            Self::FileRead { path, .. } => {
+            Self::FileRead { path, .. } | Self::FileWrite { path, .. } => {
                 // Show just the filename for brevity
                 path.file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -280,13 +329,31 @@ impl AgentAction {
         }
     }
 
+    /// Returns the file path if this is a FileWrite action.
+    #[must_use]
+    pub fn as_file_write(&self) -> Option<&PathBuf> {
+        match self {
+            Self::FileWrite { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Whether this action **changed** something, and so ends the window
+    /// every loop pattern is measured in
+    /// ([`ActionHistory::since_last_change`]).
+    #[must_use]
+    pub fn is_change(&self) -> bool {
+        matches!(self, Self::FileWrite { .. })
+    }
+
     /// Returns the timestamp of the action, if available.
     #[must_use]
     pub fn timestamp(&self) -> Option<Instant> {
         match self {
-            Self::Command { timestamp, .. } => *timestamp,
-            Self::FileRead { timestamp, .. } => *timestamp,
-            Self::TestRun { timestamp, .. } => *timestamp,
+            Self::Command { timestamp, .. }
+            | Self::FileRead { timestamp, .. }
+            | Self::TestRun { timestamp, .. }
+            | Self::FileWrite { timestamp, .. } => *timestamp,
         }
     }
 }
@@ -441,6 +508,44 @@ impl ActionHistory {
     #[must_use]
     pub fn test_runs(&self) -> Vec<(&str, &TestResult)> {
         self.actions.iter().filter_map(|a| a.as_test_run()).collect()
+    }
+
+    /// The actions since the agent last **changed** something, oldest to
+    /// newest — the window every loop pattern is measured in.
+    ///
+    /// A loop is the agent getting nowhere. A file the agent wrote is the
+    /// substrate's evidence that it got somewhere, so the run of repeats a
+    /// detector counts may not span one: `edit → cargo build` three times
+    /// over is three windows of one command each, and the read-before-edit
+    /// contract Claude Code enforces (`read X → edit X → read X → …`) is a
+    /// window of one read each time. Without this the detectors would report
+    /// both, which is the worst thing a `trust: substrate` class-1 event can
+    /// do — it is injected into the agent's own context.
+    ///
+    /// With no change in the history at all, the window is the whole
+    /// history.
+    #[must_use]
+    pub fn since_last_change(&self) -> Vec<&AgentAction> {
+        let after = self.actions.iter().rposition(AgentAction::is_change).map_or(0, |at| at + 1);
+        self.actions.iter().skip(after).collect()
+    }
+
+    /// The Command actions of [`Self::since_last_change`].
+    #[must_use]
+    pub fn commands_since_change(&self) -> Vec<&str> {
+        self.since_last_change().into_iter().filter_map(|a| a.as_command()).collect()
+    }
+
+    /// The FileRead actions of [`Self::since_last_change`].
+    #[must_use]
+    pub fn file_reads_since_change(&self) -> Vec<&PathBuf> {
+        self.since_last_change().into_iter().filter_map(|a| a.as_file_read()).collect()
+    }
+
+    /// The TestRun actions of [`Self::since_last_change`].
+    #[must_use]
+    pub fn test_runs_since_change(&self) -> Vec<(&str, &TestResult)> {
+        self.since_last_change().into_iter().filter_map(|a| a.as_test_run()).collect()
     }
 }
 

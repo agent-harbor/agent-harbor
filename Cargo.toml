@@ -344,6 +344,7 @@ members = [
   "tests/agent-matrix/stuck-commands",
   "tests/agent-ttfb-tolerance",
   "tests/agentharborfs-daemon-backstore-integration",
+  "tests/anti-halting-recorded-harness",
   # Anti-halting v1 acceptance validation (M37)
   "tests/anti-halting-v1-acceptance",
   "tests/cgroup-enforcement",
@@ -582,6 +583,9 @@ ah-win-short-names = { path = "./crates/ah-win-short-names" }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-workspace-delta = { path = "./crates/ah-workspace-delta" }
 amp-poc-backend = { path = "./crates/amp-poc-backend" }
+# The shared harness for the live-recorder anti-halting tests (the real
+# `ah agent record` session, its queue and the stand-in agent harnesses).
+anti-halting-recorded-harness = { path = "./tests/anti-halting-recorded-harness" }
 # Anti-halting v1 acceptance validation (M37)
 anti-halting-v1-acceptance = { path = "./tests/anti-halting-v1-acceptance" }
 ask-expert-integration = { path = "./tests/e2e-tests/ask-expert-integration" }

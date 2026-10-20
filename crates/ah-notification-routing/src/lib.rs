@@ -70,10 +70,12 @@ pub use agent_injection::{
     SessionQueueError, SessionQueueLookup, open_session_queue,
 };
 pub use agent_session_anti_halting::{
-    AntiHaltingChannel, EVIDENCE_SHOW_COMMAND, LadderOutcome, PROCESS_TIMEOUT, ReminderPublished,
-    STALL_CONCLUDED, evidence_follow_up, process_timeout_event, process_timeout_kind,
-    process_timeout_summary, register_anti_halting_producer, stall_concluded_event,
-    stall_concluded_kind, stall_concluded_summary, stall_correlation_id,
+    AntiHaltingChannel, BehaviourOutcome, EVIDENCE_SHOW_COMMAND, LOOP_DETECTED, LadderOutcome,
+    PROCESS_TIMEOUT, ReminderPublished, STALL_CONCLUDED, THINKING_STALL, behaviour_correlation_id,
+    behaviour_event, behaviour_summary, evidence_follow_up, loop_detected_kind,
+    process_timeout_event, process_timeout_kind, process_timeout_summary,
+    register_anti_halting_producer, stall_concluded_event, stall_concluded_kind,
+    stall_concluded_summary, stall_correlation_id, thinking_stall_kind,
 };
 pub use agent_session_inbound::{
     AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,

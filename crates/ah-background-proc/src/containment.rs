@@ -121,9 +121,62 @@ impl TreeContainment {
     /// fills this in and the recording follows.
     #[must_use]
     pub fn cgroup_dir(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(injected) = test_cgroup_dir() {
+            return Some(injected);
+        }
         self.inner.cgroup_dir()
     }
 }
+
+/// A containment tier that reports a kernel-side container directory, for
+/// the tests of everything downstream of [`TreeContainment::cgroup_dir`].
+///
+/// No tier in this build creates one — macOS has no cgroups and the Linux
+/// tier here is the identity-pinned PPID walk — so without this seam every
+/// assertion about what the lease records a cgroup directory *as* would
+/// compare an empty list with an empty list, and deleting the wiring that
+/// records it would pass. The value is thread-local, so a test that sets it
+/// cannot affect another running beside it, and it is set only for the span
+/// of a takeover.
+#[cfg(test)]
+mod test_tier {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    thread_local! {
+        static INJECTED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// The directory the next [`super::TreeContainment::cgroup_dir`] on this
+    /// thread reports.
+    pub(super) fn get() -> Option<PathBuf> {
+        INJECTED.with(|cell| cell.borrow().clone())
+    }
+
+    /// Make every containment handle on this thread report `dir` until the
+    /// returned guard is dropped.
+    #[must_use]
+    pub(crate) fn pretend_cgroup_dir(dir: PathBuf) -> Guard {
+        INJECTED.with(|cell| *cell.borrow_mut() = Some(dir));
+        Guard
+    }
+
+    /// Restores the real tier's answer when dropped, so one test's injected
+    /// directory can never leak into the next test on the same thread.
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            INJECTED.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+}
+
+#[cfg(test)]
+use test_tier::get as test_cgroup_dir;
+#[cfg(test)]
+pub(crate) use test_tier::pretend_cgroup_dir;
 
 #[cfg(target_os = "macos")]
 mod imp {

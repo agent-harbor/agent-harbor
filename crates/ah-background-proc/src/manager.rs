@@ -2436,6 +2436,170 @@ exit 0;
         );
     }
 
+    /// The tag sweep's `terminated` count is the number of processes it
+    /// ended, not one more.
+    ///
+    /// `terminate_identified_tree`'s snapshot already begins with the tree's
+    /// root, so adding one for the orphan on top of its count reported a
+    /// process that was never there. Report-cosmetic, and exactly the kind
+    /// of thing nobody notices without an assertion: a single childless
+    /// orphan must count as one.
+    #[test]
+    fn test_the_tag_sweep_counts_each_process_it_ended_once() {
+        let mut log = TestLog::new("the_tag_sweep_counts_each_process_it_ended_once");
+        let mut tree = ProcessTree::new("bgproc_tag_count");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let session_id = format!("ses_count_{}", std::process::id());
+        let orphan =
+            spawn_tagged_orphan(&mut tree, scratch.path(), "counted", &session_id, &mut log);
+
+        let sweep = crate::lease::SweepContext::new(
+            Duration::from_secs(30),
+            crate::lease::current_boot_id().as_deref(),
+        );
+        let outcome = crate::lease::reap_by_session_tag(&session_id, &sweep);
+        log.line(format!("sweep: {outcome:?}"));
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(10), || terminated(
+                orphan
+            )),
+            "the tagged orphan is reaped (pid {orphan}, stat={:?}): {outcome:?} {log}",
+            ps_stat(orphan)
+        );
+        assert_eq!(
+            outcome.terminated, 1,
+            "one childless orphan is one terminated process, not two: {outcome:?} {log}"
+        );
+        assert!(
+            outcome.survivors.is_empty(),
+            "nothing survived: {outcome:?} {log}"
+        );
+    }
+
+    /// A **version 1** lease — written before the format carried a boot id —
+    /// is acted on rather than refused and kept for ever.
+    ///
+    /// On a host with no boot id of its own (macOS, whose process start
+    /// times are absolute microseconds) a v1 lease is exactly a v2 lease:
+    /// `boot_match(None, None)` is this boot, so its owner is probed and its
+    /// seeds reaped like any other. Before this it was refused by the
+    /// version check, warned about on every sweep for ever, and its
+    /// processes never reaped.
+    #[test]
+    fn test_a_version_one_lease_is_reaped_rather_than_refused() {
+        let mut log = TestLog::new("a_version_one_lease_is_reaped_rather_than_refused");
+        let mut tree = ProcessTree::new("bgproc_v1_lease");
+        let leases = tempfile::tempdir().expect("scratch lease dir");
+        let session_id = format!("ses_v1_{}", std::process::id());
+        let path = leases.path().join(format!("{session_id}.json"));
+
+        let root = spawn_tree(&mut tree, &mut log);
+        let member = crate::lease::ProcessIdentity::of(root).expect("the tree root is running");
+        let own = crate::lease::ProcessIdentity::current().expect("own identity");
+        // A version 1 lease file, exactly as the older build wrote it: no
+        // `boot_id` key at all, and `version: 1`.
+        let v1 = serde_json::json!({
+            "version": 1,
+            "session_id": session_id,
+            // An owner that is provably gone: this process's pid with a
+            // different start time.
+            "owner": { "pid": own.pid, "start_time": own.start_time.wrapping_add(1) },
+            "cgroup_paths": [],
+            "tracked_members": [{ "pid": member.pid, "start_time": member.start_time }],
+        });
+        std::fs::write(&path, serde_json::to_vec(&v1).expect("serialize")).expect("write");
+
+        let report =
+            crate::lease::reap_orphaned_leases_within(leases.path(), Duration::from_secs(30), None);
+        log.line(format!("{report:?}"));
+        assert_eq!(
+            report.unreadable, 0,
+            "a version 1 lease is understood, not refused: {report:?} {log}"
+        );
+        assert_eq!(report.reaped, 1, "it is reaped: {report:?} {log}");
+        assert!(
+            terminated(root),
+            "its tree is ended (pid {root}, stat={:?}): {report:?} {log}",
+            ps_stat(root)
+        );
+        assert!(
+            !path.exists(),
+            "and the lease file is gone, so no sweep warns about it again: {log}"
+        );
+    }
+
+    /// The same version 1 lease on a host that **does** have a boot id (a
+    /// Linux one, simulated by handing the sweep a boot id this macOS host
+    /// does not have).
+    ///
+    /// There its `(pid, start_time)` seeds cannot be trusted — a
+    /// boot-relative start time from before a reboot can match a recycled
+    /// pid — so they are never signalled. What still works is what does not
+    /// rest on them: the `AH_SESSION_ID` kernel-environment sweep, which
+    /// reads a process that is alive right now. The lease is then removed,
+    /// because nothing further will ever be possible with it.
+    #[test]
+    fn test_a_lease_with_no_comparable_boot_id_reaps_only_what_is_boot_independent() {
+        let mut log =
+            TestLog::new("a_lease_with_no_comparable_boot_id_reaps_only_what_is_boot_independent");
+        let mut tree = ProcessTree::new("bgproc_v1_linuxlike");
+        let leases = tempfile::tempdir().expect("scratch lease dir");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let session_id = format!("ses_v1_boot_{}", std::process::id());
+        let path = leases.path().join(format!("{session_id}.json"));
+
+        // A seed the lease names, still running: it must survive, because
+        // its recorded identity cannot be compared across a boot.
+        let seed = spawn_tree(&mut tree, &mut log);
+        let seed_identity = crate::lease::ProcessIdentity::of(seed).expect("the seed is running");
+        // And a tagged orphan of the same session: boot-independent, so it
+        // must be reaped.
+        let orphan =
+            spawn_tagged_orphan(&mut tree, scratch.path(), "v1orphan", &session_id, &mut log);
+        let own = crate::lease::ProcessIdentity::current().expect("own identity");
+
+        let v1 = serde_json::json!({
+            "version": 1,
+            "session_id": session_id,
+            "owner": { "pid": own.pid, "start_time": own.start_time.wrapping_add(1) },
+            "cgroup_paths": [],
+            "tracked_members": [
+                { "pid": seed_identity.pid, "start_time": seed_identity.start_time }
+            ],
+        });
+        std::fs::write(&path, serde_json::to_vec(&v1).expect("serialize")).expect("write");
+
+        // The sweep as it runs on a host that has a boot id.
+        let report = crate::lease::reap_orphaned_leases_within(
+            leases.path(),
+            Duration::from_secs(30),
+            Some("11111111-1111-1111-1111-111111111111"),
+        );
+        log.line(format!("{report:?}"));
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(10), || terminated(
+                orphan
+            )),
+            "the session-tagged orphan is reaped (pid {orphan}, stat={:?}): {report:?} {log}",
+            ps_stat(orphan)
+        );
+        assert!(
+            !terminated(seed),
+            "the lease's identity-pinned seed is never signalled without a comparable boot id \
+             (pid {seed}, stat={:?}): {report:?} {log}",
+            ps_stat(seed)
+        );
+        assert_eq!(
+            report.unreadable, 0,
+            "the lease is understood, not refused: {report:?} {log}"
+        );
+        assert_eq!(
+            report.reaped, 1,
+            "and it is removed rather than kept for ever: {report:?} {log}"
+        );
+        assert!(!path.exists(), "the lease file is gone: {log}");
+    }
+
     /// Two `ah` processes sweeping at once never reap the same lease twice:
     /// the lease is held under an exclusive lock while it is reaped, and the
     /// other sweep leaves it alone rather than signalling the same tree.
@@ -2565,9 +2729,19 @@ exit 0;
             "a session's lease exists from its start: {log}"
         );
         let mut manager = BackgroundProcessManager::default().with_lease(journal);
+        // The kernel-side container directory the tier created, which the
+        // crash-recovery sweep's `cgroup.kill` backstop acts on. No tier in
+        // this build creates one (the Linux cgroup v2 tier is Agent
+        // Notification Channel M13), so the takeover runs under the test
+        // tier that reports one: without it the assertion below would
+        // compare an empty list with an empty list and deleting
+        // `record_in_lease`'s cgroup wiring would pass.
+        let cgroup = leases.path().join("sys/fs/cgroup/ah.slice/session.scope");
+        let injected = crate::containment::pretend_cgroup_dir(cgroup.clone());
         manager
             .take_over_as(root, "perl -e <tree>".to_string(), "cmd-journal", None)
             .expect("take over the tree");
+        drop(injected);
 
         let recorded: crate::lease::SessionLease =
             serde_json::from_slice(&std::fs::read(&path).expect("read the lease"))
@@ -2583,20 +2757,21 @@ exit 0;
                 "every member the containment saw is a seed: {member} {recorded:?} {log}"
             );
         }
-        // And the kernel-side container the tier created, which is what the
-        // sweep's `cgroup.kill` backstop acts on. No tier in this build
-        // creates one (the Linux cgroup v2 tier is Agent Notification Channel
-        // M13), so this asserts the wiring against what the tier reports
-        // rather than against a constant: when M13 lands, the same assertion
-        // pins the directory it creates.
-        let reported: Vec<PathBuf> = TreeContainment::attach(root)
-            .expect("attach")
-            .cgroup_dir()
-            .into_iter()
-            .collect();
+        // And the kernel-side container the tier created: exactly the
+        // directory `TreeContainment::cgroup_dir` reported at the takeover,
+        // and nothing else. When M13's cgroup v2 tier lands, the same
+        // assertion pins the directory it creates, without the test tier.
         assert_eq!(
-            recorded.cgroup_paths, reported,
+            recorded.cgroup_paths,
+            vec![cgroup.clone()],
             "the lease records exactly the cgroup directories the containment created: {log}"
+        );
+        // And the real tier of this build still reports none, so the test
+        // tier above is the only thing that produced it.
+        assert_eq!(
+            TreeContainment::attach(root).expect("attach").cgroup_dir(),
+            None,
+            "no tier in this build creates a cgroup directory: {log}"
         );
 
         let survivors = manager.terminate_all();
