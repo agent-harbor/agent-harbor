@@ -12,7 +12,7 @@
 | Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                    |
 | Master key in the OS Keychain                                  | ⚠     | Read from a `0600` file first; see [Known Defects](#known-defects)                                                                       |
 | `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                              |
-| Backfill sweep outcomes and stale-session report (§6.5)        | ⚠     | Written for HBR2 and awaiting its first test run                                                                                         |
+| Backfill sweep outcomes and stale-session report (§6.5)        | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                           |
 | Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state)) |
 | Page-level database encryption, lockable history key           | ☐      | [Planned Changes](#planned-changes)                                                                                                      |
 | History sidebar filter language                                | ⚠     | Query parser only (`webui/shared/src/lib/history-query.ts`, HSF1); REST filters and the sidebar UI are planned (HSF2, HSF3)              |
@@ -665,7 +665,8 @@ sweep, printed even when a single-profile sweep fails:
 
 `status` repeats `outcome` for readers of the earlier report. Text mode
 prints one line per sweep after the totals (`gemini/<profile>:
-not-authenticated — session is stale: …; refresh with: …`). A
+not-authenticated (discovered=0 synced=0 failed=0) - session is stale for
+profile '<profile>': …; refresh with: …`). A
 single-profile, single-provider run exits non-zero after printing the report
 when its outcome is `not-authenticated` or `error`; a multi-profile sweep
 reports every outcome and fails only for skipped profile directories (§6.4).

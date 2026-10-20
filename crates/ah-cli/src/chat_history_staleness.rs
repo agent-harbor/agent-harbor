@@ -287,7 +287,18 @@ fn shell_quote(value: &str) -> String {
     {
         value.to_string()
     } else {
-        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+        // Inside double quotes a POSIX shell still expands `$` and backquotes,
+        // so those are escaped along with `\` and `"`.
+        let mut quoted = String::with_capacity(value.len() + 2);
+        quoted.push('"');
+        for c in value.chars() {
+            if matches!(c, '\\' | '"' | '$' | '`') {
+                quoted.push('\\');
+            }
+            quoted.push(c);
+        }
+        quoted.push('"');
+        quoted
     }
 }
 
@@ -675,5 +686,19 @@ mod tests {
             "ah browser-profiles import-cookies --profile dana.example@example.test \
              --from \"Google Chrome:Profile 1\""
         );
+    }
+
+    /// A value a shell would expand inside double quotes stays literal.
+    #[test]
+    fn shell_quote_escapes_expansions() {
+        assert_eq!(
+            shell_quote("Work $HOME `x` \"q\" \\"),
+            r#""Work \$HOME \`x\` \"q\" \\""#
+        );
+        assert_eq!(
+            shell_quote("plain-name@example.test"),
+            "plain-name@example.test"
+        );
+        assert_eq!(shell_quote(""), "\"\"");
     }
 }

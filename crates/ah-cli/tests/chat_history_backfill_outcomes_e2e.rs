@@ -568,8 +568,14 @@ async fn backfill_names_stale_session_to_refresh() {
     );
     assert_eq!(provenance["browserFamily"], "chromium", "{metadata}");
 
-    // --- Device A: ERIN, written directly; push both to the vault.
-    device_a.write_profile(ERIN, &google_session(base));
+    // --- Device A: ERIN, written directly; push both to the vault. Besides
+    // the session, the profile holds a non-session Google cookie (`NID`, which
+    // a browser re-sets all the time) newer than any session cookie in this
+    // test, so only a comparison of session cookies sees the vault copy below
+    // as newer; comparing every cookie would call ERIN current.
+    let mut erin_cookies = google_session(base);
+    erin_cookies.push(google_cookie("NID", base + 3_600));
+    device_a.write_profile(ERIN, &erin_cookies);
     device_a.enroll(&mut log, &relay, "device-a");
     let pushed = device_a.run_json(
         &mut log,

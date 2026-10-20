@@ -364,7 +364,7 @@ fn ensure_single_sweep_succeeded(reports: &[ProfileSweepReport]) -> Result<()> {
         message.push_str(error);
     }
     if let Some(staleness) = &report.staleness {
-        message.push_str("\n");
+        message.push('\n');
         message.push_str(&staleness.summary());
     }
     anyhow::bail!(message)
