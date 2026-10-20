@@ -4096,8 +4096,14 @@ fn review_substance_shortfall(review: &str, prompt: &str) -> Option<String> {
         ));
     }
     let squeeze = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let probe: String = squeeze(prompt).chars().take(PROMPT_ECHO_PROBE_CHARS).collect();
-    (probe.chars().count() == PROMPT_ECHO_PROBE_CHARS && squeeze(review).starts_with(&probe)).then(
+    // The probe is taken from the ANSWER and looked up in the prompt, not the
+    // other way round: a scraped echo does not start where the prompt starts.
+    // Seen live, the chat automation returned the user turn with the prompt's
+    // `# External Design Review` heading dropped by rendering, so an answer
+    // compared against the prompt's own first characters passed as a review
+    // and its triage certified a reviewer that had said nothing.
+    let probe: String = squeeze(review).chars().take(PROMPT_ECHO_PROBE_CHARS).collect();
+    (probe.chars().count() == PROMPT_ECHO_PROBE_CHARS && squeeze(prompt).contains(&probe)).then(
         || {
             "the answer begins with the review prompt itself — the chat automation returned \
              the question instead of the reply"
@@ -8438,6 +8444,40 @@ write-off transition.\n";
         assert!(
             review_substance_shortfall(&padded_review("SEVERITY: LOW\n"), prompt).is_none(),
             "a real review passes"
+        );
+    }
+
+    /// An echo that does not begin where the prompt begins is still an echo.
+    ///
+    /// Seen live: the scraped user turn lost the prompt's `# External Design
+    /// Review` heading, so it started at "You are a rigorous…" and the old
+    /// prefix comparison against the prompt's own first characters let it
+    /// through; its triage then said NO_FINDINGS and the round counted a
+    /// reviewer that had said nothing as clean.
+    ///
+    /// DISCRIMINATING: with the probe taken from the prompt instead of the
+    /// answer, the first assertion fails.
+    #[test]
+    fn an_echo_missing_the_prompt_heading_is_still_refused() {
+        let prompt = render_review_prompt(
+            "# Architecture\n\n## Reliability\n\nKeep the first release simple.\n",
+            &test_reviewers(&["mock:architecture"])[0],
+            RefinementDomain::Spec,
+            None,
+        );
+        // Everything after the first heading line, whitespace collapsed the way
+        // a rendered chat turn comes back, and truncated.
+        let body = prompt.split_once('\n').map(|(_, rest)| rest).unwrap_or(&prompt);
+        let echoed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let echoed: String = echoed.chars().take(2_000).collect();
+        assert!(
+            review_substance_shortfall(&echoed, &prompt).is_some(),
+            "a headless echo of the prompt is not a review"
+        );
+        // CONTROL: a review that merely names the same subsystem is not an echo.
+        assert!(
+            review_substance_shortfall(&padded_review("SEVERITY: LOW\nArchitecture.md\n"), &prompt)
+                .is_none()
         );
     }
 
