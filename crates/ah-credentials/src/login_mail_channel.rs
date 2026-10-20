@@ -60,9 +60,10 @@ pub struct PendingLogin {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LoginMailChannelError {
     /// The pending login no longer exists: consumed, closed, superseded by a
-    /// newer login of the mailbox, or expired. `reason` is the server's code
-    /// (`pending-login-gone`, or `refused:<code>` when held mail carried no
-    /// link).
+    /// newer login of the mailbox, or expired. `reason` is the server's
+    /// problem code, `pending-login-gone`; when the held mail carried no link
+    /// the server names the `refused:<code>` refusal in the problem detail and
+    /// its audit row, and the login is consumed all the same.
     #[error("the pending login is gone ({reason})")]
     Gone {
         /// The server's reason code.

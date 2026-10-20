@@ -194,13 +194,19 @@ async fn wait_for_pending(owner: &Api, account: &str) -> String {
     }
 }
 
+/// The login mail a `receive` waits for: the link it carries and the login
+/// address the mail provider's filter forwards it to.
+struct ForwardedMail<'a> {
+    address: &'a str,
+    link: &'a str,
+}
+
 /// Run `receive` while the forwarded mail is delivered once the login opens.
 async fn receive_with_delivery(
     home: &ClientHome,
     server: &Replica,
     account: &str,
-    address: &str,
-    link: &str,
+    mail: ForwardedMail<'_>,
     reveal: bool,
     log: &mut TestLog,
     secrets: &[String],
@@ -228,7 +234,7 @@ async fn receive_with_delivery(
     let owner = server.api_key(KEY);
     wait_for_pending(&owner, account).await;
     assert_eq!(
-        server.deliver(&login_mail(CLAUDE_SENDER, link), address).await,
+        server.deliver(&login_mail(CLAUDE_SENDER, mail.link), mail.address).await,
         "delivered"
     );
     let output = waiting.await.expect("join").expect("receive output");
@@ -356,7 +362,16 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
 
     // receive without --reveal: consumed, no link.
     let received = receive_with_delivery(
-        &home, &server, account, &address, &link, false, &mut log, &secrets,
+        &home,
+        &server,
+        account,
+        ForwardedMail {
+            address: &address,
+            link: &link,
+        },
+        false,
+        &mut log,
+        &secrets,
     )
     .await;
     assert!(received.status.success(), "receive succeeds");
@@ -372,8 +387,10 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
         &home,
         &server,
         account,
-        &address,
-        &revealed_link,
+        ForwardedMail {
+            address: &address,
+            link: &revealed_link,
+        },
         true,
         &mut log,
         &secrets,

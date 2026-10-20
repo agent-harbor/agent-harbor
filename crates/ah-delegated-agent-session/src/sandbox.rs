@@ -1309,7 +1309,12 @@ mod linux_native_tests {
             Err(error) => return Err(format!("no temporary workspace: {error}")),
         };
         let ws = match std::fs::canonicalize(tmp.path()) {
-            Ok(path) => path,
+            // `provision` takes a materialized workspace, as `workspace_of`
+            // builds one for the tests below.
+            Ok(root) => MaterializedWorkspace {
+                root,
+                ..MaterializedWorkspace::default()
+            },
             Err(error) => return Err(format!("workspace is not canonical: {error}")),
         };
         let provisioner = LinuxSandboxProvisioner::new();

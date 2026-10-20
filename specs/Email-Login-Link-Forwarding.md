@@ -491,7 +491,8 @@ or the code. Dispatch audit (`inbound_email_dispatch`) is unchanged.
 
 ### Verification
 
-All of these pass (2026-10-18). They run on a SQLite file and on PostgreSQL where noted, and the
+They run on a SQLite file and on PostgreSQL where noted. Every SQLite run passes (reviewed
+2026-10-20); the PostgreSQL legs are still to be run (Inbound Email M3B). The
 only fakes are DNS and the mock provider, as in the existing inbound tests.
 
 - `crates/ah-rest-server/tests/login_mailboxes_api.rs`:

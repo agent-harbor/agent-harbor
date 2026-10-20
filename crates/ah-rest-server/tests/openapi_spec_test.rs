@@ -260,3 +260,85 @@ fn test_openapi_spec_includes_inbound_message_api() {
         );
     }
 }
+
+/// Inbound Email M3B: the owner-scoped login-mailbox routes are part of the
+/// published contract (`specs/Email-Login-Link-Forwarding.md` § "Production
+/// Login-Mailbox Entry Point", "REST API"), with the statuses a client must
+/// tell apart: `204` (poll again) and `410` (gone) on take, `409` on setup.
+#[test]
+fn test_openapi_spec_includes_login_mailbox_routes() {
+    let openapi = ApiDoc::openapi();
+    let paths = &openapi.paths.paths;
+    let route = |path: &str| paths.get(path).unwrap_or_else(|| panic!("{path} is not documented"));
+    let statuses = |operation: Option<&utoipa::openapi::path::Operation>, what: &str| {
+        operation
+            .unwrap_or_else(|| panic!("{what} is not documented"))
+            .responses
+            .responses
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    let collection = route("/api/v1/login-mailboxes");
+    let setup = statuses(collection.post.as_ref(), "POST /login-mailboxes");
+    for status in ["201", "400", "401", "403", "404", "409", "503"] {
+        assert!(setup.contains(&status.to_string()), "setup lacks {status}");
+    }
+    assert!(
+        collection.get.is_some(),
+        "GET /login-mailboxes is documented"
+    );
+
+    let one = route("/api/v1/login-mailboxes/{account}");
+    assert!(one.get.is_some(), "GET /login-mailboxes/{{account}}");
+    assert!(
+        statuses(one.delete.as_ref(), "DELETE /login-mailboxes/{account}")
+            .contains(&"204".to_string())
+    );
+    assert!(
+        statuses(
+            route("/api/v1/login-mailboxes/{account}/rotate").post.as_ref(),
+            "rotate"
+        )
+        .contains(&"200".to_string())
+    );
+    assert!(
+        statuses(
+            route("/api/v1/login-mailboxes/{account}/pending-logins").post.as_ref(),
+            "open"
+        )
+        .contains(&"201".to_string())
+    );
+    let take = statuses(
+        route("/api/v1/login-mailboxes/{account}/pending-logins/{nonce}/take")
+            .post
+            .as_ref(),
+        "take",
+    );
+    for status in ["200", "204", "410", "503"] {
+        assert!(take.contains(&status.to_string()), "take lacks {status}");
+    }
+    assert!(
+        statuses(
+            route("/api/v1/login-mailboxes/{account}/pending-logins/{nonce}")
+                .delete
+                .as_ref(),
+            "close"
+        )
+        .contains(&"410".to_string())
+    );
+
+    // The request and response documents are published schemas.
+    let schemas = openapi.components.expect("components").schemas;
+    for schema in [
+        "CreateLoginMailboxRequest",
+        "LoginMailboxAddressResponse",
+        "LoginMailboxView",
+        "OpenPendingLoginRequest",
+        "OpenPendingLoginResponse",
+        "TakePendingLoginResponse",
+    ] {
+        assert!(schemas.contains_key(schema), "{schema} schema missing");
+    }
+}

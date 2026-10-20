@@ -270,7 +270,7 @@ async fn atomic_rotate(log: &mut TestLog, db: Arc<Database>, org: &str) {
     let (second, superseded) = open_login(&db, &owner, "codex-main", "openai").await;
     assert_eq!(
         superseded,
-        [first.clone()],
+        std::slice::from_ref(&first),
         "a second open supersedes the first"
     );
     assert!(!store.request_exists(&first).await.unwrap());
@@ -376,7 +376,7 @@ async fn atomic_delete(db: &Database, org: &str) {
         .expect("existed");
     tx.commit().await.expect("commit");
     assert_eq!(change.unregistered_addresses, 1);
-    assert_eq!(change.closed_logins, [nonce.clone()]);
+    assert_eq!(change.closed_logins, std::slice::from_ref(&nonce));
     assert_eq!(registered(db, &row.mailbox_id).await, 0);
     assert!(!store.request_exists(&nonce).await.unwrap());
     assert_eq!(store.held_count_for_account(&row.mailbox_id).await, 0);

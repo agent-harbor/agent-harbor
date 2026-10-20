@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 delivered the dispatch path; (a) resolved by M3B (2026-10-18): production login-<token> mail is consumed once its owner sets up a login mailbox and opens a pending login (owner-scoped /api/v1/login-mailboxes, LoginMailChannel / RestLoginMailChannel, the Credential-Automation M23 CM5 broker wiring) instead of being dropped as unknown_login_address; (b) resolved: the login registry, pending logins and held login mail are in the serving database, shared by the replicas (held mail sealed under AH_INBOUND_LOGIN_MAIL_KEY, which the hosted serving environment must carry before M7 — a PostgreSQL server with inbound mailboxes refuses to start without it); (c) no production Email Channel dispatcher or agent-mailbox provisioning exists for named purposes. M8 moves the IMAP source and relay webhooks onto the M3 dispatch path and the shared InboundMailAuthenticator; M4 and M5 are applied in production (agent-harbor/infra#517, #518; M4's outbound test-send check is pending). M6 scaffolding is agent-harbor/infra#519 (adapter Worker, gated Email Routing, optional runtime secrets); Cloudflare catch-all rules work only on the apex domain, so routing mail.agent-harbor.com needs an operator decision (recommended: subaddressing with one literal rule in@mail.agent-harbor.com -> Worker and hosted addresses in+{slug}.{purpose}@mail.agent-harbor.com); M8 completed (2026-10-16): the IMAP catch-all source and the agent-mailbox relay webhooks dispatch through InboundEmailApi::ingest (shared InboundMailAuthenticator, M3 purpose dispatch, DB-backed login mailboxes; the in-memory PendingLinkStore path is test-support only), self-hosted setup in docs/operations/inbound-email-self-hosted.md, and the inbound message API is rate-limited per adapter key (inbound-email.adapter-requests-per-minute, default 3000) instead of sharing the per-IP/default-tenant bucket. Remaining: M6 (infra#519 + the subaddressing routing decision) then M7 M6: agent-harbor/infra#519 merged and applied (adapter Worker, optional inbound secrets, Email Routing disabled); pending with the operator: random key generation, intake and publish, and the receiver decision for mail.agent-harbor.com (Cloudflare catch-all is apex-only; recommended: SES receipt rule with recipient mail.agent-harbor.com and a Lambda adapter, which keeps the address model). M3B completed (2026-10-18; Email-Login-Link-Forwarding.md "Production Login-Mailbox Entry Point"): owner-scoped /api/v1/login-mailboxes (setup, rotate, revoke, open/take/close by sender profile, per-user cap, audit), ah credentials email-forwarding setup --mode manual/status/rotate/revoke/receive, revocation by ah credentials remove, and the LoginMailChannel seam driven by the email-class login driver; M7's operator path is setup + receive with a deployment-defined acceptance profile ([[inbound-email.login-sender-profiles]]) and the built-in google-forwarding-confirmation profile for the Gmail filter check. Driving the live Claude web login through the seam, ForwardingSetupSession and the forwarding playbooks remain Credential-Automation CM5. Receiver decided (2026-10-17): Amazon SES receiving for mail.agent-harbor.com, implemented by agent-harbor/infra#523 (merged 2026-10-17; its AWS apply stopped at the adapter's reserved concurrency, fixed by agent-harbor/infra#524, merged and applied 2026-10-17 — the SES receiver is fully deployed, smoke passed), with the MX enabled after the adapter key is provisioned. Hosted enablement also needs the campaign's product commits (inbound API, IMAP/relay backends, NixOS [inbound-email] options) promoted from agents to dev and agent-harbor/infra's agent-harbor flake input bumped to a dev commit containing them; until then the hosted access point lacks them, and ah-migrate's real-hosted preflight would reject the inbound-email secrets.
-  :last_updated: 2026-10-18
+  :next_steps: M3 delivered the dispatch path; (a) resolved by M3B (2026-10-18): production login-<token> mail is consumed once its owner sets up a login mailbox and opens a pending login (owner-scoped /api/v1/login-mailboxes, LoginMailChannel / RestLoginMailChannel, the Credential-Automation M23 CM5 broker wiring) instead of being dropped as unknown_login_address; (b) resolved: the login registry, pending logins and held login mail are in the serving database, shared by the replicas (held mail sealed under AH_INBOUND_LOGIN_MAIL_KEY, which the hosted serving environment must carry before M7 — a PostgreSQL server with inbound mailboxes refuses to start without it); (c) no production Email Channel dispatcher or agent-mailbox provisioning exists for named purposes. M8 moves the IMAP source and relay webhooks onto the M3 dispatch path and the shared InboundMailAuthenticator; M4 and M5 are applied in production (agent-harbor/infra#517, #518; M4's outbound test-send check is pending). M6 scaffolding is agent-harbor/infra#519 (adapter Worker, gated Email Routing, optional runtime secrets); Cloudflare catch-all rules work only on the apex domain, so routing mail.agent-harbor.com needs an operator decision (recommended: subaddressing with one literal rule in@mail.agent-harbor.com -> Worker and hosted addresses in+{slug}.{purpose}@mail.agent-harbor.com); M8 completed (2026-10-16): the IMAP catch-all source and the agent-mailbox relay webhooks dispatch through InboundEmailApi::ingest (shared InboundMailAuthenticator, M3 purpose dispatch, DB-backed login mailboxes; the in-memory PendingLinkStore path is test-support only), self-hosted setup in docs/operations/inbound-email-self-hosted.md, and the inbound message API is rate-limited per adapter key (inbound-email.adapter-requests-per-minute, default 3000) instead of sharing the per-IP/default-tenant bucket. Remaining: M6 (infra#519 + the subaddressing routing decision) then M7 M6: agent-harbor/infra#519 merged and applied (adapter Worker, optional inbound secrets, Email Routing disabled); pending with the operator: random key generation, intake and publish, and the receiver decision for mail.agent-harbor.com (Cloudflare catch-all is apex-only; recommended: SES receipt rule with recipient mail.agent-harbor.com and a Lambda adapter, which keeps the address model). M3B implemented and reviewed (2026-10-20; Email-Login-Link-Forwarding.md "Production Login-Mailbox Entry Point"; its PostgreSQL verification legs still need an ephemeral-Postgres run before it is completed): owner-scoped /api/v1/login-mailboxes (setup, rotate, revoke, open/take/close by sender profile, per-user cap, audit), ah credentials email-forwarding setup --mode manual/status/rotate/revoke/receive, revocation by ah credentials remove, and the LoginMailChannel seam driven by the email-class login driver; M7's operator path is setup + receive with a deployment-defined acceptance profile ([[inbound-email.login-sender-profiles]]) and the built-in google-forwarding-confirmation profile for the Gmail filter check. Driving the live Claude web login through the seam, ForwardingSetupSession and the forwarding playbooks remain Credential-Automation CM5. Receiver decided (2026-10-17): Amazon SES receiving for mail.agent-harbor.com, implemented by agent-harbor/infra#523 (merged 2026-10-17; its AWS apply stopped at the adapter's reserved concurrency, fixed by agent-harbor/infra#524, merged and applied 2026-10-17 — the SES receiver is fully deployed, smoke passed), with the MX enabled after the adapter key is provisioned. Hosted enablement also needs the campaign's product commits (inbound API, IMAP/relay backends, NixOS [inbound-email] options) promoted from agents to dev and agent-harbor/infra's agent-harbor flake input bumped to a dev commit containing them; until then the hosted access point lacks them, and ah-migrate's real-hosted preflight would reject the inbound-email secrets.
+  :last_updated: 2026-10-20
   :current_milestone: M7
   :executive_summary: Give agents mailboxes Agent Harbor owns — {user-slug}.{purpose}@{mail-domain}, mail.agent-harbor.com on the hosted platform — received through a provider-neutral inbound message API, fed on the hosted platform by a Cloudflare Email Routing catch-all and an adapter Email Worker, with relay-webhook and IMAP backends for self-hosted deployments. Delivers the CM4 inbound bridge that login-link forwarding and credential setup depend on.
   :END:
@@ -296,14 +296,22 @@
 
 ** M3B: Production login-mailbox entry point
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :depends_on: M3
    :complexity: medium
    :requires: os.linux
    :END:
 
-   Completed 2026-10-18 as the Credential-Automation M23 CM5 broker-wiring
-   deliverable. Spec: specs/Email-Login-Link-Forwarding.md
+   Implemented 2026-10-18 and reviewed 2026-10-20 as the Credential-Automation
+   M23 CM5 broker-wiring deliverable. Every verification below passes on SQLite.
+   The PostgreSQL legs have not been run yet: the second leg of
+   test_login_mailbox_end_to_end_consumed_once, inbound_login_mailbox_owners_store_postgres,
+   and the platform repository's
+   migrator_forces_tenant_isolation_on_inbound_login_mailbox_owners
+   (crates/ah-migrate-hosted/tests/migration_pg.rs). The review host could not
+   start its per-worktree snapshot daemon without operator sudo, and that daemon
+   gates every ephemeral-Postgres run. M3B is completed once those three pass.
+   Spec: specs/Email-Login-Link-Forwarding.md
    "Production Login-Mailbox Entry Point". Resolves M3 production gap (a) and the
    CM5 broker-wiring deliverable of Credential-Automation M23; named purposes
    (gap (c)), ForwardingSetupSession and the forwarding playbooks stay out of
@@ -325,7 +333,7 @@
     - test_name: test_login_mailbox_end_to_end_consumed_once
       file: crates/ah-rest-server/tests/login_mailboxes_api.rs
       description: Two replicas over one database (SQLite file and PostgreSQL) - setup and open through A, a signed inbound POST to B, take through A returns the link exactly once; a second take is 410; the repeat delivery is dropped; audit rows exist and are secret-free
-      status: passing
+      status: pending - SQLite leg passing 2026-10-20; PostgreSQL leg not yet run
     - test_name: test_login_mailbox_owner_isolation
       file: crates/ah-rest-server/tests/login_mailboxes_api.rs
       description: Unauthenticated is 401; another user or organization is 404 on every route; equal account names of two users get distinct mailbox ids and never consume each other's mail; an org operator role grants nothing; executor and session-scoped credentials are 403
@@ -353,7 +361,7 @@
     - test_name: inbound_login_mailbox_owners_store_postgres
       file: crates/ah-local-db/tests/inbound_login_mailbox_owners.rs
       description: The owner store on PostgreSQL (and inbound_login_mailbox_owners_store_sqlite) - uniqueness, atomic rotate leaving exactly one registered address under concurrent rotates, atomic delete
-      status: passing
+      status: pending - inbound_login_mailbox_owners_store_sqlite passing 2026-10-20; PostgreSQL not yet run
     - test_name: test_email_forwarding_cli_setup_receive_revoke
       file: crates/ah-cli/tests/credentials_email_forwarding.rs
       description: Against an in-process server, setup prints the address once, status shows metadata only, receive reports consumed after a signed delivery (link only with --reveal), revoke stops routing
@@ -365,6 +373,10 @@
     - test_name: e2e_email_login_driver_over_login_mailboxes
       file: crates/ah-rest-server/tests/login_mailboxes_driver.rs
       description: The email-class login driver against ah-cred-test-server opens a pending login through RestLoginMailChannel before submitting, the signed forwarded mail arrives through the inbound message API, the driver takes and follows the link and captures the minted token
+      status: passing
+    - test_name: test_openapi_spec_includes_login_mailbox_routes
+      file: crates/ah-rest-server/tests/openapi_spec_test.rs
+      description: The OpenAPI contract (ApiDoc) documents every /api/v1/login-mailboxes route, the statuses a client must tell apart (take 200/204/410/503, setup 409) and the request and response schemas
       status: passing
 
 ** M4: Move the SES bounce domain off mail.agent-harbor.com (infra)
