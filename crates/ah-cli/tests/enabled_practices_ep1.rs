@@ -34,6 +34,8 @@
 //! `target/test-logs/enabled-practices-ep1/` and prints the path only on
 //! failure.
 
+#![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
+
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -68,6 +70,9 @@ impl TestLog {
 }
 
 impl Drop for TestLog {
+    // Test-failure output pointing at the log (allowed for tests by
+    // specs/Logging-Guidelines.md); no tracing subscriber is installed.
+    #[allow(clippy::disallowed_methods)]
     fn drop(&mut self) {
         if std::thread::panicking() {
             let size = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);

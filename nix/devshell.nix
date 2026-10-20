@@ -195,6 +195,15 @@
           pkgs.which # For command lookup (cargo-test-catalog Y004 rule)
           pkgs.process-compose # Process orchestration for API testing
           pkgs.gawk # For awk in CI scripts (collect-size-metrics.sh)
+          # `ah-background-proc`'s takeover tests build a three-level process
+          # tree out of `perl` -- its helper reads "macOS ships
+          # /usr/bin/perl; the dev shell's is on PATH first", which assumed a
+          # `perl` here that was never added. macOS passed on its system one
+          # and the NixOS runners failed five tests with
+          # `spawn the perl tree: ... NotFound`. In `commonPackages` rather
+          # than `linuxPackages` so both platforms run the same interpreter,
+          # which is what that comment describes.
+          pkgs.perl
 
           # Terminal recording and sharing
           pkgs.asciinema # Terminal session recorder

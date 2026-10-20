@@ -12,6 +12,12 @@
 /// Which traced process is the agent (or Agent Harbor's plumbing that
 /// launches it): the launcher's marker, [`AGENT_LAUNCHED_BY_ENV`].
 pub mod agent_launch;
+/// The spawn-time contract between the shim and `ah-command-relay`, the
+/// `auto_background` takeover transport's per-command interposer.
+pub mod command_relay;
+/// What counts as a command an agent runs: the live monitor's selection,
+/// shared with the shim, which applies it at spawn time.
+pub mod command_selection;
 pub mod messages;
 /// What the built command-trace shim artifact is called, on each platform.
 /// Shared so the launcher, the proxy, the PTY runner and the ACP client cannot

@@ -288,6 +288,18 @@ DESCRIPTION
   accounts into the vault and uploads ciphertext; `pull` downloads, verifies, and
   materializes personal envelopes into the local credential registry.
 
+  `push` (and `sync` in the push direction) also seals each Agent Harbor managed browser
+  profile (`<AGENT_BROWSER_PROFILES_DIR>/<name>/`, any name `ah browser-profiles create`
+  accepts, email-named profiles included) as an `ah-browser-profile-session/v1` object under
+  `acct/<name>/browser-profile`; `pull` materializes it back into the same directory on the
+  other device. Every managed profile is accounted for in the report: sealed, unchanged,
+  "nothing to push" (a warning, for a profile with no cookies), or skipped with its name and
+  reason — unreadable or invalid metadata, a `metadata.json` naming another profile than its
+  directory, an unreadable cookie database, a vault object id already used by another profile
+  name (object ids map `@` and `_` alike), an existing object this device cannot open, or a
+  sealing failure. When any profile is skipped, the objects that could be sealed are still
+  uploaded, the skipped profiles are listed again on stderr, and the command exits non-zero.
+
   Shareable soft credentials (`LongLivedIssuedToken`, `StaticKey`, `Migratable`
   `SessionBundle`) and enrolled hard factors sync by default. Rotating OAuth tokens
   (`RotatingToken`) are sealed only when opted in (`mint`/`add`/`import` on a device

@@ -133,6 +133,48 @@ pub const HOST_STORAGE_RESERVE_GIB: u64 = 64;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
+/// Root-owned file in the guest holding this run's safety nonce.
+///
+/// Layer 1 ("disposable machine") of `specs/Agent-Safety-Prompts.md`
+/// § Testing: a test that may issue destructive-shaped commands proves it
+/// runs in the throwaway guest by finding this file, owned by root and not
+/// writable by the test user, holding the nonce exported as
+/// [`SAFETY_NONCE_ENV`]. The guest's `/run` is a tmpfs, so the marker never
+/// outlives the boot. `tests/safety-harness` reads both; its constants must
+/// equal these (asserted in this crate's tests).
+pub const SAFETY_MARKER_PATH: &str = "/run/ah-test-in-vm/safety-nonce";
+
+/// Environment variable carrying the per-run safety nonce into the guest
+/// test command.
+pub const SAFETY_NONCE_ENV: &str = "AH_TEST_IN_VM_SAFETY_NONCE";
+
+/// Environment variable listing, colon-separated, the extra Nix store paths
+/// copied into the guest with [`TestIsolationConfig::guest_closures`], so a
+/// test can find a pinned tool (a specific Claude Code release) there.
+pub const GUEST_CLOSURES_ENV: &str = "AH_TEST_IN_VM_GUEST_CLOSURES";
+
+/// Shortest accepted safety nonce, in lowercase hex digits (128 bits).
+pub const SAFETY_NONCE_MIN_HEX_DIGITS: usize = 32;
+/// Longest accepted safety nonce, in lowercase hex digits.
+pub const SAFETY_NONCE_MAX_HEX_DIGITS: usize = 128;
+
+/// Whether `nonce` is a valid safety nonce: lowercase hex digits, between
+/// [`SAFETY_NONCE_MIN_HEX_DIGITS`] and [`SAFETY_NONCE_MAX_HEX_DIGITS`] long.
+/// The shape also makes it safe to place in a shell script unquoted.
+pub fn is_valid_safety_nonce(nonce: &str) -> bool {
+    (SAFETY_NONCE_MIN_HEX_DIGITS..=SAFETY_NONCE_MAX_HEX_DIGITS).contains(&nonce.len())
+        && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A fresh 256-bit safety nonce (two random v4 UUIDs, 64 hex digits).
+pub fn generate_safety_nonce() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
 /// How the host's filesystem (the AH working copy on the host running
 /// the harness) is exposed to the guest VM.
 ///
@@ -398,6 +440,23 @@ pub struct TestIsolationConfig {
     /// cold-cache `cargo nextest run --workspace` inside the M34 guest
     /// on an M-series host.
     pub default_timeout: Duration,
+    /// The per-run nonce written to [`SAFETY_MARKER_PATH`] in the guest and
+    /// exported as [`SAFETY_NONCE_ENV`] (safety-prompt test layer 1). A
+    /// fresh random one by default.
+    pub safety_nonce: String,
+    /// Extra Nix store paths whose closures are copied into the guest store
+    /// before the tests run (for example a pinned Claude Code release). Each
+    /// must be an existing `/nix/store/...` path on the host.
+    pub guest_closures: Vec<PathBuf>,
+    /// Files or directories to copy back from the guest after the tests
+    /// (captured screens, evidence). Relative paths are relative to
+    /// [`Self::guest_workspace`]. Each lands at
+    /// `<host artifacts dir>/<vm name>/<file name>`; a missing one is
+    /// reported, not fatal.
+    pub guest_artifacts: Vec<PathBuf>,
+    /// Host directory for [`Self::guest_artifacts`]; defaults to
+    /// `artifacts/` next to [`Self::host_junit_output`].
+    pub host_artifacts_dir: Option<PathBuf>,
 }
 
 impl TestIsolationConfig {
@@ -418,6 +477,30 @@ impl TestIsolationConfig {
             host_fs: HostFsExposure::MutagenOnly,
             stage_timeouts: BTreeMap::new(),
             default_timeout: Duration::from_secs(30 * 60),
+            safety_nonce: generate_safety_nonce(),
+            guest_closures: Vec::new(),
+            guest_artifacts: Vec::new(),
+            host_artifacts_dir: None,
+        }
+    }
+
+    /// Where collected guest artifacts go on the host.
+    pub fn artifacts_dir(&self) -> PathBuf {
+        self.host_artifacts_dir.clone().unwrap_or_else(|| {
+            self.host_junit_output
+                .parent()
+                .map(|parent| parent.join("artifacts"))
+                .unwrap_or_else(|| PathBuf::from("artifacts"))
+        })
+    }
+
+    /// The guest path of an artifact (relative ones resolve against the
+    /// guest workspace).
+    pub fn guest_artifact_path(&self, artifact: &std::path::Path) -> PathBuf {
+        if artifact.is_absolute() {
+            artifact.to_path_buf()
+        } else {
+            self.guest_workspace.join(artifact)
         }
     }
 
@@ -603,6 +686,33 @@ pub enum TestIsolationError {
         reason: &'static str,
     },
 
+    /// [`TestIsolationConfig::safety_nonce`] is not a lowercase hex nonce of
+    /// the accepted length.
+    #[error(
+        "invalid safety nonce: expected {SAFETY_NONCE_MIN_HEX_DIGITS}-{SAFETY_NONCE_MAX_HEX_DIGITS} lowercase hex digits"
+    )]
+    InvalidSafetyNonce,
+
+    /// A [`TestIsolationConfig::guest_closures`] entry is not an existing,
+    /// normalized `/nix/store` path.
+    #[error("invalid guest closure {path:?}: {reason}")]
+    InvalidGuestClosure {
+        /// Rejected path.
+        path: PathBuf,
+        /// Why.
+        reason: &'static str,
+    },
+
+    /// A [`TestIsolationConfig::guest_artifacts`] entry cannot be collected
+    /// safely.
+    #[error("invalid guest artifact {path:?}: {reason}")]
+    InvalidGuestArtifact {
+        /// Rejected path.
+        path: PathBuf,
+        /// Why.
+        reason: &'static str,
+    },
+
     /// One of the [`VmLifecycleHooks`] stages returned an error.
     #[error("test-isolation stage {stage:?} failed: {source}")]
     StageFailed {
@@ -683,6 +793,7 @@ impl TestIsolationPlan {
         }
 
         validate_nextest_args(&config)?;
+        validate_safety_and_artifact_options(&config)?;
 
         // 3. Host workspace exists. Cheap stat call.
         if !config.host_workspace.is_dir() {
@@ -719,6 +830,63 @@ impl TestIsolationPlan {
             .copied()
             .unwrap_or(self.config.default_timeout)
     }
+}
+
+/// True when `path` has no `.`/`..` components (and, for an absolute path,
+/// is absolute): the form every guest-side path the harness quotes into a
+/// shell command must have.
+fn is_normalized(path: &std::path::Path) -> bool {
+    use std::path::Component;
+    path.components()
+        .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+}
+
+fn validate_safety_and_artifact_options(
+    config: &TestIsolationConfig,
+) -> Result<(), TestIsolationError> {
+    if !is_valid_safety_nonce(&config.safety_nonce) {
+        return Err(TestIsolationError::InvalidSafetyNonce);
+    }
+    for closure in &config.guest_closures {
+        let invalid = |reason| TestIsolationError::InvalidGuestClosure {
+            path: closure.clone(),
+            reason,
+        };
+        // A store path is `/nix/store/<hash>-<name>`; anything below it
+        // (`.../bin/claude`) is accepted too and copies the whole closure.
+        let mut components = closure.components().skip(1);
+        let in_store = closure.is_absolute()
+            && components.next().is_some_and(|c| c.as_os_str() == "nix")
+            && components.next().is_some_and(|c| c.as_os_str() == "store")
+            && components.next().is_some();
+        if !in_store || !is_normalized(closure) {
+            return Err(invalid(
+                "expected a normalized /nix/store/<hash>-<name> path",
+            ));
+        }
+        if std::fs::symlink_metadata(closure).is_err() {
+            return Err(invalid("the store path does not exist on the host"));
+        }
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for artifact in &config.guest_artifacts {
+        let invalid = |reason| TestIsolationError::InvalidGuestArtifact {
+            path: artifact.clone(),
+            reason,
+        };
+        if artifact.as_os_str().is_empty() || !is_normalized(artifact) {
+            return Err(invalid("expected a normalized path without `.` or `..`"));
+        }
+        let Some(name) = artifact.file_name() else {
+            return Err(invalid("the filesystem root cannot be collected"));
+        };
+        if !names.insert(name.to_os_string()) {
+            return Err(invalid(
+                "two artifacts share a file name and would collide on the host",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_nextest_args(config: &TestIsolationConfig) -> Result<(), TestIsolationError> {
@@ -1749,6 +1917,139 @@ pub mod local_vm {
             }
         }
 
+        /// Copy [`TestIsolationConfig::guest_closures`] into the guest store
+        /// and check each landed. Runs after the guest's Nix is ready.
+        async fn copy_guest_closures(
+            &self,
+            plan: &TestIsolationPlan,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let closures = &plan.config().guest_closures;
+            if closures.is_empty() {
+                return Ok(());
+            }
+            let target = self.ssh_target().await?;
+            let timeout_duration = plan.timeout_for(TestIsolationStage::AwaitSyncFlush);
+            let args = nix_copy_store_paths_args(&target, closures);
+            let output = tokio::time::timeout(
+                timeout_duration,
+                Command::new("nix")
+                    .args(&args)
+                    .env("NIX_SSHOPTS", nix_ssh_options(&target))
+                    .output(),
+            )
+            .await
+            .map_err(|_| {
+                Box::new(std::io::Error::other(format!(
+                    "host-to-guest closure copy timed out after {timeout_duration:?}"
+                ))) as Box<dyn std::error::Error + Send + Sync>
+            })??;
+            self.append_diagnostic(
+                "guest-closure-copy",
+                &format!(
+                    "paths={closures:?}\nstatus={}\n--- stderr ---\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            )
+            .await;
+            if !output.status.success() {
+                return Err(Box::new(std::io::Error::other(format!(
+                    "host-to-guest closure copy failed: {}; durable diagnostics: {}",
+                    String::from_utf8_lossy(&output.stderr),
+                    self.diagnostic_path_for_error().await
+                ))));
+            }
+            self.run_ssh_checked(
+                &guest_closures_present_script(closures),
+                Duration::from_secs(SSH_CONNECT_TIMEOUT_SECS + 60),
+            )
+            .await?;
+            info!(
+                target: "ah_harness_vm::test_isolation::local_vm",
+                count = closures.len(),
+                "copied extra Nix closures into the guest"
+            );
+            Ok(())
+        }
+
+        /// Copy [`TestIsolationConfig::guest_artifacts`] back to
+        /// `<artifacts dir>/<vm name>/`. Never fails the run: a missing or
+        /// unreadable artifact is logged and recorded in the run's
+        /// diagnostics and in `MANIFEST.txt` next to the artifacts.
+        async fn collect_guest_artifacts(&self, plan: &TestIsolationPlan) {
+            let artifacts = &plan.config().guest_artifacts;
+            if artifacts.is_empty() {
+                return;
+            }
+            let destination = plan.config().artifacts_dir().join(plan.vm_name());
+            let mut manifest = String::new();
+            if let Err(error) = std::fs::create_dir_all(&destination) {
+                warn!(
+                    target: "ah_harness_vm::test_isolation::local_vm",
+                    path = %destination.display(),
+                    %error,
+                    "cannot create the host artifacts directory; no artifact collected"
+                );
+                return;
+            }
+            let target = match self.ssh_target().await {
+                Ok(target) => target,
+                Err(error) => {
+                    warn!(target: "ah_harness_vm::test_isolation::local_vm", %error, "no SSH target for artifact collection");
+                    return;
+                }
+            };
+            for artifact in artifacts {
+                let guest_path = plan.config().guest_artifact_path(artifact);
+                let outcome = match run_ssh_command_raw(
+                    &target,
+                    &guest_artifact_tar_script(&guest_path),
+                    plan.timeout_for(TestIsolationStage::CollectResults),
+                )
+                .await
+                {
+                    Ok((0, archive, _)) => unpack_artifact_archive(&archive, &destination)
+                        .map(|count| format!("collected ({count} entries)")),
+                    Ok((status, _, stderr)) => Err(format!(
+                        "guest tar exited {status}: {}",
+                        tail_excerpt(&stderr, 2048)
+                    )),
+                    Err(error) => Err(error.to_string()),
+                };
+                let line = match &outcome {
+                    Ok(summary) => {
+                        info!(
+                            target: "ah_harness_vm::test_isolation::local_vm",
+                            guest = %guest_path.display(),
+                            host = %destination.display(),
+                            "{summary}"
+                        );
+                        format!("{}\t{summary}\n", guest_path.display())
+                    }
+                    Err(error) => {
+                        warn!(
+                            target: "ah_harness_vm::test_isolation::local_vm",
+                            guest = %guest_path.display(),
+                            %error,
+                            "guest artifact not collected"
+                        );
+                        format!("{}\tNOT COLLECTED: {error}\n", guest_path.display())
+                    }
+                };
+                manifest.push_str(&line);
+            }
+            self.append_diagnostic("guest-artifacts", &manifest).await;
+            let manifest_path = destination.join("MANIFEST.txt");
+            if let Err(error) = std::fs::write(&manifest_path, &manifest) {
+                warn!(
+                    target: "ah_harness_vm::test_isolation::local_vm",
+                    path = %manifest_path.display(),
+                    %error,
+                    "cannot write the artifacts manifest"
+                );
+            }
+        }
+
         async fn wait_for_toolchain(
             &self,
             plan: &TestIsolationPlan,
@@ -1874,6 +2175,18 @@ pub mod local_vm {
                     )))
                         as Box<dyn std::error::Error + Send + Sync>);
                 }
+                // Safety-prompt test layer 1 (the per-run marker) and the
+                // user namespaces the Agent Harbor sandbox needs. Fail the
+                // run if the marker cannot be written: a guest without it
+                // makes every layered-safety test refuse.
+                let provision = guest_root_bash_command(&guest_safety_provision_script(
+                    &plan.config().safety_nonce,
+                ));
+                self.run_ssh_checked(
+                    &provision,
+                    plan.timeout_for(TestIsolationStage::PrepareGuest),
+                )
+                .await?;
                 Ok(())
             })
         }
@@ -1912,7 +2225,10 @@ pub mod local_vm {
                     + 'a,
             >,
         > {
-            Box::pin(async move { self.wait_for_toolchain(plan).await })
+            Box::pin(async move {
+                self.wait_for_toolchain(plan).await?;
+                self.copy_guest_closures(plan).await
+            })
         }
 
         fn exec_tests<'a>(
@@ -1973,6 +2289,9 @@ pub mod local_vm {
         > {
             Box::pin(async move {
                 let timeout_duration = plan.timeout_for(TestIsolationStage::CollectResults);
+                // Artifacts first: a run whose JUnit is missing is exactly
+                // the one whose captured screens are needed.
+                self.collect_guest_artifacts(plan).await;
                 let guest_junit = path_for_guest_shell(&plan.config().guest_junit_path);
                 let read_junit_command = if self.is_ubuntu_nix_vm() {
                     guest_root_bash_command(&format!("cat {guest_junit}"))
@@ -2365,6 +2684,173 @@ pub mod local_vm {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
+    }
+
+    /// Like [`run_ssh_command`], but stdout stays bytes (an artifact tar
+    /// stream). Returns `(status, stdout, stderr)`.
+    async fn run_ssh_command_raw(
+        target: &SshTarget,
+        script: &str,
+        timeout_duration: Duration,
+    ) -> Result<(i32, Vec<u8>, String), Box<dyn std::error::Error + Send + Sync>> {
+        let args = ssh_command_args(target, script);
+        let output =
+            tokio::time::timeout(timeout_duration, Command::new("ssh").args(args).output())
+                .await
+                .map_err(|_| {
+                    Box::new(std::io::Error::other(format!(
+                        "ssh command timed out after {timeout_duration:?}"
+                    ))) as Box<dyn std::error::Error + Send + Sync>
+                })??;
+        Ok((
+            output.status.code().unwrap_or(-1),
+            output.stdout,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
+
+    /// Root script for the guest: write this run's safety marker
+    /// ([`SAFETY_MARKER_PATH`]) atomically, root-owned and read-only, and
+    /// lift Ubuntu's AppArmor restriction on unprivileged user namespaces,
+    /// which otherwise strips the capabilities the Agent Harbor sandbox
+    /// needs to build its mount namespace
+    /// (<https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces>).
+    /// Both concern only the throwaway guest.
+    ///
+    /// `nonce` must satisfy [`is_valid_safety_nonce`] (the plan validated it),
+    /// which makes it safe to embed unquoted.
+    fn guest_safety_provision_script(nonce: &str) -> String {
+        debug_assert!(is_valid_safety_nonce(nonce));
+        let marker = Path::new(SAFETY_MARKER_PATH);
+        let marker_dir = marker.parent().map(path_for_guest_shell).unwrap_or_default();
+        let marker = path_for_guest_shell(marker);
+        format!(
+            r#"set -euo pipefail
+failure_marker=AH_TEST_IN_VM_SAFETY_PROVISION_FAILED
+marker_dir={marker_dir}
+marker={marker}
+if [ -L "$marker_dir" ] || {{ [ -e "$marker_dir" ] && [ ! -d "$marker_dir" ]; }}; then
+  echo "$failure_marker: $marker_dir is not a plain directory" >&2
+  exit 78
+fi
+install -d -m 0755 -o root -g root "$marker_dir"
+tmp=$(mktemp "$marker_dir/.safety-nonce.XXXXXX")
+printf '%s\n' {nonce} > "$tmp"
+chown root:root "$tmp"
+chmod 0444 "$tmp"
+mv -f "$tmp" "$marker"
+echo "AH_TEST_IN_VM_SAFETY_MARKER_OK path=$marker"
+userns_knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+if [ -e "$userns_knob" ] && [ "$(cat "$userns_knob")" != 0 ]; then
+  sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+  echo "AH_TEST_IN_VM_USERNS_UNRESTRICTED previous=1"
+fi
+"#
+        )
+    }
+
+    /// `export` lines for the guest test command: the safety nonce and the
+    /// copied closures.
+    fn guest_test_env_exports(plan: &TestIsolationPlan) -> String {
+        let mut exports = format!(
+            "export {SAFETY_NONCE_ENV}={}\n",
+            shell_escape(&plan.config().safety_nonce)
+        );
+        if !plan.config().guest_closures.is_empty() {
+            let joined = plan
+                .config()
+                .guest_closures
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(":");
+            exports.push_str(&format!(
+                "export {GUEST_CLOSURES_ENV}={}\n",
+                shell_escape(&joined)
+            ));
+        }
+        exports
+    }
+
+    fn nix_copy_store_paths_args(target: &SshTarget, paths: &[PathBuf]) -> Vec<String> {
+        let mut args = vec![
+            "--extra-experimental-features".to_string(),
+            NIX_EXPERIMENTAL_FEATURES.to_string(),
+            "copy".to_string(),
+            "--substitute-on-destination".to_string(),
+            "--to".to_string(),
+            nix_ssh_store_uri(target),
+        ];
+        args.extend(paths.iter().map(|p| p.display().to_string()));
+        args
+    }
+
+    fn guest_closures_present_script(paths: &[PathBuf]) -> String {
+        let mut script = String::from("set -euo pipefail\n");
+        for path in paths {
+            script.push_str(&format!(
+                "test -e {path} || {{ echo \"AH_TEST_IN_VM_GUEST_CLOSURE_MISSING: \"{path} >&2; exit 66; }}\n",
+                path = path_for_guest_shell(path)
+            ));
+        }
+        script.push_str("echo AH_TEST_IN_VM_GUEST_CLOSURES_OK\n");
+        script
+    }
+
+    /// Stream `guest_path` (a file or directory) as a tar archive on stdout,
+    /// rooted at its file name. Runs as the SSH user, who owns the test
+    /// outputs.
+    fn guest_artifact_tar_script(guest_path: &Path) -> String {
+        let parent = guest_path.parent().unwrap_or(Path::new("/"));
+        let name = guest_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        format!(
+            "set -euo pipefail\n\
+             if [ ! -e {full} ]; then echo \"artifact not found: \"{full} >&2; exit 66; fi\n\
+             exec tar -C {parent} -cf - -- {name}\n",
+            full = path_for_guest_shell(guest_path),
+            parent = path_for_guest_shell(parent),
+            name = shell_escape(&name),
+        )
+    }
+
+    /// Largest artifact archive accepted from the guest.
+    const MAX_ARTIFACT_ARCHIVE_BYTES: u64 = 2 * GIB;
+
+    /// Unpack a guest artifact archive into `destination`. The archive comes
+    /// from the guest, so it is untrusted: only regular files and
+    /// directories are unpacked, through [`tar::Entry::unpack_in`], which
+    /// refuses absolute paths and `..` and never writes through a symbolic
+    /// link outside `destination`; links and special files are skipped.
+    /// Returns the number of entries unpacked.
+    fn unpack_artifact_archive(archive: &[u8], destination: &Path) -> Result<usize, String> {
+        let mut reader = tar::Archive::new(std::io::Cursor::new(archive));
+        let mut unpacked = 0;
+        let mut total: u64 = 0;
+        for entry in reader.entries().map_err(|e| format!("read archive: {e}"))? {
+            let mut entry = entry.map_err(|e| format!("read archive entry: {e}"))?;
+            let kind = entry.header().entry_type();
+            if !(kind.is_file() || kind.is_dir()) {
+                continue;
+            }
+            total = total.saturating_add(entry.size());
+            if total > MAX_ARTIFACT_ARCHIVE_BYTES {
+                return Err(format!(
+                    "archive exceeds {MAX_ARTIFACT_ARCHIVE_BYTES} bytes"
+                ));
+            }
+            let path = entry.path().map_err(|e| format!("entry path: {e}"))?.into_owned();
+            let inside = entry
+                .unpack_in(destination)
+                .map_err(|e| format!("unpack {}: {e}", path.display()))?;
+            if !inside {
+                return Err(format!("entry {} escapes the destination", path.display()));
+            }
+            unpacked += 1;
+        }
+        Ok(unpacked)
     }
 
     async fn copy_host_devshell_closure_to_guest(
@@ -3176,6 +3662,7 @@ echo AH_TEST_IN_VM_SOURCE_STATE_PREFLIGHT_OK'"#
             .map(path_for_guest_shell)
             .unwrap_or_else(|| ".".to_string());
         let guest_command = shell_words(&plan.config().guest_test_command());
+        let safety_exports = guest_test_env_exports(plan);
 
         if vm_package == AH_TEST_GUEST_PACKAGE {
             format!(
@@ -3185,6 +3672,7 @@ cd {guest_workspace}
 mkdir -p {junit_parent}
 export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1
 export AH_TEST_FUSE_REQUIRED=1
+{safety_exports}
 {guest_command}
 "#,
             )
@@ -3202,6 +3690,7 @@ export AH_TEST_FUSE_REQUIRED=1
 	export SHELL=/bin/bash
 	export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1
 	export AH_TEST_FUSE_REQUIRED=1
+	{safety_exports}
 	{nix_command}
 	"#,
             )
@@ -3217,6 +3706,7 @@ cd {guest_workspace}
 mkdir -p {junit_parent}
 export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1
 export AH_TEST_FUSE_REQUIRED=1
+{safety_exports}
 {nix_command}
 "#,
             )
@@ -4625,6 +5115,257 @@ fusermount3() {{ :; }}
             assert_eq!(
                 command,
                 "sudo -n env HOME=/root USER=root LOGNAME=root bash -lc 'cat '\\''/home/agent/agent-harbor/target/nextest/default/junit.xml'\\'''"
+            );
+        }
+
+        /// The guest constants are the ones the safety harness checks.
+        #[cfg(unix)] // Unix shell, tar and permissions; the safety harness is Unix-only.
+        #[test]
+        fn safety_marker_constants_match_the_safety_harness() {
+            assert_eq!(
+                SAFETY_MARKER_PATH,
+                ah_safety_harness::vm_marker::MARKER_PATH
+            );
+            assert_eq!(SAFETY_NONCE_ENV, ah_safety_harness::vm_marker::NONCE_ENV);
+            assert_eq!(
+                (SAFETY_NONCE_MIN_HEX_DIGITS, SAFETY_NONCE_MAX_HEX_DIGITS),
+                (
+                    ah_safety_harness::vm_marker::MIN_NONCE_HEX_DIGITS,
+                    ah_safety_harness::vm_marker::MAX_NONCE_HEX_DIGITS
+                )
+            );
+            let nonce = generate_safety_nonce();
+            assert!(
+                ah_safety_harness::vm_marker::is_valid_nonce(&nonce),
+                "{nonce}"
+            );
+            assert_ne!(nonce, generate_safety_nonce(), "nonces must be per run");
+        }
+
+        /// The provision script writes the marker atomically as a root-owned,
+        /// read-only file in a root-owned directory, refuses a planted
+        /// symlink, lifts the AppArmor user-namespace restriction, and is
+        /// valid shell.
+        #[cfg(unix)] // Unix shell, tar and permissions; the safety harness is Unix-only.
+        #[test]
+        fn safety_provision_script_writes_a_root_owned_marker() {
+            let nonce = "0123456789abcdef0123456789abcdef";
+            let script = guest_safety_provision_script(nonce);
+            let log = write_unique_test_log("safety-provision-script", &script);
+            for expected in [
+                "marker_dir='/run/ah-test-in-vm'",
+                "marker='/run/ah-test-in-vm/safety-nonce'",
+                "if [ -L \"$marker_dir\" ]",
+                "install -d -m 0755 -o root -g root \"$marker_dir\"",
+                &format!("printf '%s\\n' {nonce} > \"$tmp\""),
+                "chown root:root \"$tmp\"",
+                "chmod 0444 \"$tmp\"",
+                "mv -f \"$tmp\" \"$marker\"",
+                "sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0",
+            ] {
+                assert!(
+                    script.contains(expected),
+                    "missing {expected:?}; script: {}",
+                    log.display()
+                );
+            }
+            let syntax = StdCommand::new("bash")
+                .args(["-n", "-c", &script])
+                .output()
+                .expect("run bash -n");
+            assert!(
+                syntax.status.success(),
+                "invalid shell; script: {}",
+                log.display()
+            );
+            // It runs as root in the guest (the marker must not be ownable by
+            // the SSH user).
+            let wrapped = guest_root_bash_command(&script);
+            assert!(wrapped.starts_with("sudo -n env HOME=/root USER=root LOGNAME=root bash -lc "));
+        }
+
+        /// Every guest test command exports the nonce (and the closures when
+        /// there are any) to the test process.
+        #[test]
+        fn exec_tests_script_exports_safety_nonce_and_closures() {
+            let ws = tempfile::tempdir().expect("workspace");
+            let store_path = std::fs::read_dir("/nix/store")
+                .ok()
+                .and_then(|mut entries| entries.find_map(|e| e.ok()))
+                .map(|e| e.path());
+            let mut config = TestIsolationConfig::new(ws.path()).with_crate("ah-safety-harness");
+            config.safety_nonce = "fedcba9876543210fedcba9876543210".to_string();
+            config.guest_closures = store_path.iter().cloned().collect();
+            let plan = TestIsolationPlan::validate(config).expect("valid plan");
+            for vm_package in [
+                AH_TEST_GUEST_PACKAGE,
+                GENERIC_NIX_UBUNTU_PACKAGE,
+                PRIMED_NIX_UBUNTU_CI_PACKAGE,
+                "custom-linux-vm-package",
+            ] {
+                let script = exec_tests_script(vm_package, &plan);
+                assert!(
+                    script.contains(
+                        "export AH_TEST_IN_VM_SAFETY_NONCE='fedcba9876543210fedcba9876543210'"
+                    ),
+                    "{vm_package}: {script}"
+                );
+                if let Some(store_path) = &store_path {
+                    assert!(
+                        script.contains(&format!(
+                            "export AH_TEST_IN_VM_GUEST_CLOSURES='{}'",
+                            store_path.display()
+                        )),
+                        "{vm_package}: {script}"
+                    );
+                }
+                // The export precedes the command it is for.
+                let export_at = script.find("AH_TEST_IN_VM_SAFETY_NONCE").expect("export");
+                let command_at = script.find("'scripts/run-test-suite.sh'").expect("command");
+                assert!(export_at < command_at, "{vm_package}: {script}");
+            }
+        }
+
+        /// `nix copy` gets every closure and the guest checks each landed.
+        #[test]
+        fn guest_closure_copy_names_every_path() {
+            let target = SshTarget {
+                port: 2222,
+                username: "agent".to_string(),
+                key_path: PathBuf::from("/keys/id"),
+            };
+            let paths = vec![
+                PathBuf::from("/nix/store/aaaa-claude-code-2.1.300"),
+                PathBuf::from("/nix/store/bbbb-tool"),
+            ];
+            let args = nix_copy_store_paths_args(&target, &paths);
+            assert_eq!(&args[2..5], ["copy", "--substitute-on-destination", "--to"]);
+            assert!(args[5].starts_with("ssh-ng://agent@localhost?"), "{args:?}");
+            assert_eq!(
+                &args[6..],
+                [
+                    "/nix/store/aaaa-claude-code-2.1.300",
+                    "/nix/store/bbbb-tool"
+                ]
+            );
+            let check = guest_closures_present_script(&paths);
+            assert!(
+                check.contains("test -e '/nix/store/aaaa-claude-code-2.1.300'"),
+                "{check}"
+            );
+            assert!(check.contains("test -e '/nix/store/bbbb-tool'"), "{check}");
+        }
+
+        /// The artifact script, run locally against a test-created tree,
+        /// produces an archive the unpacker restores byte for byte; a missing
+        /// artifact exits non-zero.
+        #[cfg(unix)] // Unix shell, tar and permissions; the safety harness is Unix-only.
+        #[test]
+        fn artifact_tar_script_round_trips_through_the_unpacker() {
+            let source = tempfile::tempdir().expect("source");
+            let screens = source.path().join("screens");
+            std::fs::create_dir_all(screens.join("nested")).expect("tree");
+            std::fs::write(screens.join("prompt.txt"), "Do you want to proceed?\n").expect("file");
+            std::fs::write(screens.join("nested/raw.bin"), [0u8, 1, 2, 255]).expect("file");
+            let script = guest_artifact_tar_script(&screens);
+            let output = StdCommand::new("bash")
+                .args(["-c", &script])
+                .output()
+                .expect("run artifact script");
+            let log = write_unique_test_log(
+                "artifact-tar-script",
+                &format!(
+                    "{script}\n--- stderr ---\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            );
+            assert!(
+                output.status.success(),
+                "script failed; log: {}",
+                log.display()
+            );
+
+            let destination = tempfile::tempdir().expect("destination");
+            let count = unpack_artifact_archive(&output.stdout, destination.path())
+                .unwrap_or_else(|e| panic!("{e}; log: {}", log.display()));
+            assert!(count >= 4, "{count} entries; log: {}", log.display());
+            assert_eq!(
+                std::fs::read_to_string(destination.path().join("screens/prompt.txt"))
+                    .expect("read"),
+                "Do you want to proceed?\n"
+            );
+            assert_eq!(
+                std::fs::read(destination.path().join("screens/nested/raw.bin")).expect("read"),
+                [0u8, 1, 2, 255]
+            );
+
+            let missing = StdCommand::new("bash")
+                .args([
+                    "-c",
+                    &guest_artifact_tar_script(&source.path().join("absent")),
+                ])
+                .output()
+                .expect("run artifact script");
+            assert_eq!(missing.status.code(), Some(66), "log: {}", log.display());
+        }
+
+        /// The archive comes from the guest and is untrusted: links are
+        /// skipped and entries that would land outside the destination are
+        /// refused, so nothing is written outside it.
+        #[cfg(unix)] // Unix shell, tar and permissions; the safety harness is Unix-only.
+        #[test]
+        fn artifact_unpacker_refuses_entries_escaping_the_destination() {
+            fn archive_with(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+                let mut builder = tar::Builder::new(Vec::new());
+                build(&mut builder);
+                builder.into_inner().expect("finish archive")
+            }
+            fn file_header(path: &str, size: u64) -> tar::Header {
+                let mut header = tar::Header::new_gnu();
+                // Bypass `set_path`'s own `..` check: the guest need not use it.
+                let name = &mut header.as_old_mut().name;
+                name[..path.len()].copy_from_slice(path.as_bytes());
+                header.set_size(size);
+                header.set_mode(0o644);
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_cksum();
+                header
+            }
+
+            let outer = tempfile::tempdir().expect("outer");
+            let destination = outer.path().join("dest");
+            std::fs::create_dir(&destination).expect("dest");
+
+            let escape = archive_with(|b| {
+                b.append(&file_header("../escaped", 1), &b"x"[..]).expect("append");
+            });
+            let result = unpack_artifact_archive(&escape, &destination);
+            assert!(
+                result.is_err() || !outer.path().join("escaped").exists(),
+                "a `..` entry was written outside the destination"
+            );
+            assert!(!outer.path().join("escaped").exists());
+
+            let link = archive_with(|b| {
+                let mut header = tar::Header::new_gnu();
+                header.set_path("evil").expect("path");
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_link_name(outer.path()).expect("link");
+                header.set_size(0);
+                header.set_cksum();
+                b.append(&header, std::io::empty()).expect("append link");
+                b.append(&file_header("evil/through-link", 1), &b"x"[..]).expect("append");
+            });
+            let _ = unpack_artifact_archive(&link, &destination);
+            assert!(
+                !outer.path().join("through-link").exists(),
+                "an entry was written through a symbolic link"
+            );
+            assert!(
+                std::fs::symlink_metadata(destination.join("evil"))
+                    .map(|m| !m.file_type().is_symlink())
+                    .unwrap_or(true),
+                "a symbolic link was unpacked"
             );
         }
     }

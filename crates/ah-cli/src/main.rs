@@ -405,6 +405,8 @@ async fn run() -> Result<()> {
                 // or parses its stdout and stderr; diagnostics must not land
                 // on either (specs/Agent-Notification-Channel.md, M4).
                 | AgentCommands::NotificationHook(_)
+                // So does the turn-boundary hook (M6).
+                | AgentCommands::TurnBoundary(_)
         ),
         // ACP client (bridges to external agent) logs to file
         Some(Commands::Acp(ref args))
@@ -759,6 +761,7 @@ async fn run() -> Result<()> {
             },
             AgentCommands::Monitor(ref args) => args.clone().run().await,
             AgentCommands::NotificationHook(ref args) => args.clone().run().await,
+            AgentCommands::TurnBoundary(ref args) => args.clone().run().await,
             AgentCommands::Issue { ref subcommand } => match subcommand {
                 ah_cli::agent::issue::IssueCommands::Confirmed(args) => args.clone().run().await,
                 ah_cli::agent::issue::IssueCommands::Withdrawn(args) => args.clone().run().await,

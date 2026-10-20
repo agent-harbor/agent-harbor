@@ -784,6 +784,7 @@ fn test_config_accessor() {
         session_state_dir: Some("/session".to_string()),
         static_mode: true,
         ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
     };
 
     let manager = FilesystemManager::with_config(custom_config);
@@ -942,6 +943,7 @@ async fn test_overlay_planning_integration() {
         session_state_dir: Some(session_dir.to_string_lossy().to_string()),
         static_mode: false,
         ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
     };
 
     let manager = FilesystemManager::with_config(config);

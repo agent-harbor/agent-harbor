@@ -159,6 +159,8 @@ An overlay that would contain the workspace or a `--mount-rw` path is skipped (i
 
 **Blacklist.** Each `--blacklist <PATH>` is hidden: a directory gets an empty tmpfs, a file is covered by `/dev/null`.
 
+**Read‑only binds.** Each `--ro-bind <SRC> <DEST>` / `readonly-bind-mounts` entry replaces what the workload sees at `DEST` with `SRC`, like `bwrap --ro-bind`. The clone is made read‑only (`mount_setattr(MOUNT_ATTR_RDONLY)`) **before** it is attached, so the new mount is never writable, not even briefly, and it is sealed again after the writable areas are re‑opened, so a `DEST` inside the workspace stays read‑only too. `DEST` must already exist and be its own canonical path: the sandbox never creates a mountpoint on the host filesystem for it, and never lets `mount(2)` follow a symbolic link to a file other than the one named. This is not a writable carve‑out and does not appear in the table above. It **fails closed** in both postures — a non‑canonical, missing or type‑mismatched `DEST`, a missing `SRC`, or a configuration without a mount namespace aborts the launch rather than running the workload with the original file still in place. [Agent-Safety-Prompts.md](../Agent-Safety-Prompts.md) § Testing uses it for defence layer 4: recording stubs bound over `/usr/bin/rm` and friends make an absolute `/bin/rm -rf /` as inert as a `PATH` lookup.
+
 **Sealing and its guarantees.** Sealing is one `mount_setattr(2)` call on `/` with `AT_RECURSIVE` and `MOUNT_ATTR_RDONLY`, after every other mount is in place. The writable areas are then made read‑write again, each as its own mount (bind‑mounted onto itself first, so clearing the flag never widens to the containing filesystem). The workload runs with an empty capability bounding set and `NO_NEW_PRIVS`, so it cannot remount. A nested user namespace it creates receives the mounts **locked** (`MNT_LOCK_READONLY`, `MNT_LOCKED`), so it cannot remount them read‑write or unmount a hiding tmpfs. Sealing, the private `/tmp` and the IPC hiding **fail closed**: the launch aborts instead of running a partially sealed workload. This requires Linux ≥ 5.12 (`mount_setattr`).
 
 Dynamic mode keeps the host view writable where DAC allows (interactive agent sessions write their own state under `$HOME`), applies `readonly-paths` (by default `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`), and leaves write gating to the supervisor (§5.3). It hides host session IPC and the root‑run daemons and seals Agent Harbor's endpoint directories exactly as static mode does (above).
@@ -277,7 +279,7 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
   - Containers/VMs = **enabled**.
 
-- **Toggles:** `--no-debug`, `--allow-network`, `--allow-containers <yes|no>`, `--allow-kvm <yes|no>`, `--static` (enables RO/overlay mode), `--rw <path>`, `--overlay <path>`, `--blacklist <path>`, `--tmpfs-size <SIZE>`, `--memory-max <SIZE>`, `--memory-high <SIZE>`.
+- **Toggles:** `--no-debug`, `--allow-network`, `--allow-containers <yes|no>`, `--allow-kvm <yes|no>`, `--static` (enables RO/overlay mode), `--rw <path>`, `--overlay <path>`, `--blacklist <path>`, `--ro-bind <src> <dest>`, `--tmpfs-size <SIZE>`, `--memory-max <SIZE>`, `--memory-high <SIZE>`.
 
 - Config files: user‑level, project‑level (checked into repo as needed), org‑level baseline.
 

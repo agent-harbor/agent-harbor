@@ -573,6 +573,14 @@ The CLI requests a sweep in chunks of 50 conversations, storing each chunk
 before requesting the next (and skipping what earlier chunks returned): a
 rate-limited account can take hours, and one long RPC would lose all of it
 to its timeout. `--limit` caps the sweep, `--timeout` each chunk.
+`--browser-profile all` sweeps every directory under the profiles base dir
+whose name passes the profile-name grammar
+([Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md)). Every
+other directory is named with its reason: on stderr as the run starts, and
+under `skippedProfiles` (`[{ profileName, reason }]`) in `--json` output. Once
+the valid profiles have been swept and the report printed, the command exits
+non-zero, naming each skipped directory, as `ah credentials push` does for the
+profiles it cannot push.
 
 ---
 

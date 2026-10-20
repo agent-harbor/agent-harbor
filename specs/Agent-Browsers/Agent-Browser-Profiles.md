@@ -22,9 +22,23 @@ Override (highest precedence): `AGENT_BROWSER_PROFILES_DIR`
 
 ### Profile Naming and Resolution
 
-- Profile names must be lowercase slugs: `[a-z0-9][a-z0-9-_]{0,62}` (no spaces).
+- Profile names must match `^[a-z0-9][a-z0-9-_@.]{0,62}$` and must not contain `..`: a
+  lowercase slug of 1–63 characters with no spaces, in which `@` and `.` are allowed so a
+  profile can be named after its account's email address (`alice.example@example.test`).
+- The grammar has one owner, `PROFILE_NAME_PATTERN` / `validate_profile_name` in
+  [`crates/agent-browser-profiles/src/lib.rs`](../../crates/agent-browser-profiles/src/lib.rs).
+  Every Agent Harbor command that takes a profile name (`ah browser-profiles` subcommands
+  including `import-cookies`, `ah browser`, `ah ask`, `ah chat-history backfill`,
+  `ah credentials reauth|verify|refresh --browser-profile`, and the vault push/pull of managed
+  profiles) accepts exactly the names `ah browser-profiles create` accepts. The Electron
+  automation host's copy of the pattern is kept identical by a test in that crate.
 - Reserved name: `default` — used when the caller does not specify a profile.
 - Applications should fail fast on invalid names and print the resolved absolute path.
+  Commands that enumerate the profiles directory rather than take a name
+  (`ah credentials push`, `ah chat-history backfill --browser-profile all`) never drop a
+  directory silently: each one they cannot use is reported with its reason, and the
+  command exits non-zero after doing the rest of its work. Push considers the directories
+  that hold a `metadata.json`; the backfill sweep considers every directory.
 
 ### Directory Layout
 

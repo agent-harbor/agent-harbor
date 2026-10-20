@@ -302,6 +302,13 @@ test.describe('Model selection task payload', () => {
       runtime: { type: 'local' },
       agents: [{ type: 'codex', version: 'latest' }],
       output: { format: 'text', flavor: 'native' },
+      // A task started here arrived on the WebUI channel, so the store stamps
+      // that channel onto the create request (`live-store.ts`:
+      // `origin: taskData.origin ?? { channel: 'webui' }`, per
+      // specs/Communication-Channels.md "Channel Symmetry"). The body is
+      // asserted with `toEqual`, so the field has to be named here too, or the
+      // exact-payload check fails on the extra key.
+      origin: { channel: 'webui' },
     };
     const taskResponseBody = {
       task_id: 'mv03-intercepted-task',
@@ -578,6 +585,9 @@ test.describe('Draft prompt post-create refresh', () => {
         runtime: { type: 'local' },
         agents: [{ type: 'codex', version: 'latest' }],
         output: { format: 'text', flavor: 'native' },
+        // See the note on the other exact-payload assertion in this file: the
+        // store stamps the originating channel onto every create request.
+        origin: { channel: 'webui' },
       };
       const taskResponseBody = {
         task_id: 'o14-dirty-refresh-task',

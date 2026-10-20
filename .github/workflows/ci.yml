@@ -418,6 +418,29 @@ jobs:
       - name: Check test environment
         run: just check-test-environment || true
 
+      # Keep the shared Cargo target root above the floor the per-suite
+      # resource guard enforces (AH_TEST_MIN_FREE_DISK_GB=20). That guard is
+      # what refused this leg on gpu-server-002 with "free=13GiB
+      # required=20GiB", and the step above cannot catch it: it ends in
+      # `|| true`, while the floor is checked again inside every suite by
+      # nextest's `resource-guard` setup script, where a refusal surfaces as
+      # an opaque exit 78.
+      #
+      # `--free-floor-gb` rather than `--max-age-hours=0 --orphans`, which
+      # four other workflows use: the script's own notes say `--orphans` "can
+      # only see worktrees of the repository you are standing in, so a sibling
+      # clone elsewhere on the host is classified as unowned and is protected
+      # by nothing but a 14-day timestamp". The floor form escalates only when
+      # the volume is actually under pressure, and the script argues the
+      # trade-off itself -- "the cost of being wrong is a cold incremental
+      # start; the cost of the default being right-but-useless is a failed
+      # suite".
+      #
+      # 40, not 20: the guard needs 20 GiB free when a suite STARTS, and a
+      # workspace build consumes tens of gibibytes while it runs.
+      - name: Keep the Cargo target root above the suite's disk floor
+        run: just sweep-cargo-target --free-floor-gb=40 || true
+
       # Capability/update contracts are public-library integration tests, not
       # --lib tests. Run the complete hermetic package on both required Unix
       # platforms before broader workspace failures can prevent its execution.

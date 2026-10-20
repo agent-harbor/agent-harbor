@@ -611,6 +611,14 @@ pub enum AgentCommands {
     /// Text quoted from outside Agent Harbor is framed as untrusted. See
     /// `specs/Agent-Notification-Channel.md`.
     NotificationHook(agent::notification_hook::AgentNotificationHookArgs),
+    /// The turn-boundary hook TUI injection relies on (Agent Notification
+    /// Channel M6): Agent Harbor installs this command into an agent's own hook
+    /// system, and it tells the recorder that owns the agent's terminal that a
+    /// turn started or ended. Always exits 0 and prints nothing (or `{}` with
+    /// `--ack json`), so it never changes the agent's turn. See
+    /// `specs/Agent-Notification-Channel.md` § "TUI injection".
+    #[command(hide = true)]
+    TurnBoundary(agent::turn_boundary::AgentTurnBoundaryArgs),
     /// Report, withdraw or read a confirmed defect.
     ///
     /// The push side of the agent notification channel's `issue.confirmed`

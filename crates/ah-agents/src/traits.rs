@@ -143,6 +143,15 @@ pub struct AgentLaunchConfig {
     /// other adapter **ignores this field**.
     pub notification_hook: Option<crate::notification_capability::NotificationHookLaunch>,
 
+    /// Install the TUI-injection turn-boundary hooks (Agent Notification
+    /// Channel M6; [`crate::notification_capability::tui`]): `ah agent start`
+    /// sets this for a session it arms TUI injection for, in the format of
+    /// the agent's verified row. The adapter of that agent installs them into
+    /// its managed home — never into the operator's real HOME — and sets the
+    /// variables they need on the agent command. Every other adapter
+    /// **ignores this field**.
+    pub turn_hooks: Option<crate::notification_capability::TurnHookLaunch>,
+
     /// Launch the agent so the LLM API proxy's first-response `ah agent
     /// monitor` bootstrap works in its harness
     /// (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
@@ -576,6 +585,7 @@ impl AgentLaunchConfig {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
@@ -618,6 +628,48 @@ impl AgentLaunchConfig {
     ) -> Self {
         self.notification_hook = Some(launch);
         self
+    }
+
+    /// Install the turn-boundary hooks as `launch` says (see
+    /// [`Self::turn_hooks`]).
+    pub fn turn_hooks(mut self, launch: crate::notification_capability::TurnHookLaunch) -> Self {
+        self.turn_hooks = Some(launch);
+        self
+    }
+
+    /// Install `self.turn_hooks` when they are in `format` and the launch has
+    /// an isolated home, and set the variables they need on `cmd`. A launch on
+    /// the operator's real HOME gets none (logged); `ah agent start` declines
+    /// TUI injection for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the hook configuration cannot be written.
+    pub async fn apply_turn_hooks(
+        &self,
+        format: crate::notification_capability::TurnHookFormat,
+        cmd: &mut tokio::process::Command,
+    ) -> AgentResult<()> {
+        let Some(launch) = self.turn_hooks.as_ref().filter(|launch| launch.format() == format)
+        else {
+            return Ok(());
+        };
+        if !self.uses_isolated_home() {
+            tracing::warn!(
+                component = "ah-agents",
+                operation = "tui_inject",
+                ?format,
+                "not installing the turn-boundary hooks: this launch uses the operator's real \
+                 HOME"
+            );
+            return Ok(());
+        }
+        for (key, value) in
+            crate::notification_capability::install_turn_hooks(launch, &self.home_dir).await?
+        {
+            cmd.env(key, value);
+        }
+        Ok(())
     }
 
     /// Launch the agent for the proxy's monitor bootstrap as `launch` says

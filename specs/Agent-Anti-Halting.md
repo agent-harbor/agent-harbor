@@ -1287,17 +1287,175 @@ terminates a tree left without interaction for
 `[anti_halting.interactive_background] timeout`, and session end (or the
 manager's `Drop`) terminates the rest.
 
-**The transport is pending (Agent Notification Channel M11 phase 2b).** Phase 2a
-built everything above except the transport: today the agent runs its
-foreground command on its own pipes (or output file), with the command-trace
-shim loaded only to observe, so no Agent Harbor component can yet make the
-agent's tool call complete while the command keeps running. Until phase 2b
-installs a `CommandTakeover`, the monitor **degrades every in-band conclusion to
-`monitor` delivery on the queue**, so the agent's call is never left hanging and
-no process is ever left half-detached. Phase 2b's candidates are a small Agent
-Harbor wrapper interposed per agent-spawned foreground command (owning a PTY and
-a control channel from the recorder), or a takeover performed inside the shim's
-wait path; either must satisfy the harness contract below.
+##### The transport: `ah-command-relay`
+
+A running process's descriptors cannot be moved from outside it, and a process
+that has executed its program cannot be moved into another process group or
+session. A hung foreground command can therefore only be detached from the
+agent waiting on it if that was **prepared when the command was spawned**. The
+transport (`crates/ah-command-relay`, Agent Notification Channel M11 phase 2b)
+is that preparation: one small Agent Harbor process interposed per command, so
+that nothing changes for the command and everything the takeover needs is
+already in place if it is ever wanted.
+
+**Interposition.** A session that can take commands over exports two variables
+into the agent's environment beside the shim's
+(`ah_command_trace_proto::command_relay`): `AH_ANTI_HALT_TAKEOVER`, the
+recorder's takeover socket, and `AH_COMMAND_RELAY`, the relay binary. The
+command-trace shim's exec and spawn hooks then rewrite the spawn of every
+**command** the agent starts into
+
+```text
+<relay> --exec <program> -- <argv…>
+```
+
+keeping the environment, the file actions and the spawn attributes. What
+counts as a command is the live monitor's own selection, applied at spawn time
+(`ah_command_trace_proto::command_selection`, shared by the monitor and the
+shim so they cannot disagree): a shell invoked on a command string that is
+neither one of the agent's internal shells nor a package runner's script nor a
+launcher Agent Harbor marked. The relay strips both variables before running
+the real command, so nothing **inside** a command is ever interposed on. That
+is the only exclusion by position: the shim is loaded throughout the agent's
+process tree, so a command-shaped spawn made anywhere in it that is not
+already inside a command is interposed on too — a shell an MCP server or
+another helper the agent started runs is a command the agent waits on just as
+its own are (the monitor treats it the same way, § "Live command execution"),
+and gets a relay. A session the recorder installs no transport for runs
+its commands exactly as it would without Agent Harbor:
+`[anti_halting.process_timeouts] mode = "monitor"`,
+`[anti_halting.interactive_background] enabled = false`, an agent whose
+harness the transport was not verified against (`TAKEOVER_VERIFIED_HARNESSES`:
+Claude Code, Codex, Gemini CLI, opencode, Goose), or no relay binary beside
+`ah`.
+
+**Relay and keeper.** The relay is the agent's direct child — the process the
+tool call waits on. It forks a **keeper**, which starts the real command in a
+**session of its own** on descriptors of **its own** and relays those to the
+agent's:
+
+```text
+agent ──waits on──► relay ─fork─► keeper ─fork+exec─► command
+  ▲ fds 0/1/2 ◄─────────┘          │  ▲   own fds 0/1/2  (own session)
+  └────────── relayed by ──────────┘  └─ takeover socket ─► recorder
+```
+
+The command's descriptors are made to match what it would have been given, so
+`isatty` and each descriptor's type are unchanged: a pseudo-terminal (termios
+and window size copied, the agent's terminal put in raw mode while it relays)
+where the agent gave a terminal, a pipe for a pipe, a socket pair for a socket
+(what Node.js and Bun create for `stdio: 'pipe'`), and `/dev/null` or another
+device handed through untouched. Standard output and standard error that are
+**one object** for the agent stay one object for the command, so their
+interleaving is the command's own. The signal mask and the ignored
+dispositions the agent set are captured before this process's own runtime can
+change them (a global constructor: Rust sets `SIGPIPE` to `SIG_IGN` before
+`main`, and `execve` keeps ignored dispositions, so a later capture would hand
+every command an ignored `SIGPIPE` and break `… | head`) and restored in the
+command — interposed and run in place alike.
+
+**What an interposed command cannot be given back,** and what each costs:
+
+| Difference                                                                                               | Why                                                                                                                                   | Risk                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Standard output or error that was a **regular file** (Claude Code's task output file) becomes a **pipe** | A command kept after a takeover must never write into the agent's file again, and an open file cannot be taken from a running process | Real but narrow: a command that `fstat`s its own stdout sees a FIFO, and `lseek`/`ftruncate`/`pwrite` on it fail with `ESPIPE`/`EINVAL`. Shell redirections inside the command are unaffected (they open their own files); what breaks is a program **appending to the descriptor it was handed** and then seeking in it — `tee`-like self-rewinding, progress bars that rewrite by offset. Rare in a tool command, and only under the harnesses that hand a file (Claude Code's Bash tool) |
+| The command's **parent** is the keeper, not the agent                                                    | The keeper has to stay between the agent and the command to relay their I/O and to be able to hand it over                            | `getppid()`, `$PPID` and `ps` ancestry show `ah-command-relay`. Affects anything that walks parent links to find "the agent" or that signals its parent; process-group and session semantics are unchanged while the command runs (it leads its own session, and the relay forwards the signals it is sent to the command's group)                                                                                                                                                          |
+| The **pid the agent's spawn returns** is the relay's, not the command's                                  | The relay is the process the agent started                                                                                            | An agent that reports or kills "the command's pid" names the relay. That is the right pid for the agent to signal — the relay forwards to the command's group — but a pid an agent **prints** to its model (Gemini CLI's "PID: n") is the relay's. The monitor keys on the command's own pid, which the keeper registers, so Agent Harbor's own bookkeeping is unaffected                                                                                                                   |
+
+Everything else is the command's own: its argument vector, its environment,
+its working directory, and the order of what it wrote. The relay mirrors the
+command's end exactly — the same exit code, or death by the same signal, its
+default action restored and re-raised — and passes on the signals a harness or
+terminal sends it to the command's process group, which a group signal no
+longer reaches by itself.
+
+**A command that cannot be taken over is run in place** (`execve`, the same
+process, nothing left between the agent and the command): no takeover socket,
+a recorder that does not answer, a Claude Code command whose output is not its
+Bash tool's file (the `Monitor` tool reads a command's output through pipes as
+it is written, so no tool call is waiting on it), a terminal the command does
+not own, or a standard stream another inherited descriptor duplicates. The
+terminal rule is what decides Goose: it starts a command in its **own** process
+group rather than a new session, so a command inherits Goose's controlling
+terminal and is run in place — moving it into a session of its own would take
+`/dev/tty` away from it. A Goose running **without** a controlling terminal (a
+service, a headless run) is interposed on like the rest, and is taken over the
+same way: its call ends on `wait()` plus a 500 ms output drain, which the
+released relay satisfies
+(`test_a_goose_shaped_call_without_a_terminal_is_released_by_the_takeover`).
+
+**What the takeover socket is exposed to.** It is an `AF_UNIX` socket in the
+recorder's private directory, so only this user reaches it — which includes
+the commands the agent runs, since they run as that user. That is not a new
+boundary: a same-uid command can already read the agent's environment
+(`/proc/<pid>/environ` on Linux, `KERN_PROCARGS2` on macOS) and therefore the
+socket's path, as it can read anything else the user owns. What confines a
+connection to its own subtree is the registration, which the recorder checks
+rather than trusts: the peer's credentials must be this user's, the pid it
+claims must be the peer's own, the keeper it registers must be that relay's
+child and the command must be the keeper's child. A process that is not part
+of a relay's subtree therefore cannot register a command, ask for one to be
+taken over, or have one killed on its behalf; the registration also pins the
+command's start time, so a pid the kernel reuses later is never signalled.
+Descriptors a peer attaches are bounded and the connections are counted, so
+neither can be used to exhaust the recorder.
+
+**The takeover** is two-phase over the keeper's connection, so that a failure
+at any step leaves the command relayed as before and **nothing reaches the
+agent**. On `Detach` the keeper stops relaying, writes out everything it has
+already read, and hands the recorder the command's I/O over `SCM_RIGHTS` with
+the tail of what it printed; the recorder builds the `TerminalSession` (whose
+screen starts with that tail, so a snapshot shows the prompt the command is
+waiting at) and renders the block. Ownership is taken in that same window: the
+monitor's `reserve` callback attaches the `ah-proc-contain` handle **before**
+the commit, so by the time the agent's call is released the tree is already
+the manager's and adopting it cannot fail — a manager that would refuse the
+tree refuses it while the command is still the agent's. On `Commit` the keeper
+restores the agent's terminal, **leaves the harness's session and process
+group** (`setsid`), closes every copy of the agent's descriptors and its own
+copies of the command's, and tells the relay to write the block and exit
+normally with `SYNTHETIC_EXIT_CODE`. An `Abort`, a refused reservation, a
+failure to prepare, a dead relay or an expired handshake resumes relaying
+instead, and the monitor degrades the conclusion to `monitor` delivery on the
+queue. That ordering is what makes "never half-detached" hold: there is no
+step at which a command has left the agent and has no owner.
+
+**The relay stays out of the command's output.** The command-trace shim is
+loaded into the relay as well — it has to be, since the shim's `exec` hook in
+the keeper's child is what reports the command's start to the monitor — and a
+shim writes its diagnostics to the standard error of the process it is loaded
+in, which for the relay _is_ the command's. The shim therefore silences
+itself in the relay (`AH_CMDTRACE_LOG`, `STACKABLE_HOOKS_LOG` set to `0` in
+the rewritten environment) and the relay restores the agent's own values for
+the command alone, so a command's processes log exactly as the operator asked
+and the relay adds nothing. (What a verbose shim still writes into a
+command's output comes from the **agent's** own spawn machinery, between
+`fork` and `exec` with the command's stdio already in place; measured
+identical with and without interposition.)
+
+**The kill paths keep working.** The keeper stays in the relay's process group
+as its sentinel: a harness that signals that group once the call is over
+(Codex `SIGKILL`s it after every call; opencode `SIGTERM`s it after a non-zero
+exit) reaches the keeper, which passes it on to what is left of the command's
+group — unless the command was taken over, by which point the keeper has left
+that group. A `SIGKILL` the keeper cannot catch ends its connection, and the
+recorder then kills the command's group in its place; a relay killed on its own
+(Goose's timeout) leaves the keeper to kill the command, which therefore never
+outlives the call it belongs to unless it was taken over.
+
+**Cost.** One extra `fork`, one `execve` of a small binary, a socket
+connection and a handshake per command: **≈3–5 ms** on an Apple M4, measured
+outside any test harness and indistinguishable between the **release** binary
+`ah` ships and a debug build (runs of 60–80 `/bin/sh -c :` spawns each way,
+direct and relayed interleaved: 4.2–4.8 ms a command directly against 7.1–9.3 ms
+through the relay). Only commands pay
+it — the agent's own runtime, its helpers, and everything a command itself
+starts are never interposed on — and **interposition is on by default** for
+every session recording one of the five verified harnesses, so this is the
+cost of an ordinary command, not of a rare one.
+`test_the_relays_per_command_overhead_is_small` guards against a collapse
+rather than publishing a figure: inside the test harness both sides also pay
+its per-spawn bookkeeping, which is larger than what is being measured.
 
 **What each harness waits for (the transport's contract).** Verified against
 the harness sources, versions as cited:
@@ -3038,8 +3196,9 @@ mapped onto the monitor by `AntiHaltingSettings::to_monitor_config`. **Honoured:
   `max_notification_interval` — each conclusion's delivery and its reminders' backoff
   (§ "Process Timeout Delivery and Periodic Backoff"; the environment and
   `ah agent record --process-timeouts-mode` override them). `mode = "auto_background"` (and
-  `auto` resolving to it) is recorded on the conclusion and delivered on the queue until the
-  in-band takeover's transport — Agent Notification Channel M11 phase 2b — lands
+  `auto` resolving to it) takes the hung command over through `ah-command-relay`, and is
+  delivered on the queue instead whenever that cannot be done — a session with no transport
+  installed, or a takeover that could not be completed
   (§ "Interactive Process Background Management" → "Implementation");
 - `[anti_halting.interactive_background]` `enabled`, `timeout`, `max_concurrent`,
   `show_alternatives` — the `auto_background` takeover's `BackgroundProcessManager`: whether a

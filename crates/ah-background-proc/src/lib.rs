@@ -174,7 +174,7 @@ pub use snapshot::{DEFAULT_MAX_LINES, PtySnapshot, PtySnapshotData};
 #[cfg(unix)]
 pub use containment::{ContainmentError, TreeContainment};
 #[cfg(unix)]
-pub use manager::{InteractError, TakeoverError};
+pub use manager::{InteractError, PreparedTakeover, TakeoverError};
 #[cfg(unix)]
 pub use pty_screen::TerminalSession;
 
