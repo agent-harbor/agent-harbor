@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:status: in_progress
-:last_updated: 2026-10-16
-:current_milestone: RAR6 (completed)
+:status: completed
+:last_updated: 2026-10-20
+:current_milestone: none (RAR1-RAR6 completed)
 :executive_summary: Repository-scoped LLM provider and account routing across Manager-reduced workspaces (with cumulative history taint), durable session-to-account affinity across fork/crash/migration for prompt-cache preservation, and configurable 5-hour session limit wait-out before runtime credential switching.
 :next_steps: RAR1-RAR6 are completed. The repository LLM policy now resolves on all three server paths that held =repo_llm_policy: None= (launch admission, =POST /execution-profiles/preview=, publish), the account inventory reaches them over the wire, =SessionView.accountAffinity= carries the affinity and any live wait, and =ah credentials resolve=, =ah session show=, the TUI session indicators and the WebUI session card surface them. Both named tests pass. Remaining for the campaign, none of it RAR work: the twelve pre-existing =ah-rest-server= failures recorded in =issues/2026-10-17-ah-rest-server-package-suite-fails-twelve-tests-on-macos.org= (three families, one of which shows the 2026-10-14 AgentHarborFS store issue is not Windows-only).
 :END:
@@ -642,7 +642,7 @@ a launch) and =history_exposed= comes from the fork/resume spec when there is on
   diagnostic is what the named test's negative control expects to see, naming both conflicting
   repositories.
 
-**** Still open, in the order that unblocks the most
+**** Still open on 2026-10-17 (all closed since; RAR6 completed in =d74d41a958=)
 
   1. =ah credentials resolve= (above), then =ah session show= / =ah execution-profile preview=
      reading =SessionView.accountAffinity= and =ah_local_db::active_rate_limit_wait=.

@@ -590,6 +590,27 @@ pub struct HostFsBackend {
     file_handles: Mutex<Option<LruCache<ContentId, Arc<Mutex<File>>>>>,
 }
 
+/// Open a blob only to flush it to stable storage.
+///
+/// On Windows `sync_data` is `FlushFileBuffers`, which requires a handle with
+/// write access: on the read-only handle `File::open` returns it fails with
+/// `ERROR_ACCESS_DENIED` ("Access is denied"), which failed every commit of a
+/// persistent store there, and so every snapshot of the REST server's
+/// AgentHarborFS snapshot service
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers>).
+/// Elsewhere a read-only handle can be flushed, and a sealed blob may not be
+/// writable at all, so it is opened read-only.
+fn open_blob_for_flush(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        OpenOptions::new().read(true).write(true).open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
+
 impl HostFsBackend {
     /// Construct a new backend with the default handle-cache capacity
     /// (overridable via `AGENTHARBORFS_HOSTFS_HANDLE_CACHE`).
@@ -1009,7 +1030,7 @@ impl StorageBackend for HostFsBackend {
         let passthrough: Vec<ContentId> =
             self.passthrough_written.lock().unwrap().drain().collect();
         for id in written.iter().chain(passthrough.iter()) {
-            match File::open(self.content_path(*id)) {
+            match open_blob_for_flush(&self.content_path(*id)) {
                 Ok(file) => file.sync_data()?,
                 // Removed since (a clone replaced it): nothing to flush.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}

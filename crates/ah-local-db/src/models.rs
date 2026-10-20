@@ -3460,18 +3460,61 @@ impl<'a> FsSnapshotStore<'a> {
 
         let mut snapshots = Vec::new();
         for row in rows {
-            snapshots.push(FsSnapshotRecord {
-                id: row.try_get(0)?,
-                session_id: row.try_get(1)?,
-                ts: row.try_get(2)?,
-                provider: row.try_get(3)?,
-                ref_: row.try_get(4)?,
-                path: row.try_get(5)?,
-                parent_id: row.try_get(6)?,
-                metadata: row.try_get(7)?,
-            });
+            snapshots.push(Self::map_row(&row)?);
         }
         Ok(snapshots)
+    }
+
+    /// The earliest record of the current tenant whose `provider` and `ref`
+    /// are these, if any.
+    ///
+    /// A hosted session's snapshot is held by its executor; its record here is
+    /// the registry entry that says so, and the snapshot routes find it by the
+    /// snapshot id (`ref`). Another organization's record is invisible: the
+    /// statement runs in the tenant's signed transaction and names its
+    /// organization.
+    pub async fn find_by_ref(
+        &self,
+        provider: &str,
+        ref_: &str,
+    ) -> crate::Result<Option<FsSnapshotRecord>> {
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let is_postgres = crate::db_time::conn_is_postgres(transaction.as_mut());
+        let projection = Self::row_projection(is_postgres);
+        let org_id = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
+            SELECT {projection}
+            FROM fs_snapshots
+            WHERE provider = ? AND ref = ? AND org_id = {org_id}
+            ORDER BY fs_snapshots.ts ASC, fs_snapshots.id ASC
+            LIMIT 1
+            "#
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(provider)
+            .bind(ref_)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(transaction.as_mut())
+            .await?;
+        transaction.commit().await?;
+        row.as_ref().map(Self::map_row).transpose()
+    }
+
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FsSnapshotRecord> {
+        Ok(FsSnapshotRecord {
+            id: row.try_get(0)?,
+            session_id: row.try_get(1)?,
+            ts: row.try_get(2)?,
+            provider: row.try_get(3)?,
+            ref_: row.try_get(4)?,
+            path: row.try_get(5)?,
+            parent_id: row.try_get(6)?,
+            metadata: row.try_get(7)?,
+        })
     }
 }
 

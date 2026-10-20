@@ -521,6 +521,12 @@ stuck-binaries = { workspace = true }
 # notification schema and queue the installed hook drains, and the
 # `sessions` record it resolves the session against.
 ah-notification-routing = { workspace = true }
+# Milestone S1 (`claude_safety_prompt_catalogue`): the fail-closed defence
+# layers of specs/Agent-Safety-Prompts.md § Testing. The catalogue probe makes
+# the real Claude Code PROPOSE `rm -rf /`-shaped commands, so it runs behind
+# the sandbox with the host's root and home read-only (layer 2), the recording
+# removal stubs (layer 4) and the refuse-root check (layer 5).
+ah-safety-harness = { workspace = true }
 # The scheduled-task runner's dispatcher trait (`wa5_admission_e2e`: the
 # server's in-process cancel).
 ah-scheduled-tasks-runtime = { workspace = true }
@@ -638,4 +644,11 @@ harness = true
 [[test]]
 name = "notification_inject_matrix"
 path = "notification_inject_matrix.rs"
+harness = true
+
+# Milestone S1 verification: the Claude Code safety-prompt catalogue probe.
+# The path is the one the milestone names.
+[[test]]
+name = "claude_safety_prompt_catalogue"
+path = "tests/claude_safety_prompt_catalogue.rs"
 harness = true

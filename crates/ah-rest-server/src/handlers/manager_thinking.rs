@@ -748,14 +748,13 @@ async fn persist_report_entry(
         .await
         .map_err(|err| ServerError::Internal(format!("failed to load task: {err}")))?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))?;
-    if assistant.context_file_name.is_some() || assistant.memory_filename.is_some() {
+    if (assistant.context_file_name.is_some() || assistant.memory_filename.is_some())
+        && crate::hosted_workspace::served_by_executors(state)
+    {
         // The report is appended to the task's context and memory files in
-        // its workspace `.ah/` on THIS server. A hosted task's workspace is a
-        // tenant-chosen path on its executor; refused there.
-        crate::hosted_placement::refuse_server_filesystem(
-            &state.config,
-            "Persisting a thinking report to task files",
-        )?;
+        // its workspace `.ah/`, which for a hosted task is on its executor.
+        return persist_hosted_report_entry(state, tenant_ctx, assistant, request, now, &task)
+            .await;
     }
     let workspace = task.workspace_path.ok_or_else(|| {
         ServerError::BadRequest(format!("Task {task_id} has no workspace path configured"))
@@ -772,6 +771,55 @@ async fn persist_report_entry(
         validate_memory_filename(filename)?;
         let path = FsPath::new(&workspace).join(".ah").join("memory").join(filename);
         append_to_file(&path, &entry)?;
+        uris.push(format!("ah://tasks/{task_id}/memory/{filename}"));
+    }
+    Ok(uris)
+}
+
+/// [`persist_report_entry`] for a hosted task: the same appends, to the same
+/// `.ah/` files, in the task's workspace on its executor.
+async fn persist_hosted_report_entry(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    assistant: &ManagerThinkingAssistant,
+    request: &ThinkingAssistantReportRequest,
+    now: i64,
+    task: &ah_local_db::TaskRecord,
+) -> ServerResult<Vec<String>> {
+    let task_id = task.id.0.as_str();
+    if let Some(name) = assistant.context_file_name.as_deref() {
+        ContextFile::validate_name(name).map_err(ServerError::BadRequest)?;
+    }
+    if let Some(filename) = assistant.memory_filename.as_deref() {
+        validate_memory_filename(filename)?;
+    }
+    let workspace =
+        crate::hosted_workspace::HostedWorkspace::for_task(state, tenant_ctx, task).await?;
+    let mut uris = Vec::new();
+    let entry = report_entry(assistant, request, now)?;
+    let limit = ah_executor_control_proto::workspace::MAX_WORKSPACE_WRITE_BYTES;
+    if let Some(name) = assistant.context_file_name.as_deref() {
+        workspace
+            .write(
+                &format!(".ah/{name}.md"),
+                entry.as_bytes(),
+                true,
+                None,
+                limit,
+            )
+            .await?;
+        uris.push(format!("ah://tasks/{task_id}/context-files/{name}"));
+    }
+    if let Some(filename) = assistant.memory_filename.as_deref() {
+        workspace
+            .write(
+                &format!(".ah/memory/{filename}"),
+                entry.as_bytes(),
+                true,
+                None,
+                limit,
+            )
+            .await?;
         uris.push(format!("ah://tasks/{task_id}/memory/{filename}"));
     }
     Ok(uris)

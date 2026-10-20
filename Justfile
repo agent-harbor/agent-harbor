@@ -437,6 +437,7 @@ RUST_TEST_UNIT_FILTER := \
   "| package(ah-cli) & test(use_cmd::desktop::script_runner::tests::desktop_script_defaults_to_root_app_for_tree_sessions) " + \
   "| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer) " + \
   "| package(ah-plugin-host) & test(/^process::tests::namespace::/) " + \
+  "| package(ah-delegated-agent-session) & test(/^sandbox::linux_native_tests::/) " + \
   "| package(sandbox-integration)" + \
   ")"
 
@@ -1114,6 +1115,18 @@ test-plugin-host *args: clean-ci-skipped-tests
 [positional-arguments]
 test-plugin-host-namespaces *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-plugin-host --profile single --lib --no-tests=fail -E "test(/^process::tests::namespace::/)"'"$({{quote-args}})"
+
+# `ah-delegated-agent-session`'s native sandbox tests, which need a host that
+# permits the sandbox its own PRIVATE MOUNT TREE. `provision` only records a
+# handle; the tree is built on first `run`, and a persistent runner without
+# the privilege fails there with "Failed to establish the sandbox's private
+# mount tree: Failed to mount /proc: EPERM". The unit shard runs on such a
+# runner, so these are excluded from `RUST_TEST_UNIT_FILTER` and listed here
+# instead -- exactly as `process::tests::namespace::` is, and for the same
+# reason. The `Sandbox isolation` job asks for an ephemeral guest.
+[positional-arguments]
+test-delegated-session-native-sandbox *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-delegated-agent-session --profile single --lib --no-tests=fail -E "test(/^sandbox::linux_native_tests::/)"'"$({{quote-args}})"
 
 # Sensitive Data Sources SDS2: the SQLCipher compatibility spike. Runs
 # `ah-local-db`'s `sqlcipher_compat` suite (FTS5 `unicode61` + `trigram` on a

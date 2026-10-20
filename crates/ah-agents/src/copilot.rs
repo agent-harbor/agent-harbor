@@ -343,8 +343,12 @@ impl AgentExecutor for CopilotAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting GitHub Copilot CLI version");
 
+        // `kill_on_drop`, as every other adapter's probe: a caller that
+        // abandons the probe (a timeout, an aborted task) must not leave a
+        // hung binary running.
         let output = crate::binary_resolver::agent_command(&self.binary_path)
             .arg("--version")
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| {
@@ -988,6 +992,14 @@ mod tests {
         let version = result.unwrap();
         assert_eq!(version.version, "0.0.341");
         assert_eq!(version.commit, Some("5725358".to_string()));
+    }
+
+    /// Output with no version in it is an error, never a placeholder version:
+    /// a recording stamps whatever this returns.
+    #[test]
+    fn test_parse_version_without_a_version_is_an_error() {
+        assert!(CopilotAgent::parse_version("copilot: command not found").is_err());
+        assert!(CopilotAgent::parse_version("").is_err());
     }
 
     /// Verifies agent name returns "copilot-cli".

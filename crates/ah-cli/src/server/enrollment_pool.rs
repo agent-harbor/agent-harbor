@@ -1523,6 +1523,32 @@ async fn build_executor_epoch_fence()
     }
 }
 
+/// The executor process's hosted-workspace state
+/// ([`crate::server::executor_workspace`]): the workspace roots it serves
+/// ([`crate::server::executor_workspace::production_policy`]); its in-process
+/// snapshots are stored beside the executor's durable database.
+pub(crate) fn executor_workspace_state()
+-> std::sync::Arc<crate::server::executor_workspace::ExecutorWorkspaceState> {
+    static STATE: std::sync::OnceLock<
+        std::sync::Arc<crate::server::executor_workspace::ExecutorWorkspaceState>,
+    > = std::sync::OnceLock::new();
+    std::sync::Arc::clone(STATE.get_or_init(|| {
+        let db_path = ah_server::recorder::default_daemon_db_path();
+        let root = db_path
+            .parent()
+            .map(|parent| parent.join("executor-workspace-snapshots"))
+            .unwrap_or_else(crate::server::executor_workspace::default_snapshot_root);
+        let policy = crate::server::executor_workspace::production_policy(
+            pick_in_vm_default_cwd().as_deref(),
+        );
+        crate::server::executor_workspace::warn_unless_git_supports_hardened_inspections();
+        std::sync::Arc::new(
+            crate::server::executor_workspace::ExecutorWorkspaceState::new(policy)
+                .with_snapshot_root(root),
+        )
+    }))
+}
+
 /// Borrowed view of [`TaskChannels`] for the duration of one connection.
 struct DriveHandles<'a> {
     status: &'a Arc<RwLock<EnrollmentRuntimeStatus>>,
@@ -1635,6 +1661,55 @@ async fn drive_connection(
     // mirror at `/var/lib/ah/agent-harbor` when the SC21 image bake
     // hasn't run yet, so existing dev images keep working.
     let default_cwd = pick_in_vm_default_cwd();
+    // This enrollment's identity material is the daemon's own: no hosted
+    // workspace root may reach it.
+    let workspace_state = executor_workspace_state();
+    // The identity directory (certificate and key) as a whole; the bootstrap
+    // handoff and the SPIFFE socket as files, plus the service state directory
+    // when the handoff sits in it (`identity_dir_for_bootstrap_source`).
+    for identity_file in [
+        entry.identity_cert.as_deref(),
+        entry.identity_key.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        workspace_state.protect(identity_file.to_path_buf());
+        if let Some(dir) = identity_file.parent().filter(|dir| dir.parent().is_some()) {
+            workspace_state.protect(dir.to_path_buf());
+        }
+    }
+    for file in [
+        entry.identity_spiffe_socket.as_deref(),
+        entry.bootstrap_source.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        workspace_state.protect(file.to_path_buf());
+    }
+    // No configured session account may be able to read the key or the
+    // bootstrap handoff (`session_identity::refuse_daemon_equivalent_account`).
+    for secret in [
+        entry.identity_key.as_deref(),
+        entry.bootstrap_source.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        workspace_state.register_secret(
+            secret.to_path_buf(),
+            crate::server::session_identity::DaemonSecretAccess::Read,
+        );
+    }
+    if let Some(state_dir) = entry
+        .bootstrap_source
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("enrollment-daemon"))
+    {
+        workspace_state.protect(state_dir.to_path_buf());
+    }
     let mut in_vm_services = crate::server::in_vm_local_services::InVmLocalServices::new()
         .with_server_url(entry.remote_server.clone())
         .with_vm_id(hello_ident.executor_id.clone())
@@ -1644,7 +1719,11 @@ async fn drive_connection(
         // outlives this connection asks over the next one.
         .with_recording_credentials(
             crate::server::recording_credentials::FleetRecordingCredentials::new((*live).clone()),
-        );
+        )
+        // One hosted-workspace state per executor process, shared by every
+        // connection: its write locks and its snapshot store outlive a
+        // reconnect, and two connections never open the store twice.
+        .with_workspace_state(workspace_state);
     if let Some(cwd) = default_cwd {
         in_vm_services = in_vm_services.with_default_cwd(cwd);
     }

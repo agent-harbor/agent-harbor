@@ -155,7 +155,7 @@ const LOOP_MODES_AMP_SELECTOR: &str = "package(loop-modes-e2e) & test(/_amp$/)";
 const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
-    "package(ah-cli) & binary(/^(executor_gateway_org_lease|wa1_workspace_catalog_e2e)$/)",
+    "package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
     "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
 ];
@@ -237,6 +237,12 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-cli",
         cargo_target_args: &["--test", "executor_gateway_org_lease"],
         nextest_target: "ah-cli::executor_gateway_org_lease",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-cli/tests/hosted_executor_workspace.rs",
+        package: "ah-cli",
+        cargo_target_args: &["--test", "hosted_executor_workspace"],
+        nextest_target: "ah-cli::hosted_executor_workspace",
     },
     PgcryptoMutationTarget {
         source: "crates/ah-cli/tests/wa1_workspace_catalog_e2e.rs",

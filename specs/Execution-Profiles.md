@@ -261,9 +261,13 @@ detail, diagnostics }`.
    second check: when the launch carries `LaunchSettings::repo_llm_policy`,
    `resolve_contract` adds a `disjoint-repository-llm-policy` error
    diagnostic and `seal` refuses it with the other diagnostics. The server
-   passes no policy inputs (it does not see the requester's checkout), as in
-   its preview; the launching client enforces the policy at credential
-   selection, and the server-side inputs are `RAR4`/`RAR6`'s.
+   does not see the requester's checkout, so it resolves the policy after
+   planning the dependency closure, from that closure, the resolved
+   configuration layers and the account labels the launching executor
+   reports (`configured_accounts`, `{ agent, name, provider }`, no secret
+   material; `RAR6`); a launch that reports no accounts leaves the policy
+   unresolved on the server, and the launching client still enforces it at
+   credential selection.
 3. **Persist before dispatch.** The sealed contract is stored
    (`execution_contracts`, immutable) before the task row exists and before a
    session is published to the executor, which may claim a session from its
@@ -469,9 +473,11 @@ parked and inside the `repositories` grant) and record `remaining_repositories`,
 account) on `ResolvedExecutionContract`. A refusal is `ContractError` (on
 `llm_policy_error`) plus a `disjoint-repository-llm-policy` error diagnostic on
 `repositories`, so `launch_request` (admission) and the local
-`ah execution-profile preview` refuse it; the server preview passes no policy inputs (the server holds no
-credential account registry and no view of the executor's session root), which `RAR6`
-closes.
+`ah execution-profile preview` refuse it. The server-side `POST /execution-profiles/preview`,
+publish and launch admission (`RAR6`) hold no credential account registry and no view of
+the executor's session root, so the caller reports its accounts as labels
+(`PreviewConfiguredAccount`, `configured_accounts`) and the server resolves the policy
+against the planned closure with no parked or history-exposed members.
 `restore_parked_repository_in_place` always refuses a parked repository
 (`parked-repository-restore-rejected`): expansion is a new preparation, and the refusal
 also reports when the expanded governed set would be disjoint from the session's bound

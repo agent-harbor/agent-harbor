@@ -11457,6 +11457,26 @@ impl SubSessionLaunchEnvelope {
         crate::validation::validate_sub_session_launch_envelope(self)
     }
 
+    /// Whether a launch under this envelope runs the agent's binary on the
+    /// host that launches it.
+    ///
+    /// Not when its sandbox is a container or a VM: `ah agent start` resolves
+    /// `--sandbox-type devcontainer` / `vm` to an executor that runs the agent
+    /// inside the image (its `ExecutionTarget`, which only these two values
+    /// select). Not when it launches the agent's cloud variant (`--cloud`),
+    /// which runs remotely. The host-local sandbox (`local`, the default) and
+    /// an unsandboxed launch run the host's binary.
+    #[must_use]
+    pub fn runs_agent_on_launching_host(&self) -> bool {
+        let sandboxed_elsewhere = self.sandbox
+            && self
+                .sandbox_type
+                .as_deref()
+                .is_some_and(|kind| matches!(kind, "devcontainer" | "vm"));
+        let cloud = self.launcher_flags.iter().any(|flag| flag == "--cloud");
+        !sandboxed_elsewhere && !cloud
+    }
+
     /// The launcher flags a sub-session in `slot` is launched with.
     ///
     /// The ONE rendering of the envelope as a command line: the daemon's
@@ -14711,6 +14731,42 @@ mod tests {
         // stands.
         let off = SubSessionLaunchEnvelope::default();
         assert!(off.launcher_args(None).expect("no slot").is_empty());
+    }
+
+    /// A container or VM sandbox, or the agent's cloud variant, runs the agent
+    /// somewhere other than the launching host; the host-local sandbox and no
+    /// sandbox run it there.
+    #[test]
+    fn a_launch_envelope_says_whether_its_agent_runs_on_the_launching_host() {
+        let envelope = |value: serde_json::Value| -> SubSessionLaunchEnvelope {
+            let envelope: SubSessionLaunchEnvelope =
+                serde_json::from_value(value).expect("an envelope");
+            envelope.validate().expect("a valid envelope");
+            envelope
+        };
+        for here in [
+            serde_json::json!({}),
+            serde_json::json!({ "sandbox": true }),
+            serde_json::json!({ "sandbox": true, "sandboxType": "local" }),
+            // The type is ignored while the sandbox is off.
+            serde_json::json!({ "sandbox": false, "sandboxType": "vm" }),
+            serde_json::json!({ "launcherFlags": ["--no-auto-update"] }),
+        ] {
+            assert!(
+                envelope(here.clone()).runs_agent_on_launching_host(),
+                "{here}"
+            );
+        }
+        for elsewhere in [
+            serde_json::json!({ "sandbox": true, "sandboxType": "vm" }),
+            serde_json::json!({ "sandbox": true, "sandboxType": "devcontainer" }),
+            serde_json::json!({ "launcherFlags": ["--cloud"] }),
+        ] {
+            assert!(
+                !envelope(elsewhere.clone()).runs_agent_on_launching_host(),
+                "{elsewhere}"
+            );
+        }
     }
 
     /// Nothing an envelope carries can be read as a flag of its own, and only

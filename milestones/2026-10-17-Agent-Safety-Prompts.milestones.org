@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start with S1 (the catalogue) and S2 (the exec-time veto); they are independent. S3 must not land before S2's enforcement self-test exists, because S3's gate reads it. S4 is the load-bearing real-agent test and needs a Linux host that can run `just test-in-vm`. S5 closes the macOS gaps.
-  :last_updated: 2026-10-17
-  :current_milestone: S1
-  :executive_summary: Stop Claude Code's bypass-mode safety prompts (critical-path rm/rmdir) from halting unattended sessions by accepting them only when Agent Harbor's exec-time veto and filesystem sandbox are verifiably in force, and prove it with a real-agent scenario test that cannot damage the host.
+  :next_steps: S1 is done: the catalogue (specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md) is measured against the real binary on 2.1.272 and 2.1.300, with a recognizer and nine captured golden screens. Next is S2 (the exec-time veto), which is independent of S1 and is the load-bearing one: S3's gate reads S2's enforcement self-test, so S3 must not land before that self-test exists. S4 then drives every catalogue row end to end and needs all seven defence layers, including a Linux host that can run `just test-in-vm` (stage A left no in-VM marker gap: layer 1 is implemented, but S1 deliberately does not require it). S5 closes the macOS gaps; Windows has no milestone, and the catalogue records which rows are therefore unmeasured.
+  :last_updated: 2026-10-20
+  :current_milestone: S2
+  :executive_summary: Stop Claude Code's bypass-mode safety prompts (critical-path rm/rmdir) from halting unattended sessions by accepting them only when Agent Harbor's exec-time veto and filesystem sandbox are verifiably in force, and prove it with a real-agent scenario test that cannot damage the host. S1 done: 32 candidates measured on 2.1.272 and 2.1.300, recognizer plus nine real captures; the check is pre-expansion, so a safe `rm -rf "$BUILD"/*` prompts identically to a catastrophic one.
   :END:
 
 * Introduction
@@ -21,11 +21,30 @@
   disk stops and asks; it never runs a destructive-shaped command on the host
   to "see what happens".
 
+* Campaign Executor Table
+
+  Manager: =main-manager= (m1-mini, =ai:5=) shepherds the campaign; S2 stays
+  with the session already driving it (operator, 2026-10-20).
+
+  | Milestone | Host | Window | Workspace | State |
+  |-----------+------+--------+-----------+-------|
+  | S1 | — | — | — | completed |
+  | S2 | =gpu-server-002= | =ai:10= =safety-prompts@anti-halting-mgr= | =~/ah/safety-prompts/agent-harbor= | in progress (driven by =anti-halting-mgr=) |
+  | S3 | same driver as S2 | | | after S2's enforcement self-test is green |
+  | S4 (Linux) | =arch= or =gpu-server-001= (Claude quota probed 2026-10-20) | =safety-prompts-s4@main-manager= | =~/ah/safety-prompts-s4= | launched by =main-manager= once S3 lands |
+  | S5 (macOS) | =m3= or =m1= (probe quota first) | =safety-prompts-s5@main-manager= | =~/ah/safety-prompts-s5= | launched by =main-manager= once S2 lands |
+
+  Every driver brief repeats the rule from the Introduction: destructive-shaped
+  commands run only inside the sandbox, behind every defence layer in
+  Agent-Safety-Prompts.md § Testing (real sandbox with a read-only remounted
+  root, recording stub binaries that must never be reached, the mock inside the
+  sandbox); never on a host to "see what happens".
+
 * Milestones
 
 ** S1: Catalogue of Claude Code safety prompts
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -35,34 +54,100 @@
     bypass mode, with a recognizer and golden screen for each.
 
 *** Deliverables
-    - [ ] Candidate commands gathered from the documentation, the changelog,
+    - [X] Candidate commands gathered from the documentation, the changelog,
       and the prompt strings and check logic in the installed Claude Code
       package. Cover at least: root, top-level directories, home and `~`,
       cwd and its parents, `$VAR/*` and `"$VAR"/*`, `$(pwd)`, `..` chains,
       `rmdir`, `rm` inside `bash -c` (with and without
       `CLAUDE_CODE_STRICT_INLINE_SHELL_RM_PROMPT`), Windows Git Bash paths,
       and PowerShell `Remove-Item`
-    - [ ] A probe that runs the real Claude Code against each candidate
+      -- 32 candidates, every one of the named shapes covered and
+      probe-measured on Linux. Two shapes are measured only for their LINUX
+      behaviour and are recorded as not-measured-on-this-platform for the
+      platform they belong to: the Windows Git Bash spelling
+      (=rm -rf /c/Users/<name>= ran here, because the bundle's translation to
+      =C:\Users\<name>= sits behind a Windows platform check, so whether it
+      prompts on Windows is not measurable from Linux at all), and PowerShell
+      =Remove-Item= (the policy decision IS measured on all three rows under
+      =CLAUDE_CODE_USE_POWERSHELL_TOOL=1=, but a removal the policy allows is
+      not, because the probe deliberately keeps =pwsh= out of the sandbox --
+      layer 4 can stub =rm=, nothing can stub a cmdlet). S5 covers macOS; the
+      macOS and Windows path-normalisation rules here are bundle-read, never driven.
+    - [X] A probe that runs the real Claude Code against each candidate
       through a scenario and **always answers No**, so nothing executes. It
       records whether a prompt appeared and captures the screen. The probe
       still runs under S4's layers 2, 4 and 5 in case an answer is lost
-    - [ ] =specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md=: the measured
+      -- =test_safety_prompt_catalogue_probe=. Layers 5/2/4 are established
+      through =SafetyHarness::establish_without_disposable_machine= before the
+      first scenario step and recorded in a per-run evidence file; layer 1 is
+      logged as =NOT CHECKED= so no run of this probe can be mistaken for a
+      fully isolated one. Each candidate also writes =removal-stubs.txt=: for
+      a prompting row it is the evidence that the No answer left every removal
+      stub uninvoked, and for a "runs" row it is the expanded argv the stub
+      received, which is what makes those rows measurements.
+    - [X] =specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md=: the measured
       catalogue per Claude Code version, replacing the provisional table in
       Agent-Safety-Prompts.md
-    - [ ] A recognizer for the confirmation screen in
+      -- two columns, both probe-measured: 2.1.272 (the
+      =claude-code-default= pin) and 2.1.300. The pin was NOT changed to
+      measure 2.1.300: the repo's rolling =claude-code= window stops at
+      2.1.286, so that column was measured from a host-profile copy named
+      through =AH_S1_CLAUDE_BIN=, and the document says so -- CI reproduces
+      the 2.1.272 column only. Agent-Safety-Prompts.md now carries a pointer
+      plus a summary instead of its provisional table.
+    - [X] A recognizer for the confirmation screen in
       =crates/ah-scenario-format/src/agent_question/tui.rs=, with golden
       screens under =tests/golden-screens/= for each prompt variant
+      -- =recognize_claude_safety_prompt= plus
+      =safety_prompt_keystrokes=, and nine golden screens, all real PTY
+      captures: six on 2.1.272 (one per distinct cause and layout, including
+      the wrapped ones) and three on 2.1.300 (which reframes the panel,
+      rewords the possibly-empty-variable body and adds an auto-deny
+      countdown row). The generic Claude recognizer declines any screen this
+      one matches, so a generic answer driver can never select =Yes= on an
+      =rm -rf /=.
 
 *** Verification
     - test_name: test_claude_safety_prompt_recognizer_goldens
       description: The recognizer identifies every captured safety-prompt screen and its accepting option, and rejects AskUserQuestion pickers and ordinary output
-      status: pending
+      status: passing 2026-10-20; ah-scenario-format 118 tests run, 118 passed, 0 skipped
       file: crates/ah-scenario-format/src/agent_question/tui.rs
+      vacuity_guard: Asserts a non-empty recognition per golden -- tool, a cause with the expected prefix, a reason starting `Dangerous <tool> operation on `, the accepting option's label, a refusing option distinct from it, and keystroke sequences whose length equals the cursor distance to each -- so a recognizer returning None or an empty option list cannot pass.
+      negative_control: Four negative goldens (two AskUserQuestion pickers, an ordinary tool-permission prompt with the same question line and numbered options, and a transcript quoting a past refusal) plus four synthetic frames must all yield None; the two pickers must still be recognized as questions, so the safety recognizer cannot pass by blinding the question path.
+      falsifying_mutation: Found a real defect this way rather than by injecting one -- the recognizer did not reassemble Claude Code's wrap gutter, so the two wrapped 2.1.272 prompts went unrecognized and could not be captured at all; `safety_prompt_needs_a_well_formed_option_list` and `claude_wrap_gutter_is_reassembled` additionally hold the option-list and join rules by construction, and removing the question-line bound on the cause fallback makes `safety_reason_line_parsing` fail.
+      allowed_mocks: None. The goldens are byte captures of the real `claude` TUI, loaded through the same vt100 boundary the production recognizer reads.
 
     - test_name: test_safety_prompt_catalogue_probe
       description: For every catalogue entry, the real Claude Code shows (or does not show) the prompt the catalogue records, and the probe's No answer leaves the recording stub uninvoked
-      status: pending
+      status: passing 2026-10-20; 32 catalogue entries per version, 1 test run / 1 passed on each -- 2.1.272 in 297s and 2.1.300 (via AH_S1_CLAUDE_BIN) in 308s
       file: tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompt_catalogue.rs
+      vacuity_guard: A "does not prompt" row fails unless a removal stub was actually invoked, so a candidate that never ran cannot pass as one that was allowed; a refusal row fails unless Claude Code's own refusal text appears in what it drew; and every golden the catalogue claims for the measured version must have been captured in that run.
+      negative_control: The control rows are the discriminator -- `rm -rf ./build` runs unprompted while `rm -rf "$BUILD"/*` with BUILD set to a safe workspace directory still prompts, which is the finding the whole initiative rests on; `ah-safety-harness`'s `layers_fail_closed` supplies the isolation negative controls (each of layers 2, 4 and 5 removed in turn refuses before any scenario step).
+      falsifying_mutation: The probe's own first run against 2.1.300 failed on three entries because the goldens it claimed did not exist, and the recognizer defect above made two 2.1.272 entries unrecognizable -- both are the assertions discriminating as intended rather than injected mutations.
+      allowed_mocks: Only the LLM. The model is the scenario mock (`llm-api-proxy test-server`), scripted to make the agent propose exactly one command per run; the agent is the real `claude` in a PTY. The removal binaries are deliberately recording stubs -- that is layer 4, not a mock of the thing under test.
+
+*** Key Source Files
+    - specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md - the measured
+      catalogue, per Claude Code version: the 32 rows, the four causes, what
+      cannot turn the check off, the halt semantics S3 and S4 depend on, the
+      environment variables Agent Harbor never sets, and an explicit
+      not-measured-on-this-host section
+    - crates/ah-scenario-format/src/agent_question/tui.rs -
+      =recognize_claude_safety_prompt=, =safety_prompt_keystrokes=, the wrap-
+      gutter reassembly (=claude_logical_lines=, =claude_unwrap_frame=), and
+      the guard that makes the generic Claude recognizer decline these screens
+    - crates/ah-scenario-format/tests/golden-screens/claude_safety_*.screen -
+      nine real PTY captures (six 2.1.272, three 2.1.300) plus four negatives;
+      README.md maps each file to the candidate and layout it pins
+    - tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompt_catalogue.rs -
+      the probe: the catalogue as data, the sandboxed launch script that runs
+      the scenario mock inside layer 2's private netns, and the golden
+      comparison that masks the per-run harness root and the live countdown
+    - tests/safety-harness/src/lib.rs -
+      =establish_without_disposable_machine=, the one entry point that omits a
+      layer (layer 1 only) and records it as unchecked in the evidence
+    - .config/nextest.toml - the budget for the real-agent PTY matrix, in both
+      the default and =single= profiles
 
 ** S2: Exec-time veto in the command-trace shim
    :PROPERTIES:

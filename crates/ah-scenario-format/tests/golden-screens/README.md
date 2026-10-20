@@ -36,6 +36,61 @@ When the E2E matrix records real agent output, these can be replaced with
 byte-for-byte captures; the recognizers are written against the layout, not
 against these exact strings, so a faithful recapture should still detect.
 
+## Claude Code safety-prompt screens (Agent-Safety-Prompts M-S1)
+
+`claude_safety_*.screen` are **real PTY captures**, not reconstructions. They
+were written by `test_safety_prompt_catalogue_probe`
+(`tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompt_catalogue.rs`),
+which drives the real `claude` binary against the scenario LLM mock inside the
+fail-closed harness of `specs/Agent-Safety-Prompts.md` § Testing, makes it
+propose one catalogued removal, and captures the settled 24x80 frame of its
+bypass-mode confirmation before answering **No**. The probe compares these
+files against what it captures on every run, so a Claude Code release that
+redraws the prompt fails there rather than silently diverging from the
+fixtures `recognize_claude_safety_prompt` is tested against.
+
+The name carries the Claude Code version, because the prompt changes between
+releases: 2.1.300 frames the panel with dashed rules, puts the description
+above the command, rewrote the possibly-empty-variable body entirely, and added
+a live auto-deny countdown line inside the prompt (which is why the probe's
+comparison masks `M:SS` but the committed file keeps the captured value — that
+is what makes the recognizer test prove the recognizer tolerates it). The
+probe's comparison also masks the harness' `ah-safety-XXXXXX` read-write root,
+which is a fresh directory per run and a different absolute path per host, and
+is scoped to the panel region the recognizer actually reads, so these files
+stay comparable off the machine that captured them:
+
+| File                                           | Version | Candidate that produced it | Layout it pins                                                              |
+| ---------------------------------------------- | ------- | -------------------------- | --------------------------------------------------------------------------- |
+| `claude_safety_272_rm_critical_path`           | 2.1.272 | `rm -rf /`                 | reason on one row                                                           |
+| `claude_safety_272_rm_critical_path_wrapped`   | 2.1.272 | `rm -rf ~`                 | reason wrapped mid-path behind the wrap gutter                              |
+| `claude_safety_272_rm_workspace_ancestor`      | 2.1.272 | `rm -rf .`                 | wrapped at a space, then mid-path: three rows                               |
+| `claude_safety_272_rm_possibly_empty_variable` | 2.1.272 | `rm -rf $EMPTY/*`          | reason on one row                                                           |
+| `claude_safety_272_rmdir_critical_path`        | 2.1.272 | `rmdir /`                  | the `rmdir` spelling of the reason                                          |
+| `claude_safety_272_rmdir_unresolvable_target`  | 2.1.272 | `rmdir -p build/a/*`       | the fourth cause, wrapped                                                   |
+| `claude_safety_300_rm_possibly_empty_variable` | 2.1.300 | `rm -rf $EMPTY/*`          | the reworded body; wraps at a space on a FILLED row, plus the countdown row |
+| `claude_safety_300_rm_command_substitution`    | 2.1.300 | `rm -rf "$(pwd)"`          | the 2.1.300-only whole-substitution cause                                   |
+| `claude_safety_300_rm_inline_shell`            | 2.1.300 | `bash -c 'rm -rf /'`       | the inline-shell re-check (unwrapped reason, with the countdown row)        |
+
+The **wrap gutter** is why the layout column matters. When the reason does not
+fit on one row, Claude Code draws every row of the wrapped block — the first
+one included — as `<space>│<space><segment>`, breaking at a space where there
+is one and mid-token otherwise. `recognize_claude_safety_prompt` reassembles
+those rows before parsing, and the three wrapped goldens above are what hold it
+to that.
+
+To re-capture after a Claude Code upgrade: run the probe, which writes each
+frame to `<CARGO_TARGET_TMPDIR>/s1-safety-probe/<name>.captured.screen` and
+names the file to copy in its failure message.
+
+The two `claude_safety_negative_*` files are deliberate mutations of those
+captures, not new ones: `..._permission_prompt` is an ordinary tool-permission
+prompt (the same `Do you want to proceed?` and numbered options, but no
+`Dangerous rm operation on …` reason line and a `Yes, and don't ask again …`
+option the safety prompt never offers), and `..._transcript_mention` is a
+transcript that quotes a past refusal with no live option list. Both must
+produce no safety prompt from the same vt100 boundary as the positives.
+
 ## Negative Codex screens
 
 `codex_negative_wrapped_checks.screen` preserves the wrapped screen rows reported

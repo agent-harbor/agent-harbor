@@ -42,7 +42,7 @@
 //! drops to. With the key unset — today's universe — the Unix behaviour
 //! is byte-for-byte what it was.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ah_core::session_identity::{
     PrivilegedPrincipal, ResolvedSessionIdentity, SessionIdentityError, SessionIdentitySource,
@@ -244,6 +244,216 @@ pub fn resolves_to_superuser(name: &str) -> bool {
         let _ = name;
         false
     }
+}
+
+/// What only the executor daemon may do with one of its own files
+/// ([`DaemonSecret`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonSecretAccess {
+    /// Read it: an enrollment's identity key, its bootstrap handoff, the
+    /// enrollment registry.
+    Read,
+    /// Connect to it: the daemon's control socket (a Unix socket is connected
+    /// to with write permission).
+    Connect,
+}
+
+/// A file only the executor daemon may read, or a socket only it (and its
+/// administrators) may connect to. A configured session account that can is
+/// refused ([`refuse_daemon_equivalent_account`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DaemonSecret {
+    /// The file or socket.
+    pub path: PathBuf,
+    /// What the account must not be able to do with it.
+    pub access: DaemonSecretAccess,
+}
+
+/// Refuse a configured session account that is equivalent to the executor
+/// daemon (`specs/Executor-Enrollment.md` §2.3.3): the daemon's own account,
+/// the superuser, or an account that can read one of `secrets` (or connect to
+/// one that is a socket).
+///
+/// `agent-session-user` is settable from a repository's own
+/// `.agents/config.toml`, and on Unix naming the daemon's own account makes
+/// `should_drop_to_agent` see "already running as the target" and drop
+/// nothing: the agent, and the session's hosted workspace operations, would
+/// then run as the one principal that can read the SVID private key. The
+/// deny-list of [`privileged_principal`] does not know that account's name,
+/// so this asks the operating system instead:
+///
+/// - Unix: by uid (the daemon's effective uid, uid 0), then by the account's
+///   uid, primary and supplementary groups against the owner, group and mode
+///   of each secret and of every directory on the way to it. (POSIX ACLs are
+///   not consulted; the daemon creates its secrets `0600`/`0640` without
+///   them.)
+/// - Windows: by SID (the daemon process's own account), then by opening each
+///   secret while impersonating the account's logon token. An account with no
+///   logon session cannot be checked, and cannot be run as either:
+///   `ah server run-as-user` fails closed on the same condition.
+///
+/// An account that does not exist is not refused here; the caller already
+/// fails closed on it.
+pub fn refuse_daemon_equivalent_account(
+    user: &str,
+    source: SessionIdentitySource,
+    secrets: &[DaemonSecret],
+) -> Result<(), SessionIdentityError> {
+    let refuse = |reason: String| {
+        warn!(
+            component = "session-identity",
+            user = %user,
+            source = %source.tag(),
+            reason = %reason,
+            "M13: failing closed — the configured session account is equivalent to the daemon"
+        );
+        Err(SessionIdentityError::DaemonEquivalentIdentityRefused {
+            user: user.to_string(),
+            source,
+            reason,
+        })
+    };
+    #[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
+    let secret_reason = |secret: &DaemonSecret| match secret.access {
+        DaemonSecretAccess::Read => format!("it can read '{}'", secret.path.display()),
+        DaemonSecretAccess::Connect => format!(
+            "it can connect to the daemon's control socket '{}'",
+            secret.path.display()
+        ),
+    };
+    #[cfg(unix)]
+    {
+        let Some(account) = nix::unistd::User::from_name(user.trim()).ok().flatten() else {
+            return Ok(());
+        };
+        if account.uid == nix::unistd::geteuid() {
+            return refuse("it is the account this executor daemon runs as".to_string());
+        }
+        if account.uid.is_root() {
+            return refuse("it is uid 0".to_string());
+        }
+        let groups = unix_groups_of(&account);
+        for secret in secrets {
+            if unix_account_can(account.uid.as_raw(), &groups, secret) {
+                return refuse(secret_reason(secret));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        if crate::server::run_as_user::is_this_process_account(user) {
+            return refuse("it is the account this executor daemon runs as".to_string());
+        }
+        for secret in secrets {
+            if secret.access == DaemonSecretAccess::Read
+                && crate::server::run_as_user::readable_as_user(user, &secret.path) == Some(true)
+            {
+                return refuse(secret_reason(secret));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (refuse, secret_reason, secrets);
+        Ok(())
+    }
+}
+
+/// Whether the permission bits `want` (`0o4` read, `0o2` write, `0o1`
+/// search) are granted to `uid`, a member of `groups`, on a file owned by
+/// `owner`:`group` with `mode`: the owner bits for its owner, else the group
+/// bits for a member of its group, else the other bits (POSIX, without ACLs).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn mode_grants(owner: u32, group: u32, mode: u32, uid: u32, groups: &[u32], want: u32) -> bool {
+    let bits = if owner == uid {
+        (mode >> 6) & 0o7
+    } else if groups.contains(&group) {
+        (mode >> 3) & 0o7
+    } else {
+        mode & 0o7
+    };
+    bits & want != 0
+}
+
+/// Whether the account `uid` (in `groups`) can do what `secret` forbids: the
+/// access on the file itself, and search on every directory on the way.
+#[cfg(unix)]
+fn unix_account_can(uid: u32, groups: &[u32], secret: &DaemonSecret) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(metadata) = std::fs::metadata(&secret.path) else {
+        return false;
+    };
+    let want = match secret.access {
+        DaemonSecretAccess::Read => 0o4,
+        DaemonSecretAccess::Connect => 0o2,
+    };
+    if !mode_grants(
+        metadata.uid(),
+        metadata.gid(),
+        metadata.mode(),
+        uid,
+        groups,
+        want,
+    ) {
+        return false;
+    }
+    let mut directory = secret.path.parent();
+    while let Some(dir) = directory {
+        let searchable = std::fs::metadata(dir).is_ok_and(|metadata| {
+            mode_grants(
+                metadata.uid(),
+                metadata.gid(),
+                metadata.mode(),
+                uid,
+                groups,
+                0o1,
+            )
+        });
+        if !searchable {
+            return false;
+        }
+        directory = dir.parent();
+    }
+    true
+}
+
+/// The account's primary group and every supplementary group it is a member
+/// of.
+#[cfg(unix)]
+fn unix_groups_of(account: &nix::unistd::User) -> Vec<u32> {
+    let mut groups = vec![account.gid.as_raw()];
+    let Ok(name) = std::ffi::CString::new(account.name.as_str()) else {
+        return groups;
+    };
+    #[cfg(not(target_vendor = "apple"))]
+    if let Ok(list) = nix::unistd::getgrouplist(&name, account.gid) {
+        groups.extend(list.iter().map(|gid| gid.as_raw()));
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut buffer = vec![0 as libc::c_int; 1024];
+        let mut count = buffer.len() as libc::c_int;
+        // SAFETY: `name` is NUL-terminated and `buffer` holds `count` entries;
+        // getgrouplist(3) writes at most `count` and stores the real count.
+        let rc = unsafe {
+            libc::getgrouplist(
+                name.as_ptr(),
+                account.gid.as_raw() as libc::c_int,
+                buffer.as_mut_ptr(),
+                &mut count,
+            )
+        };
+        if rc != -1 {
+            let count = usize::try_from(count).unwrap_or(0).min(buffer.len());
+            groups.extend(buffer[..count].iter().map(|gid| *gid as u32));
+        }
+    }
+    groups.sort_unstable();
+    groups.dedup();
+    groups
 }
 
 /// The production entry point: resolve, log which step applied, verify
@@ -804,5 +1014,110 @@ mod tests {
     fn request_origin_tags_are_stable() {
         assert_eq!(RequestOrigin::Local { requester: None }.tag(), "local");
         assert_eq!(RequestOrigin::Remote { principal: None }.tag(), "remote");
+    }
+
+    /// The account the test process runs as (the "daemon", here).
+    fn this_account() -> String {
+        #[cfg(unix)]
+        {
+            nix::unistd::User::from_uid(nix::unistd::geteuid())
+                .ok()
+                .flatten()
+                .map(|user| user.name)
+                .expect("the current account has a passwd entry")
+        }
+        #[cfg(windows)]
+        {
+            std::env::var("USERNAME").expect("USERNAME")
+        }
+    }
+
+    /// POSIX permission bits are read for the owner, else the group, else
+    /// everyone else, never more than one class.
+    #[test]
+    fn mode_bits_are_read_for_exactly_one_class() {
+        // 0640 alice:admins.
+        let (alice, admins) = (1000, 50);
+        assert!(mode_grants(alice, admins, 0o640, alice, &[100], 0o4));
+        assert!(!mode_grants(alice, admins, 0o640, alice, &[100], 0o1));
+        assert!(mode_grants(alice, admins, 0o640, 2000, &[admins], 0o4));
+        assert!(!mode_grants(alice, admins, 0o640, 2000, &[admins], 0o2));
+        assert!(!mode_grants(alice, admins, 0o640, 2000, &[100], 0o4));
+        // The owner class is used even when it grants less than "other".
+        assert!(!mode_grants(alice, admins, 0o047, alice, &[admins], 0o4));
+        assert!(mode_grants(alice, admins, 0o604, 2000, &[100], 0o4));
+        assert!(mode_grants(alice, admins, 0o662, 2000, &[100], 0o2));
+    }
+
+    /// `agent-session-user` naming the account the daemon itself runs as is
+    /// refused with the defined error, whatever the secrets: an agent as that
+    /// account could read the daemon's identity by absolute path.
+    #[test]
+    fn the_daemons_own_account_is_never_a_session_account() {
+        let account = this_account();
+        let err =
+            refuse_daemon_equivalent_account(&account, SessionIdentitySource::Configured, &[])
+                .expect_err("the daemon's own account is refused");
+        assert!(
+            matches!(
+                &err,
+                SessionIdentityError::DaemonEquivalentIdentityRefused { user, source, reason }
+                    if user == &account
+                        && *source == SessionIdentitySource::Configured
+                        && reason.contains("the account this executor daemon runs as")
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("§2.3.3"), "{err}");
+        assert!(!err.to_string().contains("  "), "a run of spaces in: {err}");
+        // An account the system does not know is left to the caller, which
+        // fails closed on it already.
+        refuse_daemon_equivalent_account(
+            "ah-e1-no-such-account-7f3a",
+            SessionIdentitySource::Configured,
+            &[],
+        )
+        .expect("an unknown account is not this check's to refuse");
+    }
+
+    /// An ordinary account that can read one of the daemon's secrets (a
+    /// world-readable identity key in a searchable directory) is refused; the
+    /// same account is accepted once the key is `0600` again.
+    #[cfg(unix)]
+    #[test]
+    fn an_account_that_can_read_the_daemons_secrets_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(other) = ["nobody", "daemon", "bin"].into_iter().find(|name| {
+            nix::unistd::User::from_name(name)
+                .ok()
+                .flatten()
+                .is_some_and(|user| user.uid != nix::unistd::geteuid() && !user.uid.is_root())
+        }) else {
+            panic!("no unprivileged second account (nobody/daemon/bin) on this host");
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod dir");
+        let key = dir.path().join("identity.key");
+        std::fs::write(&key, b"e1-svid-private-key").expect("key");
+        let secrets = [DaemonSecret {
+            path: key.clone(),
+            access: DaemonSecretAccess::Read,
+        }];
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let err =
+            refuse_daemon_equivalent_account(other, SessionIdentitySource::Configured, &secrets)
+                .expect_err("an account that can read the key is refused");
+        assert!(err.to_string().contains("can read"), "{err}");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        refuse_daemon_equivalent_account(other, SessionIdentitySource::Configured, &secrets)
+            .expect("an account that cannot read the key is accepted");
+        // Readable bits on the file do not help an account that cannot search
+        // the directory on the way.
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod dir");
+        refuse_daemon_equivalent_account(other, SessionIdentitySource::Configured, &secrets)
+            .expect("an account that cannot reach the key is accepted");
     }
 }

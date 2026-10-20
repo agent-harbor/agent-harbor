@@ -130,7 +130,11 @@ pub async fn dispatch_fenced_with_redeemer(
     // The journal key is the RPC's `operation_id` (== the gateway's
     // `command_id`). Idempotent verbs keep their original behaviour (the journal
     // gate is not on their path). The gate runs AFTER the epoch fence passes.
-    if matches!(fenced.request, PullRpcRequest::ExecuteAgent { .. }) {
+    // A hosted workspace write, snapshot or fork is not idempotent either
+    // (`PullRpcRequest::is_idempotent`): a redelivered append would append
+    // twice, and a redelivered compare-and-set would fail against its own
+    // first write.
+    if !fenced.request.is_idempotent() {
         return dispatch_non_idempotent_journaled(
             services,
             fence.pool(),
@@ -598,6 +602,26 @@ pub trait LocalServices: Send + Sync {
              resume an ExecuteAgent across a reconnect)",
         ))
     }
+
+    /// A hosted workspace operation on the workspace of `session_id`, which is
+    /// at `root` on this executor
+    /// ([`ah_executor_control_proto::PullRpcRequest::Workspace`]). Production
+    /// serves it with [`crate::server::executor_workspace`], which confines
+    /// every path below `root`. The default refuses with `not_implemented`, so
+    /// an executor that cannot serve hosted workspaces answers a defined error
+    /// and the server never falls back to its own disk.
+    async fn workspace(
+        &self,
+        session_id: &str,
+        root: &str,
+        op: ah_executor_control_proto::WorkspaceOp,
+    ) -> Result<ah_executor_control_proto::WorkspaceResult, PullRpcError> {
+        let _ = (session_id, root);
+        Err(PullRpcError::not_implemented(format!(
+            "workspace {} not implemented in this LocalServices",
+            op.name()
+        )))
+    }
 }
 
 /// LR3: borrowed view of the [`PullRpcRequest::ExecuteAgent`] payload
@@ -953,6 +977,14 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
                 Err(e) => PullRpcResponse::Error(e),
             }
         }
+        PullRpcRequest::Workspace {
+            session_id,
+            root,
+            op,
+        } => match services.workspace(&session_id, &root, op).await {
+            Ok(result) => PullRpcResponse::Workspace { result },
+            Err(e) => PullRpcResponse::Error(e),
+        },
     }
 }
 

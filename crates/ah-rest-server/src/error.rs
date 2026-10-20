@@ -188,6 +188,22 @@ pub enum ServerError {
         /// Every diagnostic that refused it.
         diagnostics: Vec<ah_rest_api_contract::FieldDiagnostic>,
     },
+
+    /// The executor that holds a hosted session's workspace (or a hosted
+    /// task's `.ah/` state) is not connected, or did not answer
+    /// (`specs/Hosted-Tenant-Isolation.md` §"The server's own filesystem").
+    ///
+    /// Its own variant, rendered as `503 {"code": "executor_unavailable", …}`,
+    /// because a hosted server never falls back to its own disk: the caller
+    /// must be able to tell "retry when the executor is back" from every
+    /// other failure without parsing prose.
+    #[error("executor {executor_id} is unavailable: {detail}")]
+    ExecutorUnavailable {
+        /// The organization's executor that holds the workspace.
+        executor_id: String,
+        /// Why it cannot serve the request now.
+        detail: String,
+    },
 }
 
 /// The `422` body for [`ServerError::AdmissionRefused`].
@@ -199,6 +215,18 @@ pub struct AdmissionRefusedBody {
     pub detail: String,
     /// The field-level diagnostics.
     pub diagnostics: Vec<ah_rest_api_contract::FieldDiagnostic>,
+}
+
+/// The `503` body for [`ServerError::ExecutorUnavailable`]: the same `code`
+/// key as the `executor_unreachable` body of the executor-routed session routes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExecutorUnavailableBody {
+    /// Always `executor_unavailable`.
+    pub code: String,
+    /// The organization's executor that holds the workspace.
+    pub executor: String,
+    /// Why it cannot serve the request now.
+    pub detail: String,
 }
 
 /// The `409` body for [`ServerError::NoMatchingExecutor`].
@@ -461,6 +489,14 @@ impl ServerError {
                     errors: Default::default(),
                 }
             }
+            // The real body is rendered by `IntoResponse` below.
+            ServerError::ExecutorUnavailable { detail, .. } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/executor-unavailable".to_string(),
+                title: "Executor Unavailable".to_string(),
+                status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+                detail: detail.clone(),
+                errors: Default::default(),
+            },
             // The real body is rendered by `IntoResponse` below, which carries
             // the diagnostics as data.
             ServerError::AdmissionRefused { diagnostics } => ProblemDetails {
@@ -545,6 +581,21 @@ impl IntoResponse for ServerError {
                     error: "admission_refused".to_string(),
                     detail: crate::admission::describe(diagnostics),
                     diagnostics: diagnostics.clone(),
+                }),
+            )
+                .into_response();
+        }
+        if let ServerError::ExecutorUnavailable {
+            executor_id,
+            detail,
+        } = &self
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ExecutorUnavailableBody {
+                    code: "executor_unavailable".to_string(),
+                    executor: executor_id.clone(),
+                    detail: detail.clone(),
                 }),
             )
                 .into_response();
