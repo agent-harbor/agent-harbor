@@ -346,7 +346,10 @@ impl CommandTraceBridge {
                     | Request::CommandEnd(_)
                     | Request::FileWrite(_)
                     | Request::AllowlistInsert(_)
-                    | Request::AllowlistMatchConsume(_) => None,
+                    | Request::AllowlistMatchConsume(_)
+                    // The exec-time veto is answered by the server ahead of
+                    // this handler, from the session's removal policy.
+                    | Request::ExecCheck(_) => None,
                 }
             }
         };
@@ -421,7 +424,8 @@ impl UpstreamRelay {
             | Request::FileWrite(_) => {}
             Request::Handshake(_)
             | Request::AllowlistInsert(_)
-            | Request::AllowlistMatchConsume(_) => return,
+            | Request::AllowlistMatchConsume(_)
+            | Request::ExecCheck(_) => return,
         }
         if self.frames.try_send(ah_command_trace_proto::encode_ssz(request)).is_err()
             && !self.dropped.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -472,6 +476,9 @@ pub fn convert_request_to_session_event(request: &Request) -> Option<SessionEven
         // Allowlist ops are server-owned control messages (handled by the
         // CommandTraceServer's allowlist authority), not activity events.
         Request::AllowlistInsert(_) | Request::AllowlistMatchConsume(_) => None,
+        // The exec-time veto is a synchronous control message, not an
+        // activity event. @spec specs/Agent-Safety-Prompts.md
+        Request::ExecCheck(_) => None,
     }
 }
 

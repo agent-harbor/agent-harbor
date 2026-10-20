@@ -688,7 +688,8 @@ impl LiveAntiHaltingInput {
             },
             Request::Handshake(_)
             | Request::AllowlistInsert(_)
-            | Request::AllowlistMatchConsume(_) => {
+            | Request::AllowlistMatchConsume(_)
+            | Request::ExecCheck(_) => {
                 return;
             }
         };
