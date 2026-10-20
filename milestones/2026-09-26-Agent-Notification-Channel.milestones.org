@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3, M4, M5, M6, M7, M8, M9, and M10 are completed; M11 phase 1 is done: `[anti_halting.process_timeouts]` is honoured (validated, file → `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` → `ah agent record --process-timeouts-mode`), each live command's delivery is resolved per command (`ProcessTimeouts::resolve` against the capability record of the agent and version the command reports, and the agent's own background reports, `AgentBackgroundLaunches`) and recorded on its conclusion, and `monitor` delivery's backoff reminders are published as `process.timeout`, each replacing the standing entry (`AgentEventQueue::supersede`) and saying so to every reader — `supersession: replacement` on the stream, "replaces event N: the same condition still holds" in the hook's and proxy note's header — so a reminder never reads as a retraction. M11 phase 2 is done. Phase 2a: `ah-background-proc` attaches an `ah-proc-contain` `TreeContainment` to every taken-over command and terminates the whole tree — `setsid()` grandchildren included — on `cleanup_expired()`, `terminate_all()`, `remove()`/`kill_taken_over()` and `Drop`; it provides a `TerminalSession` (snapshot, send-keys) and renders the `[AH-ANTI-HALT]` block with synthetic exit 130; `[anti_halting.interactive_background]` is honoured; `LiveCommands::deliver_in_band` asks the manager first, drives a `CommandTakeover` transport, adopts the surviving tree and terminates it at session end. **Phase 2b is the transport, `crates/ah-command-relay`:** because a running process's descriptors cannot be moved from outside it and an exec'd process cannot change session, the takeover is prepared at spawn time — the command-trace shim rewrites every command the agent spawns (the live monitor's own selection, now shared as `ah_command_trace_proto::command_selection`) into `ah-command-relay --exec <program> -- <argv…>`, whose **keeper** runs the command in a session of its own on descriptors of its own (a PTY for a PTY, a pipe for a pipe, a socket pair for a socket, one object kept one object, a regular file becoming a pipe) and relays them to the agent's, so that at a takeover it can hand them to the recorder over `SCM_RIGHTS` while the **relay** — the agent's direct child — writes the block and exits normally with 130. Everything else is unchanged: exit codes and signal deaths are mirrored, signals forwarded, the inherited signal mask and ignored dispositions restored (captured in a global constructor, before the Rust runtime sets `SIGPIPE` to `SIG_IGN`, so `… | head` and every other pipeline behaves as it does without the relay), the harness kill paths (Codex's post-call group `SIGKILL`, opencode's `SIGTERM` on a non-zero exit, Goose's `SIGKILL` of the relay alone) still reach the command, a command the agent backgrounded or a Claude Code `Monitor`-tool command is never interposed on, ownership is reserved before the agent's call is released so nothing is ever detached and unowned, and any failure leaves the command relayed and degrades the conclusion to the queue. Cost ≈3–5 ms per command (Apple M4; release — what `ah` ships — and debug indistinguishable), with interposition on by default for the five verified harnesses. Verified end to end through the real recorder against stand-in harnesses replicating Claude Code's Bash tool, Codex's unified exec, Gemini CLI's child_process path and opencode's shell tool. Next on `m4`: M11 phase 3 (crash-recovery leases with `reap_orphaned_leases()` and the `ah agent pty-snapshot|send-keys|kill|list-background` CLI over a recorder control socket, whose commands then join the reminders' `follow_up`) → M12; M6 (next-turn TUI injection for Claude Code and, through installed turn-boundary hooks, Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; Codex steers; Amp recorded unqualified) is completed on Linux host `gpu-server-001`, which runs M13 next in parallel for full multi-platform coverage (M13 runs the engine's `LinuxBackend`, the M10 bridge and recorder tests on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
-  :last_updated: 2026-10-19
-  :current_milestone: M11
+  :next_steps: M1, M2, M3, M4, M5, M6, M7, M8, M9, and M10 are completed; M11 phase 1 is done: `[anti_halting.process_timeouts]` is honoured (validated, file → `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` → `ah agent record --process-timeouts-mode`), each live command's delivery is resolved per command (`ProcessTimeouts::resolve` against the capability record of the agent and version the command reports, and the agent's own background reports, `AgentBackgroundLaunches`) and recorded on its conclusion, and `monitor` delivery's backoff reminders are published as `process.timeout`, each replacing the standing entry (`AgentEventQueue::supersede`) and saying so to every reader — `supersession: replacement` on the stream, "replaces event N: the same condition still holds" in the hook's and proxy note's header — so a reminder never reads as a retraction. M11 phase 2 is done. Phase 2a: `ah-background-proc` attaches an `ah-proc-contain` `TreeContainment` to every taken-over command and terminates the whole tree — `setsid()` grandchildren included — on `cleanup_expired()`, `terminate_all()`, `remove()`/`kill_taken_over()` and `Drop`; it provides a `TerminalSession` (snapshot, send-keys) and renders the `[AH-ANTI-HALT]` block with synthetic exit 130; `[anti_halting.interactive_background]` is honoured; `LiveCommands::deliver_in_band` asks the manager first, drives a `CommandTakeover` transport, adopts the surviving tree and terminates it at session end. **Phase 2b is the transport, `crates/ah-command-relay`:** because a running process's descriptors cannot be moved from outside it and an exec'd process cannot change session, the takeover is prepared at spawn time — the command-trace shim rewrites every command the agent spawns (the live monitor's own selection, now shared as `ah_command_trace_proto::command_selection`) into `ah-command-relay --exec <program> -- <argv…>`, whose **keeper** runs the command in a session of its own on descriptors of its own (a PTY for a PTY, a pipe for a pipe, a socket pair for a socket, one object kept one object, a regular file becoming a pipe) and relays them to the agent's, so that at a takeover it can hand them to the recorder over `SCM_RIGHTS` while the **relay** — the agent's direct child — writes the block and exits normally with 130. Everything else is unchanged: exit codes and signal deaths are mirrored, signals forwarded, the inherited signal mask and ignored dispositions restored (captured in a global constructor, before the Rust runtime sets `SIGPIPE` to `SIG_IGN`, so `… | head` and every other pipeline behaves as it does without the relay), the harness kill paths (Codex's post-call group `SIGKILL`, opencode's `SIGTERM` on a non-zero exit, Goose's `SIGKILL` of the relay alone) still reach the command, a command the agent backgrounded or a Claude Code `Monitor`-tool command is never interposed on, ownership is reserved before the agent's call is released so nothing is ever detached and unowned, and any failure leaves the command relayed and degrades the conclusion to the queue. Cost ≈3–5 ms per command (Apple M4; release — what `ah` ships — and debug indistinguishable), with interposition on by default for the five verified harnesses. Verified end to end through the real recorder against stand-in harnesses replicating Claude Code's Bash tool, Codex's unified exec, Gemini CLI's child_process path and opencode's shell tool. **M11 phase 3 completes M11:** crash-recovery process leases (`~/.agent-harbor/run/leases/<session_id>.json`: the owning `(pid, start_time)`, the Linux `cgroup_paths` and every taken-over root and remembered member, written atomically from session start and released only once `terminate_all()` proves the trees dead) and `reap_orphaned_leases()`, run at `ah` startup (250 ms budget) and at session initialization (5 s), which for a lease whose owner is gone kills and removes its cgroups, terminates each identity-pinned seed's tree (frozen and remembered before anything is asked to exit, so the stopped `setsid()` grandchild a dead parent orphaned is still reached) and sweeps processes reparented to pid 1 whose **kernel** environment carries this session's `AH_SESSION_ID` (`KERN_PROCARGS2` on macOS, `/proc/<pid>/environ` on Linux, one named variable only) — never a recycled pid, never another session's or user's process, and never two `ah` processes on the same lease (`flock`); plus `ah agent pty-snapshot|send-keys|kill|list-background`, which reach the recorder that owns the process over a per-session control socket under `~/.agent-harbor/run/background/`, take the id the `[AH-ANTI-HALT]` block prints (the manager now adopts a taken-over tree under it) or a unique prefix of it, and are named by the block and by the `follow_up` of a taken-over command's reminders. Next on `m4`: M12 (`ah-loop-detector` / `ah-stall-detector` / `non_interactive` runtime wiring); M6 (next-turn TUI injection for Claude Code and, through installed turn-boundary hooks, Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; Codex steers; Amp recorded unqualified) is completed on Linux host `gpu-server-001`, which runs M13 next in parallel for full multi-platform coverage (M13 runs the engine's `LinuxBackend`, the M10 bridge and recorder tests on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
+  :last_updated: 2026-10-20
+  :current_milestone: M12
   :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling, and wiring the Anti-Halting Monitor, proxy first-response `ah agent monitor` bootstrap, `[anti_halting.process_timeouts]`, and crash-resilient process reaping across macOS and Linux.
   :END:
 
@@ -2549,7 +2549,7 @@
 
 ** M11: Wire `[anti_halting.process_timeouts]` delivery (`monitor` exponential backoff vs `auto_background`) and `ah-background-proc` CLI
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M10
    :complexity: large
    :END:
@@ -2561,14 +2561,16 @@
     expose the background-process interaction subcommands in `ah-cli`.
 
 *** Deliverables
-    M11 lands in three phases: phase 1 (configuration, per-command mode
-    resolution, `monitor` delivery with backoff reminders — done), phase 2 (the
+    M11 landed in three phases: phase 1 (configuration, per-command mode
+    resolution, `monitor` delivery with backoff reminders), phase 2 (the
     `auto_background` takeover — 2a: `ah-proc-contain` handles with
     auto-termination and session-end teardown, the terminal, the
-    `[AH-ANTI-HALT]` block and the monitor's takeover seam, done; 2b: the
+    `[AH-ANTI-HALT]` block and the monitor's takeover seam; 2b: the
     transport that detaches a hung command from the agent's tool call,
-    `crates/ah-command-relay`, done), phase 3 (crash-recovery leases and the
-    `ah agent` background-process CLI) — which is all that keeps M11 open.
+    `crates/ah-command-relay`), and phase 3 (crash-recovery leases with
+    `reap_orphaned_leases()`, and the `ah agent
+    pty-snapshot|send-keys|kill|list-background` CLI over the recorder's
+    control socket).
 
     - [X] `[anti_halting.process_timeouts]` configuration (`mode = "auto" | "monitor" | "auto_background"`,
       `initial_timeout`, `backoff_multiplier`, `max_notification_interval`)
@@ -2753,18 +2755,89 @@
       not honoured" notice for it is gone (`[anti_halting.process_grouping]`'s
       Linux cgroup/pidfd and Windows Job-Object keys remain Agent Notification
       Channel M13)
-    - [ ] Persist crash-recovery process leases (`~/.agent-harbor/run/leases/<session_id>.json`
+    - [X] Persist crash-recovery process leases (`~/.agent-harbor/run/leases/<session_id>.json`
       storing the owning Agent Harbor `(pid, start_time)`, Linux `cgroup_paths`,
       and `tracked_members: Vec<(pid, start_time)>`) combined with OS-level
       `AH_SESSION_ID` environment inspection (`KERN_PROCARGS2` on macOS,
       `/proc/<pid>/environ` on Linux) so a restarted Agent Harbor recognizes and
       reaps orphaned taken-over processes (`reap_orphaned_leases()`) even if the
-      previous Agent Harbor instance crashed with `SIGKILL`
-    - [ ] Expose `ah agent pty-snapshot <id>`, `ah agent send-keys <id>`,
+      previous Agent Harbor instance crashed with `SIGKILL` — phase 3,
+      `crates/ah-background-proc/src/lease.rs`. A `LeaseJournal` is opened when
+      the live monitor starts (so a recorder killed between its first command
+      and its first takeover still leaves a session to look for), written
+      atomically (temporary file, then `rename`) with every taken-over root and
+      every member the containment sees, refreshed on the monitor's sampling
+      tick (`refresh_lease_members`, the same watchdog that expires a tree) and
+      released **only** once `terminate_all()` has proven the trees dead. Every
+      process of a session carries `AH_SESSION_ID` — the recorder now exports it
+      whatever launched the recording, not only for a REST-owned session — and
+      the one named variable is read back out of a process's **kernel**
+      environment by `ah_proc_inspect::process_env_var` (`KERN_PROCARGS2` on
+      macOS, extended from M10's argv reader: the environment starts after
+      exactly `argc` strings, counted — the same arithmetic whose NUL-counting
+      shortcut was M10's real bug — and only the asked-for variable is ever
+      returned or logged; `/proc/<pid>/environ` on Linux).
+      `reap_orphaned_leases()` runs at `ah` startup (bounded to 250 ms; the
+      ordinary case is one read of an empty directory), at session
+      initialization (5 s) and therefore at daemon startup, which is an `ah`
+      invocation. For a lease whose owner `(pid, start_time)` names no live
+      process it runs the spec's three recoveries: the Linux cgroup backstop
+      (`cgroup.kill`, then removing the directories — implemented, Linux
+      verification is M13's), the identity-pinned tree walk seeded with
+      `tracked_members` (frozen and remembered **before** anything is asked to
+      exit, because a parent that dies first orphans its children out of every
+      PPID walk; the remembered set, re-checked by identity before each signal,
+      is what still reaches the stopped `setsid()` grandchild that ignores
+      `SIGTERM`), and the environment tag sweep over processes reparented to
+      pid 1. It never signals a recycled pid (every target is `(pid,
+      start_time)`), never another session's or another user's process (the tag
+      is compared exactly, and another user's environment reads as an error
+      rather than as data), and never fights a second `ah` (each lease is reaped
+      under a non-blocking exclusive `flock`, and one already held is left to
+      its holder). A lease whose tree cannot be proven dead is kept for the next
+      sweep; `AH_PROCESS_COOKIE` is deliberately not implemented, and the spec
+      now says why
+    - [X] Expose `ah agent pty-snapshot <id>`, `ah agent send-keys <id>`,
       `ah agent kill <id>`, and `ah agent list-background` in
-      `crates/ah-cli/src/agent/`
+      `crates/ah-cli/src/agent/` — phase 3,
+      `crates/ah-cli/src/agent/background.rs`. They run in an `ah` process of
+      their own, so each is a one-shot request to the **recorder's** control
+      endpoint (`ah_background_proc::control`, a socket at
+      `~/.agent-harbor/run/background/<session_id>.sock` in a `0700` directory,
+      bound by the live monitor for as long as it runs and removed with it; the
+      request carries only a protocol version and one operation, with
+      `deny_unknown_fields` refusing any key that would name a session, a pid, a
+      database or a path, the server checking its peer's uid and the client
+      refusing a socket whose directory is not a private one of its own). The
+      session resolves itself from `--session`, else `AH_SESSION_ID`, else the
+      one recorder on the host that holds the id. **The id the block prints is
+      the id the commands take**, which is the reconciliation phase 2a's
+      reviewer asked for: the manager adopts a taken-over tree under the live
+      monitor's `cmd-<uuid>` (`adopt_prepared_as`/`take_over_as`) and resolves
+      it, its registry UUID, or any unique prefix of either, refusing an
+      ambiguous prefix rather than acting on the wrong process. The four
+      commands are documented in `specs/CLI/server.md` (and pinned there by
+      `cli_doc_flag_parity`), named in the `[AH-ANTI-HALT]` block —
+      `list-background` added, so an agent whose context lost the block finds
+      its process again — and in the `follow_up` of a taken-over command's
+      reminders (`stall_follow_up` / `reminder_follow_up`, which name them only
+      for a stall whose conclusion was delivered in band: a takeover that
+      degraded to the queue corrects the recorded delivery, so a reminder never
+      advertises commands for a process nothing owns)
 
 *** Verification
+    - test_name: test_crash_recovery_reaps_orphaned_taken_over_processes
+      description: Crash recovery end to end, in the scene a `SIGKILL`ed recorder leaves: a lease whose owner `(pid, start_time)` names no live process, a taken-over `perl` tree still running (its leaf a `setsid()` session leader that ignores `SIGTERM`), and a descendant that double-forked out of that tree and is now a child of pid 1, reachable only through the `AH_SESSION_ID` in its **kernel** environment. `reap_orphaned_leases_in` ends both — the tree through the lease's identity seeds, the orphan through the OS-level environment sweep — removes the lease, and touches neither of the two processes that are not the crashed session's: a live process whose pid a tracked member records with a **different** start time (the recycled pid every identity check exists to prevent) and an orphan tagged with another session's id (another workspace's, or another user's). Beside it, `test_concurrent_sweeps_reap_a_lease_once` (four threads sweeping one orphaned lease at a barrier: exactly one reaps it, none reports the lease another removed as unreadable, the tree is dead), `test_a_live_owners_lease_and_processes_are_left_alone` (a lease owned by this very process: read, left on disk, nothing signalled), `test_the_lease_records_a_taken_over_tree_until_it_is_proven_dead` (the journal: a lease from session start, the root and every member the containment sees as seeds, released only once `terminate_all` proves the tree dead), `test_the_block_s_command_id_resolves_in_the_manager` (the id reconciliation, including the refused ambiguous prefix), `the_sweep_stops_at_its_budget`, `an_identified_tree_is_terminated_and_a_recycled_pid_is_not`, and the `KERN_PROCARGS2` / `/proc/<pid>/environ` readers' own tests (`the_environment_begins_after_exactly_argc_strings`, which pins the arithmetic M10's argv bug came from, and a live child read back through the kernel)
+      status: passing
+      falsifying_mutation: Dropping the OS environment tag sweep (an early `return` in `reap_by_session_tag`): "the reparented process tagged with the crashed session must be reaped (pid 45844, stat=Some(\"S\"))"; separately, re-resolving each seed from its pid and losing the identity pin (`let root = ProcessIdentity::of(root.pid).unwrap_or(root)` in `terminate_identified_tree`): "a live process whose pid a dead member recorded, with a different start time, must survive (pid 52959, stat=Some(\"Z\"))"; separately, matching any session's tag (`Ok(Some(_value)) => true`): "another session's tagged orphan must survive (pid 6535)"; separately, not locking a lease while it is reaped (`flock` skipped): "exactly one concurrent sweep reaps the lease", left 4 right 1; separately, not checking whether the owner is alive (both `lease.owner.is_alive()` guards): "a live owner's process keeps running (pid 59809, stat=Some(\"Z\"))"; separately, ignoring the sweep's budget: "a zero budget starts no work"; separately, recording nothing in the lease (`record_in_lease` a no-op): "the taken-over root is a seed of the next sweep: … tracked_members: []"; separately, accepting an ambiguous prefix (`matches.next().is_some()` disabled in `resolve`): "an ambiguous prefix is refused, never guessed at"
+      file: crates/ah-background-proc/src/manager.rs
+
+    - test_name: test_ah_agent_background_cli_commands_interact_with_backgrounded_process
+      description: The four `ah agent` background commands against a command a **real** recorder really took over — the same path as the phase-2b takeover tests (a real `ah agent record`, the real command-trace shim, a real `ah-command-relay`, a stand-in Claude Code Bash tool), then the real `ah` binary against the id the `[AH-ANTI-HALT]` block printed. The command prints a prompt and blocks on the standard input the tool gave it — the stand-in harness is asked for `stdinFromAgent`, which drops the `< /dev/null` the real Claude Code Bash tool always appends to what it `eval`s, so what `send-keys` proves here is the **path** (the control socket → the monitor task → the manager → the keeper's descriptor, which is harness-independent), not that a real `eval '<cmd>' < /dev/null` could be unblocked by typing; for a command spawned that way `send-keys` reaches the taken-over shell rather than the program under it — so it is still waiting when the commands arrive: `ah agent list-background` finds it from `AH_SESSION_ID` alone and shows **the block's id** (the reconciliation: the manager keys its registry by a UUID of its own); `ah agent pty-snapshot` shows the prompt it printed before the takeover, and a unique prefix of the id resolves it; `ah agent send-keys <id> "y" --enter` reaches its standard input and it answers; `ah agent kill` ends the tree and it leaves the listing. An id no session has and a session no recorder is recording are both refused with a non-zero exit, and the process is untouched by either. Beside it, `the_block_and_the_follow_up_name_commands_this_binary_accepts` runs every `ah agent …` the block and the reminders' `follow_up` name through the real binary, because an agent cannot read `--help` to discover that one of them is wrong
+      status: passing
+      falsifying_mutation: Adopting the tree under the registry's own UUID instead of the id the block printed (`adopt_prepared` in `detach_and_adopt`): "the id the block printed is the id list-background shows", the listing showing `e32bffc7-7f5a-45ad-ada2-a8bc1ad2ed0b`; separately, answering `send-keys` without writing anything (`self.send_keys(key, &keys)` replaced by `Ok(())` in `answer_control`): "the keys reached the command's standard input and it answered" (the answer file empty); separately, ignoring the session the caller named (`Target::locate`'s `--session`/`AH_SESSION_ID` branch disabled): "a session no recorder is recording is refused by name", which answered exit 0 with the other session's snapshot; separately, renaming a command in the block (`ah agent pty-snap`): "`ah agent pty-snap [] --help` must be accepted — the block or a follow-up names it: error: unrecognized subcommand"
+      file: crates/ah-cli/tests/background_proc_cli.rs
+
     - test_name: test_process_timeouts_mode_selects_monitor_vs_auto_background
       description: With process_timeouts.mode configured or resolved from the agent capability model, a non-terminating command either publishes Class 1 process-timeout events to `ah agent monitor` (`monitor` mode) or detaches into BackgroundProcessManager with synthetic exit code 130 and `[AH-ANTI-HALT]` tool output (`auto_background` mode). Written with phase 2b's transport: the **same** real command, blocked on its input and spawned under a real `ah-command-relay` the way every surveyed harness spawns one (its own session, pipes), is run twice. Under `monitor` exactly one class-1 `stall.concluded` reaches the session's queue, nothing is taken over, and the process the agent waits on is still waiting; under `auto_background` that process exits **normally** with 130 and the `[AH-ANTI-HALT]` block as its output, the command keeps running under the manager, nothing reaches the queue, and session end terminates it. Moved out of `crates/ah-command-trace-server/src/anti_halting/tests.rs`, where the milestone first placed it: the transport sits **above** that crate — `ah-agents` owns both the live monitor that drives it and the `RelayTakeover` that implements `CommandTakeover` — so the mode's two outcomes can only be driven where the monitor and a real relay are both reachable; `ah-command-trace-server`'s `test_process_timeouts_resolve_the_delivery_and_monitor_publishes` and `test_auto_background_block_and_containment_without_a_transport` keep covering the resolution and the block at that layer
       status: passing
@@ -3099,16 +3172,6 @@
       description: `[anti_halting.interactive_background]` loads with the spec's defaults (enabled, 5m, 10, alternatives shown) and its documented and dashed spellings, rides `to_monitor_config()` and becomes the manager's `ManagerConfig` (`enabled`, `default_timeout`, `max_processes`, `show_alternatives`); a bare-number timeout is refused
       status: passing
       file: crates/ah-command-trace-server/src/anti_halting/config.rs
-
-    - test_name: test_crash_recovery_reaps_orphaned_taken_over_processes
-      description: When the owning Agent Harbor process crashes (simulated dead owner `(pid, start_time)` in lease file) leaving behind a taken-over process tree and a reparented `setsid()` child tagged with `AH_SESSION_ID`, `reap_orphaned_leases()` on restart discovers and terminates both via `(pid, start_time)` lease seeds and OS-level environment/cgroup inspection without touching recycled PIDs
-      status: pending
-      file: crates/ah-background-proc/src/manager.rs
-
-    - test_name: test_ah_agent_background_cli_commands_interact_with_backgrounded_process
-      description: After a command is backgrounded, `ah agent list-background`, `ah agent pty-snapshot <id>`, `ah agent send-keys <id> "y" --enter`, and `ah agent kill <id>` inspect, unblock, and terminate the managed background process
-      status: pending
-      file: crates/ah-cli/tests/background_proc_cli.rs
 
 ** M12: Wire `ah-loop-detector`, `ah-stall-detector`, and `ah_recorder::non_interactive` into runtime execution
    :PROPERTIES:

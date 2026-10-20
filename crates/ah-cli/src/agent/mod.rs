@@ -5,6 +5,8 @@ pub mod access_point;
 pub mod account_resolution;
 pub mod agentharborfs_helpers;
 pub mod audit;
+#[cfg(unix)]
+pub mod background;
 pub mod branch;
 pub mod cloud_vm_session_launcher;
 pub mod command;

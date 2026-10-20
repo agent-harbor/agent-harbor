@@ -1563,56 +1563,38 @@ impl BackgroundProcessManager {
 
 #### CLI Commands for Background Process Interaction
 
-```
-ah agent pty-snapshot <COMMAND_ID>
+`ah agent pty-snapshot <COMMAND_ID>`, `ah agent send-keys <COMMAND_ID> [KEYS]`,
+`ah agent kill <COMMAND_ID>` and `ah agent list-background` are the commands the
+`[AH-ANTI-HALT]` block names, and the reference blocks for all four — every flag, every
+default and every exit status — live with the rest of the CLI in
+[`specs/CLI/server.md`](CLI/server.md#ah-agent-list-background), where
+`ah-cli`'s `cli_doc_flag_parity` test holds them to what the binary accepts.
 
-DESCRIPTION
-  Display the current PTY state of a backgrounded process. Shows what the
-  process would display if it were in the foreground.
+Three things about them are anti-halting's rather than the CLI's:
 
-OPTIONS
-  --json                       Output as JSON with cursor position and attributes
-  --rows <N>                   Number of rows to display (default: 24)
-  --cols <N>                   Number of columns (default: 80)
-```
+**They run in another process than the one that owns the command.** A taken-over command
+is owned by the **recorder** of its session, in memory: its containment handle, its
+terminal and its auto-termination deadline are fields of that process's
+`BackgroundProcessManager`. Each command is therefore a one-shot request to the
+recorder's control endpoint, a Unix socket at
+`~/.agent-harbor/run/background/<session_id>.sock` in a `0700` directory of the invoking
+user, bound by the recorder for as long as it records and removed with it. Everything the
+endpoint acts on is fixed when it is bound — the **session** is the one being recorded,
+and a request carries only a protocol version and one operation, with `deny_unknown_fields`
+refusing any key that would try to name a session, a pid, a database or a path. The
+endpoint checks its peer's effective uid and the client checks that the socket's directory
+is a private one of its own user, so neither will speak to the other across accounts.
 
-```
-ah agent send-keys <COMMAND_ID> [KEYS]
+**The id is the one the agent was given.** The block prints the live monitor's
+`COMMAND ID` (`cmd-<uuid>`), and that is what these commands take; the manager adopts a
+taken-over tree under it rather than under a registry UUID the agent has never seen. Any
+unique prefix is accepted, as for a session id; an ambiguous one is refused rather than
+guessed at, because keys or a kill sent to the wrong process are destructive.
 
-DESCRIPTION
-  Send keystrokes to a backgrounded process's PTY.
-
-OPTIONS
-  --enter                      Append Enter key after KEYS
-  --ctrl-c                     Send Ctrl+C (SIGINT)
-  --ctrl-d                     Send Ctrl+D (EOF)
-  --ctrl-z                     Send Ctrl+Z (SIGTSTP)
-  --escape                     Send Escape key
-  --tab                        Send Tab key
-
-EXAMPLES
-  ah agent send-keys cmd-456 "y"          # Send 'y'
-  ah agent send-keys cmd-456 "y" --enter  # Send 'y' followed by Enter
-  ah agent send-keys cmd-456 --ctrl-c     # Send Ctrl+C to interrupt
-  ah agent send-keys cmd-456 --enter      # Just send Enter
-```
-
-```
-ah agent kill <COMMAND_ID>
-
-DESCRIPTION
-  Terminate a backgrounded process immediately.
-```
-
-```
-ah agent list-background
-
-DESCRIPTION
-  List all currently backgrounded processes.
-
-OPTIONS
-  --json                       Output as JSON
-```
+**The session resolves itself.** `--session` when given; otherwise `AH_SESSION_ID`, which
+the recorder exports into every process it launches, so inside a session these work with
+no flag; otherwise, for a command that names a process, whichever recorder on this host
+holds that id — refused when more than one does.
 
 #### Configuration
 
@@ -3481,12 +3463,13 @@ A backgrounded process:
      - `cgroup_paths: Vec<PathBuf>` — Linux cgroup v2 directories created for the session/processes
      - `tracked_members: Vec<ProcessIdentity>` — `(pid, start_time)` of every taken-over root and remembered descendant member
        The lease file is deleted only after `BackgroundProcessManager::terminate_all()` confirms the tree is dead.
-   - **OS-level process association (`AH_SESSION_ID` / `AH_PROCESS_COOKIE`)**: Every process spawned in an Agent Harbor session inherits `AH_SESSION_ID=<session_id>` (and, for taken-over or supervised commands, `AH_PROCESS_COOKIE=<uuid>`) in its kernel environment block. Even if a descendant on macOS or Linux (`ProcessGroupOnly`) double-forks between snapshots and is reparented to PID 1 (`launchd` / `init`), its initial kernel environment remains inspectable by same-UID processes via `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` on macOS and `/proc/<pid>/environ` on Linux.
+   - **OS-level process association (`AH_SESSION_ID`)**: Every process spawned in an Agent Harbor session inherits `AH_SESSION_ID=<session_id>` in its kernel environment block — the recorder exports it into everything it launches, whatever launched the recording. Even if a descendant on macOS or Linux (`ProcessGroupOnly`) double-forks between snapshots and is reparented to PID 1 (`launchd` / `init`), its **initial** kernel environment remains inspectable by same-UID processes via `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` on macOS and `/proc/<pid>/environ` on Linux, and a process cannot shed the tag by editing its own copy of it. Only the one named variable is ever read back (`ah_proc_inspect::process_env_var`) and none of the block is logged: a process's environment routinely carries credentials. An earlier draft of this item also gave taken-over commands a per-command `AH_PROCESS_COOKIE`; it is deliberately **not** implemented, because nothing in the sweep below needs it — the session tag is what finds a process that left its tree, and the lease's identity seeds are what name the trees themselves, so a per-command cookie would be a second secret in every command's environment buying nothing.
    - **Restart / periodic recovery sweep (`reap_orphaned_leases`)**: On daemon startup, `ah` CLI invocation, or new session initialization, Agent Harbor scans `~/.agent-harbor/run/leases/*.json`. For any lease whose `owner: (pid, start_time)` is no longer alive:
      1. **Linux cgroup reap**: Freeze/kill any surviving processes in `cgroup_paths` (`cgroup.kill`) and remove the cgroup directories.
-     2. **Identity-pinned `(pid, start_time)` tree walk**: Seed `ProcessTable::descendants_of_all` / `walk::Guard` with `tracked_members`. Every surviving seed whose `(pid, start_time)` still matches (preventing PID-reuse mis-targeting) — plus any new children it spawned after the crash — is terminated via the two-pass `SIGSTOP` $\to$ `SIGTERM` $\to$ `SIGKILL` sequence.
-     3. **OS environment tag sweep**: Scan same-UID processes reparented to PID 1 (`launchd` / `init`) whose kernel environment (`KERN_PROCARGS2` / `/proc/<pid>/environ`) matches `AH_SESSION_ID=<session_id>`, and terminate them and their PPID descendants via the identity-checked walker.
-     4. Remove `<session_id>.json` once termination is verified.
+     2. **Identity-pinned `(pid, start_time)` tree walk**: Seed `ProcessTable::descendants_of_all` / `walk::Guard` with `tracked_members`. Every surviving seed whose `(pid, start_time)` still matches (preventing PID-reuse mis-targeting) — plus any new children it spawned after the crash — is terminated via the two-pass `SIGSTOP` $\to$ `SIGTERM` $\to$ `SIGKILL` sequence. The whole tree is **frozen and remembered before anything is asked to exit**: a parent that dies first orphans its children, after which no PPID walk can attribute them to the tree, and the remembered set — each member re-checked by identity before every signal — is what still reaches the stopped `setsid()` grandchild that ignores `SIGTERM`.
+     3. **OS environment tag sweep**: Scan same-UID processes reparented to PID 1 (`launchd` / `init`) whose kernel environment (`KERN_PROCARGS2` / `/proc/<pid>/environ`) matches `AH_SESSION_ID=<session_id>`, and terminate them and their PPID descendants via the identity-checked walker. Another user's process answers the environment read with a permission error rather than data, so it reads as "no tag" and is never a match.
+     4. Remove `<session_id>.json` once termination is verified. A tree that could not be proven dead keeps its lease, so the next sweep finishes the job; a lease deleted early would lose the tree for ever.
+   - **Concurrency and cost**: Several `ah` processes may sweep at once, so each lease is reaped while its `<session_id>.lock` is held under a non-blocking exclusive `flock`; a sweep that finds the lock held leaves that lease to whoever holds it rather than signalling the same tree twice or waiting. The sweep also takes a time budget and stops starting work once it is spent, because it runs on paths a user is waiting on: 250 ms at `ah` startup, 5 s at session initialization. The ordinary case — nothing has crashed — is one read of an empty directory.
 
 4. **Timeout enforcement**: Auto-termination timers (`cleanup_expired`) use wall-clock deadlines with a watchdog task and invoke the `ah-proc-contain` termination sequence (not merely removing the entry from the in-memory map).
 
