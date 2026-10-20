@@ -100,6 +100,44 @@
      does not give, =ah-native-root='s 40 integration tests that run in no CI job, and
      =test-agents-branch-ci-contract= being unrunnable on macOS.
 
+* 2026-10-20: the darwin library-unit shard, measured for the first time
+
+  =Rust tests | aarch64-darwin= had never been measured in this campaign -- every attempt
+  either never left the queue or died before the shard. Run locally on m3 in the dev shell
+  (=just test-rust-unit-shard 1 1 --retries 0=, the same recipe and filters CI uses):
+
+  : Summary [1048.281s] 17062 tests run: 17043 passed (3 slow), 4 failed, 15 timed out, 64 skipped
+
+  *Two of the four are fixed here, each verified:*
+
+  | test                                             | cause                                                      | state                 |
+  |--------------------------------------------------+------------------------------------------------------------+-----------------------|
+  | =scan_profiles_dir_reports_every_invalid_directory= | APFS/HFS+ answer EILSEQ for a non-UTF-8 filename, so the =cfg(unix)= case cannot be CONSTRUCTED on macOS | Linux-gated, 1 passed |
+  | =a_live_process_s_own_variable_is_read_from_the_kernel= | macOS withholds another process's environment; the test read a child's although its doc said "its own" | reads this process, 48/48 pass |
+
+  *Two are measured and NOT fixed, deliberately labelled rather than guessed at:*
+
+  - =ah-cli use_cmd::desktop::rustdesk_provider::...::the_launched_host_is_told_about_the_sessions_display_or_about_no_display=
+    fails with "host env missing the session's display". The tempting reading -- another
+    Linux-premise test -- is *ruled out*: =rustdesk_env= is not platform-gated and pushes
+    =DISPLAY= and =XDG_SESSION_TYPE=x11= whenever a session display is set, so the provider
+    intends to set them on macOS too and the launched host did not receive them. That needs
+    real work on the spawn path (=detach=, the marker the fixture writes), not a gate.
+  - =ah-agents agy_session::live_source::tests::presence_lock_is_live_only_while_another_holder_has_it=
+    panics "the probes ran" (=live_source.rs:401=). Not characterised.
+
+  *The 15 timeouts are almost certainly this host, not CI, and that is a hypothesis not a
+  finding.* All 15 are in two families that shell out -- =ah-core::devshell::*= plus
+  =ah-cli::task::test_devshell_validation_with_flake=, and the codex/adapter and
+  =passthrough_*= / =test_rigid_dry_run_*= tests -- and every one stopped at exactly 60.0s on
+  a machine where =nix develop= had just taken forty minutes. Entirely consistent with local
+  nix contention; not demonstrated. CI's darwin leg is the arbiter.
+
+  A caution for whoever reads the next shard log: a filtered re-run of one suite printed
+  nothing and read like "no failures". It was not -- the absence of a =Summary= line means
+  the suite never ran. Same family as the pipeline whose =$?= captured =tail= instead of
+  =just=. Capture the whole log.
+
 * Why this exists
 
   The =Rust tests= legs fail on a layer of tests in crates the plugin-host campaign does not
