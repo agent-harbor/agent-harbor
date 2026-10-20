@@ -839,9 +839,12 @@ mod tests {
             if let Some(account) = session.account_email() {
                 *accounts.entry((account.to_string(), session.provider.clone())).or_default() += 1;
             }
-            *profiles
-                .entry((session.profile_name.clone(), session.provider.clone()))
-                .or_default() += 1;
+            // Coding sessions have no browser profile.
+            if session.session_kind() == SessionKind::Chat {
+                *profiles
+                    .entry((session.profile_name.clone(), session.provider.clone()))
+                    .or_default() += 1;
+            }
             if let Some(model) = &session.summary.model {
                 *models.entry(model.clone()).or_default() += 1;
             }
@@ -867,6 +870,11 @@ mod tests {
         assert_eq!(got_providers.get("claude"), Some(&2));
         assert_eq!(facets.providers[0].value, "claude", "ordered by count");
         assert_eq!(got_models.len(), 5);
+        assert!(
+            facets.profiles.iter().all(|p| p.provider != "claude-code"),
+            "coding sessions offer no profile: {:?}",
+            facets.profiles
+        );
 
         // The serialized response names no title, snippet, turn or citation
         // text of any fixture.
@@ -1027,10 +1035,14 @@ mod tests {
             let response = err.into_response();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "`{query}`");
             let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await.expect("body");
-            let body = String::from_utf8_lossy(&body);
+            // A problem-details document whose `detail` names the parameter.
+            let body: serde_json::Value = serde_json::from_slice(&body)
+                .unwrap_or_else(|err| panic!("`{query}`: body is not JSON: {err}"));
+            assert_eq!(body["status"], 400, "`{query}`: body {body}");
+            let detail = body["detail"].as_str().unwrap_or_default();
             assert!(
-                body.contains(&format!("parameter `{name}`")),
-                "`{query}`: body {body}"
+                detail.contains(&format!("parameter `{name}`")),
+                "`{query}`: detail {detail:?} must name `{name}`"
             );
         }
 

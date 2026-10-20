@@ -536,7 +536,8 @@ impl EncryptedChatHistoryStore {
     /// Distinct providers, accounts, profiles and models with session counts.
     ///
     /// Providers, accounts and profiles are `GROUP BY` queries over the
-    /// routing columns. Models need every summary decrypted (only the
+    /// routing columns; accounts skip rows without one, and profiles count
+    /// chat sessions only. Models need every summary decrypted (only the
     /// summary blob, never the payload), so they come from `cache` while the
     /// store is unchanged.
     pub async fn facets(
@@ -564,10 +565,13 @@ impl EncryptedChatHistoryStore {
                  GROUP BY account_email, provider",
             )
             .await?;
+        // Only chat sessions have a browser profile: coding sessions carry
+        // the synthetic `profile_name = 'coding'` (`index_coding_session`),
+        // which completion must not offer as a profile.
         let profiles = self
             .scoped_facet(
                 "SELECT profile_name AS value, provider, COUNT(*) AS n FROM chat_sessions \
-                 GROUP BY profile_name, provider",
+                 WHERE session_kind = 'chat' GROUP BY profile_name, provider",
             )
             .await?;
 

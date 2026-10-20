@@ -3,10 +3,10 @@
 * Document
 :PROPERTIES:
 :status: in_progress
-:last_updated: 2026-10-18
+:last_updated: 2026-10-20
 :current_milestone: HSF2
-:executive_summary: Replace the history sidebar's All/Coding/Chat toggle with a key:value filter language typed into the search box (with key and value completion), an advanced-search panel editing the same query text, tag clicks that add filters, and a facets endpoint that feeds completion without returning content. HSF1 parser done; it narrows the spec (negation only on provider, one date per bound, no commas in values), recorded in the spec.
-:next_steps: Execute HSF2 (REST filters and facets), mapping parameters as historyQueryToRestParams in webui/shared/src/lib/history-query.ts emits them (after/before as RFC 3339 UTC, origin=agent_ask for ask); then HSF3 (search box, panel, toggle removal).
+:executive_summary: Replace the history sidebar's All/Coding/Chat toggle with a key:value filter language typed into the search box (with key and value completion), an advanced-search panel editing the same query text, tag clicks that add filters, and a facets endpoint that feeds completion without returning content. HSF1 parser done; HSF2 REST filters and facets implemented, its verification tests passing 2026-10-20. HSF1 narrows the spec (negation only on provider, one date per bound, no commas in values), recorded in the spec.
+:next_steps: Close HSF2: run `just test-rust-package ah-rest-server` and `just test-rust-package ah-local-db` once this worktree's ah-fs-snapshots daemon is running (on 2026-10-20 it could not start without operator sudo, so the full ah-rest-server suite has not run: only its library tests outside the snapshot, branch, AgentHarborFS, VM, Postgres, executor and sessions-handler modules ran, 778 passed, plus 20 tests of six integration binaries; ah-local-db ran without Postgres, 506 passed and its 56 Postgres-only tests refused a vacuous pass), then mark HSF2 completed. Then HSF3 (search box, panel, toggle removal).
 :END:
 
 * Introduction
@@ -82,31 +82,32 @@ the operator's step, not part of this campaign.
 - [x] Invalid parameter values return 400 with the parameter named.
 - [x] Update =specs/Encrypted-Chat-History-Database.md= §7.1 to document the parameters and the endpoint.
 
-Decisions, recorded in the spec (§7.1 and the server notes under "Filter language and advanced search in the history sidebar"): =kind=chat= without =origin= still lists human chats only (backward compatibility), so the query =kind:chat= hides agent consultations unless =origin:= is given; =origin= now applies to coding sessions too (they are =human=); case-insensitive matching folds ASCII only, and =model= prefixes are case-insensitive; =has:attachments= means an =*Attachment: …*= line or a =file= citation; unknown enumerated values return 400 where an unknown =kind= used to mean =all=. No OpenAPI document or generated client enumerates the chat-history endpoints, so none needed updating.
+Decisions, recorded in the spec (§7.1 and the server notes under "Filter language and advanced search in the history sidebar"): =kind=chat= without =origin= still lists human chats only (backward compatibility), so the query =kind:chat= hides agent consultations unless =origin:= is given; =origin= now applies to coding sessions too (they are =human=); case-insensitive matching folds ASCII only, and =model= prefixes are case-insensitive; =has:attachments= means an =*Attachment: …*= line or a =file= citation; the profile facet counts chat sessions only (coding sessions carry the synthetic profile =coding=); unknown enumerated values return 400 where an unknown =kind= used to mean =all=. No OpenAPI document or generated client enumerates the chat-history endpoints, so none needed updating.
 
 *** Verification
 
 - test_name: chat_history_sessions_structured_filters
   file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: Against a real store with invented fixtures, each parameter alone and in combination returns exactly the expected sessions, including =not_provider= and comma alternatives.
-  status: passing 2026-10-18
+  status: passing 2026-10-20
 - test_name: chat_history_post_decryption_filters_only_touch_survivors
   file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: =model= and =has= are applied after the SQL filters; a counting decryptor shows rows excluded by SQL are never decrypted.
-  status: passing 2026-10-18
-  falsifying_mutation: Applying =model= before the SQL predicates decrypts every row and fails the count. Checked 2026-10-18: a pre-pass in =list_sessions_structured_with= that decrypts every row and applies =model= first (results unchanged) fails this test on the decrypted-set assertion (all 6 sessions instead of the 2 claude rows) and only this test.
+  status: passing 2026-10-20
+  falsifying_mutation: Applying =model= before the SQL predicates decrypts every row and fails the count. Checked 2026-10-18 and again 2026-10-20: a pre-pass in =list_sessions_structured_with= that decrypts every row and applies =model= first (results unchanged) fails this test on the decrypted-set assertion (all 6 sessions instead of the 2 claude rows) and only this test.
 - test_name: chat_history_facets_have_no_content
   file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: Facet counts match the store, and the serialized response contains no title, snippet or turn text of any fixture.
-  status: passing 2026-10-18
+  status: passing 2026-10-20
+  falsifying_mutation: Counting coding sessions in the profile facet offers the synthetic profile =coding=. Checked 2026-10-20: dropping =WHERE session_kind = 'chat'= from the profile query fails this test on the profile counts (an extra =("coding", "claude-code")=) and only this test.
 - test_name: chat_history_facets_cache_invalidated_on_write
   file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: A new session with a new model appears in the facets after it is written.
-  status: passing 2026-10-18
+  status: passing 2026-10-20
 - test_name: chat_history_sessions_rejects_invalid_values_naming_parameter
   file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: Invalid values of every parameter return 400 whose problem-details body names the parameter; empty parameters do not filter.
-  status: passing 2026-10-18
+  status: passing 2026-10-20
 
 ** HSF3: Search box completion, advanced-search panel, and toggle removal
 :PROPERTIES:
