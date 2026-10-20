@@ -806,6 +806,25 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
   drain endpoint"), and the monitor records its presence and its deliveries
   through it. Without one it records in the database directly. A presence
   failure costs a log line, never the stream.
+- Inside a sandbox the daemon database is hidden
+  ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) § "The sandbox
+  removes every other path"), so a monitor there reads a queue only through the
+  monitor endpoint its launch binds, and that endpoint serves only the launch's
+  own session. A monitor following **another** session from inside a sandbox —
+  `ah agent monitor --session <child>` from a sandboxed supervisor — is
+  therefore **refused**. The error names the hidden database and says where the
+  child's progress does arrive: a session an agent launched publishes
+  `session.finished`, `session.slow` and `issue.confirmed` to the agent's
+  **own** queue (§ "Whose queue a producer publishes to"), which the agent's
+  own monitor streams. Nothing serves another session's queue into a sandbox.
+  Such a route would have to be a daemon route authorized by the session's
+  capability token ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md)
+  § "Daemon authentication"), and there is none. A session's own monitor whose
+  launch handed it no endpoint, or one nothing serves, is refused the same way,
+  naming what it lacks. Neither fails on SQLite's I/O error from the hidden
+  file. The monitor recognizes the hidden database by what the sandbox leaves
+  at its path: not a regular file (the Linux sandbox binds `/dev/null` over
+  it), or a path whose metadata it may not read (a Seatbelt deny).
 
 ### Event shape
 
@@ -1601,7 +1620,7 @@ start --agent codex|gemini`, with the agent's home under `$AH_HOME/agents`
   scoped to, for the agent's own `ah agent monitor`.
 - **`ah agent start`'s Linux local-sandbox arm** binds its own endpoint before
   installing the hook, when no enclosing launcher handed it one, and a monitor
-  endpoint for a session with a note or a monitor bootstrap.
+  endpoint for every session it sandboxes (§ "Active Proxy delivery").
 
 The endpoint is dropped, closing the socket and removing its directory, when
 its host's launch returns.
@@ -1683,7 +1702,8 @@ write to the ledger from inside any sandbox. A launch that builds no Linux
 sandbox and is handed no endpoint binds none: unsandboxed, a container or VM
 sandbox, or the macOS and Windows arms. Its arm `exec`s the agent or does not
 outlive it. Its hook keeps the database route, which those configurations
-already grant the agent.
+grant the agent, except `ah sandbox`'s macOS arm, which hides the database and
+hosts nothing (§ "Implementation gap").
 
 **Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md), with
 `component = "ah-cli"`. The host logs under `operation = "notification_drain"`.
@@ -2310,6 +2330,18 @@ organization was read from the request instead of the authenticated context.
 
 ## Implementation gap
 
+- The macOS sandbox arms host no drain endpoint. `ah sandbox`'s Seatbelt arm
+  and `ah agent start`'s both `exec` the workload in place
+  (`ah_macos_launcher::launch_in_sandbox`), so no process outside the sandbox
+  outlives the launch to serve one. `ah sandbox`'s arm hides the daemon
+  database (SDS1), so the hook, the Active Proxy note and the own monitor of a
+  session it sandboxes on macOS have no route to their queue; the monitor
+  refuses with the reason (§ "The command"). `ah agent start`'s Seatbelt arm
+  does not hide Agent Harbor's state, so its agent keeps the database route,
+  and that arm does not yet meet
+  [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md)'s rule that every
+  sandbox profile hides it. Both close when the macOS arms host the workload as
+  a child, as the Linux arms do.
 - Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
 `SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.

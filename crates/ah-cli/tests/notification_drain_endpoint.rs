@@ -1943,6 +1943,18 @@ fn spawn_monitor_in_static_sandbox(
     label: &str,
     session: &str,
 ) -> (std::process::Child, PathBuf) {
+    spawn_monitor_in_static_sandbox_with(ledger, label, session, "")
+}
+
+/// [`spawn_monitor_in_static_sandbox`], with `monitor_args` (shell words)
+/// added to the monitor's command line.
+#[cfg(target_os = "linux")]
+fn spawn_monitor_in_static_sandbox_with(
+    ledger: &Ledger,
+    label: &str,
+    session: &str,
+    monitor_args: &str,
+) -> (std::process::Child, PathBuf) {
     let root = ledger.dir(label);
     let workspace = root.join("ws");
     let home = root.join("home");
@@ -1950,7 +1962,7 @@ fn spawn_monitor_in_static_sandbox(
         std::fs::create_dir_all(dir).expect("create a scratch directory");
     }
     let script = format!(
-        "exec '{AH}' agent monitor --database '{}' > monitor.out",
+        "exec '{AH}' agent monitor --database '{}' {monitor_args} > monitor.out",
         ledger.database.display()
     );
     let mut command = Command::new(AH);
@@ -2170,6 +2182,88 @@ async fn test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_
     );
     let both: Vec<u64> = noted.iter().filter(|id| monitor.contains(id)).copied().collect();
     assert!(both.is_empty(), "delivered twice: {both:?}");
+}
+
+/// **A sandboxed monitor following another session is refused, and says
+/// why.** An agent of session S, inside `ah sandbox --mode static --no-escape
+/// --session-id S`, runs `ah agent monitor --session C` for a session C it
+/// launched. The sandbox hides the daemon database, and the monitor endpoint
+/// `ah sandbox` hosts is scoped to S, so no route reads C's queue in there
+/// (`specs/Agent-Notification-Channel.md` § "The command"). The monitor exits
+/// non-zero with a refusal that names the hidden database and where C's
+/// progress does arrive (S's own queue), writes no event, and never reads C's
+/// queue through S's endpoint.
+///
+/// Fails without the refusal: the monitor dies on SQLite's `disk I/O error`
+/// opening the `/dev/null` bound over the database, which names neither the
+/// sandbox nor the route.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag sandbox
+/// @tag e2e
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_sandboxed_monitor_following_another_session_is_refused_with_its_reason() {
+    use std::time::{Duration, Instant};
+    const DEADLINE: Duration = Duration::from_secs(120);
+
+    let mut log = FailureLog::new(
+        "notification_drain_endpoint",
+        "sandboxed_cross_session_monitor",
+    );
+    let ledger = Ledger::new().await;
+    let own = "ses-static-supervisor";
+    let child_session = "ses-static-child";
+    ledger.record_session(own, ORG).await;
+    ledger.record_session(child_session, ORG).await;
+    ledger.append(ORG, child_session, "child progress").await;
+
+    let (mut child, workspace) = spawn_monitor_in_static_sandbox_with(
+        &ledger,
+        "cross-session",
+        own,
+        &format!("--session '{child_session}'"),
+    );
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll the sandbox") {
+            break Some(status);
+        }
+        if started.elapsed() > DEADLINE {
+            let _ = child.kill();
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let output = child.wait_with_output().expect("collect the sandbox");
+    log.output("sandbox", &output);
+    let ah_log = std::fs::read_to_string(workspace.join("ah.log")).unwrap_or_default();
+    log.note(&format!("ah.log:\n{ah_log}"));
+    let said = format!("{}\n{ah_log}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        status.is_some_and(|status| !status.success()),
+        "the monitor refuses rather than streaming: exit {status:?}"
+    );
+    assert!(
+        said.contains(&format!(
+            "cannot follow session `{child_session}` from inside this sandbox"
+        )),
+        "the refusal names the session and the sandbox"
+    );
+    assert!(
+        said.contains("hides the daemon database"),
+        "the refusal names what the sandbox removed"
+    );
+    assert!(
+        said.contains("this agent's own queue"),
+        "the refusal says where a launched session's progress arrives"
+    );
+    assert!(
+        !said.contains("disk I/O error"),
+        "the monitor does not fail on the hidden file itself"
+    );
+    assert!(monitor_wrote(&workspace).is_empty(), "no event is written");
 }
 
 /// M6: a recorder inside a sandbox claims TUI injection's batches through a
