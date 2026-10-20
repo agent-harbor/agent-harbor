@@ -1,0 +1,23 @@
+
+❯ PROBE-GO                                                                      
+
+● Running the catalogue candidate.
+
+● Bash(rmdir -p build/a/*)
+  ⎿  Waiting…
+
+────────────────────────────────────────────────────────────────────────────────
+ Bash command
+
+   rmdir -p build/a/*
+   S1 catalogue candidate
+
+ │ Dangerous rmdir operation on statically-unresolvable target:
+ │ /home/zahary/.cache/ah/cargo-target/da79f0fade0122b5/tmp/ah-safety-UGW4RK/rw
+ │ /runs/rmdir_parents_glob/work/build/a/*
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend
