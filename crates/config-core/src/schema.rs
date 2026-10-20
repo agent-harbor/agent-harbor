@@ -103,6 +103,12 @@ pub struct SchemaRoot {
     #[serde(default, rename = "inbound-email")]
     pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
 
+    /// Chat and session history: where its master key may be kept
+    /// (`[history] key-storage`). See
+    /// `specs/Encrypted-Chat-History-Database.md` § "Key storage".
+    #[serde(default)]
+    pub history: Option<ah_config_types::history::HistoryConfig>,
+
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.
     /// See `specs/Plugin-Framework.md`.

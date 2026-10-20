@@ -459,6 +459,27 @@
       },
       "type": "array"
     },
+    "history": {
+      "additionalProperties": false,
+      "description": "Minimal history section for schema generation (mirrors `ah_config_types::history::HistoryConfig`).",
+      "properties": {
+        "key-storage": {
+          "description": "Where the chat history master key may be kept: \"os-store\" (default; the OS credential store, a 0600 key file only on Linux without a Secret Service) or \"file\" (a 0600 key file; Linux only).",
+          "enum": [
+            "os-store",
+            "file"
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "inbound-email": {
       "additionalProperties": false,
       "description": "Minimal inbound-email section for schema generation (mirrors `ah_config_types::inbound_email::InboundEmailConfig`).",

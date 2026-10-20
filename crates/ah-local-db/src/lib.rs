@@ -11,6 +11,7 @@ pub mod admission;
 pub mod binding_budgets;
 pub mod branch_workspaces;
 pub mod chat_history;
+pub mod chat_history_keys;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
@@ -53,6 +54,7 @@ pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
+pub mod secret_file;
 pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
@@ -672,6 +674,14 @@ pub use chat_history::{
     compress_and_encrypt_bytes, compute_blind_token, decrypt_ahr_archive_or_passthrough,
     decrypt_and_decompress_bytes, encrypt_ahr_archive, hmac_sha256,
     load_or_provision_keychain_master_key,
+};
+
+/// Where the chat history master key lives and how it is loaded (OS store
+/// first, no fallback key; `specs/Encrypted-Chat-History-Database.md`
+/// § "Key storage").
+pub use chat_history_keys::{
+    ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
+    KeyStoreSource, UnavailableKeySource,
 };
 
 #[cfg(test)]

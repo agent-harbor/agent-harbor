@@ -10,7 +10,7 @@
 | -------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | Per-row zstd + AEAD payloads, HKDF key hierarchy               | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                 |
 | Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                    |
-| Master key in the OS Keychain                                  | ⚠     | Read from a `0600` file first; see [Known Defects](#known-defects)                                                                       |
+| Master key in the OS Keychain                                  | ✓      | OS store first, no fallback key (SDS1); see [Key storage](#key-storage)                                                                  |
 | `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                              |
 | Backfill sweep outcomes and stale-session report (§6.5)        | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                           |
 | Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state)) |
@@ -19,24 +19,26 @@
 
 ## Known Defects
 
-Found on 2026-10-16. Each is fixed by milestone SDS1 in
-[milestones/2026-10-16-Sensitive-Data-Sources.milestones.org](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org).
+Found on 2026-10-16. Items 1–4 were fixed by milestone SDS1 in
+[milestones/2026-10-16-Sensitive-Data-Sources.milestones.org](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org);
+item 5 is addressed by encrypting `daemon.sqlite` (SDS3,
+[Planned Changes](#planned-changes)).
 
-1. **The key file is consulted before the Keychain.**
+1. ✓ Fixed (SDS1). **The key file is consulted before the Keychain.**
    `load_or_provision_keychain_master_key` returns the contents of
    `chat-history.master.key` without touching the Keychain whenever the file
    exists. It also writes the file after every successful Keychain read. Any
    same-user process can read the key, so §2.2's description of the file as a
    headless fallback does not match the code.
-2. **Hard-coded fallback key.** `crates/ah-rest-server/src/handlers/chat_history.rs`
+2. ✓ Fixed (SDS1). **Hard-coded fallback key.** `crates/ah-rest-server/src/handlers/chat_history.rs`
    uses `SymmetricKey::from_bytes([0x5A; 32])` with only a warning when the key
    cannot be loaded. Content written in that state is effectively plaintext.
-3. **Permission race on key-file creation.** The file is written with the
+3. ✓ Fixed (SDS1). **Permission race on key-file creation.** The file is written with the
    process umask and `chmod 0600` afterwards. A failed `chmod` is ignored.
-4. **Secret heuristic gaps.** The blind-index tokenizer keeps hyphens but the
+4. ✓ Fixed (SDS1). **Secret heuristic gaps.** The blind-index tokenizer keeps hyphens but the
    secret filter checks `sk_`, not `sk-`, so OpenAI- and Anthropic-style keys
    are indexed.
-5. **Plaintext copies.** Coding sessions are indexed from
+5. ☐ Open (SDS3). **Plaintext copies.** Coding sessions are indexed from
    `session_events.payload` and `task_launch_params.prompt`, which remain
    plaintext in `daemon.sqlite`, as does `channel_messages.content`.
 
@@ -59,7 +61,7 @@ Agent Harbor unifies **coding sessions** (`.ahr` terminal/event recordings and s
 3. **Agent-initiated consultations (`session_kind = "chat"`, `origin_kind = "agent_ask"`):**
    - Sub-queries executed via `ah ask` _inside_ an active Agent Harbor session (`IN_AGENT_SHELL=1`)
 
-Unlike ephemeral temp-file logs, users expect both their coding and chat history to be **persistently stored, fast to search (sub-50ms interactive typeahead across `All`, `Coding`, or `Chat`), compact on disk, and encrypted at rest** so that an attacker or rogue process reading `~/.local/share/agent-harbor/` (or SQLite WAL/SHM files) cannot harvest raw conversation transcripts, `.ahr` recordings, or search terms without access to the user's unlocked OS Keychain (or `0600` host master key file on headless nodes).
+Unlike ephemeral temp-file logs, users expect both their coding and chat history to be **persistently stored, fast to search (sub-50ms interactive typeahead across `All`, `Coding`, or `Chat`), compact on disk, and encrypted at rest** so that an attacker or rogue process reading `~/.local/share/agent-harbor/` (or SQLite WAL/SHM files) cannot harvest raw conversation transcripts, `.ahr` recordings, or search terms without access to the user's unlocked OS Keychain (or, on Linux only, a `0600` key file when configured or when no Secret Service exists).
 
 At the same time, Agent Harbor strictly separates **coding sessions**, **human-typed chat conversations**, and **agent-performed `ah ask` consultations**:
 
@@ -73,22 +75,22 @@ At the same time, Agent Harbor strictly separates **coding sessions**, **human-t
 
 ### 2.1 Threat Model
 
-| Threat / Adversary                                                                                                                                                                              | Defended?     | Mechanism                                                                                                                                                                                                                                                                                     |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Offline disk / backup compromise** (stolen laptop disk, Time Machine backup, cloud backup of `~/.local/share/agent-harbor/*.db` or `recordings/*.ahr`, leftover SQLite `-wal` / `-shm` pages) | **Yes**       | Every conversation title, snippet, turn payload, and FTS segment snapshot is `zstd`-compressed and sealed with key-committing AEAD (`AES-256-GCM` or `XChaCha20-Poly1305`), and `.ahr` Brotli archives are sealed in an `AHRE` v1 AEAD envelope using keys derived from a 256-bit Master Key. |
-| **Plaintext leakage via SQLite FTS5 tables** (standard SQLite `USING fts5(...)` writes unencrypted inverted token lists to disk)                                                                | **Yes**       | Unencrypted SQLite `fts5` tables are **prohibited** for chat and coding payloads. On-disk token filtering uses an **HMAC-SHA-256 blind index** keyed with an HKDF subkey (`K_idx`), and full BM25/phrase ranking uses encrypted segment snapshots decrypted only in daemon RAM.               |
-| **Cross-row ciphertext swapping / tampering** (attacker swaps encrypted blobs between session rows or modifies `origin` / `session_kind` metadata in SQLite)                                    | **Yes**       | Every AEAD seal binds canonical metadata (`session_id`, `origin`, `provider`, `schema_version`) into the AEAD Additional Authenticated Data (AAD) and derives a per-session DEK via HKDF salted with `session_id`.                                                                            |
-| **Multi-key / invisible salamander attacks**                                                                                                                                                    | **Yes**       | Reuses `ah_vault_crypto::aead::{seal, open}`, which prepends a 32-byte HKDF key-commitment tag (`INFO_COMMIT = "AH/vault/commit/v1"`) verified in constant time before AEAD decryption.                                                                                                       |
-| **Compromised post-unlock process memory scraping**                                                                                                                                             | **Mitigated** | Master keys, subkeys, and per-session DEKs are wrapped in `ah_vault_crypto::SymmetricKey` (`Zeroize` + `ZeroizeOnDrop`), wiping key bytes immediately on drop or daemon lock.                                                                                                                 |
-| **Frequency / co-occurrence analysis on the blind index** (attacker with full read access to the SQLite file observes how many conversations share an opaque 128-bit blind token)               | **Bounded**   | Tokens are keyed HMAC-SHA-256 (never unkeyed SHA-256), stop-words are stripped, per-session token sets are deduplicated (hiding within-document term frequency), and rare/high-entropy secrets (API keys, hex/base64 blobs) are excluded from blind-index tokenization.                       |
+| Threat / Adversary                                                                                                                                                                              | Defended?     | Mechanism                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Offline disk / backup compromise** (stolen laptop disk, Time Machine backup, cloud backup of `~/.local/share/agent-harbor/*.db` or `recordings/*.ahr`, leftover SQLite `-wal` / `-shm` pages) | **Yes**       | Every conversation title, snippet, turn payload, and FTS segment snapshot is `zstd`-compressed and sealed with key-committing AEAD (`AES-256-GCM` or `XChaCha20-Poly1305`), and `.ahr` Brotli archives are sealed in an `AHRE` v1 AEAD envelope using keys derived from a 256-bit Master Key.                                                                                                                                                                                |
+| **Plaintext leakage via SQLite FTS5 tables** (standard SQLite `USING fts5(...)` writes unencrypted inverted token lists to disk)                                                                | **Yes**       | Unencrypted SQLite `fts5` tables are **prohibited** for chat and coding payloads. On-disk token filtering uses an **HMAC-SHA-256 blind index** keyed with an HKDF subkey (`K_idx`), and full BM25/phrase ranking uses encrypted segment snapshots decrypted only in daemon RAM.                                                                                                                                                                                              |
+| **Cross-row ciphertext swapping / tampering** (attacker swaps encrypted blobs between session rows or modifies `origin` / `session_kind` metadata in SQLite)                                    | **Yes**       | Every AEAD seal binds canonical metadata (`session_id`, `origin`, `provider`, `schema_version`) into the AEAD Additional Authenticated Data (AAD) and derives a per-session DEK via HKDF salted with `session_id`.                                                                                                                                                                                                                                                           |
+| **Multi-key / invisible salamander attacks**                                                                                                                                                    | **Yes**       | Reuses `ah_vault_crypto::aead::{seal, open}`, which prepends a 32-byte HKDF key-commitment tag (`INFO_COMMIT = "AH/vault/commit/v1"`) verified in constant time before AEAD decryption.                                                                                                                                                                                                                                                                                      |
+| **Compromised post-unlock process memory scraping**                                                                                                                                             | **Mitigated** | Master keys, subkeys, and per-session DEKs are wrapped in `ah_vault_crypto::SymmetricKey` (`Zeroize` + `ZeroizeOnDrop`), wiping key bytes immediately on drop or daemon lock.                                                                                                                                                                                                                                                                                                |
+| **Frequency / co-occurrence analysis on the blind index** (attacker with full read access to the SQLite file observes how many conversations share an opaque 128-bit blind token)               | **Bounded**   | Tokens are keyed HMAC-SHA-256 (never unkeyed SHA-256), stop-words are stripped, per-session token sets are deduplicated (hiding within-document term frequency), and secrets are excluded from blind-index tokenization: `sk-…`, `sk-ant-…`, `xai-…` keys, JWTs and PEM blocks are blanked from the text before it is split (`ah_domain_types::secret_patterns`, shared with response masking), and remaining hex/base64 blobs and prefixed tokens are dropped word by word. |
 
-### 2.2 Keychain Integration, Headless `0600` Key Fallback & Key Hierarchy
+### 2.2 Keychain Integration, Key Storage & Key Hierarchy
 
 The key hierarchy builds directly on `ah-vault` (`crates/ah-vault/src/unlock.rs`) and `ah-vault-crypto` (`crates/ah-vault-crypto/src/{aead.rs,hkdf_util.rs,key.rs}`):
 
 ```mermaid
 flowchart TD
-    KC["OS Keychain ('agent-harbor.chat-history' / 'master-key-v1')<br/>+ 0600 Key File Mirror (<AH_HOME>/chat-history.master.key)"]
+    KC["OS credential store ('agent-harbor.chat-history' / 'master-key-v1')<br/>(Linux only: 0600 key file when configured or without a Secret Service)"]
     MK["ChatHistoryMasterKey (M_chat)<br/>256-bit random secret in SymmetricKey"]
     KA["Payload Subkey (K_aead)<br/>HKDF-SHA256(ikm=M_chat, salt=db_salt, info='AH/chat-history/payload-aead/v1')"]
     KI["Blind-Index Subkey (K_idx)<br/>HKDF-SHA256(ikm=M_chat, salt=db_salt, info='AH/chat-history/blind-index/v1')"]
@@ -106,10 +108,61 @@ flowchart TD
     KAhr --> KAd
 ```
 
-1. **OS Keychain Storage & Headless `0600` File Mirror (`M_chat`):**
-   - Stored via `keyring_core::Entry::new("agent-harbor.chat-history", "master-key-v1")` (using `apple-native-keyring-store` on macOS Security.framework Login Keychain, `windows-native-keyring-store` on Windows Credential Manager, `keyring` Secret Service on Linux, and `keyring_core::mock::Store` in headless unit tests).
-   - **Headless / SSH Session Synchronization (`<Database::default_base_dir()>/chat-history.master.key` or `$AH_CHAT_HISTORY_KEY_FILE`):** On macOS and Linux headless executors, processes spawned inside non-interactive SSH sessions may receive `errSecInteractionNotAllowed (-25308)` from the GUI Keychain. `load_or_provision_keychain_master_key()` therefore synchronizes the 32-byte master key with a `0600` owner-only key file in `<Database::default_base_dir()>/chat-history.master.key` so interactive GUI daemons (`ah-server`) and headless SSH CLI processes (`ah chat-history backfill`) always share the exact same 256-bit master key.
+1. **OS credential store (`M_chat`):**
+   - Stored via `keyring_core` under (`agent-harbor.chat-history`, `master-key-v1`): the macOS login Keychain (`apple-native-keyring-store`), the Windows Credential Manager (`windows-native-keyring-store`), the Secret Service on Linux (`dbus-secret-service-keyring-store`), and `keyring_core::mock::Store` in tests.
+   - Loaded by `ChatHistoryMasterKeyLoader` (`crates/ah-local-db/src/chat_history_keys.rs`) under the policy in [Key storage](#key-storage) below. `load_or_provision_keychain_master_key(service, account, storage)` is its production configuration.
    - Held in memory strictly inside `SymmetricKey` (`Zeroize` + `ZeroizeOnDrop`).
+
+#### Key storage
+
+Delivered by SDS1. `[history] key-storage` selects `"os-store"` (default) or
+`"file"` ([Configuration](#key-storage-configuration)).
+
+- **The OS store is always consulted first**, on every platform and for both
+  settings. A key it holds is returned as is.
+- **macOS and Windows keep the key in the OS store only.** No key file is ever
+  written there. A key file left by an earlier version (the old `0600`
+  "mirror" at `<state dir>/chat-history.master.key` or
+  `$AH_CHAT_HISTORY_KEY_FILE`) is imported into an empty store, read back to
+  confirm it was stored, and then deleted. When the store already holds a key
+  the file is deleted (the store's key is authoritative). `key-storage =
+"file"` is ignored there with a warning.
+- **Linux** uses the `0600` key file only when `key-storage = "file"` is
+  configured or when no Secret Service exists (connecting to it fails), and
+  logs a warning that any process running as the user can read the file. A
+  Secret Service that exists but fails (locked, access denied) is not
+  replaced by a new file key, because it may hold the real key and a second
+  key would split the history; the error names `key-storage = "file"` as the
+  remedy. With the default `"os-store"` a key file left by an earlier version
+  is migrated as on macOS and Windows (imported into an empty Secret Service,
+  confirmed, deleted). It is still read while the Secret Service fails, and it
+  is deleted the next time the Secret Service confirms it holds the key.
+- **Key files are created atomically and owner-only**
+  (`crates/ah-local-db/src/secret_file.rs`): created under a temporary name
+  with `O_CREAT | O_EXCL` and mode `0600` passed to `open(2)`, the mode set
+  explicitly and verified (creation fails when it cannot be), the content
+  written and `fsync`ed, and the final name created with `link(2)`, which never
+  replaces an existing key (a concurrent loser reads the winner's key). An
+  existing key file found with wider permissions is tightened on read. The
+  sandbox-job capability key (`sandbox-capability.key`) uses the same
+  function.
+- **No fallback key.** When no key can be loaded the error is
+  `ChatHistoryError::KeyUnavailable`, and every `/api/v1/chat-history/*`
+  endpoint answers `503` with problem type `…/errors/history-unavailable` and
+  the reason (§7.1). Nothing is opened, read or sealed in that state.
+- Sandboxed sessions cannot read the key file or the databases: they are in
+  the sensitive-data path set every sandbox profile hides
+  ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#session-availability-three-conditions-all-required)).
+
+##### Key storage configuration
+
+```toml
+[history]
+key-storage = "file"   # "os-store" (default) or "file"; "file" is honoured on Linux only
+```
+
+The daemon reads it at startup (`ServerConfig::chat_history_key_storage`), and
+the `ah chat-history` commands read it on each run.
 
 2. **Database-Instance Salt (`db_salt`):**
    - A 32-byte random salt generated once when the SQLite chat history tables are initialized and stored in `chat_history_meta (key = 'db_salt')`.
@@ -714,6 +767,13 @@ note (`notes`) and never fails the run.
 
 ### 7.1 Local/Server REST API (`crates/ah-rest-server/src/handlers/chat_history.rs`)
 
+- Every endpoint opens the store with the master key from
+  `AppState::chat_history_keys` (the production loader for the configured
+  [key storage](#key-storage)). When the key cannot be loaded it answers
+  `503 Service Unavailable` with problem type
+  `https://docs.example.com/errors/history-unavailable` and the reason in
+  `detail`; there is no fallback key.
+
 - **`GET /api/v1/chat-history/sessions?kind=all|coding|chat&q=<keywords>&provider=<p>&limit=100`:**
   - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`).
   - When `q` is non-empty, executes `EncryptedChatHistoryStore::search_unified(q, kind_filter, origin_filter, provider, limit)` using the HMAC-SHA-256 blind index (`chat_blind_index`) + BM25 post-decryption ranker (and merges matching active coding tasks/sessions from `SessionStore` / `TaskStore` when `kind` includes `coding`).
@@ -791,21 +851,18 @@ daemon, because the daemon cannot run without its database. It protects against
 file readers, not API callers. API callers are governed by
 [Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md).
 
-### ☐ Key storage (SDS1, SDS3)
+### ☐ Key storage: remaining work (SDS3)
 
-- macOS and Windows: the keys live only in the OS store (the login Keychain
-  and Credential Manager). The `0600` file mirror is removed and existing
-  mirror files are deleted after the key is confirmed in the Keychain.
+The OS-store-first policy, the removal of the file mirror on macOS and
+Windows, Linux file storage and the removal of the fallback key are delivered
+(SDS1, [Key storage](#key-storage)). What remains:
+
+- The daemon key for `daemon.sqlite` follows the same storage policy.
 - On macOS, Keychain items are bound to the signed Agent Harbor binaries
   through the trusted-application ACL. Any other same-user binary that asks
   triggers a visible prompt. Dev builds are re-signed on every build, so they
   use separate `-dev` items rather than training the user to click "Always
   Allow".
-- Linux: Secret Service when available. Headless hosts without one use a file
-  key only when configured explicitly (`[history] key-storage = "file"`), with
-  a startup warning. The OS store is always consulted first.
-- No fallback key ever. When no key is available, history is unavailable and
-  the daemon says why.
 
 ### Lockable history key
 

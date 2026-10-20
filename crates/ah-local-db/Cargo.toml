@@ -90,6 +90,9 @@ ah-recorder = { workspace = true }
 # `platform` workspace's lockfile, which resolves this crate by path) do not
 # include the contract crate.
 ah-rest-api-contract = { workspace = true }
+# `secret_file` tests set a zero umask to prove that the key-file mode does not
+# depend on it.
+libc = { workspace = true }
 # Enabled-Practices EP1 review: the PostgreSQL `extensions_fragment` migration
 # reports the legacy rows it leaves behind with `RAISE WARNING`, which sqlx
 # surfaces only as a `tracing` event (target `sqlx::postgres::notice`); the

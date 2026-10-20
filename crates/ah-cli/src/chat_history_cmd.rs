@@ -186,6 +186,44 @@ pub struct ChatHistoryStatusArgs {
 /// before the next is requested.
 const BACKFILL_CHUNK_SIZE: usize = 50;
 
+/// `[history] key-storage` from the user's configuration
+/// (`specs/Encrypted-Chat-History-Database.md` § "Key storage").
+///
+/// When the configuration cannot be loaded or the value is invalid the default
+/// (`"os-store"`) applies, with a warning: it is the more restrictive choice,
+/// and it never puts a key in a file the user did not ask for.
+pub fn configured_history_key_storage() -> ah_local_db::ChatHistoryKeyStorage {
+    let resolved = match crate::config::load_config(None, None, None) {
+        Ok(config) => config.resolved_json,
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "could not load configuration; [history] key-storage defaults to \"os-store\"");
+            return ah_local_db::ChatHistoryKeyStorage::OsStore;
+        }
+    };
+    history_key_storage_from_resolved(&resolved)
+}
+
+/// `[history] key-storage` from a resolved configuration document.
+pub fn history_key_storage_from_resolved(
+    resolved: &serde_json::Value,
+) -> ah_local_db::ChatHistoryKeyStorage {
+    match ah_config_types::history::HistoryConfig::from_resolved(resolved) {
+        Ok(section) => section.key_storage(),
+        Err(err) => {
+            tracing::warn!(error = %err, "[history] key-storage defaults to \"os-store\"");
+            ah_local_db::ChatHistoryKeyStorage::OsStore
+        }
+    }
+}
+
+/// The chat history key source the CLI uses: the production loader for the
+/// configured storage. There is no fallback key.
+pub fn history_key_source() -> std::sync::Arc<dyn ah_local_db::ChatHistoryKeySource> {
+    std::sync::Arc::new(ah_local_db::ChatHistoryMasterKeyLoader::new(
+        configured_history_key_storage(),
+    ))
+}
+
 /// Conversations to request in the next chunk of a sweep capped at `limit`
 /// that has extracted `extracted` so far; `None` once the cap is reached.
 fn next_chunk_size(limit: u64, extracted: usize) -> Option<usize> {
@@ -884,7 +922,7 @@ pub async fn execute_backfill(
     }
     let is_multi_sweep = services.len() > 1 || profiles.len() > 1;
 
-    let store = EncryptedChatHistoryStore::open_default_daemon()
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .context("Failed to open encrypted chat history store")?;
 
@@ -1310,7 +1348,7 @@ async fn execute_list(args: ChatHistoryListArgs) -> Result<()> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
 
-    let store = EncryptedChatHistoryStore::open_default_daemon()
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .context("Failed to open encrypted chat history store")?;
 
@@ -1381,7 +1419,7 @@ async fn execute_search(args: ChatHistorySearchArgs) -> Result<()> {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(String::from);
 
-    let store = EncryptedChatHistoryStore::open_default_daemon()
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .context("Failed to open encrypted chat history store")?;
 
@@ -1450,7 +1488,7 @@ async fn execute_search(args: ChatHistorySearchArgs) -> Result<()> {
 
 #[allow(clippy::disallowed_methods)]
 async fn execute_show(args: ChatHistoryShowArgs) -> Result<()> {
-    let store = EncryptedChatHistoryStore::open_default_daemon()
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .context("Failed to open encrypted chat history store")?;
 
@@ -1526,7 +1564,7 @@ async fn execute_show(args: ChatHistoryShowArgs) -> Result<()> {
 
 #[allow(clippy::disallowed_methods)]
 async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
-    let store = EncryptedChatHistoryStore::open_default_daemon()
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .context("Failed to open encrypted chat history store")?;
 

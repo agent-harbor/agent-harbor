@@ -3580,11 +3580,8 @@ impl FsCore {
         let policy = branch_policy.as_ref().unwrap_or(host_policy);
 
         // Check blacklist first (highest priority)
-        for blacklisted in &policy.blacklisted_paths {
-            let blacklisted = Self::lexically_normalize_path(blacklisted);
-            if path == blacklisted || path.starts_with(&blacklisted) {
-                return PathCategory::Blacklisted;
-            }
+        if Self::blacklist_covers(policy, &path) {
+            return PathCategory::Blacklisted;
         }
 
         // SECURITY (interpose mode only): the lexical check above only
@@ -3620,11 +3617,8 @@ impl FsCore {
                 let resolved =
                     Self::strip_verbatim_prefix(&Self::lexically_normalize_path(&resolved));
                 if resolved != path {
-                    for blacklisted in &policy.blacklisted_paths {
-                        let blacklisted = Self::lexically_normalize_path(blacklisted);
-                        if resolved == blacklisted || resolved.starts_with(&blacklisted) {
-                            return PathCategory::Blacklisted;
-                        }
+                    if Self::blacklist_covers(policy, &resolved) {
+                        return PathCategory::Blacklisted;
                     }
                     for workspace_root in &policy.workspace_roots {
                         let workspace_root = Self::lexically_normalize_path(workspace_root);
@@ -3693,6 +3687,31 @@ impl FsCore {
 
         // Default to read-only passthrough based on policy
         PathCategory::ReadOnlyPassthrough
+    }
+
+    /// Whether a blacklisted path covers `path` (already normalized).
+    ///
+    /// A writable carve-out lying strictly inside a blacklisted path is an
+    /// explicit exception to it: the path stays reachable through the
+    /// carve-out. This is how a session keeps its own
+    /// `recordings/<session>/artifacts` directory while every other recording
+    /// is hidden (`specs/Sensitive-Data-Sources.md` § "Session availability"),
+    /// and it matches the Linux sandbox, which carries a sandbox mount across
+    /// the tmpfs that hides its ancestor. A carve-out equal to or above the
+    /// blacklisted path does not un-hide it.
+    fn blacklist_covers(policy: &crate::config::PathPolicyConfig, path: &Path) -> bool {
+        policy.blacklisted_paths.iter().any(|blacklisted| {
+            let blacklisted = Self::lexically_normalize_path(blacklisted);
+            if !(path == blacklisted || path.starts_with(&blacklisted)) {
+                return false;
+            }
+            !policy.writable_carveouts.iter().any(|carveout| {
+                let carveout = Self::lexically_normalize_path(carveout);
+                carveout != blacklisted
+                    && carveout.starts_with(&blacklisted)
+                    && (path == carveout || path.starts_with(&carveout))
+            })
+        })
     }
 
     /// Normalize `.` and `..` path components without touching the filesystem.
@@ -18302,6 +18321,45 @@ mod tests {
 
     fn create_test_pid(fs: &FsCore) -> PID {
         fs.register_process(12345, 12345, 1000, 1000)
+    }
+
+    /// SDS1: a writable carve-out strictly inside a blacklisted directory (a
+    /// session's own `recordings/<id>/artifacts`) stays reachable, while the
+    /// rest of the blacklisted directory, and a carve-out that tries to
+    /// re-open the blacklisted directory itself, stay denied.
+    #[test]
+    fn nested_carveout_is_an_exception_to_its_blacklisted_ancestor() {
+        let root = if cfg!(windows) {
+            PathBuf::from(r"C:\fx")
+        } else {
+            PathBuf::from("/fx")
+        };
+        let recordings = root.join("state").join("recordings");
+        let artifacts = recordings.join("s1").join("artifacts");
+        let policy = crate::config::PathPolicyConfig {
+            writable_carveouts: vec![artifacts.clone(), root.join("vault")],
+            blacklisted_paths: vec![recordings.clone(), root.join("vault")],
+            ..crate::config::PathPolicyConfig::default()
+        };
+        assert!(!FsCore::blacklist_covers(&policy, &artifacts));
+        assert!(!FsCore::blacklist_covers(
+            &policy,
+            &artifacts.join("report.md")
+        ));
+        assert!(FsCore::blacklist_covers(
+            &policy,
+            &recordings.join("s2").join("recording.ahr")
+        ));
+        assert!(FsCore::blacklist_covers(
+            &policy,
+            &recordings.join("s1").join("recording.ahr")
+        ));
+        assert!(FsCore::blacklist_covers(&policy, &recordings));
+        assert!(
+            FsCore::blacklist_covers(&policy, &root.join("vault").join("umk.json")),
+            "a carve-out equal to the blacklisted path does not un-hide it"
+        );
+        assert!(!FsCore::blacklist_covers(&policy, &root.join("elsewhere")));
     }
 
     /// SECURITY regression: in interpose mode the blacklist must cover

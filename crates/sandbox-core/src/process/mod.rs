@@ -2440,6 +2440,10 @@ impl ProcessManager {
         // sandbox from accessing secrets that might exist on the host.
         self.hide_sensitive_paths(child_env.get("HOME").map(std::ffi::OsStr::to_os_string))?;
 
+        // Hide Agent Harbor's own state: databases, key files, recordings and
+        // the vault (`Sensitive-Data-Sources.md` § "Session availability").
+        self.hide_agent_harbor_state(child_env, &mounted_overlays)?;
+
         // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
         // by mounting empty tmpfs filesystems over them. When `allow_containers` is
         // false, /dev/fuse is also hidden.
@@ -2837,6 +2841,56 @@ impl ProcessManager {
             debug!("Protected {} sensitive directories", protected_count);
         }
 
+        Ok(())
+    }
+
+    /// Hide Agent Harbor's sensitive state
+    /// ([`ah_domain_types::agent_harbor_state`]): the daemon and CLI
+    /// databases, the key files, `recordings/` and the credential vault.
+    ///
+    /// The set is resolved from the environment captured before forking (the
+    /// sandbox launcher's `HOME`, XDG directories and `AH_*` overrides), plus
+    /// the per-worktree state directories that exist. Directories are covered
+    /// by an empty tmpfs and files by `/dev/null`, carrying this sandbox's own
+    /// mounts across: the session's read-write
+    /// `recordings/<session>/artifacts` directory stays reachable while every
+    /// other recording is hidden. Unlike the `~/.ssh`-style list above, a
+    /// failure here aborts the launch: running a session that can read the
+    /// history key is not an acceptable degradation.
+    fn hide_agent_harbor_state(
+        &self,
+        child_env: &ChildEnv,
+        mounted_overlays: &[std::path::PathBuf],
+    ) -> Result<()> {
+        use ah_domain_types::agent_harbor_state::{
+            StatePlatform, agent_harbor_sensitive_paths_on_host,
+        };
+        let lookup = |key: &str| child_env.get(key).map(std::ffi::OsStr::to_os_string);
+        let paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
+        let mut carry = self.sandbox_mount_targets();
+        carry.extend(mounted_overlays.iter().cloned());
+        let mut hidden = 0usize;
+        for path in &paths {
+            if !path.exists() {
+                // Nothing to cover yet. A mount can only cover an existing
+                // path; the roots themselves are never hidden (they hold the
+                // daemon socket under `AH_HOME`; see
+                // `ah_domain_types::agent_harbor_state`).
+                continue;
+            }
+            self.hide_carrying(path, "0700", &carry).map_err(|e| {
+                Error::Execution(format!(
+                    "failed to hide Agent Harbor state {}: {e}",
+                    path.display()
+                ))
+            })?;
+            hidden += 1;
+        }
+        debug!(
+            hidden,
+            candidates = paths.len(),
+            "Agent Harbor state hidden"
+        );
         Ok(())
     }
 

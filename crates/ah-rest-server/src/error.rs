@@ -84,6 +84,14 @@ pub enum ServerError {
     #[error("Service unavailable: {0}")]
     ServiceUnavailable(String),
 
+    /// The chat history cannot be read or written because its master key
+    /// cannot be loaded (`specs/Encrypted-Chat-History-Database.md`
+    /// § "Key storage"). The detail carries the reason; the response is `503`
+    /// with problem type `…/errors/history-unavailable`, so clients can tell
+    /// it from a generic outage.
+    #[error("History unavailable: {0}")]
+    HistoryUnavailable(String),
+
     #[error("Internal server error: {0}")]
     Internal(String),
 
@@ -364,6 +372,13 @@ impl ServerError {
                 title: "Payload Too Large".to_string(),
                 status: Some(StatusCode::PAYLOAD_TOO_LARGE.as_u16()),
                 detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::HistoryUnavailable(reason) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/history-unavailable".to_string(),
+                title: "History Unavailable".to_string(),
+                status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+                detail: reason.clone(),
                 errors: Default::default(),
             },
             ServerError::ServiceUnavailable(msg) => ProblemDetails {

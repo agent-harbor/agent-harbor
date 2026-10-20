@@ -423,6 +423,26 @@ mod schema {
         pub poll_interval_seconds: Option<u64>,
     }
 
+    /// Where the history master key may be kept
+    /// (mirrors `ah_config_types::history::HistoryKeyStorage`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum HistoryKeyStorage {
+        OsStore,
+        File,
+    }
+
+    /// Minimal history section for schema generation
+    /// (mirrors `ah_config_types::history::HistoryConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct History {
+        /// Where the chat history master key may be kept: "os-store" (default;
+        /// the OS credential store, a 0600 key file only on Linux without a
+        /// Secret Service) or "file" (a 0600 key file; Linux only).
+        pub key_storage: Option<HistoryKeyStorage>,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case")]
@@ -445,6 +465,7 @@ mod schema {
         pub sharing: Option<Sharing>,
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
+        pub history: Option<History>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }

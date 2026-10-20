@@ -20,6 +20,7 @@ pub mod execution_profiles;
 pub mod experimental;
 pub mod extensions;
 pub mod fleetctl;
+pub mod history;
 pub mod inbound_email;
 pub mod llm_policy;
 pub mod llm_provider;
