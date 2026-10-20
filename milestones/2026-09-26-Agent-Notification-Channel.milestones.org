@@ -3313,8 +3313,9 @@
       `read_loop` is not; `specs/Agent-Anti-Halting.md` § "Agent Loop Detector" → "How it is
       wired" states that rather than leaving it to be discovered. The
       thinking-stall detector's baseline moves on the session's cumulative
-      progress — a file written (the shim's `FileWrite` or the agent's own
-      edit), output produced, a **new** command run
+      progress — a file written (the agent's own edit today; the shim's
+      `FileWrite` is accepted but no producer emits it in this build), output
+      produced, a **new** command run
       (`update_workspace_progress`) — and on nothing else: running the same
       command again is the loop detector's business, and deliberation changes
       no counter, which is what lets the timeout run out.

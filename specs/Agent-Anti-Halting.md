@@ -1919,7 +1919,12 @@ relays every trace notification to it, so no bridge shadows another.
   output the monitor is behind on is dropped, never blocking a traced `write()`) and
   `CommandEnd` from the shim; file writes from the shim's `FileWrite` and — since the shim's
   `write` hook watches the standard streams only — from the agent's own successful
-  file-writing tool calls in its native session file (`AgentFileWrites`).
+  file-writing tool calls in its native session file (`AgentFileWrites`). **Today the agent's
+  own edits are the only live source:** the monitor accepts the shim's `FileWrite`, but nothing
+  in this build emits that message (`send_file_write` has no caller), so a traced command that
+  writes files does not itself count as a write. A shim-side producer would widen what counts
+  as progress here and what ends a loop window (§ "Agent Loop Detector"), so it is a change to
+  make deliberately rather than by wiring alone.
 - **At a conclusion the monitor notifies; it does not terminate.** The conclusion is published
   as one class-1 `stall.concluded` on the session's own queue (M7's `AntiHaltingChannel`, run for
   the session, with the `LadderEventForwarder` installed on every monitor through a
@@ -2404,7 +2409,7 @@ configuration both mean.
 | --------------------- | --------------------------------------------------------- | -------------- |
 | Same command repeated | ≥3 times with <5% diff, **and no change between them**    | `command_loop` |
 | Same file read        | ≥3 times **without an edit between them**                 | `read_loop`    |
-| Same test failures    | ≥2 runs with the same outcome, **no change between them** | `test_loop`    |
+| Same test failures    | ≥3 runs with the same outcome, **no change between them** | `test_loop`    |
 | Alternating commands  | A→B→A→B, ≥3 cycles, **no change between them**            | `oscillation`  |
 
 **A change ends the run.** Every pattern above is counted over the actions
@@ -2417,6 +2422,13 @@ session that builds three times while fixing three different things reads
 as a `command_loop`, and `cargo test` after each of three edits reads as a
 `test_loop`. The conclusion is a class-1, `trust: substrate` event injected
 into the agent's own context, so a false positive costs more than silence.
+
+A repeated test takes the same three runs as a repeated command, rather than
+the two an earlier draft of this table set. Two identical failing runs are the
+ordinary shape of reading a failure and re-running it once to be sure, and the
+rule above already requires that nothing changed between them; a threshold that
+concludes on the second run would report that rhythm as a loop. The three
+thresholds are deliberately the same number for the same reason.
 
 **Intervention Response:**
 
@@ -2454,7 +2466,7 @@ enabled = true
 window_size = 20  # commands to track
 command_repeat_threshold = 3
 file_read_repeat_threshold = 3
-test_repeat_threshold = 2
+test_repeat_threshold = 3
 oscillation_cycles = 3  # A→B→A→B→A→B is three cycles
 min_diff_percent = 5  # below this, commands are "same"
 ```
@@ -2743,9 +2755,10 @@ Like the loop detector, it is the session's — the same further
 when, and only when, one of three **cumulative** counters changes
 (`AntiHaltingMonitor::update_workspace_progress`):
 
-- a **file was written** — by a traced command (the shim's `FileWrite`) or
-  by the agent's own successful file-editing tool call (`AgentFileWrites`,
-  wired in M10). `track_file_edits = false` withholds this one;
+- a **file was written** — by a traced command (the shim's `FileWrite`, which
+  no producer emits in this build) or by the agent's own successful
+  file-editing tool call (`AgentFileWrites`, wired in M10 and today the only
+  live source). `track_file_edits = false` withholds this one;
 - **output was produced** by a monitored command, in any quantity worth a
   line;
 - a **new command** was run. Running the _same_ command again is not
