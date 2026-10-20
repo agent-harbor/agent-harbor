@@ -5,8 +5,8 @@
 :status: in_progress
 :last_updated: 2026-10-20
 :current_milestone: HSF2
-:executive_summary: Replace the history sidebar's All/Coding/Chat toggle with a key:value filter language typed into the search box (with key and value completion), an advanced-search panel editing the same query text, tag clicks that add filters, and a facets endpoint that feeds completion without returning content. HSF1 parser done; HSF2 REST filters and facets implemented, its verification tests passing 2026-10-20. HSF1 narrows the spec (negation only on provider, one date per bound, no commas in values), recorded in the spec.
-:next_steps: Close HSF2: run `just test-rust-package ah-rest-server` and `just test-rust-package ah-local-db` once this worktree's ah-fs-snapshots daemon is running (on 2026-10-20 it could not start without operator sudo, so the full ah-rest-server suite has not run: only its library tests outside the snapshot, branch, AgentHarborFS, VM, Postgres, executor and sessions-handler modules ran, 778 passed, plus 20 tests of six integration binaries; ah-local-db ran without Postgres, 506 passed and its 56 Postgres-only tests refused a vacuous pass), then mark HSF2 completed. Then HSF3 (search box, panel, toggle removal).
+:executive_summary: Replace the history sidebar's All/Coding/Chat toggle with a key:value filter language typed into the search box (with key and value completion), an advanced-search panel editing the same query text, tag clicks that add filters, and a facets endpoint that feeds completion without returning content. HSF1 parser done; HSF2 REST filters and facets implemented, its verification tests passing 2026-10-20. HSF3 sidebar search box, completion, advanced-search panel and toggle removal done 2026-10-20. HSF1 narrows the spec (negation only on provider, one date per bound, no commas in values), recorded in the spec.
+:next_steps: Close HSF2: run `just test-rust-package ah-rest-server` and `just test-rust-package ah-local-db` once this worktree's ah-fs-snapshots daemon is running (on 2026-10-20 it could not start without operator sudo, so the full ah-rest-server suite has not run: only its library tests outside the snapshot, branch, AgentHarborFS, VM, Postgres, executor and sessions-handler modules ran, 778 passed, plus 20 tests of six integration binaries; ah-local-db ran without Postgres, 506 passed and its 56 Postgres-only tests refused a vacuous pass), then mark HSF2 completed. HSF3 is completed (WebUI only; its browser tests pass against stubbed REST responses, so it does not depend on the snapshot daemon).
 :END:
 
 * Introduction
@@ -111,35 +111,43 @@ Decisions, recorded in the spec (§7.1 and the server notes under "Filter langua
 
 ** HSF3: Search box completion, advanced-search panel, and toggle removal
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: HSF1 HSF2
 :complexity: high
 :END:
 
 *** Deliverables
 
-- [ ] The sidebar search becomes its own component (out of =webui/app/src/routes/(app)/tasks/[id].tsx=). It renders recognized filters as token chips and underlines invalid terms.
-- [ ] A completion popup for keys and for values: enumerations, plus facet values ordered by count, narrowed by the typed prefix and by any =provider:= filter already present. Keyboard: arrow keys, Enter or Tab to accept, Esc to close; accepting never submits.
-- [ ] An Advanced search toggle button at the end of the search box opens a panel below it, with one control per key. The panel and the text edit the same query in both directions. Clear removes filter terms and keeps the free text.
-- [ ] Clicking a provider or account tag on a sidebar item adds the corresponding filter.
-- [ ] The query is reflected in the URL (=?q==) and restored on reload.
-- [ ] The All/Coding/Chat toggle is removed; the default view shows all sessions.
-- [ ] Mark the spec section ✓ with an Implementation Status note, and update §7.2.
+- [x] The sidebar search becomes its own component (out of =webui/app/src/routes/(app)/tasks/[id].tsx=). It renders recognized filters as token chips and underlines invalid terms.
+- [x] A completion popup for keys and for values: enumerations, plus facet values ordered by count, narrowed by the typed prefix and by any =provider:= filter already present. Keyboard: arrow keys, Enter or Tab to accept, Esc to close; accepting never submits.
+- [x] An Advanced search toggle button at the end of the search box opens a panel below it, with one control per key. The panel and the text edit the same query in both directions. Clear removes filter terms and keeps the free text.
+- [x] Clicking a provider or account tag on a sidebar item adds the corresponding filter.
+- [x] The query is reflected in the URL (=?q==) and restored on reload.
+- [x] The All/Coding/Chat toggle is removed; the default view shows all sessions.
+- [x] Mark the spec section ✓ with an Implementation Status note, and update §7.2.
 
 *** Verification
 
 - test_name: history_search_completion_keyboard
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
   description: In a real browser against a WebUI served with fixture data, typing a key prefix completes the key and then its values with the keyboard, narrowed by an existing =provider:= filter.
-  status: pending
+  status: passing 2026-10-20
+  falsifying_mutation: Removing both the popup's =stopPropagation= and the task page's =defaultPrevented= check lets Esc in the popup also fire the page's "back to the dashboard" shortcut, and this test fails (either guard alone suffices). Disabling the =provider:= narrowing of account completion in =history-completion.ts= fails it too (two accounts offered instead of one), as it does the unit test of that narrowing. Both checked 2026-10-20.
 - test_name: history_advanced_panel_two_way_sync
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
   description: Changing panel controls rewrites the query text, and editing the text updates the controls, including negation and comma alternatives.
-  status: pending
+  status: passing 2026-10-20
+  falsifying_mutation: Sending =not_provider= under another name in =historyQueryToRestParams= fails this test, and only this one, on its exact assertion of the sessions request parameters. Checked 2026-10-20.
 - test_name: history_tag_click_adds_filter
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
   description: Clicking an account tag on a sidebar item adds =account:<value>= and narrows the list to that account.
-  status: pending
+  status: passing 2026-10-20
 - test_name: history_query_url_round_trip
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
   description: A filtered view survives a reload through the URL.
-  status: pending
+  status: passing 2026-10-20
+  falsifying_mutation: Never writing the settled query to =?q== fails this test and history_query_url_follows_continued_typing. Checked 2026-10-20.
 - test_name: history_sidebar_has_no_kind_toggle
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
   description: The kind toggle is absent and the default list contains both coding and chat sessions.
-  status: pending
+  status: passing 2026-10-20

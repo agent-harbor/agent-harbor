@@ -44,6 +44,8 @@ function writeTestLog(name: string, body: string): string {
 vi.mock('@solidjs/router', () => ({
   useNavigate: () => navigateMock,
   useParams: () => ({ id: 'task-loop-1' }),
+  // The sidebar's history query lives in `?q=`; these tests start without one.
+  useSearchParams: () => [{}, () => undefined],
 }));
 
 vi.mock('../../../contexts/BreadcrumbContext', () => ({

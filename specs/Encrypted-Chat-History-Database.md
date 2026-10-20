@@ -6,15 +6,15 @@
 
 ## Implementation Status
 
-| Component                                                      | Status | Notes                                                                                                                                      |
-| -------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| Per-row zstd + AEAD payloads, HKDF key hierarchy               | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                   |
-| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                      |
-| Master key in the OS Keychain                                  | ✓      | OS store first, no fallback key (SDS1); see [Key storage](#key-storage)                                                                    |
-| `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                                |
-| Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))   |
-| Page-level database encryption, lockable history key           | ☐      | [Planned Changes](#planned-changes)                                                                                                        |
-| History sidebar filter language                                | ⚠     | Query parser (`webui/shared/src/lib/history-query.ts`, HSF1) and REST filters + facets (§7.1, HSF2) done; the sidebar UI is planned (HSF3) |
+| Component                                                      | Status | Notes                                                                                                                                    |
+| -------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Per-row zstd + AEAD payloads, HKDF key hierarchy               | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                 |
+| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                    |
+| Master key in the OS Keychain                                  | ✓      | OS store first, no fallback key (SDS1); see [Key storage](#key-storage)                                                                  |
+| `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                              |
+| Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state)) |
+| Page-level database encryption, lockable history key           | ☐      | [Planned Changes](#planned-changes)                                                                                                      |
+| History sidebar filter language                                | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                 |
 
 ## Known Defects
 
@@ -683,8 +683,8 @@ profiles it cannot push.
 ### 7.2 WebUI Unified Sidebar & Conversation History Viewer (`webui/app/src/routes/(app)/tasks/[id].tsx`)
 
 - **Unified Left Sidebar (`taskList`):**
-  - Displays a segmented filter toggle (**`All` | `Coding` | `Chat`**) and a live keyword search input (`Search sessions...`) backed by `GET /api/v1/chat-history/sessions`. Planned: the toggle is replaced by the filter language and advanced-search panel in § "Filter language and advanced search in the history sidebar".
-  - Renders both coding tasks/sessions and synced/interactive chat sessions in a single chronological/BM25-ranked list, badging chat entries with their provider (`ChatGPT`, `Claude`, `Gemini`, `Grok`) and account (`account_email` or `profile_name`).
+  - Displays one search box (`HistorySearch`, `webui/shared/src/components/task-details/HistorySearch.tsx`) that takes the filter language of § "Filter language and advanced search in the history sidebar": recognized filters render as token chips, a popup completes keys and values (from `GET /api/v1/chat-history/facets`), and a button at its end opens the advanced-search panel (`HistoryAdvancedSearchPanel.tsx`), which edits the same text. The debounced query is sent to `GET /api/v1/chat-history/sessions` as its structured parameters and mirrored in the route's `?q=`. There is no kind toggle: with no query the list holds both coding and chat sessions. The current task's own coding sessions, which the sidebar lists without the server, are filtered locally by `historyQueryAdmitsLocalCodingSession` (`webui/shared/src/lib/history-query-edit.ts`).
+  - Renders both coding tasks/sessions and synced/interactive chat sessions in a single chronological/BM25-ranked list, badging chat entries with their provider (`ChatGPT`, `Claude`, `Gemini`, `Grok`) and account (`account_email` or `profile_name`). Clicking the provider or account tag adds `provider:` or `account:` to the query (`profile:` when the tag shows a profile).
 - **Task Details as Conversation History Viewer:**
   - Selecting a chat session in the sidebar navigates to `/tasks/{session_id}` and renders the **Conversation History** view inside `TaskDetailsShell`, displaying the conversation title, provider badge, authenticated account/profile, model, turn count, timestamps, and the full multi-turn Markdown transcript.
 
@@ -787,7 +787,20 @@ continue while history is locked.
 File size, page count, WAL growth and write timing remain observable. They
 reveal how much history exists and when it changes, not what it says.
 
-### ☐ Filter language and advanced search in the history sidebar
+### ✓ Filter language and advanced search in the history sidebar
+
+> **Implementation status (2026-10-20):** implemented by milestones HSF1–HSF3
+> of `milestones/2026-10-18-History-Sidebar-Filters.milestones.org`: the
+> parser and the structured query edits (`webui/shared/src/lib/history-query.ts`,
+> `history-query-edit.ts`), completion (`history-completion.ts`), the REST
+> filters and facets of §7.1, and the sidebar components of §7.2. Browser
+> tests: `webui/e2e-tests/tests/history-sidebar-filters.spec.ts`. Esc in the
+> completion popup only closes it; the task page's own Esc shortcut (back to
+> the dashboard) does not also fire. The browser tests stub the history
+> endpoints and assert the exact parameters the sidebar sends; the server's
+> filtering is covered by the HSF2 tests against a real store. HSF2 stays
+> open until the full `ah-rest-server` and `ah-local-db` package suites have
+> run (the milestone's `next_steps`).
 
 The sidebar's `All | Coding | Chat` toggle filters on one dimension only.
 Browsing the history of a single account or provider needs filters on the

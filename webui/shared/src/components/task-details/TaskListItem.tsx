@@ -67,6 +67,7 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
         }
       `}
       title={props.prompt}
+      data-testid={`task-list-item-${props.sessionId}`}
       aria-current={props.isSelected ? 'page' : undefined}
     >
       {/* Main row: status dot + prompt */}
