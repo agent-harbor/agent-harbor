@@ -1,0 +1,72 @@
+#+TITLE: Copilot recordings never get an agent version: Copilot is not forkable, and =agent_by_name("copilot")= finds no adapter
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: code review of df0b510b2b; source read at `agents` @ bba146358a
+  :area: `crates/ah-rest-server/src/executor.rs` (`recorded_agent_version`), `crates/ah-agents/src/lib.rs` (`agent_by_name`), `crates/ah-domain-types/src/agent.rs` (`AgentSoftware::cli_arg`)
+  :END:
+
+* Observed
+
+  Found in review, not in a run. =recorded_agent_version= looks up the
+  adapter by the REST agent's CLI spelling:
+
+  #+begin_example
+  let adapter = ah_agents::agent_by_name(agent.agent.software.cli_arg())?;
+  #+end_example
+
+  =AgentSoftware::Copilot.cli_arg()= is ="copilot"=. =agent_by_name= has
+  no ="copilot"= arm. Copilot is registered only as ="copilot-cli"=
+  (=#[cfg(feature = "copilot-cli")] "copilot-cli" => ...CopilotAgent=). The
+  lookup returns =None=, so a Copilot recording would get no version even if
+  everything before it allowed one.
+
+  Today an earlier gate hides this. =recorded_agent_version= first calls
+  =crate::handlers::sessions::native_fork_agent_type(agent)?=, which has no
+  arm for =AgentSoftware::Copilot= (Copilot has no transcript writer, as
+  =resume_machinery.rs= notes). It returns =None= before the lookup. That
+  gate is intended: df0b510b2b records no version "for an agent no branch
+  can fork into". So at bba146358a:
+
+  - Copilot recordings get no version because Copilot is not forkable. That
+    is by design.
+  - The ="copilot"= / ="copilot-cli"= mismatch is a latent second cause. It
+    takes effect as soon as Copilot gets a fork writer and is added to
+    =native_fork_agent_type=. The probe would then still return =None=,
+    silently.
+
+  =cursor= does not have this problem, because =agent_by_name= accepts both
+  ="cursor"= and ="cursor-cli"=.
+
+* Expected
+
+  =agent_by_name= resolves every =AgentSoftware::cli_arg()= spelling that
+  has an adapter, so the lookup in =recorded_agent_version= (and any other
+  caller that passes =cli_arg()=) cannot fail silently over a name
+  mismatch.
+
+* Evidence
+
+  Read at bba146358a:
+
+  - =crates/ah-domain-types/src/agent.rs=: =AgentSoftware::Copilot => "copilot"= in =cli_arg=.
+  - =crates/ah-agents/src/lib.rs=: =agent_by_name= matches ="copilot-cli"= only.
+  - =crates/ah-rest-server/src/handlers/sessions.rs=: =native_fork_agent_type=
+    maps Claude, Codex, Goose, Opencode, Grok, Gemini, Qwen and AntiGravity.
+    Every other agent, Copilot included, falls to =_ => None=.
+  - =crates/ah-rest-server/src/executor.rs=: =recorded_agent_version= returns
+    early on =native_fork_agent_type(agent)?=, then on =agent_by_name(...)?=.
+
+* Suggested direction
+
+  Add ="copilot"= next to ="copilot-cli"= in =agent_by_name=, as was done
+  for cursor. Add a unit test that walks =AgentSoftware= and asserts that
+  =agent_by_name(software.cli_arg())= is =Some= for every variant that has
+  an adapter compiled in. That test catches the next mismatch too.
+
+* Related
+
+  - [[file:2026-10-20-the-recording-version-probe-runs-on-the-server-host-for-container-and-vm-launches.org][2026-10-20-the-recording-version-probe-runs-on-the-server-host-for-container-and-vm-launches.org]]:
+    the other gap in the same probe.

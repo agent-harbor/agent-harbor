@@ -1,0 +1,95 @@
+#+TITLE: A branch whose session insert fails leaves a cached child session that points at the workspace copy and branch record its rollback just deleted
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: code review of df0b510b2b and bba146358a; source read at `agents` @ bba146358a
+  :area: `crates/ah-rest-server/src/models.rs` (`insert_session_for_team` of the database-backed session store), `crates/ah-rest-server/src/handlers/sessions.rs` (`BranchCreationRollback`, the session-branch handler)
+  :END:
+
+* Observed
+
+  Found in review, not in a run. bba146358a added a drop guard,
+  =BranchCreationRollback=, that removes a refused branch's workspace copy
+  (=.ah-session-branches/<child id>=) and its AgentHarborFS branch record
+  unless =keep()= is called. The handler calls =keep()= only after
+  =insert_session_for_team= returns =Ok=:
+
+  #+begin_example
+  state
+      .session_store
+      .insert_session_for_team(child_internal, parent_task_id, Some(launch_params), parent_team.as_ref())
+      .await
+      .map_err(|err| ServerError::Internal(format!("failed to persist branched session: {err}")))?;
+  // The child's row exists from here on, so its workspace and branch are
+  // released with the session, not rolled back.
+  rollback.keep();
+  #+end_example
+
+  =insert_session_for_team= in the database-backed store puts the session
+  into the in-memory caches *before* anything is committed, and nothing
+  removes it from them when a later step fails:
+
+  #+begin_example
+  self.session_team_ids.write().await.insert(session_id.clone(), ...);
+  self.session_task_ids.write().await.insert(...);          // when task_id is Some
+  sessions.insert(session_id.clone(), session.clone());     // self.sessions
+  for (idx, event) in session.events.iter().enumerate() {
+      self.persist_event_to_sqlite(&session_id, event).await?;   // can fail here
+      ...
+  }
+  self.broadcasters.write().await.insert(...);
+  self.events.write().await.insert(...);
+  ...
+  let pending = session_store.insert_pending(&record).await?;     // or here
+  pending.commit_with_launch_params(&launch_params).await?;       // or here
+  #+end_example
+
+  When any of the =?= steps fails, the handler returns the error, the guard
+  drops armed, and it deletes the workspace copy and the branch record. The
+  child's =InternalSession= stays in =self.sessions= (and in
+  =session_team_ids=, =session_task_ids=, and possibly =broadcasters= /
+  =events=), still naming that workspace as its mount path.
+
+* Expected
+
+  A branch that answered with an error leaves nothing behind, including in
+  the server's caches. Either the cache is written only after the row
+  commits, or every early return in =insert_session_for_team= undoes the
+  cache entries it made.
+
+* Evidence
+
+  - =get_session= in the same store returns a cache hit, and
+    =refresh_cached_session_from_db= returns the cached session unchanged
+    when no row exists. A failed branch's child is therefore still found by
+    id.
+  - =list_sessions= merges the cache with persisted rows on purpose ("Race
+    condition: create_session() caches the session BEFORE inserting to DB"),
+    so the orphan is also listed. The child is created with status
+    =Queued=. The comment names the executor's poll loop as a reader of
+    =list_sessions=. Not checked: whether the executor would actually pick up
+    and try to launch the orphan in its deleted workspace.
+  - The cache-first order predates bba146358a and is shared by every caller
+    of =insert_session_for_team=. bba146358a makes it worse for branches,
+    because the rollback now actively deletes what the cached session points
+    at.
+
+* Suggested direction
+
+  Write the caches after =commit_with_launch_params= / =insert= succeeds, or
+  wrap the cache writes in a guard that removes them on any early return.
+  The comment in =list_sessions= says the cache-first order closes a race
+  with the executor's poll. If that order has to stay, the undo guard is the
+  smaller change. A regression test would inject a failure after the cache
+  write (the =test-support= =insert_probe= hook sits between
+  =insert_pending= and the commit) and assert that =get_session= of the
+  child returns =None= and that the workspace copy and branch record are
+  gone.
+
+* Related
+
+  - bba146358a, =a_refused_branch_leaves_no_workspace_copy_or_branch_record=
+    in =crates/ah-rest-server/tests/session_branch_resume.rs=: covers a
+    refusal *before* the insert. It does not cover a failure inside it.

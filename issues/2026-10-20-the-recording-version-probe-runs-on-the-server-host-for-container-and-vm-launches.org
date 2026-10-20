@@ -1,0 +1,86 @@
+#+TITLE: The executor's recording version probe runs on the server host, so a launch whose agent runs in a devcontainer or VM records the host binary's version
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: code review of df0b510b2b; source read at `agents` @ bba146358a
+  :area: `crates/ah-rest-server/src/executor.rs` (`recorded_agent_version`, `child_env_redirecting_agent_binary`, `start_task_inner`, `envelope_launch`), `crates/ah-rest-api-contract/src/types.rs` (`SubSessionLaunchEnvelope::launcher_args`), `crates/ah-cli/src/agent/start.rs` (`ExecutionTarget`)
+  :END:
+
+* Observed
+
+  Found in review, not in a run. =recorded_agent_version= resolves the agent
+  binary with =ah_agents::agent_by_name(...)= and runs =detect_version()=
+  in the REST server's own process, on the server host. The only guard
+  against "the binary resolved here is not the one that runs" is
+  =child_env_redirecting_agent_binary=. That guard looks only at =PATH= and
+  =AH_<AGENT>_BINARY= in the launch's environment. It does not look at the
+  launch's command-line arguments.
+
+  At least one launch path exists today where the agent runs inside a
+  container or VM, yet the executor still records the host's version:
+
+  1. A task's sub-session launch envelope (=SubSessionLaunchEnvelope=)
+     accepts =sandboxType= values ="local"=, ="devcontainer"= and ="vm"=
+     (=ACCEPTED_SANDBOX_TYPES=). =launcher_args= renders a sandboxed envelope
+     as =__enable_sandbox --sandbox-type <kind>=.
+  2. =start_task_inner= appends those args through =envelope_launch= to the
+     =ah agent start= command it spawns. In the same function, and with only
+     the env vars, it calls =start_command_trace_bridge(session_id, &env_vars)=,
+     which starts the probe.
+  3. =ah agent start= resolves =--sandbox --sandbox-type devcontainer= /
+     =vm= to =ExecutionTarget::Devcontainer= / =ExecutionTarget::Vm=, whose
+     =execution_locus= is "inside a container" / "inside a VM".
+  4. =ah review= produces such envelopes. It maps =--sandbox-type
+     remote-devcontainer= / =remote-vm= (and plain =devcontainer= / =vm=)
+     to the envelope's =sandbox_type= in =crates/ah-cli/src/review/dispatch.rs=
+     (through =review_launcher_sandbox_type=).
+
+  For those sessions, the executor's recording carries the version of
+  whatever agent binary the *server host* has, or no version if the host
+  has none. The agent that ran inside the image may be a different version.
+  A fork stamps the version its source recorded
+  (=specs/Native-Session-Migration.md= R5), so a wrong version is worse than
+  none.
+
+  Not affected: image-backed starting points launched through the
+  provider-native image launchers (=devcontainer_image_launcher.rs=,
+  =local_vm_image_launcher.rs=, =cloud_vm_image_launcher.rs=). All three
+  return a =RemoteRestAccessPoint= handoff, so the session is dispatched to
+  the REST server inside the container or VM (=dispatch_remote_rest_task=),
+  and that server's executor probes its own binary. The =LocalWorkspace=
+  handoff is constructed only in tests. The host-local sandbox
+  (=--sandbox-type local=) runs the host's binary, so its probe is correct.
+
+* Expected
+
+  The recording records a version only when the probed binary is the one
+  that runs. That gate is already what =recorded_agent_version= says it
+  enforces. For a launch whose agent runs in a container or VM, the version
+  is either probed where the agent runs or left unrecorded.
+
+* Evidence
+
+  Read at bba146358a. The steps are listed under "Observed".
+  =start_command_trace_bridge= has a single production call site, in
+  =start_task_inner=. That call receives =&env_vars=, not the
+  =extra_cli_args= that carry =--sandbox-type=. Not run: no session was
+  launched with a =devcontainer= or =vm= envelope to observe the recorded
+  version.
+
+* Suggested direction
+
+  Smallest fix: pass the launch's extra CLI args (or the resolved envelope)
+  to =start_command_trace_bridge=. Have =recorded_agent_version= return
+  =None= when the launch is sandboxed with a =sandbox_type= other than
+  =local=. A fuller fix would have =ah agent start= report the version it
+  probed in the place it runs (it already runs its own =--version= probe)
+  back to the recorder, which would cover every target. A regression test
+  would launch a session whose envelope says =sandboxType: "vm"= and assert
+  that the recording has no agent version.
+
+* Related
+
+  - [[file:2026-10-20-stopping-a-just-started-recorded-session-waits-for-its-agent-version-probe.org][2026-10-20-stopping-a-just-started-recorded-session-waits-for-its-agent-version-probe.org]]
+  - [[file:2026-10-20-copilot-recordings-never-get-an-agent-version.org][2026-10-20-copilot-recordings-never-get-an-agent-version.org]]
