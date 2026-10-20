@@ -442,3 +442,72 @@
     -- so this is an OS-driven loss of capability on macOS 26, not a defect here, and it is
     out of scope for PR #658. Recorded because whoever owns the anti-halting bridge will
     care about it considerably more than about the test that found it.
+
+** A fifth trap, and I walked into it: pushing cancels the run that was measuring you
+
+   Run 39398329158 was the first run to measure the eight fixes above. Its
+   =Commercial platform Postgres tests= went green, its =Sandbox isolation= leg failed (see
+   below), and its =Rust tests | aarch64-darwin= leg had reached "Starting 138 tests across
+   23 binaries" -- the plugin-host suite -- when *my own push* superseded the run and
+   cancelled it. The darwin and Linux legs never reached the unit shard, so the fixes went
+   unmeasured and the next run starts the clock again from a queue 29 deep.
+
+   With jobs over an hour long and 21 of 22 runners busy, a push is not cheap: it destroys
+   whatever measurement is in flight. Before pushing, read the required legs' =status= and
+   hold while any is =in_progress=. I had written exactly this warning to a peer session two
+   messages before doing it.
+
+   A sixth, smaller one, found while chasing the same run: =gh run view --log= and
+   =--log-failed= refuse while a run is in progress ("logs will be available when it is
+   complete") and =--log-failed= returned 81 bytes. The per-job REST endpoint
+   =/repos/<org>/<repo>/actions/jobs/<job-id>/logs= serves the full log of a *finished job in
+   a running run* -- 2.3 MB for the sandbox job -- which is the only way to read a failure
+   while its siblings are still going.
+
+* 2026-10-20: =Sandbox isolation | x86_64-linux= regressed, and its failures were unreadable
+
+  Green at =b6f60ef74= (run 39360178834), failed at =f8c9f82ca= (run 39398329158) in step
+  "Run sandboxed session suites": 19 tests run, 8 passed, *11 failed*. Sixty-five commits in
+  between.
+
+  - Ten are =ah-cli::sandbox_repository_boundary=, all at =sandbox_repository_boundary.rs:566=
+    with "the worktree must be writable". They fail in 0.15-0.4 s and the preceding
+    =assert!(output.status.success())= passes, so the sandbox ran and exited cleanly and
+    simply never printed =written <worktree>/sandbox-worktree=. Two of them are
+    =w6f_in_place_whole_workspace_is_writable= and =w6f_snapshot_view_whole_workspace_is_writable=.
+  - One is =ah-cli::sub_session_reporting a_sandboxed_background_job_still_running_at_settle_is_annotated=,
+    and it carries its own reason: the assembled report says
+    ="state":"finished","outcome":"succeeded","tally":{"workers":0,...}= with only an
+    =uncommitted-changes= annotation and no =background-job= annotation at all. A background
+    job still running at settle was not seen as running.
+
+  Not caused by this campaign's commits: the only non-test production change in the range
+  from here is =FsCore::link_target_host_spelling=, whose new arm is reachable only after a
+  successful =strip_prefix= of =\??\= or =\\?\=. A POSIX sandbox path has neither, so the
+  function returns what it returned before -- unchanged by construction -- and the
+  =ah-proc-contain= change is inside =#[cfg(test)] mod tests=.
+
+  One hypothesis checked and *not* asserted: the range also memoizes =detect_workspace_root()=
+  per working directory, and its own doc concedes that a =git init= under an
+  already-resolved path would need the process restarted. But the memoized function is
+  =ah_domain_types::workspace::detect_workspace_root()= (no arguments, used by
+  =ah_state_base_dir= and the fs-snapshots client), while the sandbox and FUSE paths call
+  =agentharborfs_core::workspace::detect_workspace_root(cwd)= -- a different function. So it
+  does not obviously reach the bind logic. Recorded as something to rule out.
+
+** None of the eleven could be diagnosed, which is now fixed
+
+   Every one panicked with only a path the job never uploaded:
+
+   #+begin_example
+   the worktree must be writable: .../target/ah-w6f/sandbox-git-provider-20d08a44-....log
+   test log: .../target/ah-report/sub-session-reporting/background-job-....log
+   #+end_example
+
+   Grepping the test sources for =../../target/<dir>= finds *three* log roots, not one:
+   =ah-w6f= (=sandbox_repository_boundary=, =sandbox_external_git_dir=), =ah-report=
+   (=sub_session_reporting=) and =sandbox-core-tests=. Both =ci.yml= upload steps collected
+   only =target/test-logs/=. The shards' step already carries a comment about having had
+   exactly this gap -- it had simply come back for the roots that step does not name. Both
+   now collect all three with =if-no-files-found: ignore=, so the next failing run hands the
+   reader the sandbox's own output instead of a filename on a runner nobody can log into.
