@@ -32,7 +32,7 @@ type ShimIO = HookSafeIO;
 #[cfg(not(target_os = "macos"))]
 type ShimIO = ah_command_trace_client::io_trait::StandardIO;
 
-fn make_shim_io() -> ShimIO {
+pub(crate) fn make_shim_io() -> ShimIO {
     #[cfg(target_os = "macos")]
     {
         HookSafeIO
@@ -104,10 +104,10 @@ struct ThreadClient {
 /// the child.
 static SELF_REPORTED_PID: AtomicU32 = AtomicU32::new(0);
 
-struct TraceGuard;
+pub(crate) struct TraceGuard;
 
 impl TraceGuard {
-    fn try_enter() -> Option<Self> {
+    pub(crate) fn try_enter() -> Option<Self> {
         // `try_with` instead of `with`: during thread shutdown the TLS slot
         // may already be destroyed. A hook firing then (e.g. from a
         // destructor that writes to stderr) would otherwise panic with
@@ -647,6 +647,13 @@ fn passthrough_config_for_spawn() -> Option<PassthroughConfig> {
 
 stackable_hooks::hook! {
     unsafe fn execve(path: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_execve {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(path, argv) } {
+            return crate::exec_veto::eperm();
+        }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         if let Some(scfg) = SudoInterceptConfig::from_env() {
             if let Some(buffers) = unsafe { scfg.rewrite(argv, envp) } {
@@ -691,6 +698,13 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn execvp(file: *const libc::c_char, argv: *const *mut libc::c_char) -> libc::c_int => my_execvp {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+            return crate::exec_veto::eperm();
+        }
         let envp_ptr = environ as *const *mut libc::c_char;
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         if let Some(scfg) = SudoInterceptConfig::from_env() {
@@ -732,6 +746,13 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn execv(file: *const libc::c_char, argv: *const *mut libc::c_char) -> libc::c_int => my_execv {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+            return crate::exec_veto::eperm();
+        }
         let envp_ptr = environ as *const *mut libc::c_char;
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         if let Some(scfg) = SudoInterceptConfig::from_env() {
@@ -774,6 +795,13 @@ stackable_hooks::hook! {
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
     unsafe fn execveat(dirfd: libc::c_int, pathname: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char, flags: libc::c_int) -> libc::c_int => my_execveat {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(pathname, argv) } {
+            return crate::exec_veto::eperm();
+        }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         if let Some(scfg) = SudoInterceptConfig::from_env() {
             if let Some(buffers) = unsafe { scfg.rewrite(argv, envp) } {
@@ -809,6 +837,13 @@ stackable_hooks::hook! {
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
     unsafe fn execvpe(file: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_execvpe {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+            return crate::exec_veto::eperm();
+        }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         if let Some(scfg) = SudoInterceptConfig::from_env() {
             if let Some(buffers) = unsafe { scfg.rewrite(argv, envp) } {
@@ -849,6 +884,13 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn posix_spawn(pid: *mut libc::pid_t, path: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_posix_spawn {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(path, argv) } {
+            return libc::EPERM;
+        }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         let sudo_cfg = SudoInterceptConfig::from_env();
         let mut _sudo_buffers: Option<RewriteBuffers> = None;
@@ -971,6 +1013,13 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn posix_spawnp(pid: *mut libc::pid_t, file: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_posix_spawnp {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+            return libc::EPERM;
+        }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         let sudo_cfg = SudoInterceptConfig::from_env();
         let mut _sudo_buffers: Option<RewriteBuffers> = None;

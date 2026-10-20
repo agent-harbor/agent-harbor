@@ -471,4 +471,68 @@ mod tests {
         }
         haystack.windows(needle.len()).any(|w| w == needle)
     }
+
+    /// The chat history bundle facades (HBR4): a key wrapped to the identity
+    /// X25519 public key in `umk.json` unwraps on any device holding that
+    /// `umk.json` (here a second `Vault` over a copy), not under another
+    /// vault's identity; the bundle signature verifies under the published
+    /// identity Ed25519 key only; and both need an unlocked session.
+    #[test]
+    fn test_chat_history_bundle_identity_facades() {
+        use ah_vault_crypto::sign::ProvenanceVerifier;
+        use ah_vault_crypto::wrap::{RecipientPublicKey, wrap_to_recipient};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let passphrase = "bundle facade passphrase";
+        let mut device_a = Vault::open(dir.path().join("a"));
+        device_a.create(passphrase).expect("create vault");
+
+        // Device B of the same vault: the same `umk.json`, as enrollment gives it.
+        let b_dir = dir.path().join("b");
+        std::fs::create_dir_all(b_dir.join("vault")).expect("mkdir");
+        std::fs::copy(
+            device_a.paths().umk_file(),
+            b_dir.join("vault").join("umk.json"),
+        )
+        .expect("copy umk.json");
+        let mut device_b = Vault::open(&b_dir);
+        assert!(matches!(
+            device_b.unwrap_with_identity(&[0u8; 64]),
+            Err(VaultError::Locked)
+        ));
+        assert!(matches!(
+            device_b.sign_chat_history_bundle(&[0u8; 32]),
+            Err(VaultError::Locked)
+        ));
+        device_b.unlock(passphrase).expect("unlock device B");
+
+        let wrapped_public = device_a.read_wrapped().expect("read umk.json");
+        let data_key = ah_vault_crypto::SymmetricKey::generate();
+        let wrapped = wrap_to_recipient(
+            &RecipientPublicKey::from_bytes(wrapped_public.x25519_public),
+            &data_key,
+        )
+        .expect("wrap");
+        let unwrapped = device_b.unwrap_with_identity(&wrapped).expect("unwrap on B");
+        assert_eq!(unwrapped.as_bytes(), data_key.as_bytes());
+
+        let mut other_vault = Vault::open(dir.path().join("other"));
+        other_vault.create(passphrase).expect("create other vault");
+        assert!(matches!(
+            other_vault.unwrap_with_identity(&wrapped),
+            Err(VaultError::Crypto(_))
+        ));
+
+        let digest = [0x42u8; 32];
+        let signature = device_a.sign_chat_history_bundle(&digest).expect("sign on A");
+        let verifier = ProvenanceVerifier::from_bytes(
+            device_b.identity_ed25519_public().expect("identity key"),
+        )
+        .expect("verifier");
+        verifier
+            .verify_chat_history_bundle(&digest, &signature)
+            .expect("A's signature verifies under the shared identity key");
+        let foreign = other_vault.sign_chat_history_bundle(&digest).expect("sign");
+        assert!(verifier.verify_chat_history_bundle(&digest, &foreign).is_err());
+    }
 }

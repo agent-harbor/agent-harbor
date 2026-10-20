@@ -107,3 +107,33 @@ impl Drop for EnvVarGuard {
         }
     }
 }
+
+/// SDS2: plant, in the SQLite store at `path`, a trigger that calls
+/// `sqlcipher_export('planted')` after every `event` (`INSERT`, `DELETE`, …)
+/// on `table`. `sqlcipher_export` is registered without the innocuous flag,
+/// so a connection with `trusted_schema = OFF` (the `ah-foreign-sqlite`
+/// hardening) refuses any statement that would fire the trigger with "unsafe
+/// use of sqlcipher_export()", while a plain connection runs it (and fails
+/// differently, "unknown database planted", or exports the store when a
+/// database named `planted` is attached). A call-site test that expects the
+/// "unsafe use" refusal therefore fails if its site is switched back to a
+/// plain open.
+///
+/// Asserts first that the linked engine is SQLCipher: on plain SQLite the
+/// function does not exist, both kinds of open would fail with "no such
+/// function", and the test could not tell them apart.
+pub fn plant_unsafe_trigger(path: &std::path::Path, table: &str, event: &str) {
+    let conn = rusqlite::Connection::open(path).expect("open store to plant a trigger");
+    let cipher: String = conn
+        .query_row("PRAGMA cipher_version", [], |row| row.get(0))
+        .unwrap_or_default();
+    assert!(
+        !cipher.is_empty(),
+        "the planted-trigger tests need the SQLCipher engine production links"
+    );
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER planted_{table} AFTER {event} ON {table} \
+         BEGIN SELECT sqlcipher_export('planted'); END"
+    ))
+    .expect("plant a trigger that calls sqlcipher_export");
+}

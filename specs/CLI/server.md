@@ -1979,6 +1979,26 @@ When `--llm-api-proxy-url` is specified, the agent uses an LLM API proxy for req
 - **Request Routing**: All LLM API calls are routed through the proxy with the prepared session configuration
 - **Session Management**: Sessions automatically expire after 3 days of inactivity or can be explicitly ended
 
+**Remote LLM proxy (remote mode):**
+
+When the configuration sets `[llm-proxy] url`, or `--llm-api-proxy-url` is
+given while `[llm-proxy]` configures `url`, `server` or `ca-sha256`, the launch
+is in remote mode ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md) § Client
+side, decision Q5): the flag's URL, if given, names the remote proxy instead of
+a `/prepare-session` proxy. No flag is added for it. Before the agent starts,
+`ah` obtains a device proxy token from the vouching server, the proxy's CA
+certificate verified against the server's fingerprint report, and a capture
+session; it then runs the agent behind a loopback device relay
+(`HTTPS_PROXY`), with the verified CA in its process-scoped trust variables,
+the placeholder `ah-proxy-managed` as its only credential, and every provider
+credential the operator exported removed. Remote mode applies with
+`--no-monitoring` as well. An unreachable proxy or server, a fingerprint
+mismatch, a pin that disagrees with the server, a refused token or a refused
+capture session fails the launch before the agent starts; there is no
+fallback to direct provider access. Remote mode refuses devcontainer and VM
+executors, the ACP client, the browser-automation agents and `agy` on macOS.
+See [LLM-Request-Capture.md § Remote-mode launch](../LLM-Request-Capture.md#remote-mode-launch-device-relay).
+
 **Environment Variables (VM / devcontainer launch — SC6–SC10):**
 
 When `--sandbox vm` or `--sandbox devcontainer` is in effect, the

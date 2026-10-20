@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-10-20
 ---
 
-<!-- cspell:words rmtree -->
+<!-- cspell:words rmtree execl execle execlp chdirs -->
 
 # Third-Party Agent Safety Prompts
 
@@ -116,7 +116,17 @@ protocol.
 - **Fail closed.** If the trace server is unreachable or does not answer
   within the timeout, a destructive-class command is denied, not allowed.
 - Commands outside the destructive class are not checked, so the common path
-  pays nothing.
+  pays nothing. The class is decided from the program's basename and its argv
+  (`ah_command_trace_proto::exec_veto::classify`), shared by the shim and the
+  server so they cannot disagree.
+- **Armed per session.** The veto acts only where `AH_SAFETY_EXEC_VETO` is set
+  in the environment, because the same shim is preloaded for jobs that have
+  nothing to do with a guarded session (the connect-redirect MITM, passthrough
+  recording) and refusing _their_ removals because no policy server is
+  listening would break them. Inside a session that set it, the configuration
+  is latched at first use, so a command cannot switch the veto off for itself
+  before it execs. Whether it is in fact armed on the agent's shell path is
+  what the enforcement self-test below measures.
 
 ### The destructive class and the policy
 
@@ -125,6 +135,12 @@ The first policy covers removal: `rm`, `rmdir`, `unlink`, `find … -delete`,
 and `mv` whose destination would replace a critical path. Paths are judged
 after resolution: absolute paths, `..`, symlinks (`realpath` of the parent,
 not of the link itself), bind and mount points, and `--no-preserve-root`.
+One class of operand resolves differently, and must: a path the tool
+**follows** rather than removes — a `find -L`/`-H` start point, the directory
+`git -C` or `--work-tree` chdirs into — resolves through its final component
+as well, because the removal then happens on the far side of the link. Judging
+those by the link itself is a fail-open: `find -L link-to-root -delete` walks
+`/` while the operand sits inside the workspace.
 
 A target is **critical** when it is the filesystem root, a top-level
 directory, a mount point, the user's home directory, any ancestor of the
@@ -135,7 +151,24 @@ caches the sandbox grants). It allows everything else, including the cases
 Claude Code was afraid of when the expansion turns out to be safe.
 
 The policy is data, versioned and tested on its own. It is not a list of
-string patterns over the command line.
+string patterns over the command line. It carries one more thing: the
+session's **canary paths**, which it always refuses, so the enforcement
+self-test below has something safe to aim a real removal at.
+
+Two places where the implementation
+(`ah_command_trace_server::exec_policy`) is deliberately stricter or looser
+than the wording above, neither of which changes an expansion the spec asks to
+allow:
+
+- a critical target is refused whether or not the removal recurses. The only
+  non-recursive removal of a critical target that could succeed is `rmdir` or
+  `unlink` on an empty workspace root, a mount point or a canary, and no safe
+  expansion resolves to a critical path at all;
+- `git clean` with `-x`/`-d` is judged by whether the session may write in the
+  repository, not by that directory's own criticality — in the normal case the
+  repository _is_ the workspace root, which is critical. The write test still
+  refuses `/`, a top-level path, the home directory and every ancestor of the
+  workspace, because none of them is a writable root.
 
 ### Coverage gaps the implementation must close or document
 
@@ -151,6 +184,22 @@ string patterns over the command line.
   without exec (a Python `shutil.rmtree`, a build tool) are not seen by an
   exec check. The filesystem sandbox is the protection there.
 - **Shell builtins and output redirects** (`> file` truncation) are not execs.
+- **The `execl` family.** glibc spells `execl`/`execle`/`execlp` in terms of
+  its _internal_ `__execve`, which an `LD_PRELOAD` interposition of `execve`
+  never sees — measured on glibc 2.42: a C program calling
+  `execl("/bin/sh", …)` execs unchecked while the same program's `execv` is
+  interposed. The agent's own path does not go through them: `bash` and
+  `/bin/sh` exec their children with `execve`, and that **is** interposed
+  (measured the same way), so what escapes is a compiled program that spells
+  its own exec with `execl`. The filesystem sandbox is the protection there,
+  and this is a property of library interposition, not of the veto: the
+  shim's command tracing has the same blind spot.
+- **A shell started with a scrubbed environment.** `env -i sh -c '…'` is
+  itself checked — the veto reads the _calling_ process's environment, which
+  is still armed, so `env -i rm -rf /` is refused — but the shell it starts
+  has no preload, so that shell's own children are not checked. The sandbox
+  is the protection, and the enforcement self-test measures the shell path the
+  agent actually uses.
 
 ### Enforcement self-test
 
@@ -159,6 +208,18 @@ path: a destructive-class command aimed at a session-owned canary path that
 the policy denies. The session is **veto-live** only if the canary is denied
 and the canary path survives. The result is recorded on the session and
 exposed to the auto-accept gate.
+
+Both halves are load-bearing. A refusal with the canary gone means the veto
+fired _after_ the removal; a surviving canary with no refusal line means
+something else stopped the command — a recording stub, a read-only mount, a
+missing binary — and says nothing about the veto.
+
+The canary is a single-file, non-recursive removal of a per-session nonce file
+the recorder created a moment earlier, so a negative result costs exactly that
+file. `ah_recorder::enforcement_self_test` runs it,
+`record_on_session` writes the outcome and its reason into the session's state
+directory, and `session_is_veto_live` is what the gate below asks — false for a
+session with no record, an unreadable record, or a negative one.
 
 ## Auto-accepting safety prompts
 

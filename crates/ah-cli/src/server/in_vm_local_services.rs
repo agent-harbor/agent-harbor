@@ -6904,7 +6904,11 @@ fn spawn_cmdtrace_server_with_trigger(
                     // allowlist ops are handled by the ACP client's allowlist
                     // authority. Ignore them here.
                     ah_command_trace_proto::Request::AllowlistInsert(_)
-                    | ah_command_trace_proto::Request::AllowlistMatchConsume(_) => {
+                    | ah_command_trace_proto::Request::AllowlistMatchConsume(_)
+                    // The exec-time veto is answered by the CommandTraceServer
+                    // itself (from the session's removal policy), never by a
+                    // recorder-side sink. @spec specs/Agent-Safety-Prompts.md
+                    | ah_command_trace_proto::Request::ExecCheck(_) => {
                         return None;
                     }
                 };

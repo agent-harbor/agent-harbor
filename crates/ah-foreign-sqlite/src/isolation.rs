@@ -12,7 +12,8 @@
 //!
 //! - [`declare_history_key_holder`] is called by every code path that brings
 //!   the history key into memory to use it (`ah-local-db`'s SQLCipher keying
-//!   helpers call it). From then on, [`crate::open_foreign_sqlite`] refuses.
+//!   helpers call it). From then on, [`crate::open_foreign_sqlite`] and
+//!   [`crate::open_foreign_sqlite_read_write`] refuse.
 //! - Every foreign open records that the process has parsed a foreign file.
 //!   From then on, [`declare_history_key_holder`] refuses, because the earlier
 //!   parse may already have corrupted the process.

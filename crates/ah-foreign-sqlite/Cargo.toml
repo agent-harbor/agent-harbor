@@ -3,7 +3,7 @@
 
 [package]
 name = "ah-foreign-sqlite"
-description = "Hardened read-only opens of SQLite databases Agent Harbor did not create (browser cookie stores, third-party agent session stores)"
+description = "Hardened opens of SQLite databases Agent Harbor did not create (browser cookie stores, third-party agent session stores)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -42,6 +42,11 @@ uuid = { workspace = true }
 libsqlite3-sys = { version = "0.28", features = [
   "bundled-sqlcipher-vendored-openssl",
 ] }
+
+# `examples/quick_check_cost.rs` evicts the measured file from the page cache
+# with `posix_fadvise` to time a cold read.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 libsqlite3-sys = { version = "0.28", features = ["bundled-sqlcipher"] }

@@ -1287,9 +1287,19 @@ impl CursorAgent {
         // the untrusted-database hardening (`ah-foreign-sqlite`). A
         // read-write open would also have created an empty database at a
         // missing path.
+        //
+        // The lookup reads only `ItemTable`, while a long-used profile's
+        // store is hundreds of megabytes of `cursorDiskKV` chat state. The
+        // scan is therefore bounded to `ItemTable` (`quick_check` of the
+        // schema table and of `ItemTable`, which must be a plain table):
+        // every page this connection parses is checked, and the rest of the
+        // file is never read. The whole-file scan cost ~75 ms on a synthetic
+        // 200 MB store with a warm cache, the bounded one ~0.1 ms (spec
+        // § "SDS2 spike results", `examples/quick_check_cost.rs` in
+        // `ah-foreign-sqlite`).
         let conn = ah_foreign_sqlite::open_foreign_sqlite(
             db_path,
-            ah_foreign_sqlite::ForeignOpenOptions::new(),
+            ah_foreign_sqlite::ForeignOpenOptions::new().checking_tables(&["ItemTable"]),
         )
         .map_err(|e| AgentError::Other(anyhow::anyhow!("Failed to open Cursor database: {}", e)))?;
 
@@ -1322,11 +1332,17 @@ impl CursorAgent {
         db_path: &Path,
         credentials: &std::collections::HashMap<String, String>,
     ) -> AgentResult<()> {
-        use rusqlite::Connection;
-
-        let conn = Connection::open(db_path).map_err(|e| {
-            AgentError::Other(anyhow::anyhow!("Failed to open target database: {}", e))
-        })?;
+        // The target is a copy of the template in the agent's home, a
+        // directory the agent itself writes, so it is treated as foreign:
+        // opened read-write with the untrusted-database hardening, which runs
+        // `quick_check` before the first insert and refuses a planted trigger
+        // on `ItemTable` that would call a function that is not innocuous
+        // with the credentials in hand. It does not create a missing file.
+        let conn = ah_foreign_sqlite::open_foreign_sqlite_read_write(
+            db_path,
+            ah_foreign_sqlite::ForeignWriteOptions::new(),
+        )
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("Failed to open target database: {}", e)))?;
 
         let mut stmt = conn
             .prepare("INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)")
@@ -1359,8 +1375,18 @@ impl CursorAgent {
                 "HOME not set; cannot locate Cursor database"
             ))
         })?;
+        Self::cursor_login_token_for_home(&home)
+    }
 
-        let db_path = Self::cursor_db_path_for_home(&home);
+    /// The token [`Self::check_cursor_login_status`] returns, read from the
+    /// Cursor database under `home`.
+    ///
+    /// The debug logs name the keys found and which kind of token was chosen,
+    /// with its length at most. No part of a token is ever logged: a prefix
+    /// and a suffix together narrow a bearer token enough to matter, and a
+    /// debug log is routinely attached to bug reports.
+    fn cursor_login_token_for_home(home: &Path) -> AgentResult<Option<String>> {
+        let db_path = Self::cursor_db_path_for_home(home);
         if !db_path.exists() {
             return Ok(None);
         }
@@ -1382,23 +1408,25 @@ impl CursorAgent {
         // Try different token types in order of preference
         // 1. Look for an API key first (if it exists)
         if let Some(api_key) = all_data.get("cursorAuth/apiKey") {
-            debug!("Found API key in database");
+            debug!(length = api_key.len(), "Found API key in database");
             return Ok(Some(api_key.clone()));
         }
 
         // 2. Try access token (what we were using before)
         if let Some(access_token) = all_data.get("cursorAuth/accessToken") {
             debug!(
-                "Found access token in database: {}...{}",
-                &access_token[..20],
-                &access_token[access_token.len() - 20..]
+                length = access_token.len(),
+                "Found access token in database"
             );
             return Ok(Some(access_token.clone()));
         }
 
         // 3. Check if there's a refresh token that might work
         if let Some(refresh_token) = all_data.get("cursorAuth/refreshToken") {
-            debug!("Found refresh token in database");
+            debug!(
+                length = refresh_token.len(),
+                "Found refresh token in database"
+            );
             return Ok(Some(refresh_token.clone()));
         }
 
@@ -2270,6 +2298,188 @@ mod tests {
         let error = CursorAgent::extract_all_cursor_auth_data(&invalid)
             .expect_err("a non-database store must be refused");
         assert!(error.to_string().contains("quick_check"), "{error}");
+
+        // The scan is bounded to `ItemTable`, so an `ItemTable` that is a
+        // view over another (unchecked) table must be refused rather than
+        // read: a view's own `quick_check` checks nothing.
+        let view = temp.path().join("view.vscdb");
+        rusqlite::Connection::open(&view)
+            .and_then(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE cursorDiskKV (key TEXT, value TEXT);
+                     INSERT INTO cursorDiskKV VALUES ('cursorAuth/fixtureKey', 'invented');
+                     CREATE VIEW ItemTable AS SELECT key, value FROM cursorDiskKV;",
+                )
+            })
+            .expect("create view fixture");
+        let error = CursorAgent::extract_all_cursor_auth_data(&view)
+            .expect_err("an ItemTable view must be refused");
+        assert!(
+            error.to_string().contains("no table named ItemTable"),
+            "{error}"
+        );
+    }
+
+    /// The Cursor token lookup logs no part of the token it returns, at any
+    /// level. It used to log the first and last 20 characters of the access
+    /// token at debug level (and panicked on a token shorter than 20 bytes).
+    /// Each token kind is looked up from an invented `state.vscdb` under a
+    /// temporary home with every event captured at TRACE; the log must name
+    /// the kind found and its length (so the capture is not vacuous) and must
+    /// contain no 4-character window of the token.
+    #[test]
+    fn test_cursor_token_lookup_never_logs_token_material() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct SharedLog(Arc<Mutex<Vec<u8>>>);
+        struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+        impl<'a> MakeWriter<'a> for SharedLog {
+            type Writer = SharedLogWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                SharedLogWriter(Arc::clone(&self.0))
+            }
+        }
+        impl io::Write for SharedLogWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().expect("log lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Invented tokens. The short one is under 20 bytes, which the old
+        // prefix/suffix slicing could not handle.
+        let cases = [
+            (
+                "cursorAuth/accessToken",
+                "Qx7Vb2Lm9Rt4Wk8Np3Hs6Jd1Fg5Zc0YuEa7Ti2Ob4Kw9Mn3P",
+                "Found access token in database",
+            ),
+            (
+                "cursorAuth/accessToken",
+                "Zk3Qw8Yv",
+                "Found access token in database",
+            ),
+            (
+                "cursorAuth/apiKey",
+                "Hm4Rx9Tq2Lw7Vb5Nc8Jp1Fz6Gd3Ks0Ye",
+                "Found API key in database",
+            ),
+            (
+                "cursorAuth/refreshToken",
+                "Wd6Pq1Zn8Bx3Kt5Mv9Rc2Lh7Gy4Js0Fa",
+                "Found refresh token in database",
+            ),
+        ];
+        for (key, token, message) in cases {
+            let home = tempfile::TempDir::new().expect("temp home");
+            let db_path = CursorAgent::cursor_db_path_for_home(home.path());
+            std::fs::create_dir_all(db_path.parent().expect("parent")).expect("dirs");
+            let conn = rusqlite::Connection::open(&db_path).expect("create fixture");
+            conn.execute_batch("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+                .expect("schema");
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+                [key, token],
+            )
+            .expect("insert invented token");
+            drop(conn);
+
+            let logs = SharedLog::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(logs.clone())
+                .without_time()
+                .with_ansi(false)
+                .finish();
+            let found = tracing::subscriber::with_default(subscriber, || {
+                CursorAgent::cursor_login_token_for_home(home.path())
+            })
+            .expect("lookup");
+            assert_eq!(
+                found.as_deref(),
+                Some(token),
+                "{key}: the token is returned"
+            );
+
+            let log =
+                String::from_utf8(logs.0.lock().expect("log lock").clone()).expect("utf-8 log");
+            assert!(log.contains(message), "{key}: the lookup was logged");
+            assert!(
+                log.contains(&format!("length={}", token.len())),
+                "{key}: the token's length is logged"
+            );
+            let window = 4.min(token.len());
+            let leaked = (0..=token.len() - window)
+                .filter(|start| log.contains(&token[*start..*start + window]))
+                .count();
+            // The count only: the assertion message must not echo the token.
+            assert_eq!(leaked, 0, "{key}: {leaked} token windows appear in the log");
+        }
+    }
+
+    /// SDS2: the credential copy writes into the target `state.vscdb` through
+    /// the hardened read-write open. A valid target receives the rows; a
+    /// target whose `ItemTable` carries a planted trigger that calls
+    /// `sqlcipher_export()` is refused before any credential is written,
+    /// which a plain open would not do (see
+    /// [`crate::test_support::plant_unsafe_trigger`]); a missing target is an
+    /// error and is not created.
+    #[test]
+    fn test_populate_database_with_credentials_uses_hardened_read_write_open() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let schema = "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)";
+        let credentials: std::collections::HashMap<String, String> = [(
+            "cursorAuth/fixtureKey".to_string(),
+            "invented-value".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let item_count = |path: &Path| -> i64 {
+            rusqlite::Connection::open(path)
+                .expect("open")
+                .query_row("SELECT count(*) FROM ItemTable", [], |row| row.get(0))
+                .expect("count")
+        };
+
+        let valid = temp.path().join("valid.vscdb");
+        rusqlite::Connection::open(&valid)
+            .and_then(|conn| conn.execute_batch(schema))
+            .expect("create fixture");
+        CursorAgent::populate_database_with_credentials(&valid, &credentials)
+            .expect("a valid target is written");
+        let value: String = rusqlite::Connection::open(&valid)
+            .expect("open")
+            .query_row(
+                "SELECT value FROM ItemTable WHERE key = 'cursorAuth/fixtureKey'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read the written row");
+        assert_eq!(value, "invented-value");
+
+        let planted = temp.path().join("planted.vscdb");
+        rusqlite::Connection::open(&planted)
+            .and_then(|conn| conn.execute_batch(schema))
+            .expect("create planted fixture");
+        crate::test_support::plant_unsafe_trigger(&planted, "ItemTable", "INSERT");
+        let error = CursorAgent::populate_database_with_credentials(&planted, &credentials)
+            .expect_err("the planted trigger must be refused");
+        assert!(
+            error.to_string().contains("unsafe use of sqlcipher_export"),
+            "{error}"
+        );
+        assert_eq!(item_count(&planted), 0, "no credential was written");
+
+        let missing = temp.path().join("missing.vscdb");
+        CursorAgent::populate_database_with_credentials(&missing, &credentials)
+            .expect_err("a missing target must be an error");
+        assert!(!missing.exists(), "a missing target must not be created");
     }
 
     /// Verifies successful status with session token from database.

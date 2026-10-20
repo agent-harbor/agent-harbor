@@ -65,6 +65,7 @@ use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
 };
+use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -590,9 +591,14 @@ impl GooseSessionWriter {
             ah_core::Error::generic(format!("Failed to stage goose db for read: {e}"))
         })?;
 
-        let conn = Connection::open(&db_path).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to open goose sessions.db for read: {e}"))
-        })?;
+        // The bytes are an agent's store (or a copy of one), a foreign file:
+        // open the private staged copy with the untrusted-database hardening.
+        // Only reads follow, so it is opened read-only, and `immutable` because
+        // nothing else writes the staged copy (it has no `-wal` to honour).
+        let conn =
+            open_foreign_sqlite(&db_path, ForeignOpenOptions::new().immutable()).map_err(|e| {
+                ah_core::Error::generic(format!("Failed to open goose sessions.db for read: {e}"))
+            })?;
 
         let (session_id, working_dir): (String, String) = conn
             .query_row(
@@ -1184,6 +1190,52 @@ mod tests {
             Some(stored_id.as_str())
         );
         assert!(stored_id.ends_with("_1"), "{stored_id}");
+    }
+
+    /// SDS2: trimming and injecting read a stored goose database, a foreign
+    /// file, through the hardened open. A non-database file is refused in
+    /// `quick_check`, where a plain open would fail later with "file is not a
+    /// database". A store left in WAL mode by goose (its header says WAL; no
+    /// `-wal` file travels with the bytes) still trims.
+    #[test]
+    fn test_trim_and_inject_read_the_stored_database_through_hardened_open() {
+        let writer = GooseSessionWriter::new();
+        let timeline = create_test_timeline();
+        let temp = tempfile::tempdir().unwrap();
+
+        let not_a_database = b"invented non-database bytes ".repeat(300);
+        let path = temp.path().join("not-a-database.db");
+        std::fs::write(&path, &not_a_database).unwrap();
+        let error = writer
+            .trim_session_file(&path, 1, &timeline)
+            .expect_err("a non-database store must be refused");
+        assert!(error.to_string().contains("quick_check"), "{error}");
+        let mut content = SessionFileContent::with_auto_checksum(not_a_database, SQLITE_MIME_TYPE);
+        let error = writer
+            .inject_message(&mut content, "continue")
+            .expect_err("a non-database store must be refused");
+        assert!(error.to_string().contains("quick_check"), "{error}");
+
+        let full = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate full");
+        let wal = temp.path().join("wal.db");
+        std::fs::write(&wal, &full.bytes).unwrap();
+        {
+            let conn = Connection::open(&wal).unwrap();
+            let mode: String =
+                conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)).unwrap();
+            assert_eq!(mode, "wal");
+        }
+        // https://www.sqlite.org/fileformat.html#file_format_version_numbers
+        assert_eq!(
+            std::fs::read(&wal).unwrap()[18..20],
+            [2, 2],
+            "the header says WAL mode"
+        );
+        let trimmed = writer.trim_session_file(&wal, 2, &timeline).expect("trim a WAL-mode store");
+        let (_, msgs) = read_back(&trimmed.bytes);
+        assert_eq!(msgs.len(), 2);
     }
 
     #[test]

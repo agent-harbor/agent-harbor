@@ -1603,6 +1603,8 @@ version = "0.6.14"
 dependencies = [
  "ah-command-trace-client",
  "ah-command-trace-proto",
+ "ah-command-trace-server",
+ "ah-safety-harness",
  "cc",
  "core-foundation 0.10.1",
  "core-foundation-sys",
@@ -2177,6 +2179,7 @@ dependencies = [
 name = "ah-foreign-sqlite"
 version = "0.6.14"
 dependencies = [
+ "libc",
  "libsqlite3-sys",
  "rusqlite",
  "tempfile",
@@ -3011,12 +3014,15 @@ dependencies = [
 name = "ah-recorder"
 version = "0.6.14"
 dependencies = [
+ "ah-command-trace-proto",
+ "ah-command-trace-server",
  "ah-core",
  "ah-domain-types",
  "ah-ipc",
  "ah-passthrough-protocol",
  "ah-proc-contain",
  "ah-rest-api-contract",
+ "ah-safety-harness",
  "anyhow",
  "brotli 7.0.0",
  "byteorder",
@@ -3434,6 +3440,7 @@ dependencies = [
 name = "ah-safety-harness"
 version = "0.6.14"
 dependencies = [
+ "ah-command-trace-proto",
  "libc",
  "tempfile",
  "uuid",
@@ -3625,6 +3632,7 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-passthrough-protocol",
+ "ah-proc-inspect",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",

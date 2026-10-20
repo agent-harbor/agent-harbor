@@ -525,6 +525,14 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
             }
         }
     }
+    // Remote LLM proxy (decision Q15): the proxy's origin and the capture
+    // session its log files this session's requests under.
+    if let Some(llm_proxy) = args.llm_proxy.as_deref().and_then(RecordedLlmProxy::parse) {
+        payload["llm_proxy"] = serde_json::json!({
+            "url": llm_proxy.url,
+            "capture_session_id": llm_proxy.capture_session_id,
+        });
+    }
     Some(SessionEvent::Orchestration(
         ah_rest_api_contract::types::SessionOrchestrationEvent {
             kind: b"session_metadata".to_vec(),
@@ -1147,9 +1155,10 @@ async fn feed_direct_session_file_event(
 #[cfg(test)]
 mod session_metadata_tests {
     use super::{
-        CliGutterPosition, RecordArgs, SessionEvent, detected_recording_terminal_dimensions,
-        explicit_recording_terminal_dimensions, recorder_status_event, session_metadata_event,
-        terminal_status_for_exit_success, validate_runtime_pty_event,
+        CliGutterPosition, RecordArgs, RecordedLlmProxy, SessionEvent,
+        detected_recording_terminal_dimensions, explicit_recording_terminal_dimensions,
+        recorder_status_event, session_metadata_event, terminal_status_for_exit_success,
+        validate_runtime_pty_event,
     };
     use ah_recorder::PtyEvent;
     use ah_rest_api_contract::types::SessionStatus;
@@ -1195,6 +1204,7 @@ mod session_metadata_tests {
             task_prompt: None,
             workspace_provider: None,
             remote_starting_point: None,
+            llm_proxy: None,
             rows: None,
             headless: false,
             overlay_key: 2,
@@ -1409,6 +1419,73 @@ mod session_metadata_tests {
             payload["agent"].is_object(),
             "payload must still carry agent: {payload}"
         );
+    }
+
+    /// Remote LLM Proxy M5 (decision Q15): `AH_RECORD_LLM_PROXY` becomes
+    /// `session_metadata.llm_proxy` with exactly the url and the capture
+    /// session id; without it (or with a malformed or token-bearing value)
+    /// the field is absent.
+    #[test]
+    fn session_metadata_event_emits_llm_proxy_when_set() {
+        let log = write_test_log(
+            "session-metadata-llm-proxy",
+            "verifies session metadata records the remote LLM proxy url and capture session id, \
+             and nothing else, only when AH_RECORD_LLM_PROXY is set\n",
+        );
+        let payload_of = |args: &RecordArgs| -> serde_json::Value {
+            let event = session_metadata_event(args).expect("metadata event must be emitted");
+            let SessionEvent::Orchestration(orchestration) = event else {
+                panic!(
+                    "expected an Orchestration event; {}",
+                    log_failure_hint(&log)
+                );
+            };
+            serde_json::from_slice(&orchestration.payload.expect("payload")).expect("JSON payload")
+        };
+        let mut args = minimal_record_args();
+        args.agent_software = Some("claude".to_string());
+
+        // Unset: no field (negative control).
+        let payload = payload_of(&args);
+        assert!(
+            payload.get("llm_proxy").is_none(),
+            "no llm_proxy without the variable: {payload}; {}",
+            log_failure_hint(&log)
+        );
+
+        // Set: exactly the two values.
+        let recorded = RecordedLlmProxy {
+            url: "https://proxy.example.com:18443".to_string(),
+            capture_session_id: "0190f1d2-3a4b-7c5d-8e6f-0123456789ab".to_string(),
+        };
+        args.llm_proxy = Some(recorded.to_env_value());
+        let payload = payload_of(&args);
+        assert_eq!(
+            payload["llm_proxy"],
+            serde_json::json!({
+                "url": "https://proxy.example.com:18443",
+                "capture_session_id": "0190f1d2-3a4b-7c5d-8e6f-0123456789ab",
+            }),
+            "llm_proxy carries the url and the capture session id: {payload}; {}",
+            log_failure_hint(&log)
+        );
+
+        // A value carrying anything else (a token) is refused whole, and a
+        // malformed one is ignored: neither is recorded.
+        for bad in [
+            r#"{"url":"https://proxy.example.com","capture_session_id":"abc","token":"ahpx_fake"}"#,
+            r#"{"url":"http://proxy.example.com","capture_session_id":"abc"}"#,
+            r#"{"url":"https://proxy.example.com","capture_session_id":"a:b"}"#,
+            "not json",
+        ] {
+            args.llm_proxy = Some(bad.to_string());
+            let payload = payload_of(&args);
+            assert!(
+                payload.get("llm_proxy").is_none() && !payload.to_string().contains("ahpx_fake"),
+                "{bad} must not be recorded: {payload}; {}",
+                log_failure_hint(&log)
+            );
+        }
     }
 
     #[test]
@@ -2040,6 +2117,40 @@ impl SecretShieldingPosture {
     }
 }
 
+/// The session-end monitoring capability, when it must supersede the one the
+/// recorder wrote at start; `None` when the start event still holds.
+///
+/// `claimed_capture` is what the start event claimed (a notification socket
+/// was handed to the session). `capture_observed` is the evidence: the
+/// recorder connected to that socket, which only a capture proxy binds, or at
+/// least one LLM request event was recorded. A claim without evidence means
+/// no capture wrapper ran: the proxy or its redirect shim was missing, or the
+/// agent has no production capture route (amp). The superseding profile then
+/// reports no request capture and, since no proxy was in the traffic path,
+/// shielding `off`. With capture attached, a runtime shielding degrade turns
+/// a `full` posture into `degraded`.
+///
+/// Returns `(capture_attached, secret_shielding)` for
+/// [`monitoring_capabilities_value`]. See `specs/LLM-Request-Capture.md`
+/// §"Monitoring Capability Model".
+fn superseding_monitoring_capability(
+    claimed_capture: bool,
+    capture_observed: bool,
+    initial_shielding: SecretShieldingPosture,
+    shielding_degraded: bool,
+) -> Option<(bool, SecretShieldingPosture)> {
+    let capture_attached = claimed_capture && capture_observed;
+    let shielding = if !capture_attached {
+        SecretShieldingPosture::Off
+    } else if initial_shielding == SecretShieldingPosture::Full && shielding_degraded {
+        SecretShieldingPosture::Degraded
+    } else {
+        initial_shielding
+    };
+    (capture_attached != claimed_capture || shielding != initial_shielding)
+        .then_some((capture_attached, shielding))
+}
+
 /// Compute the *initial* (session-start) shielding posture from configuration.
 ///
 /// `off` when monitoring is disabled, the proxy is not in path, shielding is
@@ -2387,6 +2498,70 @@ mod request_capture_record_tests {
             initial_secret_shielding_posture(false, false),
             SecretShieldingPosture::Off
         );
+    }
+
+    /// HL3: the session-end capability supersedes the start event exactly when
+    /// the evidence contradicts it. A capture claim with no attached proxy and
+    /// no captured request becomes the degraded profile with shielding off; a
+    /// claim that held stays as written, unless the proxy reported a shielding
+    /// degrade. A session that never claimed capture is never upgraded.
+    #[test]
+    fn superseding_monitoring_capability_reports_capture_only_with_evidence() {
+        use SecretShieldingPosture::{Degraded, Full, Off};
+
+        // Claimed, never attached: degraded, and shielding cannot be on
+        // without the proxy in the traffic path.
+        for initial in [Full, Degraded, Off] {
+            assert_eq!(
+                superseding_monitoring_capability(true, false, initial, false),
+                Some((false, Off)),
+                "initial shielding {initial:?}"
+            );
+            // A degrade flag is meaningless without the proxy; still off.
+            assert_eq!(
+                superseding_monitoring_capability(true, false, initial, true),
+                Some((false, Off)),
+                "initial shielding {initial:?} with a stray degrade flag"
+            );
+        }
+
+        // Claimed and attached: the start event holds...
+        assert_eq!(
+            superseding_monitoring_capability(true, true, Full, false),
+            None
+        );
+        assert_eq!(
+            superseding_monitoring_capability(true, true, Off, false),
+            None
+        );
+        assert_eq!(
+            superseding_monitoring_capability(true, true, Degraded, true),
+            None
+        );
+        // ...except for a runtime shielding degrade.
+        assert_eq!(
+            superseding_monitoring_capability(true, true, Full, true),
+            Some((true, Degraded))
+        );
+
+        // Never claimed (no socket, or `--no-monitoring`): nothing to correct,
+        // and evidence never upgrades the start event.
+        for observed in [false, true] {
+            assert_eq!(
+                superseding_monitoring_capability(false, observed, Off, false),
+                None
+            );
+        }
+
+        // The superseding profile is the degraded one.
+        let (capture, shielding) =
+            superseding_monitoring_capability(true, false, Full, false).unwrap();
+        let degraded = monitoring_capabilities_value(false, capture, shielding, false);
+        assert_eq!(degraded["enabled"], true);
+        assert_eq!(degraded["llm_request_capture"], false);
+        assert_eq!(degraded["event_fusion"], "degraded");
+        assert_eq!(degraded["transport"], "command-trace/session-hooks");
+        assert_eq!(degraded["secret_shielding"], "off");
     }
 
     /// M4: the three shielding events carry name/source, counts, direction, and
@@ -3281,6 +3456,72 @@ pub struct RecordArgs {
         env = "AH_RECORD_REMOTE_STARTING_POINT"
     )]
     pub remote_starting_point: Option<String>,
+
+    /// The remote LLM proxy the recorded launch routes through, as the JSON
+    /// object [`RecordedLlmProxy`] (`{"url", "capture_session_id"}`), recorded
+    /// as `session_metadata.llm_proxy` so the remote proxy's capture log can
+    /// be correlated with this recording (`specs/Remote-LLM-Proxy.md` § Client
+    /// side, step 4; decision Q15 of the Remote LLM Proxy milestones).
+    ///
+    /// Read from [`RECORD_LLM_PROXY_ENV`] only: it is deliberately not a
+    /// command-line option. It never carries the device token.
+    #[arg(skip = std::env::var(RECORD_LLM_PROXY_ENV).ok())]
+    pub llm_proxy: Option<String>,
+}
+
+/// The environment variable a launcher hands the recorder the remote LLM
+/// proxy's session metadata in ([`RecordArgs::llm_proxy`]).
+pub const RECORD_LLM_PROXY_ENV: &str = "AH_RECORD_LLM_PROXY";
+
+/// `session_metadata.llm_proxy`: which remote LLM proxy a recorded launch
+/// went through and the capture session its requests are logged under. Both
+/// are non-secret; the proxy binds the capture session to the device token,
+/// which is never recorded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedLlmProxy {
+    /// The proxy's `https://` origin.
+    pub url: String,
+    /// The capture session id the proxy issued.
+    pub capture_session_id: String,
+}
+
+impl RecordedLlmProxy {
+    /// Parse and validate the [`RECORD_LLM_PROXY_ENV`] value: exactly the two
+    /// fields, an `https://` URL without whitespace, and a capture session id
+    /// of 1-128 letters, digits, `-`, `_` and `.`. `None` (with a warning that
+    /// does not echo the value) for anything else, so a malformed value is
+    /// never recorded.
+    pub fn parse(value: &str) -> Option<Self> {
+        let parsed: Self = match serde_json::from_str(value) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                warn!("Ignoring {RECORD_LLM_PROXY_ENV}: not a {{url, capture_session_id}} object");
+                return None;
+            }
+        };
+        let url_ok = parsed.url.starts_with("https://")
+            && parsed.url.len() <= 2048
+            && !parsed.url.chars().any(|c| c.is_whitespace() || c.is_control());
+        let id_ok = !parsed.capture_session_id.is_empty()
+            && parsed.capture_session_id.len() <= 128
+            && parsed
+                .capture_session_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        if url_ok && id_ok {
+            Some(parsed)
+        } else {
+            warn!("Ignoring {RECORD_LLM_PROXY_ENV}: invalid url or capture session id");
+            None
+        }
+    }
+
+    /// The [`RECORD_LLM_PROXY_ENV`] value for this record.
+    pub fn to_env_value(&self) -> String {
+        serde_json::json!({ "url": self.url, "capture_session_id": self.capture_session_id })
+            .to_string()
+    }
 }
 
 /// Extract branch points from a recorded session
@@ -6884,6 +7125,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // unscannable forward) or a strict-mode block, so the session-end capability
     // event can downgrade `secret_shielding` from `full` to `degraded`.
     let secret_shielding_degraded = Arc::new(AtomicBool::new(false));
+    // Set once the listener connects to the notification socket. Only a
+    // capture proxy (`llm-api-proxy`) binds that socket, so a connection is
+    // the evidence that a capture wrapper really runs around the agent: the
+    // launcher hands out the socket whenever monitoring is on, before anyone
+    // knows whether a wrapper can be built. See
+    // `superseding_monitoring_capability`.
+    let notification_capture_attached = Arc::new(AtomicBool::new(false));
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
@@ -6895,6 +7143,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let llm_request_session_id = args.session_id.clone();
         let question_content_tx = question_content_tx.clone();
         let secret_shielding_degraded = secret_shielding_degraded.clone();
+        let notification_capture_attached = notification_capture_attached.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
         let defer_tool_results_to_codex_tui_boundaries = codex_tui_tool_boundary_snapshots_enabled;
         let defer_tool_results_to_gemini_tui_boundaries =
@@ -6914,6 +7163,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             attempt,
                             "Connected to LLM proxy notification socket"
                         );
+                        notification_capture_attached.store(true, Ordering::SeqCst);
                         client = Some(c);
                         break;
                     }
@@ -9626,25 +9876,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             "Drained queued LLM request events after recorded process exit"
         );
     }
-    // If the proxy reported a runtime shielding degrade (an `on`-mode unscannable
-    // forward or a strict-mode block) during the session, re-emit the monitoring
-    // capability event with `secret_shielding: "degraded"` so the durable AHR
-    // capability summary reflects the observed posture. The listener task has
-    // been joined by the drain above, so the flag is now final.
-    if initial_shielding_posture == SecretShieldingPosture::Full
-        && secret_shielding_degraded.load(Ordering::SeqCst)
-    {
-        if let Err(error) = write_monitoring_capabilities_event(
-            &session,
-            args.session_id.as_deref(),
-            args.no_monitoring,
-            has_notification_socket,
-            SecretShieldingPosture::Degraded,
-            session_watcher_active,
-        ) {
-            warn!(%error, "Failed to write degraded shielding capability event to AHR");
-        }
-    }
+    let mut llm_request_events_recovered = 0usize;
     let explicit_request_capture_out_dir = request_capture_out_dir_from_env(&pty_config.env_vars);
     let has_explicit_request_capture_out_dir = explicit_request_capture_out_dir.is_some();
     let request_capture_out_dir =
@@ -9684,6 +9916,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             "Recovered LLM request events from request-capture artifacts after notification drain produced none"
                         );
                     }
+                    llm_request_events_recovered = reconstructed;
                 }
                 Err(error) => {
                     warn!(
@@ -9693,6 +9926,38 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     );
                 }
             }
+        }
+    }
+
+    // The capability event written at start describes what the launch asked
+    // for. Now that the listener has been joined and every LLM request event
+    // is written, supersede it when the evidence says otherwise: request
+    // capture that never attached (no capture proxy bound the notification
+    // socket and no request was captured), or a runtime shielding degrade the
+    // proxy reported (an `on`-mode unscannable forward or a strict-mode
+    // block). The last capability event in an AHR is the authoritative one.
+    if let Some((capture_attached, shielding_posture)) = superseding_monitoring_capability(
+        has_notification_socket,
+        notification_capture_attached.load(Ordering::SeqCst)
+            || llm_request_events_written.saturating_add(llm_request_events_recovered) > 0,
+        initial_shielding_posture,
+        secret_shielding_degraded.load(Ordering::SeqCst),
+    ) {
+        if !capture_attached && has_notification_socket {
+            warn!(
+                "Request capture never attached to this session; recording the degraded \
+                 monitoring capability"
+            );
+        }
+        if let Err(error) = write_monitoring_capabilities_event(
+            &session,
+            args.session_id.as_deref(),
+            args.no_monitoring,
+            capture_attached,
+            shielding_posture,
+            session_watcher_active,
+        ) {
+            warn!(%error, "Failed to write superseding monitoring capability event to AHR");
         }
     }
 

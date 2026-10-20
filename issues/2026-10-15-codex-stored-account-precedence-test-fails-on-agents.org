@@ -53,3 +53,35 @@
   account, or against =model_defaults::agent_model(AgentSoftware::Codex)=, instead of asserting
   =None=. Whether a custom endpoint (=--llm-api=, the =custom_endpoint= case) should suppress
   the policy default is a separate question the spec does not decide.
+
+* Resolved 2026-10-20
+
+  Fixed in the direction this issue suggested, and the diagnosis above held exactly: the
+  assertion predated the behaviour, so it asserted the absence of something
+  [[file:../specs/Configuration.md][Configuration.md]] §"Quality-first model defaults"
+  requires.
+
+  Two changes:
+
+  - =assert!(config.model.is_none())= becomes a comparison against
+    =model_defaults::agent_model(AgentSoftware::Codex)=. That keeps the property the
+    assertion was for -- a model arriving *from the stored account* would not be that value
+    -- without pinning a literal, since =default_model_ids_have_one_source_of_truth= is what
+    keeps the constant central.
+  - =EnvVarGuard::remove("CODEX_MODEL")= in the test's isolation setup.
+    =native_policy_model= reads =CODEX_MODEL= from the process environment as a NATIVE model
+    choice, so without clearing it the new assertion would depend on the developer's shell.
+    That is also why the original failure was first read as host-dependent when it was
+    deterministic.
+
+  One thing deliberately NOT decided: this issue notes that whether a custom endpoint
+  (=--llm-api=) should suppress the policy default is a question the spec does not answer.
+  The loop varies =custom_endpoint= over both values, so a single assertion had to be correct
+  for both. Reading =build_agent_config=, the fallback is
+  =explicit_model.or_else(native_policy_model(..))= gated only on
+  =passthrough_selects_model=; =custom_endpoint= is not an input to it. So one assertion is
+  right for both, and the open question stays open rather than being settled by a test.
+
+  Verified: =just test-rust-package-focused ah-cli --lib -E
+  "test(test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence)"= ->
+  1 test run: 1 passed.

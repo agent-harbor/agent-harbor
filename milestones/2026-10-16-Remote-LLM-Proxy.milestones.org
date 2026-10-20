@@ -2,11 +2,11 @@
 
 * Document
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :last_updated: 2026-10-20
 :current_milestone: M5
-:executive_summary: Remote llm-api-proxy with a name-constrained, server-vouched CA and per-device tokens. M0 done (intercept hosts, constrained CA, trust env); M1 done (serve-remote: TLS-first listener, persistent CA with rotate-ca, well-known CA endpoints, device-token auth, deny-by-default CONNECT, /p/<host>/ base-URL routing); M2 done (shared provider-header mapping in ah-credentials, injection from the proxy host's registry with every agent credential dropped, rotating credentials refused, intercepted hosts without an injection rule refused, device-bound capture sessions with per-session logs, idle/max-age expiry and a per-device cap); M3 done (server: device tokens, device revocation, proxy service token, introspection and the CA fingerprint registration under /api/v1/llm-proxy, open server only, with SQLite/PostgreSQL storage holding only token digests; proxy: ServerIntrospectionVerifier with a positive-only TTL cache that fails closed, capture sessions closed on revocation and open tunnels revalidated, registration pushed at start and after rotation, service token from an owner-only file; `ah servers proxy` CLI over the shared server_access resolution); M4 done (the [llm-proxy] section with url/server/ca-sha256, remote mode when [llm-proxy] url is set or when --llm-api-proxy-url overrides it with an [llm-proxy] trust anchor configured, no new flags; RemoteProxyClient: CA verified against the server's fingerprint report and the optional pin, name-constrained, cached by fingerprint and never written on a failed check, fetched without any credential; device token cached 0600, reused, re-issued exactly once after revocation, a revoked device fails closed; token-authenticated capture session over TLS trusting only the verified CA); M5 next.
-:next_steps: M4 is complete. Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md (in particular the amended Q5: --llm-api-proxy-url selects remote mode only when [llm-proxy] configures a trust anchor or url, overriding the url, and a bare flag keeps /prepare-session; no trust-anchor flags; Q2's per-host account selection; M3's open-server-only routes), then execute M5: the device relay (raw-tls-mitm-launch --remote-proxy), ah-cli launch wiring that calls select_llm_proxy_mode and RemoteProxyClient::prepare before the agent starts, session metadata and the end-to-end tests.
+:executive_summary: Remote llm-api-proxy with a name-constrained, server-vouched CA and per-device tokens. M0 done (intercept hosts, constrained CA, trust env); M1 done (serve-remote: TLS-first listener, persistent CA with rotate-ca, well-known CA endpoints, device-token auth, deny-by-default CONNECT, /p/<host>/ base-URL routing); M2 done (shared provider-header mapping in ah-credentials, injection from the proxy host's registry with every agent credential dropped, rotating credentials refused, intercepted hosts without an injection rule refused, device-bound capture sessions with per-session logs, idle/max-age expiry and a per-device cap); M3 done (server: device tokens, device revocation, proxy service token, introspection and the CA fingerprint registration under /api/v1/llm-proxy, open server only, with SQLite/PostgreSQL storage holding only token digests; proxy: ServerIntrospectionVerifier with a positive-only TTL cache that fails closed, capture sessions closed on revocation and open tunnels revalidated, registration pushed at start and after rotation, service token from an owner-only file; `ah servers proxy` CLI over the shared server_access resolution); M4 done (the [llm-proxy] section with url/server/ca-sha256, remote mode when [llm-proxy] url is set or when --llm-api-proxy-url overrides it with an [llm-proxy] trust anchor configured, no new flags; RemoteProxyClient: CA verified against the server's fingerprint report and the optional pin, name-constrained, cached by fingerprint and never written on a failed check, fetched without any credential; device token cached 0600, reused, re-issued exactly once after revocation, a revoked device fails closed; token-authenticated capture session over TLS trusting only the verified CA); M5 done (device relay raw-tls-mitm-launch --remote-proxy holding the device token, which reaches it on a pre-filled named pipe and never the agent; ah wiring that prepares token, verified CA and capture session before the agent starts, independent of --no-monitoring, with exported provider credentials scrubbed and the placeholder set; refusals with no fallback for agy on macOS, ACP, cloud agents and devcontainer/VM executors; recorded launches open the capture session before the recorder and record it as session_metadata.llm_proxy; end-to-end tests against the real server, serve-remote and ah).
+:next_steps: All milestones are complete. Verify a remote-mode launch under the default Linux and macOS sandboxes against a proxy on another host (the e2e tests run unsandboxed on loopback). Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md, in particular the amended Q5 (no trust-anchor flags), Q2 (per-host account selection), M3's open-server-only routes, and M5's token transport (a named pipe in the launch output directory), its refusals (agy on macOS, ACP, cloud agents, devcontainer/VM executors) and the Q12 departure from the exported-credential precedence in remote mode.
 :END:
 
 * Introduction
@@ -628,7 +628,7 @@ Give =ah= a configuration section and a client that obtains a device token and a
 
 ** M5: Launch Integration and End-to-End Verification
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M4
 :complexity: large
 :END:
@@ -637,79 +637,120 @@ Wire remote mode into =ah <agent>=: the device relay, the agent environment, ses
 
 *** Deliverables
 
-- [ ] Device relay mode =raw-tls-mitm-launch --remote-proxy ...= (Q6): loopback relay, no local CA, adds =Proxy-Authorization= itself, tunnels non-provider =CONNECT= locally (Q8).
-- [ ] =ah-cli= wiring in =agent_launchers.rs= and =agent/start.rs= that applies remote mode independently of =--no-monitoring=, scrubs operator-exported provider credentials and sets =PROXY_PLACEHOLDER_API_KEY= (Q12), fails on affected Go agents on macOS (Q11), and fails the launch on any proxy error with no fallback.
-- [ ] =AH_RECORD_LLM_PROXY= recorded as =session_metadata.llm_proxy= in the AHR recording (Q15).
-- [ ] A probe agent binary for the end-to-end tests that reports its environment, argv and files touched.
-- [ ] Documentation: =specs/Credentials-Management.md=, =specs/LLM-Request-Capture.md=, the CLI specs, and the status of [[file:../specs/Remote-LLM-Proxy.md][specs/Remote-LLM-Proxy.md]].
+- [x] Device relay mode =raw-tls-mitm-launch --remote-proxy ...= (Q6): loopback relay, no local CA, adds =Proxy-Authorization= itself, tunnels non-provider =CONNECT= locally (Q8).
+- [x] =ah-cli= wiring in =agent_launchers.rs= and =agent/start.rs= that applies remote mode independently of =--no-monitoring=, scrubs operator-exported provider credentials and sets =PROXY_PLACEHOLDER_API_KEY= (Q12), fails on affected Go agents on macOS (Q11), and fails the launch on any proxy error with no fallback.
+- [x] =AH_RECORD_LLM_PROXY= recorded as =session_metadata.llm_proxy= in the AHR recording (Q15).
+- [x] A probe agent binary for the end-to-end tests that reports its environment, argv and files touched.
+- [x] Documentation: =specs/Credentials-Management.md=, =specs/LLM-Request-Capture.md=, the CLI specs, and the status of [[file:../specs/Remote-LLM-Proxy.md][specs/Remote-LLM-Proxy.md]].
 
 *** Verification
 
 - test_name: e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated
-  description: (Planned file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs.) With a real server, serve-remote and a simulated provider on loopback, ah launches the probe agent in remote mode; the provider sees the proxy-host credential, the agent's environment holds only the placeholder and neither the device token nor the real secret; direct requests without a token and with a bogus token are rejected with the provider's request count unchanged; a wrong ca-sha256 pin fails the launch before the agent starts.
-  status: pending
-  vacuity_guard: Asserts the provider received exactly one request carrying the fake real key, and the probe agent's report is present and non-empty.
-  negative_control: The wrong-pin launch leaves no probe report and no provider request.
-  falsifying_mutation: Passing the device token to the agent environment, or forwarding the placeholder upstream, turns the test red.
+  file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+  description: With a real server, serve-remote and a simulated provider on loopback, ah launches the probe agent in remote mode; the provider sees the proxy-host credential, the agent's environment holds only the placeholder and neither the device token nor the real secret; direct requests without a token and with a bogus token are rejected with the provider's request count unchanged; a wrong ca-sha256 pin fails the launch before the agent starts. This is the campaign's acceptance test.
+  status: passing 2026-10-20
+  vacuity_guard: Asserts the provider received exactly one request carrying the fake real key, the agent went through the loopback relay, the relay is among the agent's ancestors (whose /proc the probe read), the file scan covered at least three files, and the probe agent's report is present and non-empty.
+  negative_control: The wrong-pin launch leaves no probe report and no provider request, and its diagnostic names the pin that disagrees with the server's report.
+  falsifying_mutation: Passing the device token to the agent environment (an extra variable on the relay command) failed it ("environment variable AH_REMOTE_PROXY_TOKEN does not carry the device token"); forwarding the placeholder upstream (not dropping agent credential headers in the injection) failed it (the provider saw ["ah-proxy-managed", <host key>]).
   allowed_mocks: Loopback HTTPS provider simulator and a probe agent binary instead of a real agent (external determinism, no metered API calls).
 
 - test_name: e2e_remote_proxy_revoked_device_token_rejected_before_upstream_connection
-  description: (Planned file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs.) After the device token is revoked on the server, a request through the relay is rejected and the provider sees no new connection.
-  status: pending
-  vacuity_guard: Asserts a request succeeded before revocation.
-  negative_control: A second device's token still works.
-  falsifying_mutation: Caching positive introspection results indefinitely lets the revoked token through.
+  file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+  description: After the device token is revoked on the server while the agent runs (the probe holds its request until the test has revoked it), a request through the relay is rejected (401 relayed to the agent) and the provider sees no new connection.
+  status: passing 2026-10-20
+  vacuity_guard: Asserts a request succeeded before revocation (a first launch, provider count 1).
+  negative_control: A second device's token (issued by the server for another device id) still opens a capture session and reaches the provider with the proxy-host key.
+  falsifying_mutation: Caching positive introspection results indefinitely (the cache always fresh, and kept with TTL 0) let the revoked token through (the held request got 200).
   allowed_mocks: Loopback HTTPS provider simulator (external determinism); TTL set to 0 (duration reduction).
 
 - test_name: e2e_remote_proxy_rotated_ca_picked_up_on_next_launch
-  description: (Planned file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs.) After rotate-ca and restart, the next launch fetches the new certificate and the agent's TLS connection succeeds through the relay.
-  status: pending
+  file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+  description: After rotate-ca and restart (same port), the next launch fetches the new certificate and the agent's TLS connection succeeds through the relay.
+  status: passing 2026-10-20
   vacuity_guard: Asserts the cached fingerprint changed to the new value.
-  negative_control: A launch without rotation reuses the cache.
-  falsifying_mutation: Skipping the refetch makes the agent's TLS handshake fail against the new CA.
+  negative_control: A launch without rotation reuses the cache (same cache file inode, same fingerprint).
+  falsifying_mutation: Skipping the refetch (using the cached CA whatever the server reports) failed it: the launch after the rotation could not even open its capture session ("invalid peer certificate: BadSignature"), so it fails before the agent's own handshake would.
   allowed_mocks: Loopback HTTPS provider simulator and probe agent (external determinism).
 
 - test_name: e2e_remote_proxy_unreachable_fails_launch_without_fallback
-  description: (Planned file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs.) With the remote proxy stopped, the launch fails with a diagnostic naming the proxy, the agent never starts, and the provider sees no direct request.
-  status: pending
+  file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+  description: With the remote proxy stopped, the launch fails with a diagnostic naming the proxy, the agent never starts, and the provider sees no direct request (the probe is given the provider's loopback address as its direct route, so a fallback would be counted).
+  status: passing 2026-10-20
   vacuity_guard: Asserts the same launch succeeds with the proxy running.
   negative_control: The diagnostic contains no token or secret.
-  falsifying_mutation: Falling back to direct provider access makes the provider see a request.
+  falsifying_mutation: Falling back to direct provider access (launching the plain agent when preparation fails) failed it ("the agent never started").
   allowed_mocks: Loopback HTTPS provider simulator and probe agent (external determinism).
 
 - test_name: device_relay_keeps_token_out_of_child_env_argv_and_files
-  description: (Planned file: crates/llm-api-proxy/tests/device_relay.rs.) The relay's child (probe agent) has no device token in its environment, argv or any file under its home or working directory, while the remote proxy receives the token on every request.
-  status: pending
-  vacuity_guard: Asserts the remote proxy saw the token and the scan covered a non-empty set of files.
-  negative_control: The placeholder key is present in the child environment.
-  falsifying_mutation: Exporting the token as HTTPS_PROXY credentials turns the test red.
-  allowed_mocks: Static device-token verifier on the remote proxy (server introspection covered in M3).
+  file: crates/llm-api-proxy/tests/device_relay.rs
+  description: The relay's child (probe agent) has no device token or capture session id in its environment, argv, any file under its home, working directory or the relay's output directory, or the /proc cmdline and environ of any ancestor; the credential FIFO is already unlinked while the agent runs; while the remote proxy receives the token on every request.
+  status: passing 2026-10-20
+  vacuity_guard: Asserts the remote proxy served the request under the token's capture session (its requests.jsonl has one line, the provider saw the injected key) and the scan covered the probe's report and the relay's launcher.json.
+  negative_control: The placeholder key is present in the child environment and never reaches the provider.
+  falsifying_mutation: Exporting the token as HTTPS_PROXY credentials (http://id:token@relay) failed it ("environment variable HTTPS_PROXY carries no credential").
+  allowed_mocks: Static device-token verifier on the remote proxy (server introspection covered in M3); loopback HTTPS provider simulator; probe agent.
 
 - test_name: device_relay_tunnels_non_provider_connect_locally
-  description: (Planned file: crates/llm-api-proxy/tests/device_relay.rs.) A CONNECT from the child to a non-provider loopback target is tunnelled by the relay directly, and the remote proxy sees no request for it.
-  status: pending
-  vacuity_guard: Asserts data round-trips through the tunnel.
-  negative_control: A provider-host CONNECT is forwarded to the remote proxy.
-  falsifying_mutation: Forwarding all CONNECTs to the remote proxy yields a 403 for the non-provider target.
-  allowed_mocks: Loopback decoy target (blast-radius containment).
+  file: crates/llm-api-proxy/tests/device_relay.rs
+  description: A CONNECT from the child to a non-provider loopback target is tunnelled by the relay directly, and the remote proxy sees no request for it.
+  status: passing 2026-10-20
+  vacuity_guard: Asserts data round-trips through the tunnel (the target answers pong:ping) and the target accepted exactly one connection.
+  negative_control: A provider-host CONNECT is forwarded to the remote proxy (served with the injected key; the capture log holds only that request).
+  falsifying_mutation: Forwarding all CONNECTs to the remote proxy yielded a 403 for the non-provider target.
+  allowed_mocks: Loopback echo target (blast-radius containment); loopback HTTPS provider simulator.
 
 - test_name: session_metadata_event_emits_llm_proxy_when_set
   file: crates/ah-tui/src/record.rs
-  description: With AH_RECORD_LLM_PROXY set, the session_metadata event carries llm_proxy with the proxy url and capture session id; without it, the field is absent.
-  status: pending
+  description: With AH_RECORD_LLM_PROXY set, the session_metadata event carries llm_proxy with the proxy url and capture session id; without it, the field is absent; a value carrying another field (a token), a non-https URL or an invalid id is not recorded.
+  status: passing 2026-10-20
   vacuity_guard: Asserts the exact values in the emitted event.
   negative_control: The unset case omits the field.
-  falsifying_mutation: Ignoring the variable drops the field and turns the test red.
+  falsifying_mutation: Ignoring the variable dropped the field and turned the test red.
   allowed_mocks: none
+
+- test_name: e2e_remote_proxy_recorded_launch_records_and_joins_capture_session
+  file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+  description: (Added in M5.) A recorded direct launch (ah claude --no-monitoring) opens the capture session before the recorder starts; the AHR recording's session_metadata.llm_proxy names the proxy URL and that capture session (never the token), and the inner launch joins it: the proxy issued exactly that one session and logged the agent's one request under it. Also shows remote mode applies with --no-monitoring.
+  status: passing 2026-10-20
+  vacuity_guard: Asserts the agent's request reached the provider with the proxy-host key.
+  negative_control: The recording file and the metadata contain no device token.
+  falsifying_mutation: Never joining the recorded capture session (=joined_capture_session= returning =None=) failed it: the proxy issued two capture sessions, the recorded one and the inner launch's own.
+  allowed_mocks: Loopback HTTPS provider simulator and probe agent (external determinism).
+
+- test_name: e2e_remote_proxy_invalid_config_layer_naming_llm_proxy_fails_closed
+  file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+  description: (Added in the M5 review.) The user configuration naming [llm-proxy] gets a syntax error, so the loader drops the layer: the launch is refused with a diagnostic naming that file, the agent never starts and the provider sees no request. An invalid layer that does not mention [llm-proxy] still launches the agent, unrouted, as before remote mode existed.
+  status: passing 2026-10-20
+  vacuity_guard: Asserts the valid file launches through the relay first.
+  negative_control: The invalid file without [llm-proxy] launches the agent (the refusal is specific to a source that could set the section).
+  falsifying_mutation: Dropping the invalid-layer refusal (=unresolved_llm_proxy_source= never consulted for a loaded configuration) failed it: the launch was not refused with a diagnostic naming the file (the layer, and with it [llm-proxy], silently vanished).
+  allowed_mocks: Loopback HTTPS provider simulator and probe agent (external determinism).
 
 *** Key Source Files
 
-- crates/llm-api-proxy/src/main.rs - =raw-tls-mitm-launch --remote-proxy=
-- crates/llm-api-proxy/src/remote/relay.rs - new device relay
-- crates/ah-cli/src/agent_launchers.rs - =wrap_command_with_transparent_request_capture_backend=, =append_raw_mitm_proxy_child_env=, =request_capture_ca_injection=, =find_llm_api_proxy_bin=
-- crates/ah-cli/src/agent/start.rs - =request_capture_should_wrap_agent=, =prepare_agent_command_with_optional_request_capture=
-- crates/ah-agents/src/llm_credentials.rs - =PROXY_PLACEHOLDER_API_KEY=
-- crates/ah-tui/src/record.rs - =session_metadata= event
+- crates/llm-api-proxy/src/main.rs - =raw-tls-mitm-launch --remote-proxy= (=run_remote_relay_launch=)
+- crates/llm-api-proxy/src/remote/relay.rs - new device relay (=DeviceRelay=, =run_launch=, =create_credential_fifo= / =read_credential_fifo=)
+- crates/llm-api-proxy/src/bin/remote-proxy-probe-agent.rs - new probe agent
+- crates/ah-cli/src/agent/remote_llm_proxy.rs - new: every remote-mode launch step
+- crates/ah-cli/src/agent_launchers.rs - =AgentLaunch::run_with_recording= (capture session opened before the recorder)
+- crates/ah-cli/src/agent/start.rs - =AgentStartArgs= (=remote_llm_proxy= skip field), =run=, =exec_agent_with_optional_request_capture=, =prepare_agent_command_with_optional_request_capture=
+- crates/ah-cli/src/llm_proxy_client.rs - =RemoteProxyClient::verified_ca_and_token=
+- crates/ah-agents/src/llm_credentials.rs - =PROXY_PLACEHOLDER_API_KEY=, =AGENT_CREDENTIAL_ENV_VARS= (used, unchanged)
+- crates/ah-tui/src/record.rs - =session_metadata= event, =RecordedLlmProxy=, =RECORD_LLM_PROXY_ENV=
 - crates/ah-cli/tests/remote_llm_proxy_e2e.rs - new end-to-end tests
 - crates/llm-api-proxy/tests/device_relay.rs - new relay tests
-- specs/Credentials-Management.md, specs/LLM-Request-Capture.md, specs/Remote-LLM-Proxy.md
+- specs/Credentials-Management.md, specs/LLM-Request-Capture.md, specs/Remote-LLM-Proxy.md, specs/CLI/server.md, specs/CLI/direct-launchers.md
+
+*** Implementation Details
+
+- *Relay (Q6/Q8).* =llm-api-proxy raw-tls-mitm-launch --remote-proxy URL --remote-proxy-ca PEM --remote-proxy-ca-sha256 HEX --remote-proxy-credential-fifo PATH= (internal helper options, no =ah= flag was added) runs =remote::relay::run_launch=: it re-checks the CA file against the verified fingerprint and =require_name_constrained=, copies it to =OUT/remote-proxy-ca.pem=, binds a loopback listener, and starts the agent with =HTTPS_PROXY=/=https_proxy= at it, =NO_PROXY=/=no_proxy= replaced by loopback only (an inherited =NO_PROXY= cannot exempt a provider host), and the per-agent trust variables (=TrustEnvFlags::for_agent=, unchanged table) pointing at the copy. A provider-host =CONNECT= (=remote_proxy_intercept_hosts()=) goes over TLS trusting only the verified CA with the relay's own =Proxy-Authorization: Basic base64(id:token)=; a refusal is passed back verbatim; any other target is tunnelled locally; a non-=CONNECT= request gets =405 remote_relay_connect_only=. Every local-interception option is refused with =--remote-proxy= (clap =conflicts_with_all=), and the trust-class floor is resolved first as in the local launch.
+- *Token transport.* FC7 DECISION: the token reaches the relay through a pre-filled named pipe, not an inherited descriptor. An inherited descriptor (first implementation) does not survive every launch substrate: the Linux namespace sandbox (on by default for =ah claude=) marks every descriptor above stderr close-on-exec (=sandbox-core= =mark_inherited_fds_cloexec=), and the macOS sandbox launcher =exec=s after applying its profile. =create_credential_fifo= makes a =0600= FIFO in a fresh =0700= directory under the launch's output directory (which both sandbox arms already make visible to the wrapper), writes the JSON payload into the pipe and keeps a read-write descriptor open for the launcher's lifetime (close-on-exec except on macOS, where it must survive the sandbox =exec=; the relay drains the pipe before the agent starts, so an inheriting agent finds it empty). =read_credential_fifo= refuses anything but a FIFO owned by the user with no group/other bits in such a directory, opens it =O_NOFOLLOW|O_NONBLOCK=, checks it is the same inode, unlinks it and its directory at once, and reads one line (30 s timeout). The pipe's contents are never on disk. Non-Unix hosts are refused.
+- *Residual (documented in LLM-Request-Capture.md).* An unsandboxed agent runs as the same user and could read the token cache (=device-token.json=, =0600=, M4) or attach to the relay; keeping the token out of the agent's environment, argv, files and its ancestors' =/proc= cmdline/environ prevents disclosure through logs, transcripts and tool output, not a hostile agent with the user's privileges.
+- *ah-cli wiring.* All logic is in =agent/remote_llm_proxy.rs=. =resolve_for_launch= (called in =run= just before =build_agent_config=) loads the layered configuration, calls =select_llm_proxy_mode= (Q5) and keeps the loaded =ConfigResult= in the launch plan, because =scrub_internal_env_vars= removes =AH_HOME= before the command is prepared (found by the first e2e run: the later load could not resolve =[servers.home]=). In remote mode =build_agent_config= gets =ResolvedCredentials::EnvironmentFallback= (no stored account of the device's registry is projected into the session home; =--account= names the proxy host's account and travels in the capture session), and =launch_config= gives the adapter =placeholder_api_key(PROXY_PLACEHOLDER_API_KEY)= and =copy_credentials(false)= (some adapters, e.g. qwen, grok and agy, copy the developer's login whenever =copy_credentials= is set, whatever key is configured). /Review fix (2026-10-20):/ the first version decided remote mode after =build_agent_config= and relied on the placeholder alone, so a stored =--account= or the developer's own login of those adapters could still be projected into the agent's home. =prepare_agent_command= prepares the proxy *before* the agent command is built, then wraps it: the agent's env copied, every =AGENT_CREDENTIAL_ENV_VARS= entry removed and the agent's own role variables set to the placeholder (Q12), =AH_RECORD_LLM_PROXY= dropped, =AH_REQUEST_CAPTURE_ACTIVE=1=, and the CA copied into the output directory. The wrapper reports =capture_wrapped = true= so the macOS and Linux sandbox arms carry its =--out-dir= in.
+- *Refusals.* FC7 DECISION: remote mode refuses (with a diagnostic, never a direct launch) =agy= on macOS (Q11), the ACP client (its socket path bypasses the wrapper and the relay cannot attribute the nested agent), the browser-automation =cloud-*= agents, and devcontainer/VM executors (the guest starts the agent outside this device's relay). FC7 DECISION: when the typed configuration cannot say whether =[llm-proxy]= is set (=load_config= fails, or a layer was dropped as invalid under =FileLayerPolicy::IgnoreInvalid=, which would silently drop a =[llm-proxy]= section with a typo beside it), =unresolved_llm_proxy_source= consults the raw text: the launch is refused when a source it could not use mentions =llm-proxy= (or =llm_proxy=, or an =AH_LLM_PROXY*= variable is set), and otherwise proceeds as before, because the launch's other configuration readers deliberately tolerate a configuration problem. Unreadable layers count as not mentioning it (the loader keeps launches working past an administrator's unreadable system file). /Review fix (2026-10-20):/ the first version refused every launch whose configuration failed to load, regressing ordinary launches with a =--cwd= repository whose configuration does not resolve, and missed the invalid-layer case.
+- *Recorded launches (Q15).* FC7 DECISION: =AgentLaunch::run_with_recording= calls =prepare_recorded_launch= before the in-process recorder starts, so =RecordArgs::llm_proxy= (and the recorder env =AH_RECORD_LLM_PROXY=) carry ={url, capture_session_id}=; the inner =ah agent start= joins that session (=RemoteProxyClient::verified_ca_and_token=: verified CA + cached token, no second session) instead of opening another. =RecordArgs::llm_proxy= is =#[arg(skip = env)]=: read from the environment only, not a new =ah agent record= option. =RecordedLlmProxy::parse= accepts exactly the two fields (https URL, id charset), so a token-bearing value is never recorded.
+- *FC4 overlap (launch-flag composition / request-capture defaults).* Touched, additively: =agent/start.rs= — new skip field =AgentStartArgs::remote_llm_proxy=; in =run=, one call to =resolve_for_launch= + =launch_config= before =let proxied=, =proxied= gated on =remote_llm_proxy.is_none()=, and the =/prepare-session= branch condition =if let (Some(proxy_url), None) = (&self.llm_api_proxy_url, &self.remote_llm_proxy)=; =exec_agent_with_optional_request_capture= takes the spawn path when remote; =prepare_agent_command_with_optional_request_capture= has an early remote branch. =agent_launchers.rs= — =AgentLaunch::run_with_recording= (one call + one =RecordArgs= field). =common_agent_flags.rs=, =agent/vm_provisioning.rs=, =agent/start_tests.rs= — the new field in struct literals. No request-capture or flag-composition code was refactored; =request_capture_ca_injection= and the capture wrapper are untouched.
+- *Name-constraint integration test.* The spec's "a certificate for a host outside the name constraints, signed by the proxy CA, is rejected by the agent's TLS stack" is covered by M0's =remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks= (rustls, curl and Node.js); no new test was needed.
+- *Probe agent.* No existing test probe fit (the M9 stand-ins are Python scripts reporting one variable). =remote-proxy-probe-agent= (a new bin of =llm-api-proxy=, like =tpwi-m20-broker-probe=) records argv, environment, cwd, files read/written, its ancestors' =/proc= cmdline/environ, =--check-path= existence, an optional =CONNECT= round trip, and sends one provider request via =HTTPS_PROXY= (or =--direct-addr= without it); =--ready-file= / =--wait-for= hold the request for the revocation test.
+- *Mutation checks (2026-10-20).* Each was applied alone by a script (perl substitution), the named test run with =just test-rust-package-focused= (the proxy binary rebuilt for proxy-side mutations), and the file restored and =cmp=-checked; all nine went red, as recorded on each test. The review (2026-10-20) re-ran four with a script applying each alone and =cmp=-checking the restore: the device token as an extra relay environment variable (acceptance test red: "environment variable AH_REMOTE_PROXY_TOKEN does not carry the device token"), a direct fallback in =prepare_agent_command= (launching the plain agent when =prepare_relay= fails: the unreachable test red, the agent having started with route =direct=), the invalid-layer refusal removed and the recorded-session join removed (both red, as recorded on their tests). One first attempt (the indefinite-cache mutation) did not compile and was redone; the HTTPS_PROXY-credential mutation first failed on the probe's URL parser and was redone after the probe learned to ignore user info, so it now fails on the environment check itself.
+- *Test runs (2026-10-20, base =83e215b74=).* New tests: =remote_llm_proxy_e2e= 5/5, =device_relay= 2/2, =session_metadata_event_emits_llm_proxy_when_set= and the new unit tests in =remote/relay.rs= (8) and =agent/remote_llm_proxy.rs= (2) pass. =just test-rust-package llm-api-proxy=: 862 passed, 2 failed (=test_openai_responses_api_format=, a model-name default, and =t_a_granted_session_runs_the_broker_under_its_own_account=, whose M18 isolation probe is not built), both failing identically on =origin/agents= (the M3 run recorded the same two). =just test-rust-package ah-tui=: 2094 passed, 13 failed; 12 fail identically on =origin/agents= (model-default tests, a mouse-selection test, and four =snapshot_indicator_*= tests), and =snapshot_indicator_gutter_line_correspondence= passed when re-run alone on this tree (a load flake on the shared host). =just test-rust-package ah-cli= over the launch selections (=remote_llm_proxy_e2e=, =remote_proxy_client=, =servers_proxy_cli=, =monitor_bootstrap_harness=, and the library's =agent_launchers::=, =agent::start=, =remote_llm_proxy=, =request_capture=, =common_agent_flags=, =llm_proxy= tests): 405 passed, 1 failed (=test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence=, failing identically on =origin/agents=). =cargo clippy --all-targets -D warnings= on the three changed crates is clean, =cargo fmt --check= is clean, =prek run --files= on every changed file passes, and =ah lint --check-tests= on this file reports no issues. Review re-run (2026-10-20, after the review fixes): =remote_llm_proxy_e2e= 6/6 (with the new invalid-layer test); =device_relay= and the =remote::relay= unit tests 10/10; the ah-cli launch selection above 408 passed, 1 failed (the same =test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence=); =just test-rust-package llm-api-proxy= 862 passed, 2 failed (the same two); =just test-rust-package ah-tui record= 147/147; clippy =--all-targets -D warnings= on the three crates, =cargo fmt --check=, =prek run --files= and =ah lint --check-tests= clean. A one-off run of the recorded e2e launch without =--no-sandbox= (the Linux namespace sandbox) showed the FIFO hand-off working inside the sandbox (the relay started the agent behind it) but the relay's connection to the loopback test proxy failing (502) from inside the sandbox, presumably because the sandbox does not reach the host's loopback listener; it failed closed; the sandboxed remote path is therefore not covered end to end.

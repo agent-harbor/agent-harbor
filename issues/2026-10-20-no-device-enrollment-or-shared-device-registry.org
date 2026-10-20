@@ -1,0 +1,63 @@
+#+TITLE: No command enrolls a second device, the device registry is local and unverified, and identity keys never rotate
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ 38db6f667 (code reading while implementing HBR4)
+  :area: crates/ah-vault/src/vault.rs (=create_first_device=, =approve_enrollment=, =revoke_device_with_passphrase=, =read_devices=), crates/ah-vault/src/device.rs (=DeviceRoster=, =DeviceRecord=, =verify_device_invite=), crates/ah-vault/src/umk.rs (=WrappedVault::rotate_umk=), crates/ah-cli/src/credentials/commands.rs (=ah credentials device=), crates/ah-vault-sync-client
+  :END:
+
+* Observed
+
+  1. *No production path enrolls a second device.* =Vault::approve_enrollment=,
+     =generate_device= and =new_enrollment_request= are called only by library tests.
+     =ah credentials init= creates a new vault (a first device). In practice, and in the
+     HBR1 and HBR4 two-device tests, a second device "joins" by receiving =vault/umk.json=
+     and has no device keypair, no =this-device.json= and no roster entry.
+  2. *The device roster is local.* =vault/devices.json= is written by
+     =create_first_device= and =approve_enrollment= and read by =ah credentials device
+     list=, but nothing syncs it: =ah-vault-sync-client= does not call the platform's
+     =/api/v1/vault/devices= endpoints. Device A cannot learn device B's public keys.
+  3. *Roster records are never verified.* =verify_device_invite= has no caller outside
+     =device.rs=, and the first device's record has an empty =inviter_signature=.
+  4. *Revocation leaves no record.* =revoke_device_with_passphrase= removes the roster
+     entry, so a revoked device and an unknown one cannot be told apart.
+  5. *Identity keys never rotate.* Revocation rotates the UMK, but
+     =WrappedVault::rotate_umk= re-wraps the same identity X25519 and Ed25519 keypairs
+     under the new UMK. A revoked device that held the UMK could unwrap them, and
+     nothing replaces them.
+
+* Expected
+
+  [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]]
+  §"Device Enrollment and Trust": an additional device generates its own keypair, an
+  already-trusted device wraps the UMK to it after a fingerprint comparison, and "the
+  inviter *signs* the new device key with their Ed25519 key"; revocation drops the
+  device's keys and triggers a UMK rotation "when the threat warrants it".
+
+  HBR4 ([[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]]
+  § "Moving history between devices") was specified with bundles wrapped to the
+  recipient device's X25519 key and signed by the source device's Ed25519 key, rejecting
+  an unknown or revoked source. Items 1 to 4 make that impossible, so by operator
+  decision HBR4 seals bundles to the vault identity keys instead. Within one vault this
+  costs no confidentiality (every device holds the UMK), but it loses per-device source
+  attribution. Item 5 means a revoked device can still sign bundles the vault accepts
+  and read bundles exported after its revocation, so a "revoked source" cannot be
+  rejected at all.
+
+* Suggested direction
+
+  - =ah credentials device enroll= on a device that holds the UMK: generate the device
+    keypair if missing, seal it at rest, sign the record with the identity key, and add
+    it to the roster; the first device signs its own record the same way.
+  - Sync device records (for example as personal vault objects over the existing
+    =/api/v1/vault/objects= push and pull, or through =/api/v1/vault/devices=), merging a
+    pulled record only after its inviter signature verifies.
+  - Keep revoked devices in the roster (id, name, time) instead of deleting them.
+  - Rotate the identity keypairs on revocation (re-wrapping team keys and re-publishing
+    the public keys), or derive a per-epoch signing key, so that a revoked device's
+    signatures stop verifying.
+  - Once those exist, HBR4 bundles can name the source device verifiably and reject a
+    revoked one; the bundle format already carries the device labels and a version
+    byte for that change.

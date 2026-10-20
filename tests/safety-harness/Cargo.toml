@@ -12,6 +12,9 @@ description = "Fail-closed defence layers for tests that drive destructive-shape
 publish = false
 
 [dependencies]
+# The shim artifact's name, and the exec-veto switch, come from the protocol
+# crate so the harness cannot disagree with the shim about either.
+ah-command-trace-proto = { workspace = true }
 libc = { workspace = true }
 tempfile = { workspace = true }
 uuid = { workspace = true }

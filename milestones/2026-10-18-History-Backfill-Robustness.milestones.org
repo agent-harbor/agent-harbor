@@ -4,9 +4,9 @@
 :PROPERTIES:
 :status: in_progress
 :last_updated: 2026-10-20
-:current_milestone: HBR4
-:executive_summary: HBR1 to HBR3 done: email-named profiles work end to end, push and backfill name every profile they skip, each backfill sweep reports a typed outcome (signed out is never an empty success) and names a stale session to refresh, and provider reads are paced, stop when the account is throttled, resume later without refetching what is captured, report a page-scraped fallback as partial, and read each ChatGPT conversation under the account that listed it. Next: move history between devices with a sealed export and import, then the end-to-end run.
-:next_steps: Execute HBR4 (history export and import), then the end-to-end run HBR5, which also confirms the ChatGPT 404 diagnosis on the affected profile from the per-context counts the host logs. The type-check errors in chat-history-gemini.test.ts predate HBR2 and remain to be fixed.
+:current_milestone: HBR5
+:executive_summary: HBR1 to HBR4 done: email-named profiles work end to end, push and backfill name every profile they skip, each backfill sweep reports a typed outcome (signed out is never an empty success) and names a stale session to refresh, and provider reads are paced, stop when the account is throttled, resume later without refetching what is captured, report a page-scraped fallback as partial, and read each ChatGPT conversation under the account that listed it. History moves between devices of one vault as an AHH1 bundle sealed to and signed by the vault identity keys (not per-device keys, by operator decision: no device enrollment or shared registry exists yet), imported only after full verification and under the backfill precedence rules. Next: the end-to-end run.
+:next_steps: Execute the end-to-end run HBR5 (the executor host exports the bundle and the workstation imports it, both unlocked into the same vault), which also confirms the ChatGPT 404 diagnosis on the affected profile from the per-context counts the host logs. The type-check errors in chat-history-gemini.test.ts predate HBR2 and remain to be fixed. Device enrollment, a shared device registry and identity-key rotation (needed for per-device source attribution and revoked-source rejection) are recorded in issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org.
 :END:
 
 * Introduction
@@ -308,32 +308,79 @@ Independent review of the second fail-closed follow-up, 2026-10-20, under the sa
 
 ** HBR4: History export and import between devices
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: high
 :END:
 
 *** Deliverables
 
-- [ ] =ah chat-history export --to-device= and =ah chat-history import= as specified. =AHH1= bundles: the data key is wrapped to the recipient's vault X25519 key, the bundle is signed by the source device's Ed25519 key, and every session is written through the existing upsert and precedence rules.
-- [ ] Rejection before any write: another recipient, an unknown or revoked source, a bad signature, or a truncated body.
-- [ ] Mark the spec section ✓ with an Implementation Status note, and document both commands in the CLI specs.
+- [x] =ah chat-history export --to-device= and =ah chat-history import= as specified. =AHH1= bundles: the data key is wrapped to the vault's identity X25519 key, the bundle is signed by the vault's identity Ed25519 key (operator decision, below: not per-device keys), and every session is written through the existing upsert and precedence rules.
+- [x] Rejection before any write: a bundle wrapped to another vault's identity key (another recipient), a bundle not signed by this vault's identity key (unknown source; a revoked source cannot be told apart, because identity keys never rotate), a bad signature, or a truncated body.
+- [x] Mark the spec section ✓ with an Implementation Status note, and document both commands in the CLI specs.
 
 *** Verification
 
 - test_name: chat_history_bundle_round_trip
-  description: Two devices of one test vault: export from A to B, import on B; turns, citations and source captures match.
-  status: pending
+  file: crates/ah-cli/tests/chat_history_bundle_e2e.rs
+  description: Two devices of one test vault (B holds A's =umk.json=): export from A, import on B; turns, citations, routing columns and source captures match exactly, re-sealed under B's history key and searchable on B.
+  status: passing 2026-10-20
+  vacuity_guard: Asserts A holds four sessions, three with captures and each with a citation, before export; the import reports inserted=4; B's decrypted entries equal A's; every sealed blob on B differs from A's; =search= on B returns all four ids; the file has the =AHH1= magic, mode 0600, and neither the sentinel word nor a title in the clear.
+  allowed_mocks: None. The real =ah= binary, real vaults (=ah credentials init=), real =daemon.sqlite= stores with a distinct history key per device; export and import never reach the network, so not even the vault relay stand-in is used.
 - test_name: chat_history_bundle_wrong_recipient_rejected
-  description: Importing on a third device fails before any write.
-  status: pending
+  file: crates/ah-cli/tests/chat_history_bundle_e2e.rs
+  description: Importing on a device of a different vault fails with =wrong-recipient= before any write.
+  status: passing 2026-10-20
+  vacuity_guard: Device C's store holds a seeded session; every row of every table of =daemon.sqlite= is compared before and after.
+  negative_control: The same file imports on device B of the exporting vault (inserted=4).
+- test_name: chat_history_bundle_wrong_signer_rejected
+  file: crates/ah-cli/tests/chat_history_bundle_e2e.rs
+  description: A bundle sealed to this vault but signed with another vault's real identity key fails with =unknown-source= when its header names that key and =bad-signature= when it claims this vault's key; neither writes.
+  status: passing 2026-10-20
+  negative_control: The same entries signed with this vault's identity key import (inserted=4).
+  falsifying_mutation: Skipping signature verification lets both forged bundles import (verified 2026-10-20). Verifying the signature only after the writes (the import writes, then fails =bad-signature=) fails the store comparison (verified 2026-10-20).
 - test_name: chat_history_bundle_tamper_rejected
-  description: Flipping any byte fails verification and writes nothing.
-  status: pending
-  falsifying_mutation: Skipping signature verification lets a tampered bundle import.
+  file: crates/ah-cli/tests/chat_history_bundle_e2e.rs
+  description: A changed byte in each field class (magic, version, reserved, both labels and a label length, recipient key, signer key, time, session count, wrapped-key length, the wrapped key's first, middle and last byte, body length, an entry length, the first, a middle and the last entry byte, the signature's first and last byte) fails with its exact code and writes nothing. The unit test =bundle_every_byte_flip_rejected= flips every byte of a bundle.
+  status: passing 2026-10-20
+  negative_control: The untampered bundle imports.
+  falsifying_mutation: Skipping signature verification lets a tampered bundle import (verified 2026-10-20: the e2e test and the unit tests =bundle_every_byte_flip_rejected=, =bundle_rejection_codes_per_field= and =bundle_of_another_vault_rejected= turn red).
+- test_name: chat_history_bundle_truncated_rejected
+  file: crates/ah-cli/tests/chat_history_bundle_e2e.rs
+  description: Cuts inside the header, the wrapped key, at the body's start, inside an entry, inside the signature and one byte short each fail as =truncated=, a trailing byte as =malformed=, and none writes. The unit test cuts at every length.
+  status: passing 2026-10-20
 - test_name: chat_history_bundle_import_idempotent_and_precedence
-  description: A second import changes nothing, and a captured row survives a page-scraped copy.
-  status: pending
+  file: crates/ah-cli/tests/chat_history_bundle_e2e.rs
+  description: A captured row survives a page-scraped copy, a newer entry replaces an older row, an older entry and an equal-time entry keep the local row, a capture replaces a scraped row; a dry run reports the same decisions and writes nothing; a second import changes nothing, down to every byte of =daemon.sqlite=.
+  status: passing 2026-10-20
+  vacuity_guard: Asserts the exact per-session decisions and counts (inserted 1, updated 2, kept-captured 1, older 1; then unchanged 3, older 1, kept-captured 1) and the decrypted contents of all five rows after the first import.
+  falsifying_mutation: Replacing every stored row (no precedence) turns it red, as does removing only the kept-captured rule (the captured row is reported updated), and removing the unchanged rule (the second import reports 0 unchanged) (each verified 2026-10-20).
+
+*** Implementation Details
+
+- *Operator decision: vault identity keys, not per-device keys.* The planned design wrapped the data key to the recipient device's X25519 key and signed with the source device's Ed25519 key. No production path enrolls a second device, the device roster (=vault/devices.json=) is local, unsynced and unverified, and a revoked device leaves no record. The vault spec already defines per-user identity keypairs (=specs/Platform-Login-and-Credential-Sync.md= § "Key hierarchy", item 3), implemented in =crates/ah-vault/src/umk.rs= and held in =umk.json=. Within one user's vault every enrolled device holds the UMK, which unwraps the identity keys, and revocation rotates the UMK, so per-device wrapping adds no confidentiality. What is lost is per-device source attribution: the source and recipient device ids in the header are labels only. Identity keys never rotate (=WrappedVault::rotate_umk= keeps them), so a revoked device can still sign and read bundles; this, and the missing enrollment and registry, are recorded in =issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org= (not implemented here).
+- *Format* (=specs/Encrypted-Chat-History-Database.md= § "Bundle"): magic =AHH1=, version 1, three reserved bytes, the two labels (≤128 bytes each), the identity X25519 key wrapped to and the identity Ed25519 key that signed, creation time, entry count, the wrapped data key (=wrap_to_recipient=), the body length, then one =u32= length and sealed entry per session (zstd and the key-committing AEAD, XChaCha20-Poly1305, under a fresh data key; AAD = domain ‖ SHA-256 of the header ‖ index), and a 64-byte Ed25519 signature (=verify_strict=) over =AH/chat-history/bundle/v1= ‖ SHA-256 of every preceding byte. The entry is the =UpsertChatSessionRequest= fields as JSON; the summary is re-derived. No new cryptography: the only addition to =ah-vault-crypto= is the domain-separated =sign_chat_history_bundle= / =verify_chat_history_bundle=, built like the Extra domains.
+- *Keys stay in the vault.* =Vault::sign_chat_history_bundle= and =Vault::unwrap_with_identity= are facades over the unlocked session (like =unwrap_team_key_as_identity=); the bundle code takes signing and unwrapping as closures, so tests forge bundles with real keys of other vaults. The vault opens through the normal unlock (=vault_unlock::unlock_vault=), with no new sealing and no export-specific passphrase; import unlocks only after the recipient key, signer key and signature checks, so another vault's bundle is rejected without a passphrase.
+- *Fail-closed import.* =ParsedBundle::parse= checks the size (2 GiB cap, also checked from the file size before reading), magic, version, reserved bytes, every length, the labels, entries tiling the body and matching the count, and the exact length; =verify= checks recipient key, signer key, signature, unwrap, and decodes every entry (AEAD, schema, human chat only, duplicates). Only a =VerifiedBundle= can be imported, and the store is opened after that.
+- *Precedence* (=import_decision=, all decisions before any write): insert if nothing matches (matched as the upsert matches); keep a captured row against a scraped entry; unchanged when the keyed content hash, the capture and the times are equal; a capture replaces a scraped row; otherwise newer =updated_at= wins and a tie keeps the local row. Skipped entries are not written, so re-import leaves the store byte-identical. Writes go through =upsert_session=, which re-seals and re-indexes. A write failing part-way reports =write-failed= with the count written; re-running completes it.
+- *Decisions on open questions:* export selects human chat sessions (=origin_kind = human=, =session_kind = chat=), so agent =ah ask= consultations and coding sessions stay out; an empty selection fails without writing a file; a session that cannot be decrypted fails the export; =--to-device= is an optional label; =--output= is written 0600 through a temporary file and a rename and replaced only with =--force=; per-entry limit 64 MiB (the store's), bundle limit 2 GiB; error codes are listed in =specs/CLI/chat-history.md=.
+- *Store changes are additive:* a new child module =chat_history/bundle.rs= and one =mod= / =pub use= block in =chat_history.rs=; no existing store function or REST handler changed.
+
+*** Key Source Files
+
+- crates/ah-local-db/src/chat_history/bundle.rs - the =AHH1= format (=BundleBuilder=, =ParsedBundle=, =VerifiedBundle=), =BundleError= codes, export selection, =import_decision= and =import_bundle=, unit tests
+- crates/ah-cli/src/chat_history_bundle_cmd.rs - =ah chat-history export= / =import=: vault, store and file handling, reports and error codes
+- crates/ah-cli/src/chat_history_cmd.rs - the =Export= / =Import= subcommands and examples
+- crates/ah-vault/src/vault.rs - =sign_chat_history_bundle=, =unwrap_with_identity=
+- crates/ah-vault-crypto/src/sign.rs - the =AH/chat-history/bundle/v1= signature domain
+- crates/ah-cli/tests/chat_history_bundle_e2e.rs - the six end-to-end tests
+- specs/Encrypted-Chat-History-Database.md, specs/CLI/chat-history.md - the specification and the command reference
+
+*** Gates
+
+Run 2026-10-20 on 38db6f667 plus the uncommitted HBR4 change set. The worktree's AgentHarborFS snapshot daemon was not running and starting it needs operator sudo, so no =just test-*= recipe, =run-test-suite.sh= or =with-ephemeral-postgres.sh= ran. Every test below was first checked to touch no AgentHarborFS, snapshot, branch, Postgres or tmux path (temp directories, file or in-memory SQLite, local vault files), then run as =AH_TEST_RESOURCE_GUARD=1 direnv exec . cargo nextest run -p <crate> --profile single …=, each launch gated in the same command on /home above 60 GB (166 to 170 GB free). Passing on the final code: =ah-vault-crypto= and =ah-vault= (85, including the new =test_chat_history_bundle_sign_verify= and =test_chat_history_bundle_identity_facades=); the =ah-local-db= =chat_history::= tests (25, including the nine =chat_history::bundle::= unit tests at the time); and in =ah-cli= 36 tests: =chat_history_bundle_e2e= (6), =chat_history_backfill_outcomes_e2e= (7), =browser_profile_email_names_e2e= (3), =vault_sync_e2e= (5) and the =chat_history_cmd::= unit tests (15). The new command module has no unit tests of its own; the e2e suite drives it. Five mutations were each applied, seen red, reverted and confirmed with =cmp= against a saved copy: signature verification skipped (=tamper=, =wrong_signer= and three unit tests red), signature verified only after the writes (=wrong_signer= red on the store comparison), every stored row replaced, the kept-captured rule removed, the unchanged rule removed (=idempotent_and_precedence= red each time; the first also the precedence unit test). =cargo clippy --all-targets -- -D warnings= passes for =ah-vault-crypto=, =ah-vault=, =ah-local-db= and =ah-cli=, =cargo fmt --all -- --check= is clean, and =SKIP=clippy prek run --files= over the fifteen changed and untracked files passes (prettier reformatted the two Markdown specs on the first run).
+
+Independent review, 2026-10-20, under the same constraints (/home at 144 GB; no snapshot daemon needed, as no test below touches AgentHarborFS, snapshots, branches, Postgres or tmux). Read line by line: the signature covers every byte before it under its own domain (=verify_strict=); the claimed signer and recipient keys must equal this vault's identity keys from =umk.json=, read without unlocking, before the signature is checked against them; nonces are random per seal, the data key is fresh per bundle and zeroizes on drop; every length is checked against the bytes that remain before it is used, the size cap is checked from the file size first, and the exact end is enforced. Found and fixed: (1) no test bound an entry to its header (an AAD of domain and index only passed every test), so =bundle_dropped_and_spliced_entries_rejected= re-signs, with the vault's own key, bundles with an entry dropped and the count adjusted, an entry spliced in from another bundle of the same vault, and one bundle's entries under another's header, each rejected =bad-entry=; (2) no test showed that a validly signed bundle with a bad later entry writes nothing, so =import_writes_nothing_when_a_later_entry_is_bad= imports one into a store and asserts the store is still empty; (3) a schema error in a decrypted entry carried serde's message, which can quote the value (decrypted conversation text), into the error and the =--json= report; it now names only the error class and position, tested by =bundle_entry_schema_error_does_not_quote_content=; (4) import read the whole file after its size check, so a file growing in between could be read past the cap; it now reads at most one byte more than the cap. Mutations, each seen red, reverted and confirmed with =cmp=: a constant AAD (red: the reorder and the new drop/splice test), an AAD without the header hash (red: the new drop/splice test only), signature verification skipped (red: three unit tests and the e2e =tamper= and =wrong_signer=), entries decoded only during import and written as decided (red: the reorder test and the new write-nothing test), every stored row replaced (red: the precedence unit and e2e tests), and serde's message restored (red: the new error test). A part-way write failure is not rolled back: =upsert_session= writes through the pool in several statements, so one transaction around the import would mean restructuring the store; the spec documents the behaviour (=write-failed= with the count, and a re-import completes the rest). Passing on the final code: =ah-vault-crypto= and =ah-vault= (85), the =ah-local-db= =chat_history::= tests (28, twelve of them =chat_history::bundle::=), and the 36 =ah-cli= tests above; clippy =-D warnings= on the four crates (all targets), =cargo fmt --check=, and =SKIP=clippy prek run --files= over the changed and untracked files.
 
 ** HBR5: End-to-end backfill on a second device
 :PROPERTIES:

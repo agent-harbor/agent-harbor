@@ -12,19 +12,24 @@
 //! # Endpoints
 //!
 //! - `GET /api/v1/chat-history/status` — Summary counts and backfill cursors.
-//! - `GET /api/v1/chat-history/sessions?kind=all|coding|chat&q=<keywords>&provider=<p>&limit=100` —
-//!   List or keyword-search unified coding and chat sessions.
+//! - `GET /api/v1/chat-history/sessions?q=&kind=&provider=&not_provider=&account=&profile=&origin=&model=&after=&before=&has=&limit=` —
+//!   List or keyword-search unified coding and chat sessions with the
+//!   structured filters of [`filters`].
+//! - `GET /api/v1/chat-history/facets` — Filter values with counts, for completion.
 //! - `GET /api/v1/chat-history/sessions/:id` — Fetch decrypted conversation turns
 //!   and metadata for a single session.
 
 use std::collections::BTreeMap;
 
+mod filters;
+pub use filters::{ChatHistorySessionsParams, SessionsRequest, get_facets, sessions_response};
+
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
-    ChatSearchQuery, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
-    EncryptedChatHistoryStore, SessionKind, SessionKindFilter,
+    ChatTurn, CodingSessionIndexInput, DecryptedChatSession, EncryptedChatHistoryStore,
+    SessionKind, SessionKindFilter,
 };
 use ah_rest_api_contract::{FilterQuery, SessionEvent};
 use axum::{
@@ -37,22 +42,6 @@ use tracing::warn;
 // =============================================================================
 // Request / Response DTOs
 // =============================================================================
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ListChatHistorySessionsQuery {
-    /// Session kind filter: `"all"` (or `"both"`), `"coding"`, or `"chat"`.
-    pub kind: Option<String>,
-    /// Optional keyword search query evaluated against the HMAC-SHA-256 blind
-    /// index and post-decryption BM25 ranker.
-    pub q: Option<String>,
-    /// Optional provider filter (`"chatgpt"`, `"claude"`, `"gemini"`, `"grok"`, `"coding"`, etc.).
-    pub provider: Option<String>,
-    /// Optional origin filter (`"human"`, `"agent_ask"`, or `"all"`).
-    pub origin: Option<String>,
-    /// Maximum number of results to return (default: 100, max: 500).
-    pub limit: Option<usize>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,30 +180,6 @@ async fn open_store_for_state(state: &AppState) -> ServerResult<EncryptedChatHis
             }
             map_chat_history_err(err)
         })
-}
-
-fn parse_kind_filter(raw: Option<&str>) -> (SessionKindFilter, String) {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("coding") | Some("code") | Some("tasks") => {
-            (SessionKindFilter::Coding, "coding".to_string())
-        }
-        Some("chat") | Some("chats") | Some("conversations") => {
-            (SessionKindFilter::Chat, "chat".to_string())
-        }
-        _ => (SessionKindFilter::All, "all".to_string()),
-    }
-}
-
-fn parse_origin_filter(raw: Option<&str>, kind_filter: SessionKindFilter) -> ChatOriginFilter {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("human") | Some("human_only") => ChatOriginFilter::HumanOnly,
-        Some("agent_ask") | Some("agent_ask_only") => ChatOriginFilter::AgentAskOnly,
-        Some("all") => ChatOriginFilter::All,
-        _ => match kind_filter {
-            SessionKindFilter::Chat => ChatOriginFilter::HumanOnly,
-            SessionKindFilter::All | SessionKindFilter::Coding => ChatOriginFilter::All,
-        },
-    }
 }
 
 /// Synchronize active/recent coding sessions from `state.session_store` into
@@ -449,91 +414,20 @@ pub async fn get_status(
     }))
 }
 
-/// `GET /api/v1/chat-history/sessions?kind=all|coding|chat&q=<keywords>&provider=<p>&limit=100`
+/// `GET /api/v1/chat-history/sessions?q=&kind=&provider=&not_provider=&account=&profile=&origin=&model=&after=&before=&has=&limit=`
+///
+/// Parameters are validated before the store is opened; an invalid value is
+/// a 400 naming the parameter (see [`SessionsRequest::parse`]).
 pub async fn list_or_search_sessions(
     State(state): State<AppState>,
-    Query(query): Query<ListChatHistorySessionsQuery>,
+    Query(params): Query<ChatHistorySessionsParams>,
 ) -> ServerResult<Json<ChatHistorySessionsResponse>> {
+    let request = SessionsRequest::parse(&params)?;
     let store = open_store_for_state(&state).await?;
-    let (kind_filter, kind_label) = parse_kind_filter(query.kind.as_deref());
-    let origin_filter = parse_origin_filter(query.origin.as_deref(), kind_filter);
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let provider_filter = query.provider.as_deref().map(str::trim).filter(|s| !s.is_empty());
-
-    if kind_filter.matches(SessionKind::Coding) {
+    if request.may_include_coding() {
         let _ = sync_live_coding_sessions(&state, &store).await;
     }
-
-    let trimmed_q = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
-
-    let sessions = if let Some(q_str) = trimmed_q {
-        let search_query = ChatSearchQuery {
-            query: q_str.to_string(),
-            origin_filter,
-            provider: provider_filter.map(ToOwned::to_owned),
-            profile_name: None,
-            limit,
-        };
-        let hits = store
-            .search_unified(&search_query, kind_filter)
-            .await
-            .map_err(map_chat_history_err)?;
-
-        let mut items = Vec::with_capacity(hits.len());
-        for hit in hits {
-            if let Ok(Some(full)) = store.get_session(&hit.session_id).await {
-                let mut item = item_from_decrypted(full);
-                item.snippet = Some(hit.snippet.clone());
-                item.matched_snippet = Some(hit.snippet.clone());
-                item.preview_snippet = hit.snippet;
-                item.score = Some(hit.bm25_score);
-                items.push(item);
-            } else {
-                let external_id =
-                    hit.provider_conversation_id.clone().unwrap_or_else(|| hit.session_id.clone());
-                items.push(ChatHistorySessionItem {
-                    id: hit.session_id.clone(),
-                    session_id: hit.session_id,
-                    session_kind: SessionKind::Chat,
-                    provider: hit.provider,
-                    profile_name: hit.profile_name,
-                    account_email: None,
-                    external_id,
-                    provider_conversation_id: hit.provider_conversation_id,
-                    task_id: None,
-                    origin: hit.origin,
-                    title: hit.title,
-                    preview_snippet: hit.snippet.clone(),
-                    snippet: Some(hit.snippet.clone()),
-                    matched_snippet: Some(hit.snippet),
-                    score: Some(hit.bm25_score),
-                    model: None,
-                    turn_count: 0,
-                    source_url: None,
-                    recording_path: None,
-                    encrypted_at_rest: true,
-                    created_at: hit.updated_at.clone(),
-                    updated_at: hit.updated_at,
-                });
-            }
-        }
-        items
-    } else {
-        let listed = store
-            .list_sessions(kind_filter, origin_filter, provider_filter, limit)
-            .await
-            .map_err(map_chat_history_err)?;
-        listed.into_iter().map(item_from_decrypted).collect()
-    };
-
-    let total = sessions.len();
-    Ok(Json(ChatHistorySessionsResponse {
-        items: sessions.clone(),
-        sessions,
-        total,
-        kind: kind_label,
-        query: trimmed_q.map(ToOwned::to_owned),
-    }))
+    Ok(Json(sessions_response(&store, &request, &store).await?))
 }
 
 /// `GET /api/v1/chat-history/sessions/:id`
@@ -576,7 +470,7 @@ mod tests {
     use super::*;
     use ah_local_db::{
         ChatAeadCipher, ChatConversationPayload, ChatHistoryKeySource, ChatHistoryResult,
-        ChatSurface, Database, SymmetricKey, UpsertChatSessionRequest,
+        ChatSearchQuery, ChatSurface, Database, SymmetricKey, UpsertChatSessionRequest,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -638,6 +532,10 @@ mod tests {
                 "/api/v1/chat-history/sessions/:id",
                 axum::routing::get(get_session_detail),
             )
+            .route(
+                "/api/v1/chat-history/facets",
+                axum::routing::get(get_facets),
+            )
             .with_state(state)
     }
 
@@ -677,12 +575,17 @@ mod tests {
         let keys = Arc::new(FailingKeys::default());
         let state = state_with_keys(keys.clone()).await;
         let app = router(state.clone());
-        for uri in [
+        // The HSF2 endpoints (structured sessions filters and facets) take the
+        // same key path as the others.
+        let uris = [
             "/api/v1/chat-history/status",
             "/api/v1/chat-history/sessions?kind=all",
             "/api/v1/chat-history/sessions?q=zstd",
+            "/api/v1/chat-history/sessions?provider=claude&origin=human&has=citations",
             "/api/v1/chat-history/sessions/chat-1",
-        ] {
+            "/api/v1/chat-history/facets",
+        ];
+        for uri in uris {
             let (status, body) = get(&app, uri).await;
             assert_eq!(
                 status,
@@ -701,7 +604,7 @@ mod tests {
         }
         assert_eq!(
             keys.calls.load(Ordering::SeqCst),
-            4,
+            uris.len(),
             "every request asks the loader"
         );
         assert!(
@@ -712,6 +615,8 @@ mod tests {
         // Positive control: the same requests succeed once a key is available.
         let state = state_with_keys(Arc::new(FixedKeys)).await;
         let (status, body) = get(&router(state.clone()), "/api/v1/chat-history/status").await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let (status, body) = get(&router(state.clone()), "/api/v1/chat-history/facets").await;
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         assert!(history_tables_exist(&state).await);
     }

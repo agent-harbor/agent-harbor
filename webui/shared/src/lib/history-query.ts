@@ -574,7 +574,8 @@ function applyFilter(filters: HistoryFilters, result: Extract<FilterResult, { ok
   switch (key) {
     case 'after':
     case 'before':
-      filters[key] = result.bound;
+      // parseFilterTerm always sets a bound for a date key it accepts.
+      if (result.bound) filters[key] = result.bound;
       return;
     case 'provider':
       addDistinct(result.negated ? filters.notProvider : filters.provider, values, false);
@@ -662,13 +663,19 @@ export function parseHistoryQuery(
 /** Characters that force a value into quotes. */
 const NEEDS_QUOTES = /[\s,"\\]/;
 
-function formatValue(value: string): string {
+/**
+ * Formats one filter value as query text: verbatim, or double-quoted with
+ * `\"` and `\\` escapes when it is empty or contains whitespace, a comma, a
+ * quote or a backslash. Completion and the advanced-search panel insert
+ * values through this, so what they write parses back to the same value.
+ */
+export function formatHistoryQueryValue(value: string): string {
   if (value !== '' && !NEEDS_QUOTES.test(value)) return value;
   return `"${value.replace(/[\\"]/g, ch => `\\${ch}`)}"`;
 }
 
 function formatTerm(key: string, values: readonly string[], negated = false): string {
-  return `${negated ? '-' : ''}${key}:${values.map(formatValue).join(',')}`;
+  return `${negated ? '-' : ''}${key}:${values.map(formatHistoryQueryValue).join(',')}`;
 }
 
 /**

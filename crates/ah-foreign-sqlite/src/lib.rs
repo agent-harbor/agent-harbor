@@ -36,10 +36,22 @@
 //! - **`PRAGMA quick_check`** before any query
 //!   (<https://www.sqlite.org/pragma.html#pragma_quick_check>), unless the
 //!   caller re-reads the same store in a polling loop (see
-//!   [`IntegrityScan::PerPageChecksOnly`]).
+//!   [`IntegrityScan::PerPageChecksOnly`]), or reads only a few tables of a
+//!   large store and bounds the scan to them
+//!   ([`IntegrityScan::QuickCheckTables`]).
 //!
 //! Every setting is read back, so an engine that silently ignores one fails
 //! the open instead of returning a weaker connection.
+//!
+//! [`open_foreign_sqlite_read_write`] is the same open for the few callers that
+//! must **write** into a store Agent Harbor did not create: resuming a session
+//! writes into the third-party agent's own store, and the cookie writer writes
+//! into a browser profile. It applies every setting above except read-only,
+//! including the blocked `ATTACH`, and always runs `quick_check` before it
+//! returns, so no write reaches a file that failed the scan. `trusted_schema =
+//! OFF` matters most here: a write fires the file's triggers, and a planted
+//! trigger that calls a function that is not innocuous is refused instead of
+//! run. It does not create a missing file.
 //!
 //! The spec's second condition, that no foreign database is opened in a
 //! process holding the unlocked history key, is enforced by the tripwire in
@@ -53,6 +65,7 @@
 pub mod isolation;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
@@ -82,6 +95,21 @@ pub enum IntegrityScan {
     /// which costs a read of the whole file. This is the default.
     #[default]
     QuickCheck,
+    /// `PRAGMA quick_check(<table>)` for each named table
+    /// (<https://www.sqlite.org/pragma.html#pragma_quick_check>, SQLite
+    /// 3.33+): every page of each table's b-tree, its indexes and its overflow
+    /// chains is verified, and so are the schema table's b-tree and the
+    /// freelist, which every statement on the connection depends on; the rest
+    /// of the file is not read. Each table must also be a plain table readable
+    /// under the hardening
+    /// ([`require_readable_table`]), so a view or virtual table posing under
+    /// the name cannot shrink the check to nothing. For a one-shot reader that
+    /// queries only these tables of a store that is mostly something else
+    /// (Cursor's credential rows in a `state.vscdb` dominated by chat state):
+    /// the pages the reader parses are exactly the ones checked, and every
+    /// other page stays unread, so the property the whole-file scan gives
+    /// that reader is kept at a cost bounded by the tables' size.
+    QuickCheckTables(&'static [&'static str]),
     /// No whole-file scan; `cell_size_check` still validates each page as it
     /// is read. Only for a reader that reopens the same store every few tens of
     /// milliseconds (a session watcher's poll loop), where an O(file size)
@@ -117,6 +145,50 @@ impl ForeignOpenOptions {
         self.integrity = IntegrityScan::PerPageChecksOnly;
         self
     }
+
+    /// The same options, with the scan bounded to `tables`, the only tables
+    /// the reader queries ([`IntegrityScan::QuickCheckTables`]).
+    pub const fn checking_tables(mut self, tables: &'static [&'static str]) -> Self {
+        self.integrity = IntegrityScan::QuickCheckTables(tables);
+        self
+    }
+}
+
+/// Options for [`open_foreign_sqlite_read_write`]. There is no integrity
+/// option: a read-write open always runs `quick_check` before it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ForeignWriteOptions {
+    /// How long to wait for the store's owner to release a lock, applied
+    /// before `quick_check` (which needs a shared lock) and kept on the
+    /// returned connection. `None` keeps SQLite's default of not waiting.
+    /// <https://www.sqlite.org/c3ref/busy_timeout.html>
+    pub busy_timeout: Option<Duration>,
+}
+
+impl ForeignWriteOptions {
+    /// No busy timeout (the default).
+    pub const fn new() -> Self {
+        Self { busy_timeout: None }
+    }
+
+    /// The same options, waiting up to `timeout` for a lock held by the
+    /// store's owner (a running agent).
+    pub const fn busy_timeout(mut self, timeout: Duration) -> Self {
+        self.busy_timeout = Some(timeout);
+        self
+    }
+}
+
+/// The schema table, under the name every SQLite version resolves. The bounded
+/// scan always checks it (see [`IntegrityScan::QuickCheckTables`]).
+const SCHEMA_TABLE: &str = "sqlite_master";
+
+/// Whether a hardened connection is read-only or read-write. `harden` checks
+/// the connection reports exactly this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    ReadOnly,
+    ReadWrite,
 }
 
 /// Why a foreign database was not opened.
@@ -190,12 +262,7 @@ pub fn open_foreign_sqlite(
     path: &Path,
     options: ForeignOpenOptions,
 ) -> Result<Connection, ForeignSqliteError> {
-    isolation::enter_foreign_open(path)?;
-
-    // An absolute path never begins with `file:`, so a build of SQLite with
-    // URI filenames enabled by default cannot reinterpret a relative path as a
-    // URI carrying its own `mode`/`vfs` parameters.
-    let absolute = absolute_path(path)?;
+    let absolute = begin_foreign_open(path)?;
     let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = match options.mode {
         ForeignOpenMode::ReadOnly => Connection::open_with_flags(&absolute, flags),
@@ -210,9 +277,34 @@ pub fn open_foreign_sqlite(
         source,
     })?;
 
-    harden(&connection, &absolute)?;
-    if options.integrity == IntegrityScan::QuickCheck {
-        quick_check(&connection, &absolute)?;
+    harden(&connection, &absolute, Access::ReadOnly)?;
+    match options.integrity {
+        // An empty list would check nothing; it falls back to the whole file
+        // rather than silently becoming the polling setting.
+        IntegrityScan::QuickCheck | IntegrityScan::QuickCheckTables(&[]) => {
+            quick_check(&connection, &absolute, None)?;
+        }
+        IntegrityScan::QuickCheckTables(tables) => {
+            // The schema table first. Every statement on this connection
+            // parses `sqlite_schema`, and `quick_check(<table>)` checks only
+            // the named table's b-trees: it skips the schema b-tree and the
+            // freelist unless the schema table itself is the one named
+            // (`sqlite3BtreeIntegrityCheck` checks the freelist only when
+            // root page 1 is among the roots of a partial check). The legacy
+            // name `sqlite_master` resolves on every SQLite version, where
+            // `sqlite_schema` needs 3.33+.
+            // https://www.sqlite.org/schematab.html
+            quick_check(&connection, &absolute, Some(SCHEMA_TABLE))?;
+            for table in tables {
+                // The scan first: on a file that is not a database, or whose
+                // schema is malformed, it fails as an integrity failure. A
+                // view or virtual table under the name passes the scan
+                // vacuously, so the kind check after it is what refuses one.
+                quick_check(&connection, &absolute, Some(table))?;
+                require_readable_table(&connection, &absolute, table)?;
+            }
+        }
+        IntegrityScan::PerPageChecksOnly => {}
     }
     tracing::debug!(
         path = %absolute.display(),
@@ -221,6 +313,67 @@ pub fn open_foreign_sqlite(
         "opened foreign SQLite database with untrusted-file hardening"
     );
     Ok(connection)
+}
+
+/// Open the foreign database at `path` **read-write**, with every setting of
+/// [`open_foreign_sqlite`] except read-only, and return the connection only
+/// once the settings are in effect and `PRAGMA quick_check` passed. Nothing is
+/// written before that: a file that fails the scan is left exactly as it was.
+///
+/// For a caller that must write into a store it did not create (a
+/// third-party agent's session store, a browser profile's cookie store).
+/// `ATTACH` is disabled, so a caller that combines two files reads one through
+/// [`open_foreign_sqlite`] and writes the other through this connection with
+/// bound parameters. `trusted_schema = OFF` refuses every trigger, view,
+/// default or index expression in the file that calls a function or virtual
+/// table that is not innocuous, so the file cannot turn the caller's `INSERT`
+/// into a call of such a function. The file is opened as it is, honouring its
+/// locks and its `-wal` file, so a store an agent is using in WAL mode is
+/// written consistently with that agent; [`ForeignWriteOptions::busy_timeout`]
+/// waits out the agent's lock. A missing file is an error, never created.
+///
+/// The process-isolation rule applies exactly as to a read-only open: a
+/// process that holds the history key refuses, and a process that opens a
+/// foreign database here can no longer become the key holder.
+pub fn open_foreign_sqlite_read_write(
+    path: &Path,
+    options: ForeignWriteOptions,
+) -> Result<Connection, ForeignSqliteError> {
+    let absolute = begin_foreign_open(path)?;
+    // No `SQLITE_OPEN_CREATE`: the caller writes into an existing store.
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(&absolute, flags).map_err(|source| {
+        ForeignSqliteError::Open {
+            path: absolute.clone(),
+            source,
+        }
+    })?;
+    if let Some(timeout) = options.busy_timeout {
+        connection.busy_timeout(timeout).map_err(|source| ForeignSqliteError::Harden {
+            path: absolute.clone(),
+            setting: "busy_timeout",
+            source,
+        })?;
+    }
+
+    harden(&connection, &absolute, Access::ReadWrite)?;
+    quick_check(&connection, &absolute, None)?;
+    tracing::debug!(
+        path = %absolute.display(),
+        "opened foreign SQLite database read-write with untrusted-file hardening"
+    );
+    Ok(connection)
+}
+
+/// The steps every foreign open takes before it touches the file: record the
+/// open with the isolation tripwire (refusing in a key-holding process), then
+/// resolve the absolute path.
+fn begin_foreign_open(path: &Path) -> Result<PathBuf, ForeignSqliteError> {
+    isolation::enter_foreign_open(path)?;
+    // An absolute path never begins with `file:`, so a build of SQLite with
+    // URI filenames enabled by default cannot reinterpret a relative path as a
+    // URI carrying its own `mode`/`vfs` parameters.
+    absolute_path(path)
 }
 
 fn absolute_path(path: &Path) -> Result<PathBuf, ForeignSqliteError> {
@@ -251,7 +404,7 @@ fn immutable_uri(absolute: &Path) -> Result<url::Url, ForeignSqliteError> {
 
 /// Apply and verify every per-connection setting. Runs before any statement
 /// that reads the file's content, so the schema is never used without them.
-fn harden(connection: &Connection, path: &Path) -> Result<(), ForeignSqliteError> {
+fn harden(connection: &Connection, path: &Path, access: Access) -> Result<(), ForeignSqliteError> {
     let harden_error = |setting: &'static str| {
         move |source: rusqlite::Error| ForeignSqliteError::Harden {
             path: path.to_path_buf(),
@@ -306,29 +459,45 @@ fn harden(connection: &Connection, path: &Path) -> Result<(), ForeignSqliteError
         }
     }
 
-    // Belt and braces: the connection must report itself read-only.
+    // Belt and braces: the connection must report the access it was opened
+    // for. A read-write open of a file the process may not write comes back
+    // read-only; that is an error for the caller that meant to write.
+    let setting = match access {
+        Access::ReadOnly => "SQLITE_OPEN_READ_ONLY",
+        Access::ReadWrite => "SQLITE_OPEN_READ_WRITE",
+    };
     let read_only = connection
         .is_readonly(rusqlite::DatabaseName::Main)
-        .map_err(harden_error("SQLITE_OPEN_READ_ONLY"))?;
-    if !read_only {
-        return Err(not_applied("SQLITE_OPEN_READ_ONLY"));
+        .map_err(harden_error(setting))?;
+    if read_only != (access == Access::ReadOnly) {
+        return Err(not_applied(setting));
     }
     Ok(())
 }
 
-/// Run `PRAGMA quick_check` and accept only the single row `ok`.
+/// Run `PRAGMA quick_check`, or `PRAGMA quick_check('<table>')` for one table
+/// and its indexes, and accept only the single row `ok`.
 ///
 /// A malformed file can make the pragma fail outright (`SQLITE_CORRUPT`,
 /// `SQLITE_NOTADB`) instead of returning diagnostic rows; both are rejections.
 /// Only the first diagnostic is kept: it names pages and structures, never row
 /// content.
-fn quick_check(connection: &Connection, path: &Path) -> Result<(), ForeignSqliteError> {
+fn quick_check(
+    connection: &Connection,
+    path: &Path,
+    table: Option<&str>,
+) -> Result<(), ForeignSqliteError> {
     let failed = |detail: String| ForeignSqliteError::IntegrityCheckFailed {
         path: path.to_path_buf(),
         detail,
     };
     let mut statement = connection
-        .prepare("PRAGMA quick_check")
+        .prepare(&match table {
+            // A string literal, quoted: the pragma takes the table name as
+            // its argument. https://www.sqlite.org/pragma.html#syntax
+            Some(table) => format!("PRAGMA quick_check('{}')", table.replace('\'', "''")),
+            None => "PRAGMA quick_check".to_string(),
+        })
         .map_err(|error| failed(error.to_string()))?;
     let mut rows = statement.query([]).map_err(|error| failed(error.to_string()))?;
     let first: String = match rows.next().map_err(|error| failed(error.to_string()))? {

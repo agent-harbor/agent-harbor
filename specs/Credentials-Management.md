@@ -448,6 +448,15 @@ per-agent variable table with the session launchers. The full statement,
 including how credential aliases are grouped, lives in
 [LLM Request Capture](LLM-Request-Capture.md#credential-precedence-for-a-proxied-agent).
 
+**Transparent request capture changes no credential.** Unlike the proxy route
+above, transparent capture does not pin a base URL: it observes the agent's own
+traffic. A credential the agent already has, whether exported or in its native
+credential file, stays its credential. Capture does not move the agent to
+another config directory, export a placeholder over it, or write the credential
+file. Codex is the case where this needed a rule, because its capture route
+once replaced `CODEX_HOME` and the key: see
+[LLM Request Capture § Codex keeps its own authentication](LLM-Request-Capture.md#codex-keeps-its-own-authentication).
+
 ### Remote proxy accounts
 
 A remote LLM proxy ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)) presents
@@ -491,6 +500,25 @@ launch uses (`ah_credentials::provider_headers`), so an account is presented
 the same way locally and through a remote proxy. The configuration and the
 registry are re-read for every new connection, so an account added or a
 default changed on the proxy host applies without restarting the proxy.
+
+On the device, a remote-mode launch holds only a placeholder
+([LLM-Request-Capture.md § Remote-mode launch](LLM-Request-Capture.md#remote-mode-launch-device-relay)):
+
+- The agent adapter is given the placeholder `ah-proxy-managed` instead of a
+  credential and copies none, so the session home is seeded neither from the
+  developer's own agent login nor from a stored account of the device's
+  registry.
+- Every provider credential variable the operator exported is removed from
+  the agent's environment, for every agent, and the agent's own credential
+  variables are set to the placeholder. This deliberately departs from step 2
+  of the precedence above: in remote mode the proxy host's account is the
+  only credential that can reach the provider, so an exported device
+  credential would serve no purpose and would only be exposed to the agent.
+- The device proxy token is cached owner-only under
+  `$XDG_STATE_HOME/agent-harbor/llm-proxy/` and handed to the device relay on
+  a named pipe, never to the agent.
+- A proxy, server or token failure fails the launch. The agent is never
+  started against the provider directly.
 
 ### AH-Managed Agent Homes and Subscription Token Refresh
 

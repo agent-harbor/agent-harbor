@@ -562,7 +562,7 @@ enum Commands {
     /// Prototype launcher for one child command under command-trace connect redirection and raw TLS MITM.
     RawTlsMitmLaunch {
         /// Explicit origin IP socket address to redirect, for example 93.184.216.34:443. Repeat for multiple DNS answers.
-        #[arg(long = "origin", value_name = "ADDR", action = clap::ArgAction::Append, required = true)]
+        #[arg(long = "origin", value_name = "ADDR", action = clap::ArgAction::Append, required_unless_present = "remote_proxy")]
         origins: Vec<SocketAddr>,
 
         /// Host address to bind the local MITM listener to.
@@ -816,6 +816,59 @@ enum Commands {
         #[arg(long = "proxy-note", value_name = "JSON")]
         proxy_note: Option<String>,
 
+        /// Device relay mode (specs/Remote-LLM-Proxy.md, decision Q6): instead
+        /// of a local MITM with its own CA, bind a loopback relay the agent
+        /// reaches through `HTTPS_PROXY`, forward provider-host `CONNECT`s to
+        /// this remote proxy (`https://` origin) with the device credential,
+        /// and tunnel every other target locally. The trust variables point at
+        /// `--remote-proxy-ca`. Every local-interception option is refused
+        /// with it.
+        #[arg(
+            long = "remote-proxy",
+            value_name = "URL",
+            requires_all = ["remote_proxy_ca", "remote_proxy_ca_sha256", "remote_proxy_credential_fifo"],
+            conflicts_with_all = [
+                "origins", "routes", "upstream_ca_cert", "disable_http2", "notification_socket",
+                "shim", "node_connect_shim", "native_hide_preload_skip_count",
+                "populate_command_allowlist", "secret_shield_mode", "shield_secret", "shield_from",
+                "shield_env", "agent", "agent_version", "request_log", "plaintext_artifacts",
+                "credential_broker", "credential_broker_dir", "account_credentials",
+                "active_account", "active_account_file", "cache_affinity_ledger",
+                "monitor_bootstrap", "proxy_note",
+            ]
+        )]
+        remote_proxy: Option<String>,
+
+        /// The remote proxy's CA certificate, already verified by the
+        /// launcher against the server's fingerprint report.
+        #[arg(
+            long = "remote-proxy-ca",
+            value_name = "PEM",
+            requires = "remote_proxy"
+        )]
+        remote_proxy_ca: Option<PathBuf>,
+
+        /// The verified fingerprint (SHA-256 of the DER) of
+        /// `--remote-proxy-ca`; the file is re-checked against it.
+        #[arg(
+            long = "remote-proxy-ca-sha256",
+            value_name = "HEX",
+            requires = "remote_proxy"
+        )]
+        remote_proxy_ca_sha256: Option<String>,
+
+        /// A named pipe the launcher filled with the device credential as one
+        /// JSON line (`{"capture_session_id", "token"}`); it is drained and
+        /// unlinked before the agent starts. The credential is never taken from
+        /// the command line or the environment, which every process of the same
+        /// user can read. Unix only.
+        #[arg(
+            long = "remote-proxy-credential-fifo",
+            value_name = "PATH",
+            requires = "remote_proxy"
+        )]
+        remote_proxy_credential_fifo: Option<PathBuf>,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -1056,8 +1109,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cache_affinity_ledger,
             monitor_bootstrap,
             proxy_note,
+            remote_proxy,
+            remote_proxy_ca,
+            remote_proxy_ca_sha256,
+            remote_proxy_credential_fifo,
             command,
         } => {
+            if let Some(remote_proxy) = remote_proxy {
+                let exit_code = run_remote_relay_launch(
+                    RemoteRelayCliArgs {
+                        remote_proxy,
+                        ca: remote_proxy_ca,
+                        ca_sha256: remote_proxy_ca_sha256,
+                        credential_fifo: remote_proxy_credential_fifo,
+                    },
+                    host,
+                    out_dir,
+                    child_env_templates,
+                    llm_api_proxy::trust_env::TrustEnvFlags {
+                        node_extra_ca: inject_node_extra_ca,
+                        curl_ca: inject_curl_ca,
+                        codex_ca: inject_codex_ca,
+                    },
+                    inherit_child_stdio,
+                    strip_cmdtrace_skip_guard,
+                    session_trust_class,
+                    command,
+                )
+                .await?;
+                std::process::exit(exit_code);
+            }
             let exit_code = run_raw_tls_mitm_launch(
                 origins,
                 host,
@@ -1848,6 +1929,100 @@ fn build_note_injector(
             None
         }
     }
+}
+
+/// The `--remote-proxy*` options of `raw-tls-mitm-launch`.
+struct RemoteRelayCliArgs {
+    remote_proxy: String,
+    ca: Option<PathBuf>,
+    ca_sha256: Option<String>,
+    credential_fifo: Option<PathBuf>,
+}
+
+/// `raw-tls-mitm-launch --remote-proxy ...`: the device relay
+/// (`llm_api_proxy::remote::relay`, decisions Q6/Q8/Q15 of the Remote LLM
+/// Proxy milestones). Every refusal happens before the relay binds or the
+/// agent starts.
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_relay_launch(
+    args: RemoteRelayCliArgs,
+    host: String,
+    out_dir: PathBuf,
+    child_env_templates: Vec<String>,
+    trust: llm_api_proxy::trust_env::TrustEnvFlags,
+    inherit_child_stdio: bool,
+    strip_cmdtrace_skip_guard: bool,
+    session_trust_class: Option<String>,
+    command: Vec<String>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    use llm_api_proxy::remote::relay;
+
+    let invalid = |message: String| -> Box<dyn std::error::Error> {
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            message,
+        ))
+    };
+    // The trust-class floor is resolved first here too, so a refused class
+    // (a relaxation under a third-party grant) stops this launch the same way.
+    resolve_trust_class_from_flag_and_env(session_trust_class.as_deref())
+        .map_err(|refusal| invalid(refusal.to_string()))?;
+    let remote = ah_config_types::llm_proxy::LlmProxyUrl::parse(&args.remote_proxy)
+        .map_err(|error| invalid(format!("--remote-proxy: {error}")))?;
+    let ca_path = args.ca.ok_or_else(|| invalid("--remote-proxy-ca is required".into()))?;
+    let ca_sha256 = args
+        .ca_sha256
+        .ok_or_else(|| invalid("--remote-proxy-ca-sha256 is required".into()))?;
+    let listen: IpAddr = host
+        .parse()
+        .map_err(|error| invalid(format!("invalid host '{host}': {error}")))?;
+    if !listen.is_loopback() {
+        return Err(invalid(format!(
+            "the device relay binds loopback only, not {listen}"
+        )));
+    }
+    if command.is_empty() {
+        return Err(invalid("child command is required".into()));
+    }
+    // Validate the templates before reading the credential, so a typo fails
+    // without consuming the pipe.
+    let placeholder: SocketAddr = SocketAddr::new(listen, 0);
+    expand_child_env_templates(&child_env_templates, placeholder)?;
+
+    #[cfg(unix)]
+    let credential = relay::read_credential_fifo(
+        &args
+            .credential_fifo
+            .ok_or_else(|| invalid("--remote-proxy-credential-fifo is required".into()))?,
+    )
+    .await?;
+    #[cfg(not(unix))]
+    let credential: relay::RelayCredential = {
+        let _ = args.credential_fifo;
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "remote_relay_unsupported_on_platform: the device relay takes its credential on a \
+             named pipe, which this build supports on Unix only",
+        )));
+    };
+
+    let exit_code = relay::run_launch(relay::RelayLaunch {
+        remote,
+        ca_path,
+        ca_sha256,
+        credential,
+        out_dir,
+        listen,
+        trust,
+        child_env: Box::new(move |relay_addr| {
+            expand_child_env_templates(&child_env_templates, relay_addr)
+        }),
+        inherit_child_stdio,
+        strip_cmdtrace_skip_guard,
+        command,
+    })
+    .await?;
+    Ok(exit_code)
 }
 
 #[allow(clippy::too_many_arguments)]

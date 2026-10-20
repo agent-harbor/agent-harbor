@@ -132,6 +132,16 @@
   (=1 test run: 1 passed=). A one-second bound inside a full-suite run is not a result; it is
   the host. Counted here only so the next reader does not chase it.
 
+** Reproduced on a second Linux branch, and against =origin/agents= (2026-10-20)
+
+  The six Linux failures of the section "Linux too (2026-10-20)" below reproduce on
+  =history-filters= @ =907060221= (arch, worktree AgentHarborFS snapshot daemon, ephemeral
+  Postgres), in a full run of =2588 tests run: 2582 passed (1 slow), 6 failed, 9 skipped=.
+  The redaction test fails its assertion at =session_sharing_redaction_honesty.rs:904=
+  (=left: 404=, =right: 200=). All six also fail, run alone, with the Rust sources reset
+  to =origin/agents= @ =84a8406d0=, from which that HEAD differs only in chat-history
+  files. So no branch-local change causes them.
+
 * Not caused by the RAR5 work on this branch
 
   =f72b57268a feat(rar): wake a terminal-owned parked session in place, not twice= added
