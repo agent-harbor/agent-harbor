@@ -29,6 +29,7 @@ pub(crate) mod browser_engine;
 pub mod browser_guest;
 pub mod browser_profiles;
 pub mod bundle;
+pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
 pub mod chat_history_staleness;
 pub mod cloud_coding;
