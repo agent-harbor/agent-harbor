@@ -5376,9 +5376,19 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             "AH_TASK_MANAGER_SOCKET".to_string(),
             task_manager_socket.clone(),
         ));
-        if let Some(ref session_id) = args.session_id {
-            env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
-        }
+    }
+    // Every process of a session carries its id, whatever launched the
+    // recording. It is what `ah agent monitor`, `ah agent list-background`
+    // and the rest resolve the session from without a flag, and it is the
+    // tag the crash-recovery sweep matches in a process's **kernel**
+    // environment when a descendant has double-forked away from every other
+    // link back to its session (`specs/Agent-Anti-Halting.md` § "Cleanup
+    // Safety Guarantees" item 3). It used to be exported only for a
+    // REST-owned session, which has a task-manager socket; a standalone
+    // `ah agent record` exported none, so neither the commands nor the sweep
+    // could see its session.
+    if let Some(ref session_id) = args.session_id {
+        env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
     }
 
     // REST-owned sessions request direct delivery to the REST task-manager
@@ -6763,9 +6773,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         pty_config
             .env_vars
             .push(("AH_TASK_MANAGER_SOCKET".into(), task_manager_socket.clone()));
-        if let Some(session_id) = args.session_id.as_ref() {
-            pty_config.env_vars.push(("AH_SESSION_ID".into(), session_id.clone()));
-        }
+    }
+    // See the passthrough path above: the session tag is exported whatever
+    // launched the recording.
+    if let Some(session_id) = args.session_id.as_ref() {
+        pty_config.env_vars.push(("AH_SESSION_ID".into(), session_id.clone()));
     }
 
     // M13b: SessionEvent traffic routes through a DaemonSessionClient

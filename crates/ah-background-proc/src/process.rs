@@ -125,6 +125,19 @@ pub struct BackgroundProcess {
     /// Unique identifier for this background process.
     pub id: Uuid,
 
+    /// The id the **agent** was given for this process, and the one every
+    /// `ah agent pty-snapshot|send-keys|kill` takes.
+    ///
+    /// A taken-over command already has an id the agent has seen: the live
+    /// monitor's per-command id (`cmd-<uuid>`), printed by the
+    /// `[AH-ANTI-HALT]` block. Keying the manager by a *second*, private UUID
+    /// would make the block name an id that none of the commands it
+    /// advertises accept, so the adopting caller passes the command's own id
+    /// here ([`BackgroundProcessManager::adopt_prepared_as`]) and the
+    /// registry resolves either. A plain registration with no such id gets
+    /// its UUID's text, so there is always exactly one id to print.
+    pub command_id: String,
+
     /// OS-level process ID.
     pub pid: u32,
 
@@ -185,8 +198,10 @@ impl BackgroundProcess {
     /// ```
     #[must_use]
     pub fn new(pid: u32, name: String, timeout: Duration) -> Self {
+        let id = Uuid::new_v4();
         Self {
-            id: Uuid::new_v4(),
+            id,
+            command_id: id.to_string(),
             pid,
             name,
             created_at: Instant::now(),
@@ -195,6 +210,18 @@ impl BackgroundProcess {
             status: ProcessStatus::Running,
             last_snapshot: None,
         }
+    }
+
+    /// [`Self::new`] with the id the agent was given for this command (see
+    /// [`Self::command_id`]). An empty `command_id` falls back to the UUID's
+    /// text, so the process always has one id that works.
+    #[must_use]
+    pub fn with_command_id(pid: u32, name: String, timeout: Duration, command_id: &str) -> Self {
+        let mut process = Self::new(pid, name, timeout);
+        if !command_id.trim().is_empty() {
+            process.command_id = command_id.trim().to_string();
+        }
+        process
     }
 
     /// Create a new background process entry with a specific ID.
@@ -211,6 +238,7 @@ impl BackgroundProcess {
     pub fn with_id(id: Uuid, pid: u32, name: String, timeout: Duration) -> Self {
         Self {
             id,
+            command_id: id.to_string(),
             pid,
             name,
             created_at: Instant::now(),

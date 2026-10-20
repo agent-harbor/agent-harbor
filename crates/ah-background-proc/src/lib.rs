@@ -152,6 +152,12 @@ pub mod snapshot;
 /// Process-tree containment for taken-over commands (`ah-proc-contain`).
 #[cfg(unix)]
 pub mod containment;
+/// The recorder control endpoint the `ah agent` background commands speak to.
+#[cfg(unix)]
+pub mod control;
+/// Crash-recovery process leases and the orphan-reaping sweep.
+#[cfg(unix)]
+pub mod lease;
 /// The terminal (PTY screen buffer + writable master) of a taken-over command.
 #[cfg(unix)]
 pub mod pty_screen;
@@ -173,6 +179,16 @@ pub use snapshot::{DEFAULT_MAX_LINES, PtySnapshot, PtySnapshotData};
 
 #[cfg(unix)]
 pub use containment::{ContainmentError, TreeContainment};
+#[cfg(unix)]
+pub use control::{
+    BackgroundControl, BackgroundEntry, ControlAnswer, ControlClientError, ControlEndpoint,
+    ControlOp,
+};
+#[cfg(unix)]
+pub use lease::{
+    LeaseJournal, ProcessIdentity, ReapReport, SESSION_ID_ENV, SessionLease, reap_orphaned_leases,
+    reap_orphaned_leases_in,
+};
 #[cfg(unix)]
 pub use manager::{InteractError, PreparedTakeover, TakeoverError};
 #[cfg(unix)]

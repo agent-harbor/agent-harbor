@@ -7,7 +7,8 @@
 //! `specs/Agent-Anti-Halting.md` § "Agent-Visible Response (Interactive
 //! Background)" specifies the exact shape: the command, its id and pid, the
 //! classification and confidence, the interaction commands
-//! (`ah agent pty-snapshot|send-keys|kill <id>`), the last output, the
+//! (`ah agent pty-snapshot|send-keys|kill <id>` and `ah agent
+//! list-background`, which finds the id again), the last output, the
 //! auto-termination note, and the recommended non-interactive alternatives.
 //! The command's tool result carries this block with the synthetic exit code
 //! [`SYNTHETIC_EXIT_CODE`] (130), so the agent's call completes while the
@@ -137,6 +138,12 @@ impl AntiHaltBlock {
         ));
         out.push_str("TERMINATE PROCESS:\n");
         out.push_str(&format!("  ah agent kill {id}\n\n"));
+        // The id above is the only handle to this process, and an agent's
+        // context can lose it (a compaction, a new turn). This is how it is
+        // found again, so it is part of the block rather than something the
+        // agent has to know.
+        out.push_str("LIST EVERY BACKGROUNDED PROCESS OF THIS SESSION:\n");
+        out.push_str("  ah agent list-background\n\n");
 
         if self.last_output.is_empty() {
             out.push_str("LAST OUTPUT:\n");

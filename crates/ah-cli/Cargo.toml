@@ -402,6 +402,10 @@ ah-logging = { workspace = true }
 
 # UI and TUI dependencies
 ah-analytics = { workspace = true }
+# `ah agent pty-snapshot|send-keys|kill|list-background`: the recorder control
+# protocol they speak, the key sequences they render, and the crash-recovery
+# sweep `ah` runs at startup (Agent Notification Channel M11 phase 3).
+ah-background-proc = { workspace = true }
 # WA2: the plain Git project materializer `ah` serves as its built-in
 # `plain-git` (`ah __project-materializer plain-git`).
 ah-git-materializer = { workspace = true }

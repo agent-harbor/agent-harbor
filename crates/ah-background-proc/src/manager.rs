@@ -216,6 +216,16 @@ pub struct BackgroundProcessManager {
     #[cfg(unix)]
     taken_over: HashMap<Uuid, TakenOver>,
 
+    /// The session's crash-recovery lease, when the owner gave the manager
+    /// one ([`Self::with_lease`]). Every taken-over root and every member the
+    /// walker observes is recorded in it, and it is released only once
+    /// [`Self::terminate_all`] has proven the trees dead — so an Agent Harbor
+    /// killed with `SIGKILL` leaves a restarted one everything it needs to
+    /// find and reap them (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
+    /// Guarantees" item 3).
+    #[cfg(unix)]
+    lease: Option<crate::lease::LeaseJournal>,
+
     /// Manager configuration.
     config: ManagerConfig,
 }
@@ -281,6 +291,12 @@ pub enum InteractError {
     /// No taken-over process has this id.
     #[error("no taken-over background process with id {0}")]
     NotFound(Uuid),
+    /// No background process of this session has this id (or prefix).
+    #[error("no background process of this session has the id {0:?}")]
+    Unknown(String),
+    /// The id is a prefix of more than one background process.
+    #[error("{0:?} is a prefix of more than one background process of this session")]
+    AmbiguousId(String),
     /// The process was taken over without an interactive terminal, so it has
     /// no PTY to snapshot or send keys to.
     #[error("background process {0} has no interactive terminal")]
@@ -315,8 +331,30 @@ impl BackgroundProcessManager {
             processes: HashMap::new(),
             #[cfg(unix)]
             taken_over: HashMap::new(),
+            #[cfg(unix)]
+            lease: None,
             config,
         }
+    }
+
+    /// Record this manager's taken-over trees in `lease`, the session's
+    /// crash-recovery journal.
+    ///
+    /// Without one the manager still terminates everything it owns at session
+    /// end; what is lost is recovery from a *crash*, where no teardown runs
+    /// at all.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn with_lease(mut self, lease: crate::lease::LeaseJournal) -> Self {
+        self.lease = Some(lease);
+        self
+    }
+
+    /// The session's crash-recovery lease, if one was installed.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn lease(&self) -> Option<&crate::lease::LeaseJournal> {
+        self.lease.as_ref()
     }
 
     /// Register a new background process.
@@ -344,10 +382,56 @@ impl BackgroundProcessManager {
     /// assert!(manager.get(id).is_some());
     /// ```
     pub fn register(&mut self, pid: u32, name: String) -> Uuid {
-        let process = BackgroundProcess::new(pid, name, self.config.default_timeout);
+        self.register_as(pid, name, "")
+    }
+
+    /// [`Self::register`] with the id the agent knows the process by (see
+    /// [`BackgroundProcess::command_id`]); an empty one falls back to the
+    /// assigned UUID's text.
+    pub fn register_as(&mut self, pid: u32, name: String, command_id: &str) -> Uuid {
+        let process =
+            BackgroundProcess::with_command_id(pid, name, self.config.default_timeout, command_id);
         let id = process.id;
         self.processes.insert(id, process);
         id
+    }
+
+    /// Resolve the id a caller typed — the command id the `[AH-ANTI-HALT]`
+    /// block printed, the registry UUID, or a unique prefix of either — to
+    /// the registry key.
+    ///
+    /// A prefix is accepted the way the rest of the CLI accepts one for a
+    /// session id (`specs/CLI/session.md` § "Session id prefixes"), and is
+    /// refused when it matches more than one process: a snapshot of the wrong
+    /// process is confusing, but keys or a kill sent to the wrong one are
+    /// destructive.
+    ///
+    /// # Errors
+    ///
+    /// [`InteractError::Unknown`] when nothing matches,
+    /// [`InteractError::AmbiguousId`] when more than one does.
+    pub fn resolve(&self, id: &str) -> Result<Uuid, InteractError> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(InteractError::Unknown(String::new()));
+        }
+        // An exact id wins over any prefix match, so a command id that
+        // happens to be a prefix of another is still reachable.
+        for (key, process) in &self.processes {
+            if process.command_id == id || process.id.to_string() == id {
+                return Ok(*key);
+            }
+        }
+        let mut matches = self.processes.iter().filter(|(key, process)| {
+            process.command_id.starts_with(id) || key.to_string().starts_with(id)
+        });
+        let Some((key, _)) = matches.next() else {
+            return Err(InteractError::Unknown(id.to_string()));
+        };
+        if matches.next().is_some() {
+            return Err(InteractError::AmbiguousId(id.to_string()));
+        }
+        Ok(*key)
     }
 
     /// Register a new background process with a custom timeout.
@@ -478,6 +562,11 @@ impl BackgroundProcessManager {
     ///
     /// A vector of all processes that were removed.
     pub fn cleanup_expired(&mut self) -> Vec<BackgroundProcess> {
+        // The monitor's sampling tick is this manager's watchdog, so it is
+        // also where the lease learns about descendants that appeared since
+        // the takeover.
+        #[cfg(unix)]
+        self.refresh_lease_members();
         let expired_ids: Vec<Uuid> = self
             .processes
             .iter()
@@ -658,9 +747,28 @@ impl BackgroundProcessManager {
         name: String,
         terminal: Option<TerminalSession>,
     ) -> Result<Uuid, TakeoverError> {
+        self.take_over_as(root_pid, name, "", terminal)
+    }
+
+    /// [`Self::take_over`] with the id the **agent** was given for the
+    /// command (the one the `[AH-ANTI-HALT]` block printed), which is what
+    /// `ah agent pty-snapshot|send-keys|kill` will name. An empty
+    /// `command_id` falls back to the registry's own UUID.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::take_over`].
+    #[cfg(unix)]
+    pub fn take_over_as(
+        &mut self,
+        root_pid: u32,
+        name: String,
+        command_id: &str,
+        terminal: Option<TerminalSession>,
+    ) -> Result<Uuid, TakeoverError> {
         self.ensure_can_take_over()?;
         let containment = TreeContainment::attach(root_pid)?;
-        let id = self.register(root_pid, name);
+        let id = self.register_as(root_pid, name, command_id);
         self.taken_over.insert(
             id,
             TakenOver {
@@ -668,6 +776,7 @@ impl BackgroundProcessManager {
                 terminal,
             },
         );
+        self.record_in_lease(id);
         tracing::info!(
             component = "ah-background-proc",
             operation = "take_over",
@@ -717,9 +826,22 @@ impl BackgroundProcessManager {
     /// by construction: the containment is attached and the capacity checked.
     #[cfg(unix)]
     pub fn adopt_prepared(&mut self, prepared: PreparedTakeover, name: String) -> Uuid {
+        self.adopt_prepared_as(prepared, name, "")
+    }
+
+    /// [`Self::adopt_prepared`] with the id the agent was given for the
+    /// command (see [`Self::take_over_as`]).
+    #[cfg(unix)]
+    pub fn adopt_prepared_as(
+        &mut self,
+        prepared: PreparedTakeover,
+        name: String,
+        command_id: &str,
+    ) -> Uuid {
         let PreparedTakeover { root_pid, entry } = prepared;
-        let id = self.register(root_pid, name);
+        let id = self.register_as(root_pid, name, command_id);
         self.taken_over.insert(id, entry);
+        self.record_in_lease(id);
         tracing::info!(
             component = "ah-background-proc",
             operation = "take_over",
@@ -783,6 +905,7 @@ impl BackgroundProcessManager {
                 survivors.extend(left);
                 self.processes.remove(&id);
             }
+            self.release_lease_if_clean(&survivors);
             survivors
         }
         #[cfg(not(unix))]
@@ -855,6 +978,210 @@ impl BackgroundProcessManager {
     #[must_use]
     pub fn is_taken_over(&self, id: Uuid) -> bool {
         self.taken_over.contains_key(&id)
+    }
+
+    /// Answer one [`ControlOp`](crate::control::ControlOp) against this
+    /// manager — the body of the recorder control endpoint
+    /// (`ah agent pty-snapshot|send-keys|kill|list-background`).
+    ///
+    /// It lives here, beside the registry it reads, so the endpoint's
+    /// plumbing cannot drift from what the manager can actually do, and so
+    /// the id resolution ([`Self::resolve`]) is the same for every command.
+    /// Every failure is an answer, never an error: the caller is a command
+    /// whose output the agent reads, and it must learn *why*.
+    #[cfg(unix)]
+    pub fn answer_control(
+        &mut self,
+        session_id: &str,
+        op: crate::control::ControlOp,
+    ) -> crate::control::ControlAnswer {
+        use crate::control::{ControlAnswer, ControlOp};
+
+        match op {
+            ControlOp::ListBackground {} => ControlAnswer::Background {
+                session_id: session_id.to_string(),
+                processes: self.background_entries(),
+            },
+            ControlOp::PtySnapshot { id, max_lines } => match self.resolve(&id) {
+                Ok(key) => match self.pty_snapshot_lines(key, max_lines) {
+                    Ok((lines, total_bytes)) => ControlAnswer::Snapshot {
+                        id: self.command_id_of(key),
+                        lines,
+                        total_bytes,
+                    },
+                    Err(error) => ControlAnswer::Refused {
+                        message: error.to_string(),
+                    },
+                },
+                Err(error) => ControlAnswer::Refused {
+                    message: error.to_string(),
+                },
+            },
+            ControlOp::SendKeys { id, keys } => match self.resolve(&id) {
+                Ok(key) => {
+                    let bytes = keys.to_bytes().len();
+                    match self.send_keys(key, &keys) {
+                        Ok(()) => ControlAnswer::KeysSent {
+                            id: self.command_id_of(key),
+                            bytes,
+                        },
+                        Err(error) => ControlAnswer::Refused {
+                            message: error.to_string(),
+                        },
+                    }
+                }
+                Err(error) => ControlAnswer::Refused {
+                    message: error.to_string(),
+                },
+            },
+            ControlOp::Kill { id } => match self.resolve(&id) {
+                Ok(key) => {
+                    let named = self.command_id_of(key);
+                    match self.kill_taken_over(key) {
+                        Ok(survivors) => {
+                            // Killing the last tree ends the session's claim
+                            // on any process, so the lease goes with it.
+                            self.release_lease_if_clean(&survivors);
+                            ControlAnswer::Killed {
+                                id: named,
+                                survivors,
+                            }
+                        }
+                        Err(error) => ControlAnswer::Refused {
+                            message: error.to_string(),
+                        },
+                    }
+                }
+                Err(error) => ControlAnswer::Refused {
+                    message: error.to_string(),
+                },
+            },
+        }
+    }
+
+    /// Every registered background process, as the control endpoint
+    /// describes it, oldest first.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn background_entries(&self) -> Vec<crate::control::BackgroundEntry> {
+        let mut entries: Vec<(std::time::Instant, crate::control::BackgroundEntry)> = self
+            .processes
+            .iter()
+            .map(|(key, process)| {
+                let taken = self.taken_over.get(key);
+                (
+                    process.created_at,
+                    crate::control::BackgroundEntry {
+                        id: process.command_id.clone(),
+                        command: process.name.clone(),
+                        pid: process.pid,
+                        taken_over: taken.is_some(),
+                        has_terminal: taken.is_some_and(|entry| entry.terminal.is_some()),
+                        age_secs: process.age().as_secs(),
+                        auto_terminate_in_secs: process.time_remaining().as_secs(),
+                        status: match &process.status {
+                            ProcessStatus::Running => "running".to_string(),
+                            ProcessStatus::WaitingForInput => "waiting-for-input".to_string(),
+                            ProcessStatus::Terminated {
+                                exit_code: Some(code),
+                            } => {
+                                format!("terminated({code})")
+                            }
+                            ProcessStatus::Terminated { exit_code: None } => {
+                                "terminated(signal)".to_string()
+                            }
+                        },
+                    },
+                )
+            })
+            .collect();
+        entries
+            .sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.id.cmp(&right.1.id)));
+        entries.into_iter().map(|(_, entry)| entry).collect()
+    }
+
+    /// The id the agent knows `key` by.
+    #[cfg(unix)]
+    fn command_id_of(&self, key: Uuid) -> String {
+        self.processes
+            .get(&key)
+            .map_or_else(|| key.to_string(), |process| process.command_id.clone())
+    }
+
+    /// The screen and byte count of a taken-over process, bounded to
+    /// `max_lines`.
+    #[cfg(unix)]
+    fn pty_snapshot_lines(
+        &self,
+        key: Uuid,
+        max_lines: usize,
+    ) -> Result<(Vec<String>, u64), InteractError> {
+        let terminal = self
+            .taken_over
+            .get(&key)
+            .ok_or(InteractError::NotFound(key))?
+            .terminal
+            .as_ref()
+            .ok_or(InteractError::NoTerminal(key))?;
+        let snapshot = terminal.snapshot(max_lines.clamp(1, 1000));
+        Ok((snapshot.recent_output.clone(), snapshot.total_bytes))
+    }
+
+    /// Record a newly adopted tree in the session's lease: its root and every
+    /// member the containment can see right now.
+    #[cfg(unix)]
+    fn record_in_lease(&mut self, id: Uuid) {
+        let Some(entry) = self.taken_over.get(&id) else {
+            return;
+        };
+        let members = Self::identities_of(entry);
+        if let Some(lease) = self.lease.as_mut() {
+            lease.track(members);
+        }
+    }
+
+    /// Record every member the walker can see of every taken-over tree.
+    ///
+    /// Called from the watchdog tick ([`Self::cleanup_expired`]), so a
+    /// descendant that appeared after the takeover — and one that has since
+    /// reparented away from the tree, which the walker proved a member while
+    /// it was still attached — is a seed of the next crash-recovery sweep.
+    /// Members are only ever added: a process that has exited is a seed that
+    /// matches nothing, which costs the sweep one identity check.
+    #[cfg(unix)]
+    pub fn refresh_lease_members(&mut self) {
+        if self.lease.is_none() || self.taken_over.is_empty() {
+            return;
+        }
+        let members: Vec<crate::lease::ProcessIdentity> =
+            self.taken_over.values().flat_map(Self::identities_of).collect();
+        if let Some(lease) = self.lease.as_mut() {
+            lease.track(members);
+        }
+    }
+
+    /// The identities (pid **and** start time) of one taken-over tree: its
+    /// root and everything the containment handle currently sees below it.
+    #[cfg(unix)]
+    fn identities_of(entry: &TakenOver) -> Vec<crate::lease::ProcessIdentity> {
+        std::iter::once(entry.containment.root_pid())
+            .chain(entry.containment.members())
+            .filter_map(crate::lease::ProcessIdentity::of)
+            .collect()
+    }
+
+    /// Release the session's lease, if every tree it covered is gone.
+    ///
+    /// A lease is removed **only** on proof: one left behind costs the next
+    /// `ah` a sweep, one removed early loses the tree for ever.
+    #[cfg(unix)]
+    fn release_lease_if_clean(&mut self, survivors: &[u32]) {
+        if !survivors.is_empty() || !self.taken_over.is_empty() {
+            return;
+        }
+        if let Some(lease) = self.lease.as_mut() {
+            lease.release();
+        }
     }
 }
 
@@ -1754,5 +2081,382 @@ exit 0;
         assert!(!manager.is_taken_over(id), "{log}");
         assert_eq!(manager.taken_over_count(), 0, "{log}");
         assert_tree_dead(root, &members, &mut log);
+    }
+
+    /// A `perl` that calls `setsid()`, double-forks and leaves a child
+    /// carrying the session tag with no parent but pid 1: the descendant the
+    /// lease's identity seeds cannot name, and the only thing that still
+    /// links it to its session is its **kernel** environment.
+    const ORPHAN_SCRIPT: &str = r#"
+use POSIX qw(setsid);
+$|=1;
+POSIX::setsid();
+my $child = fork();
+die unless defined $child;
+if ($child == 0) {
+    open(my $fh, '>', $ENV{'ORPHAN_PIDFILE'}) or die;
+    print $fh "$$\n";
+    close($fh);
+    sleep 100000;
+    exit 0;
+}
+# The parent exits at once, so the child is reparented to launchd/init.
+exit 0;
+"#;
+
+    /// Spawn an orphan tagged `session_id` and return its pid once it has
+    /// been reparented to pid 1.
+    fn spawn_tagged_orphan(
+        tree: &mut ProcessTree,
+        dir: &std::path::Path,
+        name: &str,
+        session_id: &str,
+        log: &mut TestLog,
+    ) -> u32 {
+        let pidfile = dir.join(format!("{name}.pid"));
+        let mut command = Command::new(perl());
+        command
+            .args(["-e", ORPHAN_SCRIPT])
+            .env(crate::lease::SESSION_ID_ENV, session_id)
+            .env("ORPHAN_PIDFILE", &pidfile);
+        let parent = tree.spawn(&mut command).expect("spawn the orphan's parent");
+        let parent_pid = parent.id();
+        let _ = parent.wait();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut pid = 0u32;
+        let reparented = poll_until(deadline, || {
+            pid = std::fs::read_to_string(&pidfile)
+                .unwrap_or_default()
+                .trim()
+                .parse()
+                .unwrap_or(0);
+            pid != 0 && ps_field(pid, "ppid=") == Some(1)
+        });
+        log.line(format!(
+            "{name}: parent {parent_pid} exited; orphan pid {pid} ppid={:?}",
+            ps_field(pid, "ppid=")
+        ));
+        assert!(
+            reparented,
+            "the {name} orphan must be reparented to pid 1 (pid={pid}): {log}"
+        );
+        pid
+    }
+
+    /// Crash recovery, end to end (Agent Notification Channel M11 phase 3;
+    /// `specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees" item 3).
+    ///
+    /// The scene is what a `SIGKILL`ed recorder leaves behind: a lease whose
+    /// owner `(pid, start_time)` is no longer alive, a taken-over tree still
+    /// running (including a `setsid()` grandchild that ignores `SIGTERM`),
+    /// and a descendant that double-forked out of that tree and is now a
+    /// child of pid 1, reachable only through the `AH_SESSION_ID` in its
+    /// kernel environment.
+    ///
+    /// `reap_orphaned_leases` must end both — the tree through the lease's
+    /// identity seeds, the orphan through the OS-level environment sweep —
+    /// and must touch neither of the two processes that are **not** the
+    /// crashed session's:
+    ///
+    /// * a live process whose pid is recorded as a tracked member but whose
+    ///   start time differs (the kernel reused the pid): signalling it would
+    ///   be the recycled-pid bug every identity check in this code exists to
+    ///   prevent;
+    /// * an orphan tagged with **another** session's id — another
+    ///   workspace's, or another installation's, processes.
+    ///
+    /// Another *user's* processes cannot be created by a test that does not
+    /// run as root, so they are not simulated here. They are excluded by
+    /// construction rather than by a comparison this code makes: the kernel
+    /// serves a process's environment only to a reader privileged for it
+    /// (same uid on macOS, `ptrace` access on Linux), so another user's
+    /// process answers the tag read with an error and is skipped — and every
+    /// seed is a `(pid, start_time)` the crashed Agent Harbor itself
+    /// recorded, which was its own child.
+    #[test]
+    fn test_crash_recovery_reaps_orphaned_taken_over_processes() {
+        let mut log = TestLog::new("crash_recovery_reaps_orphaned_taken_over_processes");
+        let mut tree = ProcessTree::new("bgproc_crash_recovery");
+        let leases = tempfile::tempdir().expect("scratch lease dir");
+        let session_id = format!("ses_crash_{}", std::process::id());
+        let other_session = format!("ses_other_{}", std::process::id());
+
+        // The taken-over tree the crashed recorder owned.
+        let root = spawn_tree(&mut tree, &mut log);
+        let tree_members = TreeContainment::attach(root).expect("attach").members();
+        log.line(format!("taken-over tree {root}: {tree_members:?}"));
+
+        // The descendant that left the tree before the crash.
+        let orphan = spawn_tagged_orphan(&mut tree, leases.path(), "tagged", &session_id, &mut log);
+        // Another workspace's: same shape, another session id.
+        let foreign = spawn_tagged_orphan(
+            &mut tree,
+            leases.path(),
+            "foreign",
+            &other_session,
+            &mut log,
+        );
+
+        // A live process whose pid the lease records with the WRONG start
+        // time: the pid the kernel handed to someone else after the crash.
+        let mut survivor_command = Command::new(perl());
+        survivor_command.args(["-e", "sleep 100000"]);
+        let survivor =
+            tree.spawn(&mut survivor_command).expect("spawn the recycled-pid survivor").id();
+        let survivor_identity =
+            crate::lease::ProcessIdentity::of(survivor).expect("the survivor is running");
+        log.line(format!("recycled-pid survivor: {survivor_identity:?}"));
+
+        // The lease a SIGKILLed recorder left: its owner is this process's
+        // pid with a start time that is not this process's, so it names no
+        // live process at all — the owner is dead as far as any sweep can
+        // tell, and no live Agent Harbor is mistaken for it.
+        let own = crate::lease::ProcessIdentity::current().expect("own identity");
+        let dead_owner = crate::lease::ProcessIdentity {
+            pid: own.pid,
+            start_time: own.start_time.wrapping_add(1),
+        };
+        assert!(
+            !dead_owner.is_alive(),
+            "the lease's owner must read as dead"
+        );
+        let mut lease = crate::lease::SessionLease::new(&session_id, dead_owner);
+        lease.tracked_members = vec![
+            crate::lease::ProcessIdentity::of(root).expect("the tree root is running"),
+            crate::lease::ProcessIdentity {
+                pid: survivor_identity.pid,
+                start_time: survivor_identity.start_time.wrapping_add(1),
+            },
+        ];
+        std::fs::write(
+            leases.path().join(format!("{session_id}.json")),
+            serde_json::to_vec(&lease).expect("serialize the lease"),
+        )
+        .expect("write the lease");
+
+        let started = Instant::now();
+        let report = crate::lease::reap_orphaned_leases_in(leases.path(), Duration::from_secs(60));
+        log.line(format!("sweep took {:?}: {report:?}", started.elapsed()));
+
+        assert_eq!(report.leases_seen, 1, "the sweep read the lease: {log}");
+        assert_eq!(report.owners_alive, 0, "its owner is gone: {log}");
+        assert_eq!(report.reaped, 1, "the lease is reaped: {report:?} {log}");
+
+        // The taken-over tree is dead, setsid grandchild and all.
+        assert_tree_dead(root, &tree_members, &mut log);
+
+        // The reparented, tagged descendant is dead too — found only by its
+        // kernel environment.
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(10), || terminated(
+                orphan
+            )),
+            "the reparented process tagged with the crashed session must be reaped \
+             (pid {orphan}, stat={:?}): {log}",
+            ps_stat(orphan)
+        );
+
+        // Nothing that is not the crashed session's was touched.
+        assert!(
+            !terminated(survivor),
+            "a live process whose pid a dead member recorded, with a different start time, \
+             must survive (pid {survivor}, stat={:?}): {log}",
+            ps_stat(survivor)
+        );
+        assert!(
+            !terminated(foreign),
+            "another session's tagged orphan must survive (pid {foreign}, stat={:?}): {log}",
+            ps_stat(foreign)
+        );
+
+        // The lease is gone, so the next `ah` does no work for it.
+        assert!(
+            !leases.path().join(format!("{session_id}.json")).exists(),
+            "a reaped lease is removed: {log}"
+        );
+    }
+
+    /// Two `ah` processes sweeping at once never reap the same lease twice:
+    /// the lease is held under an exclusive lock while it is reaped, and the
+    /// other sweep leaves it alone rather than signalling the same tree.
+    #[test]
+    fn test_concurrent_sweeps_reap_a_lease_once() {
+        let mut log = TestLog::new("concurrent_sweeps_reap_a_lease_once");
+        let mut tree = ProcessTree::new("bgproc_concurrent_sweep");
+        let leases = tempfile::tempdir().expect("scratch lease dir");
+        let session_id = format!("ses_concurrent_{}", std::process::id());
+
+        let root = spawn_tree(&mut tree, &mut log);
+        let members = TreeContainment::attach(root).expect("attach").members();
+        let own = crate::lease::ProcessIdentity::current().expect("own identity");
+        let mut lease = crate::lease::SessionLease::new(
+            &session_id,
+            crate::lease::ProcessIdentity {
+                pid: own.pid,
+                start_time: own.start_time.wrapping_add(1),
+            },
+        );
+        lease.tracked_members =
+            vec![crate::lease::ProcessIdentity::of(root).expect("the tree root is running")];
+        std::fs::write(
+            leases.path().join(format!("{session_id}.json")),
+            serde_json::to_vec(&lease).expect("serialize the lease"),
+        )
+        .expect("write the lease");
+
+        let dir = leases.path().to_path_buf();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let sweeps: Vec<std::thread::JoinHandle<crate::lease::ReapReport>> = (0..4)
+            .map(|_| {
+                let dir = dir.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    crate::lease::reap_orphaned_leases_in(&dir, Duration::from_secs(60))
+                })
+            })
+            .collect();
+        let reports: Vec<crate::lease::ReapReport> =
+            sweeps.into_iter().map(|sweep| sweep.join().expect("sweep thread")).collect();
+        log.line(format!("{reports:#?}"));
+
+        let reaped: usize = reports.iter().map(|report| report.reaped).sum();
+        assert_eq!(
+            reaped, 1,
+            "exactly one concurrent sweep reaps the lease: {reports:#?} {log}"
+        );
+        assert_eq!(
+            reports.iter().map(|report| report.unreadable).sum::<usize>(),
+            0,
+            "a lease another sweep removed is not 'unreadable': {reports:#?} {log}"
+        );
+        assert_tree_dead(root, &members, &mut log);
+    }
+
+    /// A lease whose owner is **alive** is another Agent Harbor's business:
+    /// a concurrent sweep reads it, leaves it on disk, and signals nothing in
+    /// it.
+    #[test]
+    fn test_a_live_owners_lease_and_processes_are_left_alone() {
+        let mut log = TestLog::new("a_live_owners_lease_and_processes_are_left_alone");
+        let mut tree = ProcessTree::new("bgproc_live_owner");
+        let leases = tempfile::tempdir().expect("scratch lease dir");
+        let session_id = format!("ses_live_{}", std::process::id());
+
+        let mut command = Command::new(perl());
+        command.args(["-e", "sleep 100000"]);
+        let running = tree.spawn(&mut command).expect("spawn a live member").id();
+        let mut lease = crate::lease::SessionLease::new(
+            &session_id,
+            crate::lease::ProcessIdentity::current().expect("own identity"),
+        );
+        lease.tracked_members =
+            vec![crate::lease::ProcessIdentity::of(running).expect("the member is running")];
+        let path = leases.path().join(format!("{session_id}.json"));
+        std::fs::write(&path, serde_json::to_vec(&lease).expect("serialize")).expect("write");
+
+        let report = crate::lease::reap_orphaned_leases_in(leases.path(), Duration::from_secs(30));
+        log.line(format!("{report:?}"));
+        assert!(
+            !terminated(running),
+            "a live owner's process keeps running (pid {running}, stat={:?}): {report:?} {log}",
+            ps_stat(running)
+        );
+        assert_eq!(
+            report.owners_alive, 1,
+            "the lease is read and left alone: {log}"
+        );
+        assert_eq!(
+            report.processes_terminated, 0,
+            "nothing is signalled: {log}"
+        );
+        assert!(path.exists(), "a live session's lease is kept: {log}");
+    }
+
+    /// The journal the manager keeps: a taken-over tree's root and members
+    /// are in the lease while it runs, and the lease is removed only once
+    /// `terminate_all` has proven the tree dead.
+    #[test]
+    fn test_the_lease_records_a_taken_over_tree_until_it_is_proven_dead() {
+        let mut log = TestLog::new("the_lease_records_a_taken_over_tree_until_it_is_proven_dead");
+        let mut tree = ProcessTree::new("bgproc_lease_journal");
+        let leases = tempfile::tempdir().expect("scratch lease dir");
+        let session_id = format!("ses_journal_{}", std::process::id());
+        let path = leases.path().join(format!("{session_id}.json"));
+
+        let root = spawn_tree(&mut tree, &mut log);
+        let members = TreeContainment::attach(root).expect("attach").members();
+        let journal = crate::lease::LeaseJournal::in_dir(leases.path(), &session_id)
+            .expect("open the journal");
+        assert!(
+            path.exists(),
+            "a session's lease exists from its start: {log}"
+        );
+        let mut manager = BackgroundProcessManager::default().with_lease(journal);
+        manager
+            .take_over_as(root, "perl -e <tree>".to_string(), "cmd-journal", None)
+            .expect("take over the tree");
+
+        let recorded: crate::lease::SessionLease =
+            serde_json::from_slice(&std::fs::read(&path).expect("read the lease"))
+                .expect("parse the lease");
+        log.line(format!("lease after the takeover: {recorded:?}"));
+        assert!(
+            recorded.tracked_members.iter().any(|member| member.pid == root),
+            "the taken-over root is a seed of the next sweep: {recorded:?} {log}"
+        );
+        for member in &members {
+            assert!(
+                recorded.tracked_members.iter().any(|tracked| tracked.pid == *member),
+                "every member the containment saw is a seed: {member} {recorded:?} {log}"
+            );
+        }
+
+        let survivors = manager.terminate_all();
+        assert!(
+            survivors.is_empty(),
+            "the tree is dead: {survivors:?} {log}"
+        );
+        assert!(
+            !path.exists(),
+            "the lease is released once the tree is proven dead: {log}"
+        );
+        assert_tree_dead(root, &members, &mut log);
+    }
+
+    /// The id the `[AH-ANTI-HALT]` block printed is the id the `ah agent`
+    /// commands take: the manager resolves the command id it was adopted
+    /// under, its own registry UUID, and any unique prefix of either — and
+    /// refuses an ambiguous prefix rather than acting on the wrong process.
+    #[test]
+    fn test_the_block_s_command_id_resolves_in_the_manager() {
+        let mut manager = BackgroundProcessManager::default();
+        let first = manager.register_as(4242, "cargo build".to_string(), "cmd-abc123");
+        let second = manager.register_as(4243, "npm install".to_string(), "cmd-abc999");
+
+        assert_eq!(manager.resolve("cmd-abc123").ok(), Some(first));
+        assert_eq!(manager.resolve(&first.to_string()).ok(), Some(first));
+        assert_eq!(manager.resolve("cmd-abc1").ok(), Some(first));
+        assert_eq!(manager.resolve("cmd-abc9").ok(), Some(second));
+        assert!(
+            matches!(
+                manager.resolve("cmd-abc"),
+                Err(InteractError::AmbiguousId(_))
+            ),
+            "an ambiguous prefix is refused, never guessed at"
+        );
+        assert!(matches!(
+            manager.resolve("cmd-nothing"),
+            Err(InteractError::Unknown(_))
+        ));
+        assert!(matches!(
+            manager.resolve(""),
+            Err(InteractError::Unknown(_))
+        ));
+
+        // A plain registration with no command id of its own is still
+        // reachable, by the UUID the block would have printed.
+        let plain = manager.register(4244, "ssh host".to_string());
+        assert_eq!(manager.resolve(&plain.to_string()).ok(), Some(plain));
     }
 }

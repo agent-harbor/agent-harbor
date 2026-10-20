@@ -926,57 +926,18 @@ impl Database {
     /// database isolation between worktrees. This prevents schema migration conflicts
     /// when multiple worktrees have different database versions.
     pub fn default_base_dir() -> crate::Result<PathBuf> {
-        // Check AH_HOME first - if set, use it directly without worktree isolation
-        // (assumes the user knows what they're doing with explicit configuration)
-        if let Ok(ah_home) = std::env::var("AH_HOME") {
-            return Ok(PathBuf::from(ah_home));
-        }
-
-        // Get platform-specific base directory
-        let base_dir = Self::platform_base_dir()?;
-
-        // In dev mode, add worktree isolation suffix
-        if let Some(suffix) = ah_domain_types::get_worktree_suffix() {
-            Ok(base_dir.join(suffix))
-        } else {
-            Ok(base_dir)
-        }
-    }
-
-    /// Get the platform-specific base directory without worktree isolation.
-    fn platform_base_dir() -> crate::Result<PathBuf> {
-        #[cfg(target_os = "linux")]
-        {
-            let xdg_state_home =
-                std::env::var("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|_| {
-                    let home = std::env::var("HOME").expect("HOME environment variable not set");
-                    PathBuf::from(home).join(".local").join("state")
-                });
-            Ok(xdg_state_home.join("agent-harbor"))
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            let home = std::env::var("HOME").expect("HOME environment variable not set");
-            Ok(PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("agent-harbor"))
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            let local_appdata =
-                std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA environment variable not set");
-            Ok(PathBuf::from(local_appdata).join("agent-harbor"))
-        }
-
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            // Fallback for other platforms
-            let home = std::env::var("HOME").expect("HOME environment variable not set");
-            Ok(PathBuf::from(home).join(".agent-harbor"))
-        }
+        // One resolver, shared with every other store under the same base
+        // (the crash-recovery leases and the recorders' control sockets under
+        // `run/`): `ah_domain_types::ah_state_base_dir` honours `AH_HOME`
+        // verbatim and otherwise applies the platform default with the
+        // dev-mode worktree suffix.
+        ah_domain_types::ah_state_base_dir().ok_or_else(|| {
+            crate::Error::Generic(
+                "no home directory to resolve the agent-harbor state directory under; set \
+                 AH_HOME"
+                    .to_string(),
+            )
+        })
     }
 
     /// Get the default database path based on AH_HOME environment variable or platform defaults.

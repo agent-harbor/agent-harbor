@@ -169,11 +169,15 @@ block in the command's tool result and a second copy on the queue would be a dup
 The live monitor resolves it per command from `[anti_halting.process_timeouts]`, the
 agent's capability record and whether the command blocks a foreground tool call
 ([Agent-Anti-Halting.md § Process Timeout Delivery and Periodic Backoff](Agent-Anti-Halting.md#process-timeout-delivery-and-periodic-backoff)).
-The in-band takeover itself is M11 phase 2 of
-[`milestones/2026-09-26-Agent-Notification-Channel.milestones.org`](../milestones/2026-09-26-Agent-Notification-Channel.milestones.org);
-until it lands, a conclusion resolved to `in_band` has reached no one, so the live
-monitor publishes it on the queue instead (`in_band_takeover_fallback`) — nothing is
-dropped.
+The in-band takeover itself is shipped (`crates/ah-command-relay`, the transport, and
+`ah_background_proc::BackgroundProcessManager`, the owner of what it detaches). A
+takeover that cannot be completed — no transport installed for the session, a manager
+that will not accept another tree, a command no relay runs — degrades to the queue, so a
+conclusion resolved to `in_band` still reaches someone and nothing is dropped. A
+taken-over command's **reminders** carry the interaction commands in their `follow_up`
+(`ah agent pty-snapshot|send-keys|kill <id>`, `ah agent list-background`), so a reader
+whose context no longer holds the `[AH-ANTI-HALT]` block gets the command's id back from
+every reminder.
 
 **Reminders.** While a concluded command stays alive the monitor reminds about it on the
 backoff schedule below: each reminder is a fresh re-diagnosis (its own persisted,
@@ -2217,10 +2221,9 @@ organization was read from the request instead of the authenticated context.
 
 ## Implementation gap
 
-- Class 1 `auto_background` delivery: the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result (M11 phase 2). `[anti_halting.process_timeouts]` is resolved per command today — the mode, the agent's capability record, foreground or background — and recorded on each conclusion, and the `monitor` delivery's backoff reminders (`process.timeout`) are shipped; a conclusion resolved to `auto_background` is delivered on the queue until the takeover lands.
 - Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
-`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`) and `process.timeout` (its backoff reminders, each replacing the last), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
+`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`) and `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

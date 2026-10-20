@@ -114,6 +114,20 @@ pub const NOTIFICATION_QUEUE_UNAVAILABLE_ENV: &str = "AH_NOTIFICATION_QUEUE_UNAV
 /// content.
 pub const EVIDENCE_SHOW_COMMAND: &str = "ah agent evidence show";
 
+/// The command that shows a backgrounded command's current screen, before
+/// its id (`specs/Agent-Anti-Halting.md` § "CLI Commands for Background
+/// Process Interaction").
+pub const PTY_SNAPSHOT_COMMAND: &str = "ah agent pty-snapshot";
+
+/// The command that types into a backgrounded command, before its id.
+pub const SEND_KEYS_COMMAND: &str = "ah agent send-keys";
+
+/// The command that terminates a backgrounded command, before its id.
+pub const KILL_COMMAND: &str = "ah agent kill";
+
+/// The command that lists every backgrounded command of the session.
+pub const LIST_BACKGROUND_COMMAND: &str = "ah agent list-background";
+
 /// The validated [`EventKind`] for [`STALL_CONCLUDED`].
 ///
 /// # Panics
@@ -168,6 +182,46 @@ pub fn evidence_follow_up(conclusion: &StallConclusion) -> Option<String> {
         "{EVIDENCE_SHOW_COMMAND} {}",
         shell_quoted_path(path)
     ))
+}
+
+/// The commands that drive a taken-over command, named with its id: what a
+/// reminder adds to its `follow_up` for a command Agent Harbor owns. `None`
+/// when the command's id is not a plain identifier.
+///
+/// The id is admitted only as a [`PointerId`]: the follow-up is a command
+/// line a reader may run, and the monitor's own `cmd-<uuid>` always is one,
+/// so anything else is withheld rather than quoted.
+#[must_use]
+pub fn background_follow_up(subject: &StallSubject) -> Option<String> {
+    let id = PointerId::new("command id", &subject.command_id).ok()?;
+    Some(format!(
+        "{PTY_SNAPSHOT_COMMAND} {id}; {SEND_KEYS_COMMAND} {id} \"y\" --enter; \
+         {KILL_COMMAND} {id}; {LIST_BACKGROUND_COMMAND}"
+    ))
+}
+
+/// The `follow_up` of a `process.timeout` reminder: the evidence bundle, and
+/// — for a command the `auto_background` takeover actually detached
+/// ([`StallReminder::background_managed`]) — the commands that drive it.
+///
+/// A taken-over command is still running, Agent Harbor owns it, and the
+/// reader can inspect it, type into it or end it; a reminder is also the only
+/// place a reader whose context no longer holds the `[AH-ANTI-HALT]` block
+/// gets the command's id back. A command that merely *resolved* to
+/// `auto_background` and was never detached is still the agent's, so its
+/// reminder names no such command.
+#[must_use]
+pub fn reminder_follow_up(reminder: &StallReminder) -> Option<String> {
+    let evidence = evidence_follow_up(&reminder.diagnosis);
+    let interaction = reminder
+        .background_managed
+        .then(|| background_follow_up(reminder.subject()))
+        .flatten();
+    match (evidence, interaction) {
+        (Some(evidence), Some(interaction)) => Some(format!("{evidence}; {interaction}")),
+        (Some(evidence), None) => Some(evidence),
+        (None, interaction) => interaction,
+    }
 }
 
 /// Compose the `summary` of a `stall.concluded` event.
@@ -270,7 +324,7 @@ pub fn process_timeout_event(
         process_timeout_summary(subject_session, reminder),
     )
     .with_correlation_id(stall_correlation_id(subject_session, reminder.subject()));
-    match evidence_follow_up(&reminder.diagnosis) {
+    match reminder_follow_up(reminder) {
         Some(follow_up) => event.with_follow_up(follow_up),
         None => event,
     }
@@ -619,6 +673,7 @@ mod tests {
                 stalled_for: Duration::from_secs(7 * 60 + 1),
                 ..conclusion(Some("/evidence/2026-10-18/def-456.json"), "def-456")
             },
+            background_managed: false,
             reminder: 2,
             next_in: Duration::from_secs(240),
         };
@@ -647,6 +702,58 @@ mod tests {
         assert!(
             !summary.contains("SYSTEM") && summary.contains("withheld"),
             "{summary}"
+        );
+    }
+
+    /// A reminder about a command Agent Harbor **owns** tells the reader how
+    /// to drive it; one about a command that merely resolved to
+    /// `auto_background` and was never detached does not, because there is no
+    /// background process for those commands to reach.
+    #[test]
+    fn only_a_taken_over_commands_reminder_names_the_interaction_commands() {
+        let diagnosis = conclusion(Some("/evidence/2026-10-18/def-456.json"), "def-456");
+        let owned = StallReminder {
+            diagnosis: diagnosis.clone(),
+            background_managed: true,
+            reminder: 2,
+            next_in: Duration::from_secs(240),
+        };
+        let follow_up = reminder_follow_up(&owned).expect("a follow-up");
+        assert_eq!(
+            follow_up,
+            "ah agent evidence show /evidence/2026-10-18/def-456.json; \
+             ah agent pty-snapshot cmd-7; ah agent send-keys cmd-7 \"y\" --enter; \
+             ah agent kill cmd-7; ah agent list-background"
+        );
+        assert_eq!(
+            process_timeout_event("executor:a", "ses_child", &owned).follow_up.as_deref(),
+            Some(follow_up.as_str()),
+            "the published reminder carries it"
+        );
+
+        let not_owned = StallReminder {
+            background_managed: false,
+            ..owned.clone()
+        };
+        assert_eq!(
+            reminder_follow_up(&not_owned).as_deref(),
+            Some("ah agent evidence show /evidence/2026-10-18/def-456.json"),
+            "a command nothing owns gets no interaction commands"
+        );
+
+        // The id is a command line the reader may run, so one that is not a
+        // plain identifier is withheld rather than quoted.
+        let hostile = StallReminder {
+            diagnosis: StallConclusion {
+                subject: StallSubject::new("cmd-7; rm -rf /", 4242),
+                ..diagnosis
+            },
+            ..owned
+        };
+        let withheld = reminder_follow_up(&hostile).expect("a follow-up");
+        assert!(
+            !withheld.contains("rm -rf") && !withheld.contains("pty-snapshot"),
+            "a command id that is not a plain identifier names nothing: {withheld}"
         );
     }
 
