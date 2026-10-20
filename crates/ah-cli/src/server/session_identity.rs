@@ -589,7 +589,7 @@ impl UnixDaemonAccount {
     fn describe(self) -> &'static str {
         match self {
             UnixDaemonAccount::Superuser => "root (uid 0)",
-            UnixDaemonAccount::ServiceAccount => "the `ah-enroll` service account",
+            UnixDaemonAccount::ServiceAccount => "the enrollment daemon's service account",
             UnixDaemonAccount::User => "a user's own account",
         }
     }
@@ -748,8 +748,73 @@ fn daemon_service_account() -> ah_core::session_identity::ServiceAccount {
     probed
 }
 
+/// The account the enrollment daemon's service units run it as unless an
+/// operator names another (the images' units, `ah enroll install`'s bridge and
+/// the NixOS module's default `user`).
+pub const ENROLLMENT_SERVICE_ACCOUNT: &str = "ah-enroll";
+
+/// The environment variable an enrollment daemon's service unit sets to the
+/// account it runs the daemon as (the NixOS module sets it to
+/// `services.agent-harbor.enrollment-daemon.user`), so a daemon whose service
+/// account is not named [`ENROLLMENT_SERVICE_ACCOUNT`] is still recognised as
+/// a service, never as a user's own daemon that runs its sessions as itself
+/// (`specs/Executor-Enrollment.md` §2.3.3).
+///
+/// One-directional: it can only make this process a service. It counts when it
+/// names the account this process runs as, or an account this host does not
+/// have (which cannot be checked, so it is not taken as "not a service").
+pub const ENROLLMENT_SERVICE_USER_ENV: &str = "AH_ENROLLMENT_SERVICE_USER";
+
+/// What a Unix daemon running as `uid` (named `name` in the passwd database)
+/// is ([`unix_daemon_account`]). Pure, so it is tested on every host.
+///
+/// - uid 0: [`UnixDaemonAccount::Superuser`], whatever it is named.
+/// - [`ENROLLMENT_SERVICE_ACCOUNT`], the account [`ENROLLMENT_SERVICE_USER_ENV`]
+///   declares (`declared_service_account`), or a process the one-directional
+///   test seams make a service (`forced_service`):
+///   [`UnixDaemonAccount::ServiceAccount`].
+/// - Anything else: a user's own daemon.
+pub fn classify_unix_daemon_account(
+    uid: u32,
+    name: Option<&str>,
+    declared_service_account: bool,
+    forced_service: bool,
+) -> UnixDaemonAccount {
+    if uid == 0 {
+        UnixDaemonAccount::Superuser
+    } else if name == Some(ENROLLMENT_SERVICE_ACCOUNT) || declared_service_account || forced_service
+    {
+        UnixDaemonAccount::ServiceAccount
+    } else {
+        UnixDaemonAccount::User
+    }
+}
+
+/// Whether [`ENROLLMENT_SERVICE_USER_ENV`] declares the account `uid` is (or
+/// an account this host does not have) a service account.
+#[cfg(unix)]
+fn declared_service_account(uid: nix::unistd::Uid) -> bool {
+    let Some(declared) = std::env::var_os(ENROLLMENT_SERVICE_USER_ENV) else {
+        return false;
+    };
+    let declared = declared.to_string_lossy();
+    let declared = declared.trim();
+    if declared.is_empty() {
+        return false;
+    }
+    match nix::unistd::User::from_name(declared) {
+        Ok(Some(account)) => account.uid == uid,
+        // An account the passwd database cannot answer for: the unit says this
+        // is a service, and nothing shows otherwise.
+        Ok(None) | Err(_) => true,
+    }
+}
+
 /// The account this process runs as, for [`decide_unix_session_account`]:
-/// uid 0, the `ah-enroll` service account, or a user's own.
+/// uid 0, the enrollment daemon's service account
+/// ([`ENROLLMENT_SERVICE_ACCOUNT`], or the one its unit declares in
+/// [`ENROLLMENT_SERVICE_USER_ENV`]), or a user's own
+/// ([`classify_unix_daemon_account`]).
 ///
 /// [`ah_core::session_identity::FORCE_SERVICE_ACCOUNT_ENV`] (and in this
 /// crate's tests [`service_daemon_for_test`]) makes a user's own daemon report
@@ -757,14 +822,13 @@ fn daemon_service_account() -> ah_core::session_identity::ServiceAccount {
 #[cfg(unix)]
 pub fn unix_daemon_account() -> UnixDaemonAccount {
     let uid = nix::unistd::geteuid();
-    if uid.is_root() {
-        return UnixDaemonAccount::Superuser;
-    }
     let name = nix::unistd::User::from_uid(uid).ok().flatten().map(|user| user.name);
-    if name.as_deref() == Some("ah-enroll") || daemon_service_account().is_service() {
-        return UnixDaemonAccount::ServiceAccount;
-    }
-    UnixDaemonAccount::User
+    classify_unix_daemon_account(
+        uid.as_raw(),
+        name.as_deref(),
+        declared_service_account(uid),
+        daemon_service_account().is_service(),
+    )
 }
 
 /// Look `name` up in the passwd database.
@@ -1667,6 +1731,95 @@ mod tests {
                 daemon_is_ah_enroll,
             ),
             Ok(UnixSessionAccount::DaemonUser)
+        );
+    }
+
+    /// The enrollment daemon's service account is recognised by how the
+    /// daemon runs, not only by the default name: uid 0 under any name, the
+    /// `ah-enroll` account, or the account its unit declares in
+    /// `AH_ENROLLMENT_SERVICE_USER` (the NixOS module's `user =` override).
+    /// Only an account none of them names is a user's own daemon, the one
+    /// kind that runs its sessions as itself.
+    #[test]
+    fn the_service_account_is_recognised_by_how_the_daemon_runs() {
+        assert_eq!(
+            classify_unix_daemon_account(0, Some("toor"), false, false),
+            UnixDaemonAccount::Superuser,
+            "uid 0 is the superuser whatever it is named"
+        );
+        assert_eq!(
+            classify_unix_daemon_account(0, None, true, true),
+            UnixDaemonAccount::Superuser
+        );
+        assert_eq!(
+            classify_unix_daemon_account(602, Some(ENROLLMENT_SERVICE_ACCOUNT), false, false),
+            UnixDaemonAccount::ServiceAccount
+        );
+        assert_eq!(
+            classify_unix_daemon_account(431, Some("svc-ah"), true, false),
+            UnixDaemonAccount::ServiceAccount,
+            "a module `user =` override is still the service account: its unit declares it"
+        );
+        assert_eq!(
+            classify_unix_daemon_account(431, None, true, false),
+            UnixDaemonAccount::ServiceAccount,
+            "an account with no passwd name that the unit declares"
+        );
+        assert_eq!(
+            classify_unix_daemon_account(1000, Some("alice"), false, true),
+            UnixDaemonAccount::ServiceAccount,
+            "the one-directional test seam"
+        );
+        assert_eq!(
+            classify_unix_daemon_account(1000, Some("alice"), false, false),
+            UnixDaemonAccount::User
+        );
+        assert_eq!(
+            classify_unix_daemon_account(431, Some("svc-ah"), false, false),
+            UnixDaemonAccount::User,
+            "an undeclared account of another name is a user's own daemon: the unit must \
+             declare it"
+        );
+    }
+
+    /// `AH_ENROLLMENT_SERVICE_USER` counts for the account this process runs
+    /// as, or one the host does not have, and never for another account.
+    #[cfg(unix)]
+    #[test]
+    fn the_declared_service_account_is_this_process_or_unknown() {
+        let uid = nix::unistd::geteuid();
+        let name = nix::unistd::User::from_uid(uid)
+            .ok()
+            .flatten()
+            .map(|user| user.name)
+            .expect("this process's account has a passwd entry");
+        let other = if uid.is_root() { "nobody" } else { "root" };
+        let declared = |value: Option<&str>| {
+            let previous = std::env::var_os(ENROLLMENT_SERVICE_USER_ENV);
+            // SAFETY: this test is the only reader and writer of the variable,
+            // and restores it before returning.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(ENROLLMENT_SERVICE_USER_ENV, value),
+                    None => std::env::remove_var(ENROLLMENT_SERVICE_USER_ENV),
+                }
+            }
+            let answer = declared_service_account(uid);
+            unsafe {
+                match previous {
+                    Some(previous) => std::env::set_var(ENROLLMENT_SERVICE_USER_ENV, previous),
+                    None => std::env::remove_var(ENROLLMENT_SERVICE_USER_ENV),
+                }
+            }
+            answer
+        };
+        assert!(!declared(None), "unset declares nothing");
+        assert!(!declared(Some("  ")), "empty declares nothing");
+        assert!(declared(Some(&name)), "this process's own account");
+        assert!(!declared(Some(other)), "another account is not this one");
+        assert!(
+            declared(Some("no-such-account-e2-review")),
+            "an account the host does not have cannot be checked, so it counts"
         );
     }
 }

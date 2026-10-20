@@ -393,10 +393,15 @@ it goes on to the lower sources (the workspace owner, for the remote requests
 an executor receives), and when they name nothing it may run as, the session
 fails closed with `session_identity_refused` and a diagnostic naming the
 daemon's account, the missing `agent` account and both remedies: it never runs
-the agent, or the session's hosted workspace operations, as itself. A user's
-own daemon (§2.4) is not a service account: it runs its sessions as its user,
-who asked for them and owns what it serves, and refuses a configured account,
-which it cannot switch to.
+the agent, or the session's hosted workspace operations, as itself. The daemon
+knows it is the service by how it runs, not by a name alone: uid 0 under any
+name, the `ah-enroll` account, or the account its unit declares in
+`AH_ENROLLMENT_SERVICE_USER` (the NixOS module sets it to its `user`, so a
+`user =` override stays a service;
+`session_identity::classify_unix_daemon_account`). A user's own daemon (§2.4),
+any other account, is not a service account: it runs its sessions as its
+user, who asked for them and owns what it serves, and refuses a configured
+account, which it cannot switch to.
 
 `agent-session-user` is settable from a repository's own
 `.agents/config.toml`, so no value of it may make the daemon's account, or one

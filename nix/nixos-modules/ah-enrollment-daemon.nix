@@ -513,6 +513,11 @@ in
         # the `ah enroll daemon enable` flow aligned without having to
         # pass an explicit `--control-socket` flag.
         XDG_RUNTIME_DIR = cfg.runtimeDir;
+        # The account this unit runs the daemon as, so the daemon knows it is
+        # the service and never a user's own daemon, which runs agent
+        # sessions as itself, even when `user` is not `ah-enroll`
+        # (Executor-Enrollment.md §2.3.3).
+        AH_ENROLLMENT_SERVICE_USER = cfg.user;
       }
       // lib.optionalAttrs (workspaceRoots != [ ]) {
         # The served workspace directories (`workspaceRoots`).

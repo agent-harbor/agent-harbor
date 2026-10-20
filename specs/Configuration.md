@@ -2417,8 +2417,12 @@ value naming another _ordinary_ account on the host is still a redirection, and
   is refused with `session_identity_refused` and a diagnostic naming both
   remedies (set the key, or create the account)
   ([Executor-Enrollment.md §2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)).
-  A user's own daemon runs its sessions as its user, and refuses a configured
-  account, which it cannot switch to.
+  The daemon is a service when it runs as uid 0, as `ah-enroll`, or as the
+  account its unit declares in `AH_ENROLLMENT_SERVICE_USER` (the NixOS module's
+  `user`). Any other daemon is a user's own: it runs its sessions as its user,
+  and it refuses a configured account, which it cannot switch to: the session
+  fails with `session_identity_refused` (since Batch E2; before, such a daemon
+  ignored the key and ran the session as its user).
 
 ### `[branch]` Section
 
