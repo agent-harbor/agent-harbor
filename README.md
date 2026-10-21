@@ -23,11 +23,11 @@ Combined with **built-in credential management** (automatic account rotation, qu
 
 This multi-day autonomy — paired with a **Smart Inbox** that routes and prioritizes only the questions and approvals that genuinely require your judgment — is what enables a single user to effectively steer **hundreds of concurrent agents**.
 
-### Synthesize comprehensive plans and accurate specs via online web LLMs
+### Synthesize feature maps, accurate specs, and comprehensive plans via online web LLMs
 
-Multi-day autonomous execution is only as good as the specification driving it. Agent Harbor interfaces directly with online web LLM services — including **OpenAI Deep Research**, **ChatGPT Pro**, **Gemini Deep Research**, **Claude Web**, and **Grok** — via automated browser sessions and API bridges (`ah ask`, `ah research`, `ah spec`).
+Multi-day autonomous execution is only as good as the specification driving it. Agent Harbor interfaces directly with online web LLM services — including **OpenAI Deep Research**, **ChatGPT Pro**, **Gemini Deep Research**, **Claude Web**, and **Grok** — via automated browser sessions and API bridges (`ah ask`, `ah ask --deep-research`, `ah ask --deep-think`).
 
-Before a coding campaign starts (or whenever a worker hits an architectural roadblock), Agent Harbor can dispatch deep research briefs to frontier web models, cross-verify designs across vendors, and synthesize **comprehensive plans and accurate specifications**.
+Building on these online frontier models, Agent Harbor provides specialized phase workflows (`ah research`, `ah spec`, `ah plan`, `ah implement`) that use multi-provider deep research to produce exhaustive **feature maps** (`ah research`), apply Pro / Deep-Think level refinement to author sound **specifications** (`ah spec`) and milestone **plans** (`ah plan`), and drive implementation (`ah implement`) — making it possible to **plan and implement entire software products from a single prompt**.
 
 ### Replace git worktrees with sub-second copy-on-write workspaces
 
@@ -209,7 +209,8 @@ I ([@zah](https://github.com/zah)) use Agent Harbor every day to develop and mai
 
 Beyond the headline features, it is the combination of many thoughtful engineering enhancements that makes Agent Harbor delightful to use every day:
 
-- **[Consult web-only frontier models (`ah ask`) and run deep research workflows (`ah research`)](./docs/Ask-Expert-Command.md)** — query authenticated browser sessions for ChatGPT Pro, OpenAI Deep Research, Gemini Deep Research, Claude Web, and Grok directly from the CLI with `ah ask`, or run structured multi-source research pipelines with `ah research`.
+- **[Consult web-only frontier models from the CLI (`ah ask`)](https://docs.agent-harbor.com/cli/commands/spec-and-implement)** — query authenticated browser sessions for ChatGPT Pro, OpenAI Deep Research (`ah ask --deep-research`), Gemini Deep Research, Claude Web, and Grok (`--deep-think`, `--all`, `--attach-bundle`) directly from your terminal.
+- **[Plan and implement entire software products from a single prompt (`ah research` → `ah spec` → `ah plan` → `ah implement`)](https://docs.agent-harbor.com/cli/commands/spec-and-implement)** — fan out across deep-research services to build and refine comprehensive **feature maps** (`ah research`), drive specifications and milestone plans to convergence with Pro / Deep-Think models (`ah spec`, `ah plan`), and execute the resulting multi-milestone campaign (`ah implement`).
 - **[Run parallel adversarial cross-vendor code reviews (`ah review`)](https://docs.agent-harbor.com/cli/commands/review)** — cheap copy-on-write workspace isolation makes it practical to fan out multiple parallel review sessions across different vendors and models (e.g., Codex, Claude, Grok) and synthesize their findings.
 - **[Automate desktop GUIs and browsers with live WebUI streaming and interaction](https://docs.agent-harbor.com/features/session-recording)** — let agents drive full desktop environments and browsers while you watch recordings or interactively take over the agent's desktop GUI, browser, or native TUI directly through the Agent Harbor WebUI.
 - **[Convert sessions from any agent to any other agent](https://docs.agent-harbor.com/cli/commands/session)** — hand off an active or recorded session between Claude Code, Codex, Grok, AntiGravity, or any other supported client while preserving conversation history and workspace state.
