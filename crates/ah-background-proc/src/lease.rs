@@ -47,10 +47,10 @@
 //!    `cgroup_paths`, which [`LeaseJournal::track_cgroup`] fills from
 //!    [`TreeContainment::cgroup_dir`](crate::TreeContainment::cgroup_dir)
 //!    whenever a tree is taken over under a containment tier that created
-//!    one. No tier does today — the Linux cgroup tier is Agent Notification
-//!    Channel M13 — so `cgroup_paths` is empty on this host and the recording
-//!    is what M13 switches on; the kill-and-remove half below is exercised by
-//!    its own test on any platform.
+//!    one. The Linux tier does (Agent Notification Channel M13), where the
+//!    host delegates the session's own cgroup; macOS has no cgroups, so
+//!    `cgroup_paths` is empty there and the kill-and-remove half below is
+//!    exercised by its own test instead.
 //! 2. **The identity-pinned tree walk.** Each `tracked_members` seed is
 //!    checked against the live process table by `(pid, start_time)` and, when
 //!    it still names the same process, its whole tree — including children it
@@ -660,10 +660,9 @@ impl LeaseJournal {
     /// [`BackgroundProcessManager`](crate::BackgroundProcessManager) for every
     /// tree it takes over, with whatever
     /// [`TreeContainment::cgroup_dir`](crate::TreeContainment::cgroup_dir)
-    /// reports. Only a cgroup containment tier reports one, and the Linux
-    /// cgroup tier is Agent Notification Channel M13, so on every platform
-    /// today this records nothing; the recording and the reaping are each
-    /// tested on their own.
+    /// reports. Only a cgroup containment tier reports one: the Linux tier
+    /// where the host delegates the session's own cgroup, and nothing on
+    /// macOS.
     pub fn track_cgroup(&mut self, path: impl Into<PathBuf>) {
         let path = path.into();
         if !self.lease.cgroup_paths.contains(&path) {

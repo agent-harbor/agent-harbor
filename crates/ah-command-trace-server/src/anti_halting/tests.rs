@@ -1295,27 +1295,49 @@ const OUTPUT_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
 
 /// The minimum confidence `specs/Agent-Anti-Halting.md` § "macOS: confidence
 /// by level" (and the fixture table for Linux) documents for each fixture's
-/// category.
-const STUCK_FIXTURES: &[(&str, FixtureStdinKind, ah_hang_diag::BlockedCategory, f32)] = &[
+/// category, and whether reaching that category needs the engine's L2
+/// kernel stacks.
+///
+/// The last field matters only on Linux, where `/proc/<pid>/stack` is
+/// readable only with `CAP_SYS_ADMIN`: a blocked fixture is still
+/// classified from `/proc/<pid>/syscall` and `wchan` at L0/L1, but a busy
+/// loop is in no syscall at all and only the stack-plus-CPU verdict names
+/// it, so on a host without that capability its category is `Unknown` and
+/// the bundle says why. See the gate in the test body.
+const STUCK_FIXTURES: &[(
+    &str,
+    FixtureStdinKind,
+    ah_hang_diag::BlockedCategory,
+    f32,
+    bool,
+)] = &[
     (
         "hang_stdin_block",
         FixtureStdinKind::Pty,
         ah_hang_diag::BlockedCategory::Interactive,
         0.9,
+        false,
     ),
     (
         "hang_deadlock",
         FixtureStdinKind::Null,
         ah_hang_diag::BlockedCategory::DeadlockOrContention,
         0.85,
+        false,
     ),
     (
         "hang_busyloop_cpu",
         FixtureStdinKind::Null,
         ah_hang_diag::BlockedCategory::BusyLoop,
         0.9,
+        true,
     ),
 ];
+
+/// The confidence a category carries when the level that would have
+/// confirmed it could not run: L0's own reading, unraised. See the gate in
+/// `test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process`.
+const L0_ONLY_CONFIDENCE: f32 = 0.5;
 
 /// `FixtureStdin` is not `const`-constructible from a table in another
 /// crate's terms; this mirrors it.
@@ -1350,7 +1372,7 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
     use ah_hang_diag_fixtures::FixtureCommand;
 
     let mut log = TestLog::new("test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process");
-    for &(name, stdin, category, min_confidence) in STUCK_FIXTURES {
+    for &(name, stdin, category, min_confidence, needs_stacks) in STUCK_FIXTURES {
         log.line(format!("=== {name}"));
         let fixture = FixtureCommand::new(name)
             .arg(format!("--token={ARGV_TOKEN}"))
@@ -1395,30 +1417,34 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
             .conclusion
             .clone()
             .unwrap_or_else(|| panic!("{name}: the engine's verdict was concluded: {log}"));
-        // The engine's L2 reads kernel stacks from `/proc/<pid>/task/*/stack`,
-        // which needs CAP_SYS_ADMIN or a ptrace-capable caller; without that
-        // `level2` returns `LevelFindings::degraded("L2 unavailable: ...")`
-        // and nothing classifies the stacks, so the verdict is `Unknown`
-        // rather than the fixture's category. That is the documented
-        // behaviour, not a defect, and it is why this read
-        // `left: Unknown, right: BusyLoop` on a CI runner whose own guard
-        // reports "Passwordless sudo: Not available".
+        // The engine's L2 reads kernel stacks from `/proc/<pid>/task/*/stack`.
+        // The kernel creates those files for every process of this user and
+        // refuses the read without CAP_SYS_ADMIN, so on an ordinary Linux
+        // host `level2` reports itself unavailable and the category has to
+        // come from L0/L1's `/proc/<pid>/syscall` and `wchan` alone. Those
+        // still *name* every fixture's category here — what they cannot do
+        // is raise a busy loop (which is in no syscall at all, so only L0's
+        // CPU reading sees it) to the confidence the stacks would.
         //
         // Key the expectation to the SAME predicate the engine keys its
         // behaviour to, so this asserts something true on a capable host and
         // on a restricted one alike, without either guessing at the runner's
-        // capability or dropping the assertion.
+        // capability or dropping the assertion — the category is required
+        // either way, and where the capability is missing the bundle must
+        // also *say* L2 was unavailable.
         #[cfg(target_os = "linux")]
-        let category = if ah_hang_diag::stack::linux::LinuxStackSampler::with_defaults()
-            .can_sample(std::process::id())
-        {
-            category
+        let stacks_readable = ah_hang_diag::stack::linux::LinuxStackSampler::with_defaults()
+            .can_sample(std::process::id());
+        #[cfg(not(target_os = "linux"))]
+        let stacks_readable = true;
+        let min_confidence = if stacks_readable || !needs_stacks {
+            min_confidence
         } else {
             log.line(format!(
-                "{name}: /proc/<pid>/task/*/stack is unreadable here, so L2 is degraded and \
-                 the verdict can only be Unknown"
+                "{name}: /proc/<pid>/stack is unreadable here (no CAP_SYS_ADMIN), so L2 is \
+                 degraded and this fixture's category carries only L0's confidence"
             ));
-            ah_hang_diag::BlockedCategory::Unknown
+            L0_ONLY_CONFIDENCE
         };
         assert_eq!(conclusion.category, category, "{name}: {log}");
 
@@ -1478,6 +1504,28 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
                 .any(|level| level.level == DiagnosticLevel::L0 && level.outcome == "completed"),
             "{name}: {log}"
         );
+        // Where the host cannot read kernel stacks, the bundle has to say
+        // so: an `Unknown` with no recorded reason is a broken L2, not a
+        // restricted host, and this is what tells the two apart.
+        // Only for a fixture the ladder had to climb to L2 for: the others
+        // stop early at L0/L1 with a confident, correct category, which is
+        // the engine working as designed.
+        if !stacks_readable && needs_stacks {
+            assert!(
+                bundle.levels.iter().any(|level| level.level == DiagnosticLevel::L2),
+                "{name}: L2 is recorded in the bundle: {:?} {log}",
+                bundle.levels
+            );
+            assert!(
+                bundle.degraded
+                    && bundle
+                        .degradation_reasons
+                        .iter()
+                        .any(|note| note.contains("L2 unavailable")),
+                "{name}: the bundle records why L2 could not sample: {:?} {log}",
+                bundle.degradation_reasons
+            );
+        }
         assert!(
             bundle.process_tree.iter().any(|process| process.pid == fixture.pid()),
             "{name}: the process tree was captured: {log}"

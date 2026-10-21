@@ -2495,8 +2495,14 @@ impl LiveCommands {
             );
             // Nothing reached the agent, so nothing is owed an owner; a
             // reservation taken on the way is released without terminating
-            // the command, which is still the agent's.
-            drop(reserved);
+            // the command, which is still the agent's. Released, not
+            // dropped: on Linux the reservation has already moved the tree
+            // into a cgroup of Agent Harbor's making, and dropping the
+            // handle would leave the agent's own command inside a directory
+            // nothing owns, no lease names and nothing will ever remove.
+            if let Some(prepared) = reserved {
+                prepared.release();
+            }
             return false;
         }
         match reserved {

@@ -166,6 +166,16 @@ impl LevelSession for LinuxSession {
             progress.sample(pid).ok().map(|s| s.cpu_time_us),
             started.elapsed(),
         );
+        if windows.is_empty() {
+            // `sample_all_threads` skips a thread it may not read rather
+            // than failing, so "no stacks at all" arrives here as success.
+            // Say so, instead of handing the ladder a level that ran and
+            // found nothing.
+            return Ok(LevelFindings::degraded(format!(
+                "L2 unavailable: no thread of {pid} yielded a kernel stack (needs \
+                 CAP_SYS_ADMIN)"
+            )));
+        }
 
         let mut threads = Vec::new();
         let mut verdicts = Vec::new();
