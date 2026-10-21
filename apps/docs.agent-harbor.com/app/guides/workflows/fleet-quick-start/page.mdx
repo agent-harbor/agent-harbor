@@ -1,51 +1,258 @@
----
-title: Fleet Quick Start
-description: Connect two machines to Agent Harbor and dispatch a sandboxed agent session across your fleet in under five minutes.
----
-
 # Fleet Quick Start
 
-This guide walks through connecting your laptop and a secondary workstation or server so you can launch, monitor, and steer agent sessions across hosts.
+<Callout type="warning">
+  **Coming Soon** — Fleet orchestration is under active development and not yet functional
+  end-to-end. The APIs, CLI flags, and configuration formats described here reflect the planned
+  design and will change before release.
+</Callout>
 
-## Step 1: Log In on Your Primary Workstation
+Get up and running with Agent Harbor's fleet architecture in minutes. This guide walks you through setting up an access point, enrolling followers, and running your first cross-platform command.
 
-Install Agent Harbor and authenticate with the hub:
+## Prerequisites
 
-```bash
-curl -fsSL https://install.agent-harbor.com | sh
-ah login
-```
+- Agent Harbor CLI (`ah`) installed
+- For VM fleets: SSH access to target machines
+- For container fleets: Docker or Podman
 
-Verify that your local machine appears as an online executor:
+## Local Development Setup
 
-```bash
-ah executors list
-```
+The fastest way to try the fleet architecture is with local processes.
 
-## Step 2: Enlist a Second Machine
-
-If your second machine is another desktop or laptop where you have a browser, simply run `ah login` on it as well.
-
-If it is a headless Linux server or remote workstation, mint an enrolment token on your laptop and enroll the server:
+### 1. Start the Access Point
 
 ```bash
-# On your laptop:
-ah executors mint-token --name linux-builder --labels os=linux,arch=x86_64
-
-# On the headless server:
-curl -fsSL https://install.agent-harbor.com | sh
-sudo ah enroll install --token <enrolment-token>
+# Start access point with fleet services enabled
+ah agent access-point \
+  --fleet-listen 127.0.0.1:4433 \
+  --fleet-name local-dev \
+  --fleet-config examples/fleet-local-dev.toml
 ```
 
-## Step 3: Dispatch a Remote Session
+### 2. Enroll Followers
 
-From your laptop, dispatch a Claude Code or Codex session to `linux-builder` inside an isolated Copy-on-Write branch:
+In separate terminals, enroll two followers:
 
 ```bash
-ah claude \
-  --executor linux-builder \
-  --branch feat/linux-io-uring \
-  "Implement the io_uring file reader backend and run cargo test"
+# Terminal 2: First follower
+ah agent enroll \
+  --remote-server https://127.0.0.1:4433 \
+  --name worker-1 \
+  --os linux \
+  --tag role=primary
+
+# Terminal 3: Second follower
+ah agent enroll \
+  --remote-server https://127.0.0.1:4433 \
+  --name worker-2 \
+  --os linux \
+  --tag role=secondary
 ```
 
-Your local terminal streams the remote PTY live. You can detach at any time (`Ctrl+\` or close your laptop) and re-attach later from `ah tui`, `agent-harbor.com`, or `ah session attach <id>`.
+### 3. Verify Fleet
+
+Check that followers are enrolled:
+
+```bash
+ah agent followers list
+```
+
+Output:
+
+```
+Fleet: local-dev
+Enrolled followers: 2
+
+NAME       OS     STATUS   TAGS
+worker-1   linux  ready    role=primary
+worker-2   linux  ready    role=secondary
+```
+
+### 4. Run Commands
+
+Execute a command on all followers:
+
+```bash
+ah agent followers run --all -- echo "Hello from fleet"
+```
+
+Output:
+
+```json
+{
+  "session": { "id": "sess-abc123", "fleet": "local-dev" },
+  "results": [
+    { "host": "worker-1", "exit_code": 0, "stdout": "Hello from fleet\n" },
+    { "host": "worker-2", "exit_code": 0, "stdout": "Hello from fleet\n" }
+  ]
+}
+```
+
+## Container Fleet Setup
+
+For isolated testing, use containers.
+
+### 1. Create docker-compose.yml
+
+```yaml
+version: '3.8'
+services:
+  access-point:
+    image: agent-harbor:latest
+    command: >
+      ah agent access-point
+      --fleet-listen 0.0.0.0:4433
+      --fleet-name container-fleet
+    ports:
+      - '4433:4433'
+
+  worker-1:
+    image: agent-harbor:latest
+    command: >
+      ah agent enroll
+      --remote-server https://access-point:4433
+      --name worker-1
+      --os linux
+      --real-exec
+    depends_on:
+      - access-point
+
+  worker-2:
+    image: agent-harbor:latest
+    command: >
+      ah agent enroll
+      --remote-server https://access-point:4433
+      --name worker-2
+      --os linux
+      --real-exec
+    depends_on:
+      - access-point
+```
+
+### 2. Start the Fleet
+
+```bash
+docker-compose up -d
+```
+
+### 3. Run Commands
+
+```bash
+docker exec access-point ah agent followers run --all -- uname -a
+```
+
+## VM Fleet Setup
+
+For cross-platform testing with real VMs.
+
+### 1. Configure Fleet
+
+Create `fleet.toml`:
+
+```toml
+[fleet]
+name = "cross-platform"
+concurrency = 3
+connect-timeout-secs = 30
+
+[[vms]]
+name = "linux-vm"
+hostname = "192.168.1.100"
+username = "agent"
+port = 22
+os = "linux"
+workspace = "~/workspace"
+
+[[vms]]
+name = "macos-vm"
+hostname = "192.168.1.101"
+username = "agent"
+port = 22
+os = "macos"
+workspace = "~/workspace"
+```
+
+### 2. Verify Connectivity
+
+```bash
+ah-fleet-orchestrator verify --config fleet.toml
+```
+
+### 3. Provision VMs
+
+```bash
+ah-fleet-orchestrator provision --config fleet.toml
+```
+
+This installs Nix and required tools on each VM.
+
+### 4. Sync and Build
+
+```bash
+ah-fleet-orchestrator full --config fleet.toml
+```
+
+## Targeting Specific Hosts
+
+### By Tag
+
+```bash
+# Run only on Linux hosts
+ah agent followers run --tag os=linux -- cargo test
+
+# Run on primary role hosts
+ah agent followers run --tag role=primary -- npm test
+```
+
+### By Name
+
+```bash
+ah agent followers run --host worker-1 -- echo "Only on worker-1"
+```
+
+### All Hosts
+
+```bash
+ah agent followers run --all -- make test
+```
+
+## Sync Fence
+
+Before running tests, sync local changes to all followers:
+
+```bash
+# Sync changes
+ah agent followers sync-fence
+
+# Then run tests
+ah agent followers run --all -- pytest
+```
+
+Or combine with the `--fence` flag:
+
+```bash
+ah agent followers run --all --fence -- pytest
+```
+
+## JSON Output
+
+For programmatic use, add `--json`:
+
+```bash
+ah agent followers list --json
+ah agent followers run --all --json -- echo test
+```
+
+## Next Steps
+
+- [Multi-OS Testing Guide](/guides/workflows/multi-os-testing) - Detailed architecture and advanced usage
+- [Fleet Configuration Reference](/reference/fleet-config) - All configuration options
+- [Troubleshooting](/guides/troubleshooting/fleet) - Common issues and solutions
+
+## Example Configurations
+
+Pre-built configurations are available in the `examples/` directory:
+
+- `fleet-local-dev.toml` - Local development with mock execution
+- `fleet-container.toml` - Docker/Podman containerized fleet
+- `fleet-cross-platform.toml` - Linux and macOS VMs
+- `fleet-two-linux-vms.toml` - Simple two-VM Linux setup

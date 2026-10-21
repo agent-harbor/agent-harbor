@@ -1,54 +1,84 @@
----
-title: Global & Launcher Flags
-description: Sandbox, working-copy, secret-shielding, broker, role, extension, and fleet routing flags shared across ah commands.
----
+# Global Flags
 
-# Global & Launcher Flags
+These flags apply to most `ah` commands.
 
-The flags below apply to all direct agent launchers (`ah claude`, `ah codex`, `ah gemini`, etc.) as well as `ah agent start` and `ah implement`.
+## Logging
 
-## Isolation & Workspace Flags
+| Flag                    | Description                                    | Default           |
+| ----------------------- | ---------------------------------------------- | ----------------- |
+| `--log-level <LEVEL>`   | Log verbosity: error, warn, info, debug, trace | info              |
+| `--log-format <FORMAT>` | Log format: plaintext, json                    | plaintext         |
+| `--log-dir <PATH>`      | Directory for log files                        | Platform-specific |
+| `--log-file <PATH>`     | Log filename                                   | —                 |
 
-| Flag             | Values / Syntax                        | Default                                      | Description                                                                                                                                                                    |
-| :--------------- | :------------------------------------- | :------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--sandbox-type` | `local \| devcontainer \| vm`          | `local`                                      | Selects the sandbox isolation tier.                                                                                                                                            |
-| `--no-sandbox`   | _(boolean)_                            | `false`                                      | Disables outer sandbox isolation (automatically implied if you pass a native agent bypass flag such as `--dangerously-skip-permissions` or `--yolo` without `--sandbox-type`). |
-| `--working-copy` | `in-place \| cow \| worktree \| clone` | `in-place` (or `cow` when `--branch` is set) | Controls how the workspace filesystem is prepared.                                                                                                                             |
-| `--branch`       | `<branch-name>`                        | _(none)_                                     | Runs the session inside an instant Copy-on-Write branch (creating it if needed).                                                                                               |
-| `--mount`        | `<host>:<guest>[:ro\|rw]`              | _(none)_                                     | Mounts an additional host directory into the sandbox.                                                                                                                          |
+## Repository
 
----
+| Flag              | Description                   |
+| ----------------- | ----------------------------- |
+| `--repo <PATH>`   | Target repository path        |
+| `--config <PATH>` | Additional configuration file |
 
-## Network Egress, Sudo Broker & Secret Shielding Flags
+## Filesystem Snapshots
 
-| Flag                      | Values / Syntax          | Description                                                                                                     |
-| :------------------------ | :----------------------- | :-------------------------------------------------------------------------------------------------------------- |
-| `--secret-shield`         | _(boolean)_              | Automatically tokenises secrets from workspace `.env` files into `<AH_SECRET:NAME>` placeholders before launch. |
-| `--shield-secret`         | `NAME[@domain1,domain2]` | Shields a specific environment variable and permits re-hydration only on the listed domains.                    |
-| `--shield-from`           | `<path-to-env-file>`     | Loads and shields all key-value pairs from the specified `.env` file.                                           |
-| `--net-allow`             | `domain1,domain2,...`    | Restricts outbound HTTPS/DNS connections to the listed domains.                                                 |
-| `--allow-dynamic-domains` | _(boolean)_              | Prompts the operator interactively when the agent requests an unapproved outbound domain.                       |
-| `--allowed-sudo-commands` | `"cmd1,cmd2,..."`        | Pre-approves matching `sudo` command prefixes via the Sudo Broker without prompting.                            |
-| `--allow-dynamic-sudo`    | _(boolean)_              | Prompts the operator interactively when the agent runs an unapproved `sudo` command.                            |
+| Flag                        | Description       |
+| --------------------------- | ----------------- |
+| `--fs-snapshots <PROVIDER>` | Snapshot provider |
 
----
+### Providers
 
-## Roles, Extensions & UI Execution Flags
+| Value                     | Description                                |
+| ------------------------- | ------------------------------------------ |
+| `auto`                    | Auto-detect best provider (default)        |
+| `zfs`                     | ZFS filesystem snapshots                   |
+| `btrfs`                   | Btrfs filesystem snapshots                 |
+| `agentharborfs`           | AgentHarborFS overlay (cross-platform)     |
+| `agentharborfs-fuse`      | AgentHarborFS using FUSE (Linux)           |
+| `agentharborfs-fskit`     | AgentHarborFS using FSKit (macOS)          |
+| `agentharborfs-interpose` | AgentHarborFS using DYLD injection (macOS) |
+| `git`                     | Git shadow commits                         |
+| `disable`                 | Disable snapshots                          |
 
-| Flag                | Values / Syntax             | Description                                                                                                                        |
-| :------------------ | :-------------------------- | :--------------------------------------------------------------------------------------------------------------------------------- |
-| `--role`            | `<role-name>`               | Assigns a system persona and policy role (e.g., `vp-engineering`, `cmo`, `cfo`, `general-counsel`, `security-auditor`).            |
-| `--with`            | `<extension-uri>`           | Injects a portable skill, prompt library, or MCP server (`gh:org/repo`, `npm:pkg`, `pypi:pkg`, or `./path`). Repeatable.           |
-| `--agent-ui-style`  | `native \| tui \| headless` | Controls whether the terminal attaches to the native agent TUI (`native`), the Agent Harbor wrapper TUI (`tui`), or runs headless. |
-| `--detach` / `-d`   | _(boolean)_                 | Launches the session in the background, prints the session ID, and exits immediately.                                              |
-| `--non-interactive` | _(boolean)_                 | Starts the session in headless non-interactive mode (supports empty starts without an initial prompt).                             |
+## Output
 
----
+| Flag                | Description                      |
+| ------------------- | -------------------------------- |
+| `--json`            | Enable JSON output mode          |
+| `--non-interactive` | Single turn, no follow-up prompt |
 
-## Fleet Routing Flags
+## Experimental Features
 
-| Flag         | Values / Syntax    | Description                                                                                                                                       |
-| :----------- | :----------------- | :------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--executor` | `<executor-name>`  | Dispatches the session to a specific enlisted machine in your fleet.                                                                              |
-| `--requires` | `key=val,key>=val` | Routes the session to any online executor (or auto-provisioned cloud VM) matching capability constraints (e.g., `os=linux,gpu=nvidia,ram>=64gb`). |
-| `--server`   | `<profile-or-url>` | Selects which Agent Harbor Hub profile to use when multiple hubs are configured via `ah servers`.                                                 |
+| Flag                                | Description                               |
+| ----------------------------------- | ----------------------------------------- |
+| `--experimental-features <FEATURE>` | Enable experimental features (repeatable) |
+
+## Examples
+
+Debug logging:
+
+```bash
+ah --log-level debug agent start --agent claude --prompt "Task"
+```
+
+JSON output:
+
+```bash
+ah --json health
+```
+
+Specific snapshot provider:
+
+```bash
+ah --fs-snapshots zfs agent start --agent claude --prompt "Task"
+```
+
+Experimental features:
+
+```bash
+ah --experimental-features gemini agent start --agent gemini --prompt "Task"
+```
+
+Multiple experimental features:
+
+```bash
+ah --experimental-features gemini --experimental-features copilot health
+```
