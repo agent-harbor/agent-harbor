@@ -102,7 +102,7 @@ fn test_reproos_protocol_conformance_vectors() {
     let mut log = TestLog::new("test_reproos_protocol_conformance_vectors");
     let vectors = parse(CORPUS);
     log.line(format!("{} vectors", vectors.len()));
-    assert!(vectors.len() >= 86, "corpus truncated; {}", log.hint());
+    assert!(vectors.len() >= 87, "corpus truncated; {}", log.hint());
     let mut mismatches = Vec::new();
     for v in &vectors {
         let got = run(v);

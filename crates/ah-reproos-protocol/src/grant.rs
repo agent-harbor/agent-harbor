@@ -259,6 +259,10 @@ pub fn required_grants(op: &Operation, package_of_target: &str) -> Result<Vec<Gr
             out.push(Grant::new(C::RemixPublish, "marketplace"));
             out.push(Grant::new(C::CredentialsUse, arg_scope(op, "credential")?));
         }
+        // Composing local Remixes produces a workspace for the target
+        // package (a package name, not a workspace id); its `releases`
+        // argument names the composed releases.
+        O::RemixCompose => out.push(Grant::new(C::WorkspaceCreate, op.target.clone())),
     }
     for g in &out {
         g.validate()?;
