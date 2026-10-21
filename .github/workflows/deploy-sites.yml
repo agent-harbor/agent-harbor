@@ -28,7 +28,7 @@ on:
   # This is a separate production path from the WebUI's explicit dispatch noted
   # above: that one moves the app, this one moves the marketing site.
   push:
-    branches: [live-marketing-website]
+    branches: [live-marketing-website, live-docs]
 
   # Enable option to manually run the action:
   workflow_dispatch:
@@ -677,10 +677,12 @@ jobs:
   # Job 1: Deploy Docs site (runs immediately, no dependency on CI)
   deploy-docs-site:
     name: Deploy Docs site
-    # `push` here means the marketing production branch, which publishes the
-    # website only; the docs site keeps its own promotion path.
+    # On `push`, publish to the Cloudflare Pages production branch (`main`) when
+    # `live-docs` or `live-marketing-website` is pushed.
     if: >-
-      ${{ github.event_name != 'push' &&
+      ${{ (github.event_name != 'push' ||
+           github.ref_name == 'live-docs' ||
+           github.ref_name == 'live-marketing-website') &&
           (github.event_name != 'workflow_dispatch' ||
            (!inputs.production_webui &&
             !inputs.recover_production_webui_evidence &&
@@ -691,6 +693,7 @@ jobs:
       cf_project: agent-harbor-docs
       build_command: yarn workspace @agent-harbor/docs.agent-harbor.com build
       dist_path: apps/docs.agent-harbor.com/out
+      deployment_branch: ${{ (github.event_name == 'push' && 'main') || '' }}
     permissions:
       contents: read
     secrets:
@@ -760,10 +763,12 @@ jobs:
   deploy-website:
     name: Deploy Website
     if: >-
-      ${{ github.event_name != 'workflow_dispatch' ||
-          (!inputs.production_webui &&
-           !inputs.recover_production_webui_evidence &&
-           inputs.recovery_authorization == '') }}
+      ${{ (github.event_name != 'push' ||
+           github.ref_name == 'live-marketing-website') &&
+          (github.event_name != 'workflow_dispatch' ||
+           (!inputs.production_webui &&
+            !inputs.recover_production_webui_evidence &&
+            inputs.recovery_authorization == '')) }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: Website
