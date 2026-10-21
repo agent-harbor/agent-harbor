@@ -43,7 +43,7 @@ Related specs: [Execution-Profiles.md](Execution-Profiles.md) (grants),
 | Data-source configuration and grants                 | ☐      | [Planned Changes](#planned-changes)                                                                                                                                            |
 | Composition with repository provider/account routing | ☐      | Depends on RAR4–RAR6                                                                                                                                                           |
 | Sandbox hiding of data-source stores                 | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); mail and chat client stores are not yet                                                                                |
-| Daemon authentication, session capability tokens     | ⚠     | SDS5: implemented and verified on Linux; the macOS code-signature and Seatbelt parts are pending CI ([as implemented](#daemon-authentication-as-implemented-sds5))             |
+| Daemon authentication, session capability tokens     | ✓      | SDS5: verified on Linux and, for the code-signature and Seatbelt parts, on macOS CI ([as implemented](#daemon-authentication-as-implemented-sds5))                             |
 | Step-up, read budgets, masking, audit                | ⚠     | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6)) |
 
 ## Authoritative Requirements
@@ -912,8 +912,8 @@ accepted:
 - ☐ Page-level encryption of the history and daemon databases
   ([Encrypted-Chat-History-Database.md § Planned Changes](Encrypted-Chat-History-Database.md#planned-changes))
   (SDS2–SDS4).
-- ⚠ Daemon authentication for data endpoints; session capability tokens for every
-  session (SDS5). Verified on Linux; the macOS parts are pending CI.
+- ✓ Daemon authentication for data endpoints; session capability tokens for every
+  session (SDS5). Verified on Linux and on macOS CI.
 - ⚠ Step-up, read budgets, masking and audit (SDS6). Verified on Linux; the macOS
   and Windows user-presence prompts are pending CI.
 - ☐ Data-source configuration, the `data-sources` grant, and composition with
