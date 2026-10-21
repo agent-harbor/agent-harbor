@@ -252,6 +252,25 @@ async fn acquire_daemon_instance_lock(
     }
 }
 
+/// SDS5: the control socket's UI-credential minter over the REST server's
+/// credential store. The wire kind selects a WebUI login code or the GUI's
+/// token; anything else is refused. The control socket calls it only for a
+/// peer `ah_server::rpc::server::authorize_ui_credential_peer` accepted.
+pub(crate) fn ui_credential_minter_for(
+    ui_auth: Arc<ah_rest_server::data_auth::UiAuth>,
+) -> ah_server::rpc::server::UiCredentialMinter {
+    use ah_core::control_plane_wire::{UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE};
+    use ah_rest_server::data_auth::UiCredentialKind;
+    Arc::new(move |kind| {
+        let kind = match kind {
+            UI_CREDENTIAL_LOGIN_CODE => UiCredentialKind::LoginCode,
+            UI_CREDENTIAL_GUI_TOKEN => UiCredentialKind::GuiToken,
+            other => return Err(format!("unknown UI credential kind {other}")),
+        };
+        ui_auth.mint(kind).map_err(|error| error.to_string())
+    })
+}
+
 /// Best-effort removal of a stale on-disk socket file before rebinding it.
 ///
 /// On Unix an abandoned `AF_UNIX` path blocks `bind()` until it is unlinked, so
@@ -870,8 +889,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // In particular, port 0 must remain an atomic OS allocation: reading the
     // assigned port and dropping the listener before `Server` re-binds would
     // create a TOCTOU window where another process can claim the port.
-    let (rest_endpoint, rest_join, rest_started_at) = if no_rest {
-        (None, None, None)
+    let (rest_endpoint, rest_join, rest_started_at, ui_credential_minter) = if no_rest {
+        (None, None, None, None)
     } else {
         if !rest_host.is_loopback() && !rest_auth_configured {
             bail!(
@@ -884,6 +903,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             .await
             .context("binding REST listener for daemon-hosted server")?;
         let bound: SocketAddr = rest_listener.local_addr().context("reading REST local_addr")?;
+        // SDS5: the token-only session listener, the one daemon port a
+        // sandbox may reach (`ah_rest_server::data_auth`). Always loopback,
+        // on an OS-assigned port, bound now for the same TOCTOU reason as the
+        // REST listener.
+        let session_listener =
+            tokio::net::TcpListener::bind((std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0))
+                .await
+                .context("binding the daemon's session listener")?;
+        let session_bound: SocketAddr =
+            session_listener.local_addr().context("reading the session listener address")?;
         let started_at = Utc::now().to_rfc3339();
 
         // Persist the channels DB across daemon restarts.  ServerConfig's
@@ -987,6 +1016,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
 
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
+            session_listener_addr: Some(session_bound),
             enable_webui: true,
             rendezvous_url: load_daemon_rendezvous_url(),
             recordings_dir: recordings_dir
@@ -1022,6 +1052,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // retained listener. Publish the same port through AppState so task
         // callbacks and the scheduled-task dispatcher never fall back to 0.
         state.server_port = Some(bound.port());
+        // SDS5: the control socket mints UI credentials into the same store
+        // the REST server's data endpoints check.
+        let ui_credential_minter = ui_credential_minter_for(std::sync::Arc::clone(&state.ui_auth));
         recording_index_pool = Some(state.db.pool().clone());
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
@@ -1985,7 +2018,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             let bound_server = server
                 .bind_with_listener(rest_listener)
                 .await
-                .context("attaching retained REST listener to daemon-hosted server")?;
+                .context("attaching retained REST listener to daemon-hosted server")?
+                .with_session_listener(session_listener);
             bound_server.serve().await.context("daemon REST server exited with error")
         });
 
@@ -2001,6 +2035,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }),
             Some(join),
             Some(started_at),
+            Some(ui_credential_minter),
         )
     };
 
@@ -2189,29 +2224,35 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // cross-machine leg (executor CONNECT over QUIC, M13e2) stays the documented
     // stub in `control_plane_wire`; this resolver only serves local sessions.
     let session_socket_resolver = build_session_socket_resolver();
-    handlers.push(ah_server::lifecycle::BoundListenerWithHandler::new(
-        control_pre,
-        move |stream| {
-            let tm = task_manager_for_loop.clone();
-            let remote_workspace = remote_workspace_for_loop.clone();
-            let resolver = session_socket_resolver.clone();
-            let fleet = fleet_reconciler.clone();
-            async move {
-                if let Err(err) =
-                    ah_server::rpc::server::serve_control_socket_with_remote_tunnel_and_fleet(
+    // SDS5: the handler is given the kernel's account of each peer, so the
+    // control socket can mint UI credentials for attested peers only.
+    handlers.push(
+        ah_server::lifecycle::BoundListenerWithHandler::new_with_peer(
+            control_pre,
+            move |stream, peer| {
+                let tm = task_manager_for_loop.clone();
+                let remote_workspace = remote_workspace_for_loop.clone();
+                let resolver = session_socket_resolver.clone();
+                let fleet = fleet_reconciler.clone();
+                let control_peer =
+                    ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter.clone());
+                async move {
+                    if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,
                         stream,
                         remote_workspace,
                         Some(resolver),
                         fleet,
+                        control_peer,
                     )
                     .await
-                {
-                    warn!(?err, "control-socket session ended with error");
+                    {
+                        warn!(?err, "control-socket session ended with error");
+                    }
                 }
-            }
-        },
-    ));
+            },
+        ),
+    );
 
     if acp_sock_path.is_some() {
         let acp_pre = pre_iter.next().expect("acp pre-bound listener must be present");

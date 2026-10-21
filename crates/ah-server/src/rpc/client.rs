@@ -200,6 +200,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::OpenSessionSocketTunnel(r) => r.request_id,
                 ControlResponse::SendPrompt(r) => r.request_id,
                 ControlResponse::ReconcileFleet(r) => r.request_id,
+                ControlResponse::MintUiCredential(r) => r.request_id,
                 ControlResponse::TaskEvent(_) => unreachable!(),
             };
             if let Some(tx) = pending.take(id) {
@@ -822,5 +823,42 @@ pub async fn reconcile_fleet_on_stream(
             String::from_utf8_lossy(&e.message)
         )),
         other => Err(format!("unexpected reply to ReconcileFleet: {other:?}")),
+    }
+}
+
+/// SDS5: ask a running daemon for a UI credential on an already-connected
+/// control stream (`ah webui --open`, `--login-url`, `--gui-token`).
+///
+/// `kind` is [`ah_core::control_plane_wire::UI_CREDENTIAL_LOGIN_CODE`] or
+/// [`ah_core::control_plane_wire::UI_CREDENTIAL_GUI_TOKEN`]. The daemon
+/// answers only a peer it attests as unsandboxed (and, on macOS, signed like
+/// itself); a refusal comes back as `Err` with the daemon's reason. The
+/// returned secret must never be logged.
+pub async fn request_ui_credential_on_stream(
+    stream: &mut BoxedIpcStream,
+    kind: u8,
+) -> std::result::Result<String, String> {
+    use ah_core::control_plane_wire::MintUiCredentialRequest;
+    let request_id: u64 = 1;
+    let req = ControlRequest::MintUiCredential(MintUiCredentialRequest { request_id, kind });
+    req.write_to(stream).await.map_err(|e| format!("write MintUiCredential: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read MintUiCredential response: {e}"))?;
+    match resp {
+        ControlResponse::MintUiCredential(r) if r.request_id == request_id => {
+            if r.ok {
+                String::from_utf8(r.secret)
+                    .map_err(|_| "the daemon returned a credential that is not UTF-8".to_string())
+            } else {
+                Err(String::from_utf8_lossy(&r.error).into_owned())
+            }
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to MintUiCredential: {other:?}")),
     }
 }

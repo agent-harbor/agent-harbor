@@ -125,6 +125,12 @@ pub struct Server {
 /// ```
 pub struct BoundServer {
     listener: TcpListener,
+    /// SDS5: the token-only session listener, when the embedding daemon
+    /// attached one ([`BoundServer::with_session_listener`]).
+    session_listener: Option<TcpListener>,
+    /// The deployment's token issuer, with which the session listener's gate
+    /// verifies every token it admits.
+    session_tokens: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
     app: Router,
     acp_gateway: Option<AcpGateway>,
     /// Supervisor handle started right before `serve()` begins so its
@@ -700,11 +706,23 @@ impl Server {
         // multi-tenant requests are bucketed by TenantContext instead of by a
         // shared proxy/client IP. CORS remains before tenant resolution so
         // browser preflights are handled before auth requirements.
-        // The order is: request ID -> tracing -> compression -> CORS -> tenant -> rate limiting -> SDK auth.
+        // The order is: request ID -> tracing -> compression -> CORS -> data-endpoint auth -> tenant -> rate limiting -> SDK auth.
         let middleware_stack = ServiceBuilder::new()
             .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
             .layer(PropagateRequestIdLayer::x_request_id())
-            .layer(TraceLayer::new_for_http())
+            // The request span records the method and the path only, never
+            // the query: a query can carry a single-use secret (the WebUI's
+            // login code, SDS5) and must not reach the log.
+            .layer(TraceLayer::new_for_http().make_span_with(
+                |request: &axum::http::Request<axum::body::Body>| {
+                    tracing::debug_span!(
+                        "request",
+                        method = %request.method(),
+                        path = %request.uri().path(),
+                        version = ?request.version(),
+                    )
+                },
+            ))
             .layer(CompressionLayer::new())
             .layer({
                 if config.enable_cors {
@@ -728,6 +746,17 @@ impl Server {
                         ])
                 }
             })
+            // SDS5: data endpoints (`/api/v1/chat-history/*`) never take the
+            // tenant middleware's unauthenticated tenant-zero path. This layer
+            // authenticates their callers (session capability token, UI
+            // credential) and injects the tenant context itself, or leaves a
+            // REST credential to the tenant middleware to validate; it also
+            // refuses a session capability token on every other route. See
+            // `crate::data_auth`.
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::data_auth::data_endpoint_auth_middleware,
+            ))
             // Tenant middleware resolves TenantContext/TeamContext for every
             // downstream authorization layer. Keep this before session scope:
             // the real hosted PostgreSQL regression asserts an owning-team
@@ -2479,6 +2508,10 @@ impl Server {
                     post(handlers::api_key_session::api_key_session),
                 )
                 .route("/auth/token", post(handlers::api_key_session::token_grant))
+                // SDS5: the WebUI's one-time login exchange. Only redeems a
+                // code minted over the control socket (`ah webui --open`);
+                // nothing on HTTP mints one.
+                .route("/auth/ui-login", get(crate::data_auth::ui_login))
         } else {
             api_routes
         };
@@ -3014,6 +3047,8 @@ impl Server {
         let product_worker_pool = self.pending_state.background_db.pool().clone();
         Ok(BoundServer {
             listener,
+            session_listener: None,
+            session_tokens: std::sync::Arc::clone(&self.pending_state.sdk_tokens),
             app: self.app,
             acp_gateway: self.acp_gateway,
             bot_supervisor,
@@ -3771,6 +3806,18 @@ fn should_start_unported_global_supervisors(config: &ServerConfig) -> bool {
 }
 
 impl BoundServer {
+    /// Also serve the application on `listener` as the daemon's **session
+    /// listener** (SDS5): every request there must carry a session capability
+    /// token (on a data endpoint) or an SDK token, and is refused with `401`
+    /// otherwise ([`crate::data_auth::session_listener_gate`]). It is the only
+    /// daemon port a sandbox is allowed to reach (the Linux per-port exception,
+    /// the macOS Seatbelt carve-out), because the main port's other routes
+    /// take the unauthenticated tenant-zero path.
+    pub fn with_session_listener(mut self, listener: TcpListener) -> Self {
+        self.session_listener = Some(listener);
+        self
+    }
+
     /// Get the actual local address the server is bound to.
     ///
     /// This is particularly useful when the server was configured to bind to port 0,
@@ -3864,6 +3911,8 @@ impl BoundServer {
 
         let BoundServer {
             listener,
+            session_listener,
+            session_tokens,
             app,
             acp_gateway,
             bot_supervisor,
@@ -3875,6 +3924,24 @@ impl BoundServer {
             product_request_pool,
             product_worker_pool,
         } = self;
+
+        // SDS5: the session listener serves the same application behind the
+        // token-only gate. It lives exactly as long as the main listener: the
+        // guard aborts it when `serve` returns.
+        let _session_listener_guard = session_listener.map(|session_listener| {
+            if let Ok(addr) = session_listener.local_addr() {
+                info!("Serving the token-only session listener on {addr}");
+            }
+            let gated = app.clone().layer(axum::middleware::from_fn_with_state(
+                session_tokens,
+                crate::data_auth::session_listener_gate,
+            ));
+            crate::channel_inbound::AbortOnDrop(tokio::spawn(async move {
+                if let Err(error) = axum::serve(session_listener, gated).await {
+                    warn!(%error, "the session listener stopped");
+                }
+            }))
+        });
 
         let rest_server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
 

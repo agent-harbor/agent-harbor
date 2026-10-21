@@ -2273,6 +2273,63 @@ fn llm_endpoint_host_loopback_ports(
     ports
 }
 
+/// How a sandboxed session reaches the daemon with its capability token
+/// (SDS5, `specs/Sensitive-Data-Sources.md` § "Daemon authentication as
+/// implemented").
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct SandboxDaemonSessionAccess {
+    /// Entries to set in the sandboxed process's environment.
+    env: Vec<(String, String)>,
+    /// The session listener's host port, to name as a per-port exception.
+    host_loopback_port: Option<u16>,
+}
+
+/// The daemon access a sandboxed session gets: its capability token
+/// (`AH_SESSION_TOKEN`) always, and the daemon's token-only session listener
+/// (`AH_DAEMON_SESSION_URL`) only when the sandbox has a slirp uplink. Then
+/// the listener's port becomes the launch's per-port exception and the URL is
+/// rewritten to the slirp host address. Only a loopback listener URL is ever
+/// opened this way; anything else is not passed. Without an uplink the
+/// session reaches the daemon only through its Unix sockets.
+#[cfg(target_os = "linux")]
+fn sandbox_daemon_session_access(
+    session_token: Option<&str>,
+    session_url: Option<&str>,
+    slirp_uplink: bool,
+) -> SandboxDaemonSessionAccess {
+    use ah_rest_server::data_auth::{SESSION_TOKEN_ENV, SESSION_URL_ENV};
+    let mut access = SandboxDaemonSessionAccess::default();
+    let Some(token) = session_token.map(str::trim).filter(|token| !token.is_empty()) else {
+        return access;
+    };
+    access.env.push((SESSION_TOKEN_ENV.to_string(), token.to_string()));
+    if !slirp_uplink {
+        return access;
+    }
+    let Some(mut url) = session_url.and_then(|url| url::Url::parse(url.trim()).ok()) else {
+        return access;
+    };
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        None => false,
+    };
+    let Some(port) = url.port() else {
+        return access;
+    };
+    if !loopback || url.scheme() != "http" {
+        return access;
+    }
+    if url.set_host(Some(&sandbox_core::SLIRP_HOST_ADDR.to_string())).is_err() {
+        return access;
+    }
+    access.env.push((SESSION_URL_ENV.to_string(), url.to_string()));
+    access.host_loopback_port = Some(port);
+    access
+}
+
 /// The agent whose provider endpoint a launch's egress allowlist must admit.
 ///
 /// For `--agent acp` (and every native agent driven through its ACP adapter,
@@ -8171,7 +8228,7 @@ impl AgentStartArgs {
                          determined; the sandboxed agent may be unable to reach its model"
                     );
                 }
-                let host_loopback_ports =
+                let mut host_loopback_ports =
                     llm_endpoint_host_loopback_ports(config.api_server.as_deref(), &env_vars);
                 let egress_plan = sandbox_egress_plan(
                     allow_network,
@@ -8187,6 +8244,26 @@ impl AgentStartArgs {
                         allowlist_ips = ?egress_plan.allowlist_ips,
                         "EG3: base egress allowlist seeded with the agent's LLM endpoint"
                     );
+                }
+                // SDS5: the session's capability token crosses the env
+                // allowlist explicitly, as `AH_SESSION_ID` does; the daemon's
+                // token-only session listener is reachable only through the
+                // slirp uplink, as a per-port exception. The main REST port
+                // never is (its other routes take the tenant-zero path).
+                let daemon_access = sandbox_daemon_session_access(
+                    std::env::var(ah_rest_server::data_auth::SESSION_TOKEN_ENV).ok().as_deref(),
+                    std::env::var(ah_rest_server::data_auth::SESSION_URL_ENV).ok().as_deref(),
+                    egress_plan.allow_internet,
+                );
+                env_vars.retain(|(key, _)| {
+                    key != ah_rest_server::data_auth::SESSION_TOKEN_ENV
+                        && key != ah_rest_server::data_auth::SESSION_URL_ENV
+                });
+                env_vars.extend(daemon_access.env);
+                if let Some(port) = daemon_access.host_loopback_port {
+                    if !host_loopback_ports.contains(&port) {
+                        host_loopback_ports.push(port);
+                    }
                 }
                 // Taken now, while the plan is whole: its allowlists are moved
                 // into the process config below.

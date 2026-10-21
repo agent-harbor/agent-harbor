@@ -13843,3 +13843,59 @@ async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socke
         "with no recorder nothing is sent"
     );
 }
+
+/// SDS5: a sandboxed session keeps its capability token, and reaches the
+/// daemon's token-only session listener only through a slirp uplink, as a
+/// per-port exception at the slirp host address. A non-loopback or
+/// non-HTTP listener URL is never opened, and without a token nothing is
+/// passed.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandboxed_sessions_reach_only_the_session_listener_with_their_token() {
+    use ah_rest_server::data_auth::{SESSION_TOKEN_ENV, SESSION_URL_ENV};
+    let token = "invented-session-token";
+    let listener = "http://127.0.0.1:41733/api/v1";
+
+    let with_uplink = sandbox_daemon_session_access(Some(token), Some(listener), true);
+    assert_eq!(with_uplink.host_loopback_port, Some(41733));
+    assert_eq!(
+        with_uplink.env,
+        vec![
+            (SESSION_TOKEN_ENV.to_string(), token.to_string()),
+            (
+                SESSION_URL_ENV.to_string(),
+                format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR)
+            ),
+        ]
+    );
+
+    let without_uplink = sandbox_daemon_session_access(Some(token), Some(listener), false);
+    assert_eq!(without_uplink.host_loopback_port, None);
+    assert_eq!(
+        without_uplink.env,
+        vec![(SESSION_TOKEN_ENV.to_string(), token.to_string())]
+    );
+
+    for not_opened in [
+        "http://192.0.2.10:41733/api/v1",
+        "https://127.0.0.1:41733/api/v1",
+        "http://127.0.0.1/api/v1",
+        "not a url",
+    ] {
+        let access = sandbox_daemon_session_access(Some(token), Some(not_opened), true);
+        assert_eq!(access.host_loopback_port, None, "{not_opened}");
+        assert!(
+            access.env.iter().all(|(key, _)| key != SESSION_URL_ENV),
+            "{not_opened}"
+        );
+    }
+
+    assert_eq!(
+        sandbox_daemon_session_access(None, Some(listener), true),
+        SandboxDaemonSessionAccess::default()
+    );
+    assert_eq!(
+        sandbox_daemon_session_access(Some("  "), Some(listener), true),
+        SandboxDaemonSessionAccess::default()
+    );
+}

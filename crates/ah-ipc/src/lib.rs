@@ -5,9 +5,10 @@
 //!
 //! Unix uses Unix domain sockets. Windows uses named pipes.
 
+pub mod codesign;
 pub mod peer;
 pub mod readiness;
-pub use peer::{PeerProcess, SandboxAttestation};
+pub use peer::{CodeSignatureAttestation, PeerProcess, SandboxAttestation};
 pub use readiness::{
     ReadinessChannel, ReadinessError, ReadinessNotifier, ReadinessWaiter, ReadyProbe,
 };

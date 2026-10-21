@@ -92,6 +92,19 @@ pub enum ServerError {
     #[error("History unavailable: {0}")]
     HistoryUnavailable(String),
 
+    /// A data endpoint (`crate::data_auth`) was called without a data
+    /// credential: no session capability token, no UI credential and no
+    /// validated REST credential. `401`, problem type
+    /// `…/errors/data-auth-required`
+    /// (`specs/Sensitive-Data-Sources.md` § "Daemon authentication").
+    #[error("Data endpoint authentication required: {0}")]
+    DataAuthRequired(String),
+
+    /// A session capability token reached a data endpoint whose sources it
+    /// does not list. `403`, problem type `…/errors/data-source-not-granted`.
+    #[error("Data source not granted: {0}")]
+    DataSourceNotGranted(String),
+
     #[error("Internal server error: {0}")]
     Internal(String),
 
@@ -400,6 +413,20 @@ impl ServerError {
                 title: "Payload Too Large".to_string(),
                 status: Some(StatusCode::PAYLOAD_TOO_LARGE.as_u16()),
                 detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::DataAuthRequired(reason) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/data-auth-required".to_string(),
+                title: "Data Endpoint Authentication Required".to_string(),
+                status: Some(StatusCode::UNAUTHORIZED.as_u16()),
+                detail: reason.clone(),
+                errors: Default::default(),
+            },
+            ServerError::DataSourceNotGranted(reason) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/data-source-not-granted".to_string(),
+                title: "Data Source Not Granted".to_string(),
+                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                detail: reason.clone(),
                 errors: Default::default(),
             },
             ServerError::HistoryUnavailable(reason) => ProblemDetails {

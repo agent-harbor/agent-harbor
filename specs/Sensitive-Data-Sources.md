@@ -37,14 +37,14 @@ Related specs: [Execution-Profiles.md](Execution-Profiles.md) (grants),
 
 ## Implementation Status
 
-| Component                                            | Status | Notes                                                                                                                      |
-| ---------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------- |
-| Chat/session history store and REST endpoints        | ⚠     | Exist, but `/api/v1/chat-history/*` is unauthenticated on the default loopback daemon; see [Current state](#current-state) |
-| Data-source configuration and grants                 | ☐      | [Planned Changes](#planned-changes)                                                                                        |
-| Composition with repository provider/account routing | ☐      | Depends on RAR4–RAR6                                                                                                       |
-| Sandbox hiding of data-source stores                 | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); mail and chat client stores are not yet                            |
-| Daemon authentication, session capability tokens     | ☐      | Only manager launches get `AH_SDK_TOKEN`, and an unauthenticated daemon ignores its absence                                |
-| Step-up, read budgets, masking, audit                | ☐      |                                                                                                                            |
+| Component                                            | Status | Notes                                                                                                                                                              |
+| ---------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Chat/session history store and REST endpoints        | ✓      | `/api/v1/chat-history/*` requires a data credential since SDS5; see [Current state](#current-state)                                                                |
+| Data-source configuration and grants                 | ☐      | [Planned Changes](#planned-changes)                                                                                                                                |
+| Composition with repository provider/account routing | ☐      | Depends on RAR4–RAR6                                                                                                                                               |
+| Sandbox hiding of data-source stores                 | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); mail and chat client stores are not yet                                                                    |
+| Daemon authentication, session capability tokens     | ⚠     | SDS5: implemented and verified on Linux; the macOS code-signature and Seatbelt parts are pending CI ([as implemented](#daemon-authentication-as-implemented-sds5)) |
+| Step-up, read budgets, masking, audit                | ☐      |                                                                                                                                                                    |
 
 ## Authoritative Requirements
 
@@ -159,10 +159,12 @@ the equivalent API loop, and gets masked secrets throughout.
 What exists today, stated plainly so the planned work is measured against it:
 
 - `GET /api/v1/chat-history/sessions/:id` returns decrypted transcripts.
-  `crates/ah-rest-server/src/handlers/chat_history.rs` takes only `State`.
-  The tenant middleware grants tenant zero with role `owner` to every caller
-  when neither `AH_API_KEY` nor `AH_JWT_SECRET` is set, and that is the
-  default for a loopback daemon (`crates/ah-cli/src/daemon/runtime.rs`).
+  Before SDS5 the tenant middleware granted tenant zero with role `owner` to
+  every caller when neither `AH_API_KEY` nor `AH_JWT_SECRET` is set, the
+  default for a loopback daemon. Since SDS5 the data endpoints refuse that
+  path and require a session token, a UI credential or a validated REST
+  credential ([as implemented](#daemon-authentication-as-implemented-sds5)).
+  The rest of the loopback REST API still takes it.
 - Since SDS1 the history master key is read from the OS store first and is
   kept only there on macOS and Windows; Linux uses a `0600` key file only when
   configured or without a Secret Service. There is no fallback key: history
@@ -174,8 +176,10 @@ What exists today, stated plainly so the planned work is measured against it:
   (`crates/ah-domain-types/src/agent_harbor_state.rs`; see
   [Session availability](#session-availability-three-conditions-all-required)).
   Mail and chat client stores are not hidden yet.
-- On macOS, a sandbox profile with networking enabled can reach the daemon's
-  loopback port. The Seatbelt network rule is all or nothing.
+- On macOS, a sandbox profile with networking enabled could reach the daemon's
+  loopback port, because the Seatbelt network rule was all or nothing. Since
+  SDS5 the default launcher denies the daemon's main REST port in such
+  profiles (pending macOS CI).
 
 ## Design
 
@@ -452,6 +456,143 @@ A same-user process that is not an Agent Harbor binary can still get in by
 completing a step-up. That requires the user, which is the visible friction
 SDS-AREQ1 asks for.
 
+#### Daemon authentication as implemented (SDS5)
+
+The decisions below settle what the table above leaves open. They are
+implemented in `crates/ah-rest-server/src/data_auth.rs` (the REST side),
+`crates/ah-server/src/rpc/server.rs` (credential minting on the control socket)
+and `crates/ah-ipc/src/peer.rs` with `crates/ah-ipc/src/codesign.rs` (peer
+attestation).
+
+**Data endpoints.** A data endpoint is a REST path that serves content of a
+data source. Today that is `/api/v1/chat-history` and everything under it,
+which serves two sources at once: `llm-chat-history` and `session-history`.
+Every future source endpoint registers its path prefix and sources in the same
+classifier (`data_endpoint_sources`). On a single-user daemon a data endpoint
+accepts only these credentials, and answers `401` with problem type
+`data-auth-required` when none is present:
+
+| Credential                              | Principal     | Notes                                                                                                                                                                                |
+| --------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Authorization: AhSessionToken <token>` | Agent session | Accepted only when the token lists **every** source the endpoint serves (both, for the unified history endpoint, until SDS8 splits it); otherwise `403 data-source-not-granted`      |
+| `Authorization: AhUiToken <token>`      | Electron GUI  | Minted over the control socket (below)                                                                                                                                               |
+| Cookie `ah_ui_session`                  | WebUI         | Set by the one-time login exchange; accepted on data endpoints only, for `GET` and `HEAD` only, and refused when `Sec-Fetch-Site` is present and is neither `same-origin` nor `none` |
+| `ApiKey` or `Bearer` REST credential    | REST client   | Only when REST authentication is configured (`AH_API_KEY`, `AH_JWT_SECRET`), so the tenant middleware has validated it. Without it such a header proves nothing and is refused       |
+
+An `AhSdkToken` is not a data credential: it names a task, not granted
+sources, and the SDK route allowlist already refuses data endpoints. A
+multi-tenant deployment keeps its own authentication (hosted cookie, JWT),
+which never falls back to tenant zero; it refuses the three local credentials
+above.
+
+**Session capability token.** The daemon signs it with the same deployment key
+as SDK tokens (`SdkTokenIssuer`, HS256), under its own scope `session`, so
+neither token is accepted as the other. Claims: the session id (`sid`), the
+granted sources (`sources`) and `exp` (30 days, the SDK ceiling). It expires
+with the session: a request is refused once the session record is missing or
+in a terminal status. The REST executor injects it into every session it
+launches locally, as `AH_SESSION_TOKEN`, together with
+`AH_DAEMON_SESSION_URL` (the session listener, below). Until SDS7 adds the
+`data-sources` grant, `sources` is empty, so a session token reaches no
+content; that is the "unset grant grants nothing" rule. Inside the agent's
+sandbox the token is carried explicitly, like `AH_SESSION_ID`.
+
+**UI credentials are minted only over the control socket.** Loopback TCP is
+reachable by every local user and by browser pages, so no HTTP route mints a
+credential. A client asks the daemon's control socket (`MintUiCredential`) for
+either a **login code** (single use, valid 120 seconds) or a **GUI token**
+(valid 12 hours). The daemon answers only a peer that attests unsandboxed
+(`ah_ipc::PeerProcess::sandbox_attestation`: the daemon's PID namespace on
+Linux, no Seatbelt profile on macOS), which keeps sandboxed agents, which can
+reach the control socket, from minting one. On macOS the peer must also pass
+the code-signature check below. Windows cannot attest a named-pipe peer yet
+(`issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`); there
+the pipe's owner-only access is the boundary until it can. The daemon keeps
+only SHA-256 digests of the secrets it issued, in memory, so a daemon restart
+signs every UI out.
+
+- **WebUI.** `ah webui --open` mints a login code and opens
+  `/api/v1/auth/ui-login?code=…`. The exchange consumes the code, sets
+  `ah_ui_session` with `HttpOnly; SameSite=Strict; Path=/` (no `Secure`, since
+  the loopback daemon speaks plain HTTP) and redirects to `/`, with
+  `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. The browser
+  is given the link through an owner-only HTML file that redirects to it,
+  because a launcher's command line is readable by every local user, and the
+  request log records the path only, never the query. `ah webui
+--login-url` prints such a URL instead, for a browser on another display;
+  plain `ah webui` still prints the bare URL. A WebUI that has not signed in
+  gets `401 data-auth-required` from the history endpoints, and its history
+  sidebar then shows a notice that names `ah webui --open` instead of an
+  empty list.
+- **The cookie and other loopback ports.** Browsers do not isolate cookies by
+  port ([RFC 6265 § 8.5](https://www.rfc-editor.org/rfc/rfc6265#section-8.5)),
+  and `SameSite` treats every port of `127.0.0.1` as one site. So a page served
+  by any other listener on the same loopback host receives `ah_ui_session`
+  with its own requests, and the browser would attach it to that page's
+  requests to the daemon. The daemon refuses the cookie on a request whose
+  `Sec-Fetch-Site` ([Fetch Metadata](https://www.w3.org/TR/fetch-metadata/#sec-fetch-site-header))
+  is `same-site` or `cross-site`: the WebUI's own requests are `same-origin`,
+  and a URL the user opens directly is `none`. That stops such a page from
+  reading through the user's browser. It does not stop a server on another
+  loopback port, run by another local user, from keeping the cookie the
+  browser sent it and replaying it. That needs a cookie bound to the port,
+  which plain-HTTP loopback cannot have; the session expires after 12 hours
+  and with every daemon restart, and SDS6 adds an audit record of each read.
+- **Electron GUI.** The main process runs `ah webui --gui-token`, reads the
+  token from the child's stdout pipe (never logged), and adds
+  `Authorization: AhUiToken …` to the requests its window sends to the daemon's
+  data endpoints (`session.webRequest.onBeforeSendHeaders`). The token never
+  enters the renderer. The listener belongs to the whole Electron session,
+  which the browser-automation windows (third-party sites) can share, so it
+  adds the token only to requests from the GUI window's own web contents.
+
+**macOS peer code signature.** On an accepted control-socket connection the
+daemon reads the peer's audit token (`LOCAL_PEERTOKEN`), resolves it to a
+`SecCode` (`SecCodeCopyGuestWithAttributes` with `kSecGuestAttributeAudit`)
+and validates it against the requirement `anchor apple generic and certificate
+leaf[subject.OU] = "<team>"`, where `<team>` is the daemon's own team
+identifier. An unsigned or ad-hoc-signed daemon (a developer build) has no
+team; it then accepts a peer whose signature is valid and whose main
+executable is the daemon's own executable file. Only credential-minting
+requests require the check: the other control-socket requests are also made by
+agents inside sandboxes, which run the same signed binary and are told apart
+by the sandbox attestation instead. CLI and TUI reads of history over REST
+arrive with SDS8 and will use a credential minted the same way.
+
+**Session listener: the only daemon port a sandbox reaches.** The rest of the
+loopback REST API still takes the tenant-zero path, so exposing the daemon's
+main port to a sandbox would expose all of it (the defect the
+`test_sandbox_reaches_only_the_host_loopback_ports_it_names` test records). The
+daemon therefore serves the same application on a second loopback port that
+accepts only `AhSessionToken` (on data endpoints) and `AhSdkToken` (on SDK
+routes) and refuses every other request with `401`. Its gate verifies each
+token's signature, expiry and scope itself rather than only its scheme, so
+what the port admits never depends on a later layer recognizing the header;
+a scheme with no token after it is no token. `AH_DAEMON_SESSION_URL` names
+it.
+
+- **Linux.** When the sandbox has a slirp uplink, the session listener's port
+  joins the launch's host loopback ports (the per-port exception), and
+  `AH_DAEMON_SESSION_URL` is rewritten to the slirp host address. Without an
+  uplink the session reaches the daemon only through its Unix sockets, and
+  the variable is not passed.
+- **macOS.** A profile with network gains
+  `(deny network-outbound (remote ip "localhost:<port>"))` for the daemon's
+  main REST port after `(allow network*)`, so of the daemon's ports only the
+  session listener stays reachable. A profile without network keeps
+  `(deny network*)` and reaches the daemon only through its Unix sockets. The
+  rule is applied by the default Seatbelt launcher (approach 2); the
+  chroot-based approach 1, opt-in through `AH_MACOS_SANDBOX_APPROACH=1`, does
+  not carry it yet.
+
+**What SDS5 does not stop.** A same-user process can run `ah webui
+--login-url` itself (a confused deputy on every platform, and with a signed
+binary on macOS). SDS6's budgets, step-up and audit bound what it gets. What
+SDS5 closes is content access by any caller that can only make HTTP requests:
+other local users, browser pages and DNS rebinding, and sandboxed agents. The
+one gap left among them is a signed-in WebUI's cookie reaching another
+loopback server the user's browser visits (above).
+
 ### Step-up
 
 A step-up grant is a short-lived (default 15 minutes) elevation bound to one
@@ -540,8 +681,8 @@ raises a notification through the notification channel.
 - ☐ Page-level encryption of the history and daemon databases
   ([Encrypted-Chat-History-Database.md § Planned Changes](Encrypted-Chat-History-Database.md#planned-changes))
   (SDS2–SDS4).
-- ☐ Daemon authentication for data endpoints; session capability tokens for every
-  session (SDS5).
+- ⚠ Daemon authentication for data endpoints; session capability tokens for every
+  session (SDS5). Verified on Linux; the macOS parts are pending CI.
 - ☐ Step-up, read budgets, masking and audit (SDS6).
 - ☐ Data-source configuration, the `data-sources` grant, and composition with
   repository routing, including custom providers (SDS7).
