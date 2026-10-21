@@ -180,13 +180,20 @@ See [Cloud Coding CLI Documentation](./docs/Cloud-Coding-CLI.md) for the complet
 
 ### Way 2: Change Nothing About Your Workflow — Prepend `ah`
 
-You do not need to learn a new UI or reorganize your repositories to start using Agent Harbor. Keep running the exact third-party agent commands you already use in your terminal — simply prepend `ah`:
+You do not need to learn a new UI or reorganize your repositories to start using Agent Harbor. Keep running the exact third-party agent commands and native flags you already use in your terminal — simply prepend `ah`:
 
 ```bash
+# Start an interactive session or pass a prompt directly
 ah claude "Fix the race condition in the payment webhook"
-ah codex "Add property-based tests for the parser"
-ah gemini -- "Explain the migration plan"
-ah grok "Refactor the retry middleware"
+
+# Resume your most recent conversation or pick a session to resume
+ah claude --continue
+ah claude --resume
+
+# Pass native model, approval, or directory flags to the underlying CLI
+ah codex --model o3 --full-auto "Add property-based tests for the parser"
+ah gemini -m gemini-2.5-pro --include-directories ../shared "Explain the migration plan"
+ah claude --dangerously-skip-permissions "Run the full integration suite"
 ```
 
 Prepending `ah` has minimal impact on how you work while upgrading the agent under the hood:

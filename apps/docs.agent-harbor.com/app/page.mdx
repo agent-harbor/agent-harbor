@@ -71,19 +71,20 @@ See the [Quickstart](/getting-started/quickstart) and [Multi-Host Fleet & Cloud 
 
 ### 2. Change Nothing — Prepend `ah` (`ah <agent>` Minimal-Impact Mode)
 
-Keep your exact terminal workflow by prepending `ah` to any supported agent command:
+Keep your exact terminal workflow — including all native flags, session resumption, and model selection parameters of the third-party CLI — by prepending `ah`:
 
 ```bash
+# Start a session or pass a prompt
 ah claude "Refactor the session router"
-ah codex "Fix the failing unit test in auth.rs"
-ah gemini "Audit the API schema"
-ah grok "Optimize the query planner"
-ah copilot "Update the GitHub Actions workflow"
-ah amp "Extract the billing interface"
-ah cursor "Wire the settings modal"
-ah opencode "Add integration tests"
-ah qwen "Translate the CLI messages"
-ah agy "Review the module boundaries"
+
+# Resume a previous session using the agent's native flags
+ah claude --continue
+ah claude --resume
+
+# Pass native model, approval, or workspace flags directly
+ah codex --model o3 --full-auto "Fix the failing unit test in auth.rs"
+ah gemini -m gemini-2.5-pro --include-directories ../shared "Audit the API schema"
+ah claude --dangerously-skip-permissions "Run the integration test suite"
 ```
 
 When you invoke `ah <agent>`, Agent Harbor runs in **minimal-impact mode** and configures six behaviors automatically:
