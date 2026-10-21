@@ -3189,6 +3189,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-reproos-protocol"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-rest-api-contract"
 version = "0.6.15"
 dependencies = [
