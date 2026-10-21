@@ -39,6 +39,11 @@ pub enum ProviderRequest {
         plan_id: Digest32,
         approval: Option<String>,
     },
+    /// Cancel a plan of this session: stop it if it is executing, withdraw
+    /// it if it has not started. The host answers a cancellation as soon as
+    /// it reads it, ahead of an outstanding `Execute` on the same
+    /// connection, so send it with `ProviderClient::call_pipelined`.
+    Cancel { plan_id: Digest32 },
 }
 
 impl ProviderRequest {
@@ -79,6 +84,10 @@ impl ProviderRequest {
                 }
                 Value::text_map(entries)
             }
+            ProviderRequest::Cancel { plan_id } => Value::text_map([
+                ("kind", Value::text("plan.cancel")),
+                ("plan", Value::Text(crate::hex::encode(plan_id))),
+            ]),
         }
     }
 
@@ -86,6 +95,26 @@ impl ProviderRequest {
     pub fn encode(&self) -> Vec<u8> {
         cbor::encode(&self.to_value())
     }
+
+    /// Canonical request bytes carrying `requestId`, which the host echoes
+    /// in its response.
+    pub fn encode_with_id(&self, request_id: u64) -> Vec<u8> {
+        let Value::Map(mut entries) = self.to_value() else {
+            unreachable!("requests are maps")
+        };
+        entries.push((Value::text("requestId"), Value::UInt(request_id)));
+        cbor::encode(&Value::Map(entries))
+    }
+}
+
+/// What a `plan.cancel` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelState {
+    /// The plan was executing; its running operation stops and the rest of
+    /// the plan does not run.
+    Cancelling,
+    /// The plan had not started; it is forgotten.
+    Withdrawn,
 }
 
 /// The result of one executed operation.
@@ -104,6 +133,8 @@ pub struct OpResult {
 pub struct Response {
     /// Sequence number of the audit record that decided this request.
     pub audit_seq: u64,
+    /// The request's `requestId`, when it carried one.
+    pub request_id: Option<u64>,
     pub body: ResponseBody,
 }
 
@@ -119,6 +150,8 @@ pub enum ResponseBody {
     },
     /// `plan.execute`: per-operation results.
     Executed { results: Vec<OpResult> },
+    /// `plan.cancel`.
+    Cancel { state: CancelState },
     /// Any other successful request.
     Ok,
     /// The host refused, with its reason code and detail.
@@ -142,6 +175,11 @@ pub fn decode_response(request: &ProviderRequest, bytes: &[u8]) -> Result<Respon
         Some(Value::UInt(n)) => *n,
         _ => return Err(Refusal::malformed("response auditSeq is not an integer")),
     };
+    let request_id = match v.get("requestId") {
+        None => None,
+        Some(Value::UInt(n)) => Some(*n),
+        Some(_) => return Err(Refusal::malformed("response requestId is not an integer")),
+    };
     if outcome == "refused" {
         let reason_text = text_field(&v, "reason")?;
         let reason = RefusalReason::parse(&reason_text)
@@ -149,6 +187,7 @@ pub fn decode_response(request: &ProviderRequest, bytes: &[u8]) -> Result<Respon
         let detail = text_field(&v, "detail").unwrap_or_default();
         return Ok(Response {
             audit_seq,
+            request_id,
             body: ResponseBody::Refused(Refusal::new(reason, detail)),
         });
     }
@@ -228,9 +267,25 @@ pub fn decode_response(request: &ProviderRequest, bytes: &[u8]) -> Result<Respon
             }
             ResponseBody::Executed { results }
         }
+        ProviderRequest::Cancel { .. } => {
+            let state = match text_field(&v, "state")?.as_str() {
+                "cancelling" => CancelState::Cancelling,
+                "withdrawn" => CancelState::Withdrawn,
+                other => {
+                    return Err(Refusal::malformed(format!(
+                        "unknown cancel state {other:?}"
+                    )));
+                }
+            };
+            ResponseBody::Cancel { state }
+        }
         ProviderRequest::Attach { .. } => ResponseBody::Ok,
     };
-    Ok(Response { audit_seq, body })
+    Ok(Response {
+        audit_seq,
+        request_id,
+        body,
+    })
 }
 
 /// Read one frame from `r`; `Ok(None)` when the peer closed cleanly
@@ -266,8 +321,9 @@ pub enum ClientError {
     Closed,
 }
 
-/// A connection to `provider.sock`. Requests are answered in order, one
-/// response frame per request frame.
+/// A connection to `provider.sock`. One response frame per request frame,
+/// in request order, except that the host answers `plan.cancel` as soon as
+/// it reads it (`call_pipelined`).
 pub struct ProviderClient<S: Read + Write> {
     stream: S,
 }
@@ -286,6 +342,35 @@ impl<S: Read + Write> ProviderClient<S> {
         self.stream.flush()?;
         let bytes = read_frame(&mut self.stream)?.ok_or(ClientError::Closed)?;
         Ok(decode_response(request, &bytes)?)
+    }
+
+    /// Send every request without waiting, each with its index as
+    /// `requestId`, then read one response per request and return them in
+    /// REQUEST order, matched by `requestId` (the host may answer a
+    /// cancellation before the execution it cancels).
+    pub fn call_pipelined(
+        &mut self,
+        requests: &[ProviderRequest],
+    ) -> Result<Vec<Response>, ClientError> {
+        for (i, r) in requests.iter().enumerate() {
+            let framed = model::frame(&r.encode_with_id(i as u64))?;
+            self.stream.write_all(&framed)?;
+        }
+        self.stream.flush()?;
+        let mut out: Vec<Option<Response>> = vec![None; requests.len()];
+        for _ in 0..requests.len() {
+            let bytes = read_frame(&mut self.stream)?.ok_or(ClientError::Closed)?;
+            // Decode the id first: it says which request this answers.
+            let id = match model::decode_record(&bytes)?.get("requestId") {
+                Some(Value::UInt(n)) if (*n as usize) < requests.len() => *n as usize,
+                _ => return Err(Refusal::malformed("response names no request of ours").into()),
+            };
+            if out[id].is_some() {
+                return Err(Refusal::malformed("two responses to one request").into());
+            }
+            out[id] = Some(decode_response(&requests[id], &bytes)?);
+        }
+        Ok(out.into_iter().map(|r| r.expect("one response each")).collect())
     }
 }
 

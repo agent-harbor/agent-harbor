@@ -230,6 +230,91 @@ fn test_reproos_client_round_trip_over_a_socket() {
     );
 }
 
+/// `plan.cancel` is answered as soon as the host reads it, so its response
+/// overtakes the execution it cancels; `call_pipelined` matches responses
+/// to requests by `requestId` and returns them in request order.
+#[cfg(unix)]
+#[test]
+fn test_reproos_client_pipelines_a_cancellation() {
+    use ah_reproos_protocol::client::CancelState;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let log = TestLog::new("test_reproos_client_pipelines_a_cancellation");
+    let (client_end, mut host_end) = UnixStream::pair().unwrap();
+    let pid = plan_id(&sample_plan());
+    let host = std::thread::spawn(move || {
+        let execute = read_frame(&mut host_end).unwrap().expect("execute");
+        let cancel = read_frame(&mut host_end).unwrap().expect("cancel");
+        // The cancellation first, then the execution it stopped.
+        let answers = [
+            ok(
+                vec![
+                    ("requestId", Value::UInt(1)),
+                    ("state", Value::text("cancelling")),
+                ],
+                7,
+            ),
+            ok(
+                vec![
+                    ("requestId", Value::UInt(0)),
+                    (
+                        "results",
+                        Value::Array(vec![Value::text_map([
+                            ("status", Value::text("failed")),
+                            ("detail", Value::text("cancelled: by the provider")),
+                            ("output", Value::Bytes(vec![])),
+                            ("result", Value::Bytes(vec![0x11; 32])),
+                        ])]),
+                    ),
+                ],
+                8,
+            ),
+        ];
+        for a in answers {
+            host_end.write_all(&frame(&a).unwrap()).unwrap();
+        }
+        (
+            cbor::decode(&execute).unwrap(),
+            cbor::decode(&cancel).unwrap(),
+        )
+    });
+    let mut client = ProviderClient::from_stream(client_end);
+    let rs = client
+        .call_pipelined(&[
+            ProviderRequest::Execute {
+                plan_id: pid,
+                approval: None,
+            },
+            ProviderRequest::Cancel { plan_id: pid },
+        ])
+        .unwrap();
+    assert_eq!(rs[0].request_id, Some(0));
+    assert_eq!(rs[1].request_id, Some(1));
+    assert_eq!(
+        rs[1].body,
+        ResponseBody::Cancel {
+            state: CancelState::Cancelling
+        },
+        "{}",
+        log.hint()
+    );
+    let ResponseBody::Executed { results } = &rs[0].body else {
+        panic!("unexpected {:?}; {}", rs[0].body, log.hint());
+    };
+    assert_eq!(results[0].status, OpStatus::Failed);
+    let (execute, cancel) = host.join().unwrap();
+    assert_eq!(execute.get("requestId"), Some(&Value::UInt(0)));
+    assert_eq!(cancel.get("kind"), Some(&Value::text("plan.cancel")));
+    assert_eq!(cancel.get("plan"), Some(&Value::Text(hex::encode(&pid))));
+    assert_eq!(
+        cancel.get("requestId"),
+        Some(&Value::UInt(1)),
+        "{}",
+        log.hint()
+    );
+}
+
 #[test]
 fn test_reproos_client_refuses_malformed_responses() {
     let mut log = TestLog::new("test_reproos_client_refuses_malformed_responses");
