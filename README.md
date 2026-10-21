@@ -232,88 +232,6 @@ I ([@zah](https://github.com/zah)) use Agent Harbor every day to develop and mai
 
 ---
 
-## Running tests
-
-> [!WARNING]
-> **Do not use `just test-all` as the default host-side diagnostic.** It
-> chains Rust, WebUI, Electron, and benchmark validation and is much more
-> expensive than the usual first signal. Start Rust triage with
-> `just test-rust`, then narrow with focused `just test-*` targets.
-
-The recommended path:
-
-```bash
-# Establish the Rust workspace baseline. JUnit XML lands at
-# target/nextest/default/junit.xml, so `just test-results` works.
-just test-rust
-
-# Run the full heavy suite inside a guest VM. On Linux, select the local
-# QEMU VM recipe backend; JUnit XML lands at target/nextest/test-in-vm/junit.xml.
-AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm
-
-# Iterate on focused failures.
-just test-rust-package ah-rest-server
-just test-rust-single some_test_name
-
-# Or scope to a single crate. Same isolation, fast feedback.
-AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm agentharborfs
-AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm electron-app
-
-# Use VM execution only when validating the VM isolation harness or
-# reproducing VM-specific behavior.
-just test-in-vm-dry-run
-```
-
-How it works:
-
-1. The `just test-in-vm` recipe wraps the `ah-harness-vm-test` binary,
-   which implements the M35 test-isolation harness: build/start a VM
-   recipe → boot it → copy your working copy into the guest over SSH
-   without a writable host mount → exec `cargo nextest run` inside the
-   guest → pull the JUnit XML back to the host → tear the guest down.
-2. The harness refuses to proceed if the host's filesystem would be
-   mounted writable in the guest. This is the campaign-central safety
-   contract — see `crates/ah-harness-vm/src/test_isolation.rs`.
-3. The harness respects the M34 resource caps (8 vCPU / 16 GiB RAM /
-   bounded 320 GiB sparse runtime disk by default, backed by a reusable
-   160 GiB image layer), holds one capacity lease per writable host
-   filesystem, and applies the M37 per-host-class tightenings;
-   see `specs/AH-Test-Resource-Profile.md` for the per-host
-   knobs.
-4. The full-suite `just test-in-vm` recipe fails closed unless a real
-   backend is selected. On Linux, `AH_TEST_IN_VM_BACKEND=libvirt` uses
-   the local QEMU `bin/run-vm` recipe path. The default package is
-   `ah-test-guest` on aarch64 Linux and `ubuntu-2404-vm-with-nix-ci`
-   on x86_64 Linux; override with `AH_TEST_IN_VM_PACKAGE` or the
-   binary's `--vm-package` flag. The unprimed
-   `ubuntu-2404-vm-with-nix` package remains available for explicit
-   debugging. See
-   `nix/vm-recipes/ah-test-guest/README.md` for operator notes. The
-   harness never falls back to mock and never writes mock results to
-   `target/nextest/test-in-vm/junit.xml`.
-
-Mock mode is only for harness smoke testing. Use
-`just test-in-vm-smoke` when you need the in-memory backend; it writes
-to `target/nextest/test-in-vm-smoke/junit.xml` so the result cannot be
-mistaken for full-suite verification. Harness developers can also run
-the binary directly with `--backend mock --allow-mock-smoke`.
-
-For finer-grained iteration on a single crate that you've already
-proven safe on the host (e.g. a small library crate with no FUSE /
-heavy parallel cargo behavior), `just test-rust-package <name>` runs
-directly on the host inside the Nix devshell — that's the right tool
-for unit-level work. For anything workspace-wide or involving AgentHarborFS,
-electron, the sandbox helpers, or the loop driver, stay in
-`just test-in-vm`.
-
-`just test-all` is preserved for CI runners that already isolate the
-test invocation in their own container/VM/sandbox; on a developer
-machine it prints a five-second warning before invoking
-`just test-rust`. Set `AH_TEST_ALL_ACK=1` in CI environments to skip
-the prompt.
-
----
-
 ## Documentation
 
 - **[User Documentation (`docs.agent-harbor.com`)](https://docs.agent-harbor.com)**: Comprehensive guides on every feature of Agent Harbor.
@@ -340,6 +258,6 @@ Agent Harbor is architected around modular, trait-based interfaces in Rust, maki
 
 ## 🤝 Contributing & License
 
-We welcome contributions! Please see our `CONTRIBUTING.md` guide and [`docs/contributors/`](./docs/contributors/) for details on how to submit issues, features, and pull requests.
+We welcome contributions! Please see our `CONTRIBUTING.md` guide, [`docs/contributors/`](./docs/contributors/), and [How to Run the Test Suites](./docs/contributors/how-to-run-all-test-suites-to-fix-issues.md) for details on running tests, submitting issues, and opening pull requests.
 
 This project is licensed under the **AGPL-3.0-only** license. You can find the full license text in the [`LICENSE`](./LICENSE) file.
