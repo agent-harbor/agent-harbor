@@ -21,6 +21,7 @@ use ah_reproos_protocol::client::{
 };
 use ah_reproos_protocol::{
     Family, Grant, OpStatus, Operation, OperationKind, Plan, RefusalReason, frame, hex, plan_id,
+    result_id,
 };
 use support::TestLog;
 
@@ -132,6 +133,7 @@ fn test_reproos_client_round_trip_over_a_socket() {
                         ("status", Value::text("completed")),
                         ("detail", Value::text("")),
                         ("output", Value::Bytes(b"built".to_vec())),
+                        ("result", Value::Bytes(vec![0x5a; 32])),
                     ])]),
                 )],
                 4,
@@ -193,6 +195,7 @@ fn test_reproos_client_round_trip_over_a_socket() {
     };
     assert_eq!(results[0].status, OpStatus::Completed);
     assert_eq!(results[0].output, b"built");
+    assert_eq!(results[0].result, [0x5a; 32], "{}", log.hint());
     let r = client
         .call(&ProviderRequest::Execute {
             plan_id: pid,
@@ -256,6 +259,86 @@ fn test_reproos_client_refuses_malformed_responses() {
         ("not CBOR", vec![0xff]),
     ] {
         log.line(name);
+        let err = decode_response(&req, &bytes).unwrap_err();
+        assert_eq!(
+            err.reason,
+            RefusalReason::Malformed,
+            "{name}; {}",
+            log.hint()
+        );
+    }
+}
+
+/// Result identities agree with the reference implementation. The expected
+/// values were produced by reprobuild `resultIdOf` at agents `0d35bb1dd`
+/// (`libs/repro_agent_protocol/src/repro_agent_protocol/canonical.nim`) for
+/// exactly these inputs: plan id bytes 0..31, then
+/// `(2, source.diff, completed, "3 files changed", "--- a/x\n+++ b/x\n")`
+/// and `(0, build.run, failed, "", "")`.
+#[test]
+fn test_reproos_result_id_matches_reference() {
+    let mut log = TestLog::new("test_reproos_result_id_matches_reference");
+    let mut plan = [0u8; 32];
+    for (i, b) in plan.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let diff = result_id(
+        &plan,
+        2,
+        OperationKind::SourceDiff,
+        OpStatus::Completed,
+        b"3 files changed",
+        b"--- a/x\n+++ b/x\n",
+    );
+    let failed = result_id(
+        &plan,
+        0,
+        OperationKind::BuildRun,
+        OpStatus::Failed,
+        b"",
+        b"",
+    );
+    log.line(format!("{} {}", hex::encode(&diff), hex::encode(&failed)));
+    assert_eq!(
+        hex::encode(&diff),
+        "82d8a6d2bae100cdb54dfcbd7adffa0214a47928a597e699af13a27d56defdeb",
+        "{}",
+        log.hint()
+    );
+    assert_eq!(
+        hex::encode(&failed),
+        "8f0e216761896e342880d406dcbb68d64d673c6c93f65efdf3f6ea6da5e65a9f",
+        "{}",
+        log.hint()
+    );
+}
+
+/// An execute response whose result lacks its identity cannot be cited as
+/// evidence, so it is refused rather than accepted with a zero id.
+#[test]
+fn test_reproos_client_requires_result_ids() {
+    let mut log = TestLog::new("test_reproos_client_requires_result_ids");
+    let req = ProviderRequest::Execute {
+        plan_id: [0; 32],
+        approval: None,
+    };
+    let result_map = |with_id: bool| {
+        let mut entries = vec![
+            ("status", Value::text("completed")),
+            ("detail", Value::text("")),
+            ("output", Value::Bytes(vec![])),
+        ];
+        if with_id {
+            entries.push(("result", Value::Bytes(vec![1; 31])));
+        }
+        Value::text_map(entries)
+    };
+    for (name, item) in [
+        ("missing", result_map(false)),
+        ("31 bytes", result_map(true)),
+    ] {
+        log.line(name);
+        let bytes = ok(vec![("results", Value::Array(vec![item]))], 0);
         let err = decode_response(&req, &bytes).unwrap_err();
         assert_eq!(
             err.reason,

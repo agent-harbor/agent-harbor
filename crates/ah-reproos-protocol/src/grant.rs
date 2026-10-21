@@ -186,6 +186,7 @@ pub fn uses_workspace_target(kind: OperationKind) -> bool {
         SourceRead
             | SourceWrite
             | SourceList
+            | SourceDiff
             | BuildRun
             | TestRun
             | PreviewStart
@@ -224,8 +225,10 @@ pub fn required_grants(op: &Operation, package_of_target: &str) -> Result<Vec<Gr
                 out.push(Grant::new(C::ContextPackage, op.target.clone()));
             }
         }
-        O::CheckoutCreate => out.push(Grant::new(C::WorkspaceCreate, op.target.clone())),
-        O::SourceRead | O::SourceList => out.push(Grant::new(C::SourceRead, pkg)),
+        O::CheckoutCreate | O::CheckoutReapply => {
+            out.push(Grant::new(C::WorkspaceCreate, op.target.clone()))
+        }
+        O::SourceRead | O::SourceList | O::SourceDiff => out.push(Grant::new(C::SourceRead, pkg)),
         O::SourceWrite => out.push(Grant::new(C::SourceWrite, pkg)),
         O::BuildRun | O::TestRun => {
             let kind = if op.kind == O::BuildRun {

@@ -50,7 +50,11 @@ The parts of the protocol that bind a provider:
   declares exactly what the host checks;
 - RFC 8949 core deterministic CBOR for operations, intents, plans and audit
   records, with the protocol's BLAKE3 identities;
-- length-prefixed framing and a client for the host's provider socket.
+- length-prefixed framing and a client for the host's provider socket;
+- result identities: every executed operation's result carries an identity
+  that a later plan of the same session cites as evidence, so the user
+  approves a plan together with the exact diff, test and preview results it
+  rests on.
 
 The client can build only provider requests (`hello`, `session.attach`,
 `plan.submit`, `plan.execute`). It has no way to construct a session, an
@@ -69,6 +73,16 @@ naming the reprobuild commit it came from, and
 byte for byte. A protocol change therefore reaches Agent Harbor as a
 regenerated corpus, and a mismatch is a failing test, not a silent
 divergence.
+
+The protocol also defines a behavioral conformance scenario, `agent-v1`: the
+ReproOS harness runs a real host with a fixture backend, starts the provider
+as a separate process, plays the user at the consent surface, and judges the
+run only from the host's records. Agent Harbor's side is the
+`ah-reproos-conformance-provider` binary in the same crate, built from the
+crate's public client and encoders only.
+`test_reproos_conformance_harness_passes_agent_v1` runs the harness against
+it when `AH_REPROOS_CONFORMANCE_HARNESS` names the harness binary; otherwise
+the test records a tracked skip.
 
 ## Not yet covered
 

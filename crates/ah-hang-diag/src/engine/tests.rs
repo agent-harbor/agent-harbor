@@ -203,6 +203,102 @@ fn test_engine_stops_early_at_sufficient_confidence() {
     );
 }
 
+/// A **confident `Unknown`** is never a reason to stop: it is the state the
+/// next level exists to resolve.
+///
+/// This pins `should_stop`'s own category check, and nothing else. The
+/// level that produces the `Unknown` here is L0, so neither of the other
+/// two guards that protect the same property can stand in for it:
+/// `merge_classifications`'s clause only fires for an `Unknown` arriving
+/// *over* a named reading (L0 has no prior), and L1's
+/// `aggregate_thread_classifications` is a Linux backend detail this
+/// scripted backend does not go through. The request is deliberately not
+/// progress-aware, because a progress-aware one would not stop at L0 for
+/// the entirely different reason that it has taken only one progress sample
+/// (`test_a_progress_aware_ladder_always_reaches_l1`) — which would mask
+/// this.
+#[test]
+fn test_a_confident_unknown_does_not_stop_the_ladder() {
+    let mut log = TestLog::new("test_a_confident_unknown_does_not_stop_the_ladder");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "cmd")
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L0,
+            // Above `early_stop_confidence`, and about nothing.
+            finding(BlockedCategory::Unknown, 0.99),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::Network, 0.95),
+            Duration::ZERO,
+        );
+    let (engine, backend) = build_engine(backend, EngineConfig::default());
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!("{:#?}", outcome.bundle));
+
+    assert!(
+        backend.calls().contains(&(ROOT, DiagnosticLevel::L1)),
+        "a 99% `Unknown` at L0 must not end the ladder: {:?} {log}",
+        backend.calls()
+    );
+    assert_eq!(
+        outcome.bundle.classification.category,
+        BlockedCategory::Network,
+        "the level that could name it is what the ladder concluded: {log}"
+    );
+}
+
+/// A **progress-aware** diagnosis never ends at L0, however sure L0 is.
+///
+/// Progress is a rate and L0 takes only the first of the two samples one
+/// needs, so a ladder that stopped there would conclude a command stalled
+/// without ever having asked whether it was working. L1 is where the second
+/// sample is taken, which is why the engine's own table calls it the level
+/// "a progressing command ends at". This pins the `!request.progress_aware`
+/// argument `diagnose` passes `should_stop_on` after L0; the companion
+/// `test_engine_stops_early_at_sufficient_confidence` pins that a request
+/// that is *not* progress-aware still stops as soon as it is sure.
+#[test]
+fn test_a_progress_aware_ladder_always_reaches_l1() {
+    let mut log = TestLog::new("test_a_progress_aware_ladder_always_reaches_l1");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "sleep")
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L0,
+            // What `sleep 600`'s `wchan` alone reads as on Linux.
+            finding(BlockedCategory::WaitingForEvent, 0.95),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::WaitingForEvent, 0.95),
+            Duration::ZERO,
+        );
+    // The default sampler reports a standing-still command, so the verdict
+    // is `Stalled` either way: what differs is *where* the ladder stopped.
+    let (engine, backend) = build_engine(backend, EngineConfig::default());
+    let (outcome, events) = run(&engine, &DiagnosisRequest::new(ROOT));
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!("{events:?}\n{:#?}", outcome.bundle));
+
+    assert_eq!(
+        backend.calls(),
+        vec![(ROOT, DiagnosticLevel::L0), (ROOT, DiagnosticLevel::L1)],
+        "a progress-aware ladder takes its second progress sample before concluding, and \
+         then stops at L1 on L1's own confidence: {log}"
+    );
+    assert!(outcome.is_stalled(), "{log}");
+}
+
 /// The incident's hard cap holds even when a platform level overruns: each
 /// level's budget is clamped to what remains, the levels the budget no
 /// longer covers are skipped, and the bundle says the budget ran out.

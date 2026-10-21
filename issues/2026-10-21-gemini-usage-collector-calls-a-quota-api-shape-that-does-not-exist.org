@@ -79,7 +79,7 @@
   =loadCodeAssist= has resolved the project. Do not refresh the token in AH;
   see specs/Account-Limits-Dashboard.md § "Provider API collectors". Map each
   bucket to its own limit window. Base the fixture on a real response with
-  the values replaced. specs/Account-Limits-Dashboard.md (AL6) plans this
+  the values replaced. specs/Account-Limits-Dashboard.md (AL12) plans this
   change.
 
 * Related

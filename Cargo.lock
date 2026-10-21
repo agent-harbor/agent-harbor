@@ -3195,7 +3195,9 @@ name = "ah-reproos-protocol"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "ci-skip-tracker",
  "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
