@@ -34,6 +34,10 @@ pub enum StepUpKind {
     EmailedCode,
     /// A challenge whose kind the page does not reveal.
     Unknown,
+    /// The provider's sign-in page: the window's profile is not signed in
+    /// (a throw-away profile always starts here). The operator signs in in
+    /// the window.
+    SignIn,
 }
 
 impl StepUpKind {
@@ -44,6 +48,7 @@ impl StepUpKind {
             Self::Passkey => "passkey",
             Self::DevicePrompt => "device-prompt",
             Self::EmailedCode => "emailed-code",
+            Self::SignIn => "sign-in",
             Self::Unknown => "unknown",
         }
     }
@@ -54,6 +59,7 @@ impl StepUpKind {
             Self::Passkey => "confirm with your passkey or security key",
             Self::DevicePrompt => "approve the prompt on your phone",
             Self::EmailedCode => "enter the code the provider sent you",
+            Self::SignIn => "sign in to the mailbox whose forwarding you are setting up",
             Self::Unknown => "complete the verification",
         }
     }
@@ -63,8 +69,10 @@ impl StepUpKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepUpDetector {
     /// The page URL is on `host` (for a production target) and its path starts
-    /// with `path_prefix`. For a hermetic target, the host is the mock's and
-    /// only the path is compared.
+    /// with `path_prefix`. For a hermetic target the host is the mock's, which
+    /// serves `host`'s pages either under `/<host>` + `path_prefix` or, when the
+    /// prefix is more than `/`, at `path_prefix` itself (a bare `/` would match
+    /// every page of the mock).
     UrlPath {
         /// The production host.
         host: &'static str,
@@ -73,7 +81,9 @@ pub enum StepUpDetector {
         /// The kind it signals.
         kind: StepUpKind,
     },
-    /// The page's visible text contains `marker`.
+    /// One of the page's headings contains `marker`. Only headings are
+    /// matched: the production backend reports the URL and the headings of
+    /// the active page, never its full text.
     Marker {
         /// The marker text.
         marker: &'static str,
@@ -106,13 +116,21 @@ impl StepUpDetector {
                 kind,
             } => {
                 let url = Url::parse(&page.url).ok()?;
-                let host_ok = match target {
-                    PlaybookTarget::Production => url.host_str() == Some(host),
-                    PlaybookTarget::Hermetic(_) => true,
+                let path = url.path();
+                let matched = match target {
+                    PlaybookTarget::Production => {
+                        url.host_str() == Some(host) && path.starts_with(path_prefix)
+                    }
+                    PlaybookTarget::Hermetic(_) => {
+                        path.starts_with(&format!("/{host}{path_prefix}"))
+                            || (path_prefix.len() > 1 && path.starts_with(path_prefix))
+                    }
                 };
-                (host_ok && url.path().starts_with(path_prefix)).then_some(*kind)
+                matched.then_some(*kind)
             }
-            Self::Marker { marker, kind } => page.visible_text().contains(marker).then_some(*kind),
+            Self::Marker { marker, kind } => {
+                page.headings.iter().any(|h| h.contains(marker)).then_some(*kind)
+            }
         }
     }
 }
@@ -143,11 +161,18 @@ pub struct StepUpPrompt {
 impl StepUpPrompt {
     /// The prompt for `kind` during `step`.
     pub fn new(provider: MailProvider, kind: StepUpKind, step: &'static str) -> Self {
-        let instructions = format!(
-            "{provider} is asking you to confirm it's you in the browser window: {}. Complete \
-             the prompt there; setup continues by itself when it clears.",
-            kind.instruction()
-        );
+        let instructions = match kind {
+            StepUpKind::SignIn => format!(
+                "{provider} needs you to sign in in the browser window: {}. Setup continues \
+                 by itself once you are signed in.",
+                kind.instruction()
+            ),
+            _ => format!(
+                "{provider} is asking you to confirm it's you in the browser window: {}. Complete \
+                 the prompt there; setup continues by itself when it clears.",
+                kind.instruction()
+            ),
+        };
         Self {
             provider,
             kind,
@@ -208,10 +233,14 @@ impl SetupCancel {
 mod tests {
     use super::*;
 
-    fn page(url: &str, html: &str) -> PageSnapshot {
+    fn page(url: &str, heading: &str) -> PageSnapshot {
         PageSnapshot {
             url: url.to_string(),
-            html: html.to_string(),
+            headings: if heading.is_empty() {
+                Vec::new()
+            } else {
+                vec![heading.to_string()]
+            },
         }
     }
 
@@ -232,7 +261,7 @@ mod tests {
                 gmail,
                 &page(
                     "https://mail.google.com/mail/u/0/",
-                    "<h1>Verify it\u{2019}s you</h1>"
+                    "Verify it\u{2019}s you"
                 ),
                 &production
             ),
@@ -243,7 +272,7 @@ mod tests {
                 gmail,
                 &page(
                     "https://mail.google.com/mail/u/0/#settings/fwdandpop",
-                    "<h1>Settings</h1>"
+                    "Settings"
                 ),
                 &production
             ),
@@ -267,6 +296,255 @@ mod tests {
             ),
             Some(StepUpKind::Password)
         );
+        // Google's sign-in pages are a `sign-in` step-up.
+        for url in [
+            "https://accounts.google.com/v3/signin/identifier?continue=x",
+            "https://accounts.google.com/ServiceLogin?service=mail",
+            "https://accounts.google.com/AccountChooser",
+        ] {
+            assert_eq!(
+                detect_step_up(gmail, &page(url, ""), &production),
+                Some(StepUpKind::SignIn),
+                "{url}"
+            );
+        }
+        // A marker in the body text but not in a heading does not match.
+        assert_eq!(
+            detect_step_up(
+                gmail,
+                &page("https://mail.google.com/mail/u/0/", "Inbox"),
+                &production
+            ),
+            None
+        );
+        let sign_in = StepUpPrompt::new(gmail, StepUpKind::SignIn, "observe");
+        assert!(sign_in.instructions.contains("browser window"));
+        assert!(sign_in.instructions.contains("sign in"));
+    }
+
+    #[test]
+    fn microsoft_and_yahoo_challenges_are_detected() {
+        let production = PlaybookTarget::Production;
+        let outlook = MailProvider::OutlookM365;
+        for (url, heading, kind) in [
+            (
+                "https://login.live.com/login.srf?wa=wsignin1.0",
+                "",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize",
+                "",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                "https://account.live.com/proofs/Verify?mkt=en-US",
+                "",
+                Some(StepUpKind::Unknown),
+            ),
+            // Markers come first: a password prompt on the sign-in host.
+            (
+                "https://login.live.com/login.srf",
+                "Enter password",
+                Some(StepUpKind::Password),
+            ),
+            (
+                "https://outlook.live.com/mail/0/",
+                "Approve sign in request",
+                Some(StepUpKind::DevicePrompt),
+            ),
+            (
+                "https://outlook.live.com/mail/0/options/mail/rules",
+                "Rules",
+                None,
+            ),
+            ("https://login.live.com.example/login.srf", "", None),
+        ] {
+            assert_eq!(
+                detect_step_up(outlook, &page(url, heading), &production),
+                kind,
+                "{url}"
+            );
+        }
+        let yahoo = MailProvider::YahooMail;
+        for (url, kind) in [
+            (
+                "https://login.yahoo.com/account/challenge/password?x=1",
+                Some(StepUpKind::Password),
+            ),
+            (
+                "https://login.yahoo.com/account/challenge/push",
+                Some(StepUpKind::DevicePrompt),
+            ),
+            (
+                "https://login.yahoo.com/account/challenge/recaptcha",
+                Some(StepUpKind::Unknown),
+            ),
+            ("https://login.yahoo.com/", Some(StepUpKind::SignIn)),
+            ("https://mail.yahoo.com/d/settings/1", None),
+        ] {
+            assert_eq!(
+                detect_step_up(yahoo, &page(url, ""), &production),
+                kind,
+                "{url}"
+            );
+        }
+        // On a hermetic mock, a host-wide detector matches only the mock's
+        // `/<host>/…` pages, never every page.
+        let hermetic = PlaybookTarget::hermetic("http://127.0.0.1:5").unwrap();
+        for (provider, url, kind) in [
+            (
+                outlook,
+                "http://127.0.0.1:5/login.microsoftonline.com/common/login",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                outlook,
+                "http://127.0.0.1:5/login.srf?continue=/x",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                outlook,
+                "http://127.0.0.1:5/owa/mail/options/mail/rules",
+                None,
+            ),
+            (
+                yahoo,
+                "http://127.0.0.1:5/login.yahoo.com/?done=/x",
+                Some(StepUpKind::SignIn),
+            ),
+            (yahoo, "http://127.0.0.1:5/yahoo/mail/settings", None),
+        ] {
+            assert_eq!(
+                detect_step_up(provider, &page(url, ""), &hermetic),
+                kind,
+                "{url}"
+            );
+        }
+    }
+
+    /// Part C: Fastmail's and Proton's challenges; Proton's settings live on
+    /// its sign-in host, so only the sign-in paths of that host are a
+    /// step-up, never the settings pages.
+    #[test]
+    fn fastmail_and_proton_challenges_are_detected() {
+        let production = PlaybookTarget::Production;
+        for (provider, url, heading, kind) in [
+            (
+                MailProvider::Fastmail,
+                "https://app.fastmail.com/login/?next=x",
+                "",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                MailProvider::Fastmail,
+                "https://app.fastmail.com/settings/filters",
+                "Enter your password to continue",
+                Some(StepUpKind::Password),
+            ),
+            (
+                MailProvider::Fastmail,
+                "https://app.fastmail.com/settings/filters",
+                "Filters & Rules",
+                None,
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/login",
+                "",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/switch?product=mail",
+                "",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://mail.proton.me/login",
+                "",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/u/0/mail/auto-reply",
+                "Enter your password",
+                Some(StepUpKind::Password),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/login",
+                "Unlock your mailbox",
+                Some(StepUpKind::Password),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/login",
+                "Two-factor authentication",
+                Some(StepUpKind::Unknown),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/u/0/mail/auto-reply",
+                "Unlock your mailbox",
+                Some(StepUpKind::Password),
+            ),
+            // Proton's other settings pages are not prompts either.
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/u/0/mail/account-password",
+                "Account and password",
+                None,
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/u/0/mail/auto-reply",
+                "Forward and auto-reply",
+                None,
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/u/0/mail/auto-reply",
+                "Two-factor authentication",
+                Some(StepUpKind::Unknown),
+            ),
+        ] {
+            assert_eq!(
+                detect_step_up(provider, &page(url, heading), &production),
+                kind,
+                "{url} {heading}"
+            );
+        }
+        let hermetic = PlaybookTarget::hermetic("http://127.0.0.1:5").unwrap();
+        for (provider, url, kind) in [
+            (
+                MailProvider::Fastmail,
+                "http://127.0.0.1:5/app.fastmail.com/login/?done=/x",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                MailProvider::Fastmail,
+                "http://127.0.0.1:5/fastmail/settings/filters",
+                None,
+            ),
+            (
+                MailProvider::ProtonMail,
+                "http://127.0.0.1:5/account.proton.me/login?done=/x",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "http://127.0.0.1:5/proton/u/0/mail/auto-reply",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                detect_step_up(provider, &page(url, ""), &hermetic),
+                kind,
+                "{url}"
+            );
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub mod branch_context;
 pub mod browser;
 pub(crate) mod browser_engine;
 pub mod browser_guest;
+pub(crate) mod browser_profile_lock;
 pub mod browser_profiles;
 pub mod bundle;
 pub mod chat_history_bundle_cmd;

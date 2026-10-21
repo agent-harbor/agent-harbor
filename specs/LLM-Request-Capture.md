@@ -913,6 +913,127 @@ On start the service prints
 `[llm-api-proxy] serve-remote listening on ADDR ca_sha256=HEX`; `rotate-ca`
 prints the new fingerprint and `rotated_at`.
 
+### Remote-mode launch (device relay)
+
+When a launch is in remote mode ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)
+§ Client side: `[llm-proxy] url` is set, or `--llm-api-proxy-url` is given
+while `[llm-proxy]` configures `url`, `server` or `ca-sha256`), `ah` does not
+start a local MITM. It prepares the remote proxy and starts the agent behind a
+**device relay** instead. Remote mode does not depend on `--no-monitoring`:
+monitoring decides what is recorded, remote mode decides where the agent's
+provider traffic goes.
+
+1. Before the agent is built, `ah` obtains the CA certificate verified
+   against the server's fingerprint report (and the optional `ca-sha256`
+   pin), the device token and a capture session for the launch
+   (`RemoteProxyClient`). A recorded launch (`ah claude`, …) opens the capture
+   session before the recorder starts, records it, and the inner launch joins
+   it. Any failure fails the launch here, with a diagnostic naming the proxy
+   or the server.
+2. The agent adapter is given the placeholder credential
+   (`ah-proxy-managed`) and copies no credential: neither the developer's own
+   agent login nor a stored account of the device's credential registry is
+   projected into the session home. `--account` names an account of the
+   **proxy host's** registry: remote mode is decided before any account is
+   resolved, the name travels in the capture-session request, and the proxy
+   resolves it, so an account that exists only on the proxy host works and
+   one the proxy does not have fails the launch before the agent starts
+   (`remote_proxy_account_not_found`). The device's own registry is not
+   consulted.
+3. `ah` runs the relay in place of the agent:
+
+   ```text
+   llm-api-proxy raw-tls-mitm-launch --out-dir DIR --inherit-child-stdio \
+       --remote-proxy https://HOST:PORT --remote-proxy-ca PEM \
+       --remote-proxy-ca-sha256 HEX --remote-proxy-credential-fifo PATH \
+       [--remote-proxy-dial IP:PORT] \
+       [--inject-node-extra-ca] [--inject-curl-ca] [--inject-codex-ca] \
+       [--strip-cmdtrace-skip-guard] -- AGENT ARGS...
+   ```
+
+   These are options of the internal helper, not `ah` flags. Every
+   local-interception option (`--origin`, `--route`, `--shim`, the secret
+   shielding, broker and account-credential options, …) is refused with
+   `--remote-proxy`.
+
+4. The relay re-checks the CA file against the verified fingerprint and its
+   name constraints, copies it to `DIR/remote-proxy-ca.pem`, and binds a
+   loopback listener. The agent gets `HTTPS_PROXY`/`https_proxy` pointing at
+   that listener, `NO_PROXY`/`no_proxy` replaced by `localhost,127.0.0.1,::1`
+   (so an inherited `NO_PROXY` cannot exempt a provider host), and the same
+   per-agent trust variables as a local launch, pointing at the verified CA
+   ([Process-Scoped Trust Injection](#process-scoped-trust-injection)).
+5. The relay holds no CA and terminates no TLS. A `CONNECT` to a provider
+   host (the intercepted host set the remote route table and the CA's name
+   constraints come from) is forwarded to the remote proxy over TLS that
+   trusts only the verified CA, with
+   `Proxy-Authorization: Basic base64(capture_session_id:token)` added by the
+   relay; a `Proxy-Authorization` the agent sent is never forwarded. A
+   refusal (`401`, `403`, `407`, …) is passed back to the agent verbatim. A
+   `CONNECT` to any other host is tunnelled from the device directly, because
+   the remote proxy refuses non-provider targets. Any other request is
+   answered `405` (`remote_relay_connect_only`).
+6. Every provider credential the operator exported
+   (`ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS`) is removed from
+   the agent's environment and the agent's own credential variables are set
+   to the placeholder. The proxy replaces whatever the agent presents
+   ([Credentials-Management.md](Credentials-Management.md) § Remote proxy
+   accounts).
+
+**The device token never reaches the agent.** It is not in the relay's or the
+agent's argv or environment, which every process of the same user can read
+(`/proc/<pid>/cmdline`, `/proc/<pid>/environ`), and not in any file the agent
+can read. `ah` creates a FIFO (`0600`) in a fresh `0700` directory under the
+launch's output directory, writes the credential into the pipe and keeps a
+descriptor of it open, and passes only its path; the relay opens it, checks
+its owner and modes, unlinks it at once, drains it and only then starts the
+agent. A pipe's contents exist only in the kernel's buffer, never on disk.
+(An inherited descriptor alone would not survive every launch substrate: the
+Linux sandbox marks every descriptor above stderr close-on-exec, and the
+macOS sandbox launcher `exec`s.) An agent running as the same user without a
+sandbox can still read the device's token cache
+(`$XDG_STATE_HOME/agent-harbor/llm-proxy/<server>/device-token.json`, `0600`)
+or attach to the relay process; keeping the token out of the agent's own
+inputs prevents it from being disclosed through the agent's logs,
+transcripts and tool output, not from a hostile agent with the user's full
+privileges.
+
+**Under the Linux namespace sandbox** (the default for `ah claude` and the
+other direct launchers), the relay runs inside the sandbox with the agent,
+exactly where the local capture wrapper runs, so the agent's network
+namespace, egress firewall and PID namespace apply to it too. Only the
+destination of the agent's LLM traffic changes: the sandbox's
+deny-by-default egress allowlist admits the remote proxy's host as the
+agent's LLM endpoint, in place of the provider host a local launch admits,
+and the relay's uplink is the sandbox's slirp uplink. When the proxy URL
+names this host's loopback (`localhost` or a loopback address, which the
+namespace has its own copy of), the sandbox may reach that one port of the
+host's `127.0.0.1` at its gateway `10.0.2.2`, the mechanism every
+host-loopback LLM endpoint uses, and `ah` passes the relay
+`--remote-proxy-dial 10.0.2.2:PORT`: the relay dials there while its TLS
+handshake still verifies the URL's own host against the verified CA, so
+only the route changes. The FIFO and the CA copy live in the launch's output
+directory, which the sandbox mounts for the wrapper as it does for local
+capture.
+
+**Refused launches.** Remote mode refuses, with a diagnostic and no fallback
+to direct access: `agy` on macOS (its Go frontend ignores `SSL_CERT_FILE` there
+and would need the CA in the login keychain, which a launch never modifies);
+the ACP client and the browser-automation agents (no local agent process the
+relay could attribute); devcontainer and VM executors (the guest starts the
+agent outside this device's relay); non-Unix hosts (no credential pipe); a
+session whose repository LLM policy (or persisted allow-lists) restricts
+providers or accounts (the device evaluates the policy against its own
+accounts, so it cannot approve an account of the proxy host); and a launch whose configuration cannot say whether `[llm-proxy]` is set because
+the configuration did not load, or a layer was dropped as invalid, while one of
+the sources it could not use mentions `llm-proxy`. When none of them does,
+remote mode is ruled out and the launch proceeds as before.
+
+**Session metadata.** The recorder reads `AH_RECORD_LLM_PROXY`
+(`{"url", "capture_session_id"}`, never the token) and writes it as
+`session_metadata.llm_proxy`, so the remote proxy's per-session capture log
+can be correlated with the AHR recording.
+
 ## Automated Test Strategy
 
 Automated tests should exercise transparent capture without contacting live

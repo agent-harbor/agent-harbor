@@ -134,10 +134,11 @@ pub use engine::{
 };
 pub use error::DiagError;
 pub use evidence::{
-    ArtifactStore, CustomRedactionPattern, DiagnosticLevel, EscalationStep, HangEvidenceBundle,
-    LadderEvent, LevelRecord, OutputSample, ProgressEvidence, RedactionPolicy, StackEvidence,
-    StallConclusion, StallDelivery, StallReminder, StallSubject, ThreadStackSummary,
-    redact_evidence_bundle, redact_evidence_bundle_with, redact_string,
+    ArtifactStore, BehaviourConclusion, BehaviourEvent, BehaviourPattern, CustomRedactionPattern,
+    DiagnosticLevel, EscalationStep, HangEvidenceBundle, LadderEvent, LevelRecord, OutputSample,
+    ProgressEvidence, RedactionPolicy, StackEvidence, StallConclusion, StallDelivery,
+    StallReminder, StallSubject, ThreadStackSummary, redact_evidence_bundle,
+    redact_evidence_bundle_with, redact_string,
 };
 pub use interactive::InteractivePatternMatcher;
 #[cfg(target_os = "linux")]

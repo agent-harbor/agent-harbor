@@ -211,6 +211,570 @@ fn get_test_auto_flags(command: &str) -> Vec<&'static str> {
     }
 }
 
+/// An [`EventEmitter`] that keeps everything it was given, for asserting on
+/// what the monitor reported and — just as importantly — what it did not.
+#[derive(Debug, Default, Clone)]
+struct RecordingEmitter(Arc<std::sync::Mutex<Vec<AntiHaltingEvent>>>);
+
+impl RecordingEmitter {
+    fn events(&self) -> Vec<AntiHaltingEvent> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Everything the behavioural classifier makes of what was emitted.
+    fn behaviour(&self) -> Vec<ah_hang_diag::BehaviourEvent> {
+        self.events().iter().filter_map(AntiHaltingEvent::behaviour_event).collect()
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+}
+
+impl EventEmitter for RecordingEmitter {
+    fn emit(&self, event: AntiHaltingEvent) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(event);
+    }
+
+    fn is_active(&self) -> bool {
+        true
+    }
+}
+
+/// A healthy session publishes **nothing**.
+///
+/// The three shapes the Agent Notification Channel M12 review measured at
+/// the shipped defaults, each of which used to reach the session's queue as
+/// a `trust: substrate` class-1 `loop.detected` — a line M4/M5/M6 inject
+/// into the agent's own context, where a false positive is worse than
+/// silence:
+///
+///  * `edit → cargo build` three times over — the agent changed the code
+///    before every build;
+///  * `cargo build` / `cargo test` alternating twice — what a working
+///    session looks like, and under the spec's "A→B→A→B pattern >2 cycles"
+///    besides;
+///  * `read X → edit X → read X → edit X → read X` — the shape Claude
+///    Code's read-before-edit contract forces on every multi-edit.
+///
+/// Each is run through the real monitor at the real defaults, and each must
+/// conclude nothing at all.
+/// A named way of driving a monitor, for the table-driven tests below.
+type Shape<'a> = (&'a str, &'a dyn Fn(&mut AntiHaltingMonitor));
+
+#[test]
+fn a_healthy_session_is_never_concluded_as_a_loop() {
+    let healthy: [Shape<'_>; 3] = [
+        (
+            "edit then build, three times",
+            &|monitor: &mut AntiHaltingMonitor| {
+                for _ in 0..3 {
+                    monitor.record_file_write("/work/src/lib.rs");
+                    monitor.record_command_action("cargo build");
+                }
+            },
+        ),
+        (
+            "build and test, two cycles",
+            &|monitor: &mut AntiHaltingMonitor| {
+                for _ in 0..2 {
+                    monitor.record_command_action("cargo build");
+                    monitor.record_command_action("cargo test");
+                }
+            },
+        ),
+        (
+            "read before every edit",
+            &|monitor: &mut AntiHaltingMonitor| {
+                for index in 0..3 {
+                    monitor.record_file_read("/work/src/lib.rs");
+                    if index < 2 {
+                        monitor.record_file_write("/work/src/lib.rs");
+                    }
+                }
+            },
+        ),
+    ];
+
+    for (what, drive) in healthy {
+        let emitter = RecordingEmitter::default();
+        // The shipped configuration, not a tuned one: these are false
+        // positives at the defaults or they are nothing.
+        let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default());
+        monitor.set_event_emitter(Arc::new(emitter.clone()));
+        drive(&mut monitor);
+        assert!(
+            monitor.check_loop_detection().is_none(),
+            "{what} is not a loop: {:#?}",
+            emitter.events()
+        );
+        assert!(
+            emitter.behaviour().is_empty(),
+            "{what} publishes nothing: {:#?}",
+            emitter.events()
+        );
+    }
+}
+
+/// …and the same shapes **without** the change in between still are loops.
+///
+/// The other half of the rule: the fix is "a change ends the run", not
+/// "report less".
+#[test]
+fn the_same_shapes_without_a_change_are_still_loops() {
+    use ah_hang_diag::{BehaviourEvent, BehaviourPattern};
+
+    /// A [`Shape`] with the pattern it must be concluded as.
+    type LoopingShape<'a> = (
+        &'a str,
+        BehaviourPattern,
+        &'a dyn Fn(&mut AntiHaltingMonitor),
+    );
+
+    let looping: [LoopingShape<'_>; 3] = [
+        (
+            "three builds, nothing changed",
+            BehaviourPattern::CommandLoop,
+            &|monitor: &mut AntiHaltingMonitor| {
+                for _ in 0..3 {
+                    monitor.record_command_action("cargo build");
+                }
+            },
+        ),
+        (
+            "three build/test cycles, nothing changed",
+            BehaviourPattern::Oscillation,
+            &|monitor: &mut AntiHaltingMonitor| {
+                for _ in 0..3 {
+                    monitor.record_command_action("cargo build");
+                    monitor.record_command_action("cargo test");
+                }
+            },
+        ),
+        (
+            "three reads, nothing changed",
+            BehaviourPattern::ReadLoop,
+            &|monitor: &mut AntiHaltingMonitor| {
+                for _ in 0..3 {
+                    monitor.record_file_read("/work/src/lib.rs");
+                }
+            },
+        ),
+    ];
+
+    for (what, expected, drive) in looping {
+        let emitter = RecordingEmitter::default();
+        let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default());
+        monitor.set_event_emitter(Arc::new(emitter.clone()));
+        drive(&mut monitor);
+        assert!(
+            monitor.check_loop_detection().is_some(),
+            "{what} is a loop: {:#?}",
+            emitter.events()
+        );
+        assert!(
+            matches!(
+                emitter.behaviour().first(),
+                Some(BehaviourEvent::LoopConcluded(conclusion))
+                    if conclusion.pattern == expected
+            ),
+            "{what} is concluded as {expected:?}: {:#?}",
+            emitter.events()
+        );
+    }
+}
+
+/// A write ends the run even when the agent goes straight back to the same
+/// command: the window is "since the last change", not "the whole history".
+#[test]
+fn a_change_mid_run_resets_the_count_rather_than_only_delaying_it() {
+    let emitter = RecordingEmitter::default();
+    let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default());
+    monitor.set_event_emitter(Arc::new(emitter.clone()));
+
+    // Two builds, an edit, two more builds: four builds in all, and the
+    // most the detector may count is two.
+    monitor.record_command_action("cargo build");
+    monitor.record_command_action("cargo build");
+    assert!(
+        monitor.check_loop_detection().is_none(),
+        "two is under the threshold"
+    );
+    monitor.record_file_write("/work/src/lib.rs");
+    monitor.record_command_action("cargo build");
+    monitor.record_command_action("cargo build");
+    assert!(
+        monitor.check_loop_detection().is_none(),
+        "the edit reset the count: {:#?}",
+        emitter.events()
+    );
+    // One more, still unchanged: now it is three in this window.
+    monitor.record_command_action("cargo build");
+    assert!(
+        monitor.check_loop_detection().is_some(),
+        "three builds since the edit is a loop: {:#?}",
+        emitter.events()
+    );
+}
+
+/// `[anti_halting.loop_detector] oscillation_cycles` is honoured, and its
+/// default is the spec's.
+#[test]
+fn the_oscillation_threshold_is_configurable_and_defaults_to_the_spec() {
+    assert_eq!(
+        AntiHaltingConfig::default().behaviour.oscillation_cycles,
+        3,
+        "the spec's \"A→B→A→B pattern >2 cycles\""
+    );
+    assert_eq!(
+        AntiHaltingConfig::default().to_loop_detector_config().oscillation_cycles,
+        3
+    );
+
+    let settings: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+        "loop_detector": { "oscillation_cycles": 2 },
+    }))
+    .expect("the table parses");
+    let config = settings.to_monitor_config();
+    assert_eq!(config.behaviour.oscillation_cycles, 2);
+    assert_eq!(config.to_loop_detector_config().oscillation_cycles, 2);
+
+    // At two, the two-cycle session the default spares is reported.
+    let mut monitor = AntiHaltingMonitor::new(config);
+    for _ in 0..2 {
+        monitor.record_command_action("cargo build");
+        monitor.record_command_action("cargo test");
+    }
+    assert!(
+        monitor.check_loop_detection().is_some(),
+        "an operator who lowers the threshold gets the lower threshold"
+    );
+}
+
+/// A loop conclusion is reported **once** while it stands, and cleared when
+/// the agent does something else.
+///
+/// The detector answers with the same pattern on every call for as long as
+/// its history holds the repeats; turning that into a notification per
+/// sampling interval is the failure this guards against. The clearing is the
+/// other half: a standing line that is never withdrawn is worse than no line.
+#[test]
+fn a_standing_loop_is_concluded_once_and_cleared_when_the_agent_moves_on() {
+    use ah_hang_diag::{BehaviourEvent, BehaviourPattern};
+
+    let emitter = RecordingEmitter::default();
+    let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default().with_loop_threshold(3));
+    monitor.set_event_emitter(Arc::new(emitter.clone()));
+
+    for _ in 0..3 {
+        monitor.record_command_action("git status");
+    }
+    assert!(monitor.check_loop_detection().is_some());
+    let concluded = emitter.behaviour();
+    assert_eq!(concluded.len(), 1, "{:#?}", emitter.events());
+    match &concluded[0] {
+        BehaviourEvent::LoopConcluded(conclusion) => {
+            assert_eq!(conclusion.pattern, BehaviourPattern::CommandLoop);
+            assert_eq!(conclusion.repetitions, 3);
+            assert_eq!(conclusion.delivery, ah_hang_diag::StallDelivery::Monitor);
+        }
+        other => panic!("a loop conclusion: {other:?}"),
+    }
+
+    // Still standing: nothing more is reported, however often it is checked.
+    emitter.clear();
+    for _ in 0..5 {
+        assert!(monitor.check_loop_detection().is_some());
+    }
+    assert!(
+        emitter.behaviour().is_empty(),
+        "a standing loop is concluded once: {:#?}",
+        emitter.events()
+    );
+
+    // The agent runs something else.
+    monitor.record_command_action("cargo build");
+    assert!(monitor.check_loop_detection().is_none());
+    assert_eq!(
+        emitter.behaviour(),
+        vec![BehaviourEvent::LoopResolved],
+        "{:#?}",
+        emitter.events()
+    );
+}
+
+/// A test command run again **after it passed** is a check, not a loop.
+///
+/// `specs/Agent-Anti-Halting.md` § "Agent Loop Detector" counts "same test
+/// failures"; telling an agent off for re-running a test that works would
+/// punish the one action that proves it made progress.
+#[test]
+fn a_test_command_that_passes_is_not_a_loop() {
+    let emitter = RecordingEmitter::default();
+    let mut monitor = AntiHaltingMonitor::new(
+        // A command threshold high enough that only the test rule can fire.
+        AntiHaltingConfig::default().with_loop_threshold(50),
+    );
+    monitor.set_event_emitter(Arc::new(emitter.clone()));
+
+    for _ in 0..4 {
+        monitor.record_test_run("cargo test -p auth", TestResult::Passed);
+    }
+    assert!(
+        monitor.check_loop_detection().is_none(),
+        "a passing test run again is progress: {:#?}",
+        emitter.events()
+    );
+    assert!(emitter.behaviour().is_empty(), "{:#?}", emitter.events());
+
+    // The same command failing the same way is the loop the spec names.
+    for _ in 0..4 {
+        monitor.record_test_run(
+            "cargo test -p auth",
+            TestResult::Failed {
+                message: "exit code 101".to_string(),
+            },
+        );
+    }
+    let feedback = monitor.check_loop_detection().expect("a repeated failure is a loop");
+    assert_eq!(feedback.kind, FeedbackKind::LoopDetected);
+    assert!(
+        matches!(
+            emitter.behaviour().first(),
+            Some(ah_hang_diag::BehaviourEvent::LoopConcluded(conclusion))
+                if conclusion.pattern == ah_hang_diag::BehaviourPattern::TestLoop
+        ),
+        "{:#?}",
+        emitter.events()
+    );
+}
+
+/// A session with **no recent activity at all** is not a thinking stall, and
+/// a `complete_stall` is detected and never published.
+///
+/// The two rules are the same objection twice. A thinking stall is the agent
+/// still working and getting nowhere; an agent that has gone quiet is either
+/// waiting for its human or finished, and nothing here can tell those apart.
+/// So a conclusion needs activity inside `warning_timeout`, and the
+/// classification for "nothing happened since the baseline" never reaches
+/// the queue even when it does.
+#[test]
+fn a_complete_stall_is_detected_but_never_published() {
+    use ah_hang_diag::BehaviourPattern;
+
+    let emitter = RecordingEmitter::default();
+    let mut monitor = AntiHaltingMonitor::new(
+        AntiHaltingConfig::default().with_stall_timeout(Duration::from_millis(1)),
+    );
+    monitor.set_event_emitter(Arc::new(emitter.clone()));
+    std::thread::sleep(Duration::from_millis(20));
+
+    // Nothing has happened at all: not even detected.
+    assert!(
+        monitor.check_stall_detection().is_none(),
+        "a session nobody is working in is not stalled: {:#?}",
+        emitter.events()
+    );
+    assert!(emitter.events().is_empty(), "{:#?}", emitter.events());
+
+    // Two reads — below the research-loop threshold — is activity without a
+    // classification of its own: `complete_stall`, detected and reported to
+    // the monitor's own observers, carrying no conclusion for the channel.
+    for index in 0..2 {
+        monitor.record_file_read(format!("/work/src/early{index}.rs"));
+    }
+    let feedback = monitor.check_stall_detection().expect("the agent is working and stuck");
+    assert_eq!(feedback.kind, FeedbackKind::ThinkingStall);
+    let reported: Vec<AntiHaltingEvent> = emitter
+        .events()
+        .into_iter()
+        .filter(|event| matches!(event, AntiHaltingEvent::StallDetected { .. }))
+        .collect();
+    assert_eq!(reported.len(), 1, "{:#?}", emitter.events());
+    assert!(
+        matches!(
+            &reported[0],
+            AntiHaltingEvent::StallDetected { stall_type, conclusion: None, .. }
+                if stall_type == BehaviourPattern::CompleteStall.code()
+        ),
+        "a complete stall reaches the log and the SSE stream, never the queue: {:#?}",
+        emitter.events()
+    );
+    assert!(
+        emitter.behaviour().is_empty(),
+        "nothing to publish: {:#?}",
+        emitter.events()
+    );
+
+    // Reading five files without writing anything **is** observed activity,
+    // and is published.
+    emitter.clear();
+    for index in 0..5 {
+        monitor.record_file_read(format!("/work/src/file{index}.rs"));
+    }
+    assert!(monitor.check_stall_detection().is_some());
+    // The unpublished `complete_stall` is cleared first — it never became a
+    // line, so the clearing withdraws nothing — and then the research loop
+    // is concluded.
+    assert!(
+        matches!(
+            emitter.behaviour().as_slice(),
+            [
+                ah_hang_diag::BehaviourEvent::StallResolved,
+                ah_hang_diag::BehaviourEvent::StallConcluded(conclusion),
+            ] if conclusion.pattern == BehaviourPattern::ResearchLoop
+        ),
+        "{:#?}",
+        emitter.events()
+    );
+}
+
+/// Meaningful progress — a file written, output produced, a new command —
+/// moves the thinking-stall detector's baseline, and nothing else does.
+///
+/// The clock is the real one, so the margins are what make this a test
+/// rather than a race: `PAST` is the time the test lets go by and `STALL`
+/// the timeout it must have passed, and every "the clock restarted"
+/// assertion is a *generous* bound (`STALL`, not a few milliseconds) on
+/// time elapsed between two adjacent statements, plus the baseline moving
+/// backwards, which no amount of scheduling delay can fake.
+#[test]
+fn only_meaningful_progress_moves_the_thinking_stall_baseline() {
+    /// Longer than any pause this test should see between two statements.
+    const STALL: Duration = Duration::from_millis(300);
+    /// Comfortably past it, so a slow sleep can only overshoot.
+    const PAST: Duration = Duration::from_millis(500);
+
+    let mut monitor =
+        AntiHaltingMonitor::new(AntiHaltingConfig::default().with_stall_timeout(STALL));
+    std::thread::sleep(PAST);
+
+    // Deliberation: model turns and reads change no counter, so the clock
+    // keeps running.
+    for _ in 0..3 {
+        monitor.record_api_call();
+    }
+    monitor.update_workspace_progress(0, 0, None);
+    let deliberating = monitor.time_since_meaningful_change();
+    assert!(
+        deliberating >= STALL,
+        "reading and thinking is not progress: {deliberating:?}"
+    );
+    assert!(monitor.check_stall_detection().is_some());
+
+    // A file written is.
+    monitor.update_workspace_progress(1, 0, None);
+    let after_a_write = monitor.time_since_meaningful_change();
+    assert!(
+        after_a_write < deliberating && after_a_write < STALL,
+        "a file written restarts the clock: {after_a_write:?} after {deliberating:?}"
+    );
+    assert!(monitor.check_stall_detection().is_none());
+
+    // And so is a new command, while running the same one again is not.
+    std::thread::sleep(PAST);
+    monitor.update_workspace_progress(1, 0, Some("cargo build"));
+    let after_a_command = monitor.time_since_meaningful_change();
+    assert!(
+        after_a_command < STALL,
+        "a command the agent had not run is progress: {after_a_command:?}"
+    );
+    std::thread::sleep(PAST);
+    monitor.update_workspace_progress(1, 0, Some("cargo build"));
+    let after_the_same_command = monitor.time_since_meaningful_change();
+    assert!(
+        after_the_same_command >= STALL,
+        "the same command again is the loop detector's business, not progress: \
+         {after_the_same_command:?}"
+    );
+}
+
+/// `[anti_halting.loop_detector]` and `[anti_halting.thinking_stall]` are
+/// honoured, key by key, and the keys the live monitor observes no signal
+/// for are reported rather than silently accepted.
+#[test]
+fn the_behavioural_tables_are_honoured_and_their_unobserved_keys_reported() {
+    let settings: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+        "loop_detector": {
+            "enabled": true,
+            "window_size": 7,
+            "command_repeat_threshold": 4,
+            "file_read_repeat_threshold": 5,
+            "test_repeat_threshold": 6,
+            "min_diff_percent": 20.0,
+        },
+        "thinking_stall": {
+            "enabled": false,
+            "warning_timeout": "90s",
+            "stall_timeout": "3m",
+            "track_file_edits": false,
+            "track_tool_call_rate": false,
+        },
+    }))
+    .expect("the two tables parse");
+    let config = settings.to_monitor_config();
+    assert!(config.loop_detection);
+    assert_eq!(config.loop_threshold, 4);
+    assert!(!config.stall_detection);
+    assert_eq!(config.stall_timeout, Duration::from_secs(180));
+    assert_eq!(
+        config.behaviour.stall_warning_timeout,
+        Duration::from_secs(90)
+    );
+    assert!(!config.behaviour.track_file_edits);
+    assert!(!config.behaviour.track_tool_call_rate);
+
+    let loops = config.to_loop_detector_config();
+    assert_eq!(loops.history_depth, 7);
+    assert_eq!(loops.command_loop_threshold, 4);
+    assert_eq!(loops.read_loop_threshold, 5);
+    assert_eq!(loops.test_loop_threshold, 6);
+    assert!(
+        (loops.similarity_threshold - 0.8).abs() < 1e-9,
+        "20 % of allowed difference is a similarity floor of 0.8: {}",
+        loops.similarity_threshold
+    );
+
+    // The keys the spec defines that the live monitor observes no signal
+    // for say so, naming why; an unknown key is reported as unknown.
+    let notices = settings_notices(&serde_json::json!({
+        "thinking_stall": {
+            "track_status_updates": true,
+            "track_evidence_accumulation": true,
+            "min_tool_call_rate": 0.5,
+            "monitored_paths": ["src/**"],
+            "excluded_paths": ["target/**"],
+            "stall_timeout": "10m",
+        },
+        "loop_detector": { "min_diff_percent": 500.0, "nonsense": 1 },
+    }));
+    let keyed = |key: &str| {
+        notices
+            .iter()
+            .find(|notice| notice.key == key)
+            .map(|notice| notice.message.clone())
+            .unwrap_or_else(|| panic!("{key} is reported: {notices:#?}"))
+    };
+    assert!(keyed("thinking_stall.track_status_updates").contains("milestone file"));
+    assert!(keyed("thinking_stall.track_evidence_accumulation").contains("hang ladder"));
+    assert!(keyed("thinking_stall.min_tool_call_rate").contains("baseline"));
+    assert!(keyed("thinking_stall.monitored_paths").contains("scan of the workspace"));
+    assert!(keyed("thinking_stall.excluded_paths").contains("monitored_paths"));
+    assert!(keyed("loop_detector.min_diff_percent").contains("clamped"));
+    assert!(keyed("loop_detector.nonsense").contains("not an [anti_halting] key"));
+    assert!(
+        !notices.iter().any(|notice| notice.key == "thinking_stall.stall_timeout"),
+        "an honoured key is not reported: {notices:#?}"
+    );
+    // And neither table is still deferred to a later milestone.
+    for table in ["loop_detector", "thinking_stall"] {
+        assert!(
+            !notices.iter().any(|notice| notice.key == table),
+            "{table} is honoured, not deferred: {notices:#?}"
+        );
+    }
+}
+
 /// Test loop detection integration.
 #[test]
 fn test_loop_detection_integration() {

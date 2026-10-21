@@ -49,7 +49,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::email_forwarding_playbook::{
-    PlaybookOptions, ProviderArg, ViaArg, plan_playbook, run_playbook,
+    MicrosoftAccountArg, PlaybookOptions, ProviderArg, ViaArg, finish_setup_window,
+    open_setup_window, plan_playbook, pre_setup_notice, run_playbook, setup_document,
 };
 use crate::config::ConfigResult;
 use crate::login::session::SessionStore;
@@ -464,14 +465,17 @@ pub enum EmailForwardingCommands {
         /// (`--mode playbook`).
         #[arg(long, value_enum)]
         provider: Option<ProviderArg>,
-        /// The provider's settings UI in a visible browser window, or its API.
+        /// The provider's settings UI in a visible browser window (the default;
+        /// there is no hidden mode), or its API.
         #[arg(long, value_enum, default_value_t = ViaArg::Browser)]
         via: ViaArg,
         /// A sender profile whose domains the rule forwards (repeatable;
         /// default `claude`).
         #[arg(long = "sender-profile")]
         sender_profiles: Vec<String>,
-        /// The Agent Browser Profile in which the web-mail is signed in.
+        /// `--via browser`: drive the web-mail in this existing Agent Browser
+        /// Profile and keep its session there (default: a throw-away profile,
+        /// deleted when the setup window closes, which you sign in to).
         #[arg(long)]
         browser_profile: Option<String>,
         /// Consumer Gmail API path: a file holding an OAuth access token
@@ -485,6 +489,27 @@ pub enum EmailForwardingCommands {
         /// Google Workspace API path: the mailbox the service account acts as.
         #[arg(long)]
         workspace_user: Option<String>,
+        /// `--provider outlook` (required): an Outlook.com personal account or
+        /// a Microsoft 365 work or school account.
+        #[arg(long, value_enum)]
+        microsoft_account: Option<MicrosoftAccountArg>,
+        /// Outlook API path: a file holding a Microsoft Graph access token
+        /// granted MailboxSettings.ReadWrite (never echoed).
+        #[arg(long)]
+        graph_access_token_file: Option<std::path::PathBuf>,
+        /// Outlook API path: sign in to Microsoft Graph with the device
+        /// authorization grant instead of a token file.
+        #[arg(long)]
+        graph_device_code: bool,
+        /// `--graph-device-code` (required): the application (client) id of
+        /// your Entra app registration that allows public client flows.
+        #[arg(long)]
+        graph_client_id: Option<String>,
+        /// `--provider proton` (required): accept that Proton turns off
+        /// end-to-end encryption for mail to and from the forwarded address
+        /// while it forwards outside Proton.
+        #[arg(long)]
+        proton_accept_e2ee_off: bool,
         /// How long to wait for you at a step-up prompt (30-3600 seconds).
         #[arg(long)]
         step_up_timeout_seconds: Option<u64>,
@@ -525,7 +550,8 @@ pub enum EmailForwardingCommands {
         /// Account name.
         account: String,
         /// The sender profile (`claude`, `openai`, `cursor`,
-        /// `google-forwarding-confirmation`, or one the server defines).
+        /// `google-forwarding-confirmation`, `yahoo-forwarding-confirmation`,
+        /// `proton-forwarding-confirmation`, or one the server defines).
         #[arg(long)]
         profile: String,
         /// How long to wait (default: the pending login's window).
@@ -570,17 +596,22 @@ async fn server_for(
         .and_then(|account| account.login_mailbox_server)
 }
 
+/// The address fields of the JSON document `setup` and `rotate` print.
+fn address_value(response: &LoginMailboxAddressResponse, action: &str) -> serde_json::Value {
+    json!({
+        "action": action,
+        "account": response.account,
+        "slug": response.slug,
+        "address": response.address,
+        "registeredAt": response.registered_at,
+    })
+}
+
 fn print_address(response: &LoginMailboxAddressResponse, action: &str, json: bool) -> Result<()> {
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({
-                "action": action,
-                "account": response.account,
-                "slug": response.slug,
-                "address": response.address,
-                "registeredAt": response.registered_at,
-            }))?
+            serde_json::to_string_pretty(&address_value(response, action))?
         );
     } else {
         println!("Login mailbox for account '{}' {action}.", response.account);
@@ -642,6 +673,11 @@ pub async fn run_email_forwarding(
             gmail_access_token_file,
             service_account_key,
             workspace_user,
+            microsoft_account,
+            graph_access_token_file,
+            graph_device_code,
+            graph_client_id,
+            proton_accept_e2ee_off,
             step_up_timeout_seconds,
             slug,
             server,
@@ -654,6 +690,11 @@ pub async fn run_email_forwarding(
                 gmail_access_token_file,
                 service_account_key,
                 workspace_user,
+                microsoft_account,
+                graph_access_token_file,
+                graph_device_code,
+                graph_client_id,
+                proton_accept_e2ee_off,
                 step_up_timeout_seconds,
             };
             // Validate everything before the mailbox exists, so a request
@@ -669,12 +710,30 @@ pub async fn run_email_forwarding(
                     other.to_possible_value().map(|v| v.get_name().to_string()).unwrap_or_default()
                 ),
             };
+            // The consequence the operator accepted (Proton's encryption),
+            // on stderr before the window opens or anything is created.
+            if let Some(notice) = plan.as_ref().and_then(pre_setup_notice) {
+                eprintln!("{notice}");
+            }
             let (registry, local) = local_account(credentials_config, &account).await?;
             let client = resolve_client(server.as_deref(), config, credentials_config)?;
-            let created = client
-                .create(&local.name, slug.as_deref())
-                .await
-                .with_context(|| format!("set up the login mailbox on {}", client.base_url()))?;
+            // `--via browser`: the browser preflight and the visible setup
+            // window, proven visible, before the mailbox exists (the window
+            // needs no inbound address). Any refusal here leaves nothing.
+            let browser = match &plan {
+                Some(plan) => open_setup_window(plan).await?,
+                None => None,
+            };
+            let created = match client.create(&local.name, slug.as_deref()).await {
+                Ok(created) => created,
+                Err(error) => {
+                    if let Some(browser) = browser {
+                        let _ = browser.close().await;
+                    }
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("set up the login mailbox on {}", client.base_url())));
+                }
+            };
             // Record the server (not secret) so `remove` can revoke there.
             registry
                 .set_login_mailbox_server(
@@ -684,13 +743,41 @@ pub async fn run_email_forwarding(
                 )
                 .await?;
             registry.save().await?;
-            print_address(&created, "set up", json)?;
-            match plan {
-                Some(plan) => {
-                    run_playbook(&plan, &client, &local.name, &created.address, json).await
-                }
-                None => Ok(()),
+            let Some(plan) = plan else {
+                return print_address(&created, "set up", json);
+            };
+            // `--mode playbook --json` prints ONE document, after the run:
+            // the address fields with the playbook report nested.
+            if !json {
+                print_address(&created, "set up", false)?;
             }
+            let outcome = {
+                let mut stdout = std::io::stdout();
+                run_playbook(
+                    &plan,
+                    &client,
+                    &local.name,
+                    &created.address,
+                    browser.as_ref(),
+                    json,
+                    &mut stdout,
+                )
+                .await
+            };
+            if let Some(browser) = browser {
+                finish_setup_window(browser, outcome.error.is_some(), plan.step_up_timeout, json)
+                    .await;
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&setup_document(
+                        address_value(&created, "set up"),
+                        Some(outcome.value),
+                    ))?
+                );
+            }
+            outcome.error.map_or(Ok(()), Err)
         }
         EmailForwardingCommands::Status { account, server } => {
             let server = match &account {

@@ -1958,7 +1958,7 @@ Implement macOS progress signal collection.
 
 ## Milestone 29: Agent Loop Detector
 
-**Status**: Not Started
+**Status**: Completed (the crate was built with the standalone analyzers; Agent Notification Channel M12 wired it into live session execution — the session's own `AntiHaltingMonitor` inside `LiveCommands` records every command the shim reports, each test command's exit code, the files the agent's read-tool calls returned and the human's turns, concludes a loop **once** while it stands, publishes it as the class-1 `loop.detected` and retracts it when the agent does something else; `[anti_halting.loop_detector]` is honoured key by key)
 
 **Target Crate**: `crates/ah-loop-detector`
 
@@ -1968,11 +1968,26 @@ Detect behavioral loops.
 
 ### Deliverables
 
-- [ ] Create `ah-loop-detector` crate
-- [ ] Define history tracking structures
-- [ ] Implement command similarity (<5% diff = same)
-- [ ] Implement loop patterns: `command_loop`, `read_loop`, `test_loop`, `oscillation`
-- [ ] Generate intervention response
+- [x] Create `ah-loop-detector` crate
+- [x] Define history tracking structures
+- [x] Implement command similarity (<5% diff = same)
+- [x] Implement loop patterns: `command_loop`, `read_loop`, `test_loop`, `oscillation` — each
+      counted over the actions **since the agent last changed a file** (`AgentAction::FileWrite`,
+      `ActionHistory::since_last_change`), so the ordinary rhythm of working (read, edit, build,
+      read the failure, edit, build again) is not a loop; thresholds are inclusive, the
+      oscillation default is 3 cycles and `[anti_halting.loop_detector] oscillation_cycles`
+      configures it
+- [x] Generate intervention response
+- [x] Wire it into live session execution: the session's own `AntiHaltingMonitor` in
+      `LiveCommands` (`crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs`) —
+      `record_command_action` for every command the command-trace shim reports, `record_test_run`
+      for a command whose words name a test runner (its outcome being its exit code; a test run
+      again after it **passed** is never a loop), `record_file_read` for the files the agent's own
+      successful read-tool calls returned (`AgentActivityReader`, the nine agents with a recorder
+      session watcher) and `clear_loop_history` when a human sends a new instruction — publishing a
+      concluded loop as the class-1 `loop.detected` **once** while it stands and retracting it when
+      the agent does something else, with `[anti_halting.loop_detector]` honoured key by key
+      (Agent Notification Channel M12)
 
 ### Key Source Files
 
@@ -1984,16 +1999,36 @@ Detect behavioral loops.
 
 ### Verification
 
-- [ ] `cargo test -p ah-loop-detector test_command_loop` — Detects repeated commands
-- [ ] `cargo test -p ah-loop-detector test_read_loop` — Detects repeated reads
-- [ ] `cargo test -p ah-loop-detector test_test_loop` — Detects repeated test failures
-- [ ] `cargo test -p ah-loop-detector test_oscillation` — Detects A→B→A→B
+- [x] `cargo test -p ah-loop-detector test_command_loop` — Detects repeated commands
+- [x] `cargo test -p ah-loop-detector test_read_loop` — Detects repeated reads
+- [x] `cargo test -p ah-loop-detector test_test_loop` — Detects repeated test failures
+- [x] `cargo test -p ah-loop-detector test_oscillation` — Detects A→B→A→B
+- [x] A healthy session is **not** a loop: `cargo test -p ah-loop-detector` covers the four
+      patterns with a change between the repeats (`an_edit_between_repeats_is_not_a_command_loop`,
+      `two_cycles_and_a_cycle_with_an_edit_are_not_oscillations`,
+      `the_read_before_edit_contract_is_not_a_read_loop`,
+      `an_edit_between_failing_test_runs_is_not_a_test_loop`,
+      `the_window_is_everything_since_the_last_change`,
+      `a_write_is_an_action_and_the_only_change`) and
+      `cargo test -p ah-command-trace-server a_healthy_session_is_never_concluded_as_a_loop`
+      drives three real working shapes through the monitor at its default configuration, with
+      `the_same_shapes_without_a_change_are_still_loops` proving the rule withholds a conclusion
+      rather than disabling the detector
+- [x] `cargo test -p ah-agents test_loop_and_stall_detectors_publish_interventions_in_live_session`
+      — the live session: a repeated command concluded once on the session's real notification
+      queue, never twice however many checks see it standing, retracted when a human's turn ends it,
+      and its summary naming the pattern and the count and never the command. With
+      `cargo test -p ah-command-trace-server a_standing_loop_is_concluded_once_and_cleared_when_the_agent_moves_on`
+      / `a_test_command_that_passes_is_not_a_loop` and, through the real recorder, real shim and a
+      real `ah agent monitor` stream,
+      `cargo test -p ah-cli --test live_anti_halting_record test_a_loop_the_agent_falls_into_reaches_a_live_monitor_once_and_is_retracted`
+      (Agent Notification Channel M12)
 
 ---
 
 ## Milestone 30: Agent Thinking Stall Detector
 
-**Status**: Not Started
+**Status**: Completed (the crate was built with the standalone analyzers; Agent Notification Channel M12 wired it into live session execution — the same session monitor feeds it the cumulative progress counters that move its baseline (a file written, output produced, a new command run) and the model turns and file reads it classifies by, concludes a stall **once** while it stands, publishes it as the class-1 `thinking.stall` and retracts it when the agent makes a meaningful change; a `complete_stall` is detected and deliberately never published, because it is indistinguishable from a session idling between human turns; `[anti_halting.thinking_stall]` is honoured for the five keys the live monitor observes a signal for and reports the other four with the reason)
 
 **Target Crate**: `crates/ah-stall-detector`
 
@@ -2003,11 +2038,22 @@ Supervisor-level watchdog.
 
 ### Deliverables
 
-- [ ] Create `ah-stall-detector` crate
-- [ ] Define `WorkspaceState` tracking
-- [ ] Implement meaningful change detection
-- [ ] Implement stall classification
-- [ ] Generate re-anchor intervention
+- [x] Create `ah-stall-detector` crate
+- [x] Define `WorkspaceState` tracking
+- [x] Implement meaningful change detection
+- [x] Implement stall classification
+- [x] Generate re-anchor intervention
+- [x] Wire it into live session execution: the same session monitor
+      (`AntiHaltingMonitor::update_workspace_progress`) feeds it the session's cumulative progress —
+      a file written (by a traced command or by the agent's own edit), output produced, a new
+      command run — which is the whole of what moves its baseline, and counts the model turns and
+      file reads it classifies by; a concluded stall is published as the class-1 `thinking.stall`
+      once and retracted when the agent makes a meaningful change, `warning_timeout` is an advisory
+      in the log, and two rules keep an idle session from being reported as a stuck one: a
+      `complete_stall` is detected and never published, and a conclusion needs activity inside
+      `warning_timeout` — neither an agent that has gone quiet nor one whose human went to lunch
+      can be told from one that is stuck, so what is left is the case worth reporting, the agent
+      doing things none of which changes anything (Agent Notification Channel M12)
 
 ### Key Source Files
 
@@ -2019,10 +2065,17 @@ Supervisor-level watchdog.
 
 ### Verification
 
-- [ ] `cargo test -p ah-stall-detector test_meaningful_change` — Detects file edits
-- [ ] `cargo test -p ah-stall-detector test_stall_timeout` — Triggers after timeout
-- [ ] `cargo test -p ah-stall-detector test_classify_paralysis` — Classifies analysis paralysis
-- [ ] `cargo test -p ah-stall-detector test_reanchor` — Generates re-anchor message
+- [x] `cargo test -p ah-stall-detector test_meaningful_change` — Detects file edits
+- [x] `cargo test -p ah-stall-detector test_stall_timeout` — Triggers after timeout
+- [x] `cargo test -p ah-stall-detector test_classify_paralysis` — Classifies analysis paralysis
+- [x] `cargo test -p ah-stall-detector test_reanchor` — Generates re-anchor message
+- [x] `cargo test -p ah-agents test_loop_and_stall_detectors_publish_interventions_in_live_session`
+      — the live session: five file reads and no write concluded as a `research_loop` on the
+      session's real queue, once, retracted when the agent writes a file. With
+      `cargo test -p ah-command-trace-server a_complete_stall_is_detected_but_never_published` /
+      `only_meaningful_progress_moves_the_thinking_stall_baseline` /
+      `the_behavioural_tables_are_honoured_and_their_unobserved_keys_reported`
+      (Agent Notification Channel M12)
 
 ---
 
@@ -2103,7 +2156,7 @@ Tests MUST run serially (`--test-threads=1`):
 
 ## Milestone 32: Anti-Halting Monitor Runtime Integration
 
-**Status**: In Progress (Standalone crates and `AntiHaltingMonitor` wrapper built; the monitor's conclusion signal, redacted evidence-bundle persistence and the class-1 `stall.concluded` notification producer landed with Agent Notification Channel M7; the proxy first-response `ah agent monitor` bootstrap and the version-pinned notification capability model — including whether an agent acts on monitor output during a foreground command — landed with M9; the real `HangDiagnosticEngine` L0–L3 ladder behind the monitor's deadline — with the macOS process inspection, classifier, `sample(1)` stacks, libproc sockets and progress signals it needed — landed with M10 phase 1 (verified on macOS; Linux paths re-verified by M13); the live monitor — one `AntiHaltingMonitor` per live command inside `CommandTraceBridge`, run by `ah agent record` (interactive and `--passthrough`, the shape `ah-rest-server`'s executor launches every task in), publishing to the recorded session's queue and confirming `StallIncident`s as `AntiHaltingResumeConfirmed` — landed with M10 phase 2; `[anti_halting.process_timeouts]` — its configuration, the per-command resolution of `monitor` vs `auto_background` against the agent's capability record and whether the command blocks a foreground tool call, and `monitor` delivery's exponential-backoff `process.timeout` reminders — landed with M11 phase 1; the `auto_background` in-band takeover landed with M11 phase 2 — phase 2a's containment, terminal, block and monitor seam, and phase 2b's transport (`crates/ah-command-relay`), which interposes a relay per agent-spawned command so a hung one can be detached from its tool call; crash-recovery process leases with `reap_orphaned_leases()` and the `ah agent pty-snapshot|send-keys|kill|list-background` CLI over the recorder's per-session control socket landed with M11 phase 3, which completes M11 — with its review's findings closed in the same milestone: the sweep's liveness decisions now fail closed on an unreadable probe, it never signals a process it descends from, its budget is a real wall-clock bound (169 ms measured for a real reap, against ~1.0–1.1 s before), leases carry a `boot_id` so a Linux one cannot be read across a reboot, `cgroup_paths` is populated from the containment tier, a reaped lease takes its lock file with it, the control endpoint logs an accept error instead of exiting silently, and the dev-mode worktree suffix is memoized instead of costing a `git rev-parse` per resolution; `ah-recorder`'s non-interactive defaults remain, tracked here and in `milestones/2026-09-26-Agent-Notification-Channel.milestones.org` M12)
+**Status**: Complete on macOS; Linux verification is Agent Notification Channel M13 (Standalone crates and `AntiHaltingMonitor` wrapper built; the monitor's conclusion signal, redacted evidence-bundle persistence and the class-1 `stall.concluded` notification producer landed with Agent Notification Channel M7; the proxy first-response `ah agent monitor` bootstrap and the version-pinned notification capability model — including whether an agent acts on monitor output during a foreground command — landed with M9; the real `HangDiagnosticEngine` L0–L3 ladder behind the monitor's deadline — with the macOS process inspection, classifier, `sample(1)` stacks, libproc sockets and progress signals it needed — landed with M10 phase 1 (verified on macOS; Linux paths re-verified by M13); the live monitor — one `AntiHaltingMonitor` per live command inside `CommandTraceBridge`, run by `ah agent record` (interactive and `--passthrough`, the shape `ah-rest-server`'s executor launches every task in), publishing to the recorded session's queue and confirming `StallIncident`s as `AntiHaltingResumeConfirmed` — landed with M10 phase 2; `[anti_halting.process_timeouts]` — its configuration, the per-command resolution of `monitor` vs `auto_background` against the agent's capability record and whether the command blocks a foreground tool call, and `monitor` delivery's exponential-backoff `process.timeout` reminders — landed with M11 phase 1; the `auto_background` in-band takeover landed with M11 phase 2 — phase 2a's containment, terminal, block and monitor seam, and phase 2b's transport (`crates/ah-command-relay`), which interposes a relay per agent-spawned command so a hung one can be detached from its tool call; crash-recovery process leases with `reap_orphaned_leases()` and the `ah agent pty-snapshot|send-keys|kill|list-background` CLI over the recorder's per-session control socket landed with M11 phase 3, which completes M11 — with its review's findings closed in the same milestone: the sweep's liveness decisions now fail closed on an unreadable probe, it never signals a process it descends from, its budget is a real wall-clock bound (169 ms measured for a real reap, against ~1.0–1.1 s before), leases carry a `boot_id` so a Linux one cannot be read across a reboot, `cgroup_paths` is populated from the containment tier, a reaped lease takes its lock file with it, the control endpoint logs an accept error instead of exiting silently, and the dev-mode worktree suffix is memoized instead of costing a `git rev-parse` per resolution; and the loop and thinking-stall detectors — fed the agent's own tool calls, reads and test outcomes through a session-level monitor, publishing `loop.detected` and `thinking.stall` only when the agent changed nothing between the repeats — together with `ah-recorder`'s non-interactive command defaults, landed with M12, which completes the runtime integration on macOS. What remains is the Linux run of these same suites, which is Agent Notification Channel M13 on `gpu-server-001`: the `LinuxBackend` of the diagnostic engine, cgroup v2 containment and `cgroup.kill`, `/proc/<pid>/environ` crash-recovery reaping, and the `FileIO` / `ResourceWait` classifications and `network_dns` scenario gated here)
 
 **Target Crates**: `ah-command-trace-server`, `ah-agents`, `ah-recorder`, `ah-cli`, `llm-api-proxy`
 
@@ -2124,7 +2177,7 @@ Integrate all standalone diagnostic, containment, and detector crates into live 
 - [x] Wire `auto_background` delivery (`ah-background-proc` detaching hung foreground commands with synthetic exit code `130` and `[AH-ANTI-HALT]` tool output) — Agent Notification Channel M11 phase 2. **Phase 2a:** `in_band_takeover_fallback` is replaced by `LiveCommands::deliver_in_band`, which asks the manager first (`ensure_can_take_over`), renders the `[AH-ANTI-HALT]` block (synthetic exit 130), drives a `CommandTakeover` transport, adopts the surviving tree and terminates it at session end, degrading to `monitor` queue delivery without one. **Phase 2b: the transport, `crates/ah-command-relay`.** Because a running process's descriptors cannot be moved from outside it and an exec'd process cannot change session, the takeover is prepared at spawn time: the recorder exports `AH_ANTI_HALT_TAKEOVER` + `AH_COMMAND_RELAY` into the agent's environment and the command-trace shim rewrites every **command** the agent spawns (the live monitor's own selection, shared as `ah_command_trace_proto::command_selection`) into `ah-command-relay --exec <program> -- <argv…>`. The relay is the agent's direct child; its **keeper** runs the command in a session of its own on descriptors of its own (PTY for PTY with termios and size copied, pipe for pipe, socket pair for socket, one object kept one object, a regular file becoming a pipe) — the differences that remain are documented in the spec: that file-to-pipe change, the command's parent being the keeper (`getppid`/`$PPID`/`ps` ancestry), and the pid the agent's spawn returns being the relay's and relays them to the agent's. At a takeover the keeper hands the command's I/O to the recorder over `SCM_RIGHTS`, leaves the harness's session and group, closes every copy of the agent's descriptors, and the relay writes the block and exits **normally** with 130. Everything else is unchanged (exit codes and signal deaths mirrored, signals forwarded, the inherited signal mask and ignored dispositions restored — captured in a global constructor, before the Rust runtime sets `SIGPIPE` to `SIG_IGN`, so pipelines like `… | head` behave exactly as they do without the relay — and the harness kill paths still reaching the command); a command the agent backgrounded or a Claude Code `Monitor`-tool command is never interposed on; ownership is reserved **before** the agent's call is released, so no command can be detached and left unowned; and any failure leaves the command relayed and degrades to the queue. Cost ≈3–5 ms per command (Apple M4; release — what `ah` ships — and debug indistinguishable), and interposition is on by default for the five verified harnesses. The harness contract it meets is recorded in `specs/Agent-Anti-Halting.md` § "Interactive Process Background Management" → "Implementation"
 - [x] Attach `ah-proc-contain` handles to `BackgroundProcess` and terminate all taken-over processes on session end — done (M11 phase 2a): `BackgroundProcessManager::take_over` attaches a `TreeContainment` (macOS `ProcessTreeContainedProcess`; Linux `walk`) over the whole tree; `cleanup_expired()` (wall-clock deadline, the live monitor's tick as watchdog) / `terminate_all()` / `kill_taken_over()` / `remove()` / `Drop` run the `SIGSTOP`→`SIGTERM`→`SIGKILL` sequence (reaching `setsid()` grandchildren), the live monitor calls `terminate_all()` at session end, and `[anti_halting.interactive_background]` is honoured. **Crash-recovery process leases** landed with M11 phase 3: `LeaseJournal` writes `<state base>/run/leases/<session_id>.json` atomically from session start — the owning `(pid, start_time)`, the `boot_id` it was recorded in, the Linux `cgroup_paths` (recorded from `TreeContainment::cgroup_dir` at takeover; no tier creates one until M13's cgroup v2 tier), and every taken-over root and remembered member, refreshed on the monitor's tick — and releases it, and the `<session_id>.lock` beside it, only once `terminate_all()` has proven the trees dead. `reap_orphaned_leases()` runs at `ah` startup (250 ms), at session initialization (5 s) and so at daemon startup, and for a lease whose owner **provably** names no live process it kills and removes its cgroups (`cgroup.kill`; execution against a real cgroup v2 mount is M13's, the kill-and-remove and the recording are tested on any platform), terminates each identity-pinned seed's tree — frozen and remembered **before** anything is asked to exit, so the stopped `setsid()` grandchild a dead parent orphaned out of the PPID walk is still reached — and sweeps processes reparented to pid 1 whose **kernel** environment carries that session's `AH_SESSION_ID` (`ah_proc_inspect::process_env_var`: `KERN_PROCARGS2` on macOS, `/proc/<pid>/environ` on Linux, one named variable only, never logged). The budget is a **wall-clock** bound, not a start-work one — every wait inside the sweep is clamped to what is left of it while the signal sequence still runs through to `SIGKILL`, so a clamped reap leaves a dying tree rather than a frozen one and an unproven tree keeps its lease for the next sweep: an `ah` invocation after a crash measured 169 ms against an asserted ceiling of `STARTUP_REAP_BUDGET + REAP_BUDGET_OVERRUN` (250 ms + 750 ms), where the first cut of phase 3 cost ~1.0–1.1 s. It never signals a recycled pid, never another session's or user's process, never a process the sweep itself descends from (an `ah` the orphaned agent runs must not kill its own parent; the lease is kept for an `ah` outside that chain), and never races a second `ah` (per-lease `flock`). Every liveness decision **fails closed**: `Probe::Hidden`/`Probe::Unknown` is never taken for an exit — resolved further with `kill(pid, 0)`, whose `ESRCH`/`EPERM` still prove the recorded process gone — so a transient read failure cannot make a live session's owner read as dead, and a pid that cannot be identified is never signalled; a lease whose owner stays unreadable is kept, counted (`ReapReport::owners_unreadable`) and logged at `WARN` naming the file a human deletes. Leases do not outlive a boot: each records `boot_id` (`/proc/sys/kernel/random/boot_id`; `None` on macOS, whose start times are absolute µs) and one from another boot is deleted unread, since a boot-relative Linux `start_time` could otherwise match a recycled pid; the recorder now exports `AH_SESSION_ID` into everything it launches whatever launched the recording, and `AH_PROCESS_COOKIE` is deliberately not implemented (`specs/Agent-Anti-Halting.md` says why)
 - [x] Expose `ah-background-proc` CLI subcommands (`ah agent pty-snapshot`, `ah agent send-keys`, `ah agent kill`, `ah agent list-background`) in `crates/ah-cli/src/agent/` — Agent Notification Channel M11 phase 3, `crates/ah-cli/src/agent/background.rs`. Each is a one-shot request to the **recorder's** control endpoint (`ah_background_proc::control`: a socket at `<state base>/run/background/<session_id>.sock` in a `0700` directory under the same state root as the leases, bound by the live monitor and removed with it; a request carries only a protocol version and one operation, `deny_unknown_fields` refuses any key that would name a session, a pid, a database or a path, the server checks its peer's uid and the client refuses a socket whose directory is not a private one of its own), because the taken-over process lives in the recorder's memory. The session resolves from `--session`, else `AH_SESSION_ID`, else the one recorder on the host that holds the id; the id is the one the `[AH-ANTI-HALT]` block printed (the manager adopts the tree under it) or any unique prefix, an ambiguous prefix being refused. The block now also names `ah agent list-background`, and a taken-over command's reminders name all four in their `follow_up`. Documented in `specs/CLI/server.md`, pinned by `cli_doc_flag_parity`
-- [ ] Wire `ah_recorder::non_interactive` environment defaults and `get_command_auto_flags` into `ah-recorder` command spawning
+- [x] Wire `ah_recorder::non_interactive` environment defaults and `get_command_auto_flags` into `ah-recorder` command spawning — Agent Notification Channel M12. `NON_INTERACTIVE_ENV` (the table `specs/Agent-Anti-Halting.md` § "Proactive Non-Interactive Defaults" writes: `CI`, `PAGER`, `TERM`, `EDITOR`, `VISUAL`, `GIT_TERMINAL_PROMPT=0`, `GIT_SSH_COMMAND`, `DEBIAN_FRONTEND=noninteractive`, `NPM_CONFIG_YES=true`, `YARN_ENABLE_IMMUTABLE_INSTALLS`, `PIP_NO_INPUT=1`, `POETRY_NO_INTERACTION`, `CARGO_TERM_COLOR`, `AWS_PAGER`, `AZURE_CORE_NO_COLOR`) is applied where the recorder builds the launch — `PtyRecorder::build_pty_command`, and the passthrough recorder's piped and remote spawn paths — so every command the agent then runs inherits it, which is where the prompts that hang an agent appear. The signal is the **launch**, not the TTY: `recorded_session_is_non_interactive` reads the launcher's `--non-interactive` (carried to the recorder as a new hidden `ah agent record --non-interactive`, set from `CommonAgentFlags::non_interactive`) or a CI variable in the recorder's own environment, and deliberately not `is_non_interactive`'s stdin-TTY clause, because a recorder started by the daemon never has a terminal on its standard input whether a person is driving the session or not — `TERM=dumb` and `CI=1` in front of an agent drawing its TUI for a human would be a regression, not a safeguard; `--headless` is a different question and does not imply it. A value the operator set (for this recording, or in the recorder's own environment) is never overridden. Auto-flags are a strict subset of `get_command_auto_flags`: only `PROMPT_SUPPRESSING_FLAGS`, whose whole effect is to stop a command asking a question, and only when the command does not already carry them — `git clean -f`, `helm --wait`, `pipenv --skip-lock` and `--progress` change what a command **does** and are never appended. The allowlist is per program, because `--yes` makes `npm init` accept its prompts and makes `az group delete` go through with the deletion; `yarn --non-interactive` (removed in Yarn 2), `az --yes`, `gcloud --quiet` and `jest --ci` are withheld for that reason, and the flags are inserted **before** a `--` terminator, since a word after `--` belongs to the command the tool runs. A launch sent to another host asks "already set" of the request rather than of the local environment. Everything added is logged once at `info`
 
 ### Key Source Files
 
@@ -2151,14 +2204,14 @@ Integrate all standalone diagnostic, containment, and detector crates into live 
 - [x] `cargo test -p ah-agents test_process_timeouts_mode_selects_monitor_vs_auto_background` — the same real command, blocked on its input under a real `ah-command-relay`, run twice: under `monitor` one class-1 conclusion reaches the queue and the agent's call is still waiting; under `auto_background` the waiting parent is released with exit 130 and the `[AH-ANTI-HALT]` block while the command keeps running, taken over, and session end terminates it. (At `ah-agents`, not `ah-command-trace-server`: the transport sits above that crate.) With `cargo test -p ah-command-relay` (the relay's own transparency, harness-kill and takeover tests, and the per-command overhead measurement) and `cargo test -p ah-cli --test live_anti_halting_record is_released_by_the_takeover` + `test_a_relayed_sessions_ordinary_commands_are_unchanged` — the whole path through the real recorder, shim and relay against stand-in harnesses replicating Claude Code's Bash tool, Codex's unified exec, Gemini CLI's child_process path and opencode's shell tool (Agent Notification Channel M11 phase 2b)
 - [x] `cargo test -p ah-background-proc test_crash_recovery_reaps_orphaned_taken_over_processes` — a simulated `SIGKILL`ed owner's lease, a real taken-over `perl` tree with a `setsid`, `SIGTERM`-ignoring leaf, and a double-forked descendant reparented to pid 1 tagged with `AH_SESSION_ID`: both reaped (seeds and OS environment sweep), the lease removed, and neither a live process whose pid a seed records with a different start time nor another session's tagged orphan touched; with `test_concurrent_sweeps_reap_a_lease_once`, `test_a_live_owners_lease_and_processes_are_left_alone`, `test_the_lease_records_a_taken_over_tree_until_it_is_proven_dead`, `test_the_block_s_command_id_resolves_in_the_manager` and the `KERN_PROCARGS2` / `/proc/<pid>/environ` readers' own tests (Agent Notification Channel M11 phase 3; the Linux cgroup/procfs run is M13's)
 - [x] `cargo test -p ah-cli --test background_proc_cli` — `list-background`, `pty-snapshot`, `send-keys … --enter` and `kill` against a command a real `ah agent record` + shim + `ah-command-relay` really took over: the block's id is the id they take, the snapshot shows the prompt printed before the takeover, the keys reach the command's standard input and it answers, `kill` ends the tree, and a nonexistent or foreign id is refused without touching anything; with `the_block_and_the_follow_up_name_commands_this_binary_accepts` (Agent Notification Channel M11 phase 3)
-- [ ] `cargo test -p ah-recorder test_recorder_applies_non_interactive_env_and_auto_flags` — CI vars and auto-flags applied on spawn
-- [ ] Integration: Full pipeline from timeout to `ah agent monitor` / `[AH-ANTI-HALT]` feedback
+- [x] `cargo test -p ah-recorder test_recorder_applies_non_interactive_env_and_auto_flags` — the real launch the recorder builds (`PtyRecorder::build_pty_command`): every variable of `NON_INTERACTIVE_ENV` is the operator's where there is one and the default otherwise, and `npm install lodash` is launched as `npm install lodash --yes`. With `an_interactive_session_gets_no_non_interactive_defaults` (the same real launch with the flag off invents nothing), `the_operator_s_own_value_is_never_overridden`, `an_interactive_launch_adds_nothing_at_all` and `only_prompt_suppressing_flags_are_appended_to_the_agents_command` (`git clean` never gets `-f`), each asserted against the catalogue still offering the flag (Agent Notification Channel M12)
+- [x] Integration: Full pipeline from timeout to `ah agent monitor` / `[AH-ANTI-HALT]` feedback — `cargo test -p acp-client-runs-scenario --test stuck_command_scenarios` runs each of the ten M33 scenarios' own `stuck-binaries` program through a real `ah agent record --headless --passthrough` session with the real shim and the session's live monitor, reading the conclusion off the session's real notification queue; `cargo test -p agent-matrix-stuck-commands` runs the same programs as tool calls of stand-in harnesses replicating Claude Code's Bash tool and Codex's unified exec and asserts the `[AH-ANTI-HALT]` block the model would have been shown. With `cargo test -p ah-cli --test live_anti_halting_record` (the `ah agent monitor` streams: the backoff reminders, and M12's loop line and its retraction) (Agent Notification Channel M12)
 
 ---
 
 ## Milestone 33: Stuck Command Scenarios
 
-**Status**: Not Started
+**Status**: Completed on macOS (`m4`); the Linux run is Agent Notification Channel M13's. The scenarios, the stuck binaries and the structural validation were built earlier; Agent Notification Channel M12 made them **run**: each scenario's own program is driven through a real `ah agent record --headless --passthrough` session with the real command-trace shim, the session's live `AntiHaltingMonitor` and the real class-1 producer, and the assertions are about what the monitor concluded and persisted rather than about what the YAML says it should (`tests/anti-halting-recorded-harness`, shared with the agent-matrix suite). Six of the eight classifications are asserted on this host, measured: `Interactive` at 0.90 (×3), `DeadlockOrContention` at 0.90, `BusyLoop` at 0.99 and `Network` at 0.90 (from the libproc socket evidence L3 collects). `FileIO` and `ResourceWait` are **gated with the reason recorded in the catalogue** (`StuckScenario::classification_gate`): a FIFO read and a condition-variable wait are not distinguishable from an interactive read in macOS's Mach thread state — measured `Interactive` at 0.70, and not even stably so (`stuck_resource` was `DeadlockOrContention` at 0.60 in one run) — so there is not even a wrong answer worth pinning. It is a gate, not a skip: those two scenarios still run end to end, their conclusion and evidence bundle are still asserted, and only the category is logged rather than required. M13 runs the same suites on Linux, whose procfs and futex evidence separates them
 
 **Target Location**: `tests/scenarios/stuck-commands/`
 
@@ -2196,18 +2249,18 @@ These tests verify the complete anti-halting flow using the existing E2E test in
 
 ### Deliverables
 
-- [ ] `interactive_stdin.yaml` — Process waiting for stdin
-- [ ] `interactive_password.yaml` — Password prompt
-- [ ] `interactive_npm_init.yaml` — npm init without -y
-- [ ] `deadlock_mutex.yaml` — Deadlocked threads
-- [ ] `network_timeout.yaml` — Non-routable IP
-- [ ] `network_dns.yaml` — DNS hang
-- [ ] `busyloop.yaml` — Infinite loop
-- [ ] `file_io_hang.yaml` — FIFO with no writer
-- [ ] `resource_exhaustion.yaml` — Limit hit
-- [ ] `output_flood.yaml` — find / equivalent
-- [ ] `agent_loop.yaml` — Repeated failing command
-- [ ] Test binaries in `tests/stuck-binaries/`
+- [x] `interactive_stdin.yaml` — Process waiting for stdin
+- [x] `interactive_password.yaml` — Password prompt
+- [x] `interactive_npm_init.yaml` — npm init without -y
+- [x] `deadlock_mutex.yaml` — Deadlocked threads
+- [x] `network_timeout.yaml` — Non-routable IP
+- [ ] `network_dns.yaml` — DNS hang — not written: a DNS hang needs a resolver that never answers, which a test cannot arrange without either a network namespace (Linux) or changing the host's resolver configuration. `network_timeout.yaml` (a connect to a non-routable address) covers the `Network` category, and the DNS case is left to M13's Linux run, which has namespaces
+- [x] `busyloop.yaml` — Infinite loop
+- [x] `file_io_hang.yaml` — FIFO with no writer
+- [x] `resource_exhaustion.yaml` — Limit hit
+- [x] `output_flood.yaml` — find / equivalent
+- [x] `agent_loop.yaml` — Repeated failing command
+- [x] Test binaries in `tests/stuck-binaries/` (built with the rest by `just build-rust-test-binaries`, so a missing fixture fails the suites rather than making them skip)
 
 ### Key Source Files
 
@@ -2218,13 +2271,13 @@ These tests verify the complete anti-halting flow using the existing E2E test in
 
 ### Verification
 
-- [ ] All scenarios parse correctly
-- [ ] `cargo build -p stuck-binaries` — Binaries compile
-- [ ] Each scenario produces expected classification
-- [ ] Each scenario produces expected SSE events
-- [ ] Each scenario's feedback matches expected content
-- [ ] Agent actually receives `[AH-ANTI-HALT]` messages in terminal output
-- [ ] Agent's LLM request includes the feedback context
+- [x] All scenarios parse correctly — `test_all_stuck_command_scenarios_valid`, and `every_scenario_file_has_a_live_runner` pins the scenario directory against the live runner's catalogue in both directions, and each entry's expected classification against the scenario file itself
+- [x] `cargo build -p stuck-binaries` — Binaries compile (and are pre-built by `just build-rust-test-binaries`)
+- [x] Each scenario produces expected classification — live, through the real recorder, shim and monitor: `cargo test -p acp-client-runs-scenario --test stuck_command_scenarios`. Six of the eight classifications are asserted on this host — `Interactive` (×3, at 0.90), `DeadlockOrContention` (0.90), `BusyLoop` (0.99) and `Network` (0.90, from the libproc socket evidence L3 collects); `FileIO` and `ResourceWait` are gated with the reason recorded in the catalogue (`StuckScenario::classification_gate`) on macOS, and M13 asserts those two on Linux. `agent_loop` is the loop detector's (one `loop.detected`, no stall) and `output_flood` the output guard's (no conclusion: a command producing output is progressing and its deadline is extended)
+- [x] Each scenario produces expected SSE events — the conclusion reaches the session's real notification queue as one `stall.concluded`, `trust: substrate`, pointing at the persisted bundle, retracted when the command ends
+- [x] Each scenario's feedback matches expected content — the bundle's process tree describes that scenario's own program, and the `[AH-ANTI-HALT]` block the agent is shown carries its classification line
+- [x] Agent actually receives `[AH-ANTI-HALT]` messages in terminal output — `cargo test -p agent-matrix-stuck-commands`: the real `auto_background` takeover returns the block in the tool result of a stand-in harness replicating Claude Code's Bash tool and Codex's unified exec, with exit 130 and the `ah agent pty-snapshot|send-keys|kill` commands
+- [ ] Agent's LLM request includes the feedback context — M34/M35's, with a real agent and a scripted LLM proxy: the tool result carrying the block is asserted here, and that the agent then puts it in its next request is the third-party matrix's claim, not this one's
 
 ---
 

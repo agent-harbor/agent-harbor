@@ -322,6 +322,18 @@ prompt), `--no-monitoring` (it is exactly what leaves the task-manager socket
 unallocated, so nothing would register a prompt subscriber), and an agent with
 no ACP flavour.
 
+### Remote LLM proxy
+
+With `[llm-proxy] url` configured, a direct launcher runs its agent through the
+remote LLM proxy exactly as `ah agent start` does
+([server.md § Remote LLM proxy](server.md), [Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md)),
+also with `--no-monitoring`. Because the launcher records the session, it
+opens the proxy's capture session before the recorder starts: the recording's
+`session_metadata.llm_proxy` names the proxy URL and that capture session
+(never the device token), and the launched agent's requests are logged under
+it on the proxy. A launch the proxy cannot serve fails before anything is
+recorded or started.
+
 ## 20a) Provisional Implemented Command Inventory
 
 The following top-level command groups are implemented but remain provisional in this CLI spec until reviewed and accepted or replaced by a user-facing alternative:

@@ -136,8 +136,24 @@ fn ah_bin() -> PathBuf {
 
 /// One launch's worth of scaffolding: a private `AH_HOME`, a working copy, and
 /// the files the agent writes its own observations into.
+///
+/// Two roots. `root` holds what only the launcher uses — `AH_HOME` (with the
+/// managed agent home inside it) and the socket directory — and stays in a
+/// temporary directory, where the socket paths are short.
+/// The agent side holds what the stand-in agent itself runs and writes: the
+/// script, the working copy and every observation file. For a sandboxed launch
+/// it is outside `/tmp` ([`Launch::for_sandbox`]), because the sandbox gives the
+/// agent a private `/tmp`: a script there does not exist for the agent, and an
+/// observation written there vanishes with the sandbox. `AH_HOME` stays under
+/// `/tmp` on purpose, so the sandboxed cell also measures that the launch
+/// carries the managed agent home (and the prompt file in it) across that
+/// private `/tmp`.
+///
+/// Dropping it stops the daemon the launch started, so a failed cell does not
+/// leave `ah daemon serve --daemon-child` running.
 struct Launch {
     root: tempfile::TempDir,
+    _agent_side: tempfile::TempDir,
     ah_home: PathBuf,
     work: PathBuf,
     bin: PathBuf,
@@ -167,12 +183,46 @@ struct Launch {
     log: PathBuf,
 }
 
+impl Drop for Launch {
+    fn drop(&mut self) {
+        stop_daemon(&self.ah_home);
+    }
+}
+
 impl Launch {
+    /// A launch whose agent runs outside any sandbox.
     fn new() -> Self {
-        let root = tempfile::tempdir().expect("tempdir");
+        Self::with_roots(
+            tempfile::tempdir().expect("tempdir"),
+            tempfile::tempdir().expect("agent-side tempdir"),
+        )
+    }
+
+    /// A launch whose agent runs in the Linux local sandbox: the agent side
+    /// lives outside the private `/tmp` the sandbox mounts, as the other
+    /// sandbox suites' fixtures do (`CARGO_TARGET_TMPDIR`), and `root` lives
+    /// directly in `/tmp` rather than in `$TMPDIR`: a `$TMPDIR` below `/tmp`
+    /// (a `nix develop` shell's `/tmp/nix-shell.*`) is carried into the
+    /// sandbox whole, which would make the managed agent home visible whether
+    /// or not the launch carries it.
+    #[cfg(target_os = "linux")]
+    fn for_sandbox() -> Self {
+        Self::with_roots(
+            tempfile::Builder::new()
+                .prefix("ah-sfi-")
+                .tempdir_in("/tmp")
+                .expect("tempdir in /tmp"),
+            tempfile::Builder::new()
+                .prefix("ah-sfi-")
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+                .expect("agent-side tempdir outside /tmp"),
+        )
+    }
+
+    fn with_roots(root: tempfile::TempDir, agent_side: tempfile::TempDir) -> Self {
         let ah_home = root.path().join("ah-home");
-        let work = root.path().join("work");
-        let bin = root.path().join("bin");
+        let work = agent_side.path().join("work");
+        let bin = agent_side.path().join("bin");
         let sockets = root.path().join("s");
         for dir in [&ah_home, &work, &bin, &sockets] {
             std::fs::create_dir_all(dir).expect("create fixture directory");
@@ -194,17 +244,18 @@ impl Launch {
         git(&work, &["add", "-A"]);
         git(&work, &["commit", "-qm", "the change under review"]);
         Self {
-            agent_env: root.path().join("agent-environment.txt"),
-            claim: root.path().join("the-launchs-own-agent"),
-            other_agents: root.path().join("later-agents.txt"),
-            wrong_session_stderr: root.path().join("wrong-session.stderr"),
-            wrong_session_status: root.path().join("wrong-session.status"),
-            fork_stdout: root.path().join("fork.stdout"),
-            fork_stderr: root.path().join("fork.stderr"),
-            fork_status: root.path().join("fork.status"),
-            operator_route: root.path().join("operator-route.txt"),
-            log: root.path().join("ah.log"),
+            agent_env: agent_side.path().join("agent-environment.txt"),
+            claim: agent_side.path().join("the-launchs-own-agent"),
+            other_agents: agent_side.path().join("later-agents.txt"),
+            wrong_session_stderr: agent_side.path().join("wrong-session.stderr"),
+            wrong_session_status: agent_side.path().join("wrong-session.status"),
+            fork_stdout: agent_side.path().join("fork.stdout"),
+            fork_stderr: agent_side.path().join("fork.stderr"),
+            fork_status: agent_side.path().join("fork.status"),
+            operator_route: agent_side.path().join("operator-route.txt"),
+            log: agent_side.path().join("ah.log"),
             root,
+            _agent_side: agent_side,
             ah_home,
             work,
             bin,
@@ -722,8 +773,6 @@ async fn test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_thr
     assert!(output.status.success(), "the launch must succeed{launcher}");
 
     assert_the_launch_delivered_a_working_fork_capability(&launch, &launcher);
-
-    stop_daemon(&launch.ah_home);
 }
 
 /// A **sandboxed** launch — the default for `ah claude`, `ah codex` and
@@ -767,7 +816,7 @@ async fn test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_thr
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_a_sandboxed_launch_delivers_its_fork_endpoint_across_the_boundary() {
-    let launch = Launch::new();
+    let launch = Launch::for_sandbox();
     launch.write_fake_agent();
     // No `--no-sandbox`. That one absence is what this cell is for.
     let output = run_bounded(launch.command(true), "the direct launcher (sandboxed)");
@@ -805,8 +854,6 @@ async fn test_a_sandboxed_launch_delivers_its_fork_endpoint_across_the_boundary(
     );
 
     assert_the_launch_delivered_a_working_fork_capability(&launch, &launcher);
-
-    stop_daemon(&launch.ah_home);
 }
 
 /// A launch with no registered session has no fork capability, and says so
@@ -863,6 +910,4 @@ fn test_a_launch_with_no_registered_session_refuses_to_fork_and_says_why() {
          retry, and that advice is only actionable if the output says which situation this \
          is{launcher}"
     );
-
-    stop_daemon(&launch.ah_home);
 }

@@ -2099,6 +2099,7 @@ mod tests {
 
     /// Verifies None returned when no credentials files exist.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_missing() {
         use crate::test_support::EnvVarGuard;
@@ -2132,6 +2133,7 @@ mod tests {
 
     /// Verifies prepare_launch fails with helpful error when no credentials exist.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_fails_without_credentials() {
         use crate::test_support::EnvVarGuard;
@@ -2210,6 +2212,7 @@ mod tests {
     /// pass those prompts through stdin, not argv, so local process observers
     /// cannot read the full prompt via `/proc/<pid>/cmdline` or `ps`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_uses_stdin_file_for_print_mode_prompt() {
         use tempfile::TempDir;
@@ -2520,6 +2523,7 @@ mod tests {
 
     /// Verifies prepare_launch does not inject CLAUDE_CODE_OAUTH_TOKEN from OAuth credentials.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_does_not_inject_oauth_token_env() {
         use crate::test_support::EnvVarGuard;
@@ -2675,6 +2679,7 @@ mod tests {
     /// the hint is no longer needed. This test guards against regressing the
     /// sandbox change by accidentally re-introducing the env var.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_unrestricted_does_not_inject_bubblewrap_env() {
         use crate::test_support::EnvVarGuard;
@@ -2751,6 +2756,7 @@ mod tests {
     /// Verifies that the bubblewrap hint is NOT injected when `unrestricted=false`,
     /// since the dangerous flag is not being added.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_restricted_does_not_set_bubblewrap_env() {
         use crate::test_support::EnvVarGuard;
@@ -2818,7 +2824,7 @@ mod tests {
     /// HOME — doing so let an agent's OAuth refresh rotate the developer's
     /// single-use refresh token and log them out. See fix/managed-home-own-setup-token.
     #[tokio::test]
-    #[serial_test::serial(home_env)]
+    #[serial_test::serial(env)]
     async fn prepare_session_home_never_projects_the_developers_credentials() {
         use crate::test_support::EnvVarGuard;
         let real = tempfile::TempDir::new().unwrap();
@@ -3359,6 +3365,7 @@ mod tests {
     }
 
     /// Verifies status reports unavailable when Claude CLI is not found.
+    #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_get_claude_status_agent_not_found() {
         use crate::test_support::EnvVarGuard;
@@ -3900,6 +3907,7 @@ mod tests {
 
     /// Verifies MCP HTTP server config written to mcp-config.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_http_server() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -3979,6 +3987,7 @@ mod tests {
 
     /// Verifies MCP SSE server config written to mcp-config.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_sse_server() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -4047,6 +4056,7 @@ mod tests {
 
     /// Verifies MCP stdio server config written to mcp-config.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_stdio_server() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -4116,6 +4126,7 @@ mod tests {
 
     /// Verifies MCP server environment variables included in config.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_env_vars() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -4194,6 +4205,7 @@ mod tests {
 
     /// Verifies multiple MCP servers of different types in config.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_multiple_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -4290,6 +4302,7 @@ mod tests {
 
     /// Verifies no MCP config file created when no servers configured.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_without_mcp_servers() {
         use tempfile::TempDir;
 
@@ -4553,6 +4566,7 @@ mod tests {
 
     /// writing through to the real HOME credential file.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(target_os = "macos")]
     async fn test_projected_keychain_credentials_replace_session_symlink_only() {
         use std::os::unix::fs::symlink;

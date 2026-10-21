@@ -2039,6 +2039,7 @@ mod tests {
     /// the on-screen "Run this command?" approval dialog renders. `--print` is also
     /// omitted (interactive TUI), and the mock-endpoint/auth flags are unaffected.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_cursor_interactive_tui_typed_prompt_omits_positional() {
         use crate::test_support::EnvVarGuard;
         use tempfile::TempDir;
@@ -2079,6 +2080,7 @@ mod tests {
     /// non-interactive launch keeps `--print` AND the positional prompt, so the
     /// cursor `--print` marker cell is unaffected.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_cursor_print_marker_keeps_positional_with_typed_flag() {
         use crate::test_support::EnvVarGuard;
         use tempfile::TempDir;
@@ -2761,6 +2763,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cursor_gui_agent_prepare_launch() {
         let agent = CursorGuiAgent::new();
         let home = PathBuf::from("/home/user");

@@ -1,0 +1,60 @@
+#+TITLE: The WA5 migration was renumbered when it landed, so a daemon database migrated by an earlier build no longer opens
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ 428470974 (HBR5 run on the executor host)
+  :area: crates/ah-local-db/migrations (=20261017000100_conversation_dispatch_and_binding_budgets=), crates/ah-local-db/src/connection.rs (=Database::open=, =open_daemon_default=), crates/ah-local-db/src/chat_history.rs (=EncryptedChatHistoryStore::open_default_daemon=)
+  :END:
+
+* Observed
+
+  On the executor host, every =ah chat-history= command built from =agents=
+  fails before it reads anything:
+
+  #+begin_example
+  History database unavailable: Migration error: migration 20261016000200 was
+  previously applied but is missing in the resolved migrations
+  #+end_example
+
+  The host's default daemon database (=$XDG_DATA_HOME/agent-harbor/daemon.sqlite=)
+  records in =ah_schema_migrations= version =20261016000200=, "conversation
+  dispatch and binding budgets", applied on 2026-10-16 22:11 UTC. The same
+  migration landed on =agents= in =da0ba3f45= (2026-10-17) as
+  =20261017000100_conversation_dispatch_and_binding_budgets=. A build made
+  before it landed applied it under the old version, and current builds no
+  longer carry that version. sqlx rejects an applied version that is missing
+  from the resolved set, so the whole database, and everything that opens it
+  (chat history, the daemon, the throttle and cursor state), is unusable for
+  current builds on that host.
+
+  HBR5 worked around it with =AH_DAEMON_DB_PATH= pointing at a fresh database.
+  The original database was not changed.
+
+* Expected
+
+  =docs/Database-Migrations.md= § Rules, rule 1: "Never rename or delete a
+  committed migration file." No ref in this repository's history holds a
+  =20261016000200_*= file (=git log --all -- 'crates/ah-local-db/migrations/20261016000200*'=
+  prints nothing), so the version was applied from a tree that was never
+  pushed, or from a branch since deleted, and the rule and its
+  =migrations-append-only= hook, which see only committed files, did not apply.
+  Not specified beyond that. Proposed: a migration that any build has applied keeps its version. If a version has to
+  change before landing, every database that applied the old version is either
+  repaired automatically (the old version is recorded as an alias of the new
+  one, with matching checksum) or reported with a remedy that names the command
+  to run. Today the error names no remedy, and nothing in the tree knows the
+  old version.
+
+* Suggested direction
+
+  - Record retired migration versions (=20261016000200= → =20261017000100=) and
+    rewrite the =ah_schema_migrations= row on open when the checksum of the
+    retired version matches the renamed file.
+  - Make the migration-mismatch error name the database path and the repair
+    (a backup copy plus the row rewrite), instead of only the sqlx message.
+  - The =migrations-append-only= pre-commit hook already refuses renaming a
+    committed migration file. It cannot see a version that a local build
+    applied before the file was committed or that lived only on another branch,
+    so the repair on open above is the part that would have helped here.

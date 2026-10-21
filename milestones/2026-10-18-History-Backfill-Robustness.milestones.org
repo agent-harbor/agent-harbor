@@ -3,10 +3,10 @@
 * Document
 :PROPERTIES:
 :status: in_progress
-:last_updated: 2026-10-20
+:last_updated: 2026-10-21
 :current_milestone: HBR5
-:executive_summary: HBR1 to HBR4 done: email-named profiles work end to end, push and backfill name every profile they skip, each backfill sweep reports a typed outcome (signed out is never an empty success) and names a stale session to refresh, and provider reads are paced, stop when the account is throttled, resume later without refetching what is captured, report a page-scraped fallback as partial, and read each ChatGPT conversation under the account that listed it. History moves between devices of one vault as an AHH1 bundle sealed to and signed by the vault identity keys (not per-device keys, by operator decision: no device enrollment or shared registry exists yet), imported only after full verification and under the backfill precedence rules. Next: the end-to-end run.
-:next_steps: Execute the end-to-end run HBR5 (the executor host exports the bundle and the workstation imports it, both unlocked into the same vault), which also confirms the ChatGPT 404 diagnosis on the affected profile from the per-context counts the host logs. The type-check errors in chat-history-gemini.test.ts predate HBR2 and remain to be fixed. Device enrollment, a shared device registry and identity-key rotation (needed for per-device source attribution and revoked-source rejection) are recorded in issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org.
+:executive_summary: HBR1 to HBR4 done: email-named profiles work end to end, push and backfill name every profile they skip, each backfill sweep reports a typed outcome (signed out is never an empty success) and names a stale session to refresh, and provider reads are paced, stop when the account is throttled, resume later without refetching what is captured, report a page-scraped fallback as partial, and read each ChatGPT conversation under the account that listed it. History moves between devices of one vault as an AHH1 bundle sealed to and signed by the vault identity keys (not per-device keys, by operator decision: no device enrollment or shared registry exists yet), imported only after full verification and under the backfill precedence rules. HBR5's executor side ran on 2026-10-20/21: 90 provider × profile pairs swept, each with an outcome; 1010 sessions captured and exported as one verified bundle. One large ChatGPT account remains incomplete (481 of 979) because its session endpoint stops issuing tokens after each throttle stop. Its resume, a re-export of the bundle and the workstation import are outstanding.
+:next_steps: Resume the incomplete ChatGPT account (P1) on the HBR5 executor host, nixos-ci-bare-001, with the same history database, then re-export the bundle and re-check the report against it. The operator then imports it on the workstation (=ah chat-history import <bundle> --dry-run=, then without =--dry-run=), which completes HBR5. Fix the defects the run recorded: the unanswered ChatGPT session endpoint reported as signed out (issues/2026-10-20-chatgpt-backfill-reports-an-unanswered-session-endpoint-as-signed-out.org), empty conversations counted as skipped-existing (issues/2026-10-20-backfill-counts-empty-conversations-as-skipped-existing.org) and the renumbered migration that locks out older daemon databases (issues/2026-10-20-renumbered-wa5-migration-locks-out-databases-migrated-before-it-landed.org). The ChatGPT 404 diagnosis is consistent with the run (no read answered 404 under per-context headers) but not directly confirmed on the affected profile. The type-check errors in chat-history-gemini.test.ts predate HBR2 and remain to be fixed. Device enrollment, a shared device registry and identity-key rotation (needed for per-device source attribution and revoked-source rejection) are recorded in issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org.
 :END:
 
 * Introduction
@@ -27,13 +27,16 @@ under Planned Changes in =specs/Encrypted-Chat-History-Database.md=.
 
 * Executor
 
-| Host           | Milestones                   |
-|----------------+------------------------------|
-| gpu-server-002 | HBR1, HBR2, HBR3, HBR4, HBR5 |
+| Host              | Milestones               |
+|-------------------+--------------------------|
+| gpu-server-002    | HBR1, HBR2, HBR3, HBR4   |
+| nixos-ci-bare-001 | HBR5 (the executor side) |
 
 HBR1 to HBR4 are platform-neutral. HBR5 runs the backfill on the executor
 host and imports the result on the operator's workstation, which is the
-operator's step.
+operator's step. HBR5 was planned for gpu-server-002; the manager assigned
+its run to nixos-ci-bare-001. That host holds the run's history database, so
+the resume of the incomplete account runs there too.
 
 * Milestones
 
@@ -384,19 +387,72 @@ Independent review, 2026-10-20, under the same constraints (/home at 144 GB; no 
 
 ** HBR5: End-to-end backfill on a second device
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: HBR1 HBR2 HBR3 HBR4
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] On the executor host, enrolled in the vault, pull the managed browser profiles and run the backfill for every provider and profile to completion, retrying throttled accounts later.
-- [ ] Export the history to the operator's workstation device, and hand over the bundle and the import command.
-- [ ] Report a provider × profile table: listed, captured, partial, not authenticated, stale, throttled and errors, each with its reason.
+- [ ] On the executor host, enrolled in the vault, pull the managed browser profiles and run the backfill for every provider and profile to completion, retrying throttled accounts later. Done 2026-10-20/21 for 89 of the 90 provider × profile pairs. One pair stays incomplete (P1 ChatGPT: 481 of 979 captured). Its session endpoint stopped issuing a token after each throttle stop, for hours at a time (see Implementation Details and issues/2026-10-20-chatgpt-backfill-reports-an-unanswered-session-endpoint-as-signed-out.org).
+- [ ] Export the history to the operator's workstation device, and hand over the bundle and the import command. A bundle of the 1010 sessions captured so far is written and verified on the executor (dry run). It is re-exported once P1 ChatGPT is resumed. The import on the workstation is the operator's step and is still outstanding.
+- [x] Report a provider × profile table: listed, captured, partial, not authenticated, stale, throttled and errors, each with its reason.
 
 *** Verification
 
 - test_name: e2e_backfill_report_complete
   description: Every provider and profile pair has an outcome in the report. Every not-ok outcome names its reason, and the captured counts match the exported bundle's session count.
-  status: pending
+  status: pending (checked on the executor 2026-10-21 against the first bundle: every pair has an outcome and the counts match; re-checked after the P1 ChatGPT resume and re-export, and on the workstation import)
+  vacuity_guard: Captured counts are the store's rows per provider and profile after the last sweep. They sum to 1010, which equals the bundle's =sessionCount= (=ah chat-history export --json=) and the =sessionCount= of =ah chat-history import --dry-run= on the same file (1010 unchanged; the signature and every entry verified). The reports' =syncedCount= values sum to 1030: 20 conversations of P1 ChatGPT were first stored page-scraped and later replaced by their captures (=withSourceCount= is 1010, so no scraped row is left).
+
+*** Implementation Details
+
+Run on the executor host =nixos-ci-bare-001= 2026-10-20 10:38 to 2026-10-21 00:00 UTC, from 428470974. The manager assigned the run there rather than to gpu-server-002, where the Executor table first placed HBR5. Profiles are labelled P1–P23 here. The mapping to managed profile names is in the run report to the manager, not in this repository.
+
+- *Binaries.* =ah= 0.6.14-dev, a debug build from this tree. The installed 0.6.12-dev lacks HBR2–HBR4. The Electron automation host is =electron-app/dist-electron/index.js= (=yarn workspace agent-harbor-gui run build:dev=), found from the working directory (=find_electron_for_automation=), with =AH_ELECTRON_PATH= set to the dev shell's Electron and weston on =PATH= for the headless display. No step needed the snapshot daemon.
+- *Store.* The host's default daemon database does not open with current builds. It records migration =20261016000200=, which landed renumbered as =20261017000100= (issues/2026-10-20-renumbered-wa5-migration-locks-out-databases-migrated-before-it-landed.org). The run therefore used a fresh database (=AH_DAEMON_DB_PATH=). The original was not changed.
+- *Vault.* =ah credentials pull --server hms= succeeded: 43 objects unchanged, 10 profiles added to the registry. 23 managed profiles; the vault holds no email-named profile object, so the email-named clones the plan expected are not on this host. =credentials device list= reports no enrolled devices, so the bundle carries the label =operator-workstation= and an empty source device.
+- *Dedup.* The profile metadata shows P1 and P23 signed in to the same Claude and Grok account, so P23 was not swept for those two providers (its ChatGPT and Gemini were swept). P2 and P3 are different accounts on every provider. Two more duplicates showed up only at run time: P14's Gemini account is P13's (same signed-in email, all 33 conversations already captured), and P5's Grok lists the same 5 conversations as P3's although the signed-in emails differ. The provider-wide skip set kept each such conversation once, under the profile swept first.
+- *Staleness.* Every =not-authenticated= sweep was assessed =current=: no newer copy in the vault, and no source browser recorded ("the profile was not filled by import-cookies"). No verdict named a refresh, so neither =credentials pull= nor =import-cookies= was run again.
+- *404 diagnosis.* The three signed-in ChatGPT accounts (P1, P2, P3) each listed one context, labelled =cookie account= (an =_account= cookie was set), and =accounts/check= added no other: 979, 37 and 331 conversations. Across 25, 1 and 23 sweeps, no detail read answered 404. The only failed reads were 3 × HTTP 429. This is consistent with the diagnosis: reads now carry the listing context's =ChatGPT-Account-Id=, and none fails. It is not a direct confirmation. The run did not identify which of these profiles was the affected one, and the pre-HBR3 path was not re-run against it.
+- *Throttling.* P1 ChatGPT stopped on 429 twice (=retryNotBefore= 58 s and 57 s ahead) and P3 ChatGPT once. Each was retried after its window. After every throttle stop the account's =/api/auth/session= gave no token for between 20 minutes and several hours. The sweeps then ended =error= ("no session token") or =not-authenticated=, with no retry window, and fell back to listing 20–25 conversations from the page. The accounts were retried every 30–45 minutes until 2026-10-21 00:00 UTC: P1 25 sweeps, P3 23. P3 finished complete (331/331) across the windows in which the endpoint answered. P1 reached 481/979. One of its sweeps ended =partial= with =skippedExistingCount= 759, although none of those had been captured.
+- *Transient errors.* 11 Claude sweeps ended =error= on the first attempt: 10 with =browserType.connectOverCDP: Timeout 30000ms= (the CDP socket connected, the handshake did not finish) and one with "Unable to attach Playwright" after the 900 s timeout. All 11 ran while a ChatGPT sweep ran in parallel. They were retried one at a time. P1 Claude then captured 17. P5 and P22 timed out twice more, with nothing else running, before they reached =not-authenticated=.
+- *Empty conversations.* Claude sweeps that listed conversations without turns report them as =skippedExistingCount= on a fresh store, and read them again on every chunk (issues/2026-10-20-backfill-counts-empty-conversations-as-skipped-existing.org). The cells "ok 1/0" below are such single empty conversations.
+- *Profiles changed by the run.* Automation sessions write provider-set cookies back into the managed profile. P1's newest ChatGPT session cookie moved to 2026-10-20T20:43Z during the retries. Nothing was pushed to the vault from this host.
+
+Outcome matrix: last outcome, then listed/captured. "not-auth" is =not-authenticated= with staleness =current=. "dedup" pairs were not swept.
+
+| Profile | ChatGPT | Claude | Gemini | Grok |
+|---------+---------+--------+--------+------|
+| P1 | not-auth at end; 979/481, 498 not captured (session endpoint gave no token after throttle stops); throttled ×2, 2 reads 429; 20 page-scraped, later replaced | ok 17/17 (1st try: Playwright attach error) | not-auth | ok 60/60 |
+| P2 | ok 37/37 | ok 11/8 (3 empty) | ok 33/33 | not-auth |
+| P3 | not-auth at end; 331/331 complete; throttled ×1, 1 read 429 | ok 2/2 | not-auth | ok 5/5 |
+| P4 | not-auth | ok 3/2 (1 empty) | not-auth | not-auth |
+| P5 | not-auth | not-auth (3 CDP timeouts first) | not-auth | ok 5/0 (P3's conversations) |
+| P6 | not-auth | ok 1/1 | not-auth | not-auth |
+| P7 | not-auth | not-auth (1 CDP timeout first) | not-auth | not-auth |
+| P8 | not-auth | ok 1/0 (empty) | not-auth | not-auth |
+| P9 | not-auth | not-auth (1 CDP timeout first) | not-auth | not-auth |
+| P10 | not-auth | not-auth (1 CDP timeout first) | not-auth | not-auth |
+| P11 | not-auth | not-auth (1 CDP timeout first) | not-auth | not-auth |
+| P12 | not-auth | not-auth (1 CDP timeout first) | not-auth | not-auth |
+| P13 | not-auth | ok 1/0 (empty) | ok 33/33 | not-auth |
+| P14 | not-auth | ok 1/0 (empty) | ok 33/0 (P13's account) | not-auth |
+| P15 | not-auth | not-auth | not-auth | not-auth |
+| P16 | not-auth | ok 1/0 (empty) | not-auth | not-auth |
+| P17 | not-auth | not-auth (1 CDP timeout first) | not-auth | not-auth |
+| P18 | not-auth | not-auth (1 CDP timeout first) | not-auth | not-auth |
+| P19 | not-auth | ok 1/0 (empty) | not-auth | not-auth |
+| P20 | not-auth | ok 1/0 (empty) | not-auth | not-auth |
+| P21 | not-auth | not-auth (1 CDP timeout first) | not-auth | not-auth |
+| P22 | not-auth | not-auth (3 CDP timeouts first) | not-auth | not-auth |
+| P23 | not-auth | dedup (P1) | not-auth | dedup (P1) |
+
+Captured per provider: ChatGPT 849, Claude 30, Gemini 66, Grok 65; 1010 in all, equal to the bundle. No sweep ended =no-cookies=: the cookie pre-check matched a provider domain in every profile.
+
+*** Outstanding Tasks
+
+- P1 ChatGPT: 498 conversations are not captured. A later run on nixos-ci-bare-001 resumes and skips the 481 already captured: =ah chat-history backfill --service chatgpt --browser-profile <P1>=, with the same =AH_DAEMON_DB_PATH=.
+- Re-export the bundle after that resume, and re-check the verification above against it: every pair has an outcome, and the captured counts sum to the new bundle's =sessionCount=.
+- The workstation import, which is the operator's step: =ah chat-history import <bundle> --dry-run=, then =ah chat-history import <bundle>=, on a device unlocked into the same vault.
+- The 404 diagnosis is consistent with the run but not directly confirmed (see above).

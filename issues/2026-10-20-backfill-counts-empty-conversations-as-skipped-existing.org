@@ -1,0 +1,43 @@
+#+TITLE: Backfill counts conversations that have no turns as =skippedExistingCount=, and reads them again on every chunk and every run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ 428470974 (HBR5 run on the executor host, real accounts)
+  :area: crates/ah-cli/src/chat_history_cmd.rs (the =skipped_count= computation and the =turns.is_empty()= skip in the chunk loop), crates/ah-local-db/src/chat_history.rs (=captured_conversation_ids=), electron-app/src/main/browser-automation/chat-history/backfill.ts (=finishThread=)
+  :END:
+
+* Observed
+
+  On a fresh history database, Claude sweeps reported for example
+  =discoveredCount= 11, =syncedCount= 8 and =skippedExistingCount= 3, and on
+  seven accounts =discoveredCount= 1, =syncedCount= 0 and
+  =skippedExistingCount= 1. Nothing had been captured before, so nothing could
+  have been skipped as existing. The same sweeps logged a second chunk that read
+  the same conversations again (=claude conversations: 3/3= after =11/11=).
+
+  =skipped_count= is computed as =discovered - extracted - failed - deferred=,
+  so a listed conversation that was read and produced no stored session (no
+  turns: an empty conversation, or one whose detail had nothing the parser
+  keeps) is reported as "skipped, already captured". Because it is never stored,
+  it is not in =captured_conversation_ids=. Every following chunk of the sweep,
+  and every later run, therefore requests it again.
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md= §6.5 ("Wire contract"): "one
+  sweep reads each conversation at most once", and §6.6 ("Resuming"): a later
+  run continues "without reading again what it already captured". The spec does
+  not say how a conversation with no turns is counted. Proposed: the report counts such conversations separately (for example =emptyCount=),
+  and =skippedExistingCount= counts only ids that were in the skip set. A
+  conversation read with no turns is remembered, so that later chunks and later
+  runs do not read it again until the provider reports it changed.
+
+* Suggested direction
+
+  - Count the conversations skipped through the skip set on the host, and
+    return the empty reads as their own list.
+  - Record empty reads in the store (or in the sweep state) so the next skip set
+    includes them, keyed by the provider's =updated_at= so a conversation that
+    later gains turns is read again.

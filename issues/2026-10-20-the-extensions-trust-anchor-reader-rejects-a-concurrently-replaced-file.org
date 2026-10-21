@@ -102,3 +102,46 @@
   flaky test in step 10 skipping the library-unit shard in step 21 -- is closed separately by
   the =!cancelled()= change to =ci.yml=. What remains is one required-gate test that fails
   under load on one runner class, which wants its owner and a reproduction there.
+
+* Update 2026-10-20 (later): candidate 1 is ruled out, and the guard now reports its numbers
+
+  *Candidate 1 is dead, by reading the pinned source rather than by argument.*
+  =tempfile 3.27.0= (=Cargo.lock=) implements =NamedTempFile::persist= as
+  =imp::persist(old, new, overwrite = true)=, and =src/file/imp/unix.rs:94= is:
+
+  #+begin_example
+  pub fn persist(old_path: &Path, new_path: &Path, overwrite: bool) -> io::Result<()> {
+      if overwrite {
+          rename(old_path, new_path)?;
+  #+end_example
+
+  A plain =rename=, with no =link=+=unlink= anywhere on the overwrite path -- that fallback
+  exists only in the =persist_noclobber= branch, which this code does not call. So the
+  writer cannot be what raises the link count, and the earlier "two candidates, neither
+  confirmed" is now one candidate.
+
+  *The guard now says what it measured.* =check_metadata= rejected with only
+  "hard-linked payload file is forbidden", which cannot distinguish a real alias from a
+  transient count -- the single most useful fact was the one not printed. On unix it now
+  reports =st_nlink=, =st_dev= and =st_ino= of the handle it rejected. The verdict is
+  unchanged (=nlink() == 1= still), 54 lib tests still pass including
+  =publisher_lock_refuses_hard_links_and_directory_without_changing_contents=, and Windows
+  keeps its old message because =dev=/=ino= are not its identity pair.
+
+  This is the same move that closed the sandbox failures in the same session: the
+  =Sandbox isolation= job was unreadable for three runs until its artifact was collected,
+  and once it was, ten failures turned out to be one defect in an afternoon. A guard that
+  fires in CI on a runner class I cannot reproduce on should carry its own evidence.
+
+  *What the next occurrence will settle, without a reproduction:*
+
+  - =st_nlink=2= with =st_dev= equal to the market root's: a second name really exists, and
+    the writer is not the only one -- look for whoever creates it.
+  - =st_nlink=2= with a =st_dev= that is not the root's: the reader opened an inode on a
+    different filesystem than the one it thinks it is reading, which is a layering effect
+    (an overlay upper/lower pair, or a bind) and not an aliasing bug at all.
+  - =st_nlink= above 2, or varying between failures: the filesystem is reporting a count
+    that is not a link count, and the guard needs a different question.
+
+  Still not this campaign's crate to own, and still assigned. What changed is that the
+  owner no longer needs to reproduce it to learn the mechanism.

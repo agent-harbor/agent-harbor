@@ -514,6 +514,7 @@ ah-fs-snapshots = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 
 # Stuck binaries for anti-halting E2E tests (M33)
+anti-halting-recorded-harness = { workspace = true }
 stuck-binaries = { workspace = true }
 
 [dev-dependencies]

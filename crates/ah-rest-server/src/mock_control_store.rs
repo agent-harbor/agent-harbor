@@ -44,6 +44,11 @@ pub struct MockControlSessionStore {
     /// are what keep parallel Playwright fixtures isolated (see
     /// `list_sessions_for_tenant`); only `status` is read back from SQL.
     durable: Arc<DurableSessionStatusMirror>,
+    /// The Git launch inspection (`crate::session_git`) of a session that has
+    /// no row in that database: a fixture added to `MockControlState` directly
+    /// exists only in memory, so its inspection is kept there too. A session
+    /// with a row keeps its inspection in the row, as on a real server.
+    memory_inspections: Arc<ah_local_db::session_git_state::MemoryStore>,
 }
 
 impl MockControlSessionStore {
@@ -65,6 +70,7 @@ impl MockControlSessionStore {
             mock_state,
             deployment_mode,
             durable: Arc::new(DurableSessionStatusMirror::new(db, "mock control store")),
+            memory_inspections: Arc::default(),
         }
     }
 
@@ -131,7 +137,10 @@ impl MockControlSessionStore {
 #[async_trait::async_trait]
 impl ah_local_db::session_git_state::Store for MockControlSessionStore {
     async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
-        self.durable.inspection_load(id).await
+        match self.durable.inspection_load(id).await? {
+            Some(value) => Ok(Some(value)),
+            None => self.memory_inspections.inspection_load(id).await,
+        }
     }
     async fn inspection_cas(
         &self,
@@ -139,7 +148,22 @@ impl ah_local_db::session_git_state::Store for MockControlSessionStore {
         expected: Option<&str>,
         value: &str,
     ) -> anyhow::Result<bool> {
-        self.durable.inspection_cas(id, expected, value).await
+        if self.memory_inspections.inspection_load(id).await?.is_some() {
+            return self.memory_inspections.inspection_cas(id, expected, value).await;
+        }
+        if self.durable.inspection_cas(id, expected, value).await? {
+            return Ok(true);
+        }
+        // Refused by the database: either the row's inspection is not
+        // `expected` (a lost race, which stands), or there is no row because
+        // the session exists only in `MockControlState`.
+        if expected.is_none()
+            && self.durable.inspection_load(id).await?.is_none()
+            && self.mock_state.get_tenant_key_for_session(id).is_some()
+        {
+            return self.memory_inspections.inspection_cas(id, None, value).await;
+        }
+        Ok(false)
     }
 }
 

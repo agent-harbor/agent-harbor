@@ -39,6 +39,15 @@ agent-client-protocol-schema = { workspace = true }
 # Anti-halting infrastructure
 ah-command-trace-server = { workspace = true }
 
+# Agent Notification Channel M12: the live half of the stuck-command
+# scenarios — a real `ah agent record` session with the real shim, relay and
+# monitor, and the stand-in harnesses that replicate each surveyed agent's
+# tool-call contract. Shared with
+# `tests/e2e-tests/acp-client-runs-scenario/tests/stuck_command_scenarios.rs`
+# so the two suites cannot disagree about what running a scenario means.
+ah-notification-routing = { workspace = true }
+anti-halting-recorded-harness = { workspace = true }
+
 # Scenario format support
 ah-scenario-format = { workspace = true }
 

@@ -2452,7 +2452,18 @@ mod tests {
             std::fs::create_dir(base.path().join(dir)).expect("mkdir");
         }
         std::fs::write(base.path().join("notes.txt"), "not a profile").expect("write file");
-        #[cfg(unix)]
+        // Linux, not `unix`: APFS and HFS+ refuse a filename that is not
+        // valid UTF-8 and answer EILSEQ ("Illegal byte sequence", errno 92 on
+        // Darwin), so this case cannot be CONSTRUCTED on macOS -- the test
+        // failed in `mkdir`, before reaching anything it is about. ext4 and
+        // the other Linux filesystems take arbitrary bytes in a name.
+        //
+        // What this costs is stated rather than left to be found: the
+        // "not valid UTF-8" arm of `scan_profiles_dir` is therefore unproven
+        // on macOS. It is reachable there -- `read_dir` can still yield a
+        // non-UTF-8 name from a filesystem that permits one, such as a mounted
+        // ext4 image -- but no test here can create one to prove it.
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::ffi::OsStrExt;
             let raw = std::ffi::OsStr::from_bytes(b"latin1-\xe9");
@@ -2464,7 +2475,7 @@ mod tests {
         assert_eq!(swept, ["default", "alice@example.test", "work"]);
 
         let mut expected = vec!["-dash", "Bad Name"];
-        if cfg!(unix) {
+        if cfg!(target_os = "linux") {
             expected.push("latin1-\u{fffd}");
         }
         let skipped: Vec<&str> = resolved.skipped.iter().map(|s| s.profile_name.as_str()).collect();

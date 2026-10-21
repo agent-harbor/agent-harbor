@@ -1573,6 +1573,7 @@ mod tests {
     /// redirect was genuinely injected at the spawn seam.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn spawn_injects_shim_and_redirect_env() {
         use ah_running_agent::RunningAgent;
 

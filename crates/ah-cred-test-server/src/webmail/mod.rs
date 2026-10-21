@@ -9,19 +9,35 @@
 //!
 //! # What it models
 //!
-//! * **Settings UI** (server-rendered, no JavaScript): the Forwarding and
-//!   POP/IMAP tab at `/gmail/settings/fwdandpop` (add a forwarding address
-//!   through "Next" and "Proceed", "Re-send email", the "Disable forwarding"
-//!   / "Forward a copy" radio group and "Save Changes"), and the Filters tab at
-//!   `/gmail/settings/filters` ("Create a new filter", the From criterion, and
-//!   the "Forward it to" action, which lists confirmed addresses only). The
-//!   labels are the ones the playbook's `GmailUiLocators` address.
+//! * **Settings UI** (server-rendered, no JavaScript), with the page
+//!   structure and visible labels of Gmail's settings
+//!   (`specs/Email-Login-Link-Forwarding.md` § 4, "Reading the settings
+//!   pages"): `<label>` elements, `<input type="submit" value="…">`
+//!   controls, a `Forwarding` region whose rows hold "Add a forwarding
+//!   address", each pending address next to "Re-send email", and the
+//!   "Disable forwarding" / "Forward a copy of incoming mail to" radio group
+//!   with the combobox of confirmed addresses; the add dialog, whose "Next"
+//!   opens the confirmation (Proceed, then the "OK" notice) as a popup window
+//!   (a form with a `target`, which the hermetic `FormBrowser` follows in
+//!   place); and a `Filters` region whose rows read "Matches: from:(…)" /
+//!   "Do this: Forward to …", with "Create a new filter", the From criterion
+//!   and the "Forward it to" action, which lists confirmed addresses only.
+//!   It renders **no** `data-*` state attribute, so no reader can depend on
+//!   markup only the mock has; the playbook's `GmailUiLocators` read it by
+//!   role, accessible name and text, as they read Gmail.
+//! * **Sign-in**: a signed-out session ([`WebmailHandle::sign_out`], as a
+//!   throw-away browser profile starts) is redirected from every settings page
+//!   to a "Sign in" page under `/v3/signin/identifier`.
 //! * **Step-up**: a scripted trigger ([`StepUpTrigger`]) answers the chosen
 //!   action with a redirect to a "Verify it's you" page under
 //!   `/v3/signin/challenge/pwd` and does **not** apply it, like Google. The
-//!   challenge clears when the human completes it (the page's form, or
-//!   [`WebmailHandle::complete_step_up`] standing in for the operator); the
-//!   page then redirects to its `continue` URL.
+//!   challenge (and the sign-in) clears when the human completes it (the
+//!   page's form, or [`WebmailHandle::complete_step_up`] /
+//!   [`WebmailHandle::complete_sign_in`] standing in for the operator); the
+//!   page then redirects to its `continue` URL. Both pages reload themselves
+//!   every second (`<meta http-equiv="refresh">`), so a real browser window
+//!   moves on once the stand-in completes it over HTTP, as it would once the
+//!   person completed it in the window.
 //! * **Forwarding confirmation**: registering an address "mails" Gmail's
 //!   confirmation (sender `forwarding-noreply@google.com`, a link to
 //!   `/mail-settings/vf/<token>` whose page has one Confirm form) into the
@@ -39,6 +55,17 @@
 //!   and its `sub`, `aud` and scopes.
 //!
 //! Every account, address and key is invented; nothing leaves loopback.
+//!
+//! The part B providers have their own mocks in the submodules, built from
+//! the same page helpers: [`outlook`] (Outlook on the web, Microsoft Graph
+//! and the device-code sign-in) and [`yahoo`] (Yahoo Mail's settings and
+//! filter editor); the part C providers too: [`fastmail`] (Fastmail's Filters
+//! & Rules) and [`proton`] (Proton Mail's Forward and auto-reply settings).
+
+pub mod fastmail;
+pub mod outlook;
+pub mod proton;
+pub mod yahoo;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -56,10 +83,10 @@ use tokio::sync::mpsc;
 
 /// The fixture service-account private key (PKCS #8), invented for tests.
 pub const SERVICE_ACCOUNT_TEST_PRIVATE_KEY_PEM: &str =
-    include_str!("../fixtures/webmail-service-account-test-key.pem");
+    include_str!("../../fixtures/webmail-service-account-test-key.pem");
 /// Its public key, which the mock token endpoint verifies assertions with.
 pub const SERVICE_ACCOUNT_TEST_PUBLIC_KEY_PEM: &str =
-    include_str!("../fixtures/webmail-service-account-test-key.pub.pem");
+    include_str!("../../fixtures/webmail-service-account-test-key.pub.pem");
 /// The sender of Gmail's forwarding confirmation.
 pub const CONFIRMATION_SENDER: &str = "forwarding-noreply@google.com";
 
@@ -106,13 +133,25 @@ pub enum StepUpTrigger {
     OnCreateFilter,
 }
 
+/// A settings tab of the mock, for [`WebmailHandle::inject_row`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    /// Forwarding and POP/IMAP (the `Forwarding` region).
+    Forwarding,
+    /// Filters and Blocked Addresses (the `Filters` region).
+    Filters,
+}
+
 /// Why a message is in the outbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundKind {
-    /// Gmail's forwarding confirmation to a new forwarding address.
+    /// A provider's forwarding confirmation to a new forwarding address.
     ForwardingConfirmation,
     /// A copy of incoming mail forwarded by a filter or forward-all.
     Forwarded,
+    /// A non-delivery report to the mailbox owner (part B: a Microsoft 365
+    /// tenant that blocks external forwarding).
+    Bounce,
 }
 
 /// A message the mock "sends".
@@ -159,6 +198,11 @@ struct Mailbox {
     step_up: StepUpTrigger,
     step_up_cleared: bool,
     step_up_shown: u32,
+    /// Whether the browser session is signed in (true unless a test signs
+    /// it out, as a throw-away browser profile starts).
+    signed_in: bool,
+    sign_in_shown: u32,
+    injected_rows: Vec<(SettingsTab, String)>,
     issued_tokens: Vec<String>,
     next_id: u64,
 }
@@ -175,6 +219,15 @@ impl Mailbox {
 
     fn challenge(&mut self, action: StepUpTrigger) -> bool {
         self.step_up == action && !self.step_up_cleared
+    }
+
+    /// The rows a test injected into `tab`'s region.
+    fn injected(&self, tab: SettingsTab) -> String {
+        self.injected_rows
+            .iter()
+            .filter(|(t, _)| *t == tab)
+            .map(|(_, row)| row.as_str())
+            .collect()
     }
 }
 
@@ -284,6 +337,31 @@ impl WebmailHandle {
         self.shared.lock().step_up_cleared = true;
     }
 
+    /// Sign the browser session out: every settings page then redirects to
+    /// the sign-in page, as Gmail does for a browser profile that is not
+    /// signed in (the throw-away profile of the visible-window backend).
+    pub fn sign_out(&self) {
+        self.shared.lock().signed_in = false;
+    }
+
+    /// Append the raw markup `row` (a `<tr>…</tr>`, or any markup) to the
+    /// table of `tab`'s region: how a test simulates Gmail's pages drifting
+    /// from what the playbook understands (a filter row it cannot parse, an
+    /// address shown in an unexpected place, a duplicated control).
+    pub fn inject_row(&self, tab: SettingsTab, row: &str) {
+        self.shared.lock().injected_rows.push((tab, row.to_string()));
+    }
+
+    /// The operator signs in in the window.
+    pub fn complete_sign_in(&self) {
+        self.shared.lock().signed_in = true;
+    }
+
+    /// How many times the sign-in page was served to a signed-out session.
+    pub fn sign_in_pages_served(&self) -> u32 {
+        self.shared.lock().sign_in_shown
+    }
+
     /// How many times the challenge page was served.
     pub fn step_up_pages_served(&self) -> u32 {
         self.shared.lock().step_up_shown
@@ -386,7 +464,10 @@ pub async fn serve_webmail(
     let shared = Arc::new(Shared {
         config,
         base: base.clone(),
-        mailbox: Mutex::new(Mailbox::default()),
+        mailbox: Mutex::new(Mailbox {
+            signed_in: true,
+            ..Mailbox::default()
+        }),
         outbox: tx,
     });
     let router = router(Arc::clone(&shared));
@@ -407,14 +488,16 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/gmail/settings/fwdandpop", get(fwdandpop))
         .route("/gmail/settings/fwdandpop/add-start", post(add_start))
-        .route("/gmail/settings/fwdandpop/add", post(add_next))
-        .route("/gmail/settings/fwdandpop/proceed", post(add_proceed))
         .route("/gmail/settings/fwdandpop/resend", post(resend))
         .route("/gmail/settings/fwdandpop/save", post(save_forwarding))
+        .route("/mail-settings/fwd/confirm", post(add_confirm_popup))
+        .route("/mail-settings/fwd/proceed", post(add_proceed))
         .route("/gmail/settings/filters", get(filters_page))
         .route("/gmail/settings/filters/new", get(new_filter))
         .route("/gmail/settings/filters/new/actions", post(filter_actions))
         .route("/gmail/settings/filters/create", post(create_filter_ui))
+        .route("/v3/signin/identifier", get(sign_in_page))
+        .route("/v3/signin/identifier/complete", post(complete_sign_in))
         .route("/v3/signin/challenge/pwd", get(challenge))
         .route(
             "/v3/signin/challenge/pwd/complete",
@@ -450,84 +533,153 @@ fn escape(raw: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// A page whose `<h1>` is `title`.
 fn page(title: &str, body: &str) -> Html<String> {
     Html(format!(
-        "<!doctype html><html><head><title>{title}</title></head><body><h1>{title}</h1>{body}</body></html>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head>\
+         <body><h1>{title}</h1>{body}</body></html>"
     ))
+}
+
+/// A page that reloads itself every second, the way a browser window
+/// showing a sign-in or challenge page moves on once the person completes it
+/// (the test stands in for the person over HTTP; module documentation).
+fn refreshing_page(title: &str, body: &str) -> Html<String> {
+    Html(format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"refresh\" content=\"1\"><title>{title}</title></head>\
+         <body><h1>{title}</h1>{body}</body></html>"
+    ))
+}
+
+/// The settings shell: the `Settings` heading and the tab links.
+fn settings_page(body: &str) -> Html<String> {
+    page(
+        "Settings",
+        &format!(
+            "<nav aria-label=\"Settings tabs\">\
+             <a href=\"/gmail/settings/fwdandpop\">Forwarding and POP/IMAP</a> \
+             <a href=\"/gmail/settings/filters\">Filters and Blocked Addresses</a></nav>{body}"
+        ),
+    )
 }
 
 fn see_other(location: &str) -> Response {
     Redirect::to(location).into_response()
 }
 
+/// `continue_to` with every character outside the path alphabet escaped, for
+/// a `continue` query parameter.
+fn continue_param(continue_to: &str) -> String {
+    continue_to
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' => {
+                (b as char).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
 fn step_up_redirect(continue_to: &str) -> Response {
-    see_other(&format!("/v3/signin/challenge/pwd?continue={continue_to}"))
+    see_other(&format!(
+        "/v3/signin/challenge/pwd?continue={}",
+        continue_param(continue_to)
+    ))
 }
 
-async fn fwdandpop(State(state): State<AppState>) -> Html<String> {
+/// The redirect to the sign-in page when the session is signed out.
+fn require_sign_in(state: &Shared, continue_to: &str) -> Option<Response> {
+    if state.lock().signed_in {
+        return None;
+    }
+    Some(see_other(&format!(
+        "/v3/signin/identifier?continue={}",
+        continue_param(continue_to)
+    )))
+}
+
+const FWDANDPOP: &str = "/gmail/settings/fwdandpop";
+const FILTERS: &str = "/gmail/settings/filters";
+
+async fn fwdandpop(State(state): State<AppState>) -> Response {
+    if let Some(redirect) = require_sign_in(&state, FWDANDPOP) {
+        return redirect;
+    }
     let mailbox = state.lock();
-    let mut list = String::new();
-    for address in &mailbox.addresses {
+    let mut rows = String::from(
+        "<tr><td><form method=\"post\" action=\"/gmail/settings/fwdandpop/add-start\">\
+         <input type=\"submit\" value=\"Add a forwarding address\"></form></td></tr>",
+    );
+    // A pending address: Gmail names it next to "Verify" and "Re-send email".
+    for address in mailbox.addresses.iter().filter(|a| !a.verified) {
         let email = escape(&address.email);
-        let status = if address.verified {
-            "accepted"
-        } else {
-            "pending"
-        };
-        list.push_str(&format!(
-            "<li data-forwarding-address=\"{email}\" data-verification=\"{status}\">{email}"
-        ));
-        if !address.verified {
-            list.push_str(&format!(
-                "<form method=\"post\" action=\"/gmail/settings/fwdandpop/resend\">\
-                 <button type=\"submit\" name=\"address\" value=\"{email}\" aria-label=\"Re-send email\">Re-send email</button></form>"
-            ));
-        }
-        list.push_str("</li>");
-    }
-    let forward_all = mailbox.auto_forward.is_some();
-    let mut options = String::new();
-    for address in mailbox.addresses.iter().filter(|a| a.verified) {
-        let selected = if mailbox.auto_forward.as_deref() == Some(address.email.as_str()) {
-            " selected"
-        } else {
-            ""
-        };
-        let email = escape(&address.email);
-        options.push_str(&format!(
-            "<option value=\"{email}\"{selected}>{email}</option>"
+        rows.push_str(&format!(
+            "<tr><td>Verify <b>{email}</b> \
+             <form method=\"post\" action=\"/gmail/settings/fwdandpop/resend\">\
+             <input type=\"hidden\" name=\"address\" value=\"{email}\">\
+             <button type=\"submit\">Re-send email</button></form></td></tr>"
         ));
     }
-    let (off, on) = if forward_all {
-        ("", " checked")
-    } else {
-        (" checked", "")
-    };
-    page(
-        "Forwarding and POP/IMAP",
-        &format!(
-            "<section aria-label=\"Forwarding\">\
-             <form method=\"post\" action=\"/gmail/settings/fwdandpop/add-start\">\
-             <button type=\"submit\" aria-label=\"Add a forwarding address\">Add a forwarding address</button></form>\
-             <ul aria-label=\"Forwarding addresses\">{list}</ul>\
-             <form method=\"post\" action=\"/gmail/settings/fwdandpop/save\">\
-             <input type=\"radio\" name=\"sx_em\" value=\"0\" aria-label=\"Disable forwarding\"{off}>\
-             <input type=\"radio\" name=\"sx_em\" value=\"1\" aria-label=\"Forward a copy of incoming mail to\"{on}>\
-             <select name=\"sx_fwd\" aria-label=\"Forwarding destination\">{options}</select>\
-             <button type=\"submit\" aria-label=\"Save Changes\">Save Changes</button></form>\
-             </section>"
-        ),
-    )
+    // The forwarding options appear once a confirmed address exists; the
+    // combobox offers confirmed addresses only.
+    let confirmed: Vec<&MockForwardingAddress> =
+        mailbox.addresses.iter().filter(|a| a.verified).collect();
+    if !confirmed.is_empty() {
+        let forward_all = mailbox.auto_forward.is_some();
+        let options: String = confirmed
+            .iter()
+            .map(|address| {
+                let selected = if mailbox.auto_forward.as_deref() == Some(address.email.as_str()) {
+                    " selected"
+                } else {
+                    ""
+                };
+                let email = escape(&address.email);
+                format!("<option value=\"{email}\"{selected}>{email}</option>")
+            })
+            .collect();
+        let (off, on) = if forward_all {
+            ("", " checked")
+        } else {
+            (" checked", "")
+        };
+        rows.push_str(&format!(
+            "<tr><td><form method=\"post\" action=\"/gmail/settings/fwdandpop/save\">\
+             <div><input type=\"radio\" id=\"sx_em_0\" name=\"sx_em\" value=\"0\"{off}>\
+             <label for=\"sx_em_0\">Disable forwarding</label></div>\
+             <div><input type=\"radio\" id=\"sx_em_1\" name=\"sx_em\" value=\"1\"{on}>\
+             <label id=\"sx_em_1_label\" for=\"sx_em_1\">Forward a copy of incoming mail to</label> \
+             <select name=\"sx_fwd\" aria-labelledby=\"sx_em_1_label\">{options}</select> \
+             and keep Gmail's copy in the Inbox</div>\
+             <input type=\"submit\" value=\"Save Changes\"></form></td></tr>"
+        ));
+    }
+    rows.push_str(&mailbox.injected(SettingsTab::Forwarding));
+    settings_page(&format!(
+        "<section aria-labelledby=\"fwd-heading\"><h2 id=\"fwd-heading\">Forwarding</h2>\
+         <table>{rows}</table></section>"
+    ))
+    .into_response()
 }
 
-async fn add_start() -> Html<String> {
-    page(
-        "Add a forwarding address",
-        "<form method=\"post\" action=\"/gmail/settings/fwdandpop/add\">\
-         <label>Please enter a new forwarding email address:</label>\
-         <input type=\"email\" name=\"address\" aria-label=\"Forwarding email address\" value=\"\">\
-         <button type=\"submit\" aria-label=\"Next\">Next</button></form>",
+async fn add_start(State(state): State<AppState>) -> Response {
+    if let Some(redirect) = require_sign_in(&state, FWDANDPOP) {
+        return redirect;
+    }
+    // Gmail's modal dialog; its "Next" opens the confirmation in a popup
+    // window on the settings-dialog origin (here a `target` form).
+    settings_page(
+        "<div role=\"dialog\" aria-labelledby=\"add-heading\">\
+         <h2 id=\"add-heading\">Add a forwarding address</h2>\
+         <form method=\"post\" action=\"/mail-settings/fwd/confirm\" target=\"_blank\">\
+         <label for=\"fwd-address\">Please enter a new forwarding email address:</label>\
+         <input type=\"email\" id=\"fwd-address\" name=\"address\" value=\"\">\
+         <input type=\"submit\" value=\"Next\"> <a href=\"/gmail/settings/fwdandpop\">Cancel</a>\
+         </form></div>",
     )
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -536,9 +688,15 @@ struct AddressForm {
     address: String,
 }
 
-async fn add_next(State(state): State<AppState>, Form(form): Form<AddressForm>) -> Response {
+async fn add_confirm_popup(
+    State(state): State<AppState>,
+    Form(form): Form<AddressForm>,
+) -> Response {
+    if let Some(redirect) = require_sign_in(&state, FWDANDPOP) {
+        return redirect;
+    }
     if state.lock().challenge(StepUpTrigger::OnAddForwardingAddress) {
-        return step_up_redirect("/gmail/settings/fwdandpop");
+        return step_up_redirect(FWDANDPOP);
     }
     if !form.address.contains('@') {
         return (StatusCode::BAD_REQUEST, page("Invalid address", "")).into_response();
@@ -548,23 +706,36 @@ async fn add_next(State(state): State<AppState>, Form(form): Form<AddressForm>) 
         "Confirm forwarding address",
         &format!(
             "<p>Forwarding mail to {address}</p>\
-             <form method=\"post\" action=\"/gmail/settings/fwdandpop/proceed\">\
+             <form method=\"post\" action=\"/mail-settings/fwd/proceed\">\
              <input type=\"hidden\" name=\"address\" value=\"{address}\">\
-             <button type=\"submit\" aria-label=\"Proceed\">Proceed</button></form>"
+             <input type=\"submit\" value=\"Proceed\"> <input type=\"button\" value=\"Cancel\">\
+             </form>"
         ),
     )
     .into_response()
 }
 
 async fn add_proceed(State(state): State<AppState>, Form(form): Form<AddressForm>) -> Response {
+    if let Some(redirect) = require_sign_in(&state, FWDANDPOP) {
+        return redirect;
+    }
     if !form.address.contains('@') {
         return (StatusCode::BAD_REQUEST, page("Invalid address", "")).into_response();
     }
     state.register(&form.address);
-    see_other("/gmail/settings/fwdandpop")
+    page(
+        "Confirmation code sent",
+        "<p>A confirmation code has been sent to verify permission.</p>\
+         <form method=\"get\" action=\"/gmail/settings/fwdandpop\">\
+         <input type=\"submit\" value=\"OK\"></form>",
+    )
+    .into_response()
 }
 
 async fn resend(State(state): State<AppState>, Form(form): Form<AddressForm>) -> Response {
+    if let Some(redirect) = require_sign_in(&state, FWDANDPOP) {
+        return redirect;
+    }
     let token = state
         .lock()
         .addresses
@@ -574,7 +745,7 @@ async fn resend(State(state): State<AppState>, Form(form): Form<AddressForm>) ->
     match token {
         Some(token) => {
             state.send_confirmation(&form.address, &token);
-            see_other("/gmail/settings/fwdandpop")
+            see_other(FWDANDPOP)
         }
         None => (StatusCode::BAD_REQUEST, page("Nothing to re-send", "")).into_response(),
     }
@@ -589,6 +760,9 @@ struct SaveForm {
 }
 
 async fn save_forwarding(State(state): State<AppState>, Form(form): Form<SaveForm>) -> Response {
+    if let Some(redirect) = require_sign_in(&state, FWDANDPOP) {
+        return redirect;
+    }
     let mut mailbox = state.lock();
     if form.sx_em == "1" {
         if !mailbox.is_verified(&form.sx_fwd) {
@@ -598,39 +772,54 @@ async fn save_forwarding(State(state): State<AppState>, Form(form): Form<SaveFor
     } else {
         mailbox.auto_forward = None;
     }
-    see_other("/gmail/settings/fwdandpop")
+    see_other(FWDANDPOP)
 }
 
-async fn filters_page(State(state): State<AppState>) -> Html<String> {
+async fn filters_page(State(state): State<AppState>) -> Response {
+    if let Some(redirect) = require_sign_in(&state, FILTERS) {
+        return redirect;
+    }
     let mailbox = state.lock();
-    let mut list = String::new();
+    let mut rows = String::new();
     for filter in &mailbox.filters {
-        list.push_str(&format!(
-            "<li data-filter-id=\"{}\" data-filter-from=\"{}\" data-filter-forward=\"{}\">Matches: from:{} → Forward to {}</li>",
-            escape(&filter.id),
-            escape(filter.from.as_deref().unwrap_or_default()),
-            escape(&filter.forward),
-            escape(filter.from.as_deref().unwrap_or_default()),
+        // Gmail shows the criteria after "Matches:" (a `from:` term in
+        // parentheses) and the actions after "Do this:".
+        let criteria = match filter.from.as_deref() {
+            Some(from) => format!("from:({})", escape(from)),
+            None => "has:attachment".to_string(),
+        };
+        rows.push_str(&format!(
+            "<tr><td>Matches: <b>{criteria}</b></td> \
+              <td>Do this: Forward to {}</td> \
+             <td><a href=\"/gmail/settings/filters\">edit</a> \
+             <a href=\"/gmail/settings/filters\">delete</a></td></tr>",
             escape(&filter.forward),
         ));
     }
-    page(
-        "Filters and Blocked Addresses",
-        &format!(
-            "<section aria-label=\"Filters\"><ul>{list}</ul>\
-             <a href=\"/gmail/settings/filters/new\" aria-label=\"Create a new filter\">Create a new filter</a></section>"
-        ),
-    )
+    rows.push_str(&mailbox.injected(SettingsTab::Filters));
+    settings_page(&format!(
+        "<section aria-labelledby=\"filters-heading\"><h2 id=\"filters-heading\">Filters</h2>\
+         <p>The following filters are applied to all incoming mail:</p>\
+         <table>{rows}</table>\
+         <a href=\"/gmail/settings/filters/new\">Create a new filter</a></section>"
+    ))
+    .into_response()
 }
 
-async fn new_filter() -> Html<String> {
-    page(
-        "Create a new filter",
-        "<form method=\"post\" action=\"/gmail/settings/filters/new/actions\">\
-         <input type=\"text\" name=\"from\" aria-label=\"From\" value=\"\">\
-         <input type=\"text\" name=\"has_words\" aria-label=\"Has the words\" value=\"\">\
-         <button type=\"submit\" aria-label=\"Create filter\">Create filter</button></form>",
+async fn new_filter(State(state): State<AppState>) -> Response {
+    if let Some(redirect) = require_sign_in(&state, FILTERS) {
+        return redirect;
+    }
+    settings_page(
+        "<div role=\"dialog\" aria-label=\"Search options\">\
+         <form method=\"post\" action=\"/gmail/settings/filters/new/actions\">\
+         <div><label for=\"f-from\">From</label> <input type=\"text\" id=\"f-from\" name=\"from\" value=\"\"></div>\
+         <div><label for=\"f-to\">To</label> <input type=\"text\" id=\"f-to\" name=\"to\" value=\"\"></div>\
+         <div><label for=\"f-subject\">Subject</label> <input type=\"text\" id=\"f-subject\" name=\"subject\" value=\"\"></div>\
+         <div><label for=\"f-has\">Has the words</label> <input type=\"text\" id=\"f-has\" name=\"has_words\" value=\"\"></div>\
+         <input type=\"submit\" value=\"Create filter\"></form></div>",
     )
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -641,10 +830,10 @@ struct CriteriaForm {
     has_words: String,
 }
 
-async fn filter_actions(
-    State(state): State<AppState>,
-    Form(form): Form<CriteriaForm>,
-) -> Html<String> {
+async fn filter_actions(State(state): State<AppState>, Form(form): Form<CriteriaForm>) -> Response {
+    if let Some(redirect) = require_sign_in(&state, FILTERS) {
+        return redirect;
+    }
     let mailbox = state.lock();
     let options: String = mailbox
         .addresses
@@ -657,25 +846,29 @@ async fn filter_actions(
         .collect();
     // Gmail offers "Forward it to" only when a confirmed address exists.
     let forward = if options.is_empty() {
-        "<p>To forward, add a forwarding address first.</p>".to_string()
+        "<div>Forward it to <a href=\"/gmail/settings/fwdandpop\">add forwarding address</a></div>"
+            .to_string()
     } else {
         format!(
-            "<input type=\"checkbox\" name=\"forward\" value=\"1\" aria-label=\"Forward it to\">\
-             <select name=\"forward_to\" aria-label=\"Forward it to address\">{options}</select>"
+            "<div><input type=\"checkbox\" id=\"a-forward\" name=\"forward\" value=\"1\">\
+             <label id=\"a-forward-label\" for=\"a-forward\">Forward it to</label> \
+             <select name=\"forward_to\" aria-labelledby=\"a-forward-label\">{options}</select></div>"
         )
     };
-    page(
-        "When a message is an exact match for your search criteria",
-        &format!(
-            "<form method=\"post\" action=\"/gmail/settings/filters/create\">\
-             <input type=\"hidden\" name=\"from\" value=\"{}\">\
-             <input type=\"hidden\" name=\"has_words\" value=\"{}\">\
-             {forward}\
-             <button type=\"submit\" aria-label=\"Create filter\">Create filter</button></form>",
-            escape(&form.from),
-            escape(&form.has_words),
-        ),
-    )
+    settings_page(&format!(
+        "<div role=\"dialog\" aria-label=\"Filter actions\">\
+         <p>When a message is an exact match for your search criteria:</p>\
+         <form method=\"post\" action=\"/gmail/settings/filters/create\">\
+         <input type=\"hidden\" name=\"from\" value=\"{}\">\
+         <input type=\"hidden\" name=\"has_words\" value=\"{}\">\
+         <div><input type=\"checkbox\" id=\"a-archive\" name=\"archive\" value=\"1\">\
+         <label for=\"a-archive\">Skip the Inbox (Archive it)</label></div>\
+         {forward}\
+         <input type=\"submit\" value=\"Create filter\"></form></div>",
+        escape(&form.from),
+        escape(&form.has_words),
+    ))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -692,9 +885,12 @@ async fn create_filter_ui(
     State(state): State<AppState>,
     Form(form): Form<CreateFilterForm>,
 ) -> Response {
+    if let Some(redirect) = require_sign_in(&state, FILTERS) {
+        return redirect;
+    }
     let mut mailbox = state.lock();
     if mailbox.challenge(StepUpTrigger::OnCreateFilter) {
-        return step_up_redirect("/gmail/settings/filters");
+        return step_up_redirect(FILTERS);
     }
     if form.forward != "1" || !mailbox.is_verified(&form.forward_to) {
         return (
@@ -709,7 +905,7 @@ async fn create_filter_ui(
         from: Some(form.from).filter(|f| !f.is_empty()),
         forward: form.forward_to.to_ascii_lowercase(),
     });
-    see_other("/gmail/settings/filters")
+    see_other(FILTERS)
 }
 
 #[derive(Deserialize)]
@@ -718,13 +914,44 @@ struct ContinueQuery {
     continue_to: String,
 }
 
-/// Only local paths are followed after a challenge.
+/// Only local paths are followed after a sign-in or a challenge.
 fn local_continue(raw: &str) -> &str {
     if raw.starts_with('/') && !raw.starts_with("//") {
         raw
     } else {
-        "/gmail/settings/fwdandpop"
+        FWDANDPOP
     }
+}
+
+async fn sign_in_page(
+    State(state): State<AppState>,
+    Query(query): Query<ContinueQuery>,
+) -> Response {
+    let mut mailbox = state.lock();
+    if mailbox.signed_in {
+        return see_other(local_continue(&query.continue_to));
+    }
+    mailbox.sign_in_shown += 1;
+    refreshing_page(
+        "Sign in",
+        &format!(
+            "<p>to continue to Gmail</p>\
+             <form method=\"post\" action=\"/v3/signin/identifier/complete?continue={}\">\
+             <label for=\"identifier\">Email or phone</label>\
+             <input type=\"email\" id=\"identifier\" name=\"identifier\" value=\"\">\
+             <input type=\"submit\" value=\"Next\"></form>",
+            continue_param(local_continue(&query.continue_to))
+        ),
+    )
+    .into_response()
+}
+
+async fn complete_sign_in(
+    State(state): State<AppState>,
+    Query(query): Query<ContinueQuery>,
+) -> Response {
+    state.lock().signed_in = true;
+    see_other(local_continue(&query.continue_to))
 }
 
 async fn challenge(State(state): State<AppState>, Query(query): Query<ContinueQuery>) -> Response {
@@ -733,14 +960,15 @@ async fn challenge(State(state): State<AppState>, Query(query): Query<ContinueQu
         return see_other(local_continue(&query.continue_to));
     }
     mailbox.step_up_shown += 1;
-    page(
+    refreshing_page(
         "Verify it's you",
         &format!(
             "<p>To continue, first verify it's you.</p>\
              <form method=\"post\" action=\"/v3/signin/challenge/pwd/complete?continue={}\">\
-             <input type=\"password\" name=\"Passwd\" aria-label=\"Enter your password\">\
-             <button type=\"submit\" aria-label=\"Next\">Next</button></form>",
-            escape(local_continue(&query.continue_to))
+             <label for=\"password\">Enter your password</label>\
+             <input type=\"password\" id=\"password\" name=\"Passwd\">\
+             <input type=\"submit\" value=\"Next\"></form>",
+            continue_param(local_continue(&query.continue_to))
         ),
     )
     .into_response()
@@ -764,7 +992,7 @@ async fn confirm_page(State(state): State<AppState>, Path(token): Path<String>) 
         &format!(
             "<p>Confirm forwarding mail from {}?</p>\
              <form method=\"post\" action=\"/mail-settings/vf/{}\">\
-             <button type=\"submit\" aria-label=\"Confirm\">Confirm</button></form>",
+             <input type=\"submit\" value=\"Confirm\"></form>",
             escape(&state.config.account_email),
             escape(&token)
         ),

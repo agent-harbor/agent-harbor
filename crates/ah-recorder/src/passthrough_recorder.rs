@@ -247,6 +247,11 @@ pub struct PassthroughRecorderConfig {
     /// Environment variables (KEY=VALUE pairs)
     pub env_vars: Vec<(String, String)>,
 
+    /// Whether this recording is **non-interactive** — see
+    /// [`crate::pty::PtyRecorderConfig::non_interactive`], whose contract
+    /// this carries into the passthrough recorder's own spawn paths.
+    pub non_interactive: bool,
+
     /// Working directory for the spawned child. When `None`, the child inherits
     /// the recorder process's current directory. This is carried on the
     /// per-spawn configuration instead of mutating the process-global cwd so
@@ -416,6 +421,7 @@ impl Default for PassthroughRecorderConfig {
             command: String::new(),
             args: Vec::new(),
             env_vars: Vec::new(),
+            non_interactive: false,
             cwd: None,
             session_socket_path: None,
             pty_cols: 120,
@@ -1745,6 +1751,7 @@ impl PassthroughRecorder {
             rows: config.pty_rows,
             env_vars: compose_recorder_env(config),
             cwd: config.cwd.clone(),
+            non_interactive: config.non_interactive,
             ..Default::default()
         };
 
@@ -1799,8 +1806,18 @@ impl PassthroughRecorder {
         use std::io::Read;
         use std::process::{Command, Stdio};
 
+        // The non-interactive defaults, as the PTY backend applies them in
+        // `PtyRecorder::build_pty_command`.
+        let mut args = config.args.clone();
+        let mut env = compose_recorder_env(config);
+        crate::non_interactive::apply_non_interactive_launch(
+            config.non_interactive,
+            &config.command,
+            &mut args,
+            &mut env,
+        );
         let mut cmd = Command::new(&config.command);
-        cmd.args(&config.args)
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1817,7 +1834,7 @@ impl PassthroughRecorder {
         // LD_PRELOAD/DYLD_INSERT_LIBRARIES, so `compose_recorder_env`'s
         // shim-injection path is a no-op on Windows — the MITM proxy
         // env still flows through unchanged.
-        for (key, value) in compose_recorder_env(config) {
+        for (key, value) in env {
             cmd.env(key, value);
         }
 
@@ -2100,10 +2117,28 @@ impl PassthroughRecorder {
 
         // Spawn handshake: send the SpawnRequest and await the SpawnAck before
         // building the recording session.
+        // The non-interactive defaults travel to the remote daemon in the
+        // spawn request, because the remote command-exec service spawns the
+        // child itself.
+        let mut remote_args = config.args.clone();
+        let mut remote_env = compose_recorder_env(&config);
+        // `|_| false`: the remote host's environment is not this process's.
+        // Honouring "never over the operator's own value" there can only
+        // mean the values carried in this request, which
+        // `apply_non_interactive_env_defaults_with` checks for itself; the
+        // local environment would answer a remote question with local facts
+        // (`apply_non_interactive_launch_with`).
+        crate::non_interactive::apply_non_interactive_launch_with(
+            config.non_interactive,
+            &config.command,
+            &mut remote_args,
+            &mut remote_env,
+            |_| false,
+        );
         let spawn_req = SpawnRequest::new(
             &config.command,
-            &config.args,
-            &compose_recorder_env(&config),
+            &remote_args,
+            &remote_env,
             config.cwd.as_deref().and_then(std::path::Path::to_str),
             config.pty_cols,
             config.pty_rows,

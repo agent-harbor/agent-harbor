@@ -2404,6 +2404,32 @@ impl AgentLaunch {
             env_vars.push(format!("{key}={value}"));
         }
 
+        // Remote LLM proxy (milestone M5, decision Q15): the capture session
+        // is opened before the recorder starts, so the recording's session
+        // metadata names it, and the inner launch joins it.
+        let llm_proxy = crate::agent::remote_llm_proxy::prepare_recorded_launch(
+            self.common.cwd.as_deref(),
+            self.common.llm_api_proxy_url.as_deref(),
+            agent,
+            matches!(
+                crate::agent::start::ExecutionTarget::resolve(
+                    !self.common.no_sandbox,
+                    &self.common.sandbox_type
+                ),
+                crate::agent::start::ExecutionTarget::Devcontainer
+                    | crate::agent::start::ExecutionTarget::Vm
+            ),
+            &session_id,
+            self.common.account.as_deref(),
+        )
+        .await?;
+        if let Some(value) = &llm_proxy {
+            env_vars.push(format!(
+                "{}={value}",
+                crate::agent::remote_llm_proxy::RECORD_LLM_PROXY_ENV
+            ));
+        }
+
         let mut record_args = ah_tui::record::RecordArgs {
             before_teardown: crate::session_report::launch_reports_dir().map(|context| {
                 ah_recorder::passthrough_recorder::SessionExitObserver {
@@ -2424,6 +2450,14 @@ impl AgentLaunch {
             process_timeouts_mode: None,
             rows: None,
             headless,
+            // M12: `--non-interactive` means the agent takes one turn and
+            // exits with nobody at its terminal, which is exactly when the
+            // proactive non-interactive defaults apply
+            // (`specs/Agent-Anti-Halting.md` § "Proactive Non-Interactive
+            // Defaults"). `headless` is a different question — whether the
+            // live viewer draws — and a headless launch a person is watching
+            // in a tmux pane is still interactive.
+            non_interactive: self.common.non_interactive,
             overlay_key: 2,
             gutter: ah_tui::record::CliGutterPosition::Left,
             line_numbers: false,
@@ -2457,6 +2491,7 @@ impl AgentLaunch {
                 .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
                 .unwrap_or(false),
             remote_starting_point,
+            llm_proxy,
             anti_halting: None,
         };
         // M10: the session's live Anti-Halting Monitor (the recorder's

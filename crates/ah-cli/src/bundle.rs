@@ -138,7 +138,11 @@ impl BundleArgs {
     fn run_list(&self, bundles: &BundlesConfig) -> Result<()> {
         if bundles.is_empty() {
             println!("No bundles configured.");
-            println!("Add [bundles.<name>] sections to .agents/config.toml.");
+            println!(
+                "Add [bundles.<name>] sections to .agents/config.toml. Repository-scope \
+                 configuration is read only when `ah` runs with `--repo <path>` \
+                 (e.g. `ah --repo . bundle --list`)."
+            );
             return Ok(());
         }
 
@@ -323,6 +327,18 @@ pub fn pack_native(
 ) -> Result<String> {
     let files = expand_globs(repo_root, globs)?;
     render_files(&files, header, format, repo_root)
+}
+
+/// The `primer` and `include` patterns of `config` that match no file under
+/// `root`, in declaration order.
+pub fn unmatched_patterns(config: &BundleConfig, root: &Path) -> Result<Vec<String>> {
+    let mut unmatched = Vec::new();
+    for pattern in config.primer.iter().chain(config.include.iter()) {
+        if expand_globs(root, std::slice::from_ref(pattern))?.is_empty() {
+            unmatched.push(pattern.clone());
+        }
+    }
+    Ok(unmatched)
 }
 
 /// Expand glob patterns relative to `root`, preserving declaration order

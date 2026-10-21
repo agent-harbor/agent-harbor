@@ -15,6 +15,8 @@
 //! - [`injection`]: upstream credential injection from the proxy host's own
 //!   credential registry ([`injection::UpstreamCredentialSource`]).
 //! - [`server`]: the TLS-first `serve-remote` listener.
+//! - [`relay`]: the device relay a remote-proxy launch starts its agent behind
+//!   (`raw-tls-mitm-launch --remote-proxy`).
 //! - [`server_verifier`]: the Agent Harbor server link — token introspection
 //!   ([`server_verifier::ServerIntrospectionVerifier`]) and the CA fingerprint
 //!   registration push.
@@ -23,6 +25,7 @@ pub mod auth;
 pub mod ca;
 pub mod capture;
 pub mod injection;
+pub mod relay;
 pub mod server;
 pub mod server_verifier;
 pub mod state;

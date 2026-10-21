@@ -1135,6 +1135,16 @@ pub(crate) enum ChatStreamEventJson {
 pub(crate) const ELECTRON_READY_TIMEOUT_MESSAGE: &str =
     "Timeout waiting for Electron RPC server to be ready";
 
+/// The answer to one forwarding-setup call: its result, and the setup
+/// sessions whose window closed while it was in flight.
+#[derive(Debug)]
+pub(crate) struct SetupRpcReply {
+    /// The call's result.
+    pub(crate) result: serde_json::Value,
+    /// Sessions the host reported closed (`setupBrowserClosed`).
+    pub(crate) closed_sessions: Vec<String>,
+}
+
 /// Client for communicating with Electron automation RPC server over stdio.
 pub(crate) struct ElectronRpcClient {
     child: Child,
@@ -1587,6 +1597,23 @@ impl ElectronRpcClient {
         profile_path: &std::path::Path,
         display_session: &crate::display_session::DisplaySession,
     ) -> Result<Self> {
+        Self::spawn_with_host_args(
+            config,
+            &[format!("--profile-path={}", profile_path.display())],
+            display_session,
+        )
+    }
+
+    /// Spawn Electron in automation mode with `host_args` naming the host's
+    /// own state: `--profile-path=<Agent Browser Profile>` for the
+    /// profile-bound flows ([`Self::spawn`]), or `--user-data-dir=<dir>` for
+    /// a host that drives no profile of its own (the forwarding-setup window,
+    /// whose browser runs in a separate user-data directory).
+    pub(crate) fn spawn_with_host_args(
+        config: &ElectronLaunchConfig,
+        host_args: &[String],
+        display_session: &crate::display_session::DisplaySession,
+    ) -> Result<Self> {
         let mut cmd = Command::new(&config.binary_path);
         for arg in &config.pre_args {
             cmd.arg(arg);
@@ -1642,7 +1669,7 @@ impl ElectronRpcClient {
 
         let mut child = cmd
             .arg("--automation-mode")
-            .arg(format!("--profile-path={}", profile_path.display()))
+            .args(host_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1721,6 +1748,102 @@ impl ElectronRpcClient {
         writeln!(stdin, "{request_json}")?;
         stdin.flush()?;
         Ok(id)
+    }
+
+    /// Send a JSON-RPC request whose parameters are secret, tracing only its
+    /// method and id. The forwarding-setup calls carry the inbound address
+    /// (`fill`, `select`), which [`Self::send_rpc_request`]'s trace of the full
+    /// request would log (`specs/Email-Login-Link-Forwarding.md` § 4, "No
+    /// secrets in logs").
+    fn send_rpc_request_untraced(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<u64> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = JsonRpcRequest::new(method, params, id);
+        let request_json = serde_json::to_string(&request)?;
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+        trace!(method, id, "Sending RPC request (parameters withheld)");
+        writeln!(stdin, "{request_json}")?;
+        stdin.flush()?;
+        Ok(id)
+    }
+
+    /// One forwarding-setup call (`setupBrowserOpen`, `setupBrowserAct`,
+    /// `setupBrowserClose`): send it untraced and wait for its response,
+    /// collecting the `setupBrowserClosed` notifications that arrive meanwhile
+    /// (the operator closed the window). Received lines are not traced
+    /// either: a `query` result carries page text.
+    fn call_setup_browser(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<SetupRpcReply> {
+        let id = self.send_rpc_request_untraced(method, params)?;
+        let deadline = Instant::now() + timeout;
+        let mut closed_sessions = Vec::new();
+        loop {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timeout waiting for the setup window to answer",
+            )?
+            else {
+                anyhow::bail!("the Electron automation host exited");
+            };
+            if let Ok(notification) = serde_json::from_str::<JsonRpcNotification>(&line) {
+                if notification.method == "setupBrowserClosed" {
+                    if let Some(session) = notification
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("sessionId"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        closed_sessions.push(session.to_string());
+                    }
+                    continue;
+                }
+            }
+            if let Some(result) = Self::match_rpc_response(&line, id)? {
+                return Ok(SetupRpcReply {
+                    result,
+                    closed_sessions,
+                });
+            }
+        }
+    }
+
+    /// `setupBrowserOpen` (see [`Self::call_setup_browser`]).
+    pub(crate) fn call_setup_browser_open(
+        &mut self,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<SetupRpcReply> {
+        self.call_setup_browser("setupBrowserOpen", params, timeout)
+    }
+
+    /// `setupBrowserAct` (see [`Self::call_setup_browser`]).
+    pub(crate) fn call_setup_browser_act(
+        &mut self,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<SetupRpcReply> {
+        self.call_setup_browser("setupBrowserAct", params, timeout)
+    }
+
+    /// `setupBrowserClose` (see [`Self::call_setup_browser`]).
+    pub(crate) fn call_setup_browser_close(
+        &mut self,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<SetupRpcReply> {
+        self.call_setup_browser(
+            "setupBrowserClose",
+            serde_json::json!({ "sessionId": session_id }),
+            timeout,
+        )
     }
 
     /// Interpret one stdout line as the final JSON-RPC response for `id`.

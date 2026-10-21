@@ -418,12 +418,14 @@ impl GmailApi {
             .list_filters()
             .await?
             .into_iter()
-            .map(|f| ForwardingFilter {
-                from: f.criteria["from"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
-                forward_to: f.action["forward"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_ascii_lowercase),
+            .map(|f| {
+                ForwardingFilter::gmail(
+                    f.criteria["from"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+                    f.action["forward"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase),
+                )
             })
             .collect();
         Ok(ForwardingState {

@@ -5835,6 +5835,10 @@ fn external_pty_relay_recorder_config(
         command: String::new(), // Not used for external PTY mode
         args: Vec::new(),
         env_vars: Vec::new(),
+        // External-PTY mode spawns no child, so there is no launch to apply
+        // the non-interactive defaults to: the snapshots daemon created the
+        // agent process and owns its environment.
+        non_interactive: false,
         // External-PTY mode does not spawn a child, so there is no cwd to
         // set; the externally-managed PTY owns the agent process.
         cwd: None,
@@ -8133,6 +8137,11 @@ mod tests {
         assert!(
             config.cwd.is_none(),
             "the externally-managed PTY owns the agent's cwd"
+        );
+        assert!(
+            !config.non_interactive,
+            "the relay spawns nothing, so there is no launch to apply the non-interactive \
+             defaults to"
         );
         assert_eq!(
             config.spawn_identity,

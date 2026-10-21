@@ -27,6 +27,9 @@
 //! [--size-mb N] [--runs N] [--dir PATH]`. Defaults: 200 MB, 5 runs, the
 //! system temporary directory. The store is deleted on exit.
 
+// A measurement tool: its whole output is the table it prints to stdout.
+#![allow(clippy::disallowed_methods)]
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 

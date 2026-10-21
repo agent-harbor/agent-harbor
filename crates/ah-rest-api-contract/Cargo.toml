@@ -37,6 +37,7 @@ uuid = { version = "1.0", features = ["v4", "serde"] }
 validator = { version = "0.18", features = ["derive"] }
 
 [dev-dependencies]
+ci-skip-tracker = { workspace = true }
 jsonschema = "0.29"
 ssz = { package = "ethereum_ssz", version = "0.8" }
 tokio = { workspace = true }

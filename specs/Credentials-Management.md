@@ -501,6 +501,31 @@ the same way locally and through a remote proxy. The configuration and the
 registry are re-read for every new connection, so an account added or a
 default changed on the proxy host applies without restarting the proxy.
 
+On the device, a remote-mode launch holds only a placeholder
+([LLM-Request-Capture.md § Remote-mode launch](LLM-Request-Capture.md#remote-mode-launch-device-relay)):
+
+- The agent adapter is given the placeholder `ah-proxy-managed` instead of a
+  credential and copies none, so the session home is seeded neither from the
+  developer's own agent login nor from a stored account of the device's
+  registry.
+- `--account NAME` is the capture session's account name (item 2 above). It
+  is not resolved against the device's registry, so an account that exists
+  only on the proxy host can be selected, and one the proxy host does not
+  have fails the launch before the agent starts. Because a repository LLM
+  policy is evaluated against the device's own accounts, a session whose
+  policy restricts providers or accounts is refused in remote mode.
+- Every provider credential variable the operator exported is removed from
+  the agent's environment, for every agent, and the agent's own credential
+  variables are set to the placeholder. This deliberately departs from step 2
+  of the precedence above: in remote mode the proxy host's account is the
+  only credential that can reach the provider, so an exported device
+  credential would serve no purpose and would only be exposed to the agent.
+- The device proxy token is cached owner-only under
+  `$XDG_STATE_HOME/agent-harbor/llm-proxy/` and handed to the device relay on
+  a named pipe, never to the agent.
+- A proxy, server or token failure fails the launch. The agent is never
+  started against the provider directly.
+
 ### AH-Managed Agent Homes and Subscription Token Refresh
 
 As of 2026-05-22, isolated runtime homes are not treated as throwaway session scratch space. Agent
