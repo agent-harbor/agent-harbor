@@ -3236,6 +3236,83 @@ mod tests {
         Ok(())
     }
 
+    /// A pre-0.32 Codex rollout records its working directory only in the
+    /// `<environment_context>` message Codex injected after the header (FSA2m
+    /// class M1). The read takes the cwd from it, so the source identity
+    /// (which the audit's provenance phase and the import read), the
+    /// timeline and its `SessionInfo` all carry it; the injected
+    /// `<user_instructions>` are not a user prompt.
+    #[tokio::test]
+    async fn legacy_codex_environment_context_names_the_cwd() -> Result<()> {
+        let log = SessionFileTestLog::new("codex-legacy-environment-context-cwd")?;
+        let temp = TempDir::new().context("create legacy Codex fixture")?;
+        let session_id = "0b0e2f8e-5555-4555-8555-00000000c0de";
+        let path = temp
+            .path()
+            .join(".codex/sessions/2025/08/25")
+            .join(format!("rollout-2025-08-25T10-00-00-{session_id}.jsonl"));
+        std::fs::create_dir_all(path.parent().context("fixture parent")?)?;
+        let records = [
+            serde_json::json!({"id": session_id, "timestamp": "2025-08-25T10:00:00.000Z",
+                "instructions": null, "git": {"branch": "main"}}),
+            serde_json::json!({"record_type": "state"}),
+            serde_json::json!({"type": "message", "id": null, "role": "user",
+                "content": [{"type": "input_text",
+                    "text": "<user_instructions>\n\nBe terse.\n\n</user_instructions>"}]}),
+            serde_json::json!({"type": "message", "id": null, "role": "user",
+                "content": [{"type": "input_text", "text":
+                    "<environment_context>\n  <cwd>/workspace/legacy</cwd>\n  \
+                     <approval_policy>on-request</approval_policy>\n</environment_context>"}]}),
+            serde_json::json!({"record_type": "state"}),
+            serde_json::json!({"type": "message", "id": null, "role": "user",
+                "content": [{"type": "input_text", "text": "Show a.txt."}]}),
+            serde_json::json!({"type": "message", "id": "msg_1", "role": "assistant",
+                "content": [{"type": "output_text", "text": "It says hello."}]}),
+        ];
+        let content: String = records.iter().map(|record| format!("{record}\n")).collect();
+        std::fs::write(&path, content)?;
+
+        let session = read_native_session(
+            &path,
+            NativeReadOptions {
+                source_agent: Some(SessionFileAgent::Codex),
+                ..NativeReadOptions::default()
+            },
+        )
+        .await;
+        match &session {
+            Ok(session) => log.append(format!(
+                "identity={:#?}\nevents={:#?}",
+                session.identity, session.timeline.events
+            ))?,
+            Err(error) => log.append(format!("refused: {error:#}"))?,
+        }
+        let session = session.with_context(|| format!("legacy rollout refused; {}", log.hint()))?;
+
+        let cwd = PathBuf::from("/workspace/legacy");
+        assert_eq!(
+            session.identity.metadata_cwds,
+            vec![cwd.clone()],
+            "the source identity names the cwd; {}",
+            log.hint()
+        );
+        assert_eq!(session.timeline.session.cwd, cwd, "{}", log.hint());
+        let kinds: Vec<_> = session.timeline.events.iter().map(|event| &event.kind).collect();
+        assert!(
+            matches!(
+                kinds.as_slice(),
+                [
+                    ObservedEventKind::SessionInfo { cwd: info_cwd, .. },
+                    ObservedEventKind::UserMessage { content },
+                    ObservedEventKind::AgentMessage { .. },
+                ] if info_cwd == "/workspace/legacy" && content == "Show a.txt."
+            ),
+            "timeline {kinds:?}; {}",
+            log.hint()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn copilot_events_jsonl_is_discoverable_readable_and_explicitly_read_only() -> Result<()>
     {
