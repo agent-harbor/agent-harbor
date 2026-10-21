@@ -67,6 +67,9 @@ const CODEX_VERSION: &str = "0.153.3";
 const QWEN_VERSION: &str = "0.19.9";
 const COPILOT_VERSION: &str = "1.0.40";
 
+/// The Claude Code session converted into the SQLite stores.
+const SOURCE_SESSION: &str = "0b0e2f8e-9999-4999-8999-000000000009";
+
 const PANIC_TRIGGER: &str = "AUDITPANICTRIGGER";
 const ABORT_TRIGGER: &str = "AUDITABORTTRIGGER";
 
@@ -295,13 +298,12 @@ impl Fixture {
         // round trip through each writer and reader keeps the call and its
         // result paired (FSA2 class 8: OpenCode's reader used to name a
         // result `<tool>:<call id>` and its call `<call id>`).
-        let source = self.write_source_session();
-        self.convert_into(
-            log,
-            &source,
-            "goose",
-            ".local/share/goose/sessions/sessions.db",
-        );
+        let source = self.write_source_session(SOURCE_SESSION);
+        // Goose's store is platform-specific (`%APPDATA%\Block\goose\data`
+        // on Windows), and `--root` maps `%APPDATA%` to `<root>\AppData\Roaming`.
+        let goose_store = ah_core::agent_paths::goose_sessions_dir_relative()
+            .join(ah_core::agent_paths::GOOSE_SESSIONS_DB_FILE);
+        self.convert_into(log, &source, "goose", &goose_store.to_string_lossy());
         self.convert_into(
             log,
             &source,
@@ -359,13 +361,20 @@ impl Fixture {
         self.write("claude-code", relative, &content)
     }
 
-    /// A Claude Code session of a prompt and an answer, outside the audited
-    /// home, to convert into the SQLite formats.
-    fn write_source_session(&self) -> PathBuf {
-        let session = "0b0e2f8e-9999-4999-8999-000000000009";
+    /// A Claude Code session `session` of a prompt and an answer, outside
+    /// the audited home, to convert into the SQLite formats. Its working
+    /// directory is absolute on this platform (`C:\work\proj` on Windows,
+    /// where `/work/proj` is not), since OpenCode keys sessions by it and
+    /// `convert --to opencode` refuses a relative one.
+    fn write_source_session(&self, session: &str) -> PathBuf {
+        let cwd = if cfg!(windows) {
+            r"C:\work\proj"
+        } else {
+            "/work/proj"
+        };
         let record = |uuid: &str, parent: Option<&str>, kind: &str, message: Value| {
             json!({"parentUuid": parent, "isSidechain": false, "userType": "external",
-                   "cwd": "/work/proj", "sessionId": session, "version": CLAUDE_VERSION,
+                   "cwd": cwd, "sessionId": session, "version": CLAUDE_VERSION,
                    "type": kind, "message": message, "uuid": uuid,
                    "timestamp": "2026-10-01T00:00:00.000Z"})
         };
