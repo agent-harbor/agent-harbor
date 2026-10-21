@@ -6,7 +6,7 @@
 **Milestone:** HBR6 in [milestones/2026-10-18-History-Backfill-Robustness.milestones.org](../milestones/2026-10-18-History-Backfill-Robustness.milestones.org)
 
 This document is written to be reviewed on its own. It restates the parts
-of the backfill it changes, so a reviewer who knows mail synchronisation
+of the backfill it changes, so a reviewer who knows mail synchronization
 but not Agent Harbor can judge it. It replaces the "Resuming" rules of
 §6.6 of the domain spec, retires the never-implemented cursor plan of §6.3,
 and adds no new outcome to §6.5.
@@ -78,19 +78,19 @@ Non-goals:
 - Real-time sync. Runs are still started by the CLI or the background
   timer of §6.1.
 
-## 3. Prior Art: Mail Synchronisation
+## 3. Prior Art: Mail Synchronization
 
 A mail client copying a large mailbox over a rate-limited, unreliable link
 faces the same problem, and has had robust answers for decades. The design
 borrows these:
 
-| Mail mechanism | What it teaches | Used here as |
-| -------------- | --------------- | ------------ |
-| IMAP `UID` and `UIDVALIDITY` ([RFC 9051 §2.3.1.1](https://www.rfc-editor.org/rfc/rfc9051#section-2.3.1.1)) | Identify an item by a stable server id, scoped to a container whose identity can change | Key rows by the provider's conversation id, scoped by provider and account context |
-| Headers first, bodies later: `FETCH ENVELOPE` vs `BODY.PEEK[]`; Thunderbird's per-message *offline* flag; mbsync's sync state | Knowing an item exists is separate from having its content, and the cheap step runs first | Separate **envelope** (from the listing) and **body** (from the read) in each row |
-| CONDSTORE `MODSEQ` and `CHANGEDSINCE` ([RFC 7162 §3.1](https://www.rfc-editor.org/rfc/rfc7162#section-3.1)) | Compare a per-item change marker, not content, to find what changed | Compare the provider's `update_time` with the one the body was copied at |
+| Mail mechanism                                                                                                                                                                                                                                                                                                                 | What it teaches                                                                                                            | Used here as                                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| IMAP `UID` and `UIDVALIDITY` ([RFC 9051 §2.3.1.1](https://www.rfc-editor.org/rfc/rfc9051#section-2.3.1.1))                                                                                                                                                                                                                     | Identify an item by a stable server id, scoped to a container whose identity can change                                    | Key rows by the provider's conversation id, scoped by provider and account context                                                     |
+| Headers first, bodies later: `FETCH ENVELOPE` vs `BODY.PEEK[]`; Thunderbird's per-message _offline_ flag; mbsync's sync state                                                                                                                                                                                                  | Knowing an item exists is separate from having its content, and the cheap step runs first                                  | Separate **envelope** (from the listing) and **body** (from the read) in each row                                                      |
+| CONDSTORE `MODSEQ` and `CHANGEDSINCE` ([RFC 7162 §3.1](https://www.rfc-editor.org/rfc/rfc7162#section-3.1))                                                                                                                                                                                                                    | Compare a per-item change marker, not content, to find what changed                                                        | Compare the provider's `update_time` with the one the body was copied at                                                               |
 | QRESYNC `VANISHED` ([RFC 7162 §3.2](https://www.rfc-editor.org/rfc/rfc7162#section-3.2)); JMAP `cannotCalculateChanges` ([RFC 8620 §5.2](https://www.rfc-editor.org/rfc/rfc8620#section-5.2)); Gmail's full sync when `history.list` answers 404 ([Gmail API sync guide](https://developers.google.com/gmail/api/guides/sync)) | Deletions need either server support or a full enumeration, and an incremental sync needs a defined fallback to a full one | Mark a conversation gone only after a **complete** listing; fall back to a complete listing when the incremental one cannot be trusted |
-| Per-message commits in Maildir, mbsync and OfflineIMAP | Each item's state change is durable on its own, so an interruption loses at most the item in flight | Each read commits its own state change |
+| Per-message commits in Maildir, mbsync and OfflineIMAP                                                                                                                                                                                                                                                                         | Each item's state change is durable on its own, so an interruption loses at most the item in flight                        | Each read commits its own state change                                                                                                 |
 
 One thing has no mail counterpart: the providers give no server-wide
 change counter (IMAP's `HIGHESTMODSEQ`, JMAP's state string, Gmail's
@@ -186,14 +186,14 @@ binaries can still open the database.
 
 ### 4.3 Body states
 
-| `body_state` | Meaning | Leaves it when |
-| ------------ | ------- | -------------- |
-| `discovered` | Listed; no messages read yet | read succeeds (`fetched` / `empty`) or fails (`failed`) |
-| `fetched` | Body stored at `fetched_remote_updated_at` | a listing reports a newer `remote_updated_at` (`stale`) |
-| `stale` | Stored body is older than the provider's latest | read succeeds (`fetched` / `empty`) or fails (`failed`; the old body is kept) |
-| `empty` | Read succeeded with zero turns at `fetched_remote_updated_at` | a listing reports a newer `remote_updated_at` (`stale`) |
-| `failed` | Last read failed; see `attempts`, `last_error_*`, `next_attempt_at` | a retry succeeds, or the conversation is parked (`unreadable`) |
-| `unreadable` | Failed with a final status `max_attempts` times | a listing reports a newer `remote_updated_at` (`stale` or `discovered`), or `--retry-unreadable` |
+| `body_state` | Meaning                                                             | Leaves it when                                                                                   |
+| ------------ | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `discovered` | Listed; no messages read yet                                        | read succeeds (`fetched` / `empty`) or fails (`failed`)                                          |
+| `fetched`    | Body stored at `fetched_remote_updated_at`                          | a listing reports a newer `remote_updated_at` (`stale`)                                          |
+| `stale`      | Stored body is older than the provider's latest                     | read succeeds (`fetched` / `empty`) or fails (`failed`; the old body is kept)                    |
+| `empty`      | Read succeeded with zero turns at `fetched_remote_updated_at`       | a listing reports a newer `remote_updated_at` (`stale`)                                          |
+| `failed`     | Last read failed; see `attempts`, `last_error_*`, `next_attempt_at` | a retry succeeds, or the conversation is parked (`unreadable`)                                   |
+| `unreadable` | Failed with a final status `max_attempts` times                     | a listing reports a newer `remote_updated_at` (`stale` or `discovered`), or `--retry-unreadable` |
 
 `gone_at` is orthogonal to `body_state`: a conversation deleted at the
 provider keeps whatever body it had. If it is listed again, `gone_at` is
@@ -319,7 +319,7 @@ for the CLI, `backfill-batch-limit` for the background timer). Each read:
 - on a final status (404 under every context, 403 without a preceding
   429, another 4xx, a body that does not parse) increments `attempts`,
   records the error and sets `next_attempt_at = now + min(30 days, 1 h ×
-  4^(attempts−1))`. After `max_attempts` (5) it becomes `unreadable`;
+4^(attempts−1))`. After `max_attempts` (5) it becomes `unreadable`;
 - on a retryable status that ran out of attempts (5xx, status 0) records
   the error and sets `next_attempt_at = now + 15 min` without
   incrementing toward `unreadable`;
@@ -339,12 +339,12 @@ detection falls back to the body: a row is re-read when its
 30), and set `stale` only if the new body's `content_hash` differs. The
 spec records per provider whether its listing carries update times:
 
-| Provider | Listing update time | Early stop |
-| -------- | ------------------- | ---------- |
-| ChatGPT | `update_time` | yes |
-| Claude | `updated_at` | yes |
-| Grok | `modifyTime` | yes |
-| Gemini | sometimes; otherwise sidebar order | only when every item on the page has a time |
+| Provider | Listing update time                | Early stop                                  |
+| -------- | ---------------------------------- | ------------------------------------------- |
+| ChatGPT  | `update_time`                      | yes                                         |
+| Claude   | `updated_at`                       | yes                                         |
+| Grok     | `modifyTime`                       | yes                                         |
+| Gemini   | sometimes; otherwise sidebar order | only when every item on the page has a time |
 
 HBR6 confirms each row of this table against the live providers and
 corrects it.
@@ -355,13 +355,13 @@ A run sends the host two kinds of request instead of the current one
 `backfillThreads` per 50-conversation chunk:
 
 - `listConversationEnvelopes { service, profile, contexts?, knownEnvelopes?,
-  fullListing, requestSpacingMs }` returns pages of envelopes, with
+fullListing, requestSpacingMs }` returns pages of envelopes, with
   `complete`, `orderViolation` and `throttleStop`. `knownEnvelopes` maps id
   to `(remote_updated_at, remote_archived)` for the early stop; it holds
   ids and times only, no content. The CLI writes each page as it arrives,
   or, if the host returns at the end, writes all pages before reading.
 - `fetchConversations { service, profile, items: [{ id, accountContext,
-  otherContexts }], requestSpacingMs, throttledEarlier }` returns threads,
+otherContexts }], requestSpacingMs, throttledEarlier }` returns threads,
   failures, `deferred` and `throttleStop`, as `backfillThreads` does now,
   but lists nothing.
 
@@ -405,8 +405,14 @@ context) block computed from the store:
   "provider": "chatgpt",
   "accountContext": "default",
   "listed": 979,
-  "byState": { "discovered": 498, "fetched": 470, "stale": 2, "empty": 6,
-               "failed": 3, "unreadable": 0 },
+  "byState": {
+    "discovered": 498,
+    "fetched": 470,
+    "stale": 2,
+    "empty": 6,
+    "failed": 3,
+    "unreadable": 0
+  },
   "gone": 0,
   "lastCompleteListingAt": "2026-10-21T03:01:00Z",
   "listingTrusted": true,
@@ -422,16 +428,16 @@ and `emptyCount`; `skippedExistingCount` counts only rows that were
 
 ## 8. Failure Analysis
 
-| Event | Effect |
-| ----- | ------ |
-| Killed during the listing | Pages committed so far are kept; the next run lists again from the front and stops early at known pages |
-| Throttled during the listing | As killed; the throttle window delays the next run (§6.6) |
-| Killed between two reads | Every completed read is committed with its state (invariant 4); the in-flight one stays in its old state |
-| Conversation changes during its read | `fetched_remote_updated_at` is the pre-read time (invariant 3); the next listing sees a newer time and marks it `stale` |
-| Provider reorders the listing | The order check fails, the listing becomes complete, `listing_trusted = 0` until a complete listing holds its order |
-| Account removed from a profile | Its rows are excluded from that profile's queue (they have no recent `chat_sync_listed_by` entry); another profile with the account still reads them |
-| Two profiles list the same account | One row per conversation; reads go through either profile; the per-profile throttle windows still apply |
-| Store write fails | The sweep is `error` and stops, as in §6.5; the row keeps its earlier state |
+| Event                                | Effect                                                                                                                                               |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Killed during the listing            | Pages committed so far are kept; the next run lists again from the front and stops early at known pages                                              |
+| Throttled during the listing         | As killed; the throttle window delays the next run (§6.6)                                                                                            |
+| Killed between two reads             | Every completed read is committed with its state (invariant 4); the in-flight one stays in its old state                                             |
+| Conversation changes during its read | `fetched_remote_updated_at` is the pre-read time (invariant 3); the next listing sees a newer time and marks it `stale`                              |
+| Provider reorders the listing        | The order check fails, the listing becomes complete, `listing_trusted = 0` until a complete listing holds its order                                  |
+| Account removed from a profile       | Its rows are excluded from that profile's queue (they have no recent `chat_sync_listed_by` entry); another profile with the account still reads them |
+| Two profiles list the same account   | One row per conversation; reads go through either profile; the per-profile throttle windows still apply                                              |
+| Store write fails                    | The sweep is `error` and stops, as in §6.5; the row keeps its earlier state                                                                          |
 
 ## 9. Tests
 
