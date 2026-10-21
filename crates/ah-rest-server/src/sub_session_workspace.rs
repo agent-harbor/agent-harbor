@@ -961,13 +961,18 @@ pub(crate) mod tests {
     /// cannot be honoured is a refusal — never the launcher defaults.
     #[test]
     fn a_launch_plan_comes_from_the_tasks_envelope_and_fails_closed() {
+        // A path absolute on the host running the test: the database is a path
+        // on the host that launches the session, checked by that platform's
+        // rule (`/…` on Unix, a drive or UNC prefix on Windows).
+        let database = std::env::temp_dir().join("h").join("daemon.sqlite");
+        let database = database.to_string_lossy().into_owned();
         let declared = envelope(serde_json::json!({
             "sandbox": true,
             "sandboxType": "local",
             "homeIsolation": "isolated",
             "account": "everyone",
             "slots": { "security": { "account": "work" } },
-            "supervisor": { "sessionId": "ses_parent", "database": "/h/daemon.sqlite" },
+            "supervisor": { "sessionId": "ses_parent", "database": database },
         }));
         let no_slot = launch_plan(Some(&declared), &HashMap::new())
             .expect("no slot is fine")
@@ -982,10 +987,7 @@ pub(crate) mod tests {
                     "AH_SUPERVISOR_SESSION_ID".to_string(),
                     "ses_parent".to_string()
                 ),
-                (
-                    "AH_SUPERVISOR_DAEMON_DB_PATH".to_string(),
-                    "/h/daemon.sqlite".to_string()
-                ),
+                ("AH_SUPERVISOR_DAEMON_DB_PATH".to_string(), database.clone()),
             ]
         );
         let slotted = HashMap::from([(LAUNCH_SLOT_LABEL.to_string(), "security".to_string())]);
