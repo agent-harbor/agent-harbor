@@ -38,9 +38,14 @@
 //! logged. `StuckScenario::classification_gate` names the reason and the
 //! milestone that closes it (Agent Notification Channel M13, on Linux).
 //!
+//! Unix only: every scenario test ends in the live run, and the takeover it
+//! drives (process tree, PTY, command relay) exists only on Unix.
+//!
 //! @tag anti-halting
 //! @tag agent-notification-channel
 //! @tag integration
+
+#![cfg(unix)]
 
 use ah_scenario_format::Scenario;
 use anti_halting_recorded_harness::stuck_commands::{

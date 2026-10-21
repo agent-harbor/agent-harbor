@@ -662,6 +662,10 @@ pub struct AgentSetupArgs {
 }
 
 /// `ah credentials email-forwarding …`.
+// `Setup`'s `PathBuf` options make it large enough on Windows (wider
+// `PathBuf`s) for clippy's `large_enum_variant` to fail `-D warnings` there
+// only; the value is parsed once per invocation.
+#[cfg_attr(windows, allow(clippy::large_enum_variant))]
 #[derive(Debug, Clone, Subcommand)]
 pub enum EmailForwardingCommands {
     /// Set up the login mailbox of a local account on a server and print its

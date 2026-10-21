@@ -1288,7 +1288,9 @@ mod tests {
         endpoint.stop().await;
     }
 
-    /// The hardening part of the real `claude --help`.
+    /// The hardening part of the real `claude --help`. Only the Unix stand-in
+    /// below uses it.
+    #[cfg(unix)]
     const STAND_IN_HELP: &str =
         "  --bare  Minimal mode\n  --setting-sources <sources>  x\n  --settings <file-or-json>  y";
 

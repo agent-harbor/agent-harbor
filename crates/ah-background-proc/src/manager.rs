@@ -436,6 +436,7 @@ impl BackgroundProcessManager {
     ///
     /// [`InteractError::Unknown`] when nothing matches,
     /// [`InteractError::AmbiguousId`] when more than one does.
+    #[cfg(unix)]
     pub fn resolve(&self, id: &str) -> Result<Uuid, InteractError> {
         let id = id.trim();
         if id.is_empty() {

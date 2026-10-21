@@ -1398,7 +1398,11 @@ mod tests {
 
     /// The overflow uid stands for an unmapped owner only in a user namespace
     /// that does not map it.
-    #[cfg(unix)]
+    ///
+    /// Pure string parsing, so deliberately not `cfg(unix)`: it runs on every
+    /// OS, and it is what keeps `owner_is_unmapped` (gated
+    /// `any(target_os = "linux", test)`) from being dead code in non-Linux
+    /// test builds.
     #[test]
     fn only_an_unmapped_overflow_owner_counts_as_root() {
         // An Agent Harbor sandbox: only the caller's uid is mapped.

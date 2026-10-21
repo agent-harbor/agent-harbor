@@ -18532,6 +18532,7 @@ mod tests {
     }
 
     /// The launch plan a task envelope with `sandbox_type` renders.
+    #[cfg(unix)]
     fn sandboxed_launch_plan(
         sandbox_type: &str,
     ) -> crate::sub_session_workspace::SubSessionLaunchPlan {

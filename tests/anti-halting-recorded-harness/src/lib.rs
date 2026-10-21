@@ -19,7 +19,11 @@
 //! per suite: a second copy would be a second definition of what Claude
 //! Code's Bash tool does, which is the one thing these tests must not get
 //! wrong independently.
+//!
+//! Unix only, like the process tree and relay it drives: on other targets
+//! the crate is empty.
 
+#![cfg(unix)]
 #![allow(dead_code)]
 
 pub mod stuck_commands;
