@@ -172,6 +172,7 @@ pub mod pending_request;
 pub mod process_pool;
 pub mod prompt_stdin;
 pub mod pty_running_agent;
+pub mod request_capture;
 pub mod resumed_session;
 // The headless half of the safety-prompt gate: the MCP permission-prompt tool
 // Claude Code consults in `-p`, where there is no confirmation screen for a

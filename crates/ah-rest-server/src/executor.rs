@@ -5152,12 +5152,13 @@ impl TaskExecutor {
         // mock and cursor-agent fails its native auth / hosted validation (exit 1)
         // — see specs/3rd-Party-Agents/Cursor-Recording-Notes.md and
         // crates/ah-cli/tests/remote_agent_matrix.rs.
+        // Only a task that *requires* capture keeps cursor off the override:
+        // by default a launch with its own endpoint is not wrapped
+        // (specs/LLM-Request-Capture.md § "When capture runs").
         let request_capture_active = env_vars.iter().any(|(key, value)| {
-            key == "AH_REQUEST_CAPTURE"
-                && matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on" | "required"
-                )
+            key == ah_agents::request_capture::REQUEST_CAPTURE_ENV
+                && ah_agents::request_capture::RequestCaptureSetting::from_value(Some(value))
+                    == ah_agents::request_capture::RequestCaptureSetting::Required
         });
         let skip_llm_api_base_url_override = request_capture_active
             && internal_session.session.agent.agent.software == AgentSoftware::CursorCli;

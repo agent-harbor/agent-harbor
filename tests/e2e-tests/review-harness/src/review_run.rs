@@ -277,10 +277,13 @@ fn apply_mock_provider_env(command: &mut Command, proxy_root: &str, agent_home: 
         command.env_remove(key);
     }
 
-    // `AH_REQUEST_CAPTURE` would wrap the agent in the MITM proxy and REWRITE
-    // `ANTHROPIC_BASE_URL` to its own URL (`agent_launchers.rs:1218`), silently
-    // undoing the pin above.
-    command.env_remove("AH_REQUEST_CAPTURE");
+    // Request capture is on by default, and a capture wrapper REWRITES
+    // `ANTHROPIC_BASE_URL` to the MITM's own URL, silently undoing the pin
+    // above. A launch with its own base URL is not wrapped by default
+    // (specs/LLM-Request-Capture.md § "When capture runs"), but that depends
+    // on the pin reaching the launcher's environment through `ah review` and
+    // the daemon, so the opt-out is set explicitly.
+    command.env("AH_REQUEST_CAPTURE", "0");
 
     // Fence the PARENT's home so `ah` itself cannot touch the developer's real
     // profile. The child agent's home is fenced by `--home-isolation isolated`,
@@ -895,7 +898,7 @@ pub fn run_scripted_review(options: &ScriptedReviewOptions<'_>) -> Result<Script
         .env_remove("AH_DETACH_AGENTS")
         .env_remove("AH_RECORDINGS_DIR")
         .env_remove("AH_RECORD_OUT_FILE")
-        .env_remove("AH_REQUEST_CAPTURE")
+        .env("AH_REQUEST_CAPTURE", "0")
         .stdin(Stdio::null());
     if options.keep_workspaces {
         command.arg("--keep-workspaces");

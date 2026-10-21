@@ -1330,6 +1330,22 @@ fn find_native_command_trace_shim_for_proxy(proxy_bin: &str) -> Option<PathBuf> 
     None
 }
 
+/// Whether `dir` exists, or can be created, and accepts a new file: what the
+/// capture proxy needs for its CA, artifacts or socket. A `false` is logged,
+/// because the launch then runs uncaptured.
+fn capture_dir_is_writable(dir: &Path) -> bool {
+    let writable =
+        std::fs::create_dir_all(dir).and_then(|()| tempfile::NamedTempFile::new_in(dir).map(drop));
+    if let Err(error) = &writable {
+        tracing::warn!(
+            dir = %dir.display(),
+            %error,
+            "request capture needs a writable directory; launching without capture"
+        );
+    }
+    writable.is_ok()
+}
+
 /// Locate the `llm-api-proxy` executable for a transparent-capture wrapper.
 ///
 /// An explicit `AH_LLM_API_PROXY_BIN` (or `LLM_API_PROXY`) is authoritative:
@@ -1451,13 +1467,12 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     backend_override: Option<&str>,
     codex_auth: CodexCaptureAuth,
 ) -> Option<(String, Vec<String>, String)> {
+    // Whether to wrap at all is decided by the caller, through the one shared
+    // predicate (`ah_agents::request_capture::transparent_request_capture_enabled`,
+    // asked by `AgentStartArgs::request_capture_should_wrap_agent`). This
+    // function only builds the wrapper, and returns `None` when the host
+    // cannot provide one.
     let backend_override = backend_override.map(str::trim).filter(|backend| !backend.is_empty());
-    if backend_override.is_none() && !transparent_request_capture_requested() {
-        return None;
-    }
-    if std::env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() == Some("1") {
-        return None;
-    }
     // Transparent capture needs two things from the host: a way to redirect the
     // agent's outbound connects at the MITM listener, and a PROCESS-SCOPED way to
     // make the agent trust the per-session MITM CA (the spec forbids installing a
@@ -1528,14 +1543,24 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         return None;
     }
 
+    // The proxy writes its CA, capture artifacts and (unless the recorder
+    // supplied one) its notification socket here. A launch that cannot write
+    // them, such as one in a read-only static sandbox, is not captured: it
+    // fails open rather than handing the agent a wrapper that cannot start.
     let out_dir = request_capture_out_dir(agent, session_id);
-    let _ = std::fs::create_dir_all(&out_dir);
-    let notification_socket = std::env::var_os("AH_NOTIFICATION_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| request_capture_notification_socket(session_id));
-    if let Some(parent) = notification_socket.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if !capture_dir_is_writable(&out_dir) {
+        return None;
     }
+    let notification_socket = match std::env::var_os("AH_NOTIFICATION_SOCKET") {
+        Some(socket) => PathBuf::from(socket),
+        None => {
+            let socket = request_capture_notification_socket(session_id);
+            if !socket.parent().is_some_and(capture_dir_is_writable) {
+                return None;
+            }
+            socket
+        }
+    };
     let proxy_bin = find_llm_api_proxy_bin()?;
     let (inject_node_ca, inject_curl_ca, inject_codex_ca) = request_capture_ca_injection(agent);
     let acp_wraps_cursor = matches!(agent, AgentSoftware::Acp)
@@ -1777,6 +1802,17 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         }
         wrapper_args.push("--shim".to_string());
         wrapper_args.push(path.to_string_lossy().to_string());
+        // The shim is loaded into the agent and every command it runs, and
+        // by default logs to stderr. Keep it quiet there unless the operator
+        // asked for its log, as the recorder does when it injects the shim
+        // (`ah_tui::record::command_trace_shim_env_vars`): capture is on by
+        // default, so its log would otherwise reach every agent's output.
+        for key in ["AH_CMDTRACE_LOG", "STACKABLE_HOOKS_LOG"] {
+            if std::env::var_os(key).is_none() {
+                wrapper_args.push("--child-env-template".to_string());
+                wrapper_args.push(format!("{key}=0"));
+            }
+        }
     }
     // Outbound Secret Shielding (M1 request + M2 response): thread the resolved
     // secret-shielding launch flags into the proxy so a real session activates
@@ -1913,18 +1949,6 @@ fn append_loopback_mitm_route(routes: &mut Vec<String>, source_host: &str, loopb
         return;
     };
     routes.push(format!("{loopback_host}={route_value}"));
-}
-
-fn transparent_request_capture_requested() -> bool {
-    std::env::var("AH_REQUEST_CAPTURE")
-        .ok()
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on" | "required"
-            )
-        })
-        .unwrap_or(false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4245,29 +4269,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial(env)]
-    fn request_capture_active_marker_disables_nested_wrapper() {
-        let _active = EnvGuard::set("AH_REQUEST_CAPTURE_ACTIVE", "1");
-        let existing_file = existing_test_file();
-        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
-        let _route = EnvGuard::set(
-            "AH_REQUEST_CAPTURE_ROUTE",
-            "api.openai.com=https://api.openai.com",
-        );
-        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
-
-        let wrapped = wrap_command_with_transparent_request_capture(
-            AgentSoftware::Codex,
-            "codex".to_string(),
-            vec!["exec".to_string(), "say hi".to_string()],
-            "session",
-            None,
-        );
-
-        assert!(wrapped.is_none());
-    }
-
-    #[test]
-    #[serial_test::serial(env)]
     fn request_capture_default_routes_cover_supported_agent_hosts() {
         let _backend = EnvGuard::unset("AH_REQUEST_CAPTURE_BACKEND");
 
@@ -4486,6 +4487,57 @@ mod tests {
         assert!(
             !args.iter().any(|arg| arg == "--agent-version"),
             "no --agent-version when the version is unknown: {args:?}"
+        );
+    }
+
+    /// Capture is on by default, so the shim the wrapper loads into the agent
+    /// (and every command the agent runs) must not log to their stderr
+    /// unless the operator asked for its log; an explicit setting is kept.
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_keeps_the_shim_quiet_unless_asked() {
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.anthropic.com=https://api.anthropic.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _socket = EnvGuard::unset("AH_NOTIFICATION_SOCKET");
+        let wrap = || {
+            wrap_command_with_transparent_request_capture(
+                AgentSoftware::Claude,
+                "claude".to_string(),
+                vec!["--print".to_string()],
+                "session",
+                None,
+            )
+            .expect("wrapper should be configured")
+            .1
+        };
+        let templates = |args: &[String]| -> Vec<String> {
+            args.windows(2)
+                .filter(|pair| pair[0] == "--child-env-template")
+                .map(|pair| pair[1].clone())
+                .collect()
+        };
+
+        let _log = EnvGuard::unset("AH_CMDTRACE_LOG");
+        let _hooks_log = EnvGuard::unset("STACKABLE_HOOKS_LOG");
+        let quiet = templates(&wrap());
+        for expected in ["AH_CMDTRACE_LOG=0", "STACKABLE_HOOKS_LOG=0"] {
+            assert!(quiet.iter().any(|t| t == expected), "{quiet:?}");
+        }
+
+        let _log = EnvGuard::set("AH_CMDTRACE_LOG", "1");
+        let _hooks_log = EnvGuard::set("STACKABLE_HOOKS_LOG", "1");
+        let asked = templates(&wrap());
+        assert!(
+            !asked.iter().any(|t| t.starts_with("AH_CMDTRACE_LOG=")
+                || t.starts_with("STACKABLE_HOOKS_LOG=")),
+            "an operator's own setting reaches the agent unchanged: {asked:?}"
         );
     }
 

@@ -2741,7 +2741,23 @@ async fn run_raw_tls_mitm_launch(
     }
     redirector.inject(&mut child);
 
-    let status = child.status().await?;
+    // The launcher waits for this process in the agent's place, so a stop
+    // addressed to it must reach the agent, and the agent must not outlive
+    // it. On Linux the agent runs as this process's stand-in: termination
+    // signals are passed on, the agent dies with this process, and the exit
+    // code is the agent's (`ah_proc_contain::forward_signals`).
+    #[cfg(target_os = "linux")]
+    let exit_code = {
+        let mut agent = child.into_std();
+        let status = tokio::task::spawn_blocking(move || {
+            ah_proc_contain::forward_signals::run_as_stand_in(&mut agent)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        ah_proc_contain::forward_signals::stand_in_exit_code(status)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let exit_code = child.status().await?.code().unwrap_or(128);
     // Graceful shutdown sequence:
     //
     // 1. Stop the accept loop so no new connection can enter the tracker.
@@ -2796,7 +2812,7 @@ async fn run_raw_tls_mitm_launch(
         ledger.write_summary(&out_dir.join(CACHE_AFFINITY_SUMMARY_FILE))?;
     }
 
-    Ok(status.code().unwrap_or(128))
+    Ok(exit_code)
 }
 
 fn expand_child_env_templates(

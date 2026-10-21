@@ -482,6 +482,40 @@
             echo "onnxruntime closure is portable (no /nix/store references)"
           '';
 
+      # The command-trace shim (`ah-command-trace-shim`, a cdylib). Transparent
+      # request capture injects it into the agent to redirect provider
+      # connects, so it ships beside `llm-api-proxy` in `ah-binary`.
+      ah-command-trace-shim-binary = workspaceRustPlatform.buildRustPackage rec {
+        pname = "ah-command-trace-shim";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = workspaceCargoLock;
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "--package"
+          "ah-command-trace-shim"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        postInstall = ''
+          mkdir -p "$out/lib"
+          shim="$(find target -type f \( -name 'libah_command_trace_shim.so' -o -name 'libah_command_trace_shim.dylib' \) | head -n1)"
+          if [ -z "$shim" ]; then
+            echo "ah-command-trace-shim shared library not found after cargo build" >&2
+            exit 1
+          fi
+          install -m 0644 "$shim" "$out/lib/$(basename "$shim")"
+        '';
+        meta = with pkgs.lib; {
+          description = "Agent Harbor command-trace and connect-redirect preload shim";
+          license = licenses.agpl3Only;
+        };
+      };
+
       # Build the ah binary from the workspace (unwrapped version for portable builds)
       # This version does not include the wrapper script, making it suitable for
       # portable distributions where the sandbox-tools path is not known at build time.
@@ -578,6 +612,16 @@
           "ah-command-relay"
           "--bin"
           "ah-command-relay"
+          # Transparent request capture is on by default
+          # (specs/LLM-Request-Capture.md § "When capture runs"). `ah agent
+          # start` looks for the capture proxy beside its own executable, and
+          # for the command-trace shim beside the proxy and in `../lib`, so
+          # both ship in this derivation's `bin/` and `lib/`. Without them an
+          # installed `ah` launches every agent uncaptured.
+          "--package"
+          "llm-api-proxy"
+          "--bin"
+          "llm-api-proxy"
         ];
         doCheck = false; # Skip tests for faster builds
         # Provide default sandbox tools dir to the binary and wrap to set env for runtime discovery
@@ -598,6 +642,13 @@
         # on a stock remote, which is exactly the gap this closes.
         postInstall = ''
           wrapProgram $out/bin/ah --set-default AH_SANDBOX_TOOLS_DIR ${sandbox-tools}
+
+          # The command-trace shim, beside the capture proxy's `../lib`,
+          # where `ah` and the proxy look for it. It is built on its own
+          # because cargo's `--bin` selectors above would skip its cdylib.
+          mkdir -p "$out/lib"
+          install -m 0644 ${ah-command-trace-shim-binary}/lib/libah_command_trace_shim.* "$out/lib/"
+          test -x "$out/bin/llm-api-proxy"
         ''
         # Linux packages ship the static-musl daemon built for their own host
         # architecture. The derivation below supports both x86_64 and aarch64,
@@ -846,6 +897,7 @@
               binaries = [
                 "ah"
                 "ah-fs-snapshots-daemon"
+                "llm-api-proxy"
               ];
             };
             meta = with pkgs.lib; {
@@ -866,6 +918,16 @@
 
             # ah-fs-snapshots-daemon - snapshot management daemon
             ln -s ${agent-harbor-cli-internal}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
+
+            # Transparent request capture helpers (on by default): the
+            # capture proxy and the command-trace shim it injects. `ah` finds
+            # them beside its own executable inside ah-binary; these links
+            # expose them from the installed package as well.
+            ln -s ${agent-harbor-cli-internal}/bin/llm-api-proxy $out/bin/llm-api-proxy
+            mkdir -p $out/lib
+            for shim in ${agent-harbor-cli-internal}/lib/libah_command_trace_shim.*; do
+              ln -s "$shim" "$out/lib/$(basename "$shim")"
+            done
 
             # M20: AI tools moved to agent-harbor-ai-tools package
           '';

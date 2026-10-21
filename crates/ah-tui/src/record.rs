@@ -21,6 +21,7 @@ use crate::viewer::{
     ViewerConfig, build_session_viewer_view_model, handle_mouse_click_for_view,
     launch_task_from_instruction, render_view_frame, update_row_metadata_with_autofollow,
 };
+use ah_agents::request_capture::{self, REQUEST_CAPTURE_ENV, RequestCaptureSetting};
 use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
 use ah_core::task_manager::SessionEvent as CoreSessionEvent;
 use ah_core::task_manager_ipc::{IpcListener, connect as ipc_connect};
@@ -1985,31 +1986,32 @@ fn should_recover_request_capture_artifacts(
             || out_dir.is_some_and(|path| path.join("captures.ndjson").is_file() || path.is_dir()))
 }
 
-fn request_capture_enabled_value(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on" | "required"
-    )
-}
-
 fn env_var_value<'a>(env_vars: &'a [(String, String)], key: &str) -> Option<&'a str> {
     env_vars.iter().find_map(|(env_key, value)| {
         (env_key == key && !value.trim().is_empty()).then_some(value.as_str())
     })
 }
 
-fn request_capture_enabled_from_env_vars(env_vars: &[(String, String)]) -> bool {
-    env_var_value(env_vars, "AH_REQUEST_CAPTURE")
-        .map(request_capture_enabled_value)
-        .unwrap_or(false)
+/// Whether the recorded child's environment *requires* transparent capture
+/// (`AH_REQUEST_CAPTURE=1`/`required`, see
+/// [`ah_agents::request_capture::RequestCaptureSetting`]).
+fn request_capture_required_in_env_vars(env_vars: &[(String, String)]) -> bool {
+    RequestCaptureSetting::from_value(env_var_value(env_vars, REQUEST_CAPTURE_ENV))
+        == RequestCaptureSetting::Required
 }
 
+/// Whether the recording was told that capture is required, by the recorder's
+/// own environment or the recorded child's.
+///
+/// This is deliberately the explicit requirement, not the default: it forces
+/// the command-trace shim into the recorded command and makes the recorder
+/// wait for capture artifacts even when none appeared. A default capture
+/// wrapper injects its own shim, and its artifacts are recovered from the
+/// output directory it creates (`should_recover_request_capture_artifacts`),
+/// so a default launch that captured nothing does not wait for them.
 fn transparent_request_capture_active_from_env(env_vars: &[(String, String)]) -> bool {
-    env::var("AH_REQUEST_CAPTURE")
-        .ok()
-        .map(|value| request_capture_enabled_value(&value))
-        .unwrap_or(false)
-        || request_capture_enabled_from_env_vars(env_vars)
+    RequestCaptureSetting::from_env(request_capture::process_env) == RequestCaptureSetting::Required
+        || request_capture_required_in_env_vars(env_vars)
 }
 
 fn request_capture_out_dir_from_env_vars(env_vars: &[(String, String)]) -> Option<PathBuf> {
@@ -2812,15 +2814,20 @@ mod request_capture_record_tests {
 
     #[test]
     fn transparent_request_capture_active_reads_recorded_child_environment() {
-        assert!(request_capture_enabled_value("required"));
-        assert!(request_capture_enabled_from_env_vars(&[(
+        assert!(request_capture_required_in_env_vars(&[(
+            "AH_REQUEST_CAPTURE".to_string(),
+            "required".to_string()
+        )]));
+        assert!(request_capture_required_in_env_vars(&[(
             "AH_REQUEST_CAPTURE".to_string(),
             "1".to_string()
         )]));
-        assert!(!request_capture_enabled_from_env_vars(&[(
+        assert!(!request_capture_required_in_env_vars(&[(
             "AH_REQUEST_CAPTURE".to_string(),
             "0".to_string()
         )]));
+        // The default (unset) is not a requirement.
+        assert!(!request_capture_required_in_env_vars(&[]));
         assert_eq!(
             request_capture_out_dir_from_env_vars(&[(
                 "AH_REQUEST_CAPTURE_OUT_DIR".to_string(),
@@ -6842,8 +6849,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // ToolResult or terminal-marker snapshots are the configured mechanism.
     let mut notification_socket_scope = None;
     let auto_notification_socket_path = if !args.no_monitoring
-        && env::var("AH_REQUEST_CAPTURE").ok().as_deref() != Some("0")
-        && env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() != Some("1")
+        && RequestCaptureSetting::from_env(request_capture::process_env)
+            != RequestCaptureSetting::Disabled
+        && !request_capture::request_capture_nested(request_capture::process_env)
         && args.notification_socket.is_none()
         && env::var_os("AH_NOTIFICATION_SOCKET").is_none()
         && command_is_ah_agent_start(&args.command, &args.args)

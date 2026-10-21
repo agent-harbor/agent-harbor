@@ -11846,6 +11846,7 @@ dependencies = [
  "ah-llm-cost",
  "ah-local-db",
  "ah-notification-routing",
+ "ah-proc-contain",
  "ah-rest-api-contract",
  "ah-rest-server",
  "ah-scenario-format",
