@@ -382,6 +382,11 @@ fn report_local_pointer_ok(command: &str, json: bool, summary: &str) -> Result<(
 
 impl ClickArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_click(&ga, &self).await;
+        }
         #[cfg(target_os = "macos")]
         {
             let button = match self.button {
@@ -646,6 +651,11 @@ fn finish_managed_pointer_result(
 
 impl ScrollArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_scroll(&ga, &self).await;
+        }
         #[cfg(target_os = "macos")]
         {
             // CGEvent scroll deltas are positive-up; the CLI's Down/Right
@@ -810,6 +820,11 @@ impl ScrollArgs {
 
 impl DragArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_drag(&ga, &self).await;
+        }
         #[cfg(target_os = "macos")]
         {
             let from = parse_coordinate_pair(&self.from)?;
