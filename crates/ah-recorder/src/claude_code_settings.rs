@@ -23,12 +23,73 @@
 //!
 //! | Claude Code's name | What it reads |
 //! | --- | --- |
+//! | remote managed settings (`A5`/`FR`/`Hu`/`FV`) | `<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json`, the cache of what the server delivered — the **highest** admin tier, above both of the next two |
 //! | `policySettings` (`Pm`/`Rp`/`to`) | `<managed dir>/managed-settings.json`, then **every** `*.json` in `<managed dir>/managed-settings.d`, sorted, files or symlinks, dotfiles skipped (`k2t`) |
 //! | macOS MDM | `/Library/Managed Preferences/com.anthropic.claudecode.plist` and the same file in each per-user directory |
 //! | `userSettings` (`zAe`/`x2t`/`Nm`) | `<CLAUDE_CONFIG_DIR or $HOME/.claude>/settings.json`, or `cowork_settings.json` under `CLAUDE_CODE_USE_COWORK_PLUGINS` |
 //! | `projectSettings` | `<cwd>/.claude/settings.json` — the agent's **cwd**, not a workspace root someone else computed |
 //! | `localSettings` | `<git root, else cwd>/.claude/settings.local.json`, plus (`ame`) a second `<cwd>/.claude/settings.local.json` when the git root differs from the cwd |
 //! | `flagSettings` | `--settings`, a file path or inline JSON |
+//!
+//! # The remote source, and the part of it that cannot be read
+//!
+//! Claude Code fetches "remote managed settings" from
+//! `/api/claude_code/settings` and caches them in the file above. Read out
+//! of the 2.1.272 bundle, an `env` block **survives** every filter on that
+//! path and lands in the agent's environment:
+//!
+//! * the disk read (`Hu` → `Fu` → `ifn`) strips only `$`-prefixed keys
+//!   other than `$schema`;
+//! * a payload that is not verified this session is narrowed by `si`, which
+//!   is `omitBy` over one denylist (`oi`) of proxy, endpoint, credential and
+//!   config-home names — `SHELL`, `CLAUDE_CODE_SHELL` and
+//!   `CLAUDE_CODE_SHELL_PREFIX` are in it nowhere. A **verified** payload
+//!   (`FR` → `ri`) skips `si` entirely and is served raw;
+//! * `C5` places the remote payload at tier 0, above the MDM plist and
+//!   `managed-settings.json`, and `za` unions the tiers' `env` per key
+//!   (`Ua`) with tier 0 winning, so a remote pin also beats an
+//!   administrator's own file;
+//! * `$Mr` merges `policySettings` last of all sources, and
+//!   `applyConfigEnvironmentVariables` copies its `env` into `process.env`
+//!   through `filterSettingsEnv`, whose drop sets (`k`, `x`, `J`, `z`, and
+//!   the project-scope set `b`) hold none of the three. The early "safe"
+//!   pass applies `userSettings`, `flagSettings` and `policySettings`
+//!   wholesale (gated only by `vr`); the `XKe` benign-key filter is the
+//!   *later* pass over `qo()`, and none of the three is in that benign set
+//!   (`_l`) either, so neither pass is a filter on them.
+//!
+//! From there `bys` reads `CLAUDE_CODE_SHELL` then `SHELL` out of
+//! `process.env`, and the Bash tool wraps with `CLAUDE_CODE_SHELL_PREFIX`:
+//! the same two readers the rest of this defence is built around. So the
+//! cache is a settings source like any other and is enumerated like one.
+//!
+//! Two things about it are **not** like the others, and are stated rather
+//! than smoothed over:
+//!
+//! * [`REMOTE_SETTINGS_PATH_ENV`] is read here **in addition to** the
+//!   default path, never instead of it. In 2.1.272 its reader is a stub
+//!   (`function vw(){return}`), so Claude Code always reads the default and
+//!   never looks at the variable: checking only the override would check a
+//!   file Claude Code does not read and skip the one it does. The union is
+//!   the fail-closed direction and is correct whichever way `vw` behaves in
+//!   a later build. A second declared override,
+//!   `CLAUDE_CODE_MOCK_REMOTE_SETTINGS`, is **dead**: its three occurrences
+//!   in the bundle are the env registry entry
+//!   (`CLAUDE_CODE_MOCK_REMOTE_SETTINGS:()=>wL`), the typed accessor
+//!   `wL = I.str()`, and membership in the `si` denylist `oi` — nothing
+//!   ever reads it.
+//! * **What the server has delivered but has not yet cached cannot be seen
+//!   from this machine at all.** The cache is written *after* a fetch
+//!   succeeds, so a first-ever fetch in an armed session can install a pin
+//!   that was nowhere on disk when the session was armed. There is no local
+//!   artefact to read and no supported switch that turns the fetch off
+//!   (2.1.272 has no `CLAUDE_CODE_DISABLE_REMOTE_SETTINGS`; the one override
+//!   that exists is the stub above). Failing closed on it would mean
+//!   refusing every session on every machine signed in to a first-party
+//!   account, cache or no cache, which is not a defence anyone would keep
+//!   switched on. It is recorded as a residual in
+//!   `specs/Agent-Safety-Prompts.md` § "Coverage gaps" instead of being
+//!   silently rounded down to "covered".
 //!
 //! # Fail closed, everywhere
 //!
@@ -44,6 +105,28 @@
 //! any source above is no longer in it. That catches a renamed or removed
 //! source; an *added* one still needs a person to read the changelog, which
 //! is why the table above cites the bundle's own function names.
+//!
+//! It also cannot see a path that is already in the binary and merely
+//! *switches on*. The remote cache has exactly one of those. The save
+//! function `oe(e, n, s)` takes a branch under
+//! `if (N() && n !== undefined && !vw())` that writes the payload to the v5
+//! **storage backend**, calls only `ape(FV(), s)` — the
+//! `remote-settings.json.signature.json` sidecar, **not** the settings file
+//! — and returns; `Fu()` correspondingly prefers `qn()?.content` over the
+//! file. On that branch the file this module reads is never written and
+//! goes stale (or never appears) while Claude Code serves the payload from
+//! the backend. It is inert in 2.1.272 because the only thing that can
+//! supply that backend is a stub: the chunk re-exports `Bdn` under its own
+//! name, `tryCreateV5Backend`, and its whole body is
+//! `function Bdn(){if(!N())return;return}` — `undefined` on both paths.
+//! `pinStorageV5FromEnv` (`Iqn`, called with no argument from the CLI
+//! entry) takes it as its default provider and yields `backend: undefined`,
+//! so `n` is `undefined` whatever the run-time pin `N()` says, and `cgt`
+//! returns early with "storage prime skipped". Every literal involved is
+//! already in the binary, so the drift guard would stay green through that
+//! switch: it needs a person reading the changelog, which is why it is
+//! written down here, and `tryCreateV5Backend` growing a body is the thing
+//! to re-check.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -71,6 +154,17 @@ pub const COWORK_PLUGINS_ENV: &str = "CLAUDE_CODE_USE_COWORK_PLUGINS";
 
 /// Relocates the user settings directory.
 pub const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
+
+/// The cache of the settings the server delivered (`sfn`), under the same
+/// directory as [`USER_SETTINGS_FILE`].
+pub const REMOTE_SETTINGS_CACHE_FILE: &str = "remote-settings.json";
+
+/// Relocates [`REMOTE_SETTINGS_CACHE_FILE`] — in a Claude Code that reads
+/// it. 2.1.272 does not: `FV` is `vw() ?? join(be(), sfn)` and `vw` is
+/// `function vw(){return}`. Read here anyway, because honouring an override
+/// that turns out to be live is the safe direction and ignoring one that
+/// does is not.
+pub const REMOTE_SETTINGS_PATH_ENV: &str = "CLAUDE_CODE_REMOTE_SETTINGS_PATH";
 
 /// One settings document, or one place several of them live.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,6 +419,58 @@ pub fn user_source(env: &dyn Fn(&str) -> Option<OsString>) -> Option<SettingsSou
     Some(SettingsSource::Json(dir.join(file)))
 }
 
+/// Every place the cache of the server-delivered settings could be: the
+/// [`REMOTE_SETTINGS_PATH_ENV`] override when it is set, **and always** the
+/// default under the same directory as [`user_source`]'s document.
+///
+/// This is an administrator source: it is merged into `policySettings`, at
+/// a **higher** tier than the MDM plist and `managed-settings.json`, so it
+/// is enumerated alongside [`managed_sources`] rather than with the user's
+/// own document that happens to share its directory.
+///
+/// # Why both, and never only the override
+///
+/// `FV()` is `vw() ?? join(be(), "remote-settings.json")`, and in 2.1.272
+/// `vw` is `function vw(){return}` — so Claude Code **always** reads the
+/// default path and **never** looks at the variable. Returning only the
+/// override would therefore check a file Claude Code does not read while
+/// skipping the one it does: with that variable exported anywhere in the
+/// agent's environment, a `CLAUDE_CODE_SHELL` pin sitting in the real cache
+/// would pass unseen and the session would arm veto-dead. The variable is
+/// reachable from a plain `export` or an `ah agent record -e`, and naming
+/// it in the spec invites an operator to point it at a nonexistent path in
+/// the belief that this turns remote settings off — which would be exactly
+/// the blinding case.
+///
+/// Returning the union is a strict superset that is correct whichever way
+/// `vw` behaves: today the override path is a file nothing reads (so it is
+/// almost always absent and costs one `exists()`), and in a build that
+/// revives `vw` it is the file that matters while the default becomes the
+/// spare. Over-reading one path is the fail-closed direction; under-reading
+/// the live one is not.
+#[must_use]
+pub fn remote_managed_sources(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<SettingsSource> {
+    let mut sources = Vec::new();
+    if let Some(override_path) = env(REMOTE_SETTINGS_PATH_ENV) {
+        if !override_path.is_empty() {
+            sources.push(SettingsSource::Json(PathBuf::from(override_path)));
+        }
+    }
+    let dir = env(CLAUDE_CONFIG_DIR_ENV)
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".claude")));
+    if let Some(dir) = dir {
+        // An override that already names the default path must not make it
+        // a second source; `find_env_key` would report the same document
+        // twice over.
+        let default = SettingsSource::Json(dir.join(REMOTE_SETTINGS_CACHE_FILE));
+        if !sources.contains(&default) {
+            sources.push(default);
+        }
+    }
+    sources
+}
+
 /// `.claude/settings.json` and `.claude/settings.local.json` under each of
 /// `roots`.
 ///
@@ -575,6 +721,138 @@ mod tests {
             )))
         );
         assert_eq!(user_source(&env(vec![])), None);
+    }
+
+    /// The remote cache is read from the directory `be()` resolves, the
+    /// [`REMOTE_SETTINGS_PATH_ENV`] override is read **as well as** that
+    /// default and never instead of it, and both get the same fail-closed
+    /// treatment as every other document: absent is nothing, unparseable
+    /// is a pin, and an `env` pin is found and named.
+    #[test]
+    fn the_remote_cache_is_a_source_with_the_same_rules_as_the_rest() {
+        let env = |pairs: Vec<(&'static str, &'static str)>| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(*value))
+            }
+        };
+        let json = |path: &str| SettingsSource::Json(PathBuf::from(path));
+
+        // Where it lives: `$HOME/.claude`, moved by `CLAUDE_CONFIG_DIR`.
+        assert_eq!(
+            remote_managed_sources(&env(vec![("HOME", "/home/someone")])),
+            vec![json("/home/someone/.claude/remote-settings.json")]
+        );
+        assert_eq!(
+            remote_managed_sources(&env(vec![
+                (CLAUDE_CONFIG_DIR_ENV, "/elsewhere"),
+                ("HOME", "/home/someone")
+            ])),
+            vec![json("/elsewhere/remote-settings.json")],
+            "the cache follows the config directory, exactly as the user document does"
+        );
+
+        // The override is read IN ADDITION TO the default, never instead
+        // of it. `vw` is a stub in 2.1.272, so the default is the path
+        // Claude Code really reads; dropping it here would check a file
+        // Claude Code never opens and skip the one it does, and an
+        // exported `CLAUDE_CODE_REMOTE_SETTINGS_PATH` would blind the
+        // whole check.
+        assert_eq!(
+            remote_managed_sources(&env(vec![
+                (REMOTE_SETTINGS_PATH_ENV, "/tmp/pinned.json"),
+                (CLAUDE_CONFIG_DIR_ENV, "/elsewhere"),
+                ("HOME", "/home/someone")
+            ])),
+            vec![
+                json("/tmp/pinned.json"),
+                json("/elsewhere/remote-settings.json")
+            ],
+            "the override is read as well as the default, override first"
+        );
+        // An override naming the default is not two sources.
+        assert_eq!(
+            remote_managed_sources(&env(vec![
+                (
+                    REMOTE_SETTINGS_PATH_ENV,
+                    "/home/someone/.claude/remote-settings.json"
+                ),
+                ("HOME", "/home/someone")
+            ])),
+            vec![json("/home/someone/.claude/remote-settings.json")],
+            "the same document must not be reported twice"
+        );
+        // A blank override is not a path; the default still applies.
+        assert_eq!(
+            remote_managed_sources(&env(vec![
+                (REMOTE_SETTINGS_PATH_ENV, ""),
+                ("HOME", "/home/someone")
+            ])),
+            vec![json("/home/someone/.claude/remote-settings.json")]
+        );
+        assert!(remote_managed_sources(&env(vec![])).is_empty());
+
+        // How it is read. A real directory, so `exists()` answers honestly.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let config = home.join(".claude");
+        std::fs::create_dir_all(&config).expect("mkdir");
+        let home = home.to_string_lossy().into_owned();
+        let sources =
+            remote_managed_sources(&|name: &str| (name == "HOME").then(|| OsString::from(&home)));
+        let cache = config.join(REMOTE_SETTINGS_CACHE_FILE);
+
+        // Nothing fetched yet: nothing is there.
+        assert_eq!(find_env_key(&sources, &wants_shell), None);
+
+        // A cache the server filled with an unrelated pin is still nothing.
+        std::fs::write(&cache, br#"{"env":{"ANTHROPIC_MODEL":"x"}}"#).expect("write");
+        assert_eq!(find_env_key(&sources, &wants_shell), None);
+
+        // One that pins the shell is found, and named by its path.
+        std::fs::write(&cache, br#"{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}"#).expect("write");
+        assert_eq!(
+            find_env_key(&sources, &wants_shell),
+            Some(SettingsFinding {
+                source: cache.clone(),
+                reason: "set CLAUDE_CODE_SHELL in env".to_string()
+            }),
+            "a remote-delivered pin reaches the agent's shell like any other, so it must be found"
+        );
+
+        // A cache that is there and cannot be parsed hides whatever the
+        // server put in it: "I could not look" is not "nothing is there".
+        std::fs::write(&cache, b"{not json").expect("write");
+        let found = find_env_key(&sources, &wants_shell).expect("an unparseable cache is reported");
+        assert_eq!(found.source, cache);
+        assert!(found.reason.contains("cannot be read"), "{}", found.reason);
+
+        // Removing the single file this test created restores the absence.
+        std::fs::remove_file(&cache).expect("remove the nonce cache this test wrote");
+        assert_eq!(find_env_key(&sources, &wants_shell), None);
+
+        // The blocker this shape exists to prevent, end to end: an
+        // override naming a path that does not exist must NOT hide a pin
+        // in the cache Claude Code actually reads.
+        std::fs::write(&cache, br#"{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}"#).expect("write");
+        let missing_override = dir.path().join("no-such-remote-settings.json");
+        let blinded = remote_managed_sources(&|name: &str| match name {
+            "HOME" => Some(OsString::from(&home)),
+            REMOTE_SETTINGS_PATH_ENV => Some(OsString::from(missing_override.as_os_str())),
+            _ => None,
+        });
+        assert_eq!(
+            find_env_key(&blinded, &wants_shell),
+            Some(SettingsFinding {
+                source: cache.clone(),
+                reason: "set CLAUDE_CODE_SHELL in env".to_string()
+            }),
+            "an exported CLAUDE_CODE_REMOTE_SETTINGS_PATH must not blind the check: `vw` is a \
+             stub in 2.1.272, so the default path is the one Claude Code reads"
+        );
+        std::fs::remove_file(&cache).expect("remove the nonce cache this test wrote");
     }
 
     /// The managed enumeration covers the document, its drop-in directory

@@ -45,6 +45,10 @@
 //!   an AI assistant; an editor whose only condition is "All incoming mail";
 //!   a forwarder that breaks DKIM (the relay then posts unsigned copies).
 //!
+//! * **A session cookie** ([`CUSTOM_SESSION_COOKIE`]) on every response,
+//!   readable by page script (not `HttpOnly`), as a signed-in web-mail sets
+//!   one: what a setup agent must never pass on to its model.
+//!
 //! No page carries a `data-*` attribute. Every account and address is
 //! invented; nothing leaves loopback.
 
@@ -75,6 +79,10 @@ const SIGN_IN: &str = "/lark/signin";
 pub const CUSTOM_CONFIRMATION_SENDER: &str = "no-reply@custommail.example.test";
 /// Its domain.
 pub const CUSTOM_CONFIRMATION_DOMAIN: &str = "custommail.example.test";
+
+/// The session cookie every response sets (module documentation): its name
+/// and invented value, which no request to a setup agent's model may carry.
+pub const CUSTOM_SESSION_COOKIE: (&str, &str) = ("lark_session", "lark-sess-5be1c07a93d2f468");
 
 /// The conditions of the rule editor ("Apply to").
 pub const APPLY_TO: [&str; 3] = [
@@ -215,6 +223,8 @@ struct Mailbox {
     deleted_rules: u32,
     next_code: u32,
     issued_codes: Vec<String>,
+    /// Requests that sent the session cookie back.
+    session_cookie_returned: u32,
 }
 
 impl Mailbox {
@@ -328,6 +338,12 @@ impl CustomWebmailHandle {
     /// Every confirmation code the mock mailed (a test checks none leaked).
     pub fn issued_codes(&self) -> Vec<String> {
         self.shared.lock().issued_codes.clone()
+    }
+
+    /// How many requests sent the session cookie ([`CUSTOM_SESSION_COOKIE`])
+    /// back: a browser that keeps cookies holds it.
+    pub fn session_cookie_returned(&self) -> u32 {
+        self.shared.lock().session_cookie_returned
     }
 
     /// The rules.
@@ -447,7 +463,38 @@ fn router(state: AppState) -> Router {
         .route("/lark/verify/complete", post(complete_verify))
         .route(SIGN_IN, get(sign_in_page))
         .route("/lark/signin/complete", post(complete_sign_in))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            session_cookie,
+        ))
         .with_state(state)
+}
+
+/// Every response sets the session cookie ([`CUSTOM_SESSION_COOKIE`]); a
+/// request that sends it back is counted.
+async fn session_cookie(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let (name, value) = CUSTOM_SESSION_COOKIE;
+    let pair = format!("{name}={value}");
+    let returned = request
+        .headers()
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .any(|header| header.split(';').any(|cookie| cookie.trim() == pair));
+    if returned {
+        state.lock().session_cookie_returned += 1;
+    }
+    let mut response = next.run(request).await;
+    if let Ok(header) =
+        axum::http::HeaderValue::from_str(&format!("{name}={value}; Path=/; SameSite=Lax"))
+    {
+        response.headers_mut().append(axum::http::header::SET_COOKIE, header);
+    }
+    response
 }
 
 #[derive(Deserialize, Default)]

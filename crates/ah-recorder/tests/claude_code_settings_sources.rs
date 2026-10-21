@@ -11,11 +11,15 @@
 //! is what a renamed or removed source looks like.
 //!
 //! What it cannot catch is an **added** source: a new file Claude Code
-//! starts reading leaves a literal nobody is looking for. That is stated
-//! here and in the module's documentation rather than papered over, and it
-//! is why the module cites the bundle's own function names (`zAe`, `x2t`,
-//! `to`, `Pm`, `Nm`, `ame`) — the next person re-deriving the list has the
-//! same handholds.
+//! starts reading leaves a literal nobody is looking for. Nor can it catch
+//! a path already in the binary that merely **switches on** — the remote
+//! cache has one, `oe`'s storage-backend branch, which stops writing
+//! `remote-settings.json` altogether and whose literals are all present
+//! today, so this test stays green the day it becomes reachable (see the
+//! module's documentation). Both limits are stated rather than papered
+//! over, and are why the module cites the bundle's own function names (`zAe`, `x2t`,
+//! `to`, `Pm`, `Nm`, `ame`, and `A5`/`FR`/`Hu`/`FV`/`oe` for the remote
+//! cache) — the next person re-deriving the list has the same handholds.
 //!
 //! The binary is the **pinned** one: the test fails rather than skips when
 //! it cannot be found, because a version-drift guard that quietly does not
@@ -130,6 +134,14 @@ fn every_enumerated_settings_source_is_still_in_the_pinned_claude_code() {
             settings::CLAUDE_CONFIG_DIR_ENV.to_string(),
         ),
         (
+            "the remote-settings cache",
+            settings::REMOTE_SETTINGS_CACHE_FILE.to_string(),
+        ),
+        (
+            "the remote-settings path override",
+            settings::REMOTE_SETTINGS_PATH_ENV.to_string(),
+        ),
+        (
             "the project-local document",
             "settings.local.json".to_string(),
         ),
@@ -154,7 +166,7 @@ fn every_enumerated_settings_source_is_still_in_the_pinned_claude_code() {
         "Claude Code {} ({}) no longer carries the marker of {} settings source(s) that \
          `ah_recorder::claude_code_settings` claims to cover: {}. Re-derive the enumeration \
          against this version's bundle (its own names are `zAe`, `x2t`, `to`, `Pm`, `Nm`, \
-         `ame`) and update the module, the test and \
+         `ame`, `A5`, `FR`, `Hu`, `FV`, `oe`) and update the module, the test and \
          `specs/Agent-Safety-Prompts.md` § \"Coverage gaps\" together.",
         claude_version(),
         image.display(),

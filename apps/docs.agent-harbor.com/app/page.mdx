@@ -1,16 +1,103 @@
 # Agent Harbor
 
-If there's a **long-running, code-heavy** task in your organization, you can run it with Agent Harbor.
+Agent Harbor is the operating environment and fleet control plane for AI agents. It wraps third-party coding and specialist agents (`claude`, `codex`, `gemini`, `grok`, `copilot`, `amp`, `cursor`, `opencode`, `qwen`, `goose`, `agy`) in OS-native sandboxes, copy-on-write filesystem branches, outbound secret shielding, and multi-host fleet orchestration.
 
-- QA agents testing new releases on every operating system and posting bug fixes in company channels.
-- Coding agents implementing a well defined spec for an entire feature or business line over days.
-- Agents constantly refreshing docs with up-to-date context on your codebase.
+## Three Ways to Get Started
 
-All running in isolated workspaces locally, in the cloud or on your cluster in Agent Harbor's copy-on-write filesystem, 100x more disk-efficient than git worktrees.
+Choose the adoption path that fits your workflow. Every path shares the same CLI (`ah`), recording format (`.ahr`), and security boundaries.
 
-## TUI at a glance
+### 1. Install, Log In & Launch Across Your Fleet
 
-The interactive TUI is the main way to manage tasks and sessions. Launch it with `ah` and create tasks, watch runs, and replay sessions from one place.
+Install the `ah` CLI on your workstation, authenticate with `ah login`, and dispatch tasks across all of your machines from [agent-harbor.com](https://agent-harbor.com), the Agent Harbor Desktop App, the Terminal UI (`ah tui`), or mobile and chat surfaces.
+
+```bash
+# macOS / Linux / WSL (POSIX shell)
+curl -fsSL https://install.agent-harbor.com | sh
+
+# Windows (PowerShell)
+irm https://install.agent-harbor.com/windows | iex
+```
+
+Sign in to connect your machine to the fleet and synchronise your encrypted credential vault:
+
+```bash
+ah login
+ah tui
+```
+
+See the [Quickstart](/getting-started/quickstart) and [Multi-Host Fleet & Cloud Executors](/features/fleet-and-cloud) for complete setup instructions.
+
+### 2. Change Nothing — Prepend `ah` (`ah <agent>` Minimal-Impact Mode)
+
+Keep your exact terminal workflow by prepending `ah` to any supported agent command:
+
+```bash
+ah claude "Refactor the session router"
+ah codex "Fix the failing unit test in auth.rs"
+ah gemini "Audit the API schema"
+ah grok "Optimise the query planner"
+ah copilot "Update the GitHub Actions workflow"
+ah amp "Extract the billing interface"
+ah cursor "Wire the settings modal"
+ah opencode "Add integration tests"
+ah qwen "Translate the CLI messages"
+ah agy "Review the module boundaries"
+```
+
+When you invoke `ah <agent>`, Agent Harbor runs in **minimal-impact mode** and configures five behaviours automatically:
+
+- **Native agent TUI (`--agent-ui-style native`)**: You interact with the underlying agent's native terminal interface and pass native flags directly or after `--`.
+- **Default local OS sandbox (`--sandbox-type local`)**: Filesystem writes, process trees, and network access are isolated by default while credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`) remain hidden.
+- **In-place working copy (`--working-copy in-place`)**: The agent works directly in your current repository checkout without moving paths, automatically upgrading to an isolated branch when `--from-snapshot`, `--starting-point`, or `--branch` is specified.
+- **Live anti-halting supervision**: Stalled turns, interactive prompt loops, and background process hangs are detected and recovered automatically.
+- **Automatic remote control and session persistence (`events.ahr` streaming)**: Every run records a full terminal and event timeline (`events.ahr`). When a remote server is configured and you are signed in (`ah login`), the local daemon enrols your workstation over QUIC and streams live sessions to the control plane so you can attach (`ah session attach <id>`) from any device.
+- **Automatic sandbox pass-through**: If you disable the native sandbox or permission prompts on the command line (for example `ah claude --dangerously-skip-permissions ...` or `ah claude ... -- --dangerously-skip-permissions` / `--yolo`), Agent Harbor automatically disables its own sandbox (`--no-sandbox`) while forwarding the flag to the third-party agent.
+
+Read [Direct Agent Launchers & Minimal-Impact Mode](/features/minimal-impact-mode) for the full option surface, GUI launchers (`ah cursor-gui`, `ah antigravity`), empty starts, and detached sessions.
+
+### 3. Self-Host the Agent Harbor Hub
+
+Deploy your own control plane using prepared cloud images (AWS AMI, Google Compute Engine, Azure Compute Gallery, Hetzner, DigitalOcean, Oracle Cloud Infrastructure, Docker, or NixOS) or start the unified server directly on any host:
+
+```bash
+ah server start \
+  --rest-host 0.0.0.0 \
+  --rest-port 3001 \
+  --fleet-listen 0.0.0.0:4433 \
+  --server-ca-cert /etc/agent-harbor/ca.pem \
+  --server-ca-key /etc/agent-harbor/ca-key.pem \
+  --server-token-key /etc/agent-harbor/token.key \
+  --db-path /var/lib/agent-harbor/state.sqlite
+```
+
+Enrol workstations with `ah login --server https://ah.example.com` or enrol shared build hosts and cloud VMs with `ah executors mint-token` and `ah enroll install`. See [Multi-Host Fleet, Cloud Executors & Self-Hosting](/features/fleet-and-cloud) for deployment guides.
+
+---
+
+## Talking to the Manager Agent: Your C-Suite of Executives
+
+Interacting with Agent Harbor's **Manager Agent** operates like briefing a C-suite of executives — a **VP of Engineering**, **Chief Marketing Officer (CMO)**, **Chief Financial Officer (CFO)**, and **General Counsel** — who coordinate hundreds of concurrent specialist agents across **development, marketing, finance, and legal**:
+
+| Executive Domain                         | Specialist Responsibilities                                                                                                  | Key Commands & Surfaces                                                    |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| **Engineering (VP of Engineering)**      | Architecture specs, milestone planning, multi-OS implementation loops, automated 12-lens code reviews, and regression triage | `ah spec`, `ah plan`, `ah implement`, `ah review`, `ah branch`             |
+| **Marketing (CMO)**                      | Competitive feature discovery, launch copy, product documentation suites, and browser-automated research                     | `ah research`, `ah ask --deep-research`, `ah bundle`, `--with <extension>` |
+| **Finance (CFO)**                        | Account quota tracking, per-session token cost attribution, cloud VM TTL budgets, and billing model verification             | `ah session cost`, `ah bundle commercial-model`, `[llm-proxy]`             |
+| **Legal & Compliance (General Counsel)** | Licence compliance reviews, outbound secret shielding, sandbox audit logs, and repository-scoped LLM account governance      | `ah session audit`, `--secret-shield strict`, `[repo.llm-policy]`          |
+
+Explore [C-Suite Manager Agent, Roles & Extensions](/features/manager-agent) to configure roles (`--role`), extensions (`--with`), and inbound communication channels (`ah manager join`).
+
+---
+
+## Three-Tier Architecture at a Glance
+
+Agent Harbor separates coordination, execution, and human interaction into three tiers:
+
+1. **Central Hub (`agent-harbor.com` or Self-Hosted `ah server start`)**: Maintains the task and session registry, routes encrypted vault blobs without holding plaintext keys, serves the REST/SSE and ACP APIs, and terminates inbound mTLS QUIC connections from executors.
+2. **Enlisted Executors (Workstations, Servers & Auto-Scaled Cloud VMs)**: Run `ah` agent sessions inside OS-native sandboxes and copy-on-write branches (`ZFS`, `Btrfs`, `APFS`, `ReFS`, `AgentHarborFS`). Executors dial outbound over mTLS QUIC via `ah login` (personal machines) or `ah enroll install` (shared servers and cloud VMs), requiring zero open inbound firewall ports.
+3. **Personal Devices as Control Surfaces**: Start, observe, attach to, and steer sessions from the Web UI, the native macOS/Linux/Windows Desktop App, the Terminal TUI (`ah tui` and `ah session attach`), the Mobile PWA, chat bots (`Slack`, `Discord`, `Microsoft Teams`, `Telegram`, `Email`), and real-time Voice (`ah voice`).
+
+Read [Architecture & Under the Hood](/project) for the full topology and subsystem breakdown.
 
 <div
   className="relative w-full rounded-lg overflow-hidden"
@@ -25,8 +112,21 @@ The interactive TUI is the main way to manage tasks and sessions. Launch it with
   />
 </div>
 
-## Core features
-
-Four pillars of Agent Harbor: sandboxing, anti-halting, multi-OS workflows, and recording. Pick a card to dive deeper.
+## Core Capabilities
 
 <FeatureBubbles />
+
+## Documentation Map
+
+| Section                                                                 | What You Will Learn                                                                                        |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| [Quickstart](/getting-started/quickstart)                               | Complete the three onboarding paths in under five minutes                                                  |
+| [Installation](/getting-started/installation)                           | Install via `install.agent-harbor.com`, APT, DNF, Homebrew, Scoop, or Nix                                  |
+| [Direct Launchers & Minimal-Impact Mode](/features/minimal-impact-mode) | Use `ah claude`, `ah codex`, `ah gemini`, `ah grok`, GUI launchers, empty starts, and `--detach`           |
+| [Sandboxing, Egress & Sudo Brokers](/features/sandboxing)               | Configure `--sandbox-type`, `--allow-dynamic-domains`, and `--allowed-sudo-commands`                       |
+| [Outbound Secret Shielding](/features/secret-shielding)                 | Tokenise `.env` files, keys, and credentials before requests leave your machine                            |
+| [CoW Branches & Time Travel](/features/time-travel)                     | Create instant branches (`ah branch`), inspect snapshots, and fork session timelines (`ah session branch`) |
+| [Multi-Host Fleet & Self-Hosting](/features/fleet-and-cloud)            | Enrol executors (`ah login`, `ah enroll`), provision cloud VMs, and self-host the hub                      |
+| [C-Suite Manager Agent & Extensions](/features/manager-agent)           | Coordinate cross-department workflows, roles (`--role`), extensions (`--with`), chat bots, and voice       |
+| [Using Agent Harbor from an AI Agent](/guides/agent-supervision)        | Supervise child agents programmatically via `IN_AGENT_SHELL`, `--detach`, and `ah session prompt`          |
+| [CLI Reference](/cli)                                                   | Complete reference for `ah` commands, subcommands, and global flags                                        |

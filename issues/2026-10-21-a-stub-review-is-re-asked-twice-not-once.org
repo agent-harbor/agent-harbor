@@ -1,0 +1,42 @@
+#+TITLE: The spec review re-asks a stub reviewer twice, where its test expects one retry
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ 770a64e97a (agents), Linux x86_64 (NixOS)
+  :area: crates/ah-cli/src/spec.rs (spec::tests::a_stub_review_is_recorded_unreadable_not_clean, the review-only path)
+  :END:
+
+* Observed
+
+  #+begin_src text
+  FAIL ah-cli spec::tests::a_stub_review_is_recorded_unreadable_not_clean
+  panicked at crates/ah-cli/src/spec.rs:8555:9:
+  assertion `left == right` failed: a stub is re-asked once
+    left: 3
+   right: 2
+  #+end_src
+
+  The test's mock "security" reviewer answers every request with a stub
+  (=(1)=). The review-only run (=run_review_only_with_query=) dispatched it
+  three times; the test expects the first dispatch plus one retry. The test
+  fails on every run on a clean =agents= checkout.
+
+* Expected
+
+  The test's own contract: a stub review is re-asked once and then recorded
+  as unreadable, not clean. Either the review path retries once more than
+  that contract says (a regression in the retry count), or the contract
+  changed and the test was not updated; which one is not established here.
+
+* Evidence
+
+  #+begin_src sh
+  # inside the dev shell, on origin/agents 770a64e97a
+  cargo nextest run -p ah-cli --profile single --lib \
+    -E 'test(=spec::tests::a_stub_review_is_recorded_unreadable_not_clean)'
+  #+end_src
+
+  Found while reviewing Credential-Automation M23 part T2B, whose =ah-cli=
+  run hit it; the same test fails on the baseline without that change.

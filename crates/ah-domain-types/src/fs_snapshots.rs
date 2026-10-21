@@ -33,7 +33,7 @@ pub enum SnapshotProviderKind {
 #[serde(rename_all = "kebab-case")]
 pub enum WorkingCopyMode {
     /// Guarantee source repo isolation: try CoW overlay, fall back to worktree.
-    /// Never falls back to in-place. This is the default.
+    /// Never falls back to in-place.
     ///
     /// Accepts the CLI value `auto` (the spec-mandated name per
     /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` §"Configuration")

@@ -163,7 +163,9 @@ pub trait ToJsonOverrides {
 #[derive(clap::Parser)]
 #[command(
     name = "ah",
-    about = "Agent Harbor CLI",
+    bin_name = "ah",
+    about = "Agent Harbor CLI — run, sandbox, record, and orchestrate AI agents across your local machine and fleet.",
+    long_about = "Agent Harbor CLI (`ah`) — run, sandbox, record, and orchestrate AI coding and enterprise agents across your local machine and remote fleet.\n\nQuick start:\n  • Prepend `ah` to any supported agent command (minimal-impact mode — native TUI, local OS sandbox, in-place working copy, anti-halting, and automatic remote control + session persistence when logged in):\n      ah claude \"Fix the failing auth test\"\n      ah codex \"Refactor the parser\"\n  • Launch detached background sessions and drive them asynchronously:\n      ah claude --detach \"Implement feature X\"\n      ah session list\n      ah session logs <session-id>\n      ah session prompt <session-id> \"Add unit tests\"\n  • Create isolated copy-on-write branches for parallel agents:\n      ah branch create --name exp-1\n      ah claude --branch exp-1 \"Try the alternative approach\"",
     version = version::long_version_static(),
     long_version = version::long_version_static(),
     propagate_version = true

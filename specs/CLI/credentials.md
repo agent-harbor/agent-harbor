@@ -392,8 +392,10 @@ DESCRIPTION
            shipped playbook (options and status in Email-Login-Link-Forwarding.md § 4, "Tier-1
            Playbook Contract"). `--mode agent-interactive --webmail-url <URL>` (M23 Tier 2 part
            T2A; Email-Login-Link-Forwarding.md § 5, "Tier-2 Interactive Setup Agent Contract")
-           validates its options (`--surface desktop` is refused) and stops with
-           `no-llm-endpoint` before anything is created until the LLM policy of part T2B.
+           validates its options (`--surface desktop` is refused), resolves the setup agent's
+           model on the deployment's LLM API proxy (`AH_DEFAULT_LLM_PROVIDER_URL`, the model
+           `--llm-model` names or `AH_DEFAULT_LLM_PROVIDER_MODEL`; part T2B) and stops with
+           `no-llm-endpoint` before anything is created when no proxy is configured.
            `--mode auto` exits non-zero with "not implemented yet (CM5)". Planned:
            `--mode manual --provider <PROVIDER> --copy`, a
            `verify <ACCOUNT>` command, and the opt-in, not least-privilege `--mode imap-read
@@ -544,9 +546,10 @@ DESCRIPTION
   [ah credentials email-forwarding](#ah-credentials-email-forwarding). `--mode playbook` with
   `--via api` (M23 part A) and `--via browser` with `--browser-profile` (M23 part A2) for Gmail
   and Google Workspace are implemented, tested against hermetic mocks; the M23 live verification
-  against a real account is pending. `--mode agent-interactive` (Tier 2) is implemented to the
-  harness, the gate and the activation (part T2A), and refuses `no-llm-endpoint` until its LLM
-  policy (part T2B). `--mode auto` and `--all-claude` remain planned
+  against a real account is pending. `--mode agent-interactive` (Tier 2) is implemented: the
+  harness, the gate and the activation (part T2A) and the LLM policy on the deployment's LLM API
+  proxy (part T2B), tested hermetically; the live-model evaluation and a run against a real
+  web-mail are pending. `--mode auto` and `--all-claude` remain planned
   ([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`

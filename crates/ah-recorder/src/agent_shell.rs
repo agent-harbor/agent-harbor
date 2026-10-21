@@ -203,8 +203,9 @@ pub fn unmeasurable_shell(
 ///
 /// The enumeration itself is [`crate::claude_code_settings`]'s, shared with
 /// `ah_agents::claude_code::session_verify`: administrator-managed documents
-/// (including the `managed-settings.d` drop-ins and, on macOS, the MDM
-/// preference domain at the top level and per user), the user document under
+/// (including the `managed-settings.d` drop-ins, on macOS the MDM
+/// preference domain at the top level and per user, and the cache of the
+/// settings the server delivered), the user document under
 /// `CLAUDE_CONFIG_DIR` or `$HOME/.claude` (named for the cowork switch), and
 /// the project documents under every root this session could present —
 /// **the agent's cwd as well as the workspace root**, because Claude Code
@@ -220,6 +221,7 @@ pub fn claude_code_settings_sources(
         &settings::managed_settings_dirs(),
         settings::managed_preferences_dir().as_deref(),
     );
+    sources.extend(settings::remote_managed_sources(env));
     sources.extend(settings::user_source(env));
     sources.extend(settings::project_sources(&settings::project_roots(
         cwd,
@@ -944,8 +946,9 @@ mod tests {
 
     /// The source list this module hands to the shared reader really does
     /// cover every place Claude Code looks — the drop-in directory, the MDM
-    /// domain, the cowork-named user file, and the project documents under
-    /// the agent's cwd as well as the workspace root.
+    /// domain, the cache of the settings the server delivered, the
+    /// cowork-named user file, and the project documents under the agent's
+    /// cwd as well as the workspace root.
     #[test]
     fn the_source_list_covers_every_place_claude_code_looks() {
         use crate::claude_code_settings::{self as settings, SettingsSource};
@@ -996,6 +999,15 @@ mod tests {
                 "{sources:?}"
             );
         }
+        // The cache of the settings the server delivered — an
+        // administrator source that happens to live in the user's
+        // directory, and the highest tier of all of them.
+        assert!(
+            sources.contains(&SettingsSource::Json(
+                home.join(".claude").join(settings::REMOTE_SETTINGS_CACHE_FILE)
+            )),
+            "the remote-settings cache pins the shell like any other source: {sources:?}"
+        );
         // The user document, named for the cowork switch.
         assert!(
             sources.contains(&SettingsSource::Json(
