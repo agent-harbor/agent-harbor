@@ -75,8 +75,11 @@ pub const LOGIN_CODE_TTL: Duration = Duration::from_secs(120);
 /// How long a WebUI session or a GUI token stays valid.
 pub const UI_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 /// Upper bound on outstanding UI secrets, so a misbehaving local client that
-/// keeps minting cannot grow the daemon's memory without bound.
-const MAX_OUTSTANDING_UI_SECRETS: usize = 4096;
+/// keeps minting cannot grow the daemon's memory without bound. A mint beyond
+/// it is refused (`503`), which locks every UI out until secrets expire or are
+/// revoked; short-lived clients therefore use connection-bound GUI tokens,
+/// which the control socket revokes when they disconnect ([`UiAuth::revoke`]).
+pub const MAX_OUTSTANDING_UI_SECRETS: usize = 4096;
 
 const BOTH_HISTORY_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
 const ACCOUNT_LIMITS_SOURCES: &[&str] = &[ACCOUNT_LIMITS_SOURCE];
@@ -200,6 +203,29 @@ impl UiAuth {
         self.insert(SecretKind::UiSession, UI_SESSION_TTL).map(Some)
     }
 
+    /// Forget the secret `id` names (of any kind) at once, so that it
+    /// authenticates nothing more and no longer counts against
+    /// [`MAX_OUTSTANDING_UI_SECRETS`]. Returns how many secrets are still
+    /// outstanding afterwards. Revoking a secret that is unknown or already
+    /// expired changes nothing else.
+    ///
+    /// The control socket calls it for every connection-bound GUI token when
+    /// the connection that minted it closes (`ah credentials status`), so a
+    /// client that runs every few seconds never accumulates live tokens.
+    pub fn revoke(&self, id: &UiSecretId) -> Result<usize, ServerError> {
+        let mut secrets = self.lock()?;
+        secrets.remove(&id.0);
+        purge_expired(&mut secrets, Instant::now());
+        Ok(secrets.len())
+    }
+
+    /// How many unexpired secrets are outstanding.
+    pub fn outstanding(&self) -> Result<usize, ServerError> {
+        let mut secrets = self.lock()?;
+        purge_expired(&mut secrets, Instant::now());
+        Ok(secrets.len())
+    }
+
     /// Whether `secret` is a live WebUI session or GUI token.
     pub fn authenticate(&self, secret: &str) -> bool {
         let Ok(mut secrets) = self.lock() else {
@@ -240,6 +266,25 @@ impl UiAuth {
         self.secrets
             .lock()
             .map_err(|_| ServerError::Internal("the UI credential store is poisoned".to_string()))
+    }
+}
+
+/// Names a UI secret by its SHA-256 digest, so that a holder that must revoke
+/// it later (the control-socket connection that minted a connection-bound
+/// token) keeps nothing that could be replayed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UiSecretId([u8; 32]);
+
+impl UiSecretId {
+    /// The id of `secret`.
+    pub fn of(secret: &str) -> Self {
+        Self(digest(secret))
+    }
+}
+
+impl std::fmt::Debug for UiSecretId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UiSecretId(..)")
     }
 }
 
@@ -788,6 +833,31 @@ mod tests {
             !other.authenticate(&token),
             "a restarted daemon signs every UI out"
         );
+    }
+
+    /// A revoked token authenticates nothing, leaves the other secrets alone
+    /// and stops counting against the cap: a client that mints and revokes
+    /// far more than `MAX_OUTSTANDING_UI_SECRETS` times is never refused.
+    #[test]
+    fn a_revoked_token_is_refused_and_frees_its_place_under_the_cap() {
+        let auth = UiAuth::new();
+        let kept = auth.mint(UiCredentialKind::GuiToken).expect("mint");
+        let revoked = auth.mint(UiCredentialKind::GuiToken).expect("mint");
+        assert_eq!(auth.outstanding().expect("count"), 2);
+        assert_eq!(auth.revoke(&UiSecretId::of(&revoked)).expect("revoke"), 1);
+        assert!(!auth.authenticate(&revoked));
+        assert!(auth.authenticate(&kept), "only the named secret is revoked");
+        assert_eq!(
+            auth.revoke(&UiSecretId::of("never-minted")).expect("revoke"),
+            1,
+            "an unknown secret changes nothing"
+        );
+
+        for _ in 0..MAX_OUTSTANDING_UI_SECRETS + 8 {
+            let token = auth.mint(UiCredentialKind::GuiToken).expect("never over the cap");
+            assert_eq!(auth.revoke(&UiSecretId::of(&token)).expect("revoke"), 1);
+        }
+        assert!(auth.authenticate(&kept));
     }
 
     #[test]
