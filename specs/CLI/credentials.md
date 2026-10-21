@@ -118,6 +118,66 @@ OPTIONS
   --json                        Output credentials list as JSON
 ```
 
+### ah credentials status
+
+```text
+ah credentials status [ACCOUNT] [OPTIONS]
+
+DESCRIPTION
+  Show usage-limit windows, reset times, availability and credential expiry
+  for every account (or one account), from the daemon's account-limits store.
+  Never prints a secret. Reads the local daemon's account limits REST API,
+  starting the daemon when it is not running, with a connection-bound GUI
+  token minted over its control socket (the daemon revokes it when the
+  command exits, however it exits). When no daemon can be reached, opens the
+  daemon database read-only, prints the stored state and says "daemon not
+  running; showing stored observations" on stderr (exit status 0). A
+  database that has no account limits store yet is an error; it is never
+  migrated by this command.
+
+ARGUMENTS
+  [ACCOUNT]                     One account: <agent>:<name>, a registry name or an
+                                alias (a name several agents share selects each).
+                                No match is an error.
+
+OPTIONS
+  --provider <P>                Filter by limit provider (anthropic, openai-chatgpt, ...)
+  --agent <A>                   Filter by agent (claude, codex, ...)
+  --sort <availability|provider>
+                                Order of the accounts (default: provider)
+  --json                        Machine-readable output: the REST list shape
+                                ({now_ms, accounts}). With --watch, one JSON
+                                object per line (NDJSON): {"event": <name>,
+                                "data": <payload>}, starting with "snapshot",
+                                then "window_updated" and "credentials_updated"
+  --watch                       Keep the view live over the daemon's SSE stream
+                                until Ctrl-C (exit status 0). The table is
+                                redrawn on every event and re-read every 30 s;
+                                offline, the database is re-read every 2 s
+
+  NOT IMPLEMENTED yet: `--refresh` (milestone AL11) and `--history` (AL18), see
+  Account-Limits-Dashboard.md § CLI.
+
+OUTPUT
+  One row per account. 5H and WEEKLY are the account-wide windows as
+  "72% ↺1h12m" (used share, time until reset); a window whose reset passed
+  since it was last observed prints "reset 14:05 (not observed since)" and
+  counts as 0 %. OTHER is any other window ("opus 88% ↺3d4h", "2 windows
+  ≤35%"), a credits balance ("credits 50.00", "credits 12.50 usd", "credits
+  unlimited"; a balance, never a percentage) or "no limit source". AVAILABLE is "now", "in 22m" (a
+  held limit), "signed out", "invalid", "limited" (limited with no reset
+  time) or "unknown". CREDENTIAL is the newest device's expiry ("access ok,
+  6h", "access expired", "session 9d", "refresh: not stated"). AGE is the
+  newest observation's age and source ("3m proxy"), with "(stale)" when it is
+  older than its freshness budget. Off a terminal the table is unstyled and
+  never truncated.
+
+EXAMPLES
+  ah credentials status
+  ah credentials status claude:work-a --json
+  ah credentials status --agent codex --sort availability --watch
+```
+
 ### ah credentials set
 
 ```text

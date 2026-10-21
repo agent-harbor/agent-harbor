@@ -15,6 +15,7 @@ pub mod remote_refresh;
 pub mod service_credentials;
 pub mod setup_browser;
 pub mod share;
+pub mod status;
 pub mod sync;
 pub mod usage_refresh;
 pub mod vault_bridge;

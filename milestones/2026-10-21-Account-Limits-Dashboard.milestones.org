@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: AL1 is partially completed: crate ah-account-limits, the store, migration 20261021000100_account_limits, the legacy import at daemon start, and the live-limited merge rule (a newer limited reading is never hidden by an older one) are implemented, and every SQLite and pure test passes. Remaining for AL1: run the PostgreSQL legs (just test-rust-package-focused ah-local-db account_limits, plus migration_policy) once this worktree's ah-fs-snapshots daemon runs (it needed operator sudo), and push the platform lock commit 5cea5c3 to platform agents, then bump the platform pin here (gitlink plus its five followers, see Outstanding Tasks) before AL1 lands. The review (2026-10-21) found the merge rule sound, added a property test that pins its bounded cost, and confirmed that the four failing ah-credentials tests fail identically on origin/agents. AL2 (passive proxy header recording) is partially completed: the shared header table, the proxy recorder (sink a) on the base-URL and MITM paths, the inference fixture and every verification test pass under cargo nextest; the two just-recipe legs are pending on the same snapshot daemon, and its NEEDS-LIVE step (one ah claude and one ah codex prompt, then read account_limit_windows) is the operator's. A pre-existing proxy defect found while testing is recorded in issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. The AL2 review (2026-10-21) kept a spent lower-priority allowance (-slow-budget-*) from lengthening a 5-hour wait-out, kept an explicit rejected status through an out-of-range utilization, removed a panic on huge Go durations, pinned the classifier fixtures by hand, and recorded the pre-existing overage semantics question in issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (the NEEDS-LIVE step reports the live overage row). AL3 (read-only REST list, one account and SSE) is partially completed: the three routes under /api/v1/account-limits as an SDS5 data endpoint of the account-limits source, cross-process change detection (an in-process broadcast plus a PRAGMA data_version watcher, ah_local_db::account_limit_changes), the TypeScript client and the API documentation are done, and every AL3 test passes under cargo nextest; the just-recipe leg and the PostgreSQL watcher wait on the same snapshot daemon. The AL3 review (2026-10-21) replaced the PostgreSQL watcher's fingerprint (row counts and newest updated_at_ms, which missed an update stamped no later than the maximum) with a digest of every row's xmin, made the watcher-stop test observe the stop, and added the unreadable-registry 503 leg and a real-daemon test of the registry wiring. AL2 gained the missing automated test of ah agent start filling SessionAccountBinding.device_id. Next: AL4 and AL5, which depend only on AL3. The developer should still confirm the goals AL-AREQ1..AL-AREQ8 and the Open Questions. The stash AL1-partial-before-AL0-revision is superseded by this implementation and can be dropped once AL1 lands.
+  :next_steps: AL1 is partially completed: crate ah-account-limits, the store, migration 20261021000100_account_limits, the legacy import at daemon start, and the live-limited merge rule (a newer limited reading is never hidden by an older one) are implemented, and every SQLite and pure test passes. Remaining for AL1: run the PostgreSQL legs (just test-rust-package-focused ah-local-db account_limits, plus migration_policy) once this worktree's ah-fs-snapshots daemon runs (it needed operator sudo), and push the platform lock commit 5cea5c3 to platform agents, then bump the platform pin here (gitlink plus its five followers, see Outstanding Tasks) before AL1 lands. The review (2026-10-21) found the merge rule sound, added a property test that pins its bounded cost, and confirmed that the four failing ah-credentials tests fail identically on origin/agents. AL2 (passive proxy header recording) is partially completed: the shared header table, the proxy recorder (sink a) on the base-URL and MITM paths, the inference fixture and every verification test pass under cargo nextest; the two just-recipe legs are pending on the same snapshot daemon, and its NEEDS-LIVE step (one ah claude and one ah codex prompt, then read account_limit_windows) is the operator's. A pre-existing proxy defect found while testing is recorded in issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. The AL2 review (2026-10-21) kept a spent lower-priority allowance (-slow-budget-*) from lengthening a 5-hour wait-out, kept an explicit rejected status through an out-of-range utilization, removed a panic on huge Go durations, pinned the classifier fixtures by hand, and recorded the pre-existing overage semantics question in issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (the NEEDS-LIVE step reports the live overage row). AL3 (read-only REST list, one account and SSE) is partially completed: the three routes under /api/v1/account-limits as an SDS5 data endpoint of the account-limits source, cross-process change detection (an in-process broadcast plus a PRAGMA data_version watcher, ah_local_db::account_limit_changes), the TypeScript client and the API documentation are done, and every AL3 test passes under cargo nextest; the just-recipe leg and the PostgreSQL watcher wait on the same snapshot daemon. The AL3 review (2026-10-21) replaced the PostgreSQL watcher's fingerprint (row counts and newest updated_at_ms, which missed an update stamped no later than the maximum) with a digest of every row's xmin, made the watcher-stop test observe the stop, and added the unreadable-registry 503 leg and a real-daemon test of the registry wiring. AL2 gained the missing automated test of ah agent start filling SessionAccountBinding.device_id. AL4 (read-only ah credentials status: table, --json, --watch, offline fallback) is partially completed: every AL4 test passes under cargo nextest against a daemon the command itself starts; the just-recipe leg waits on the same snapshot daemon. The AL4 review (2026-10-21) fixed the 12-hour GUI token every run left behind (a polling script would have exhausted the daemon's 4096 UI secrets and locked the WebUI and GUI out) with a connection-bound GUI token the daemon revokes when the minting control connection closes, made a credits window print its balance (unit, unlimited) and never a percentage, and made an offline database without the account limits store a clear error. Next: AL5, which depends only on AL3. The developer should still confirm the goals AL-AREQ1..AL-AREQ8 and the Open Questions. The stash AL1-partial-before-AL0-revision is superseded by this implementation and can be dropped once AL1 lands.
   :last_updated: 2026-10-21
   :current_milestone: AL3
   :executive_summary: AL1-AL3 partially completed: store, proxy header recording, REST and SSE done; Postgres and just legs blocked (sudo); AL2 live check pending.
@@ -625,7 +625,7 @@
 
 ** AL4: CLI ah credentials status (read-only)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL3
    :complexity: medium
    :END:
@@ -639,31 +639,69 @@
     =refresh-usage= alias are AL11; =--history= is AL18.
 
 *** Deliverables
-    - [ ] =CredentialCommands::Status= in =crates/ah-cli/src/credentials/commands.rs=, with the implementation in =crates/ah-cli/src/credentials/status.rs=. It authenticates with a control-socket-minted GUI token and renders through =table_utils.rs=.
-    - [ ] =--watch=: redraw on SSE events; with =--json=, NDJSON events.
-    - [ ] The offline fallback: open =<daemon.sqlite>= read-only and print the stored windows with the note "daemon not running; showing stored observations".
-    - [ ] =specs/CLI/credentials.md= gains =status=.
+    - [x] =CredentialCommands::Status= in =crates/ah-cli/src/credentials/commands.rs=, with the implementation in =crates/ah-cli/src/credentials/status.rs=. It authenticates with a control-socket-minted GUI token and renders through =table_utils.rs=.
+    - [x] =--watch=: redraw on SSE events; with =--json=, NDJSON events.
+    - [x] The offline fallback: open =<daemon.sqlite>= read-only and print the stored windows with the note "daemon not running; showing stored observations".
+    - [x] =specs/CLI/credentials.md= gains =status=.
 
 *** Verification
     - test_name: e2e_credentials_status_table_and_json_against_daemon
       file: crates/ah-cli/tests/credentials_status.rs
-      description: The real ah binary against a test daemon with seeded windows prints the table with 5H, WEEKLY, AVAILABLE and CREDENTIAL. The --json output parses to the REST list shape. A rolled-over window prints "not observed since"; a held window prints "in <duration>".
-      status: pending
+      description: The real ah binary against a test daemon with seeded windows prints the table with 5H, WEEKLY, AVAILABLE and CREDENTIAL. The --json output parses to the REST list shape. A rolled-over window prints "not observed since"; a held window prints "in <duration>". As built, the daemon is the one the command itself starts through the auto-daemonization path in a private namespace (=common/private_daemon.rs=); the test also covers ACCOUNT by registry name, =--agent=, and an unknown account (an error).
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli -E 'binary(credentials_status)': 5 passed after the AL4 review)
     - test_name: e2e_credentials_status_watch_emits_ndjson_on_updates
       file: crates/ah-cli/tests/credentials_status.rs
-      description: =--watch --json= prints the snapshot, then one line per observation recorded during the test, and exits cleanly on SIGINT.
-      status: pending
+      description: =--watch --json= prints the snapshot, then one line per observation recorded during the test, and exits cleanly on SIGINT. The observations are written from the test's own database connection (standing in for the proxy process), so the daemon's =data_version= watcher is on the path; the exit status after SIGINT is 0 and nothing else is printed.
+      status: passing (2026-10-21)
     - test_name: e2e_credentials_status_offline_reads_stored_state
       file: crates/ah-cli/tests/credentials_status.rs
-      description: With no daemon reachable, the command prints the stored windows and the "daemon not running" note, and exits 0.
-      status: pending
+      description: With no daemon reachable, the command prints the stored windows and the "daemon not running" note, and exits 0. =AH_DAEMON_INPROC= (the production spawner's existing refusal) makes "unreachable" real and immediate; the test also asserts no daemon was started, that offline =--json= is the REST list shape, and that the database is unchanged. The AL4 review added a leg with a database that has no account limits tables: a clear error, and the file gains no table.
+      status: passing (2026-10-21)
     - test_name: e2e_credentials_status_output_contains_no_secret_bytes
       file: crates/ah-cli/tests/credentials_status.rs
-      description: With registry credentials seeded with marker secrets, the table, the JSON and the NDJSON output contain no marker.
-      status: pending
+      description: With registry credentials seeded with marker secrets, the table, the JSON and the NDJSON output contain no marker. Stdout and stderr of the table, list and one-account runs, and the watch's snapshot and update, are scanned for every marker, the shared marker fragment, and any 43-character base64url word (the minted GUI token's shape).
+      status: passing (2026-10-21)
+    - test_name: the_sse_parser_reassembles_events_split_across_chunks
+      file: crates/ah-cli/src/credentials/status.rs
+      description: Added. The CLI's event-stream parser at every split point of a stream with CR, LF and CR LF endings, a comment, a multi-line data field, a split UTF-8 sequence and a data-less event. With it, unit tests of every table cell (durations, held, rolled-over, other windows, credits, no limit source, credential expiry, stale age), update application, and the unstyled, untruncated table off a terminal.
+      status: passing (2026-10-21, 9 unit tests in credentials::status; the credits cases extended in the AL4 review)
+    - test_name: test_sqlite_read_only_open_reads_the_file_and_refuses_writes
+      file: crates/ah-local-db/src/connection.rs
+      description: Added. =open_sqlite_read_only= opens the named file (a name with a tab, a space, =#= and =?=), reads it, refuses a write, and neither opens nor creates a missing file.
+      status: passing (2026-10-21, with the AL3 regression legs: cargo nextest run -p ah-local-db -p ah-rest-server (account_limit_changes, account_limits_api, account_limits unit tests, this test): 10 passed; ah-cli credentials_commands and the two daemon_rest data-endpoint tests: 44 passed)
+    - test_name: every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented
+      file: crates/ah-cli/tests/cli_doc_flag_parity.rs
+      description: Extended with an =ah credentials status= row: the documented flags are accepted, every accepted flag is documented, and the block's NOT IMPLEMENTED =--refresh= (AL11) and =--history= (AL18) are refused.
+      status: passing (2026-10-21, cli_doc_flag_parity: 3 passed)
+    - test_name: e2e_credentials_status_leaves_no_live_ui_token_behind
+      file: crates/ah-cli/tests/credentials_status.rs
+      description: Added (AL4 review). Three ordinary runs and a =--watch --json= killed with SIGKILL after its snapshot each leave the daemon with 0 outstanding UI secrets, read from the daemon's =ui_credential_revoked= audit events; one token is minted per run.
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli -E 'binary(credentials_status)': 5 passed)
+    - test_name: repeated_short_lived_clients_never_accumulate_ui_secrets
+      file: crates/ah-server/src/rpc/server.rs
+      description: Added (AL4 review). The real connection loop with the real =UiAuth= store over a real Unix socket: more short-lived connections than =MAX_OUTSTANDING_UI_SECRETS= each mint a connection-bound token and close; every mint succeeds and the store holds 1 secret while a connection is open and 0 at the end. With it, =a_connection_bound_token_dies_with_its_connection= (a plain GUI token minted on the same connection survives) and the gate tests extended to kind 3.
+      status: passing (2026-10-21, ah-server rpc::server::ui_credential_tests: 4 passed)
+    - test_name: a_revoked_token_is_refused_and_frees_its_place_under_the_cap
+      file: crates/ah-rest-server/src/data_auth.rs
+      description: Added (AL4 review). =UiAuth::revoke= refuses the revoked token, keeps the others, ignores an unknown one, and minting and revoking past the cap never fails.
+      status: passing (2026-10-21, with the ah-rest-server data_auth unit tests)
     - test_name: just test-rust-package ah-cli credentials_status
       description: The CLI tests (they spawn the daemon).
-      status: pending
+      status: pending (the recipe runs through run-test-suite.sh, which the snapshot rule forbids here: this worktree's ah-fs-snapshots daemon is not running and starting it needs operator sudo, "AL4 BLOCKED: snapshot daemon needs operator sudo". The same tests pass under cargo nextest, above)
+
+*** Implementation Details
+    - Transport: =rest_cli::observer_local_daemon_ensure_options= (new, the shared spawn recipe in observer mode: a running daemon of another payload version is used, never replaced), =ensure_daemon_running=, the pid file's REST endpoint, and a connection-bound GUI token from =request_ui_credential_on_stream= on the same control connection, which the command holds open while it runs (see "Token lifetime" below). The token lives in a =UiToken= whose =Debug= is redacted and is sent only as =Authorization: AhUiToken …=.
+    - Fallback rule: only a failure to find or start a daemon falls back. A daemon that answers but refuses (the control socket's sandbox refusal, an HTTP error, a pid file without REST) is an error, because "daemon not running" would misreport it. The note goes to stderr so =--json= stays parseable.
+    - Offline: =ah_local_db::connection::open_sqlite_read_only= (new: =mode=ro=, =PRAGMA query_only=, never creates the file) and =ah_rest_server::handlers::account_limits::read_account_limits_list= (new, the handler's join and =list_view= over any pool and registry), so offline output is exactly what the daemon would serve. =--watch= offline re-reads every 2 s.
+    - Watch: a small WHATWG event-stream parser (no new dependency); NDJSON lines are ={"event", "data"}=; the table applies =window_updated= / =credentials_updated= in place (an unknown account is re-read), redraws (clearing the screen on a terminal), and re-reads the list every 30 s so countdowns and presumed resets move. A dropped stream reconnects with backoff (new token, new snapshot). SIGINT is registered before the first wait and ends the watch with status 0.
+    - Table: =GridTable= compact mode (the spec's borderless layout), with a new =fit_to_terminal(false)= for output to a pipe or file (the 80-column fallback truncated values) and an unstyled header off a terminal. =--sort= defaults to =provider= as the spec says (the REST default is =availability=).
+    - ACCOUNT is =<agent>:<name>=, a registry name or an alias; a name several agents share selects each; no match is an error. Selection filters the list (and the watch's events) client-side, so online and offline share one path.
+    - Token lifetime (AL4 review): a plain GUI token lives 12 hours and nothing revoked it, so every run left one behind, and the daemon refuses every UI mint once 4096 are outstanding (a status bar polling every 10 s would lock the WebUI and the GUI out in about 11 hours). The command now asks for =UI_CREDENTIAL_CONNECTION_GUI_TOKEN= (wire kind 3; no wire-format change) and keeps the control connection it was minted on open in =DaemonConnection=. The daemon's connection loop (=ah_server::rpc::server=, =ConnectionBoundCredentials=) records each such token by its digest and revokes it through =UiAuth::revoke= when the loop ends, by any path, so exit, error, Ctrl-C and SIGKILL are all covered without client cleanup. A watch's reconnect drops the old connection and so revokes the old token. Each revocation is an =ah_audit= =ui_credential_revoked= event with the outstanding count. A daemon that predates kind 3 refuses it as unknown; it also predates the account limits API, so there is no fallback. =ah webui --gui-token= (the Electron GUI's token, which must outlive its short-lived child) keeps the 12-hour kind; no other CLI command reads a data endpoint, so the issue was resolved here rather than filed.
+    - Credits (AL4 review): a credits window prints =credits <balance>= (with a currency unit such as =usd=, or =credits unlimited=), never a percentage, and is left out of the multi-window peak.
+    - Offline schema (AL4 review): the read-only reader never migrates; a database without the account limits tables is an error naming the database, not a raw "no such table".
+
+*** Outstanding Tasks
+    - [ ] Run =just test-rust-package ah-cli credentials_status= once this worktree's ah-fs-snapshots daemon runs.
 
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/credentials/commands.rs= =CredentialsArgs=, =CredentialCommands=, =list_accounts=; =crates/ah-cli/src/table_utils.rs=.

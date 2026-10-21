@@ -1210,6 +1210,7 @@ dependencies = [
  "agentharborfs-core",
  "agentharborfs-proto",
  "ah-access-pointd",
+ "ah-account-limits",
  "ah-acp-bridge",
  "ah-activation-store",
  "ah-agents",

@@ -67,6 +67,7 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
 };
 use futures::{Stream, StreamExt as _};
+use sqlx::AnyPool;
 use tokio::sync::broadcast::{
     Receiver,
     error::{RecvError, TryRecvError},
@@ -111,9 +112,11 @@ fn split_account_id(account_id: &str) -> (String, String) {
 }
 
 /// The registry's accounts as `(account_id, rows)` with nothing stored yet.
-async fn registry_accounts(state: &AppState) -> ServerResult<BTreeMap<String, AccountRows>> {
+async fn registry_accounts(
+    registry: Option<&ah_credentials::CredentialsConfig>,
+) -> ServerResult<BTreeMap<String, AccountRows>> {
     let mut accounts = BTreeMap::new();
-    let Some(config) = state.config.credential_registry.as_ref() else {
+    let Some(config) = registry else {
         return Ok(accounts);
     };
     let registry = ah_credentials::storage::load_registry(config).await.map_err(|_| {
@@ -147,8 +150,22 @@ async fn read_accounts(
     state: &AppState,
     org_id: &str,
 ) -> ServerResult<BTreeMap<String, AccountRows>> {
-    let mut accounts = registry_accounts(state).await?;
-    let store = AccountLimitStore::new(state.db.pool());
+    read_accounts_from(
+        state.db.pool(),
+        state.config.credential_registry.as_ref(),
+        org_id,
+    )
+    .await
+}
+
+/// [`read_accounts`] over any pool and registry.
+async fn read_accounts_from(
+    pool: &AnyPool,
+    registry: Option<&ah_credentials::CredentialsConfig>,
+    org_id: &str,
+) -> ServerResult<BTreeMap<String, AccountRows>> {
+    let mut accounts = registry_accounts(registry).await?;
+    let store = AccountLimitStore::new(pool);
     let windows = store.latest_windows(org_id, None).await?;
     let facts = store.credential_facts(org_id, None).await?;
     let collectors = store.collector_states(org_id).await?;
@@ -434,6 +451,26 @@ fn list_view(
             }
         }
     }
+}
+
+/// The list `GET /api/v1/account-limits` answers for `query` at `now_ms`,
+/// read straight from `pool` and `registry` rather than through a server.
+///
+/// For `ah credentials status` when no daemon can be reached (milestone AL4):
+/// it opens the daemon database read-only and must show what the daemon
+/// would, so it renders through the same join, freshness and availability
+/// rules. Like the route it reads only the registry's names, agents and
+/// credential kinds, never a stored credential, and an unreadable registry is
+/// an error with a fixed message.
+pub async fn read_account_limits_list(
+    pool: &AnyPool,
+    registry: Option<&ah_credentials::CredentialsConfig>,
+    org_id: &str,
+    query: &AccountLimitsQuery,
+    now_ms: i64,
+) -> ServerResult<AccountLimitsList> {
+    let accounts = read_accounts_from(pool, registry, org_id).await?;
+    Ok(list_view(&accounts, query, now_ms))
 }
 
 // ---------------------------------------------------------------------------
