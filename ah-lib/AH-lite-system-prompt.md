@@ -30,4 +30,5 @@ Consult these documents in `ah-lib/` when working on relevant tasks:
 - **Milestones Format & Verification Schema**: `ah-lib/specs/Milestones-Files.md`
 - **Testing Philosophy & Practices**: `ah-lib/guides/AI-Development-Guide.md`
 - **Token-Efficient Prompt & Spec Authoring**: `ah-lib/guides/Authoring-Prose-For-Agents.md`
+- **User Documentation, Copywriting & Agent Discovery (`llms.txt`)**: `ah-lib/guides/Content-Authoring-Guide.md`
 - **Deep Integration Testing**: `ah-lib/guides/Testing-Architecture.md`
