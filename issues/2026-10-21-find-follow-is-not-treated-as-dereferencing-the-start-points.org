@@ -1,0 +1,139 @@
+#+TITLE: find -follow is not treated as dereferencing the start points, so a walk through a symlink is judged on the link
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ d116428fe plus the uncommitted 2026-10-21 operand-rule change; macOS 26.5.1 on m4
+  :area: crates/ah-command-trace-server/src/exec_policy.rs (=parse_find=, =FindInvocation::follows_links=, =RemovalOp::Find= arm of =RemovalPolicy::evaluate=)
+  :END:
+
+* Observed
+
+  =parse_find= sets =follows_links= from the leading options =-H= and =-L= only. GNU
+  =find= also has =-follow=, an old spelling that appears in the *expression* rather
+  than among the leading options and that turns on symlink following from the point it
+  is read. =find(1)= documents it as "Deprecated; use the -L option instead", not as
+  removed, and GNU findutils still honours it.
+
+  A start point that is a symlink is therefore resolved by the wrong rule when the
+  dereferencing is spelled that way. The exec-time veto resolves a removal target as
+  =realpath= of the parent plus the final component left alone, because =rm link=
+  unlinks the link; it resolves an operand the tool *follows* all the way through
+  (=resolve_followed_target=). With =-follow= the policy picks the first rule and the
+  tool picks the second:
+
+  #+begin_example
+  find <workspace>/link-to-tmpdir -follow -delete
+  #+end_example
+
+  is judged on =<workspace>/link-to-tmpdir=, an ordinary file inside the workspace, and
+  ALLOWED, while
+
+  #+begin_example
+  find -L <workspace>/link-to-tmpdir -delete
+  #+end_example
+
+  resolves to =$TMPDIR= and is DENIED as a writable root. The two commands walk the
+  same tree.
+
+  The link does not have to point at a writable root, and that is the worst of it.
+  Measured on m4 on 2026-10-21 against the policy with the uncommitted change, in the
+  temporary tree the crate's own tests build (nothing executed; every verdict is a
+  verdict on an =ExecCheckRequest=):
+
+  #+begin_example
+  find <workspace>/link-to-home -follow -delete               -> ALLOW
+  find <workspace>/link-to-home -follow -name '*.log' -delete -> ALLOW
+  find <workspace>/link-to-home -follow -mindepth 1 -delete   -> ALLOW
+  find -L <workspace>/link-to-home -mindepth 1 -delete        -> DENY, outside the
+                                                                 paths this session
+                                                                 may write
+  #+end_example
+
+  The first three walk the home directory and empty it; the fourth, the same command
+  in the spelling the parser knows, is refused.
+
+  This is the fail-open the module documentation already names for =-L=/=-H=
+  ("otherwise =find -L link -delete= and =git -C link clean -xdf= would be judged on a
+  link inside the workspace while they walked what it points at"); =-follow= is the
+  same hole through a spelling the parser does not know.
+
+  Not introduced by the 2026-10-21 operand-rule change, and not widened by it either:
+  =find_start_points= (the predecessor of =parse_find=) read the same two options and
+  nothing else, and every =-follow= shape above was measured against both policies and
+  did not move. Before the change the start point was judged as a removal target and
+  =<workspace>/link-to-home= is not a critical path; after it the start point is spared
+  and the write test is answered on the same operand. Both roads end at the link's own
+  location, which is inside the workspace.
+
+  Not measured against the real =find= binary for this record: the verdicts above are
+  the policy's, and the =-follow= semantics are from =find(1)= and the findutils
+  source. Nothing was executed.
+
+* Expected
+
+  [[file:../specs/Agent-Safety-Prompts.md][Agent-Safety-Prompts.md]] § "The destructive
+  class and the policy": "a path the tool *follows* rather than removes — a =find
+  -L=/=-H= start point, the directory =git -C= or =--work-tree= chdirs into — resolves
+  through its final component as well, because the removal then happens on the far side
+  of the link. Judging those by the link itself is a fail-open." The spec names the two
+  options because the implementation does; the rule it states is about what the tool
+  follows, and =-follow= makes the tool follow.
+
+* Evidence
+
+  Code reading at =d116428fe= plus the uncommitted 2026-10-21 operand-rule change, in
+  =crates/ah-command-trace-server/src/exec_policy.rs=: =parse_find= matches =b"-H"= and
+  =b"-L"= among the leading options and nothing else, so =follows_links= is false for a
+  =-follow= written in the expression; the =RemovalOp::Find= arm then calls
+  =resolve_removal_target= (parent resolved, final component left alone) rather than
+  =resolve_followed_target= (whole path resolved). =-follow= *is* in
+  =FIND_FLAGS=, which is to say the proof reads it as a flag with no value and goes on
+  parsing: a sparing predicate written after a =-follow= is honoured. That is correct
+  for what the proof is about -- =-follow= really does not match or remove anything --
+  and it is why the hole is not only about a bare =-delete=: the walk is judged on the
+  link's own location whatever the expression says, so =find <link> -follow -mindepth 1
+  -delete= is allowed as well.
+
+  The =-follow= semantics are from =find(1)= ("Deprecated; use the -L option instead")
+  and the findutils source. The four verdicts in § Observed were measured by running
+  the policy itself (a throwaway test in the crate, removed afterwards, over the tree
+  =move_tree= builds); no =find= was executed and nothing was removed, because the
+  policy is a pure function of the request and the paths it reads.
+
+  A minimized reproduction for the fix: two rows in
+  =a_find_start_point_is_a_removal_target_only_when_find_could_delete_it=, of the
+  shapes =find <workspace>/link-to-tmpdir -follow -delete= and
+  =find <workspace>/link-to-home -follow -mindepth 1 -delete=, each expecting the
+  refusal its =-L= spelling already gets. Both are ALLOW today; the test's existing
+  tree already has both links.
+
+* Suggested direction
+
+  In =parse_find=, scan the expression for a bare =-follow= token and set
+  =follows_links= when it is present. It is an option with no value, so it costs one
+  comparison in the loop that already walks the expression. Two details worth getting
+  right:
+
+  - =-follow= takes effect from where it appears, so a =find A -follow B -delete= style
+    command line (two start points with the option between them) follows only =B= in
+    GNU =find=. Treating the whole invocation as following is the fail-closed
+    simplification and matches what the policy already does for =-H=, which strictly
+    speaking follows only the start points.
+  - =-follow= is already in =FIND_FLAGS=, so the proof needs no change: it will keep
+    reading the expression past a =-follow= exactly as it does today. Only the
+    =follows_links= half is missing.
+
+  A row in =a_find_start_point_is_a_removal_target_only_when_find_could_delete_it=
+  alongside the existing =-L= ones, and a falsifying mutation that drops the =-follow=
+  case.
+
+* Related
+
+  - milestones/2026-10-17-Agent-Safety-Prompts.milestones.org S5, the 2026-10-21
+    operand-rule entry, which this was found beside and which deliberately does not
+    fix it.
+  - [[file:2026-10-21-find-exec-env-rm-is-not-in-the-destructive-class-so-no-exec-check-is-sent.org]]:
+    the other =find= parsing gap found at the same time, in the shared classifier
+    rather than in the policy.

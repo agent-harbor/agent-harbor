@@ -1328,6 +1328,10 @@ mod ui_credential_tests {
     //! it. The real daemon's refusal of a sandboxed peer is tested in
     //! `crates/ah-cli/tests/daemon_rest.rs`.
     use super::*;
+    // Every user of these is a `cfg(target_os = "linux")` test below, so on
+    // any other target they are unused and the workspace's `-D warnings`
+    // clippy hook refuses the build. The gate matches its users'.
+    #[cfg(target_os = "linux")]
     use ah_rest_server::data_auth::{
         MAX_OUTSTANDING_UI_SECRETS, UiAuth, UiCredentialKind, UiSecretId,
     };
@@ -1339,6 +1343,7 @@ mod ui_credential_tests {
     /// The daemon's own wiring of the store (`ah-cli`'s
     /// `ui_credential_minter_for`), repeated here because `ah-server` cannot
     /// depend on `ah-cli`.
+    #[cfg(target_os = "linux")]
     fn store_minter(auth: Arc<UiAuth>) -> UiCredentialMinter {
         let revoker = Arc::clone(&auth);
         UiCredentialMinter::new(
@@ -1567,9 +1572,11 @@ mod ui_credential_tests {
 
     /// The task manager of the connection-binding tests. A `MintUiCredential`
     /// is answered by the connection loop and never reaches it.
+    #[cfg(target_os = "linux")]
     struct NoTaskManager;
 
     #[async_trait::async_trait]
+    #[cfg(target_os = "linux")]
     impl TaskManager for NoTaskManager {
         fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {}
         fn description(&self) -> &str {
