@@ -177,7 +177,7 @@ impl PlaybookOptions {
 }
 
 /// The step-up timeout range, in seconds.
-const STEP_UP_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 30..=3600;
+pub(crate) const STEP_UP_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 30..=3600;
 
 /// How a validated playbook authenticates to the provider's API.
 #[derive(Debug)]
@@ -332,10 +332,29 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
             })
         }
     };
-    let names: Vec<String> = if options.sender_profiles.is_empty() {
+    let (_, sender_domains) = resolve_sender_profiles(&options.sender_profiles)?;
+    let seconds = options.step_up_timeout_seconds.unwrap_or(600);
+    if !STEP_UP_TIMEOUT_RANGE.contains(&seconds) {
+        bail!("--step-up-timeout-seconds must be between 30 and 3600");
+    }
+    Ok(PlaybookPlan {
+        provider,
+        access,
+        sender_domains,
+        step_up_timeout: Duration::from_secs(seconds),
+        microsoft_account,
+    })
+}
+
+/// The login sender profiles `requested` names (`claude` when none) and
+/// their sender domains, without duplicates; a forwarding-confirmation or
+/// unknown profile is refused. Shared by `--mode playbook` and `--mode
+/// agent-interactive`.
+pub(crate) fn resolve_sender_profiles(requested: &[String]) -> Result<(Vec<String>, Vec<String>)> {
+    let names: Vec<String> = if requested.is_empty() {
         vec!["claude".to_string()]
     } else {
-        options.sender_profiles.clone()
+        requested.to_vec()
     };
     let profiles = LoginSenderProfiles::built_in();
     let mut sender_domains = Vec::new();
@@ -351,17 +370,7 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
             }
         }
     }
-    let seconds = options.step_up_timeout_seconds.unwrap_or(600);
-    if !STEP_UP_TIMEOUT_RANGE.contains(&seconds) {
-        bail!("--step-up-timeout-seconds must be between 30 and 3600");
-    }
-    Ok(PlaybookPlan {
-        provider,
-        access,
-        sender_domains,
-        step_up_timeout: Duration::from_secs(seconds),
-        microsoft_account,
-    })
+    Ok((names, sender_domains))
 }
 
 /// The Graph credentials of `--provider outlook --via api` (spec § 4,

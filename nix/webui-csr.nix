@@ -211,4 +211,8 @@ let
 in
 {
   inherit webui-csr-deps webui-csr;
+  # Shared with nix/macos-app.nix, whose Electron main/renderer build runs in
+  # the same yarn workspace offline from the same fixed-output cache. Exporting
+  # them adds no derivation and leaves the two above unchanged.
+  inherit nodejs yarn webuiBuildSrc;
 }

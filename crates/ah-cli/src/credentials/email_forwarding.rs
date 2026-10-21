@@ -34,11 +34,13 @@ use std::time::Duration;
 
 use ah_credentials::email_link::ResolvedLink;
 use ah_credentials::{
-    AccountRegistry, CredentialsConfig, LoginMailChannel, LoginMailChannelError, PendingLogin,
+    AccountRegistry, ChannelState, CredentialsConfig, LoginMailChannel, LoginMailChannelError,
+    MailArrival, OpenRequest, PendingLogin, VerificationRecord,
 };
 use ah_rest_api_contract::{
-    CreateLoginMailboxRequest, LoginMailboxAddressResponse, LoginMailboxView,
-    OpenPendingLoginRequest, OpenPendingLoginResponse, ProblemDetails, TakePendingLoginResponse,
+    ActivateLoginMailboxRequest, CreateLoginMailboxRequest, LoginMailboxAddressResponse,
+    LoginMailboxArrival, LoginMailboxView, OpenPendingLoginRequest, OpenPendingLoginResponse,
+    ProblemDetails, TakePendingLoginResponse,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -48,12 +50,20 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use uuid::Uuid;
 
+use super::email_forwarding_agent::{
+    AgentInteractiveOptions, ApproveArg, ProbeTriggerArg, SurfaceArg, TerminalOperator,
+    drive_agent_setup, egress_notice, plan_agent_interactive, resolve_policy,
+};
 use super::email_forwarding_playbook::{
     MicrosoftAccountArg, PlaybookOptions, ProviderArg, ViaArg, finish_setup_window,
     open_setup_window, plan_playbook, pre_setup_notice, run_playbook, setup_document,
 };
+use super::setup_browser::{
+    AgentSetupBrowserOptions, ElectronSetupBrowser, SetupDisplay, SetupProfile,
+};
 use crate::config::ConfigResult;
 use crate::login::session::SessionStore;
+use ah_credentials::forwarding_setup::PlaybookTarget;
 
 /// How often `receive` polls `take`.
 pub const RECEIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -180,7 +190,20 @@ impl LoginMailboxClient {
         segments: &[&str],
         body: Option<serde_json::Value>,
     ) -> ClientResult<reqwest::Response> {
-        let url = self.url(segments)?;
+        self.send_with_query(method, segments, &[], body).await
+    }
+
+    async fn send_with_query(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+    ) -> ClientResult<reqwest::Response> {
+        let mut url = self.url(segments)?;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
         let mut request = self.http.request(method, url);
         request = match &self.auth {
             ServerAuth::ApiKey(key) => request.header("Authorization", format!("ApiKey {key}")),
@@ -219,9 +242,21 @@ impl LoginMailboxClient {
         account: &str,
         slug: Option<&str>,
     ) -> ClientResult<LoginMailboxAddressResponse> {
+        self.create_in_state(account, slug, None).await
+    }
+
+    /// [`Self::create`] in `channel_state` (`pending-verification` for a
+    /// Tier-2 setup; the server's `active` when `None`).
+    pub async fn create_in_state(
+        &self,
+        account: &str,
+        slug: Option<&str>,
+        channel_state: Option<&str>,
+    ) -> ClientResult<LoginMailboxAddressResponse> {
         let body = serde_json::to_value(CreateLoginMailboxRequest {
             account: account.to_string(),
             slug: slug.map(str::to_string),
+            channel_state: channel_state.map(str::to_string),
         })
         .map_err(|error| LoginMailboxClientError::Transport(error.to_string()))?;
         Self::json(self.send(Method::POST, &[], Some(body)).await?).await
@@ -263,12 +298,57 @@ impl LoginMailboxClient {
         profile: &str,
         ttl_seconds: Option<u64>,
     ) -> ClientResult<OpenPendingLoginResponse> {
-        let body = serde_json::to_value(OpenPendingLoginRequest {
-            profile: profile.to_string(),
-            ttl_seconds,
-        })
-        .map_err(|error| LoginMailboxClientError::Transport(error.to_string()))?;
+        self.open_request(
+            account,
+            &OpenPendingLoginRequest {
+                profile: profile.to_string(),
+                ttl_seconds,
+                purpose: None,
+                confirmation_sender_domain: None,
+            },
+        )
+        .await
+    }
+
+    /// Open a pending login described by `request` (a Tier-2 probe or a
+    /// setup-scoped forwarding confirmation).
+    pub async fn open_request(
+        &self,
+        account: &str,
+        request: &OpenPendingLoginRequest,
+    ) -> ClientResult<OpenPendingLoginResponse> {
+        let body = serde_json::to_value(request)
+            .map_err(|error| LoginMailboxClientError::Transport(error.to_string()))?;
         Self::json(self.send(Method::POST, &[account, "pending-logins"], Some(body)).await?).await
+    }
+
+    /// The mailbox's arrival record since `since` (metadata only).
+    pub async fn arrivals(
+        &self,
+        account: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> ClientResult<Vec<LoginMailboxArrival>> {
+        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let response = self
+            .send_with_query(
+                Method::GET,
+                &[account, "arrivals"],
+                &[("since", &since)],
+                None,
+            )
+            .await?;
+        Self::json(response).await
+    }
+
+    /// Activate a `pending-verification` mailbox with the gate's record.
+    pub async fn activate(
+        &self,
+        account: &str,
+        record: &ActivateLoginMailboxRequest,
+    ) -> ClientResult<LoginMailboxView> {
+        let body = serde_json::to_value(record)
+            .map_err(|error| LoginMailboxClientError::Transport(error.to_string()))?;
+        Self::json(self.send(Method::POST, &[account, "activate"], Some(body)).await?).await
     }
 
     /// Take the login's link or code: `None` while nothing is held (`204`).
@@ -397,6 +477,83 @@ impl LoginMailChannel for RestLoginMailChannel {
     async fn close(&self, nonce: Uuid) -> std::result::Result<bool, LoginMailChannelError> {
         self.client.close(&self.account, nonce).await.map_err(channel_error)
     }
+
+    async fn open_with(
+        &self,
+        request: &OpenRequest<'_>,
+    ) -> std::result::Result<PendingLogin, LoginMailChannelError> {
+        let opened = self
+            .client
+            .open_request(
+                &self.account,
+                &OpenPendingLoginRequest {
+                    profile: request.profile.to_string(),
+                    ttl_seconds: request.ttl.map(|ttl| ttl.as_secs()),
+                    purpose: Some(request.purpose.as_str().to_string()),
+                    confirmation_sender_domain: request
+                        .confirmation_sender_domain
+                        .map(str::to_string),
+                },
+            )
+            .await
+            .map_err(channel_error)?;
+        Ok(PendingLogin {
+            nonce: opened.nonce,
+            profile: opened.profile,
+            sender_domains: opened.sender_domains,
+            expires_at: opened.expires_at,
+        })
+    }
+
+    async fn arrivals(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> std::result::Result<Vec<MailArrival>, LoginMailChannelError> {
+        let arrivals = self.client.arrivals(&self.account, since).await.map_err(channel_error)?;
+        Ok(arrivals
+            .into_iter()
+            .map(|a| MailArrival {
+                arrived_at: a.arrived_at,
+                sender_domain: a.sender_domain,
+                authenticated: a.authenticated,
+                outcome: a.outcome,
+            })
+            .collect())
+    }
+
+    async fn activate(
+        &self,
+        record: &VerificationRecord,
+    ) -> std::result::Result<ChannelState, LoginMailChannelError> {
+        let request = ActivateLoginMailboxRequest {
+            mode: record.mode.clone(),
+            sender_profiles: record.sender_profiles.clone(),
+            confirmation_sender_domain: record.confirmation_sender_domain.clone(),
+            rule_digest: record.rule_digest.clone(),
+            operator_confirmed: record.operator_confirmed,
+            positive_probe: ah_rest_api_contract::PositiveProbeRecord {
+                nonce: record.positive_probe.nonce,
+                outcome: record.positive_probe.outcome.clone(),
+                opened_at: record.positive_probe.opened_at,
+                completed_at: record.positive_probe.completed_at,
+            },
+            negative_probe: ah_rest_api_contract::NegativeProbeRecord {
+                check_nonce: record.negative_probe.check_nonce.clone(),
+                sent_by: record.negative_probe.sent_by.clone(),
+                sent_at: record.negative_probe.sent_at,
+                confirmed_at: record.negative_probe.confirmed_at,
+                window_ended_at: record.negative_probe.window_ended_at,
+                outcome: record.negative_probe.outcome.clone(),
+            },
+            started_at: record.started_at,
+            completed_at: record.completed_at,
+        };
+        let view = self.client.activate(&self.account, &request).await.map_err(channel_error)?;
+        Ok(match view.channel_state.as_str() {
+            "active" => ChannelState::Active,
+            _ => ChannelState::PendingVerification,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -446,8 +603,62 @@ pub enum ForwardingSetupMode {
     /// A shipped deterministic playbook (`--provider`; see
     /// [`super::email_forwarding_playbook`]).
     Playbook,
-    /// Agent-driven interactive setup (CM5, not implemented).
+    /// The Tier-2 interactive setup agent on a web-mail without a playbook
+    /// (`--webmail-url`; [`super::email_forwarding_agent`]).
     AgentInteractive,
+}
+
+/// The `setup --mode agent-interactive` options
+/// (`specs/Email-Login-Link-Forwarding.md` § 5, "Tier-2 CLI").
+#[derive(Debug, Clone, clap::Args)]
+pub struct AgentSetupArgs {
+    /// `--mode agent-interactive`: the web-mail settings page the setup
+    /// agent starts on (https).
+    #[arg(long)]
+    pub webmail_url: Option<String>,
+    /// `--mode agent-interactive`: another origin the agent may act on
+    /// (a separate settings host; repeatable).
+    #[arg(long = "extra-origin")]
+    pub extra_origins: Vec<String>,
+    /// `--mode agent-interactive`: the domain the web-mail's
+    /// forwarding confirmation comes from (default: the web-mail's
+    /// registrable domain). Refused when it overlaps a login sender domain.
+    #[arg(long)]
+    pub confirmation_sender_domain: Option<String>,
+    /// `--mode agent-interactive`: the account's own address, which the
+    /// negative delivery check mail is sent to.
+    #[arg(long)]
+    pub account_email: Option<String>,
+    /// `--mode agent-interactive`: the model the setup agent uses (the
+    /// deployment's default when omitted).
+    #[arg(long)]
+    pub llm_model: Option<String>,
+    /// `--mode agent-interactive`: the tool-call budget (10-200; default 80).
+    #[arg(long)]
+    pub agent_max_steps: Option<u32>,
+    /// `--mode agent-interactive`: which actions you approve.
+    #[arg(long, value_enum, default_value_t = ApproveArg::Commits)]
+    pub approve: ApproveArg,
+    /// `--mode agent-interactive`: who requests the delivery probe's
+    /// sign-in mail.
+    #[arg(long, value_enum, default_value_t = ProbeTriggerArg::Operator)]
+    pub probe_trigger: ProbeTriggerArg,
+    /// `--mode agent-interactive`: how long the delivery probe waits
+    /// (60-900 seconds; default 600).
+    #[arg(long)]
+    pub probe_timeout_seconds: Option<u64>,
+    /// `--mode agent-interactive`: how long the negative check watches the
+    /// login mailbox (30-1800 seconds; default 300).
+    #[arg(long)]
+    pub negative_window_seconds: Option<u64>,
+    /// `--mode agent-interactive`: where the agent acts (web-mail only).
+    #[arg(long, value_enum, default_value_t = SurfaceArg::Browser)]
+    pub surface: SurfaceArg,
+    /// `--mode agent-interactive`: allow the web-mail's page content (the
+    /// login address and codes removed) to be sent to the model without
+    /// asking at the terminal.
+    #[arg(long)]
+    pub allow_page_content_to_model: bool,
 }
 
 /// `ah credentials email-forwarding …`.
@@ -513,6 +724,10 @@ pub enum EmailForwardingCommands {
         /// How long to wait for you at a step-up prompt (30-3600 seconds).
         #[arg(long)]
         step_up_timeout_seconds: Option<u64>,
+        /// The `--mode agent-interactive` options (boxed: they make the variant
+        /// large).
+        #[command(flatten)]
+        agent: Box<AgentSetupArgs>,
         /// The user slug of the address (defaults to the account name).
         #[arg(long)]
         slug: Option<String>,
@@ -679,9 +894,73 @@ pub async fn run_email_forwarding(
             graph_client_id,
             proton_accept_e2ee_off,
             step_up_timeout_seconds,
+            agent,
             slug,
             server,
         } => {
+            let AgentSetupArgs {
+                webmail_url,
+                extra_origins,
+                confirmation_sender_domain,
+                account_email,
+                llm_model,
+                agent_max_steps,
+                approve,
+                probe_trigger,
+                probe_timeout_seconds,
+                negative_window_seconds,
+                surface,
+                allow_page_content_to_model,
+            } = *agent;
+            let agent_options = AgentInteractiveOptions {
+                webmail_url,
+                extra_origins,
+                confirmation_sender_domain,
+                account_email,
+                sender_profiles: sender_profiles.clone(),
+                llm_model,
+                agent_max_steps,
+                approve,
+                probe_trigger,
+                probe_timeout_seconds,
+                negative_window_seconds,
+                step_up_timeout_seconds,
+                surface,
+                allow_page_content_to_model,
+            };
+            let agent_flags = agent_options.webmail_url.is_some()
+                || !agent_options.extra_origins.is_empty()
+                || agent_options.confirmation_sender_domain.is_some()
+                || agent_options.account_email.is_some()
+                || agent_options.llm_model.is_some()
+                || agent_options.agent_max_steps.is_some()
+                || agent_options.approve != ApproveArg::Commits
+                || agent_options.probe_trigger != ProbeTriggerArg::Operator
+                || agent_options.probe_timeout_seconds.is_some()
+                || agent_options.negative_window_seconds.is_some()
+                || agent_options.surface != SurfaceArg::Browser
+                || agent_options.allow_page_content_to_model;
+            if mode == ForwardingSetupMode::AgentInteractive {
+                if provider.is_some() || via != ViaArg::Browser || proton_accept_e2ee_off {
+                    bail!("--provider, --via and the playbook options need --mode playbook");
+                }
+                return run_agent_interactive_command(
+                    config,
+                    credentials_config,
+                    &account,
+                    &agent_options,
+                    browser_profile,
+                    slug.as_deref(),
+                    server.as_deref(),
+                    json,
+                )
+                .await;
+            }
+            if agent_flags {
+                bail!(
+                    "--webmail-url and the other setup-agent options need --mode agent-interactive"
+                );
+            }
             let options = PlaybookOptions {
                 provider,
                 via,
@@ -706,7 +985,8 @@ pub async fn run_email_forwarding(
                 ForwardingSetupMode::Manual => None,
                 ForwardingSetupMode::Playbook => Some(plan_playbook(&options)?),
                 other => bail!(
-                    "--mode {} is not implemented yet (CM5); use --mode manual or --mode playbook",
+                    "--mode {} is not implemented yet (CM5); use --mode manual, --mode playbook or \
+                     --mode agent-interactive",
                     other.to_possible_value().map(|v| v.get_name().to_string()).unwrap_or_default()
                 ),
             };
@@ -844,6 +1124,102 @@ pub async fn run_email_forwarding(
             receive(&client, &account, &profile, timeout_seconds, reveal, json).await
         }
     }
+}
+
+/// `setup --mode agent-interactive` (Tier 2; [`super::email_forwarding_agent`]):
+/// validate, resolve the model, confirm the origins and the data egress at
+/// the terminal, open the visible window, then create the mailbox and run the
+/// agent and the gate. Every refusal comes before the mailbox exists.
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_interactive_command(
+    config: &ConfigResult,
+    credentials_config: &CredentialsConfig,
+    account: &str,
+    options: &AgentInteractiveOptions,
+    browser_profile: Option<String>,
+    slug: Option<&str>,
+    server: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let planned =
+        plan_agent_interactive(options, false).map_err(|e| anyhow!("{e} ({})", e.code()))?;
+    // Part T2B wires the model; without one nothing is created.
+    let policy =
+        resolve_policy(planned.llm_model.as_deref()).map_err(|e| anyhow!("{e} ({})", e.code()))?;
+    let operator = TerminalOperator;
+    eprintln!("{}", egress_notice(&planned));
+    planned
+        .plan
+        .confirm(
+            &planned.validated,
+            &operator,
+            TerminalOperator::interactive(),
+            planned.egress_flag,
+            planned.llm_model.as_deref(),
+        )
+        .await
+        .map_err(|e| anyhow!("{e} ({})", e.code()))?;
+    let (registry, local) = local_account(credentials_config, account).await?;
+    let client = resolve_client(server, config, credentials_config)?;
+    if let Some(name) = &browser_profile {
+        eprintln!(
+            "{}",
+            super::email_forwarding_playbook::browser_profile_warning(name)
+        );
+    }
+    let browser = ElectronSetupBrowser::open_for_origins(AgentSetupBrowserOptions {
+        settings_origins: planned.validated.origins.clone(),
+        target: PlaybookTarget::Production,
+        start_url: planned.validated.start_url.clone(),
+        profile: browser_profile.map_or(SetupProfile::Throwaway, SetupProfile::Managed),
+        display: SetupDisplay::Operator,
+    })
+    .await
+    .context("open the setup window")?;
+    let outcome = drive_agent_setup(
+        &planned,
+        &client,
+        &local.name,
+        slug,
+        PlaybookTarget::Production,
+        &browser,
+        &operator,
+        policy.as_ref(),
+        true,
+    )
+    .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let _ = browser.close().await;
+            return Err(error);
+        }
+    };
+    registry
+        .set_login_mailbox_server(
+            &local.name,
+            &local.agent,
+            Some(client.base_url().to_string()),
+        )
+        .await?;
+    registry.save().await?;
+    finish_setup_window(
+        browser,
+        outcome.error.is_some(),
+        planned.config.step_up_timeout,
+        json,
+    )
+    .await;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&outcome.value)?);
+    } else if outcome.error.is_none() {
+        println!(
+            "The forwarding rule passed the scope and delivery gate; the login mailbox of \
+             account '{}' is active.",
+            local.name
+        );
+    }
+    outcome.error.map_or(Ok(()), Err)
 }
 
 /// Drop the recorded server of a revoked mailbox, best effort.

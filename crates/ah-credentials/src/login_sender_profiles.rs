@@ -90,6 +90,72 @@ pub const FORWARDING_CONFIRMATION_PROFILE_NAMES: [&str; 3] = [
 /// sender: it carries a provider's confirmation, not a login link).
 pub fn is_forwarding_confirmation_profile(name: &str) -> bool {
     FORWARDING_CONFIRMATION_PROFILE_NAMES.contains(&name)
+        || name == CUSTOM_FORWARDING_CONFIRMATION_PROFILE
+}
+
+/// The setup-scoped forwarding-confirmation profile of a Tier-2 setup
+/// (`specs/Email-Login-Link-Forwarding.md` § 5, "Inputs the harness supplies,
+/// never the page"): a web-mail without a playbook mails its confirmation
+/// from a domain no built-in profile names, so a pending login opened with
+/// this name carries its one sender domain
+/// (`--confirmation-sender-domain`), lives only for that login, and is
+/// refused when the domain overlaps a login profile
+/// ([`validate_custom_confirmation_domain`]). No deployment may define a
+/// profile of this name.
+pub const CUSTOM_FORWARDING_CONFIRMATION_PROFILE: &str = "custom-forwarding-confirmation";
+
+/// Why a setup-scoped forwarding-confirmation domain is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfirmationDomainError {
+    /// Not a DNS name of at least two labels.
+    #[error("{0:?} is not a mail domain")]
+    Invalid(String),
+    /// Equal to, under or above a login sender domain or the deployment's
+    /// mail domain: the session could read login mail.
+    #[error(
+        "{domain} overlaps {overlaps}, which carries login mail; a forwarding confirmation \
+         profile may not read it"
+    )]
+    Overlaps {
+        /// The refused domain.
+        domain: String,
+        /// The login sender (or mail) domain it overlaps.
+        overlaps: String,
+    },
+}
+
+/// Whether `a` equals `b`, is under it, or is above it.
+fn domains_overlap(a: &str, b: &str) -> bool {
+    a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"))
+}
+
+/// The lowercase `domain` when it may be a setup-scoped forwarding
+/// confirmation sender (module documentation): a DNS name that neither
+/// equals, contains nor is contained in a domain of any login sender profile
+/// of `profiles` (forwarding-confirmation profiles excluded) or
+/// `mail_domain`, the deployment's own inbound mail domain.
+pub fn validate_custom_confirmation_domain(
+    domain: &str,
+    profiles: &LoginSenderProfiles,
+    mail_domain: Option<&str>,
+) -> Result<String, ConfirmationDomainError> {
+    let lowered = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !is_sender_domain(&lowered) {
+        return Err(ConfirmationDomainError::Invalid(domain.to_string()));
+    }
+    let login_domains = profiles
+        .iter()
+        .filter(|profile| !is_forwarding_confirmation_profile(&profile.name))
+        .flat_map(|profile| profile.sender_domains.iter().cloned());
+    for other in login_domains.chain(mail_domain.map(str::to_ascii_lowercase)) {
+        if domains_overlap(&lowered, &other) {
+            return Err(ConfirmationDomainError::Overlaps {
+                domain: lowered,
+                overlaps: other,
+            });
+        }
+    }
+    Ok(lowered)
 }
 
 /// The longest profile name accepted.
@@ -234,7 +300,9 @@ impl LoginSenderProfiles {
             if !is_profile_name(&name) {
                 return Err(SenderProfileError::InvalidName(name));
             }
-            if BUILT_IN_PROFILE_NAMES.contains(&name.as_str()) {
+            if BUILT_IN_PROFILE_NAMES.contains(&name.as_str())
+                || name == CUSTOM_FORWARDING_CONFIRMATION_PROFILE
+            {
                 return Err(SenderProfileError::RedefinesBuiltIn(name));
             }
             if !seen.insert(name.clone()) {

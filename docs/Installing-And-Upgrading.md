@@ -82,6 +82,33 @@ upgrade for Homebrew, macOS, or Windows channels. Until those package-family
 gates are green, treat this section as the intended behavior, not a completed
 production guarantee for those channels.
 
+## macOS App from the Nix Flake
+
+A Nix-managed Mac can take `Agent Harbor.app` from the same pinned flake
+revision as its `ah`, instead of from a DMG. Build it and copy it into
+`/Applications`:
+
+```bash
+nix build github:agent-harbor/agent-harbor/<rev>#agent-harbor-macos-app --out-link /tmp/agent-harbor-app
+sudo rm -rf "/Applications/Agent Harbor.app"
+sudo ditto "/tmp/agent-harbor-app/Applications/Agent Harbor.app" "/Applications/Agent Harbor.app"
+```
+
+To upgrade, repeat the commands with the new revision. Quit the app, and stop
+any `ah` daemon or session started from the bundle, before you replace it.
+Like the DMG, this bundle is meant to be only the package source for the
+activation model above. On macOS that model is still the intended behavior
+(see the previous section): today the app runs `ah` straight from
+`Contents/Resources/cli/`, so replacing the bundle under a running `ah` is not
+covered by the uninterrupted-upgrade guarantee.
+
+This build is ad-hoc signed. It does not contain the FSKit extension, the
+background-process login item or the bundled AI agents. A nix-darwin
+activation snippet that keeps `/Applications` in step with the pin is in
+[Packaging § Nix-Built macOS App](../specs/Packaging.md#nix-built-macos-app),
+which also explains these limits and how to add Developer ID signing and
+notarization.
+
 ## Docker
 
 Docker uses rolling replacement only. Start a new container from the new image,

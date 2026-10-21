@@ -28,6 +28,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::html::Locator;
+use super::outline::{ElementRef, FoundText, Outline, RefAction};
 use super::target::WindowMode;
 
 /// The most text [`ElementInfo::text`] carries, in bytes.
@@ -391,6 +392,13 @@ pub enum BrowserError {
     /// list) refuses rather than read part of it.
     #[error("more than {MAX_QUERY_ELEMENTS} elements match {0}")]
     TooMany(String),
+    /// Tier 2: an element reference the latest outline did not assign, or
+    /// whose element is gone (a navigation or a page update replaced it).
+    #[error("element reference {0} is stale; read the outline again")]
+    StaleReference(String),
+    /// Tier 2: this backend does not implement the action.
+    #[error("this setup browser does not implement {0}")]
+    Unsupported(&'static str),
 }
 
 /// The browser a settings-UI playbook drives (module documentation).
@@ -439,6 +447,41 @@ pub trait SetupBrowser: Send + Sync {
 
     /// Prove the window is visible (spec, "Visibility evidence").
     async fn verify_visible(&self) -> Result<VisibilityEvidence, BrowserError>;
+
+    /// Tier 2: the accessibility outline of the active page, assigning
+    /// fresh references (`specs/Email-Login-Link-Forwarding.md` § 5,
+    /// "Tools"; [`super::outline`]). The references of an earlier outline
+    /// are invalid afterwards.
+    async fn outline(&self) -> Result<Outline, BrowserError> {
+        Err(BrowserError::Unsupported("outline"))
+    }
+
+    /// Tier 2: the whitespace-collapsed text of the element `reference`
+    /// names, at most [`super::outline::MAX_READ_TEXT_BYTES`], and whether it
+    /// was cut.
+    async fn read_text(&self, _reference: &ElementRef) -> Result<(String, bool), BrowserError> {
+        Err(BrowserError::Unsupported("read_text"))
+    }
+
+    /// Tier 2: perform `action` on the element `reference` names and return
+    /// the page that results (after a click or Enter, once it settled).
+    async fn act_on(
+        &self,
+        _reference: &ElementRef,
+        _action: &RefAction,
+    ) -> Result<PageSnapshot, BrowserError> {
+        Err(BrowserError::Unsupported("act_on"))
+    }
+
+    /// Tier 2, harness only (the scope gate's read-back; never sent to the
+    /// model): the text of every record container of the active page whose
+    /// rendered text (form-control values and select options excluded)
+    /// contains `needle`, case-insensitively, at most
+    /// [`super::outline::MAX_FOUND_TEXTS`]. A container is the nearest row,
+    /// list item, group, article, dialog or named region around the text.
+    async fn find_text(&self, _needle: &str) -> Result<Vec<FoundText>, BrowserError> {
+        Err(BrowserError::Unsupported("find_text"))
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -454,6 +497,10 @@ mod form_browser {
     use super::super::dom::Document;
     use super::super::html::{
         Element, FormEdits, FormMethod, Locator, default_button, form_submission, is_submitter,
+    };
+    use super::super::outline::{
+        ElementRef, FoundText, MAX_FOUND_TEXTS, MAX_READ_TEXT_BYTES, Outline, RefAction,
+        bound_elements, cap_bytes,
     };
     use super::super::target::is_loopback_url;
     use super::{
@@ -489,6 +536,9 @@ mod form_browser {
     struct State {
         page: Option<Loaded>,
         edits: FormEdits,
+        /// Tier 2: the node of each reference of the latest outline (`e1` is
+        /// index 0). Cleared by every page load.
+        refs: Vec<usize>,
     }
 
     fn checked_url(url: &str) -> Result<Url, BrowserError> {
@@ -523,10 +573,12 @@ mod form_browser {
             })
         }
 
+        fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
         fn current(&self) -> Result<Loaded, BrowserError> {
-            self.state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            self.lock()
                 .page
                 .clone()
                 .ok_or_else(|| BrowserError::Navigation("no page is loaded".to_string()))
@@ -552,9 +604,10 @@ mod form_browser {
             let doc = Document::parse(&html);
             let page = Loaded { url, html, doc };
             let snapshot = page.snapshot();
-            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.lock();
             state.page = Some(page);
             state.edits = FormEdits::default();
+            state.refs.clear();
             Ok(snapshot)
         }
 
@@ -572,6 +625,21 @@ mod form_browser {
             }
         }
 
+        /// The node `reference` names in the latest outline.
+        fn by_ref(&self, reference: &ElementRef) -> Result<(Loaded, usize), BrowserError> {
+            let stale = || BrowserError::StaleReference(reference.to_string());
+            let index: usize = reference
+                .as_str()
+                .strip_prefix('e')
+                .and_then(|n| n.parse().ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(stale)?;
+            let state = self.lock();
+            let node = *state.refs.get(index - 1).ok_or_else(stale)?;
+            let page = state.page.clone().ok_or_else(stale)?;
+            Ok((page, node))
+        }
+
         /// Submit `submitter`'s form with the edits made so far and load
         /// the answer (a click on it, or Enter in one of its fields).
         async fn submit(
@@ -579,24 +647,127 @@ mod form_browser {
             page: &Loaded,
             page_url: &Url,
             submitter: &Element,
-            locator: &Locator,
+            what: &str,
         ) -> Result<PageSnapshot, BrowserError> {
-            let edits = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .edits
-                .clone();
+            let edits = self.lock().edits.clone();
             // A form with a `target` opens a new window in a real browser;
             // this browser follows it in place.
             let submission = form_submission(&page.html, page_url, submitter, &edits)
-                .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?;
+                .ok_or_else(|| BrowserError::WrongElement(what.to_string()))?;
             let target = checked_url(submission.url.as_str())?;
             let request = match submission.method {
                 FormMethod::Get => self.client.get(target).query(&submission.fields),
                 FormMethod::Post => self.client.post(target).form(&submission.fields),
             };
             self.load(request).await
+        }
+
+        fn fill_element(
+            &self,
+            element: &Element,
+            value: &str,
+            what: &str,
+        ) -> Result<(), BrowserError> {
+            let name = match element.tag.as_str() {
+                "input" | "textarea" => element.attr("name").map(str::to_string),
+                _ => None,
+            }
+            .ok_or_else(|| BrowserError::WrongElement(what.to_string()))?;
+            self.lock().edits.values.push((name, value.to_string()));
+            Ok(())
+        }
+
+        fn check_element(
+            &self,
+            element: &Element,
+            checked: bool,
+            what: &str,
+        ) -> Result<(), BrowserError> {
+            let kind = element.attr("type").unwrap_or_default().to_ascii_lowercase();
+            if element.tag != "input" || !matches!(kind.as_str(), "radio" | "checkbox") {
+                return Err(BrowserError::WrongElement(what.to_string()));
+            }
+            // A radio button is unchecked by checking another.
+            if kind == "radio" && !checked {
+                return Err(BrowserError::WrongElement(what.to_string()));
+            }
+            let name = element
+                .attr("name")
+                .ok_or_else(|| BrowserError::WrongElement(what.to_string()))?
+                .to_string();
+            let value = element.attr("value").filter(|v| !v.is_empty()).unwrap_or("on").to_string();
+            let mut state = self.lock();
+            if kind == "radio" {
+                state.edits.checked.push((name, value));
+            } else {
+                state.edits.set_checkbox(&name, &value, checked);
+            }
+            Ok(())
+        }
+
+        fn select_element(
+            &self,
+            element: &Element,
+            value: &str,
+            what: &str,
+        ) -> Result<(), BrowserError> {
+            if element.tag != "select" {
+                return Err(BrowserError::WrongElement(what.to_string()));
+            }
+            let name = element
+                .attr("name")
+                .ok_or_else(|| BrowserError::WrongElement(what.to_string()))?
+                .to_string();
+            self.lock().edits.values.push((name, value.to_string()));
+            Ok(())
+        }
+
+        async fn click_element(
+            &self,
+            page: &Loaded,
+            element: &Element,
+            what: &str,
+        ) -> Result<PageSnapshot, BrowserError> {
+            let page_url = checked_url(&page.url)?;
+            if element.tag == "a" {
+                let href = element
+                    .attr("href")
+                    .ok_or_else(|| BrowserError::WrongElement(what.to_string()))?;
+                let target =
+                    page_url.join(href).map_err(|e| BrowserError::Navigation(e.to_string()))?;
+                let target = checked_url(target.as_str())?;
+                return self.load(self.client.get(target)).await;
+            }
+            if !is_submitter(element) {
+                return Err(BrowserError::WrongElement(what.to_string()));
+            }
+            self.submit(page, &page_url, element, what).await
+        }
+
+        async fn press_enter_element(
+            &self,
+            page: &Loaded,
+            element: &Element,
+            what: &str,
+        ) -> Result<PageSnapshot, BrowserError> {
+            // Enter in a text input of a server-rendered page is the form's
+            // implicit submission through its default button
+            // (<https://html.spec.whatwg.org/#implicit-submission>); a page
+            // that models an "add with Enter" picker without JavaScript
+            // reacts to that submission.
+            let kind = element.attr("type").unwrap_or("text").to_ascii_lowercase();
+            if element.tag != "input"
+                || !matches!(
+                    kind.as_str(),
+                    "text" | "email" | "search" | "url" | "tel" | "password"
+                )
+            {
+                return Err(BrowserError::WrongElement(what.to_string()));
+            }
+            let page_url = checked_url(&page.url)?;
+            let button = default_button(&page.html, element)
+                .ok_or_else(|| BrowserError::WrongElement(what.to_string()))?;
+            self.submit(page, &page_url, &button, what).await
         }
     }
 
@@ -613,84 +784,27 @@ mod form_browser {
 
         async fn fill(&self, locator: &Locator, value: &str) -> Result<(), BrowserError> {
             let (_, element) = self.single(locator)?;
-            let name = match element.tag.as_str() {
-                "input" | "textarea" => element.attr("name").map(str::to_string),
-                _ => None,
-            }
-            .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?;
-            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.edits.values.push((name, value.to_string()));
-            Ok(())
+            self.fill_element(&element, value, &locator.to_string())
         }
 
         async fn check(&self, locator: &Locator) -> Result<(), BrowserError> {
             let (_, element) = self.single(locator)?;
-            let kind = element.attr("type").unwrap_or_default().to_ascii_lowercase();
-            if element.tag != "input" || !matches!(kind.as_str(), "radio" | "checkbox") {
-                return Err(BrowserError::WrongElement(locator.to_string()));
-            }
-            let name = element
-                .attr("name")
-                .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?
-                .to_string();
-            let value = element.attr("value").filter(|v| !v.is_empty()).unwrap_or("on").to_string();
-            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.edits.checked.push((name, value));
-            Ok(())
+            self.check_element(&element, true, &locator.to_string())
         }
 
         async fn select(&self, locator: &Locator, value: &str) -> Result<(), BrowserError> {
             let (_, element) = self.single(locator)?;
-            if element.tag != "select" {
-                return Err(BrowserError::WrongElement(locator.to_string()));
-            }
-            let name = element
-                .attr("name")
-                .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?
-                .to_string();
-            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.edits.values.push((name, value.to_string()));
-            Ok(())
+            self.select_element(&element, value, &locator.to_string())
         }
 
         async fn click(&self, locator: &Locator) -> Result<PageSnapshot, BrowserError> {
             let (page, element) = self.single(locator)?;
-            let page_url = checked_url(&page.url)?;
-            if element.tag == "a" {
-                let href = element
-                    .attr("href")
-                    .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?;
-                let target =
-                    page_url.join(href).map_err(|e| BrowserError::Navigation(e.to_string()))?;
-                let target = checked_url(target.as_str())?;
-                return self.load(self.client.get(target)).await;
-            }
-            if !is_submitter(&element) {
-                return Err(BrowserError::WrongElement(locator.to_string()));
-            }
-            self.submit(&page, &page_url, &element, locator).await
+            self.click_element(&page, &element, &locator.to_string()).await
         }
 
         async fn press_enter(&self, locator: &Locator) -> Result<PageSnapshot, BrowserError> {
-            // Enter in a text input of a server-rendered page is the form's
-            // implicit submission through its default button
-            // (<https://html.spec.whatwg.org/#implicit-submission>); a page
-            // that models an "add with Enter" picker without JavaScript
-            // reacts to that submission.
             let (page, element) = self.single(locator)?;
-            let kind = element.attr("type").unwrap_or("text").to_ascii_lowercase();
-            if element.tag != "input"
-                || !matches!(
-                    kind.as_str(),
-                    "text" | "email" | "search" | "url" | "tel" | "password"
-                )
-            {
-                return Err(BrowserError::WrongElement(locator.to_string()));
-            }
-            let page_url = checked_url(&page.url)?;
-            let button = default_button(&page.html, &element)
-                .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?;
-            self.submit(&page, &page_url, &button, locator).await
+            self.press_enter_element(&page, &element, &locator.to_string()).await
         }
 
         async fn snapshot(&self) -> Result<PageSnapshot, BrowserError> {
@@ -726,6 +840,80 @@ mod form_browser {
         async fn verify_visible(&self) -> Result<VisibilityEvidence, BrowserError> {
             // The hidden browser has no window: the honest answer.
             Ok(VisibilityEvidence::hidden())
+        }
+
+        async fn outline(&self) -> Result<Outline, BrowserError> {
+            let page = self.current()?;
+            let nodes = page.doc.outline_nodes();
+            let (elements, truncated) = bound_elements(
+                nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, element))| {
+                        let mut element = element.clone();
+                        element.reference = ElementRef::outline(index + 1);
+                        element
+                    })
+                    .collect(),
+            );
+            let refs: Vec<usize> = nodes.iter().take(elements.len()).map(|(id, _)| *id).collect();
+            self.lock().refs = refs;
+            Ok(Outline {
+                url: page.url.clone(),
+                headings: page.doc.headings(),
+                elements,
+                truncated,
+            })
+        }
+
+        async fn read_text(&self, reference: &ElementRef) -> Result<(String, bool), BrowserError> {
+            let (page, node) = self.by_ref(reference)?;
+            Ok(cap_bytes(&page.doc.text_content(node), MAX_READ_TEXT_BYTES))
+        }
+
+        async fn act_on(
+            &self,
+            reference: &ElementRef,
+            action: &RefAction,
+        ) -> Result<PageSnapshot, BrowserError> {
+            let (page, node) = self.by_ref(reference)?;
+            let element = page.doc.element(node);
+            let what = reference.to_string();
+            match action {
+                RefAction::Click => self.click_element(&page, &element, &what).await,
+                RefAction::PressEnter => self.press_enter_element(&page, &element, &what).await,
+                RefAction::Check(checked) => {
+                    self.check_element(&element, *checked, &what)?;
+                    Ok(page.snapshot())
+                }
+                RefAction::Select(value) => {
+                    self.select_element(&element, value, &what)?;
+                    Ok(page.snapshot())
+                }
+                RefAction::Fill(value) => {
+                    self.fill_element(&element, value, &what)?;
+                    Ok(page.snapshot())
+                }
+            }
+        }
+
+        async fn find_text(&self, needle: &str) -> Result<Vec<FoundText>, BrowserError> {
+            let page = self.current()?;
+            Ok(page
+                .doc
+                .find_text_containers(needle)
+                .into_iter()
+                .take(MAX_FOUND_TEXTS)
+                .map(|id| {
+                    let (text, truncated) =
+                        cap_bytes(&page.doc.text_content(id), MAX_READ_TEXT_BYTES);
+                    FoundText {
+                        role: page.doc.role(id).unwrap_or_default(),
+                        text,
+                        truncated,
+                    }
+                })
+                .collect())
         }
     }
 }

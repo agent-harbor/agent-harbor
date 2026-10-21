@@ -319,6 +319,78 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
         assert!(!refused.status.success());
         assert!(stderr(&refused).contains(expected), "{provider}");
     }
+    // M23 CM5 Tier 2 part T2A: `--mode agent-interactive` validates its
+    // options and, with no model endpoint until part T2B, stops with
+    // `no-llm-endpoint` — all before the mailbox exists (the `setup` below
+    // would otherwise get 409).
+    for (extra, expected) in [
+        (&[][..], "--webmail-url"),
+        (
+            &[
+                "--webmail-url",
+                "https://webmail.corp.example.net/",
+                "--surface",
+                "desktop",
+            ][..],
+            "desktop-client-unsupported",
+        ),
+        (
+            &[
+                "--webmail-url",
+                "https://webmail.corp.example.net/",
+                "--confirmation-sender-domain",
+                "anthropic.com",
+            ][..],
+            "confirmation-domain-refused",
+        ),
+        (
+            &["--webmail-url", "http://webmail.corp.example.net/"][..],
+            "invalid-request",
+        ),
+        (
+            &["--webmail-url", "https://webmail.corp.example.net/"][..],
+            "no-llm-endpoint",
+        ),
+    ] {
+        let mut args = vec![
+            "credentials",
+            "email-forwarding",
+            "setup",
+            account,
+            "--mode",
+            "agent-interactive",
+            "--server",
+            SERVER_NAME,
+        ];
+        args.extend_from_slice(extra);
+        let refused = home.run_without_display(&args, &mut log).await;
+        assert!(!refused.status.success());
+        assert!(
+            stderr(&refused).contains(expected),
+            "{expected}: {}",
+            stderr(&refused)
+        );
+    }
+    // The setup-agent options belong to that mode.
+    let misplaced = home
+        .run_without_display(
+            &[
+                "credentials",
+                "email-forwarding",
+                "setup",
+                account,
+                "--mode",
+                "manual",
+                "--webmail-url",
+                "https://webmail.corp.example.net/",
+                "--server",
+                SERVER_NAME,
+            ],
+            &mut log,
+        )
+        .await;
+    assert!(!misplaced.status.success());
+    assert!(stderr(&misplaced).contains("--mode agent-interactive"));
     // M23 CM5 part A2: `setup --mode playbook --json` prints exactly ONE JSON
     // document on stdout, also when the playbook fails after the mailbox
     // exists (here the access-token file is empty, which is found only when

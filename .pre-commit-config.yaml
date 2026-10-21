@@ -273,6 +273,18 @@ repos:
         files: ^scripts/(?:(?:check|test_check)_cache_substitution\.py|fixtures/cache-substitution/.*\.json)$
         pass_filenames: false
 
+      - id: verify-macos-app-assembly
+        name: verify the Nix macOS app assembly scripts
+        # The `agent-harbor-macos-app` flake output (nix/macos-app.nix) runs
+        # these two scripts only inside an aarch64-darwin build, which most
+        # contributors cannot run. Their tests use a synthetic Electron.app and
+        # stub Mach-O tools, so a broken rebrand or dylib relocation is caught
+        # on any host instead of on the next Mac build.
+        entry: python3 -m unittest scripts/test_assemble_macos_app.py
+        language: system
+        files: ^scripts/(?:assemble-macos-app\.py|bundle-macos-dylib-closure\.sh|lib/macos-binary-utils\.sh|test_assemble_macos_app\.py)$
+        pass_filenames: false
+
       - id: verify-drift-watcher-is-passive
         name: verify the drift watcher does not write to the repository
         # `just prek-watched` polls `git diff` at 5 Hz while prek is running.

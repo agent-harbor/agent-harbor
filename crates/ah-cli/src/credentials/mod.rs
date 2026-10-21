@@ -6,6 +6,7 @@
 pub mod acquisition_service;
 pub mod commands;
 pub mod email_forwarding;
+pub mod email_forwarding_agent;
 pub mod email_forwarding_playbook;
 pub mod mint;
 pub mod refresh;
