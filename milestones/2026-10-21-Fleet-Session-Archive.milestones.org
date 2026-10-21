@@ -71,7 +71,7 @@ Rules for every milestone:
 
 ** FSA0: Spec reconciliation
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on:
 :complexity: small
 :END:
