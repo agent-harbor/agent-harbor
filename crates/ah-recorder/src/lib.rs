@@ -9,6 +9,16 @@
 //
 // See: specs/ah-agent-record.md for complete specification
 
+/// Which shell the session's agent runs its commands through, so the
+/// exec-time veto is loaded into it at all (macOS SIP strips the shim from a
+/// protected shell).
+/// @spec specs/Agent-Safety-Prompts.md § "Coverage gaps"
+pub mod agent_shell;
+/// The settings documents Claude Code merges, enumerated once and read
+/// fail-closed, shared by the two parts of Agent Harbor that ask different
+/// questions of the same files.
+/// @spec specs/Agent-Safety-Prompts.md § "Coverage gaps"
+pub mod claude_code_settings;
 pub mod command_exec;
 /// The enforcement self-test: whether this session's exec-time veto actually
 /// works, recorded on the session for the auto-accept gate to read.

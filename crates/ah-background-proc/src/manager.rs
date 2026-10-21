@@ -276,11 +276,37 @@ impl PreparedTakeover {
         self.root_pid
     }
 
+    /// The kernel-side container the reservation already put the tree in, if
+    /// its tier has one — the same directory
+    /// [`Self::release`] undoes and
+    /// [`BackgroundProcessManager::adopt_prepared`] would record in the
+    /// lease. See
+    /// [`TreeContainment::cgroup_dir`](crate::TreeContainment::cgroup_dir).
+    #[must_use]
+    pub fn cgroup_dir(&self) -> Option<std::path::PathBuf> {
+        self.entry.containment.cgroup_dir()
+    }
+
     /// Terminate the reserved tree instead of adopting it (the takeover could
     /// not be completed after all). Returns the pids still alive afterwards.
     #[must_use]
     pub fn terminate(self) -> Vec<u32> {
         self.entry.terminate()
+    }
+
+    /// Give the reserved tree back **alive**: the takeover never reached the
+    /// agent, so the command is still the agent's and must not be killed.
+    ///
+    /// This is not the same as dropping the reservation. On Linux
+    /// [`BackgroundProcessManager::prepare_take_over`] has already moved the
+    /// whole tree into a cgroup of Agent Harbor's making, and a dropped
+    /// handle leaves it there: the command keeps a placement it never asked
+    /// for, and the directory — which no lease names, because the takeover
+    /// was never adopted — is left behind for the session's lifetime once
+    /// the tree finally exits. Releasing moves the tree back where it came
+    /// from and removes the directory.
+    pub fn release(self) {
+        self.entry.release();
     }
 }
 
@@ -767,7 +793,7 @@ impl BackgroundProcessManager {
         terminal: Option<TerminalSession>,
     ) -> Result<Uuid, TakeoverError> {
         self.ensure_can_take_over()?;
-        let containment = TreeContainment::attach(root_pid)?;
+        let containment = TreeContainment::contain(root_pid)?;
         let id = self.register_as(root_pid, name, command_id);
         self.taken_over.insert(
             id,
@@ -816,7 +842,7 @@ impl BackgroundProcessManager {
         Ok(PreparedTakeover {
             root_pid,
             entry: TakenOver {
-                containment: TreeContainment::attach(root_pid)?,
+                containment: TreeContainment::contain(root_pid)?,
                 terminal,
             },
         })
@@ -1499,13 +1525,24 @@ mod taken_over_tests {
     /// A `perl` on `PATH` (macOS ships `/usr/bin/perl`; the dev shell's is on
     /// `PATH` first).
     fn perl() -> PathBuf {
-        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-            let candidate = dir.join("perl");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        PathBuf::from("/usr/bin/perl")
+        crate::test_tools::require_on_path("perl")
+    }
+
+    /// This session's own cgroup v2 directory **if** the host lets us create
+    /// a child of it — the precondition the Linux containment tier needs,
+    /// probed the same way the tier itself would find out: by creating a
+    /// directory and removing it again.
+    ///
+    /// `None` is a statement about the host (no cgroup v2, no delegation, a
+    /// read-only `/sys/fs/cgroup`), not about the code under test, and the
+    /// assertions that take it say which of the two they are making.
+    #[cfg(target_os = "linux")]
+    fn delegated_cgroup() -> Option<PathBuf> {
+        let own = ah_proc_contain::linux::own_cgroup_dir()?;
+        let probe = own.join(format!("ah-delegation-probe-{}", std::process::id()));
+        std::fs::create_dir(&probe).ok()?;
+        let _ = std::fs::remove_dir(&probe);
+        Some(own)
     }
 
     /// A three-level tree whose leaf is a `setsid()` session leader that
@@ -1773,6 +1810,137 @@ exit 0;
         };
         log.line("phase 3: Drop");
         assert_tree_dead(root, &members, &mut log);
+    }
+
+    /// The identity-pinned walk, **on its own**, terminates the whole tree
+    /// including the `setsid()` grandchild its parent's death reparented to
+    /// pid 1.
+    ///
+    /// This is the tier every host has, and the only one a host with no
+    /// cgroup v2, no delegation or a read-only `/sys/fs/cgroup` gets. It
+    /// needs its own test because the Linux takeover path no longer runs it
+    /// alone: `TreeContainment::contain` adds a cgroup whose `cgroup.kill`
+    /// is an atomic backstop, and on a host that delegates one — which is
+    /// the host this milestone was verified on — that backstop **masks** a
+    /// broken walk. Every other termination test here goes through
+    /// `contain`, so without this one, deleting the walk's
+    /// `guard.signal_members(SIGKILL)` escalation (the defect this milestone
+    /// found: `walker.kill_tree` re-lists the process table and can no
+    /// longer attribute a grandchild that reparented to pid 1 when its
+    /// parent died to the `SIGTERM`) passes the whole suite.
+    ///
+    /// `attach` is the walk-only tier by construction, which the `None`
+    /// cgroup directory asserts rather than assumes.
+    #[test]
+    fn the_walk_tier_alone_terminates_a_reparented_setsid_grandchild() {
+        let mut log = TestLog::new("the_walk_tier_alone_terminates_a_reparented_setsid_grandchild");
+        let mut tree = ProcessTree::new("bgproc_walk_only_terminate");
+        let root = spawn_tree(&mut tree, &mut log);
+        let containment = TreeContainment::attach(root).expect("attach");
+        let members = containment.members();
+        assert_eq!(
+            containment.cgroup_dir(),
+            None,
+            "`attach` is the walk alone, so no kernel-side container can be covering for \
+             it: {log}"
+        );
+        log.line(format!("walk-only tree {root}: {members:?}"));
+
+        let survivors = containment.terminate(
+            crate::containment::DEFAULT_GRACEFUL_TIMEOUT,
+            crate::containment::DEFAULT_FORCE_TIMEOUT,
+        );
+        assert!(
+            survivors.is_empty(),
+            "the walk alone left survivors {survivors:?}: {log}"
+        );
+        assert_tree_dead(root, &members, &mut log);
+    }
+
+    /// A reservation that is **released** rather than adopted leaves the
+    /// agent's command exactly as it found it — alive, and in the cgroup it
+    /// was in — and leaves nothing behind on the host.
+    ///
+    /// This is the path the live monitor takes when the takeover transport
+    /// fails to detach the command: nothing reached the agent, so the
+    /// command is still the agent's and must not be killed. On Linux the
+    /// reservation has by then already migrated the whole tree into a cgroup
+    /// of Agent Harbor's making, and that cgroup is named by no lease — the
+    /// takeover was never adopted — so nothing would ever come back for it.
+    /// Simply dropping the handle therefore leaves the agent's own command
+    /// inside an orphaned directory, which is what this pins.
+    #[test]
+    fn a_released_reservation_gives_the_command_back_and_leaves_no_cgroup() {
+        let mut log = TestLog::new("a_released_reservation_gives_the_command_back");
+        let mut tree = ProcessTree::new("bgproc_release_reservation");
+        let root = spawn_tree(&mut tree, &mut log);
+        let members = TreeContainment::attach(root).expect("attach").members();
+
+        let manager = BackgroundProcessManager::default();
+        let prepared = manager.prepare_take_over(root, None).expect("reserve the tree");
+        assert_eq!(prepared.root_pid(), root, "{log}");
+
+        // Where the host delegates a cgroup, the reservation really moved
+        // the tree into one: assert that first, so the release below is
+        // undoing something rather than nothing.
+        #[cfg(target_os = "linux")]
+        let reserved_cgroup = delegated_cgroup().map(|own| {
+            let dir = prepared.cgroup_dir().unwrap_or_else(|| {
+                panic!(
+                    "this host delegates {}, so the reservation must have made a cgroup: \
+                     {log}",
+                    own.display()
+                )
+            });
+            let inside = std::fs::read_to_string(dir.join("cgroup.procs"))
+                .unwrap_or_else(|error| panic!("read {}: {error}: {log}", dir.display()));
+            let inside: Vec<u32> = inside.lines().filter_map(|l| l.trim().parse().ok()).collect();
+            log.line(format!("reserved {dir:?}: {inside:?}"));
+            assert!(
+                inside.contains(&root),
+                "the reserved tree is inside its cgroup: {inside:?} {log}"
+            );
+            dir
+        });
+
+        prepared.release();
+
+        // The command is the agent's again: alive, every member of it.
+        for &pid in &members {
+            assert!(
+                !terminated(pid),
+                "releasing a reservation must not kill the command (pid {pid}, stat={:?}): \
+                 {log}",
+                ps_stat(pid)
+            );
+        }
+        // And nothing of the reservation is left on the host.
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = reserved_cgroup {
+            assert!(
+                !dir.exists(),
+                "a released reservation removes its cgroup ({}): {log}",
+                dir.display()
+            );
+            let own = ah_proc_contain::linux::own_cgroup_dir().expect("our own cgroup");
+            let text = std::fs::read_to_string(format!("/proc/{root}/cgroup"))
+                .unwrap_or_else(|error| panic!("read the command's cgroup: {error}: {log}"));
+            let relative = text
+                .lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .unwrap_or_default()
+                .trim();
+            assert_eq!(
+                std::path::Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/')),
+                own,
+                "the released command is back in the cgroup it came from: {log}"
+            );
+        }
+
+        // Clean up: the command is the agent's, so this test owns ending it.
+        let leftover = TreeContainment::attach(root).expect("attach");
+        let survivors = leftover.terminate(Duration::from_millis(200), Duration::from_secs(2));
+        assert!(survivors.is_empty(), "{survivors:?} {log}");
     }
 
     /// A disabled manager refuses to take a command over, and the real tree it
@@ -2249,6 +2417,41 @@ exit 0;
         let tree_members = TreeContainment::attach(root).expect("attach").members();
         log.line(format!("taken-over tree {root}: {tree_members:?}"));
 
+        // A second taken-over tree, reachable **only** through the cgroup
+        // the containment tier put it in: none of its pids is a lease seed
+        // and none of its processes carries the session tag, so if
+        // `cgroup.kill` does not happen, nothing else in the sweep can end
+        // it. This is the Linux kernel-side backstop
+        // (`specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees"), and
+        // it is asserted only where the host actually delegates a cgroup —
+        // `contained_cgroup` is `None` otherwise, and the reason is logged
+        // rather than the assertion quietly dropped.
+        #[cfg(target_os = "linux")]
+        let contained = delegated_cgroup().map(|own| {
+            let root = spawn_tree(&mut tree, &mut log);
+            let members = TreeContainment::attach(root).expect("attach").members();
+            let containment =
+                TreeContainment::contain(root).expect("contain the second tree in a cgroup");
+            let dir = containment.cgroup_dir().unwrap_or_else(|| {
+                panic!(
+                    "this host delegates {}, so the Linux tier must have made a cgroup: \
+                     {log}",
+                    own.display()
+                )
+            });
+            log.line(format!(
+                "cgroup-contained tree {root}: {members:?} in {dir:?}"
+            ));
+            (root, members, containment, dir)
+        });
+        #[cfg(target_os = "linux")]
+        if contained.is_none() {
+            log.line(
+                "this host delegates no cgroup of its own, so the cgroup backstop cannot be \
+                 exercised here; the identity-seed and environment-tag recoveries below are",
+            );
+        }
+
         // The descendant that left the tree before the crash.
         let orphan = spawn_tagged_orphan(&mut tree, leases.path(), "tagged", &session_id, &mut log);
         // Another workspace's: same shape, another session id.
@@ -2291,6 +2494,13 @@ exit 0;
                 start_time: survivor_identity.start_time.wrapping_add(1),
             },
         ];
+        // The cgroup the crashed recorder recorded for its second tree. Its
+        // pids are deliberately **not** seeds: `cgroup.kill` is the only
+        // thing that can reach them.
+        #[cfg(target_os = "linux")]
+        if let Some((_, _, _, dir)) = contained.as_ref() {
+            lease.cgroup_paths = vec![dir.clone()];
+        }
         std::fs::write(
             leases.path().join(format!("{session_id}.json")),
             serde_json::to_vec(&lease).expect("serialize the lease"),
@@ -2307,6 +2517,23 @@ exit 0;
 
         // The taken-over tree is dead, setsid grandchild and all.
         assert_tree_dead(root, &tree_members, &mut log);
+
+        // And so is the one only `cgroup.kill` could reach — along with the
+        // cgroup directory itself, which a sweep removes once it is empty
+        // so the host is not left with a tree of dead cgroups.
+        #[cfg(target_os = "linux")]
+        if let Some((contained_root, contained_members, containment, dir)) = contained.as_ref() {
+            assert_tree_dead(*contained_root, contained_members, &mut log);
+            assert!(
+                !dir.exists(),
+                "the crashed session's cgroup is removed once `cgroup.kill` emptied it \
+                 ({}): {log}",
+                dir.display()
+            );
+            // The handle is kept alive until here only so that nothing but
+            // the sweep can have removed the cgroup.
+            let _ = containment;
+        }
 
         // The reparented, tagged descendant is dead too — found only by its
         // kernel environment.
@@ -2780,17 +3007,22 @@ exit 0;
         );
         let mut manager = BackgroundProcessManager::default().with_lease(journal);
         // The kernel-side container directory the tier created, which the
-        // crash-recovery sweep's `cgroup.kill` backstop acts on. No tier in
-        // this build creates one (the Linux cgroup v2 tier is Agent
-        // Notification Channel M13), so the takeover runs under the test
-        // tier that reports one: without it the assertion below would
+        // crash-recovery sweep's `cgroup.kill` backstop acts on. On Linux
+        // that is a real cgroup v2 directory the takeover creates and moves
+        // the tree into, asserted below against the host's own;
+        // macOS has no cgroups at all, so the takeover there runs under the
+        // test tier that reports one — without it the assertion would
         // compare an empty list with an empty list and deleting
         // `record_in_lease`'s cgroup wiring would pass.
-        let cgroup = leases.path().join("sys/fs/cgroup/ah.slice/session.scope");
-        let injected = crate::containment::pretend_cgroup_dir(cgroup.clone());
+        #[cfg(not(target_os = "linux"))]
+        let injected = {
+            let cgroup = leases.path().join("sys/fs/cgroup/ah.slice/session.scope");
+            crate::containment::pretend_cgroup_dir(cgroup)
+        };
         manager
             .take_over_as(root, "perl -e <tree>".to_string(), "cmd-journal", None)
             .expect("take over the tree");
+        #[cfg(not(target_os = "linux"))]
         drop(injected);
 
         let recorded: crate::lease::SessionLease =
@@ -2809,20 +3041,61 @@ exit 0;
         }
         // And the kernel-side container the tier created: exactly the
         // directory `TreeContainment::cgroup_dir` reported at the takeover,
-        // and nothing else. When M13's cgroup v2 tier lands, the same
-        // assertion pins the directory it creates, without the test tier.
+        // and nothing else.
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(
             recorded.cgroup_paths,
-            vec![cgroup.clone()],
+            vec![leases.path().join("sys/fs/cgroup/ah.slice/session.scope")],
             "the lease records exactly the cgroup directories the containment created: {log}"
         );
-        // And the real tier of this build still reports none, so the test
-        // tier above is the only thing that produced it.
-        assert_eq!(
-            TreeContainment::attach(root).expect("attach").cgroup_dir(),
-            None,
-            "no tier in this build creates a cgroup directory: {log}"
-        );
+        // On Linux the recorded directory is a real one: a child of this
+        // session's own cgroup, holding the whole taken-over tree. Where
+        // the host delegates no cgroup of its own there is nothing to
+        // create and the lease says so rather than naming a path that does
+        // not exist — stated, not skipped.
+        #[cfg(target_os = "linux")]
+        match delegated_cgroup() {
+            Some(own) => {
+                assert_eq!(
+                    recorded.cgroup_paths.len(),
+                    1,
+                    "this host delegates {} — a probe directory was just created and \
+                     removed there — so the takeover must have contained the tree in \
+                     exactly one cgroup: {recorded:?} {log}",
+                    own.display()
+                );
+                let cgroup = &recorded.cgroup_paths[0];
+                assert!(
+                    cgroup.starts_with(&own),
+                    "the tree's cgroup is a child of this session's own {}: {} {log}",
+                    own.display(),
+                    cgroup.display()
+                );
+                let text =
+                    std::fs::read_to_string(cgroup.join("cgroup.procs")).unwrap_or_else(|error| {
+                        panic!("read {}/cgroup.procs: {error}: {log}", cgroup.display())
+                    });
+                let inside: Vec<u32> =
+                    text.lines().filter_map(|line| line.trim().parse().ok()).collect();
+                log.line(format!("{}: {inside:?}", cgroup.display()));
+                assert!(
+                    inside.contains(&root),
+                    "the taken-over root is inside its cgroup: {inside:?} {log}"
+                );
+                for member in &members {
+                    assert!(
+                        inside.contains(member),
+                        "every member of the tree is inside its cgroup: {member} \
+                         {inside:?} {log}"
+                    );
+                }
+            }
+            None => assert!(
+                recorded.cgroup_paths.is_empty(),
+                "this host delegates no cgroup of its own, so there is none to record: \
+                 {recorded:?} {log}"
+            ),
+        }
 
         let survivors = manager.terminate_all();
         assert!(

@@ -40,6 +40,8 @@ pub enum RefusalReason {
     Cancelled,
     TooLate,
     AuditCorrupt,
+    EvidenceUnknown,
+    ProviderNotAdmitted,
 }
 
 impl RefusalReason {
@@ -92,6 +94,8 @@ impl RefusalReason {
         (RefusalReason::Cancelled, "cancelled"),
         (RefusalReason::TooLate, "too-late"),
         (RefusalReason::AuditCorrupt, "audit-corrupt"),
+        (RefusalReason::EvidenceUnknown, "evidence-unknown"),
+        (RefusalReason::ProviderNotAdmitted, "provider-not-admitted"),
     ];
 
     /// The normative wire spelling.

@@ -788,6 +788,8 @@ mod tests {
             exit_code: Some(1),
             timed_out: false,
             shell: PathBuf::from("/bin/sh"),
+            shell_rejection: None,
+            sip_protects_restricted_files: None,
             checked_at: chrono::Utc::now().to_rfc3339(),
         };
         EnforcementSelfTest::record_on_session(state, &outcome).expect("record the self-test");
@@ -884,6 +886,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The macOS shell routing reaches **this** surface too, and it reaches
+    /// it the only way it can: through the record.
+    ///
+    /// This gate is a reader. The party that chooses the agent's shell is
+    /// the recorder (`ah_tui::session_safety`), which is also the only party
+    /// that writes the self-test record this gate consults — and it writes
+    /// `veto_live: false` for a shell the command-trace shim is not loaded
+    /// into, without running the canary at all
+    /// (`ah_recorder::agent_shell`, milestone S5). So a session the recorder
+    /// refused to arm cannot be seen as veto-live here, and the denial names
+    /// the condition. Asserted rather than assumed, because the two surfaces
+    /// are in different crates and only the record ties them together.
+    ///
+    /// @tag safety-prompts
+    #[test]
+    fn a_session_whose_shell_cannot_carry_the_veto_is_denied_here_too() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        record_sandbox(&state, true);
+        // The record a rejected shell produces, written by the same
+        // `record_on_session` the recorder calls.
+        let outcome = SelfTestOutcome {
+            veto_live: false,
+            reason: "the agent's shell cannot carry the exec-time veto, so the canary was not                      run: the command-trace shim would never reach /bin/zsh"
+                .to_string(),
+            canary_path: state.join("veto-canary"),
+            canary_survived: true,
+            refusal_line: None,
+            exit_code: None,
+            timed_out: false,
+            shell: PathBuf::from("/bin/zsh"),
+            shell_rejection: Some(
+                "the command-trace shim would never reach /bin/zsh: the image carries the                  SF_RESTRICTED flag"
+                    .to_string(),
+            ),
+            sip_protects_restricted_files: Some(true),
+            checked_at: chrono::Utc::now().to_rfc3339(),
+        };
+        EnforcementSelfTest::record_on_session(&state, &outcome).expect("record the self-test");
+
+        let response = decide(&gate(&state, true), &removal_request());
+        let message = response
+            .message()
+            .unwrap_or_else(|| panic!("expected a denial, got {response:?}"));
+        assert!(
+            message.contains(GateRefusal::NotVetoLive.as_str()),
+            "the denial must name the condition that failed, got {message:?}"
+        );
+
+        // The control: the same session with a positive record — the one the
+        // recorder writes only after measuring a shell that carries the veto
+        // — is allowed. Without this the case above would pass on a gate
+        // that denied everything.
+        record_veto(&state, true);
+        assert_eq!(
+            decide(&gate(&state, true), &removal_request()),
+            PermissionPromptResponse::Allow
+        );
     }
 
     /// The acceptance is recorded with the command the agent proposed, under

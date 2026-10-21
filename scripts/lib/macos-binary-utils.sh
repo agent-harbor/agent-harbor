@@ -8,6 +8,13 @@
 #   - Mach-O File Format
 #     https://developer.apple.com/documentation/kernel/mach-o
 
+# The Nix store directory whose paths are non-portable in a shipped binary.
+# Nix exports NIX_STORE inside builds; it is always /nix/store in practice, and
+# the unit tests point it at a scratch directory so they can model store paths.
+nix_store_dir() {
+  printf '%s' "${NIX_STORE:-/nix/store}"
+}
+
 is_macho_file() {
   local candidate="$1"
 
@@ -53,7 +60,7 @@ list_macho_dylibs() {
 list_nix_store_dylibs() {
   local candidate="$1"
 
-  list_macho_dylibs "$candidate" | grep '^/nix/store/' || true
+  list_macho_dylibs "$candidate" | awk -v store="$(nix_store_dir)/" 'index($0, store) == 1' || true
 }
 
 # Rewrite /nix/store libiconv references to the system /usr/lib/libiconv.2.dylib.
@@ -155,7 +162,7 @@ verify_rpath_resolvable() {
 # List the /nix/store LC_RPATH entries of a Mach-O binary (one per line).
 list_nix_store_rpaths() {
   local binary="$1"
-  list_macho_rpaths "$binary" | grep '^/nix/store/' || true
+  list_macho_rpaths "$binary" | awk -v store="$(nix_store_dir)/" 'index($0, store) == 1' || true
 }
 
 # Make a binary's @rpath/libonnxruntime.<ver>.dylib load resolvable on machines

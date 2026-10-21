@@ -245,13 +245,30 @@ fn test_read_maps() {
     assert!(maps.code_mappings().count() > 0);
 }
 
-/// Test can_sample check.
+/// `can_sample` is the gate L2 decides on, so what it must answer is
+/// whether a sample would actually produce anything — not whether the file
+/// is *there*.
+///
+/// The kernel creates `/proc/<pid>/stack` for every process of this user and
+/// refuses the read with `EPERM` unless the reader holds `CAP_SYS_ADMIN`. A
+/// gate built on `stat` therefore answers "yes" on every ordinary
+/// unprivileged Linux host, and `sample_all_threads` — which skips a thread
+/// it may not read — then returns an empty list rather than an error, so
+/// nothing downstream ever learns that L2 is unavailable. Pinning the gate
+/// to the sampling call is what catches that.
 #[test]
 fn test_can_sample() {
     let sampler = LinuxStackSampler::with_defaults();
+    let own = std::process::id();
 
-    // Our own process should be checkable
-    assert!(sampler.can_sample(std::process::id()));
+    let sampled = sampler.sample_all_threads(own).expect("list our own threads");
+    assert_eq!(
+        sampler.can_sample(own),
+        !sampled.is_empty(),
+        "can_sample({own}) must answer whether sampling this process yields any stack at \
+         all; it sampled {} thread(s)",
+        sampled.len()
+    );
 
     // Non-existent process should not be sampleable
     assert!(!sampler.can_sample(99999999));

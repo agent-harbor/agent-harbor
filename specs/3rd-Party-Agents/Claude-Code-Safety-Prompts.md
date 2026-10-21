@@ -507,6 +507,168 @@ M-S4's test are written against.
 | `CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY` | absent  | present | Turns off 2.1.300's `cmd /c rd`, `rmdir`, `del` and `erase` scanner inside the PowerShell tool.                                                                                                        |
 | `CLAUDE_CODE_USE_POWERSHELL_TOOL`            | present | present | Makes Claude Code advertise the `PowerShell` tool on Linux. The probe sets it for rows 28-30 only.                                                                                                     |
 
+## The shell the Bash tool runs commands through
+
+Measured for **M-S5** (macOS), because on macOS the shell decides whether the
+exec-time veto exists at all: `DYLD_INSERT_LIBRARIES` is dropped for a
+SIP-protected image, and `/bin/zsh`, `/bin/bash` and `/bin/sh` are protected
+images. Agent Harbor can only route the agent's commands through a shell the
+shim loads into if Claude Code will actually take the shell it is given.
+
+Read out of the 2.1.272 bundle's shell-resolution function and **confirmed by
+driving the real binary** on macOS 26.5.1 (arm64, host `m4`,
+`claude 2.1.272 (Claude Code)`, the `claude-code-default` pin), the order is:
+
+1. `CLAUDE_CODE_SHELL` — used **only if its path string contains `bash` or
+   `zsh`** and the file is executable (an `X_OK` check, falling back to
+   `<path> --version` exiting 0). Otherwise the bundle logs
+   `CLAUDE_CODE_SHELL="…" is not a valid bash/zsh path, falling back to
+detection` and continues;
+2. `SHELL`, under the same `bash`/`zsh` substring rule and the same
+   test that the file can be executed — placed at the head of the candidate
+   list;
+3. otherwise `bash`/`zsh` resolved on `PATH`, then
+   `/bin/{bash,zsh}`, `/usr/bin/{bash,zsh}`, `/usr/local/bin/{bash,zsh}`,
+   `/opt/homebrew/bin/{bash,zsh}`. Which of `bash` and `zsh` is tried first
+   depends on whether `SHELL` named a `bash`;
+4. with nothing usable, Claude Code raises `No suitable shell found. Claude
+CLI requires a Posix shell environment.`
+
+Driven measurements (one Bash tool call each, reporting `$0`, `$SHELL`,
+`$BASH_VERSION`, `$ZSH_VERSION` and `ps -o comm= -p $$`):
+
+| `SHELL` for the `claude` process    | Shell the Bash tool spawned                         |
+| ----------------------------------- | --------------------------------------------------- |
+| `/bin/zsh` (the host's login shell) | `/bin/zsh`, zsh 5.9, a **direct child** of `claude` |
+| `/nix/store/…-bash-5.3p9/bin/bash`  | that exact path, bash 5.3.9                         |
+
+So `SHELL` is honoured as given, the Bash tool's shell is a direct child of
+the `claude` process with no wrapper in between, and nothing intercepts the
+path Agent Harbor supplies. Two consequences for the routing in
+[Agent-Safety-Prompts.md](../Agent-Safety-Prompts.md) § "Coverage gaps":
+
+- the routed shell's **path must contain `bash` or `zsh`** or Claude Code
+  silently ignores it and falls back to step 3 — on macOS, onto a
+  SIP-protected shell;
+- `CLAUDE_CODE_SHELL` is worth setting beside `SHELL`, because it is consulted
+  first and so survives anything later in the session that rewrites `SHELL`.
+
+### `CLAUDE_CODE_SHELL_PREFIX`, measured
+
+A separate `CLAUDE_CODE_SHELL_PREFIX` wraps commands. Agent Harbor never sets
+it, but an **operator** may have it exported, so what it does was measured
+rather than assumed: a recording wrapper was named as the prefix and one Bash
+tool call driven through it (2.1.272, macOS 26.5.1). The wrapper was invoked
+for every command, each time with the whole command as a **single argument** —
+the shell runs `'<prefix>' '<command>'` (bundle: `pTe`) — including Claude
+Code's own hook commands:
+
+```text
+ARGC=1
+ARG1=…/ah agent fs snapshot 2>/dev/null --activity resumed || true
+ARGC=1
+ARG1=source ~/.claude/shell-snapshots/snapshot-zsh-…sh … && eval 'echo MARKER; …'
+```
+
+So the prefix program, not the resolved shell, is what executes the agent's
+work. A prefix naming a SIP-restricted image — `/usr/bin/sandbox-exec` being
+the obvious one — drops `DYLD_*` for itself and everything below it, and the
+exec-time veto is gone while the shell the self-test measured is still
+perfectly good. Agent Harbor therefore refuses to arm a session whose
+environment carries a non-blank prefix
+([Agent-Safety-Prompts.md](../Agent-Safety-Prompts.md) § "Coverage gaps"). A
+blank one is ignored, matching the bundle's own
+`CLAUDE_CODE_SHELL_PREFIX?.trim() || undefined`.
+
+### A settings file beats the environment, measured
+
+Claude Code's settings `env` block is applied over the process environment.
+Driven on 2.1.272: with `CLAUDE_CODE_SHELL` **and** `SHELL` both set in the
+process environment to a Nix-store `bash`, a project `.claude/settings.json`
+of `{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}` won — the Bash tool reported
+`ARGV0=/bin/zsh`, a zsh 5.9 version string, and `CLAUDE_CODE_SHELL=/bin/zsh`. The settings sources Claude Code
+merges are the managed-policy files
+(`/Library/Application Support/ClaudeCode/managed-settings.json`,
+`/etc/claude-code/managed-settings.json`), the cache of the settings the
+server delivered
+(`<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json`), the user file
+under `CLAUDE_CONFIG_DIR` or `$HOME/.claude`, the project's
+`.claude/settings.json` and `.claude/settings.local.json`, and `--settings`
+(file or inline JSON) — read from the bundle; only the project file was
+driven. An environment Agent Harbor builds therefore cannot be assumed
+authoritative, which is why a session whose settings pin the shell is not
+armed.
+
+#### `env` is honoured from the remote source, read out of 2.1.272
+
+Claude Code fetches "remote managed settings" from
+`/api/claude_code/settings`, caches them at the path above and merges them
+into the managed/policy tier. There **is** per-key filtering on that path —
+`policyHelper` is never honoured from remote, and
+`spinnerTipsOverride.tipsFile` is ignored from it — so whether `env` survives
+it is a question that has to be read, not assumed. Read out of the
+`claude-code-2.1.272` Nix-store wrapper's `.claude-wrapped` payload (no
+network, no sign-in), `env` survives every filter on the path, and so do
+`SHELL`, `CLAUDE_CODE_SHELL` and `CLAUDE_CODE_SHELL_PREFIX` inside it:
+
+| Stage                | Function(s)                                                                                                         | What happens to `env`                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| cache path           | `FV` = `vw() ?? join(be(), sfn)`, `sfn = "remote-settings.json"`, `be()` = `CLAUDE_CONFIG_DIR ?? homedir()/.claude` | — . `vw` is `function vw(){return}`, so `CLAUDE_CODE_REMOTE_SETTINGS_PATH` relocates **nothing** in this build and the default is the only path read. `CLAUDE_CODE_MOCK_REMOTE_SETTINGS` is deader still: its three occurrences are the env-registry entry `CLAUDE_CODE_MOCK_REMOTE_SETTINGS:()=>wL`, the accessor `wL = I.str()` and membership in `oi` — no reader anywhere. Agent Harbor therefore enumerates the override path _in addition to_ the default, never instead of it |
+| disk read            | `Hu` → `Fu` → `ifn`                                                                                                 | `ifn` is `omitBy` over "key starts with `$` and is not `$schema`" — `env` untouched. Over 8 MiB is logged and treated "as if absent"                                                                                                                                                                                                                                                                                                                                                 |
+| unverified payload   | `FR` → `Vu` → `si`                                                                                                  | `si` sets `env = omitBy(env, k => oi.has(k.toUpperCase()))`. `oi` is a denylist of proxy, endpoint, AWS/GCP, OAuth, credential, `HOME`, `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR` names. None of the three shell keys is in it                                                                                                                                                                                                                                                       |
+| verified payload     | `FR` → `ri`                                                                                                         | returned **raw** — `si` is not applied at all                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| into the policy tier | `A5` → `PNe`/`Tm` → `HNe(…, {policySource:true})`                                                                   | parsed with the full settings schema; none of `HNe`'s checks touches `env`                                                                                                                                                                                                                                                                                                                                                                                                           |
+| tier order           | `C5`                                                                                                                | the remote payload is tier **0**, above the MDM plist and `managed-settings.json`                                                                                                                                                                                                                                                                                                                                                                                                    |
+| tier `env` union     | `za` → `Ua`                                                                                                         | `f.env` is a per-key union across admin tiers with tier 0 winning, so a remote pin beats an administrator's own file (`CLAUDE_CODE_DISABLE_ADMIN_ENV_UNION=true` only narrows to the top tier — still remote)                                                                                                                                                                                                                                                                        |
+| source order         | `$Mr` over `Gi = [userSettings, projectSettings, localSettings, flagSettings, policySettings]`                      | `policySettings` is merged **last**, so it beats every file source                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| into `process.env`   | `applySafeConfigEnvironmentVariables` / `applyConfigEnvironmentVariables` → `filterSettingsEnv`                     | drop sets `k`, `x`, `J`, `z` and project-scope `b` hold none of the three. The early "safe" pass applies `userSettings`, `flagSettings` **and** `policySettings` wholesale (gated only by `vr`); the `XKe` benign-key filter is the _later_ pass over `qo()`, and none of the three is in that benign set `_l` — so neither pass filters them                                                                                                                                        |
+| read back            | `bys`, Bash tool prefix                                                                                             | `bys` reads `a.CLAUDE_CODE_SHELL` then `a.SHELL`; the Bash tool wraps with `CLAUDE_CODE_SHELL_PREFIX`                                                                                                                                                                                                                                                                                                                                                                                |
+
+The managed-settings security dialog does not stand in the way of an
+env-only payload: the consent gate is `qr` → `Hr`, which fires on policy
+helpers, `extraKnownMarketplaces` commands and payload slots, and
+`seedFromDisk` sets `consentedPayload` unconditionally when `qr` returns
+nothing. `A2t` serves the cache as soon as the session is eligible (`f`:
+first-party provider, no custom base URL, non-sandboxed entrypoint,
+authenticated), independently of consent.
+
+#### A second write/read channel for the same source, currently inert
+
+The save function `oe(e, n, s)` has a branch under
+`if (N() && n !== undefined && !vw())` that writes the payload to the v5
+**storage backend**, calls only `ape(FV(), s)` — the
+`remote-settings.json.signature.json` sidecar, **not** the settings file —
+and returns. `Fu()` matches it, preferring `qn()?.content` over the file. On
+that branch `remote-settings.json` is never written: it goes stale, or never
+appears, while Claude Code serves the payload from the backend. It is
+unreachable in 2.1.272 because the only thing that can supply that backend
+is a stub — the chunk re-exports `Bdn` under its own name,
+`tryCreateV5Backend`, and its whole body is
+`function Bdn(){if(!N())return;return}`, `undefined` on both paths.
+`pinStorageV5FromEnv` (`Iqn`, called with no argument from the CLI entry)
+takes it as its default provider, so `n` is `undefined` whatever the
+one-shot run-time pin `N()` says, and `cgt` returns early with
+`"storage prime skipped"`. Every literal it needs is already in the binary,
+so a marker-based drift guard cannot see it switch on.
+
+The same sidecar is the most useful signal the bundle offers for noticing a
+fetch at all: `ape(FV(), …)` rewrites it on every successful fetch **and on
+a 304 Not Modified** (`d9e(s,{verified:!0}), await ape(FV(), h.signature)`),
+so its mtime is a "a fetch happened" edge even when the content is
+unchanged.
+
+**What would change the answer:** `oi` or `_l` gaining one of the three
+keys; `si` becoming a `pickBy` allowlist; `Gm`'s strip list `Wm` gaining
+`env`; `C5` demoting the remote tier; `filterSettingsEnv` gaining a
+source-aware drop for the policy tier; `vw` or `tryCreateV5Backend`
+growing a body.
+Each is a named list or function in the bundle, which is what makes this
+re-derivable rather than folklore.
+
+At startup Claude Code also writes a shell snapshot named after the resolved
+shell's family, `~/.claude/shell-snapshots/snapshot-<zsh|bash|sh>-<ms>-<rand>.sh`,
+created by running `<shell> -c -l <script>`. The file name is a cheap confirmation that can be driven of which family it resolved to.
+
 ## Halt semantics M-S3 and M-S4 depend on
 
 An unanswered safety prompt does **not** hang forever in bypass mode on
@@ -661,7 +823,12 @@ Stated rather than guessed, so the gaps are not mistaken for findings:
 - **Everything about Windows, as a platform.** Nothing in this document was
   measured on Windows; Windows has no milestone in this initiative. **M-S5
   covers macOS**, including the `/private/{etc,var,tmp,home}`, `/.vol` and
-  `/.file` handling above, which is likewise bundle-read here.
+  `/.file` handling above, which is likewise bundle-read here. M-S5's
+  deliverables 1-2 measured [the shell the Bash tool runs commands
+  through](#the-shell-the-bash-tool-runs-commands-through) on macOS 26.5.1
+  against 2.1.272; the **table rows themselves** are still measured on Linux
+  only, and deliverable 3 (driving the macOS subset of M-S4's cases under a
+  Seatbelt profile) waits on M-S4.
 - **The `allow`-rule and `PreToolUse`-hook claims, end to end.** They are read
   from the bundle's circuit-breaker table, its refusal construction and its
   hook pre-check, not driven through a live rule and a live hook. M-S3 adds the

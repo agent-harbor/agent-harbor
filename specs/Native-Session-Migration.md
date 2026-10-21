@@ -1,7 +1,7 @@
 ---
 title: Native Session Migration Between Agents
 status: Implemented
-last_updated: 2026-10-17
+last_updated: 2026-10-21
 ---
 
 # Native Session Migration Between Agents
@@ -29,8 +29,13 @@ through a resume prompt.
 It refines the `ah session-file` row of
 [Federated-Session-Search.md](Federated-Session-Search.md) and the converter
 reuse required by [Agent-Session-Supervision.md](Agent-Session-Supervision.md)
-§"AhrImportCapability". The AntiGravity on-disk layout is described in
+§7.3 (`AhrImportCapability`). The AntiGravity on-disk layout is described in
 [docs/research/AntiGravity-Session-File-Format.md](../docs/research/AntiGravity-Session-File-Format.md).
+The same parsers and converters import native sessions into a server
+([Fleet-Session-Archive.md](Fleet-Session-Archive.md)): `ah session import`
+converts each native file to AHR and uploads it as a recorded session. Its
+dry run over real stores (`ah session import --audit`) turns every failure it
+finds into a synthetic fixture under this spec's fixture policy.
 
 ## Implementation Status
 
@@ -305,8 +310,11 @@ target's tools.
 ## Verification outline
 
 Fixtures are synthetic, built from the documented AntiGravity layout. Do not
-copy real conversations into fixtures: they contain private history. Each
-fixture provides:
+copy real conversations into fixtures: they contain private history. A
+failure found on a real store, for example by the import audit of
+[Fleet-Session-Archive.md](Fleet-Session-Archive.md) §6, is reproduced from
+its structural signature (record type, field path, agent version), never from
+its content. Each fixture provides:
 
 - a `brain/<uuid>/.system_generated/logs/` with both a truncated
   `transcript.jsonl` and a `transcript_full.jsonl`;
@@ -370,3 +378,15 @@ temporary `HOME` and `CLAUDE_CONFIG_DIR`:
 - `test_r5_verify_*`: `--verify` with the real `claude`, both passing and
   given a truncated copy, and with a stand-in that does not find the
   session.
+
+## Cross-references
+
+- [Federated-Session-Search.md](Federated-Session-Search.md): native session
+  discovery and the `ah session-file` row this spec refines.
+- [Agent-Session-Supervision.md](Agent-Session-Supervision.md): §7.3, the
+  `AhrImportCapability` converter reuse this spec serves.
+- [Fleet-Session-Archive.md](Fleet-Session-Archive.md): import of native
+  sessions into the server as recorded sessions, with these converters; its
+  audit of real stores feeds failure classes back as synthetic fixtures.
+- [docs/research/AntiGravity-Session-File-Format.md](../docs/research/AntiGravity-Session-File-Format.md):
+  the AntiGravity on-disk layout.

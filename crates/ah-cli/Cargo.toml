@@ -369,6 +369,9 @@ ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
+# GA3 (GuiAssert desktop substrate): `ah desktop --substrate guiassert` routes
+# the desktop verbs through this binding (specs/Computer-Use/GuiAssert-Substrate.md).
+ah-desktop-guiassert = { workspace = true }
 ah-devcontainer = { workspace = true }
 # Fleet Connect M0: `ah login --device-name` defaults to the hostname via
 # `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).

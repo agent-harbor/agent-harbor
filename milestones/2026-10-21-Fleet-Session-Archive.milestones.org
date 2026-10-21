@@ -1,0 +1,619 @@
+#+TITLE: Fleet Session Archive Milestones
+
+* Document
+:PROPERTIES:
+:next_steps: FSA3 (faithful import to AHR, SessionEvent payloads, prefix-stable conversion) and FSA4 (import registration, native-file check, session_import token in both deployment modes) next on gpu-server-002; FSA1 continues on nixos-ci-bare-002
+:last_updated: 2026-10-21
+:current_milestone: FSA3
+:executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
+:END:
+
+Executor table (old-school tmux fleet campaign; one driver session per host,
+manager =fsa-mgr= = =m1-mini:claude:37dcc191=):
+
+| Host              | Queue                                   | Notes                                                                                     |
+|-------------------+-----------------------------------------+-------------------------------------------------------------------------------------------|
+| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA9      | platform-neutral Rust; the OSS hub it targets runs on high-mem-server (HMS)                |
+| nixos-ci-bare-002 | FSA1 FSA2 FSA7 FSA7b                    | import audit and converter fixes against the Linux stores; then resume                    |
+| m4                | FSA2m                                   | macOS-only stores: AntiGravity =.db= conversations, Cursor; launched when FSA1 is completed |
+| eli-pc            | FSA2w                                   | Windows paths and stores; launched by hand (psmux) when FSA1 is completed                  |
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: Every native agent session on the fleet is imported as AHR into the central server's ordinary recording store; the server's standard index finds sessions by content (a PR URL, a sentence of a PR body); any archived session resumes on any executor; the converters handle every real transcript on the fleet
+:related_specs: [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]], [[file:../specs/Federated-Session-Search.md][Federated-Session-Search.md]], [[file:../specs/Native-Session-Migration.md][Native-Session-Migration.md]], [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision.md]], [[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]]
+:END:
+
+The design is [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]].
+In brief:
+
+- *Recorded sessions* stream to the central server, which archives them and
+  indexes them.
+- *Federated search* fills the gap for unrecorded sessions by asking the
+  executors.
+- *Import* (this plan) turns existing native session files into ordinary
+  recorded sessions on the server.
+
+There is no parallel archive and no second index. The server's existing
+pieces are reused:
+
+- the recording endpoints (=/sessions/{id}/recording/{append,finalize}=);
+- =AhrEventWriterRegistry= and =recordings_index=;
+- the chat-history index (=EncryptedChatHistoryStore=,
+  =index_coding_session=);
+- the planned =AhrImportCapability= / =AgentSessionWriter= resume
+  contract.
+
+The operator workflow this serves is the dotfiles'
+=docs/unmerged-pr-triage.md=. Its grep-based helper, =bin/fleet-pr-sessions=,
+is the baseline the archive must match (FSA9).
+
+Fleet stores measured on 2026-10-21 (re-measure, don't trust blindly):
+
+| Store | Where it is large |
+|-+-|
+| Claude Code =~/.claude/projects= | gpu-server-002 5.6G, m4 4.0G, arch 2.0G, eli-pc 3.6G; ~20 GB fleet-wide incl. =subagents/= |
+| Codex =~/.codex/sessions= | home-pc 18G, high-mem-server 15G, eli-pc 13G, m3 7.7G; ~65 GB fleet-wide |
+| AntiGravity =~/.gemini/antigravity= | m1-mini 2.0G, m4 150M, m1 152M, eli-pc 600M |
+| OpenCode / Cursor / Grok | home-pc 4.5G opencode (520k files), m4 2.0G cursor, m3 461M grok |
+
+Rules for every milestone:
+
+- *Real transcripts find bugs, synthetic tests pin them.*
+  - Importing (and dry-running the import over) the real stores is how
+    converter bugs are found.
+  - Every bug found that way is reduced to its essence and recreated as a
+    minimal, anonymised synthetic test before it is fixed.
+  - Real transcript content never goes into commits, fixtures, test logs,
+    issue files or milestone notes. Report only aggregates and structural
+    signatures (record type, field path, agent version).
+  - Until FSA8, real sessions are read in place, not copied between hosts.
+- *Read-only on native stores.* Never modify, move or delete a file under
+  =~/.claude=, =~/.codex=, =~/.gemini=, =~/.local/share/opencode=, =~/.grok=
+  or =~/.cursor=.
+- *Running the audit on another host:* ship the binary with its closure
+  (=nix build= of the =ah= package, then =nix copy --to ssh-ng://<host>=),
+  or build it there; a dev-shell =cargo= binary references store paths the
+  other host may not have.
+- *Approved in advance:*
+  - running the audit read-only over SSH on the fleet's POSIX hosts (FSA1,
+    FSA2), except home-pc and win-ci-bare-001;
+  - in FSA8, bumping the dotfiles' =agent-harbor= flake input and running
+    =home-switch= on the fleet hosts;
+  - importing into a test server that the session starts itself.
+- *Needs the operator first:*
+  - restarting or upgrading the HMS hub. It runs
+    =~/.local/share/agent-harbor-oss-demo/start.sh= in the window
+    =high-mem-server:ai:ah-hub@pf-coord=, owned by another manager, and it
+    serves the fleet's credentials;
+  - the first import into the HMS hub;
+  - importing home-pc's history.
+
+  For any of these, print =FSA<ID> NEEDS-OPERATOR: <what>= and wait.
+- *Progress markers:* print =FSA<ID> DONE=, =FSA<ID> BLOCKED: <reason>=, and
+  =<host> QUEUE DONE= when the host's queue is finished.
+
+* Milestones
+
+** FSA0: Plan and spec reconciliation
+:PROPERTIES:
+:status: completed
+:depends_on:
+:complexity: small
+:END:
+
+*** Deliverables
+- [x] This revised plan and the revised Fleet-Session-Archive.md land on
+  =agents=, replacing the first draft of =cc07efdf2=.
+- [x] Federated-Session-Search.md:
+  - its Goal 6 is kept: on-the-fly conversion for *unrecorded* sessions;
+  - it cross-references import as the path that turns native sessions into
+    recorded ones;
+  - its §4 store paths are corrected where they do not match the code;
+  - §5 gains =imported= and the origin fields;
+  - §7.1 refers to FSA7b.
+- [x] Fleet-Session-Archive.md checked against the code for every crate,
+  type, endpoint and command it names, and corrected where the plan
+  assumed wrongly.
+- [x] Encrypted-Chat-History-Database.md, Native-Session-Migration.md and
+  Agent-Session-Supervision.md cross-reference the import path.
+
+*** Verification
+- test_name: just lint-specs
+  file: Justfile
+  description: The specs lint cleanly with the amended files
+  status: passing 2026-10-21
+
+*** Implementation Details
+Federated-Session-Search.md:
+- Goal 6 is unchanged. A paragraph after the goals names import as the
+  separate path that turns native sessions into recorded ones.
+- §3.3 item 1: the server's own index includes imported sessions.
+- §4: the store table now matches the parsers' roots and file filters
+  (=native_session_watch_roots=, =is_native_session_file=, =AgyDataRoots=):
+  - Claude Code =<cwd-slug>/<session-id>.jsonl= and =subagents/=;
+  - Codex =rollout-*.jsonl=; Gemini =~/.gemini/tmp/*/chats/session-*.jsonl=;
+  - Qwen =~/.qwen/projects/*/chats/<uuid>.jsonl=; Copilot =events.jsonl=;
+  - Grok =chat_history.jsonl=; Goose =sessions.db=; OpenCode
+    =storage/session/=; Cursor marked as not parsed;
+  - the environment overrides each parser honours. §4.1 item 5 follows.
+- §5: the =agent_harbor= hit gains =imported= (serde default) and the
+  optional origin fields =native_session_id=, =native_file_path=,
+  =node_hostname= and =working_directory=, plus the merge rule with an
+  =agent_native= hit and a JSON example.
+- §7.1: the =--native= command form and an Implementation Status line
+  naming FSA7b. §9 and the status table cross-reference
+  Fleet-Session-Archive.md.
+
+The other specs:
+- Encrypted-Chat-History-Database.md: Related Specs; §1 says that imported
+  sessions are indexed as coding sessions (FSA5); §7.1 states what the lazy
+  =sync_live_coding_sessions= indexes today and that FSA5 replaces it.
+- Native-Session-Migration.md: the Summary and the fixture policy name
+  import and its audit; a new Cross-references section; the reference to
+  Agent-Session-Supervision.md is §7.3, since no heading is called
+  "AhrImportCapability".
+- Agent-Session-Supervision.md §7.3: the code has =AhrImportMode= but no
+  capability type, and imported sessions resume through it (FSA7);
+  References lists Fleet-Session-Archive.md.
+- The previous attempt's raw-archive edits (=archived= / =artifacts= /
+  =SessionArtifact=, the amended Goal 6, envelope reuse and chunking notes)
+  were removed.
+
+Amendments to Fleet-Session-Archive.md (section: what it now says; why):
+- §3 Registration: the kind =imported= is a row in a new =imported_sessions=
+  table holding the provenance and the unique key; =VcsInfo=,
+  =parent_session_ids= and =continues_from= use existing =sessions=
+  columns. Why: =sessions= has no kind column, and a side table leaves the
+  column lists of every session query unchanged in both dialects.
+- §3 Registration: it needs a store method that writes a row without
+  placement. Why: =SessionStore::create_session= takes a task request and
+  queues placement.
+- §3 Key: unique within the tenant; truncation needs a new
+  =RecordingsIndexStore= operation and drops the cached
+  =AhrEventWriterRegistry= writer. Why: neither exists.
+- §3 Key: re-registering a finalized imported session reopens its
+  recording; finalizing again re-indexes. Why: the append route answers
+  =409= after finalize, which would make Goal 4 (a grown file uploads its
+  new events) impossible.
+- §3 Key: =origin_node= is the executor id derived from the device id, as
+  self-enrollment does (=device_scoped_executor_id=), or the credential's
+  executor id. Why: Goal 6 merges imported and federated hits on it.
+- §3 Upload format: frame sequences start at 1, and AHR payloads are
+  =SessionEvent= JSON. Why: the server drops frames at or below
+  =acknowledged_seq= (initially 0), and every server reader of
+  =events.ahr= decodes =SessionEvent= only, while =ah session import=
+  writes =ObservedEventKind= today.
+- §3 =converter_version=: an integer constant beside the import pipeline,
+  defined by FSA3; =AHR_VERSION= is no substitute. Why: no such constant
+  exists.
+- §3 Authentication: the executor credential is an SVID, and the one scoped
+  credential is the recording-upload token (=AhRecordingToken=, scope
+  =recording_upload=); =session_import= is a second scope of that token,
+  and the middleware accepts the token on single-user servers only today.
+  The owner is the SVID's =owner_user_id=. Why: no general scope system
+  exists; this is the narrowest extension.
+- §3 Exclusions: Codex =originator= =mock-api-server= as well as
+  =mock-agent=. Why: =tests/tools/mock-agent/src/server.py= writes it.
+- §4: the precise lazy sync (first 100 unindexed sessions, prompt plus at
+  most 64 events, user input and thoughts only, never refreshed, no cwd or
+  =ahr_path=, finalize indexes nothing); the indexer reads =events.ahr=;
+  the 64 MiB payload bound; tenancy and dialect limits;
+  =GET /api/v1/search/sessions= and =ah search --sessions= do not exist
+  yet. Why: the text was imprecise, and these bound FSA5.
+- §5: =AhrImportCapability::native= became the import mode =native=
+  (=AhrImportMode=; the capability is a spec concept);
+  =ah session resume <id>= already exists, so FSA7 extends it;
+  =resume-ahr= is a stub; the control channel is =PullRpcRequest= of
+  =ah-executor-control-proto=. Why: the names were wrong or unstated.
+- §6: =ah session import <file>= exists; =--audit= and =--upload= extend
+  it. Why: the plan assumed a new command.
+- New §7 Code anchors and §9 cross-references to Self-Hosted-Fleet.md
+  §3.5 and Executor-Enrollment.md.
+
+Decisions made in the FSA0 review (manager decisions; §8 Open Questions now
+lists none):
+- §3 Authentication: =session_import= is a second scope of the
+  recording-upload token (=Authorization: AhRecordingToken=). The executor
+  asks for it with a new control message, =IssueSessionImportToken=, which
+  the gateway (=access_point.rs=, also the hosted gateway) answers with the
+  existing issued/refused messages. The claims carry the SVID's executor
+  id, organization and =owner_user_id=, and no session. The tenant
+  middleware accepts the token in both deployment modes, on the import
+  route and on the recording routes of sessions imported from that
+  executor, with the token's organization as the tenant; =recording_upload=
+  stays single-user only. The session belongs to the token's
+  =owner_user_id=, and on a single-user server to the API key's user or the
+  deployment owner. Why: the plan's FSA4 requires the scope on multi-user
+  and hosted servers, with tenant isolation unchanged, and this is the
+  narrowest extension of the existing token.
+- §3 Authentication: =ah session import --upload= gets the token from the
+  enrollment daemon over its owner-only control socket: a new
+  =ControlRequest= =ImportToken= (wire verb =import-token=) and a matching
+  =ControlResponse=. It uses a configured API key when it has one. Why: the
+  daemon holds the fleet connection, as it does for the recorder's uploader
+  (=FleetRecordingCredentials=). FSA4 builds the server side and tests it
+  with directly minted tokens; FSA6 builds the control request.
+- §3 Native-file check: the registration carries =native_len= and
+  =native_sha256= (lowercase hex SHA-256) of the covered bytes, and
+  =native_prefix {len, sha256}= over the first stored-length bytes.
+  =imported_sessions= stores the length and hash at registration, and the
+  response returns them with an =action=: =created=, =verify=,
+  =unchanged=, =append= or =reimport=. The covered bytes are a file up to
+  its last newline, or a database-held session's records as JSON Lines.
+  Conversion must be prefix-stable (FSA3). A lower =converter_version= is
+  refused with =409=. The FSA6 per-file state caches these values, and the
+  server's are authoritative. Why: Goal 4 needs grown and rewritten files
+  told apart without uploading native bytes.
+- §3 Exclusions: discovery never enters =/agents/<agent>/=. For a
+  launch that named a scanned home, the recorder appends
+  =(agent, native_session_id, native_path, session_id, recorded_at)= to
+  =/recorded-native-sessions.jsonl=, and the import skips what is
+  listed there. Why: the recording carries no native session id, because
+  =ah agent record= lowers the native session header to no =SessionEvent=.
+  A miss produces a duplicate, never a loss. FSA6 builds both rules.
+- §4 Tenancy and dialect: the hosted deployment uses the same
+  =ah-rest-server= chat-history index (=platform/= has none). FSA5 gives
+  the chat-history tables =org_id=, creates them by migrations in both
+  dialects instead of =ensure_schema=, indexes under =sessions.org_id= and
+  scopes every query to the request's tenant. Why: FSA5 indexes every
+  recorded session, and "tenant isolation unchanged" forbids an untenanted
+  index on a multi-tenant server.
+- §4 and Encrypted-Chat-History-Database.md §7.1: the lazy sync only looks
+  at the first 100 listed sessions, so a session outside them is never
+  indexed. Why: the earlier wording implied that it walks on to unindexed
+  sessions.
+- §7 Code anchors: the token is named as an authorization scheme with
+  claims =RecordingUploadClaims=. The anchors add =FleetRecordingCredentials=,
+  =resolve_recording_upload_request=, =run_executor_gateway=, the
+  daemon's =ControlRequest= / =ControlResponse=, and the new *Not there*
+  items (=IssueSessionImportToken=, =import-token=, the ledger and the
+  tenant column). Why: no type =AhRecordingToken= exists, and the
+  decisions above name new code.
+
+Findings for later milestones:
+- FSA3 must write =SessionEvent= payloads and keep unmapped native records
+  in a form the server's readers skip or decode without error; the exact
+  representation is left to FSA3.
+- FSA3's conversion must be prefix-stable, and its event numbering must
+  start at 1. Today =write_timeline_to_ahr= numbers events from 0, and
+  the server would drop event 0 as at or below the initial ack.
+- FSA5's deliverables are bound by §4 "Tenancy and dialect". The plan's
+  FSA5 entry does not restate this.
+- FSA7 extends the existing =ah session resume <id>=, which already runs a
+  server-side resume (=SessionForker=).
+
+*** Key Source Files
+- specs/Fleet-Session-Archive.md - the design; §7 maps each section to code
+- specs/Federated-Session-Search.md - §4 discovery table, §5 hit schema with =imported=
+- crates/ah-rest-server/src/handlers/recording.rs - the append and finalize routes imports reuse
+- crates/ah-rest-server/src/recording_upload_auth.rs - the token =session_import= extends
+- crates/ah-cli/src/session_file_cmd.rs - the import pipeline FSA3 changes
+
+** FSA1: Import dry-run audit and first audit of the Linux stores
+:PROPERTIES:
+:status: in_progress
+:depends_on:
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] =ah session import --audit [--agents …] [--json] [--root <dir>]= (or
+  =ah session-file audit=, if that is where the code fits best; the spec
+  follows the code). As Fleet-Session-Archive.md §6 specifies, it dry-runs
+  the import over every native session it discovers (the discovery of
+  Federated-Session-Search.md §4): parse, provenance, AHR conversion and
+  index-text extraction.
+- [ ] It reports per agent and agent version:
+  - files and bytes;
+  - parse failures, panics (caught per file) and conversion failures;
+  - unknown record types and field paths;
+  - event-count mismatches;
+  - the structural signature of each failure class.
+
+  It never prints content.
+- [ ] A test-pollution filter (Codex =originator: "mock-agent"=,
+  test-dataset and temporary-root cwds), reported as a separate count.
+- [ ] Synthetic-fixture tests for the audit itself, including a fixture
+  carrying a secret-looking string that must not appear in the report.
+- [ ] A first audit run on nixos-ci-bare-002. Then, over SSH with the shipped
+  binary, on high-mem-server, nixos-ci-bare-001/003/004, gpu-server-001/002
+  and arch (where its disk allows). The aggregate reports go in this
+  milestone's Implementation Details, one table per host.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-cli --test session_file_audit
+  file: Justfile
+  description: Audit over synthetic stores of every SessionFileAgent format: counts match the fixture, a planted malformed record is counted (not fatal), a planted panic trigger is caught per file, and the secret marker never appears in text or JSON output
+  status: pending
+  negative_control: a clean fixture store reports zero failures
+
+** FSA2: Converter fixes from the Linux stores
+:PROPERTIES:
+:status: planned
+:depends_on: FSA1
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] For every failure class in FSA1's reports:
+  - a minimal, anonymised synthetic fixture reproducing its essence;
+  - a test that fails on it;
+  - the fix, in =ah-agents= / =ah-cli=.
+- [ ] Unknown record types are converted, or carried as raw AHR records with
+  the reason documented in Native-Session-Migration.md or the format's
+  research doc. They are never silently dropped.
+- [ ] A re-run of the audit shows zero parse failures, panics and conversion
+  failures on every Linux host audited in FSA1. The before and after tables
+  go in Implementation Details.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-agents
+  file: Justfile
+  description: The new per-signature fixture tests pass; the existing session parser and migration suites stay green
+  status: pending
+- test_name: just test-rust-package-focused ah-cli --test session_migration_cli
+  file: Justfile
+  description: Native-Session-Migration's trap and requirement tests still pass
+  status: pending
+
+** FSA2m: Converter fixes from the macOS stores
+:PROPERTIES:
+:status: planned
+:depends_on: FSA1
+:complexity: medium
+:requires: os.macos
+:END:
+
+*** Deliverables
+- [ ] Audit on m4, and read-only over SSH on m1, m3 and m1-mini:
+  AntiGravity =conversations/*.db= and =brain/= stores, Cursor, OpenCode,
+  Grok, and macOS-specific paths (=~/Library/Application Support=).
+- [ ] Fixtures and fixes for each new failure class, as in FSA2. Zero
+  failures on the audited Macs.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-agents
+  file: Justfile
+  description: New macOS-signature fixtures pass on m4
+  status: pending
+
+** FSA2w: Converter fixes from the Windows stores
+:PROPERTIES:
+:status: planned
+:depends_on: FSA1
+:complexity: medium
+:requires: os.windows
+:END:
+
+*** Deliverables
+- [ ] Audit on eli-pc (=D:\ah\fsa-win=), covering:
+  - Windows path forms in cwd fields;
+  - =C:\Users\…= store roots;
+  - CRLF line endings;
+  - project-directory slugs (=M--m-…=).
+- [ ] Fixtures and fixes for each new failure class, as in FSA2. Zero
+  failures on eli-pc.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-agents
+  file: Justfile
+  description: New Windows-signature fixtures pass on eli-pc
+  status: pending
+
+** FSA3: Faithful import to AHR
+:PROPERTIES:
+:status: in_progress
+:depends_on: FSA0
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] =import_native_session_file_to_ahr= / =write_timeline_to_ahr= keep
+  everything Fleet-Session-Archive.md Goal 3 lists. Today the import keeps
+  only a synthesized =SessionInfo= stamped =now()=; it must keep:
+  - the original timestamps on every record;
+  - cwd, git branch, agent, agent version and model;
+  - the parent session of a sub-agent transcript;
+  - origin host, native session id, native path and =converter_version=.
+- [ ] Tool calls and tool results are kept in a form the index can read.
+  Records the converter does not understand become raw AHR records.
+- [ ] Sub-agent transcripts (Claude =subagents/=, Codex forks) are imported
+  as their own sessions, linked to the parent through =parent_session_ids=.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-cli --test session_import_fidelity
+  file: Justfile
+  description: Synthetic Claude, Codex and AntiGravity sessions (with a sub-agent, an unknown record type and a PR URL in a tool result) import with original timestamps, provenance, parent link, the unknown record carried raw, and the URL present in the AHR
+  status: pending
+  falsifying_mutation: stamping SessionInfo with now() again makes the timestamp assertion fail
+
+** FSA4: Server: register imported sessions and upload their recordings
+:PROPERTIES:
+:status: planned
+:depends_on: FSA0
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] =POST /api/v1/sessions/import=, as Fleet-Session-Archive.md §3
+  specifies:
+  - it creates a session row without placement;
+  - the row has kind =imported=, the provenance fields and =VcsInfo=;
+  - it is idempotent on =(origin_node, agent, native_session_id)=;
+  - it returns =acknowledged_seq= and =converter_version=;
+  - a higher converter version or a changed prefix hash truncates the
+    recording for a full re-upload.
+- [ ] Imported sessions use the standard =recording/append= and
+  =recording/finalize= routes: no new storage, and =recordings_index= as
+  is.
+- [ ] Authentication: the API key on a single-user server, and a
+  =session_import= scope on the executor credential for multi-user and
+  hosted servers. An imported session belongs to the credential's owner;
+  tenant isolation is unchanged.
+- [ ] OSS (SQLite) and hosted (PostgreSQL) migrations.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-rest-server --test session_import_api
+  file: Justfile
+  description: Register, re-register (same id, no change), append past the ack, finalize, re-import on converter bump, prefix-hash mismatch, wrong tenant and unauthenticated requests behave as specified, in single-user and multi-tenant modes
+  status: pending
+
+** FSA5: Server: full-content session index and session search
+:PROPERTIES:
+:status: planned
+:depends_on: FSA3 FSA4
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] On finalize, for every recorded session, imported or live, index the
+  whole recording into the server's session index
+  (=EncryptedChatHistoryStore= via =index_coding_session=):
+  - messages;
+  - tool names, inputs and truncated outputs;
+  - metadata;
+  - every URL found anywhere in the session.
+
+  Live sessions are indexed incrementally on append. This replaces the lazy
+  "first 64 events of 100 sessions per request" sync, and its gaps (cwd,
+  =ahr_path=) are fixed.
+- [ ] =GET /api/v1/search/sessions=: the server side of
+  Federated-Session-Search.md §3.3, with the §5 hit schema, including
+  =imported= and the origin fields.
+- [ ] =ah search --sessions [--server <name>] [--format json|table]=, and
+  =ah session show <id> --around <query>= for an excerpt around a match.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-cli --test session_search_server
+  file: Justfile
+  description: Against a test server loaded through import: a PR URL that appears only in a tool result finds its session; a sentence of a PR body (passed to gh pr create in a tool call) finds the session that created it ahead of sessions that merely list PRs; a live session's text is found after an append; hits carry imported and origin fields
+  status: pending
+
+** FSA6: Bulk and incremental import from a host
+:PROPERTIES:
+:status: planned
+:depends_on: FSA4
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] =ah session import --upload [--server <name>] [--all] [--since <date>]
+  [--agents …] [--dry-run]= discovers the stores, imports what the server
+  lacks, and keeps per-file state, so a re-run uploads only grown or
+  rewritten sessions.
+  - It applies the exclusions of Fleet-Session-Archive.md §3 and the
+    60-second quiet rule.
+  - Uploads are resumable.
+  - Bandwidth and IO are bounded, so it does not starve the agents running
+    on the host.
+- [ ] An =[import]= config section (=upload=, =server=, =exclude=),
+  documented in the config reference.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-cli --test session_import_upload
+  file: Justfile
+  description: Against a test server: a first run uploads every synthetic session, a second uploads nothing, an appended transcript uploads only its new events, a mock-agent rollout and an AH-recorded session are excluded, a killed run resumes, and a Windows-style cwd round-trips
+  status: pending
+
+** FSA7: Resume an archived session on any executor
+:PROPERTIES:
+:status: planned
+:depends_on: FSA3 FSA4
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] =ah session resume-ahr= is implemented; it is a stub today. It
+  writes a native session from an AHR through each agent's
+  =AgentSessionWriter=:
+  - =AhrImportCapability::native= for Claude Code and Codex;
+  - =structured_context= for the others.
+- [ ] =ah session resume <server-session-id> --agent <a> [--executor <e>]=
+  fetches the recording from the server, writes the native session on the
+  target executor, and launches the agent with its resume flag under
+  =ah agent record=. The continuation is a new recorded session with
+  =continues_from=.
+- [ ] Agent-Session-Supervision.md's =AhrImportCapability= section is
+  updated to what was built.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-cli --test session_resume_archived
+  file: Justfile
+  description: A synthetic Claude Code session imported into a test server is resumed with the real claude binary against the scenario mock LLM (as Native-Session-Migration's E2E does), with the full history present in the request claude builds; the same for Codex; the continuation links continues_from
+  status: pending
+
+** FSA7b: Resume a native session in place on its executor
+:PROPERTIES:
+:status: planned
+:depends_on: FSA7
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] =ah session resume --native <agent>:<native-id> --executor <e>=, as
+  Fleet-Session-Archive.md §5 and Federated-Session-Search.md §7.1
+  describe. The server asks the executor, over the enrollment control
+  channel, to run the agent's own resume in the session's cwd, wrapped in
+  =ah agent record=. The executor refuses a session that a live process
+  owns.
+- [ ] Federated-Session-Search.md §7.1 Implementation Status updated.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-rest-server --test native_resume_on_executor
+  file: Justfile
+  description: A test server with one enrolled test executor holding a synthetic Claude session resumes it in place under ah agent record; a session owned by a live process is refused; an unknown id fails with the id named
+  status: pending
+
+** FSA8: Fleet backfill and periodic import
+:PROPERTIES:
+:status: planned
+:depends_on: FSA2 FSA2m FSA2w FSA5 FSA6
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] The dotfiles' =agent-harbor= flake input is bumped to a revision with
+  FSA0–FSA6, and =home-switch= runs on the fleet's POSIX hosts (eli-pc
+  through =home-switch.ps1=). A periodic import is added: a home-manager
+  systemd user timer / launchd agent (hourly), and a Windows scheduled task
+  in =home-switch.ps1=. Committed to the dotfiles' =main=.
+- [ ] HMS hub upgraded to the same revision. This is a =NEEDS-OPERATOR=
+  step, coordinated with =pf-coord=. Afterwards, check that =ah credentials
+  pull= still works from one host.
+- [ ] Backfill: =ah session import --upload --all= on every host except
+  home-pc (home-pc too, if the operator approves). For each host, the
+  server's session counts reconcile with the host's store census, with
+  exclusions accounted for. The reconciliation table and the stored size
+  against the native size go in Implementation Details.
+
+*** Verification
+- test_name: ah session import --upload --all --dry-run
+  description: Run on every host after the backfill; reports nothing left to import
+  status: pending
+
+** FSA9: Acceptance: the runbook on the server
+:PROPERTIES:
+:status: planned
+:depends_on: FSA8
+:complexity: small
+:END:
+
+*** Deliverables
+- [ ] Take 50 PRs from the census (=fleet-pr-sessions census=), mixed open
+  and closed, including the pilot PRs of =docs/unmerged-pr-triage.md=.
+  - =ah search --sessions "<pr url>"= and a search by a sentence of the PR
+    body each find every creator and closer that =fleet-pr-sessions find=
+    finds.
+  - The baseline TSVs are kept on gpu-server-002 under
+    =~/.local/state/fsa/baseline/=.
+  - Each difference is explained or fixed.
+- [ ] The dotfiles' =docs/unmerged-pr-triage.md= step 2 is switched to the
+  server search, with =fleet-pr-sessions find= kept as the fallback for
+  sessions not yet imported. Committed to the dotfiles' =main=.
+- [ ] Fleet-Session-Archive.md Implementation Status updated.
+
+*** Verification
+- test_name: ah search --sessions https://github.com/metacraft-labs/infra/pull/1917 --server hms
+  description: Returns m3:7e1ec050 (creator) and high-mem-server:9c88e054 (closer); the 50-PR comparison table in Implementation Details shows every baseline creator and closer found, or the difference explained
+  status: pending

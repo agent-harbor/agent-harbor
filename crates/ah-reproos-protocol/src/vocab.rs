@@ -94,9 +94,11 @@ wire_enum! {
     OperationKind {
         OwnershipResolve => "ownership.resolve",
         CheckoutCreate => "checkout.create",
+        CheckoutReapply => "checkout.reapply",
         SourceRead => "source.read",
         SourceWrite => "source.write",
         SourceList => "source.list",
+        SourceDiff => "source.diff",
         BuildRun => "build.run",
         TestRun => "test.run",
         PreviewStart => "preview.start",
@@ -107,6 +109,7 @@ wire_enum! {
         RemixCapture => "remix.capture",
         RemixExport => "remix.export",
         RemixSubmit => "remix.submit",
+        RemixCompose => "remix.compose",
     }
 }
 
@@ -126,13 +129,13 @@ impl OperationKind {
         use OperationKind::*;
         match self {
             OwnershipResolve => Family::Ownership,
-            CheckoutCreate => Family::Checkout,
-            SourceRead | SourceWrite | SourceList => Family::Source,
+            CheckoutCreate | CheckoutReapply => Family::Checkout,
+            SourceRead | SourceWrite | SourceList | SourceDiff => Family::Source,
             BuildRun => Family::Build,
             TestRun => Family::Test,
             PreviewStart | PreviewStop => Family::Preview,
             GenerationStage | GenerationActivate | GenerationRollback => Family::Generation,
-            RemixCapture | RemixExport | RemixSubmit => Family::Remix,
+            RemixCapture | RemixExport | RemixSubmit | RemixCompose => Family::Remix,
         }
     }
 }

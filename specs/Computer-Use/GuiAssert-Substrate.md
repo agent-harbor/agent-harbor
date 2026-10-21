@@ -2,10 +2,12 @@
 
 # Computer Use — the GuiAssert Desktop Substrate
 
-> **Status:** 🚧 In Progress — this consumer specification is written; the
-> binding crate, its contract tests and the Nix packaging are ☐ Planned and wait
-> for GuiAssert's `guiassert-fixture` binary (GuiAssert milestone GS2). The
-> native desktop backends remain the default on every platform.
+> **Status:** 🚧 In Progress — this consumer specification matches the frozen
+> contract `guiassert-desktop/1.0`; the Nix packaging (GA2) and the binding
+> crate with its contract tests and the opt-in `--substrate guiassert` routing
+> (GA3) are implemented and await independent verification. Session lifecycle,
+> recording start/stop, capture passes, scripts and human cadence are not routed
+> yet. The native desktop backends remain the default on every platform.
 > Execution: [2026-10-20-GuiAssert-Desktop-Substrate.milestones.org](../../milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org).
 
 This is a companion to [Computer-Use.md](Computer-Use.md). It specifies how
@@ -49,15 +51,16 @@ document is corrected.
 
 ## Implementation Status
 
-| Component                                                                  | Status | Notes                                                                  |
-| -------------------------------------------------------------------------- | ------ | ---------------------------------------------------------------------- |
-| This consumer specification                                                | 🚧     | Written; contract change requests recorded in GuiAssert's ledger (GS0) |
-| `ah-desktop-guiassert` binding crate (CLI and serve transports)            | ☐      | Waits for GuiAssert GS2 (`guiassert`, `guiassert serve`, fixture)      |
-| Contract tests against `guiassert-fixture` (`just test-guiassert-binding`) | ☐      | Waits for GuiAssert GS2                                                |
-| Nix flake input and dev-shell `PATH`                                       | ☐      | Waits for GuiAssert's flake `packages` outputs (GS2)                   |
-| Vision verbs (`vision-compare`, `vision-segment`, `vision-windows`)        | ☐      | Waits for GuiAssert GS4                                                |
-| Default flip, per platform                                                 | ☐      | macOS after GS12, Linux after GS13, Windows after GS14 (GS15)          |
-| Removal of the duplicated native Rust backends                             | ☐      | Only after parity on every platform (GS16)                             |
+| Component                                                                  | Status | Notes                                                                                                                                        |
+| -------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| This consumer specification                                                | 🚧     | Reconciled with the frozen contract 1.0 (C1–C17 all accepted, GS2.1)                                                                         |
+| Nix flake input and dev-shell `PATH`                                       | 🚧     | GA2: `guiassert` input, both binaries on the dev-shell `PATH`, `guiassert` on the `ah` runtime `PATH`; awaits verification                   |
+| `ah-desktop-guiassert` binding crate (CLI and serve transports)            | 🚧     | GA3: implemented; awaits verification                                                                                                        |
+| Contract tests against `guiassert-fixture` (`just test-guiassert-binding`) | 🚧     | GA3: implemented; awaits verification                                                                                                        |
+| Opt-in routing of the `ah desktop` verbs and the MCP tools                 | 🚧     | GA3: the verbs listed under [Routed in GA3](#routed-in-ga3); session lifecycle, `record-start`/`record-stop`, `capture-pass`, `run-script` ☐ |
+| Vision verbs (`vision-compare`, `vision-segment`, `vision-windows`)        | ☐      | GA4 (GuiAssert GS4 has landed)                                                                                                               |
+| Default flip, per platform                                                 | ☐      | macOS after GS12, Linux after GS13, Windows after GS14 (GS15)                                                                                |
+| Removal of the duplicated native Rust backends                             | ☐      | Only after parity on every platform (GS16)                                                                                                   |
 
 ## What Agent Harbor delegates and what it keeps
 
@@ -83,8 +86,8 @@ Two consequences shape the binding:
   encryption and archive policy to that file before anything else sees it.
   GuiAssert keeps no capture archive.
 - **Secrets are not echoed.** The contract's `type` verb reports a length, never
-  the characters. The binding sends typed text over serve's stdin pipe or, on
-  the CLI transport, never in `argv` (see
+  the characters. The binding sends typed text on standard input on both
+  transports, never in `argv` (see
   [Inputs that differ between transports](#inputs-that-differ-between-transports)).
   Agent Harbor's own `type` output follows the same rule when the GuiAssert
   substrate is selected.
@@ -110,7 +113,14 @@ envelope from each:
   requests and stopping the sessions it owns.
 - On start the daemon writes a `ready` line before reading anything. The
   binding reads it, then sends `hello` with `contract: [1]` (see
-  [Contract version](#contract-version)) before the first `run`.
+  [Contract version](#contract-version)) before the first `run`. The binding
+  starts the daemon as `guiassert --contract 1 [--state-dir D] serve --stdio`,
+  so a binary of another major refuses to start with its
+  `contract-unsupported` envelope instead of a `ready` line.
+- Every `run` carries the same argv the CLI transport would spawn
+  (`--contract 1`, `--state-dir`, `--session`, `--timeout-ms`, then the verb),
+  and secrets travel in the request's `stdin` key, so the two transports send
+  one invocation.
 - The binding matches results to requests by `id`; results may arrive out of
   order across sessions. It ignores unknown keys and unknown event types
   (minor contract versions add them).
@@ -153,7 +163,7 @@ are.
 | `wait <condition>` / `desktop_wait`                                       | `wait --element <filter> --wait-ms N`                                                                   | `--timeout` seconds → `--wait-ms`                                                                                                                                                           |
 | `action <path> <name>` / `desktop_do_action`                              | `element-action <path> <action> [--value v]`                                                            | `click`/`activate` → `press`; `set_value` → `set-value`; `clear` → `set-value --value ""`; `select`, `expand`, `scroll` → `select`, `expand`, `scroll-to-visible`                           |
 | `focus <path>` / `desktop_focus`                                          | `element-action <path> focus`                                                                           |                                                                                                                                                                                             |
-| `type <text>` / `desktop_type`                                            | `type` (text in the serve request, or `type --stdin` on the CLI, C14)                                   | Cadence presets: see [Inputs that differ between transports](#inputs-that-differ-between-transports)                                                                                        |
+| `type <text>` / `desktop_type`                                            | `type --stdin` (the text on stdin: the CLI child's pipe or serve's `stdin`, C14)                        | Cadence presets: see [Inputs that differ between transports](#inputs-that-differ-between-transports)                                                                                        |
 | `key <combo>` / `desktop_key`                                             | `key <combo>`                                                                                           | Agent Harbor's key names and modifier aliases are translated to GuiAssert's key table                                                                                                       |
 | `click <x> <y>` / `desktop_click` (`--button`, `--modifiers`)             | `click --at x,y [--button b] [--count N] [--modifiers m,…]`                                             | `--button double` → `--button left --count 2`                                                                                                                                               |
 | `desktop_mouse_move` (☐ MCP tool)                                         | `move --to x,y`                                                                                         |                                                                                                                                                                                             |
@@ -202,6 +212,34 @@ stays Agent Harbor's. With the GuiAssert substrate selected:
   scope here; it can move onto `session-start --kind headless` once Linux
   parity holds.
 
+### Routed in GA3
+
+GA3 routes this subset, and nothing else, through the binding:
+
+- **CLI verbs:** `tree`, `find`, `element`, `text` and `wait` (through
+  `provider::fetch_tree`, a `tree` read that Agent Harbor's own filters then
+  search, so the command code is unchanged), `action` and `focus`
+  (`element-action`), `type`, `key`, `click`, `scroll`, `drag`, `windows`,
+  `list-apps`, `launch` (`app-launch`), `screenshot`, `record` (blocking),
+  `ocr` and `doctor`. `screenshot` and `record` print Agent Harbor's usual
+  capture manifest; `ocr` prints the native `OcrResult` shape with every box in
+  **desktop** coordinates.
+- **MCP tools:** `desktop_get_tree`, `desktop_find_elements` (the `find` verb,
+  `--name-contains --ignore-case`), `desktop_get_element`, `desktop_get_text`,
+  `desktop_do_action`, `desktop_focus`, `desktop_type` (the result reports the
+  length, not the text), `desktop_key`, `desktop_click`, `desktop_list_apps` and
+  `desktop_windows`, over the serve transport by default. Any other tool is
+  refused by name.
+- **Refused, not run natively:** `session` (all but `session remote-view`),
+  `record-start`, `record-stop`, `capture-pass`, `run-script`,
+  `internal-session-host` and `webdriver-run` answer a "not routed through the
+  GuiAssert desktop substrate yet" error when GuiAssert is selected, and so do
+  `--cadence` and `--motion`.
+- **Session targeting:** until `session new` is routed, a verb targets the
+  GuiAssert session named by `--session`, else by `AH_DESKTOP_SESSION`, else
+  GuiAssert's `host` session. An unknown name is a session-gone error, never
+  another session.
+
 Not delegated, and therefore unmapped: remote view (`session remote-view …`,
 wayvnc/noVNC/RustDesk providers; the session only reports its loopback VNC
 endpoint, `Session.vnc`), `login-session` and browser profiles, screen-reader
@@ -227,9 +265,11 @@ before any verb runs.
 
 The review of GuiAssert spec §5–§8 against the operations above (2026-10-20)
 recorded seventeen change requests in GuiAssert's ledger, under milestone GS0's
-Outstanding Tasks. The binding relies on them as follows; until each is folded
-into the contract, the mapping row that needs it is incomplete, and the GS15
-switch-over for a platform waits for every request it relies on.
+Outstanding Tasks. GuiAssert GS2.1 accepted all seventeen, C17 included, and
+froze them into contract `guiassert-desktop/1.0` (GuiAssert spec §7.7); the
+fixture implements each of them. The binding relies on them as follows. A
+platform backend that implements a request only partly still holds up that
+platform's GS15 switch-over.
 
 | Request | Change                                                                                 | Used by                                                 |
 | ------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------- |
@@ -257,22 +297,25 @@ The binding branches on the frozen **exit code** (and, where noted, on the
 machine-readable `reason`), never on `message` text. `message` and `remedy` are
 carried through to the user unchanged.
 
-| Exit / transport outcome                                                                    | Agent Harbor `DesktopError`                                                                                                                                        |
-| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 0 with an `ok: true` envelope                                                               | success                                                                                                                                                            |
-| 1 `internal`                                                                                | internal error (a GuiAssert defect; reported with the envelope)                                                                                                    |
-| 2 `bad-args`                                                                                | invalid request; with reason `contract-unsupported`, a contract mismatch (see [Contract version](#contract-version))                                               |
-| 3 `not-found`                                                                               | not found, by `reason`: `session` → the desktop session is gone; `element` → no element at that path; `window` / `app` / `display` / `recording` / `file` likewise |
-| 4 `backend-unavailable`                                                                     | capability unavailable, naming the feature (Computer-Use.md requires the missing capability in the payload); reason `session-not-running` → the session is dead    |
-| 5 `backend-error`                                                                           | operation failed; reason `stale-path` → the element changed since it was read (re-read the tree); `busy` → retried once after a short delay, then operation failed |
-| 6 `permission-denied`                                                                       | permission missing (`remedy` names the permission, the identity that needs it and the settings path)                                                               |
-| 7 `timeout`                                                                                 | timed out: `condition-not-met` → the wait condition never held; `deadline` → the verb ran out of time                                                              |
-| 8 `cancelled`                                                                               | cancelled (by Agent Harbor's own cancel, a signal or a daemon shutdown)                                                                                            |
-| cli: the `guiassert` binary is missing or not executable                                    | capability unavailable, naming `guiassert`                                                                                                                         |
-| cli: killed by a signal, no envelope, or an envelope that is not one line of JSON           | internal error                                                                                                                                                     |
-| serve: the daemon cannot be started, or the socket is unreachable                           | capability unavailable, naming `guiassert serve` — nothing ran                                                                                                     |
-| serve: `protocol-error`, the daemon exits, or the stream ends before the request's `result` | **state unknown**: the verb may or may not have run                                                                                                                |
-| any code outside 0–8                                                                        | internal error                                                                                                                                                     |
+| Exit / transport outcome                                                                                                                                        | Agent Harbor `DesktopError`                                                                                                                                        |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 0 with an `ok: true` envelope                                                                                                                                   | success                                                                                                                                                            |
+| 1 `internal`                                                                                                                                                    | internal error (a GuiAssert defect; reported with the envelope)                                                                                                    |
+| 2 `bad-args`                                                                                                                                                    | invalid request; with reason `contract-unsupported`, a contract mismatch (see [Contract version](#contract-version))                                               |
+| 3 `not-found`                                                                                                                                                   | not found, by `reason`: `session` → the desktop session is gone; `element` → no element at that path; `window` / `app` / `display` / `recording` / `file` likewise |
+| 4 `backend-unavailable`                                                                                                                                         | capability unavailable, naming the feature (Computer-Use.md requires the missing capability in the payload); reason `session-not-running` → the session is dead    |
+| 5 `backend-error`                                                                                                                                               | operation failed; reason `stale-path` → the element changed since it was read (re-read the tree); `busy` → retried once after a short delay, then operation failed |
+| 6 `permission-denied`                                                                                                                                           | permission missing (`remedy` names the permission, the identity that needs it and the settings path)                                                               |
+| 7 `timeout`                                                                                                                                                     | timed out: `condition-not-met` → the wait condition never held; `deadline` → the verb ran out of time                                                              |
+| 8 `cancelled`                                                                                                                                                   | cancelled (by Agent Harbor's own cancel, a signal or a daemon shutdown)                                                                                            |
+| cli: the `guiassert` binary is missing or not executable                                                                                                        | capability unavailable, naming `guiassert`                                                                                                                         |
+| cli: killed by a signal, no envelope, or an envelope that is not one line of JSON                                                                               | internal error                                                                                                                                                     |
+| cli: the child has not exited by the client deadline (the verb's `--timeout-ms` plus a grace); it is killed and reaped                                          | **state unknown**: the verb may or may not have run                                                                                                                |
+| cli: stdout larger than the 64 MiB envelope bound, or still held open by a process the verb started after the child exited                                      | internal error                                                                                                                                                     |
+| serve: the daemon cannot be started, or the socket is unreachable                                                                                               | capability unavailable, naming `guiassert serve` — nothing ran                                                                                                     |
+| serve: `protocol-error`, the daemon exits, the stream ends (or carries a line over 64 MiB) before the request's `result`, or no `result` by the client deadline | **state unknown**: the verb may or may not have run                                                                                                                |
+| any code outside 0–8                                                                                                                                            | internal error                                                                                                                                                     |
+| an exit code that disagrees with the envelope (`ok` flag or `error.code`), or a `data` object that lacks a documented key                                       | internal error: neither is trusted                                                                                                                                 |
 
 **State unknown is deliberate.** Once a request has reached the daemon, a
 broken stream does not tell the caller whether the verb ran. An input verb is
@@ -286,14 +329,14 @@ the verb partly ran.
 
 ## Inputs that differ between transports
 
-- **Typed text.** Over serve, the text travels in the request's `argv` on the
-  daemon's stdin pipe, which no other process can read. Over the CLI it must not
-  appear in `argv` (visible to other local users through the process table):
-  the binding pipes it to `type --stdin` (and a secret `set-value` to
-  `element-action --value-stdin`), change request C14. Until GuiAssert has those
-  flags, it writes the text to a 0600 file in a 0700 directory that it deletes
-  after the verb (`type --text-file`), and a secret `set-value` is supported only
-  over serve. The binding never falls back to `argv`.
+- **Typed text.** Typed text must never appear in `argv`, which other local
+  users can read through the process table. The binding sends every `type` as
+  `type --stdin` and every `set-value` as `element-action <path> set-value
+--value-stdin` (change request C14, in contract 1.0): on the CLI the text is
+  written to the child's stdin pipe, and over serve it is the `run` request's
+  `stdin` key on the daemon's private stdin pipe. Agent Harbor cannot tell a
+  secret value from any other, so it treats every value as one. The binding never
+  falls back to `argv` or to a text file.
 - **Human cadence** ([Computer-Use.md § Tier 2.5](Computer-Use.md#tier-25-human-cadence-options)).
   Agent Harbor generates the timing and the motion path (the shared
   `ah-automation-pacing` presets); GuiAssert delivers them. Cadenced typing
@@ -367,7 +410,8 @@ long-lived session of the managed macOS executor image's own account) maps to
 the `isolated` kind; `local` (the macOS default, opt-in on Linux) maps to
 GuiAssert's `host` session;
 `mock` keeps Agent Harbor's own fixture tree, which tests the command surface
-without any substrate. Agent Harbor never sets `GUIASSERT_BACKEND`, so
+without any substrate, when the native substrate is selected; an explicit
+`guiassert` selection is checked first and is never answered from that fixture. Agent Harbor never sets `GUIASSERT_BACKEND`, so
 GuiAssert's own platform defaults apply; the fixture backend is selected only
 by the contract tests.
 
@@ -380,16 +424,17 @@ not a fallback to `native`.
 
 GuiAssert is provided by Nix, as gosti's `vm-harness` is:
 
-- a `guiassert` flake input in `flake.nix` pinning a GuiAssert revision
-  (`github:metacraft-labs/GuiAssert/<rev>`, following Agent Harbor's
-  `nixpkgs`), with a comment naming this specification and the lowest
-  revision the binding supports;
+- a `guiassert` flake input in `flake.nix` (`github:metacraft-labs/GuiAssert/agents`,
+  whose `flake.lock` entry pins the revision; following Agent Harbor's
+  `nixpkgs`, with which both packages build), with a comment naming this
+  specification and the lowest revision the binding supports (`85b2dc3`, the
+  frozen contract 1.0 with the fixture's failure injection);
 - the dev shell (`nix/devshell.nix`) puts both `guiassert` and
   `guiassert-fixture` on `PATH`;
 - the `agent-harbor` package (`nix/packages.nix`) adds `guiassert` to its
-  runtime dependencies, so the `ah` wrapper's `PATH` resolves the bare
-  `guiassert` name to the pinned store path. `AH_GUIASSERT_BIN` still
-  overrides it.
+  runtime dependencies (`guiassertHardDeps`, not Linux-gated), so the `ah`
+  wrapper's `PATH` resolves the bare `guiassert` name to the pinned store
+  path. `AH_GUIASSERT_BIN` still overrides it.
 
 A GuiAssert bump is a `flake.lock` change; it lands only when
 `just test-guiassert-binding` is green against the new revision.
@@ -407,21 +452,29 @@ of GuiAssert: the only stand-in is GuiAssert's own sanctioned backend, below the
 CLI, serve and wire contract that the binding is responsible for. No display,
 no permission and no network are needed.
 
-| Test                                                   | What it proves                                                                                                                                                                                                                              |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `e2e_ah_drives_guiassert_fixture_over_cli`             | Every verb Agent Harbor uses, through the binding, each a separate `guiassert-fixture` process: session start/list/stop, launch, windows, tree, find, element action, type, key, click, scroll, drag, screenshot, OCR round-trip, recording |
-| `e2e_ah_drives_guiassert_fixture_over_serve`           | The same scenario over `guiassert-fixture serve --stdio`, plus `hello`, cancellation of a delayed verb (exit 8), an owner-lifetime session stopped on shutdown, and per-session ordering of input                                           |
-| `test_ah_maps_every_guiassert_exit_code`               | Exit codes 1–8, injected through the fixture, each map to the error in the table above, with the fixture's `message` replaced by unrelated text to prove the binding never reads it                                                         |
-| `test_ah_rejects_unsupported_guiassert_contract_major` | A binary answering `contract-unsupported` (CLI) or `accepted: false` (serve) is reported as a contract mismatch and no verb runs                                                                                                            |
-| `test_ah_never_puts_typed_text_in_guiassert_argv`      | On the CLI transport the spawned argv never contains the typed text; the envelope reports only its length                                                                                                                                   |
-| `test_ah_maps_ocr_boxes_to_desktop_coordinates`        | An OCR word box from a fixture capture with a non-zero `origin` and `scale` ≠ 1 maps to the fixture element's desktop bounds                                                                                                                |
+| Test                                                      | What it proves                                                                                                                                                                                                                                                                                                   |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `e2e_ah_drives_guiassert_fixture_over_cli`                | Every verb Agent Harbor uses, through the binding, each a separate `guiassert-fixture` process: session start/list/stop, launch, windows, tree, find, element action, type, key, click, scroll, drag, screenshot, OCR round-trip, recording                                                                      |
+| `e2e_ah_drives_guiassert_fixture_over_serve`              | The same scenario over `guiassert-fixture serve --stdio`, plus `hello`, cancellation of a delayed verb (exit 8), an owner-lifetime session stopped on shutdown, and per-session ordering of input                                                                                                                |
+| `test_ah_maps_every_guiassert_exit_code`                  | Exit codes 1–8 (each reason of the table), injected through the fixture and produced by it naturally, map to the error in the table above over both transports; the injected `message` is fixed text unrelated to every mapped error, so a binding that read it would fail                                       |
+| `test_ah_rejects_unsupported_guiassert_contract_major`    | A binary answering `contract-unsupported` (CLI) or `accepted: false` (serve) is reported as a contract mismatch and no verb runs                                                                                                                                                                                 |
+| `test_ah_never_puts_typed_text_in_guiassert_argv`         | On the CLI transport the spawned argv never contains the typed text; the envelope reports only its length                                                                                                                                                                                                        |
+| `test_ah_maps_ocr_boxes_to_desktop_coordinates`           | An OCR word box from a fixture capture with a non-zero `origin` and `scale` ≠ 1 maps to the fixture element's desktop bounds                                                                                                                                                                                     |
+| `test_ah_desktop_substrate_defaults_to_native` (`ah-cli`) | With no selection no `guiassert` process is spawned and `--substrate native` wins over the variable; an unknown value is a usage error; `guiassert` with the binary missing is a capability error, not a native fallback; a verb not routed yet is refused; with `guiassert` selected the verb really reaches it |
 
 `just test-guiassert-binding` runs these with `AH_REQUIRE_GUIASSERT_FIXTURE=1`,
 which turns a missing `guiassert-fixture` into a **failure** instead of a
 recorded skip, on the required Linux and macOS CI legs. Without the variable, a
 developer host lacking the fixture records the skip through `ci-skip-tracker`.
-The test file header justifies the fixture as the one sanctioned stand-in, per
-the workspace mocking policy.
+The test file headers justify the fixture as the one sanctioned stand-in, per
+the workspace mocking policy, and the three `#!/bin/sh` shims some cases put in
+front of the real binary: an argv recorder (the CLI argv is observable on every
+Unix; Linux also reads the live process's `/proc/<pid>/cmdline`), and two
+rewriters that turn the binding's `--contract 1` and `hello` `contract: [1]`
+into major 2 so the real fixture gives its genuine `contract-unsupported` and
+`accepted: false` answers. The recipe runs through `scripts/run-test-suite.sh`
+like every nextest run, without the ephemeral Postgres `test-gosti-binding`
+uses: nothing here opens a database, mounts AgentHarborFS or takes a snapshot.
 
 ## Switch-over and the parity gate
 

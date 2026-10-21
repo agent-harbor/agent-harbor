@@ -10,7 +10,7 @@
 use crate::cbor::{self, Value};
 use crate::error::{Refusal, RefusalReason};
 use crate::grant::{Grant, sorted_unique};
-use crate::vocab::OperationKind;
+use crate::vocab::{OpStatus, OperationKind};
 
 pub const MAX_OPERATIONS_PER_PLAN: usize = 64;
 pub const MAX_GRANTS_PER_SESSION: usize = 64;
@@ -22,6 +22,7 @@ pub const INTENT_CONTEXT: &str = "reproos.agent.intent.v1";
 pub const PLAN_CONTEXT: &str = "reproos.agent.plan.v1";
 pub const APPROVAL_CONTEXT: &str = "reproos.agent.approval.v1";
 pub const AUDIT_CONTEXT: &str = "reproos.agent.audit.v1";
+pub const RESULT_CONTEXT: &str = "reproos.agent.result.v1";
 
 /// A 32-byte BLAKE3 identity.
 pub type Digest32 = [u8; 32];
@@ -367,6 +368,31 @@ pub fn decode_plan_value(v: &Value) -> Result<Plan, Refusal> {
 
 pub fn decode_plan(bytes: &[u8]) -> Result<Plan, Refusal> {
     decode_plan_value(&decode_record(bytes)?)
+}
+
+/// The identity of one executed operation's result: which plan and which
+/// operation produced it, and what it reported. A later plan cites results
+/// by this identity in its `evidence`; the host refuses evidence that is not
+/// a result of the same session (`evidence-unknown`).
+pub fn result_id(
+    plan_id: &Digest32,
+    index: u64,
+    kind: OperationKind,
+    status: OpStatus,
+    detail: &[u8],
+    output: &[u8],
+) -> Digest32 {
+    id(
+        RESULT_CONTEXT,
+        &cbor::encode(&Value::text_map([
+            ("plan", Value::Bytes(plan_id.to_vec())),
+            ("index", Value::UInt(index)),
+            ("kind", Value::text(kind.as_str())),
+            ("status", Value::text(status.as_str())),
+            ("detail", Value::Bytes(detail.to_vec())),
+            ("output", Value::Bytes(output.to_vec())),
+        ])),
+    )
 }
 
 // ---------------------------------------------------------------------

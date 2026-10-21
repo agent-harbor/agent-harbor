@@ -496,6 +496,17 @@ jobs:
       - name: Run gosti binding gate (t_ah_creates_vm_via_gosti)
         run: just test-gosti-binding --locked --retries 0
 
+      # GuiAssert Desktop Substrate GA3 gate: the ah-desktop-guiassert binding
+      # (CLI + `guiassert serve`) against the Nix-pinned `guiassert-fixture`
+      # binary on GuiAssert's own fixture backend, plus ah-cli's substrate
+      # selection test. Integration tests are outside the --lib unit shard below,
+      # so the gate runs here explicitly; a missing fixture fails instead of
+      # skips. Needs no display, permission, Postgres or AgentHarborFS. Shard 1
+      # only: the gate is the same on every shard of a platform.
+      - name: Run GuiAssert binding gate (test-guiassert-binding)
+        if: matrix.shard == 1
+        run: just test-guiassert-binding --locked --retries 0
+
       - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
         run: just test-rust-package-focused sandbox-fs
