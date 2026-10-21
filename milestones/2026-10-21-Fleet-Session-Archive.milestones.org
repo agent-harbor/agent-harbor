@@ -95,7 +95,7 @@ Rules for every milestone:
 
 ** FSA1: Corpus audit command and first audit
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on:
 :complexity: medium
 :END:
