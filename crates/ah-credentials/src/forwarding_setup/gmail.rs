@@ -161,6 +161,54 @@ impl GmailUiLocators {
     }
 }
 
+/// A locator's label for a recipe (every locator used here is named).
+fn label(locator: Locator) -> String {
+    locator.accessible_name().unwrap_or_default().to_string()
+}
+
+/// The manual forwarding recipe (§ 6 of the spec; [`super::manual`]) for
+/// Gmail or Google Workspace, in the labels of [`GmailUiLocators`] and with
+/// the sender criterion the playbook types ([`sender_criterion`]): a filter
+/// `from:(mail.anthropic.com)` with "Forward it to" the login address, after
+/// the address is registered and confirmed as a forwarding address.
+pub fn manual_recipe(provider: MailProvider, domains: &[String]) -> super::manual::ManualRecipe {
+    let criterion = sender_criterion(domains);
+    let action = label(GmailUiLocators::forward_it_to());
+    super::manual::ManualRecipe::new(
+        provider.id(),
+        domains,
+        Some(FILTERS_URL.to_string()),
+        vec![
+            format!(
+                "Open Settings → Forwarding and POP/IMAP ({FWDANDPOP_URL}), choose \"{}\", \
+                 enter the forwarding address above and confirm it with the code Google mails \
+                 to it (`ah credentials email-forwarding receive <ACCOUNT> --profile \
+                 google-forwarding-confirmation --reveal` shows the code).",
+                label(GmailUiLocators::add_address())
+            ),
+            format!(
+                "Keep \"{}\" selected there: forwarding a copy of all incoming mail is never \
+                 needed.",
+                label(GmailUiLocators::disable_forwarding())
+            ),
+            format!(
+                "Open Settings → Filters and Blocked Addresses ({FILTERS_URL}), choose \"{}\", \
+                 enter {criterion} in \"{}\" and leave every other criterion empty.",
+                label(GmailUiLocators::create_new_filter()),
+                label(GmailUiLocators::from_criterion())
+            ),
+            format!(
+                "Choose \"{}\", check \"{action}\", pick the forwarding address and choose \
+                 \"{}\" again.",
+                label(GmailUiLocators::create_filter()),
+                label(GmailUiLocators::create_filter())
+            ),
+        ],
+        format!("from:({criterion})"),
+        action,
+    )
+}
+
 /// One row of Gmail's filter list as the scope gate sees it, or `None` when
 /// the row is not "Matches: <criteria> Do this: <actions>".
 ///

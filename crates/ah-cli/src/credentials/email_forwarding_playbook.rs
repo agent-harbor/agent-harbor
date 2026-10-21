@@ -69,18 +69,22 @@ pub enum ProviderArg {
     Fastmail,
     /// Proton Mail (part C).
     Proton,
+    /// Any other provider: `--mode manual` prints the generic recipe
+    /// (Credential-Automation M23 part T2C); it has no playbook.
+    Other,
 }
 
 impl ProviderArg {
-    /// The library's provider.
-    pub fn provider(self) -> MailProvider {
+    /// The library's provider (`None` for `other`, which has no playbook).
+    pub fn provider(self) -> Option<MailProvider> {
         match self {
-            Self::Gmail => MailProvider::ConsumerGmail,
-            Self::GoogleWorkspace => MailProvider::GoogleWorkspace,
-            Self::Outlook => MailProvider::OutlookM365,
-            Self::Yahoo => MailProvider::YahooMail,
-            Self::Fastmail => MailProvider::Fastmail,
-            Self::Proton => MailProvider::ProtonMail,
+            Self::Gmail => Some(MailProvider::ConsumerGmail),
+            Self::GoogleWorkspace => Some(MailProvider::GoogleWorkspace),
+            Self::Outlook => Some(MailProvider::OutlookM365),
+            Self::Yahoo => Some(MailProvider::YahooMail),
+            Self::Fastmail => Some(MailProvider::Fastmail),
+            Self::Proton => Some(MailProvider::ProtonMail),
+            Self::Other => None,
         }
     }
 }
@@ -234,7 +238,13 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
     let provider = options
         .provider
         .ok_or_else(|| anyhow!("--mode playbook needs --provider"))?
-        .provider();
+        .provider()
+        .ok_or_else(|| {
+            anyhow!(
+                "--provider other has no playbook; use --mode manual (a recipe for the rule) or \
+                 --mode agent-interactive"
+            )
+        })?;
     if !provider.playbook_implemented() {
         bail!("the playbook for {provider} is not implemented yet; use --mode manual");
     }
