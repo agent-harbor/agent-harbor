@@ -589,12 +589,81 @@ of `{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}` won — the Bash tool reported
 `ARGV0=/bin/zsh`, a zsh 5.9 version string, and `CLAUDE_CODE_SHELL=/bin/zsh`. The settings sources Claude Code
 merges are the managed-policy files
 (`/Library/Application Support/ClaudeCode/managed-settings.json`,
-`/etc/claude-code/managed-settings.json`), the user file under
-`CLAUDE_CONFIG_DIR` or `$HOME/.claude`, the project's `.claude/settings.json`
-and `.claude/settings.local.json`, and `--settings` (file or inline JSON) —
-read from the bundle; only the project file was driven. An environment Agent
-Harbor builds therefore cannot be assumed authoritative, which is why a
-session whose settings pin the shell is not armed.
+`/etc/claude-code/managed-settings.json`), the cache of the settings the
+server delivered
+(`<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json`), the user file
+under `CLAUDE_CONFIG_DIR` or `$HOME/.claude`, the project's
+`.claude/settings.json` and `.claude/settings.local.json`, and `--settings`
+(file or inline JSON) — read from the bundle; only the project file was
+driven. An environment Agent Harbor builds therefore cannot be assumed
+authoritative, which is why a session whose settings pin the shell is not
+armed.
+
+#### `env` is honoured from the remote source, read out of 2.1.272
+
+Claude Code fetches "remote managed settings" from
+`/api/claude_code/settings`, caches them at the path above and merges them
+into the managed/policy tier. There **is** per-key filtering on that path —
+`policyHelper` is never honoured from remote, and
+`spinnerTipsOverride.tipsFile` is ignored from it — so whether `env` survives
+it is a question that has to be read, not assumed. Read out of the
+`claude-code-2.1.272` Nix-store wrapper's `.claude-wrapped` payload (no
+network, no sign-in), `env` survives every filter on the path, and so do
+`SHELL`, `CLAUDE_CODE_SHELL` and `CLAUDE_CODE_SHELL_PREFIX` inside it:
+
+| Stage                | Function(s)                                                                                                         | What happens to `env`                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| cache path           | `FV` = `vw() ?? join(be(), sfn)`, `sfn = "remote-settings.json"`, `be()` = `CLAUDE_CONFIG_DIR ?? homedir()/.claude` | — . `vw` is `function vw(){return}`, so `CLAUDE_CODE_REMOTE_SETTINGS_PATH` relocates **nothing** in this build and the default is the only path read. `CLAUDE_CODE_MOCK_REMOTE_SETTINGS` is deader still: its three occurrences are the env-registry entry `CLAUDE_CODE_MOCK_REMOTE_SETTINGS:()=>wL`, the accessor `wL = I.str()` and membership in `oi` — no reader anywhere. Agent Harbor therefore enumerates the override path _in addition to_ the default, never instead of it |
+| disk read            | `Hu` → `Fu` → `ifn`                                                                                                 | `ifn` is `omitBy` over "key starts with `$` and is not `$schema`" — `env` untouched. Over 8 MiB is logged and treated "as if absent"                                                                                                                                                                                                                                                                                                                                                 |
+| unverified payload   | `FR` → `Vu` → `si`                                                                                                  | `si` sets `env = omitBy(env, k => oi.has(k.toUpperCase()))`. `oi` is a denylist of proxy, endpoint, AWS/GCP, OAuth, credential, `HOME`, `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR` names. None of the three shell keys is in it                                                                                                                                                                                                                                                       |
+| verified payload     | `FR` → `ri`                                                                                                         | returned **raw** — `si` is not applied at all                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| into the policy tier | `A5` → `PNe`/`Tm` → `HNe(…, {policySource:true})`                                                                   | parsed with the full settings schema; none of `HNe`'s checks touches `env`                                                                                                                                                                                                                                                                                                                                                                                                           |
+| tier order           | `C5`                                                                                                                | the remote payload is tier **0**, above the MDM plist and `managed-settings.json`                                                                                                                                                                                                                                                                                                                                                                                                    |
+| tier `env` union     | `za` → `Ua`                                                                                                         | `f.env` is a per-key union across admin tiers with tier 0 winning, so a remote pin beats an administrator's own file (`CLAUDE_CODE_DISABLE_ADMIN_ENV_UNION=true` only narrows to the top tier — still remote)                                                                                                                                                                                                                                                                        |
+| source order         | `$Mr` over `Gi = [userSettings, projectSettings, localSettings, flagSettings, policySettings]`                      | `policySettings` is merged **last**, so it beats every file source                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| into `process.env`   | `applySafeConfigEnvironmentVariables` / `applyConfigEnvironmentVariables` → `filterSettingsEnv`                     | drop sets `k`, `x`, `J`, `z` and project-scope `b` hold none of the three. The early "safe" pass applies `userSettings`, `flagSettings` **and** `policySettings` wholesale (gated only by `vr`); the `XKe` benign-key filter is the _later_ pass over `qo()`, and none of the three is in that benign set `_l` — so neither pass filters them                                                                                                                                        |
+| read back            | `bys`, Bash tool prefix                                                                                             | `bys` reads `a.CLAUDE_CODE_SHELL` then `a.SHELL`; the Bash tool wraps with `CLAUDE_CODE_SHELL_PREFIX`                                                                                                                                                                                                                                                                                                                                                                                |
+
+The managed-settings security dialog does not stand in the way of an
+env-only payload: the consent gate is `qr` → `Hr`, which fires on policy
+helpers, `extraKnownMarketplaces` commands and payload slots, and
+`seedFromDisk` sets `consentedPayload` unconditionally when `qr` returns
+nothing. `A2t` serves the cache as soon as the session is eligible (`f`:
+first-party provider, no custom base URL, non-sandboxed entrypoint,
+authenticated), independently of consent.
+
+#### A second write/read channel for the same source, currently inert
+
+The save function `oe(e, n, s)` has a branch under
+`if (N() && n !== undefined && !vw())` that writes the payload to the v5
+**storage backend**, calls only `ape(FV(), s)` — the
+`remote-settings.json.signature.json` sidecar, **not** the settings file —
+and returns. `Fu()` matches it, preferring `qn()?.content` over the file. On
+that branch `remote-settings.json` is never written: it goes stale, or never
+appears, while Claude Code serves the payload from the backend. It is
+unreachable in 2.1.272 because the only thing that can supply that backend
+is a stub — the chunk re-exports `Bdn` under its own name,
+`tryCreateV5Backend`, and its whole body is
+`function Bdn(){if(!N())return;return}`, `undefined` on both paths.
+`pinStorageV5FromEnv` (`Iqn`, called with no argument from the CLI entry)
+takes it as its default provider, so `n` is `undefined` whatever the
+one-shot run-time pin `N()` says, and `cgt` returns early with
+`"storage prime skipped"`. Every literal it needs is already in the binary,
+so a marker-based drift guard cannot see it switch on.
+
+The same sidecar is the most useful signal the bundle offers for noticing a
+fetch at all: `ape(FV(), …)` rewrites it on every successful fetch **and on
+a 304 Not Modified** (`d9e(s,{verified:!0}), await ape(FV(), h.signature)`),
+so its mtime is a "a fetch happened" edge even when the content is
+unchanged.
+
+**What would change the answer:** `oi` or `_l` gaining one of the three
+keys; `si` becoming a `pickBy` allowlist; `Gm`'s strip list `Wm` gaining
+`env`; `C5` demoting the remote tier; `filterSettingsEnv` gaining a
+source-aware drop for the policy tier; `vw` or `tryCreateV5Backend`
+growing a body.
+Each is a named list or function in the bundle, which is what makes this
+re-derivable rather than folklore.
 
 At startup Claude Code also writes a shell snapshot named after the resolved
 shell's family, `~/.claude/shell-snapshots/snapshot-<zsh|bash|sh>-<ms>-<rand>.sh`,
