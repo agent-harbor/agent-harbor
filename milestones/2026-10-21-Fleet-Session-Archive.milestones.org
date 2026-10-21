@@ -403,7 +403,7 @@ Findings for later milestones:
 
 ** FSA3: Faithful import to AHR
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA0
 :complexity: medium
 :END:
