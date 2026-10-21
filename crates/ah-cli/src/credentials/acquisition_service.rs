@@ -84,12 +84,16 @@ impl AcquisitionService {
 /// Such a login usually carries a refresh token, often nested (agy
 /// `token.refresh_token`, Grok `<issuer>::<client>.refresh_token`, Codex
 /// `tokens.refresh_token`), so the payload is classified with
-/// [`CredentialKind::classify_deep`]. An executor-scoped kind
-/// (`rotating-token`, `browser-session`) is returned so the account is never
-/// treated as a shareable key, and so `add`/`import` can warn about or hold
-/// back syncing it. Any other payload returns `None` and keeps an unrecorded
-/// kind: recording a shared kind would change how a launch treats the account
-/// (see `credential_kind` in `agent/start.rs`).
+/// [`CredentialKind::classify_deep`], which asks the provider table
+/// ([`ah_credentials::RefreshTokenSemantics::of`]) whether that refresh token
+/// rotates. An executor-scoped kind (`rotating-token`, `browser-session`) is
+/// returned so the account is never treated as a shareable key, and so
+/// `add`/`import` can warn about or hold back syncing it. Any other payload,
+/// including a Google login (agy, Gemini CLI) whose refresh token does not
+/// rotate, returns `None` and keeps an unrecorded kind: recording a shared
+/// kind would change how a launch treats the account (see `credential_kind`
+/// in `agent/start.rs`). Such an account is sealed like an API key, and
+/// `push` decides from the same table that it is not rotating.
 ///
 /// Spec: `specs/Credential-Minting-and-Sync.md` §"Sync Policy by Credential
 /// Tier".

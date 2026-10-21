@@ -201,13 +201,13 @@ Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ6.
 Whether a credential is synced across executors by default, synced on explicit handoff, or refused
 depends on its `CredentialKind` and portability:
 
-| Credential / Factor Kind                             | Tier | Examples                                                             | Multi-executor & sync strategy                                                                                                                                                                                                              |
-| ---------------------------------------------------- | ---- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`StaticKey` & `LongLivedIssuedToken`**             | Soft | `XAI_API_KEY`, Claude `setup-token` (~1yr), `CURSOR_API_KEY`, PATs   | **Shareable (synced by default)** — one vault object synced fleet-wide; warms every executor immediately with no per-executor lineage hazard.                                                                                               |
-| **Portable `BrowserSession` (`SessionBundle`)**      | Soft | Non-DBSC web sessions (ChatGPT, Claude web, Cursor, Grok)            | **Shareable when `Migratable` (synced by default)** — cleartext cookies + `localStorage` + `IndexedDB` + `Fingerprint` sealed in the vault and injected on target executors ([Browser-Session-Migration.md](Browser-Session-Migration.md)). |
-| **Device-bound `BrowserSession` (`DeviceBound`)**    | Soft | Google / Gemini DBSC-bound sessions                                  | **Never synced (structurally refused)** — hardware-bound to the source TPM; `plan_migration` and export refuse transfer with a recorded `DroppedItem` and route the target executor to direct authentication.                               |
-| **`RotatingToken` (OAuth refresh-token lineage)**    | Soft | Consumer Codex `auth.json`, Claude/Gemini OAuth with `refresh_token` | **Per-executor lineage by default; opt-in handoff (`--include-rotating`)** — never used concurrently on two executors (RFC 9700 reuse detection), but syncable on explicit opt-in with a reuse warning for workstation → server handoff.    |
-| **Hard factors (`Totp`, `Passkey`, `EmailChannel`)** | Hard | TOTP seed, `SoftTokenCredential`, `InboundAddress` channel           | **Shareable when enrolled (synced by default)** — sealed under `SecretTier::TwoFactor` / channel store so any authorized executor can re-authenticate unattended when a soft credential expires.                                            |
+| Credential / Factor Kind                             | Tier | Examples                                                                                                  | Multi-executor & sync strategy                                                                                                                                                                                                              |
+| ---------------------------------------------------- | ---- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`StaticKey` & `LongLivedIssuedToken`**             | Soft | `XAI_API_KEY`, Claude `setup-token` (~1yr), `CURSOR_API_KEY`, PATs, Google OAuth logins (agy, Gemini CLI) | **Shareable (synced by default)** — one vault object synced fleet-wide; warms every executor immediately with no per-executor lineage hazard.                                                                                               |
+| **Portable `BrowserSession` (`SessionBundle`)**      | Soft | Non-DBSC web sessions (ChatGPT, Claude web, Cursor, Grok)                                                 | **Shareable when `Migratable` (synced by default)** — cleartext cookies + `localStorage` + `IndexedDB` + `Fingerprint` sealed in the vault and injected on target executors ([Browser-Session-Migration.md](Browser-Session-Migration.md)). |
+| **Device-bound `BrowserSession` (`DeviceBound`)**    | Soft | Google / Gemini DBSC-bound sessions                                                                       | **Never synced (structurally refused)** — hardware-bound to the source TPM; `plan_migration` and export refuse transfer with a recorded `DroppedItem` and route the target executor to direct authentication.                               |
+| **`RotatingToken` (OAuth refresh-token lineage)**    | Soft | Consumer Codex `auth.json`, Claude Code `claudeAiOauth` login, `grok login`                               | **Per-executor lineage by default; opt-in handoff (`--include-rotating`)** — never used concurrently on two executors (RFC 9700 reuse detection), but syncable on explicit opt-in with a reuse warning for workstation → server handoff.    |
+| **Hard factors (`Totp`, `Passkey`, `EmailChannel`)** | Hard | TOTP seed, `SoftTokenCredential`, `InboundAddress` channel                                                | **Shareable when enrolled (synced by default)** — sealed under `SecretTier::TwoFactor` / channel store so any authorized executor can re-authenticate unattended when a soft credential expires.                                            |
 
 **Subscription-backed long-lived issued tokens (`LongLivedIssuedToken`) are the preferred soft
 credential wherever a provider offers one.** For a Claude subscription account
@@ -219,8 +219,36 @@ subscription tokens — GitHub Copilot fine-grained PAT (`Copilot Requests`), Cu
 `CODEX_ACCESS_TOKEN` (catalogued in [Agent-Subscription-Auth.md](Agent-Subscription-Auth.md)) —
 follow the same fleet-shareable path.
 
-**For providers with only rotating OAuth tokens (`RotatingToken`, e.g., consumer Codex or Gemini
-CLI OAuth):**
+**A refresh token alone does not make a login rotating.** Whether a provider's refresh grant
+rotates the refresh token is a documented property of the provider, recorded in one table
+(`RefreshTokenSemantics::of` in `crates/ah-credentials/src/kind.rs`) that classification and
+`ah credentials push` both consult:
+
+- **Google (agy/Antigravity, Gemini CLI) — reusable.** Google OAuth refresh tokens do not rotate:
+  a refresh returns a new access token and no new `refresh_token`, and the refresh token stays
+  valid until it is revoked, unused for six months, invalidated by a password change (Gmail
+  scopes), pushed out by the per-client token limit, or issued as time-limited access (including
+  apps in testing mode) ([Google: Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)).
+  Several executors can therefore refresh with the same login, and operators observe agy logins
+  staying valid for long periods across use. Such a login is a shareable soft credential, not a
+  `RotatingToken`. The device binding Google applies (DBSC) binds _browser cookie sessions_, not
+  OAuth tokens, so it does not stop the token from syncing; the first sign-in is still a headed
+  login ([Credential-Automation-Discovery.md](Credential-Automation-Discovery.md) D2).
+- **Anthropic (Claude Code subscription OAuth) — rotating.** Claude Code's refresh at its OAuth
+  token endpoint returns a new `refresh_token`, which Claude Code stores in place of the old one
+  (it keeps the old one only when the response omits it), and a refresh invalidates every other
+  holder of the previous token: an agent refreshing a copy of the developer's login logs the
+  developer out ([Credentials-Management.md](Credentials-Management.md) §"Claude Code: an
+  independent setup token, never the interactive OAuth credential"). The interactive
+  `claudeAiOauth` login therefore stays a `RotatingToken`; the minted `setup-token` has no refresh
+  token and is a `LongLivedIssuedToken`.
+- **OpenAI (Codex ChatGPT login) — rotating** with reuse detection, proven from source; **xAI
+  (`grok login`), goose, Cline and every other provider — rotating** (documented, or not ruled
+  out) ([Credential-Automation-Discovery.md](Credential-Automation-Discovery.md) D1). A provider
+  absent from the table is treated as rotating.
+
+**For providers with rotating OAuth tokens (`RotatingToken`, e.g., consumer Codex, Claude Code's
+interactive login or `grok login`):**
 
 - If two executors run the same account concurrently, each executor maintains its own
   per-`(agent, account, executor)` lineage.
