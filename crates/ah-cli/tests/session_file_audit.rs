@@ -291,12 +291,10 @@ impl Fixture {
             ]),
         );
         // The SQLite formats, written by Agent Harbor's own writers from a
-        // Claude Code session outside the audited home. It has no tool call:
-        // the OpenCode round trip loses tool results (its reader names a
-        // result `<tool>:<call id>`, its call `<call id>`, so they never
-        // pair), a converter defect this audit reports as an
-        // `orphan-tool-result` class and FSA2 fixes. The negative control
-        // must isolate the audit, not depend on that fix.
+        // Claude Code session outside the audited home, with a tool call: a
+        // round trip through each writer and reader keeps the call and its
+        // result paired (FSA2 class 8: OpenCode's reader used to name a
+        // result `<tool>:<call id>` and its call `<call id>`).
         let source = self.write_source_session();
         self.convert_into(
             log,
@@ -385,6 +383,21 @@ impl Fixture {
                 record(
                     "s2",
                     Some("s1"),
+                    "assistant",
+                    json!({"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_src", "name": "Bash",
+                     "input": {"command": SECRET}}]}),
+                ),
+                record(
+                    "s3",
+                    Some("s2"),
+                    "user",
+                    json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_src", "content": SECRET}]}),
+                ),
+                record(
+                    "s4",
+                    Some("s3"),
                     "assistant",
                     json!({"role": "assistant", "content": [
                     {"type": "text", "text": format!("hello {SECRET}")}]}),

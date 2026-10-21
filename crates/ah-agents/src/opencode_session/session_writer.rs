@@ -1503,7 +1503,8 @@ mod tests {
     /// its call input and result, so the watcher recovers `ToolUse` followed by
     /// `ToolResult`. A user turn + an assistant turn of text/tool/tool/text
     /// therefore replays as UserMessage, AgentMessage, two use/result pairs,
-    /// and AgentMessage.
+    /// and AgentMessage. Each result names its call by the call's own ID, so
+    /// a conversion pairs them and keeps the output (FSA2 class 8).
     #[tokio::test]
     async fn test_write_read_round_trip_via_watcher() {
         use crate::session_watchers::{
@@ -1566,7 +1567,7 @@ mod tests {
             matches!(
                 &entries[3],
                 SessionEntryType::ToolResult { tool_id, is_error, .. }
-                    if tool_id.strip_prefix("bash:") == Some(bash_call_id.as_str()) && !*is_error
+                    if tool_id == bash_call_id && !*is_error
             ),
             "{failure_hint}"
         );
@@ -1582,7 +1583,7 @@ mod tests {
             matches!(
                 &entries[5],
                 SessionEntryType::ToolResult { tool_id, .. }
-                    if tool_id.strip_prefix("read:") == Some(read_call_id.as_str())
+                    if tool_id == read_call_id
             ),
             "{failure_hint}"
         );

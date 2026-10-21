@@ -474,16 +474,19 @@ still the best way to find their bugs, so:
        index builder (`build_session_blind_index`, under a throw-away key);
        text that yields no index entries is a failure.
   - **Records.** Each native record is `converted`, `unknown` (only
-    `Unknown` events), `no-event`, `orphan-tool-result` (a tool result that
-    completed no call), `rejected` (valid JSON the converter refused),
-    `malformed`, `not-an-object`, `unterminated` (the last line, without a
-    newline), or `unread` (in a session the read refused). `rejected`,
-    `malformed`, `not-an-object` and `unterminated` are record-level parse
-    failures; `unknown`, `no-event`
-    and `orphan-tool-result` are the event-count mismatches, the records the
-    AHR does not account for. Records are matched to events by their line,
-    which every line-oriented converter keeps as the event's `raw_json`; a
-    SQLite store's session counts each parsed entry as a record.
+    `Unknown` events), `no-event`, `orphan-tool-result` (a tool result whose
+    call no record of the session converted to), `rejected` (valid JSON the
+    converter refused), `malformed`, `not-an-object`, `unterminated` (the
+    last line, without a newline), or `unread` (in a session the read
+    refused). `rejected`, `malformed`, `not-an-object` and `unterminated` are
+    record-level parse failures; `unknown` and `no-event` are the event-count
+    mismatches, the records the AHR does not account for. An
+    `orphan-tool-result` reaches the AHR as a tool result without its call
+    (Native-Session-Migration.md R2) and is counted apart, because its call
+    must be found in another file. Records are matched to events by their
+    line, which every line-oriented converter keeps as the event's
+    `raw_json`; a SQLite store's session counts each parsed entry as a
+    record.
   - **Report.** Per agent and agent version: sessions (empty ones apart),
     files, bytes, records and the counts above; then each failure or
     unaccounted class with its structural signature. A record's signature is
@@ -497,8 +500,14 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     record's signature also says `parentUuid-chain=broken` when its
     `parentUuid` chain reaches a record the file does not hold, and
     `position=after-last-read` when it lies after the last record the
-    converter read. A `no-event` record that the converter skips by design
-    says `reason=<name>`, the converter's fixed name for the decision
+    converter read. An orphan tool result says `call=already-paired` when a
+    call with its ID converted and took another result (a duplicate
+    result), `call=absent` when no record that produced a call holds its
+    call ID (the call is in another file), and `call=unread-block` when one
+    does (the reader skipped the block that carries it), plus
+    `parentUuid-chain=broken` as above. A `no-event` record that the
+    converter skips by design says `reason=<name>`, the converter's fixed
+    name for the decision
     (Codex: `CodexNoEventReason`, documented in the Codex research doc
     under "Records that convert to no event"). A Codex prompt's UI copy
     (`reason=user-message-event`) also says `paired=yes` when a converted
