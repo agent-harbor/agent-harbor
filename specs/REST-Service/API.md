@@ -5093,6 +5093,8 @@ not a marketplace-specific RPC.
   | `POST /login-mailboxes/{account}/pending-logins`              | `{profile, ttlSeconds?}` | `201 {nonce, profile, senderDomains, expiresAt}`                                   | `400 unknown-sender-profile`, `invalid-ttl` (60-900, default 300), `invalid-request`; `404`                                  |
   | `POST /login-mailboxes/{account}/pending-logins/{nonce}/take` | —                        | `200 {nonce, senderDomain, link?, code?, consumedAt}`; `204` while nothing is held | `410 pending-login-gone`; `503 login-mail-key-mismatch`; `404`                                                               |
   | `DELETE /login-mailboxes/{account}/pending-logins/{nonce}`    | —                        | `204`                                                                              | `410 pending-login-gone`; `404`                                                                                              |
+  | `GET /login-mailboxes/{account}/arrivals?since=`              | —                        | `200 [{arrivedAt, senderDomain, authenticated, outcome}]` (metadata only)          | `400 invalid-request` (`since` not RFC 3339); `404`                                                                          |
+  | `POST /login-mailboxes/{account}/activate`                    | the verification record  | `200` (the mailbox, `channelState: active`)                                        | `400 verification-incomplete`, `confirmation-domain-refused`; `409 verification-failed`, `login-mailbox-active`; `404`       |
 
   The address appears only in the setup and rotate answers (the server keeps only its token's
   SHA-256); the link or code only in the take answer, which consumes the login. Setup is capped
@@ -5101,7 +5103,15 @@ not a marketplace-specific RPC.
   `yahoo-forwarding-confirmation` (M23 part B), `proton-forwarding-confirmation` (M23 part C), or a
   deployment-defined `[[inbound-email.login-sender-profiles]]` entry — never raw sender domains;
   opening one supersedes the mailbox's previous login. Rotate and revoke close the open login and
-  delete its held mail in the same transaction. Contract:
+  delete its held mail in the same transaction. M23 Tier 2 part T2A adds the channel state: setup
+  takes an optional `channelState` (`active`, the default, or `pending-verification`); the views
+  carry `channelState` and `activatedAt`; on a `pending-verification` mailbox a `purpose: login`
+  open with a login sender profile is `409 channel-not-active`, while an open with `purpose: probe`
+  (the take wipes the link or code) or a forwarding-confirmation profile — including
+  `custom-forwarding-confirmation` with its `confirmationSenderDomain` — is allowed; `arrivals`
+  reads the mailbox's metadata-only arrival record (24-hour retention) and `activate` moves it to
+  `active` after the scope and delivery gate, checking the record against the probe the server saw
+  taken and the arrival record. Contract:
   [Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point);
   the OpenAPI document lists the routes under the `login-mailboxes` tag.
 

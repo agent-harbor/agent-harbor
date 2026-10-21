@@ -25,7 +25,16 @@
  *   calls `context.cookies()` / `storageState()`, evaluates `document.cookie`,
  *   takes screenshots, dumps HTML or captures network traffic. The action set
  *   is closed: `goto`, `fill`, `check`, `select`, `click`, `waitFor`, `query`,
- *   `snapshot`, `bringToFront`, `verifyVisible`.
+ *   `snapshot`, `bringToFront`, `verifyVisible`, and for the Tier-2 setup
+ *   agent (Email-Login-Link-Forwarding.md § 5, "Tools") `outline` (CDP
+ *   `Accessibility.getFullAXTree`, element references), `readText`, `refAct`
+ *   (click, Enter, check, uncheck, select or fill on a reference) and
+ *   `findText` (the gate's harness-only text search). The page functions they
+ *   run are fixed constants of this module, never caller-supplied script, and
+ *   they run in an isolated world of the page (CDP `Page.createIsolatedWorld`)
+ *   on the referenced node itself: nothing page script can see or move
+ *   addresses the node, and a click or Enter is refused when its trusted
+ *   event does not land on it.
  * - **Scoped reads.** `snapshot` returns the URL and the headings; `query`
  *   returns the role, accessible name, capped text and form state of the
  *   elements one locator matches, and only on a settings or dialog origin.
@@ -59,7 +68,7 @@
 import { randomUUID } from 'crypto';
 import { readdirSync, readFileSync, statSync } from 'fs';
 import { basename, isAbsolute } from 'path';
-import type { BrowserContext, Locator, Page } from 'playwright';
+import type { BrowserContext, CDPSession, Locator, Page } from 'playwright';
 import {
   launchRealChromiumContext,
   STEALTH_INIT_SCRIPT,
@@ -137,6 +146,10 @@ export const SETUP_ACTIONS = [
   'bringToFront',
   'verifyVisible',
   'placeWindow',
+  'outline',
+  'readText',
+  'refAct',
+  'findText',
 ] as const;
 export type SetupAction = (typeof SETUP_ACTIONS)[number];
 
@@ -159,7 +172,61 @@ const ACT_KEYS = new Set([
   'key',
   'bounds',
   'timeoutMs',
+  'ref',
+  'refAction',
+  'needle',
 ]);
+
+/**
+ * Tier 2 (Email-Login-Link-Forwarding.md § 5, "Tools"): the bounds of an
+ * accessibility outline, mirroring `crates/ah-credentials/src/forwarding_setup/outline.rs`.
+ */
+export const MAX_OUTLINE_ELEMENTS = 400;
+export const MAX_OUTLINE_BYTES = 48 * 1024;
+export const MAX_OUTLINE_NAME_CHARS = 120;
+export const MAX_OUTLINE_OPTIONS = 50;
+export const MAX_READ_TEXT_BYTES = 2048;
+export const MAX_FOUND_TEXTS = 50;
+const MAX_NEEDLE_CHARS = 256;
+/** The roles an outline lists (landmarks, record containers, headings, controls). */
+export const OUTLINE_ROLES = [
+  'button',
+  'link',
+  'textbox',
+  'searchbox',
+  'checkbox',
+  'radio',
+  'combobox',
+  'listbox',
+  'switch',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'tab',
+  'spinbutton',
+  'slider',
+  'heading',
+  'main',
+  'navigation',
+  'region',
+  'form',
+  'banner',
+  'contentinfo',
+  'complementary',
+  'search',
+  'dialog',
+  'alertdialog',
+  'row',
+  'listitem',
+  'group',
+] as const;
+/** Roles whose DOM node the outline reads form details of. */
+const FORM_DETAIL_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'listbox', 'spinbutton']);
+/** Record containers, named by their text when they have no accessible name. */
+const RECORD_ROLES = new Set(['row', 'listitem', 'group']);
+/** The actions `refAct` performs on a referenced element. */
+export const SETUP_REF_ACTIONS = ['click', 'press', 'check', 'uncheck', 'select', 'fill'] as const;
+export type SetupRefAction = (typeof SETUP_REF_ACTIONS)[number];
 /**
  * The keys `press` sends. Enter alone: Outlook on the web's rule pickers add
  * a typed value with it, and nothing else the playbooks do needs a key.
@@ -178,7 +245,8 @@ export type SetupBrowserErrorKind =
   | 'navigation'
   | 'window-closed'
   | 'too-many'
-  | 'window-not-visible';
+  | 'window-not-visible'
+  | 'stale-reference';
 
 /** A failed setup call. Its message is fixed text: never a parameter value. */
 export class SetupBrowserFailure extends Error {
@@ -277,6 +345,12 @@ export interface SetupActRequest {
   key?: SetupPressKey;
   bounds?: WindowRect;
   timeoutMs: number;
+  /** Tier 2: the element reference (`e<N>`) of the latest outline. */
+  ref?: string;
+  /** Tier 2: what `refAct` does. */
+  refAction?: SetupRefAction;
+  /** Tier 2: the text `findText` searches for (never logged). */
+  needle?: string;
 }
 
 function invalid(message: string): SetupBrowserFailure {
@@ -469,6 +543,47 @@ export function validateSetupAct(params: unknown): SetupActRequest {
   }
   if (['fill', 'check', 'select', 'click', 'press', 'waitFor', 'query'].includes(action)) {
     request.locator = parseWireLocator(obj.locator);
+  } else if (obj.locator !== undefined) {
+    throw invalid('only locator actions take a locator');
+  }
+  if (action === 'readText' || action === 'refAct') {
+    if (typeof obj.ref !== 'string' || !/^e[0-9]{1,4}$/.test(obj.ref)) {
+      throw invalid(`${action} needs an element reference of the latest outline`);
+    }
+    request.ref = obj.ref;
+  } else if (obj.ref !== undefined) {
+    throw invalid('only readText and refAct take a ref');
+  }
+  if (action === 'refAct') {
+    if (
+      typeof obj.refAction !== 'string' ||
+      !(SETUP_REF_ACTIONS as readonly string[]).includes(obj.refAction)
+    ) {
+      throw invalid('refAct performs click, press, check, uncheck, select or fill only');
+    }
+    request.refAction = obj.refAction as SetupRefAction;
+    if (request.refAction === 'fill' || request.refAction === 'select') {
+      if (typeof obj.value !== 'string' || obj.value.length > MAX_VALUE_CHARS) {
+        throw invalid(`refAct ${request.refAction} needs a short value`);
+      }
+      request.value = obj.value;
+    } else if (obj.value !== undefined) {
+      throw invalid(`refAct ${request.refAction} takes no value`);
+    }
+  } else if (obj.refAction !== undefined) {
+    throw invalid('only refAct takes a refAction');
+  }
+  if (action === 'findText') {
+    if (
+      typeof obj.needle !== 'string' ||
+      obj.needle.trim() === '' ||
+      obj.needle.length > MAX_NEEDLE_CHARS
+    ) {
+      throw invalid('findText needs a short non-empty needle');
+    }
+    request.needle = obj.needle;
+  } else if (obj.needle !== undefined) {
+    throw invalid('only findText takes a needle');
   }
   if (action === 'fill' || action === 'select') {
     if (typeof obj.value !== 'string' || obj.value.length > MAX_VALUE_CHARS) {
@@ -722,6 +837,342 @@ const ELEMENT_INFO_SCRIPT = (
   });
 };
 
+/** One element of a Tier-2 outline (`OutlineElement` in Rust). */
+export interface SetupOutlineElement {
+  reference: string;
+  role: string;
+  name: string;
+  value?: string;
+  checked?: boolean;
+  selected?: boolean;
+  expanded?: boolean;
+  disabled: boolean;
+  options: SetupElementOption[];
+  inputType?: string;
+  autocomplete?: string;
+}
+
+/** A Tier-2 outline (`Outline` in Rust). */
+export interface SetupOutline {
+  url: string;
+  headings: string[];
+  elements: SetupOutlineElement[];
+  truncated: boolean;
+}
+
+/** The part of a CDP `Accessibility.AXNode` the outline reads. */
+interface AxNode {
+  ignored?: boolean;
+  role?: { value?: unknown };
+  name?: { value?: unknown };
+  properties?: Array<{ name: string; value?: { value?: unknown } }>;
+  backendDOMNodeId?: number;
+}
+
+/** What {@link CONTROL_DETAILS_FUNCTION} returns. */
+interface ControlDetails {
+  inputType: string | null;
+  autocomplete: string | null;
+  value: string | null;
+  options: SetupElementOption[];
+}
+
+/** An AX boolean property (`checked` may be `mixed`, which is neither). */
+function axBool(node: AxNode, name: string): boolean | undefined {
+  const value = node.properties?.find(property => property.name === name)?.value?.value;
+  if (value === true || value === 'true') return true;
+  if (value === false || value === 'false') return false;
+  return undefined;
+}
+
+function normalizeText(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+/** `value` cut to at most `maxBytes` UTF-8 bytes, and whether it was cut. */
+function capBytes(value: string, maxBytes: number): { text: string; truncated: boolean } {
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) {
+    return { text: value, truncated: false };
+  }
+  let text = value.slice(0, maxBytes);
+  while (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    text = text.slice(0, -1);
+  }
+  return { text, truncated: true };
+}
+
+/**
+ * Fixed functions the host calls on a referenced DOM node with CDP
+ * `Runtime.callFunctionOn` (https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-callFunctionOn).
+ * They are constants of this module: the setup window never runs
+ * caller-supplied script. A password's value is never read.
+ */
+const CONTROL_DETAILS_FUNCTION = `function (maxOptions) {
+  const tag = (this.tagName || '').toLowerCase();
+  const type = tag === 'input' ? String(this.getAttribute('type') || 'text').toLowerCase() : null;
+  const autocompleteRaw = this.getAttribute ? this.getAttribute('autocomplete') : null;
+  let value = null;
+  const valueless = ['password', 'checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'hidden'];
+  if (tag === 'input' && !valueless.includes(type)) value = String(this.value ?? '');
+  if (tag === 'textarea') value = String(this.value ?? '');
+  let options = [];
+  if (tag === 'select') {
+    options = Array.from(this.options).slice(0, maxOptions).map(o => ({
+      value: o.value,
+      label: String(o.label || o.text || '').replace(/\\s+/g, ' ').trim(),
+      selected: o.selected,
+    }));
+    const chosen = Array.from(this.options).find(o => o.selected);
+    value = chosen ? chosen.value : null;
+  }
+  return {
+    inputType: type,
+    autocomplete: autocompleteRaw ? autocompleteRaw.trim().toLowerCase() : null,
+    value,
+    options,
+  };
+}`;
+
+/** The rendered text of a node (`innerText`, else `textContent`). */
+const READ_TEXT_FUNCTION = `function () {
+  const rendered = this.innerText;
+  return typeof rendered === 'string' ? rendered : String(this.textContent || '');
+}`;
+
+/**
+ * What {@link REF_ACT_FUNCTION} answers: the action is done, or the host must
+ * send one trusted click at `click` (or press Enter) while the interceptor
+ * installed under the call's token watches where it lands, or it failed.
+ * `notReady` failures (hidden, covered, disabled, detached) are retried until
+ * the action's timeout.
+ */
+interface RefActPrepared {
+  done?: boolean;
+  click?: { x: number; y: number };
+  key?: boolean;
+  error?: 'stale-reference' | 'wrong-element';
+  notReady?: boolean;
+  message?: string;
+}
+
+/**
+ * Tier 2 `refAct` (Email-Login-Link-Forwarding.md § 5, "Tools"), run with CDP
+ * `Runtime.callFunctionOn` on the referenced node itself, resolved in an
+ * isolated world the host created for the call (CDP `Page.createIsolatedWorld`,
+ * https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld).
+ * Nothing addresses the node through page-visible state: an earlier design
+ * marked it with an attribute for a Playwright locator, and a page script
+ * watching mutations could move that mark onto another element between the
+ * mark and the click, so an action the operator approved for one control would
+ * have landed on another. The isolated world's built-ins are not the page's,
+ * so page script cannot redefine what this function calls either.
+ *
+ * - `fill` and `select` set the value through the native setter and dispatch
+ *   `input` and `change` (bubbling), as a typing user's browser does; they
+ *   cannot land elsewhere.
+ * - `check` / `uncheck` are done when the control is already in that state,
+ *   else they continue as a click (then the host re-reads the state).
+ * - `click` scrolls the node into view, requires it to be the topmost element
+ *   at its centre (or a label of it), and installs capture-phase listeners on
+ *   `window` under `token`: a trusted `pointerdown` / `mousedown` whose path
+ *   does not contain the node (or a label of it) is cancelled with the rest of
+ *   that click, and recorded, so a click redirected by a page change between
+ *   the check and the event is refused (the same hit-target rule Playwright
+ *   applies to its own clicks).
+ * - `press` focuses the node and installs the same guard for the trusted
+ *   Enter key events.
+ */
+const REF_ACT_FUNCTION = `function (action, value, token) {
+  const el = this;
+  if (!el || !el.isConnected) {
+    return { error: 'stale-reference', message: 'the referenced element is gone' };
+  }
+  const tag = (el.tagName || '').toLowerCase();
+  const type = tag === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
+  const disabled =
+    el.disabled === true || (el.getAttribute && el.getAttribute('aria-disabled') === 'true');
+  const labels = el.labels ? Array.from(el.labels) : [];
+  const owns = node => node === el || labels.includes(node);
+  const notReady = message => ({ notReady: true, message });
+  const wrong = message => ({ error: 'wrong-element', message });
+  const fire = () => {
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  if (action === 'fill') {
+    const valueless = ['password', 'checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'hidden', 'file'];
+    const textual = (tag === 'input' && !valueless.includes(type)) || tag === 'textarea';
+    if (!textual) return wrong('the element does not take text');
+    if (disabled || el.readOnly) return notReady('the element is disabled or read-only');
+    const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    el.focus({ preventScroll: true });
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+    fire();
+    return { done: true };
+  }
+  if (action === 'select') {
+    if (tag !== 'select') return wrong('the option could not be selected');
+    if (disabled) return notReady('the element is disabled');
+    const option = Array.from(el.options).find(o => o.value === value && !o.disabled);
+    if (!option) return wrong('the option could not be selected');
+    option.selected = true;
+    fire();
+    return { done: true };
+  }
+  if (action === 'check' || action === 'uncheck') {
+    const want = action === 'check';
+    let state;
+    if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+      state = el.checked;
+      if (type === 'radio' && !want) return wrong('the element cannot be unchecked');
+    } else if (['checkbox', 'switch', 'radio', 'menuitemcheckbox', 'menuitemradio'].includes(el.getAttribute('role'))) {
+      state = el.getAttribute('aria-checked') === 'true';
+    } else {
+      return wrong('the element cannot be checked');
+    }
+    if (state === want) return { done: true };
+  } else if (action !== 'click' && action !== 'press') {
+    return wrong('unknown action');
+  }
+  if (disabled) return notReady('the element is disabled');
+  let point = null;
+  if (action === 'press') {
+    el.focus();
+    const root = el.getRootNode();
+    if (root.activeElement !== el) return notReady('the element cannot take the focus');
+  } else {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    const visible = node => {
+      const r = node.getBoundingClientRect();
+      return r.width >= 1 && r.height >= 1 && (!node.checkVisibility || node.checkVisibility());
+    };
+    const box = [el, ...labels].find(visible);
+    if (!box) return notReady('the element is not visible');
+    const r = box.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    let lands = false;
+    for (let node = hit; node; node = node.parentNode || node.host) {
+      if (owns(node)) { lands = true; break; }
+    }
+    if (!lands) return notReady('another element covers the element');
+    point = { x, y };
+  }
+  const types = action === 'press'
+    ? ['keydown', 'keypress', 'keyup']
+    : ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+  const first = action === 'press' ? 'keydown' : null;
+  const state = { hit: false, blocked: false };
+  const guard = event => {
+    if (!event.isTrusted) return;
+    const starts = first ? event.type === first : event.type === 'pointerdown' || event.type === 'mousedown';
+    if (starts && !state.blocked) {
+      if (event.composedPath().some(owns)) {
+        state.hit = true;
+        return;
+      }
+      state.blocked = true;
+    }
+    if (state.blocked) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  };
+  for (const t of types) window.addEventListener(t, guard, true);
+  globalThis[token] = {
+    state,
+    remove: () => { for (const t of types) window.removeEventListener(t, guard, true); },
+  };
+  return action === 'press' ? { key: true } : { click: point };
+}`;
+
+/** The checked state of a checkable node (after a `check` / `uncheck` click). */
+const CHECKED_STATE_FUNCTION = `function () {
+  const tag = (this.tagName || '').toLowerCase();
+  if (tag === 'input') return this.checked === true;
+  return this.getAttribute('aria-checked') === 'true';
+}`;
+
+/** How often `refAct` re-tries an element that is not ready yet. */
+const REF_ACT_RETRY_MS = 100;
+
+/** The fixed failure message of a `refAct` (never a parameter value). */
+function refActFailure(action: SetupRefAction): string {
+  switch (action) {
+    case 'click':
+      return 'the element could not be clicked';
+    case 'press':
+      return 'Enter could not be pressed there';
+    case 'check':
+      return 'the element cannot be checked';
+    case 'uncheck':
+      return 'the element cannot be unchecked';
+    case 'select':
+      return 'the option could not be selected';
+    case 'fill':
+      return 'the element does not take text';
+  }
+}
+
+/**
+ * Tier 2, harness only (never sent to the model): the record containers
+ * whose page text — not form-control values or options — contains the needle
+ * (`SetupBrowser::find_text` in Rust). A fixed, self-contained function.
+ */
+const FIND_TEXT_SCRIPT = (args: {
+  needle: string;
+  maxBytes: number;
+  maxHits: number;
+}): Array<{ role: string; text: string; truncated: boolean }> => {
+  const needle = args.needle.toLowerCase();
+  const encoder = new TextEncoder();
+  const cap = (value: string): { text: string; truncated: boolean } => {
+    if (encoder.encode(value).length <= args.maxBytes) return { text: value, truncated: false };
+    let text = value.slice(0, args.maxBytes);
+    while (encoder.encode(text).length > args.maxBytes) text = text.slice(0, -1);
+    return { text, truncated: true };
+  };
+  const containerSelector =
+    'tr, li, fieldset, article, dialog, [role="row"], [role="listitem"], [role="group"], ' +
+    '[role="article"], [role="dialog"], [role="region"], section[aria-label], section[aria-labelledby]';
+  const roleOf = (el: Element): string => {
+    const explicit = el.getAttribute('role');
+    if (explicit) return explicit;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'tr') return 'row';
+    if (tag === 'li') return 'listitem';
+    if (tag === 'fieldset') return 'group';
+    if (tag === 'section') return 'region';
+    return tag === 'dialog' ? 'dialog' : '';
+  };
+  const out: Array<{ role: string; text: string; truncated: boolean }> = [];
+  const seen = new Set<Element>();
+  const root = document.body ?? document.documentElement;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const parent = node.parentElement;
+    if (!parent || parent.closest('select, option, textarea, script, style, noscript, template')) {
+      continue;
+    }
+    if (parent.closest('[hidden], [aria-hidden="true"]')) continue;
+    if (!(node.textContent ?? '').toLowerCase().includes(needle)) continue;
+    const container = parent.closest(containerSelector) ?? parent;
+    if (seen.has(container)) continue;
+    seen.add(container);
+    const rendered = (container as HTMLElement).innerText;
+    const raw = typeof rendered === 'string' ? rendered : (container.textContent ?? '');
+    out.push({ role: roleOf(container), ...cap(raw.replace(/\s+/g, ' ').trim()) });
+    if (out.length >= args.maxHits) break;
+  }
+  return out;
+};
+
 /** One live setup window. */
 interface SetupSession {
   id: string;
@@ -738,6 +1189,15 @@ interface SetupSession {
   userDataDir: string;
   placement: 'global' | 'compositor';
   closed: boolean;
+  /**
+   * Tier 2: the DOM node (`backendDOMNodeId`) of each reference of the latest
+   * outline, the page it was read from and that page's URL then. A reference
+   * is honoured only on that page at that URL; a navigation or a click
+   * clears them.
+   */
+  refs: Map<string, number>;
+  refsPage: Page | null;
+  refsUrl: string;
 }
 
 /** What {@link SetupBrowserSessions} needs from the host. */
@@ -825,6 +1285,9 @@ export class SetupBrowserSessions {
         // (`realChromiumArgs`); the compositor then places the window.
         placement: process.platform === 'linux' && env.WAYLAND_DISPLAY ? 'compositor' : 'global',
         closed: false,
+        refs: new Map(),
+        refsPage: null,
+        refsUrl: '',
       };
       context.on('page', page => this.trackPopup(session, page));
       mainPage.on('close', () => this.markClosed(session, 'window-closed'));
@@ -1000,7 +1463,9 @@ export class SetupBrowserSessions {
         if (!origin || !session.settingsOrigins.has(origin)) {
           throw new SetupBrowserFailure('refused', 'goto loads the settings origins only');
         }
-        // A goto returns to the main tab: popups the run opened are closed.
+        // A goto returns to the main tab: popups the run opened are closed,
+        // and the Tier-2 references of the old page are void.
+        this.clearRefs(session);
         const popups = session.popups;
         session.popups = [];
         for (const popup of popups) {
@@ -1039,6 +1504,7 @@ export class SetupBrowserSessions {
         await locator.click({ timeout }).catch(() => {
           throw new SetupBrowserFailure('wrong-element', 'the element could not be clicked');
         });
+        this.clearRefs(session);
         await this.settle(session, timeout);
         return this.snapshot(session);
       }
@@ -1049,6 +1515,7 @@ export class SetupBrowserSessions {
         await locator.press(request.key!, { timeout }).catch(() => {
           throw new SetupBrowserFailure('wrong-element', 'the key could not be pressed there');
         });
+        this.clearRefs(session);
         await this.settle(session, timeout);
         return this.snapshot(session);
       }
@@ -1083,6 +1550,14 @@ export class SetupBrowserSessions {
         // read part of a list as the whole of it.
         return { elements, truncated: count > MAX_QUERY_ELEMENTS };
       }
+      case 'outline':
+        return this.outline(session);
+      case 'readText':
+        return this.readText(session, request.ref!);
+      case 'refAct':
+        return this.refAct(session, request, timeout);
+      case 'findText':
+        return this.findText(session, request.needle!);
       case 'snapshot':
         return this.snapshot(session);
       case 'bringToFront':
@@ -1113,6 +1588,332 @@ export class SetupBrowserSessions {
         return {};
       }
     }
+  }
+
+  /** Forget the Tier-2 references (a navigation or a click happened). */
+  private clearRefs(session: SetupSession): void {
+    session.refs = new Map();
+    session.refsPage = null;
+    session.refsUrl = '';
+  }
+
+  /**
+   * Tier 2: an isolated world on `page`'s main frame (CDP
+   * `Page.createIsolatedWorld`), in which the host's fixed functions run on
+   * referenced nodes. Its built-ins and globals are not the page's, so page
+   * script can neither redefine what they call nor see what they keep. A page
+   * whose frame cannot be read fails the action: the host never falls back to
+   * the page's own world.
+   */
+  private async isolatedWorld(cdp: CDPSession): Promise<number> {
+    const tree = (await cdp.send('Page.getFrameTree').catch(() => null)) as {
+      frameTree?: { frame?: { id?: string } };
+    } | null;
+    const frameId = tree?.frameTree?.frame?.id;
+    const world = frameId
+      ? ((await cdp
+          .send('Page.createIsolatedWorld', {
+            frameId,
+            worldName: `ah-setup-${randomUUID()}`,
+            grantUniveralAccess: false,
+          })
+          .catch(() => null)) as { executionContextId?: number } | null)
+      : null;
+    if (typeof world?.executionContextId !== 'number') {
+      throw new SetupBrowserFailure('navigation', 'the page cannot be read');
+    }
+    return world.executionContextId;
+  }
+
+  /**
+   * Tier 2: the accessibility outline of the active page from CDP
+   * `Accessibility.getFullAXTree`
+   * (https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/#method-getFullAXTree),
+   * filtered to {@link OUTLINE_ROLES}, with fresh references. A form control's
+   * input type, autocomplete, value (never a password's) and options are read
+   * from its DOM node with a fixed function ({@link CONTROL_DETAILS_FUNCTION})
+   * in an isolated world.
+   */
+  private async outline(session: SetupSession): Promise<SetupOutline> {
+    const page = this.actionPage(session);
+    const cdp = await session.context.newCDPSession(page);
+    try {
+      const world = await this.isolatedWorld(cdp);
+      const { nodes } = (await cdp.send('Accessibility.getFullAXTree')) as { nodes: AxNode[] };
+      const refs = new Map<string, number>();
+      const elements: SetupOutlineElement[] = [];
+      const headings: string[] = [];
+      let bytes = 0;
+      let truncated = false;
+      for (const node of nodes) {
+        if (node.ignored) continue;
+        const role = typeof node.role?.value === 'string' ? node.role.value : '';
+        const name = normalizeText(String(node.name?.value ?? ''));
+        if (role === 'heading' && name !== '' && headings.length < 32) {
+          headings.push(name.slice(0, 256));
+        }
+        if (!(OUTLINE_ROLES as readonly string[]).includes(role)) continue;
+        if (typeof node.backendDOMNodeId !== 'number') continue;
+        if (elements.length >= MAX_OUTLINE_ELEMENTS) {
+          truncated = true;
+          break;
+        }
+        const reference = `e${elements.length + 1}`;
+        const element: SetupOutlineElement = {
+          reference,
+          role,
+          name: Array.from(name).slice(0, MAX_OUTLINE_NAME_CHARS).join(''),
+          checked: axBool(node, 'checked'),
+          selected: axBool(node, 'selected'),
+          expanded: axBool(node, 'expanded'),
+          disabled: axBool(node, 'disabled') === true,
+          options: [],
+        };
+        // A record container without an accessible name (Chromium names a
+        // row from its content only sometimes) is named by its text, so the
+        // agent can tell the records apart.
+        if (element.name === '' && RECORD_ROLES.has(role)) {
+          const text = await this.callOnNode<string>(
+            cdp,
+            world,
+            node.backendDOMNodeId,
+            READ_TEXT_FUNCTION,
+            [],
+          );
+          element.name = Array.from(normalizeText(text ?? ''))
+            .slice(0, MAX_OUTLINE_NAME_CHARS)
+            .join('');
+        }
+        if (FORM_DETAIL_ROLES.has(role)) {
+          const details = await this.callOnNode<ControlDetails>(
+            cdp,
+            world,
+            node.backendDOMNodeId,
+            CONTROL_DETAILS_FUNCTION,
+            [MAX_OUTLINE_OPTIONS],
+          );
+          if (details) {
+            element.inputType = details.inputType ?? undefined;
+            element.autocomplete = details.autocomplete ?? undefined;
+            element.value = details.value ?? undefined;
+            element.options = details.options;
+          }
+        }
+        const size = Buffer.byteLength(JSON.stringify(element), 'utf8');
+        if (bytes + size > MAX_OUTLINE_BYTES) {
+          truncated = true;
+          break;
+        }
+        bytes += size;
+        elements.push(element);
+        refs.set(reference, node.backendDOMNodeId);
+      }
+      session.refs = refs;
+      session.refsPage = page;
+      session.refsUrl = page.url();
+      return { url: page.url(), headings, elements, truncated };
+    } finally {
+      await cdp.detach().catch(() => undefined);
+    }
+  }
+
+  /** The DOM node of `ref`, which must be the latest outline's, on its page. */
+  private refNode(session: SetupSession, ref: string): { page: Page; backendNodeId: number } {
+    const page = this.actionPage(session);
+    const backendNodeId = session.refs.get(ref);
+    if (
+      backendNodeId === undefined ||
+      session.refsPage !== page ||
+      session.refsUrl !== page.url()
+    ) {
+      throw new SetupBrowserFailure(
+        'stale-reference',
+        'the reference is not in the latest outline',
+      );
+    }
+    return { page, backendNodeId };
+  }
+
+  /**
+   * Call the fixed `fn` on the DOM node `backendNodeId`, resolved in the
+   * isolated world `world` (CDP `DOM.resolveNode` and
+   * `Runtime.callFunctionOn`); `null` when the node is gone.
+   */
+  private async callOnNode<T>(
+    cdp: CDPSession,
+    world: number,
+    backendNodeId: number,
+    fn: string,
+    args: unknown[],
+  ): Promise<T | null> {
+    let objectId: string | undefined;
+    try {
+      const resolved = (await cdp.send('DOM.resolveNode', {
+        backendNodeId,
+        executionContextId: world,
+      })) as {
+        object?: { objectId?: string };
+      };
+      objectId = resolved.object?.objectId;
+      if (!objectId) return null;
+      const result = (await cdp.send('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: fn,
+        arguments: args.map(value => ({ value })),
+        returnByValue: true,
+      })) as { result?: { value?: T }; exceptionDetails?: unknown };
+      if (result.exceptionDetails) return null;
+      return (result.result?.value ?? null) as T | null;
+    } catch {
+      return null;
+    } finally {
+      if (objectId) {
+        await cdp.send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+      }
+    }
+  }
+
+  /** Tier 2: the capped text of the element `ref` names. */
+  private async readText(
+    session: SetupSession,
+    ref: string,
+  ): Promise<{ text: string; truncated: boolean }> {
+    const { page, backendNodeId } = this.refNode(session, ref);
+    const cdp = await session.context.newCDPSession(page);
+    try {
+      const world = await this.isolatedWorld(cdp);
+      const raw = await this.callOnNode<string>(cdp, world, backendNodeId, READ_TEXT_FUNCTION, []);
+      if (raw === null) {
+        throw new SetupBrowserFailure('stale-reference', 'the referenced element is gone');
+      }
+      return capBytes(normalizeText(raw), MAX_READ_TEXT_BYTES);
+    } finally {
+      await cdp.detach().catch(() => undefined);
+    }
+  }
+
+  /**
+   * Tier 2, harness only: {@link FIND_TEXT_SCRIPT} in an isolated world of the
+   * active page (CDP `Runtime.evaluate` with its `contextId`), so page script
+   * cannot hide a container from the gate's search by redefining the DOM
+   * built-ins it uses.
+   */
+  private async findText(
+    session: SetupSession,
+    needle: string,
+  ): Promise<{ found: Array<{ role: string; text: string; truncated: boolean }> }> {
+    const page = this.actionPage(session);
+    const cdp = await session.context.newCDPSession(page);
+    try {
+      const world = await this.isolatedWorld(cdp);
+      const args = { needle, maxBytes: MAX_READ_TEXT_BYTES, maxHits: MAX_FOUND_TEXTS };
+      const result = (await cdp
+        .send('Runtime.evaluate', {
+          expression: `(${String(FIND_TEXT_SCRIPT)})(${JSON.stringify(args)})`,
+          contextId: world,
+          returnByValue: true,
+        })
+        .catch(() => null)) as {
+        result?: { value?: unknown };
+        exceptionDetails?: unknown;
+      } | null;
+      const found = result && !result.exceptionDetails ? result.result?.value : undefined;
+      if (!Array.isArray(found)) {
+        throw new SetupBrowserFailure('navigation', 'the page cannot be read');
+      }
+      return { found: found as Array<{ role: string; text: string; truncated: boolean }> };
+    } finally {
+      await cdp.detach().catch(() => undefined);
+    }
+  }
+
+  /**
+   * Tier 2: act on the element `ref` names, on that node itself
+   * ({@link REF_ACT_FUNCTION}): `fill`, `select` and an already-satisfied
+   * `check` complete in the isolated world; a click (also of `check` /
+   * `uncheck`) or Enter is one trusted input event the host sends while the
+   * isolated world's hit-target guard watches where it lands. A not-ready
+   * element (hidden, covered, disabled) is re-tried until `timeout`, as
+   * Playwright's actionability checks wait.
+   */
+  private async refAct(
+    session: SetupSession,
+    request: SetupActRequest,
+    timeout: number,
+  ): Promise<SetupPageSnapshot> {
+    const ref = request.ref!;
+    const action = request.refAction!;
+    const { page, backendNodeId } = this.refNode(session, ref);
+    const urlBefore = page.url();
+    const cdp = await session.context.newCDPSession(page);
+    let navigated = false;
+    try {
+      const world = await this.isolatedWorld(cdp);
+      const token = `ahSetupGuard${randomUUID().replace(/-/g, '')}`;
+      const deadline = Date.now() + timeout;
+      let prepared: RefActPrepared | null;
+      for (;;) {
+        prepared = await this.callOnNode<RefActPrepared>(
+          cdp,
+          world,
+          backendNodeId,
+          REF_ACT_FUNCTION,
+          [action, request.value ?? null, token],
+        );
+        if (!prepared?.notReady || Date.now() >= deadline) break;
+        await sleep(REF_ACT_RETRY_MS);
+      }
+      if (prepared === null || prepared.error === 'stale-reference') {
+        throw new SetupBrowserFailure('stale-reference', 'the referenced element is gone');
+      }
+      if (prepared.error || prepared.notReady) {
+        throw new SetupBrowserFailure('wrong-element', refActFailure(action));
+      }
+      if (!prepared.done) {
+        if (prepared.click) {
+          await page.mouse.click(prepared.click.x, prepared.click.y);
+        } else if (prepared.key) {
+          await page.keyboard.press('Enter');
+        }
+        const guard = (await cdp
+          .send('Runtime.evaluate', {
+            expression: `(function (t) { const g = globalThis[t]; if (!g) return null; delete globalThis[t]; g.remove(); return g.state; })(${JSON.stringify(token)})`,
+            contextId: world,
+            returnByValue: true,
+          })
+          .catch(() => null)) as {
+          result?: { value?: { hit?: boolean; blocked?: boolean } | null };
+          exceptionDetails?: unknown;
+        } | null;
+        const state = guard && !guard.exceptionDetails ? guard.result?.value : undefined;
+        // The isolated world goes with a navigation the event started; the
+        // guard cancelled any event that missed the node, so a navigation
+        // means the event landed.
+        navigated = state === undefined || state === null || page.url() !== urlBefore;
+        if (state?.blocked || (!state?.hit && !navigated)) {
+          throw new SetupBrowserFailure('wrong-element', refActFailure(action));
+        }
+        if ((action === 'check' || action === 'uncheck') && !navigated) {
+          const checked = await this.callOnNode<boolean>(
+            cdp,
+            world,
+            backendNodeId,
+            CHECKED_STATE_FUNCTION,
+            [],
+          );
+          if (checked !== (action === 'check')) {
+            throw new SetupBrowserFailure('wrong-element', refActFailure(action));
+          }
+        }
+      }
+    } finally {
+      await cdp.detach().catch(() => undefined);
+    }
+    if (action === 'click' || action === 'press' || navigated) {
+      this.clearRefs(session);
+      await this.settle(session, timeout);
+    }
+    return this.snapshot(session);
   }
 
   /** Every display's work area, as rectangles. */

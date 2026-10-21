@@ -59,6 +59,11 @@ pub const YAHOO_SENDER: &str = "yahoo.com";
 /// Proton's (provisional) forwarding-invitation sender domain (the
 /// `proton-forwarding-confirmation` profile, M23 part C).
 pub const PROTON_SENDER: &str = "proton.me";
+/// The sender domain of the custom web-mail's forwarding confirmation (the
+/// Tier-2 mock, M23 part T2A).
+pub const CUSTOM_CONFIRMATION_SENDER: &str = "custommail.example.test";
+/// A sender on no login profile (the Tier-2 negative check mail).
+pub const CHECK_SENDER: &str = "checks.example.net";
 /// The subject of the fixture login mail.
 pub const LOGIN_SUBJECT: &str = "Your fixture sign-in link";
 /// The deployment's login mail key, shared by the replicas.
@@ -229,6 +234,8 @@ impl Replica {
             GOOGLE_SENDER,
             YAHOO_SENDER,
             PROTON_SENDER,
+            CUSTOM_CONFIRMATION_SENDER,
+            CHECK_SENDER,
         ] {
             dns.publish(
                 &format!("{DKIM_SELECTOR}._domainkey.{sender}"),

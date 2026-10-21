@@ -1,0 +1,345 @@
+#+TITLE: Fleet Session Archive Milestones
+
+* Document
+:PROPERTIES:
+:next_steps: FSA0 (gpu-server-002) and FSA1 (nixos-ci-bare-002) start in parallel
+:last_updated: 2026-10-21
+:current_milestone: FSA0
+:executive_summary: Planned. Archive every fleet host's native agent sessions on the HMS OSS server with PR/commit provenance, after hardening the converters on the real stores in place; replaces the grep-based fleet-pr-sessions helper
+:END:
+
+Executor table (old-school tmux fleet campaign; one driver session per host,
+manager =fsa-mgr= = =m1-mini:claude:37dcc191=):
+
+| Host              | Queue                              | Notes                                                                                     |
+|-------------------+------------------------------------+-------------------------------------------------------------------------------------------|
+| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA7 FSA8 | platform-neutral Rust; the OSS hub it targets runs on high-mem-server (HMS)                |
+| nixos-ci-bare-002 | FSA1 FSA2                          | corpus audit and converter fixes against this host's and HMS's stores                      |
+| m4                | FSA2m                              | macOS-only stores: AntiGravity =.db= conversations, Cursor; launched when FSA1 is completed |
+| eli-pc            | FSA2w                              | Windows paths and stores; launched by hand (psmux) when FSA1 is completed                  |
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: Every native session on the fleet survives its host; the converters handle every real transcript on the fleet; "which session produced PR X, and why did it stop?" is one query against the HMS server
+:related_specs: [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]], [[file:../specs/Federated-Session-Search.md][Federated-Session-Search.md]], [[file:../specs/Native-Session-Migration.md][Native-Session-Migration.md]], [[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]]
+:END:
+
+The design is [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]].
+The operator workflow it serves is the dotfiles' =docs/unmerged-pr-triage.md=
+(=~/dotfiles= on every host). Its grep-based helper, =bin/fleet-pr-sessions=,
+is the baseline the archive must match (FSA8).
+
+Fleet facts measured on 2026-10-21 (per-host store sizes, formats,
+pollution) are in the spec's §1 and in the survey below. Re-measure, don't
+trust them blindly.
+
+| Store | Where it is large |
+|-+-|
+| Claude Code =~/.claude/projects= | gpu-server-002 5.6G, m4 4.0G, arch 2.0G, eli-pc 3.6G; ~20 GB fleet-wide incl. =subagents/= |
+| Codex =~/.codex/sessions= | home-pc 18G, high-mem-server 15G, eli-pc 13G, m3 7.7G; ~65 GB fleet-wide |
+| AntiGravity =~/.gemini/antigravity= | m1-mini 2.0G, m4 150M, m1 152M, eli-pc 600M |
+| OpenCode / Cursor / Grok | home-pc 4.5G opencode (520k files), m4 2.0G cursor, m3 461M grok |
+
+Rules for every milestone:
+
+- *Private data.* Real transcripts are read in place on the host that holds
+  them. Their content never goes into commits, fixtures, test logs, issue
+  files or milestone notes. Report only aggregates and structural
+  signatures (record type, field path, agent version), and turn every
+  failure into a synthetic fixture (Native-Session-Migration.md's fixture
+  policy). Before FSA7, nothing is copied between hosts.
+- *Running the audit on another host:* ship the binary with its closure
+  (=nix build= of the =ah= package, then =nix copy --to ssh-ng://<host>=),
+  or build it there; a dev-shell =cargo= binary references store paths the
+  other host may not have.
+- *Read-only on native stores.* Never modify, move or delete a file under
+  =~/.claude=, =~/.codex=, =~/.gemini=, =~/.local/share/opencode=, =~/.grok=
+  or =~/.cursor=.
+- *Approved in advance:* running the audit binary read-only over SSH on the
+  fleet's POSIX hosts (FSA1, FSA2), except home-pc and win-ci-bare-001; in
+  FSA7, bumping the dotfiles' =agent-harbor= flake input and running
+  =home-switch= on the fleet hosts.
+- *Needs the operator first:* restarting or upgrading the HMS hub (it runs
+  =~/.local/share/agent-harbor-oss-demo/start.sh= in the window
+  =high-mem-server:ai:ah-hub@pf-coord=, owned by another manager, and it
+  serves the fleet's credentials), and pushing home-pc's history. Print
+  =FSA7 NEEDS-OPERATOR: <what>= and wait.
+- *Progress markers:* print =FSA<ID> DONE=, =FSA<ID> BLOCKED: <reason>=, and
+  =<host> QUEUE DONE= when the host's queue is finished.
+
+* Milestones
+
+** FSA0: Spec reconciliation
+:PROPERTIES:
+:status: in_progress
+:depends_on:
+:complexity: small
+:END:
+
+*** Deliverables
+- [ ] Federated-Session-Search.md: Goal 6 amended as Fleet-Session-Archive.md
+  §3 says (the archive is an off-query-path source); §5 hit schema gains
+  =archived= and =artifacts=; cross-reference added.
+- [ ] Fleet-Session-Archive.md checked against the code for every crate,
+  type and command it names (the chat-history envelope and blind index,
+  =SessionFileAgent=, the executor enrollment credential, the server's REST
+  router), and corrected wherever the plan's assumptions are wrong.
+- [ ] Encrypted-Chat-History-Database.md and Native-Session-Migration.md
+  cross-reference the archive.
+
+*** Verification
+- test_name: just lint-specs
+  file: Justfile
+  description: The specs lint cleanly with the amended and new files
+  status: pending
+
+** FSA1: Corpus audit command and first audit
+:PROPERTIES:
+:status: in_progress
+:depends_on:
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] =ah session-file audit [--agents …] [--json] [--root <dir>]=, as
+  Fleet-Session-Archive.md §7 specifies. It parses, converts to AHR and
+  extracts artifacts for every native session it discovers (the discovery
+  of Federated-Session-Search.md §4). It reports per agent and agent
+  version: files, bytes, parse failures, panics (caught per file),
+  conversion failures, unknown record types and field paths, and event
+  count mismatches, plus the structural signature of each failure class.
+  It never prints content.
+- [ ] Test-pollution filter (Codex =originator: "mock-agent"=, test-dataset
+  and temporary-root cwds), reported as a separate count.
+- [ ] Synthetic-fixture tests for the audit itself, including a fixture
+  carrying a secret-looking string that must not appear in the report.
+- [ ] First audit run on nixos-ci-bare-002 and, over SSH with the built
+  binary, on high-mem-server, nixos-ci-bare-001/003/004, gpu-server-001/002
+  and arch (where its disk allows). The aggregate reports go in this
+  milestone's Implementation Details, one table per host.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-cli --test session_file_audit
+  file: Justfile
+  description: Audit over synthetic stores of every SessionFileAgent format: counts match the fixture, a planted malformed record is counted (not fatal), a planted panic trigger is caught per file, and the secret marker never appears in text or JSON output
+  status: pending
+  negative_control: a clean fixture store reports zero failures
+
+** FSA2: Converter fixes from the Linux corpus
+:PROPERTIES:
+:status: planned
+:depends_on: FSA1
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] For every failure class in FSA1's reports: a synthetic fixture
+  reproducing its structural signature, a failing test, and the fix in
+  =ah-agents= / =ah-cli=. Unknown record types are either converted or
+  documented as deliberately ignored, with the reason, in
+  Native-Session-Migration.md or the format's research doc.
+- [ ] Re-run audit: zero parse failures, panics and conversion failures on
+  every Linux host audited in FSA1. The before and after tables are in
+  Implementation Details.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-agents
+  file: Justfile
+  description: The new per-signature fixture tests pass, and the existing session parser and migration suites stay green
+  status: pending
+- test_name: just test-rust-package-focused ah-cli --test session_migration_cli
+  file: Justfile
+  description: Native-Session-Migration's trap and requirement tests still pass
+  status: pending
+
+** FSA2m: Converter fixes from the macOS corpus
+:PROPERTIES:
+:status: planned
+:depends_on: FSA1
+:complexity: medium
+:requires: os.macos
+:END:
+
+*** Deliverables
+- [ ] Audit on m4, and read-only over SSH on m1, m3 and m1-mini:
+  AntiGravity =conversations/*.db= and =brain/= stores, Cursor, OpenCode,
+  Grok, plus macOS-specific paths (=~/Library/Application Support=).
+- [ ] Fixtures and fixes for each new failure class, as in FSA2. Zero
+  failures on the audited Macs.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-agents
+  file: Justfile
+  description: New macOS-signature fixtures pass on m4
+  status: pending
+
+** FSA2w: Converter fixes from the Windows corpus
+:PROPERTIES:
+:status: planned
+:depends_on: FSA1
+:complexity: medium
+:requires: os.windows
+:END:
+
+*** Deliverables
+- [ ] Audit on eli-pc (=D:\ah\fsa-win=): Windows path forms in cwd fields,
+  =C:\Users\…= store roots, CRLF, and project-directory slugs (=M--m-…=).
+- [ ] Fixtures and fixes for each new failure class, as in FSA2. Zero
+  failures on eli-pc.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-agents
+  file: Justfile
+  description: New Windows-signature fixtures pass on eli-pc
+  status: pending
+
+** FSA3: Provenance extraction
+:PROPERTIES:
+:status: planned
+:depends_on: FSA0
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] Artifact extraction as Fleet-Session-Archive.md §5 specifies, for
+  Claude Code, Codex and AntiGravity: pr-link records, =gh pr
+  create|merge|close|edit= calls and their output URLs, =git push= and =git
+  commit= output, and text mentions, each with role, evidence and
+  timestamps. Sub-agent transcripts are attributed to their parent session.
+- [ ] =ah session-file artifacts <file> [--json]=.
+- [ ] Real-data check (identifiers only), against the dotfiles'
+  =fleet-pr-sessions find= on this host for the pilot PRs of
+  =docs/unmerged-pr-triage.md= (infra#1917, infra#1802, agent-harbor#660,
+  agent-harbor/infra#520, runquota#44): the session that =find= ranks
+  =LINKED=/=CREATED= has a =created= artifact for that PR, and readers have
+  only =referenced=. Record the comparison in Implementation Details.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-agents --test session_artifacts
+  file: Justfile
+  description: Synthetic transcripts per agent yield exactly the expected artifacts and roles; a session that only quotes a PR URL in tool output yields only referenced; a later session listing PRs with gh pr list is not a creator
+  status: pending
+  falsifying_mutation: dropping the creation-time ordering check makes the later-reader fixture report created, and the test goes red
+
+** FSA4: Server archive store and ingestion API
+:PROPERTIES:
+:status: planned
+:depends_on: FSA0
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] The entities of Fleet-Session-Archive.md §4 in the server database,
+  with migrations. Blobs are zstd-compressed and sealed with the
+  chat-history envelope; search text and artifacts go into the blind index.
+  No plaintext session content lands at rest (a test scans the database
+  file and blob directory for a planted marker).
+- [ ] =POST /api/v1/archive/native-sessions= and =PUT
+  …/{id}/chunks/{seq}=: idempotent on chunk hash, rejecting a prefix-hash
+  mismatch (a rewritten file becomes a new snapshot, not corruption).
+  Authenticated with the executor credential or the single-user API key.
+- [ ] Derivation worker: AHR and artifacts per =converter_version=,
+  re-derived when the version changes.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-rest-server --test archive_ingest
+  file: Justfile
+  description: Upload, re-upload (no change), append, prefix mismatch, snapshot replacement and unauthorised requests behave as specified; derivation runs and re-runs on a converter version bump; the plaintext marker is absent from the DB and blobs
+  status: pending
+
+** FSA5: Executor push
+:PROPERTIES:
+:status: planned
+:depends_on: FSA4
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] =ah session archive push [--server <name>] [--once] [--since <date>]
+  [--agents …] [--dry-run]= with persistent push state, the exclusions of
+  §6, the 60-second quiet rule, and resumable uploads. Bandwidth and IO
+  are bounded: it must not starve the agents running on the host.
+- [ ] =[archive]= config section (=push=, =server=, =exclude=), documented
+  in the config reference.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-cli --test archive_push
+  file: Justfile
+  description: Against a test server: the first push uploads every synthetic session, a second push uploads nothing, an appended transcript uploads only its tail, a mock-agent rollout is excluded, a killed push resumes, and a Windows-style cwd round-trips
+  status: pending
+
+** FSA6: Archive search
+:PROPERTIES:
+:status: planned
+:depends_on: FSA3 FSA5
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] Server: =GET /api/v1/search/sessions= returning archived hits with
+  Federated-Session-Search.md's §5 schema (plus =archived=, =artifacts=),
+  full-text over derived text, and =artifact=pr:<url>|commit:<repo@sha>|branch:<repo:branch>=
+  filters. Ranked so that =created= beats =merged=/=closed=, which beat
+  =referenced=.
+- [ ] CLI: =ah search --sessions [--artifact …] [--server <name>]
+  [--format json|table]=, plus =ah session show <archived-id>= for an
+  excerpt around a match. This is the archive part of FSS M6. The live
+  executor fan-out (FSS M1–M2) is not in scope, but the result type must
+  merge with it unchanged.
+
+*** Verification
+- test_name: just test-rust-package-focused ah-cli --test archive_search
+  file: Justfile
+  description: End to end against a test server loaded through archive push: an --artifact pr query returns the creator first, then the closer, then readers; a text query finds a session by a phrase; hits carry origin and native path
+  status: pending
+
+** FSA7: Fleet backfill and periodic push
+:PROPERTIES:
+:status: planned
+:depends_on: FSA2 FSA2m FSA2w FSA6
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] The dotfiles' =agent-harbor= flake input is bumped to a revision with
+  FSA0–FSA6, and =home-switch= runs on the fleet's POSIX hosts (eli-pc
+  through =home-switch.ps1=). A periodic push is added as a home-manager
+  systemd user timer / launchd agent (hourly), plus a Windows scheduled
+  task in =home-switch.ps1=. It is committed to the dotfiles' =main=.
+- [ ] HMS hub upgraded to the same revision. This is the =NEEDS-OPERATOR=
+  step, coordinated with =pf-coord=. Afterwards check that =ah credentials
+  pull= still works from one host.
+- [ ] Backfill: =ah session archive push --once= on every host except
+  home-pc (and home-pc too if the operator approves). Per host, the server's
+  session and byte counts reconcile with the host's store census, with
+  exclusions accounted for. The reconciliation table is in Implementation
+  Details.
+
+*** Verification
+- test_name: ah session archive push --once --dry-run
+  description: Run on every host after the backfill; reports nothing left to push
+  status: pending
+
+** FSA8: Acceptance: the runbook on the archive
+:PROPERTIES:
+:status: planned
+:depends_on: FSA7
+:complexity: small
+:END:
+
+*** Deliverables
+- [ ] On 50 PRs drawn from the census (=fleet-pr-sessions census=), mixed
+  open and closed, and including the pilot PRs:
+  - =ah search --sessions --artifact pr:<url>= finds every creator and
+    closer that =fleet-pr-sessions find= finds (the baseline TSVs are kept
+    on HMS under =~/.local/state/fsa/baseline/=);
+  - each difference is explained or fixed.
+- [ ] The dotfiles' =docs/unmerged-pr-triage.md= step 2 is switched to the
+  archive query, with =fleet-pr-sessions find= kept as the fallback for
+  hosts that have not pushed; committed to the dotfiles' =main=.
+- [ ] Fleet-Session-Archive.md Implementation Status updated.
+
+*** Verification
+- test_name: ah search --sessions --artifact pr:https://github.com/metacraft-labs/infra/pull/1917 --server hms
+  description: Returns m3:7e1ec050 as creator and high-mem-server:9c88e054 as closer; the 50-PR comparison table in Implementation Details shows every baseline creator and closer found, or the difference explained
+  status: pending

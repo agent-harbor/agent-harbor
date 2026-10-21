@@ -18,6 +18,7 @@
 //! | `futex_wait*`, `rwsem*`    | `DeadlockOrContention`   | Lock/mutex waiting             |
 //! | `sk_wait_data`, `inet_*`   | `Network`                | Socket I/O                     |
 //! | `pipe_wait`, `do_epoll*`   | `WaitingForEvent`        | Event/pipe waiting             |
+//! | `wait_for_partner`         | `FileIO`                 | Named pipe open, no partner    |
 //! | `wait_woken` (with TTY)    | `Interactive`            | TTY input waiting              |
 //! | `hrtimer_nanosleep`        | `WaitingForEvent`        | Normal timed sleep             |
 //! | `do_semtimedop`            | `ResourceWait`           | System V semaphore             |
@@ -226,6 +227,21 @@ pub fn classify_wchan_with_context(wchan: &str, context: &WchanContext) -> Wchan
         );
     }
 
+    // A named pipe's `open(2)` with no partner yet: `fifo_open` parks in
+    // `wait_for_partner` (`fs/pipe.c`), which is the wchan a blocked FIFO
+    // open actually shows (measured on 6.18; `fifo_open` is the older
+    // spelling). That is **file** I/O on a path the command named, not an
+    // event wait — the command is blocked opening a file, and the
+    // remediation is about the file's other end rather than about an event
+    // loop — so it is classified before the generic pipe branch below.
+    if is_fifo_open_wait(wchan) {
+        return WchanClassification::new(
+            BlockedCategory::FileIO,
+            0.85,
+            format!("Opening a named pipe with no writer: {}", wchan),
+        );
+    }
+
     // Pipe waiting patterns
     if is_pipe_wait(wchan) {
         return WchanClassification::new(
@@ -354,12 +370,20 @@ fn is_event_wait(wchan: &str) -> bool {
         || wchan.contains("signalfd") // signalfd
 }
 
+/// Checks if wchan indicates a named pipe's `open(2)` waiting for the other
+/// end to arrive — classified as [`BlockedCategory::FileIO`], see the call
+/// site.
+fn is_fifo_open_wait(wchan: &str) -> bool {
+    wchan.contains("wait_for_partner") // fs/pipe.c, what 6.x shows
+        || wchan.contains("fifo_open") // the older spelling
+}
+
 /// Checks if wchan indicates pipe I/O waiting.
+///
+/// A named pipe's blocking *open* is [`is_fifo_open_wait`] and is matched
+/// before this.
 fn is_pipe_wait(wchan: &str) -> bool {
-    wchan.contains("pipe_read")
-        || wchan.contains("pipe_write")
-        || wchan.contains("pipe_wait")
-        || wchan.contains("fifo_open") // Named pipe
+    wchan.contains("pipe_read") || wchan.contains("pipe_write") || wchan.contains("pipe_wait")
 }
 
 /// Checks if wchan indicates timer/sleep waiting.
@@ -465,6 +489,24 @@ mod tests {
         let result = classify_wchan("hrtimer_nanosleep");
         assert_eq!(result.category, BlockedCategory::WaitingForEvent);
         assert!(result.confidence >= 0.9);
+    }
+
+    /// A named pipe's `open(2)` with no writer is a **file** the command
+    /// is blocked on, not an event it is waiting for. The wchan a blocked
+    /// FIFO open shows is `wait_for_partner` (`fs/pipe.c`), measured on
+    /// Linux 6.18 — which is what the `file_io_hang` stuck-command
+    /// scenario reaches the ladder with.
+    #[test]
+    fn a_fifo_open_with_no_partner_is_file_io() {
+        for wchan in ["wait_for_partner", "fifo_open"] {
+            let result = classify_wchan(wchan);
+            assert_eq!(
+                result.category,
+                BlockedCategory::FileIO,
+                "{wchan}: {result:?}"
+            );
+            assert!(result.confidence >= 0.8, "{wchan}: {result:?}");
+        }
     }
 
     #[test]

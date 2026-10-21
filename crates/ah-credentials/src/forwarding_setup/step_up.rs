@@ -14,12 +14,14 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use reqwest::Url;
 
-use super::browser::PageSnapshot;
+use super::PlaybookError;
+use super::browser::{BrowserError, PageSnapshot, SetupBrowser};
 use super::provider::MailProvider;
-use super::target::PlaybookTarget;
+use super::target::{PlaybookTarget, WindowMode, enforce_window_policy};
 
 /// What kind of factor the provider asks for, as far as the page shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,11 +150,15 @@ pub fn detect_step_up(
 /// secret: Agent Harbor never reads or types the factor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepUpPrompt {
-    /// The provider asking.
-    pub provider: MailProvider,
+    /// The provider asking, when it is a Tier-1 provider (`None` for the
+    /// web-mail a Tier-2 agent drives).
+    pub provider: Option<MailProvider>,
+    /// The name of the mail service asking (the provider's name, or the
+    /// web-mail's host for Tier 2).
+    pub site: String,
     /// The challenge kind.
     pub kind: StepUpKind,
-    /// The playbook step that was interrupted.
+    /// The playbook step (or Tier-2 action) that was interrupted.
     pub step: &'static str,
     /// The instruction shown to the operator.
     pub instructions: String,
@@ -161,23 +167,184 @@ pub struct StepUpPrompt {
 impl StepUpPrompt {
     /// The prompt for `kind` during `step`.
     pub fn new(provider: MailProvider, kind: StepUpKind, step: &'static str) -> Self {
+        let mut prompt = Self::for_site(&provider.to_string(), kind, step);
+        prompt.provider = Some(provider);
+        prompt
+    }
+
+    /// The prompt for `kind` during `step` at the mail service named `site`
+    /// (Tier 2: a web-mail without a playbook).
+    pub fn for_site(site: &str, kind: StepUpKind, step: &'static str) -> Self {
         let instructions = match kind {
             StepUpKind::SignIn => format!(
-                "{provider} needs you to sign in in the browser window: {}. Setup continues \
+                "{site} needs you to sign in in the browser window: {}. Setup continues \
                  by itself once you are signed in.",
                 kind.instruction()
             ),
             _ => format!(
-                "{provider} is asking you to confirm it's you in the browser window: {}. Complete \
+                "{site} is asking you to confirm it's you in the browser window: {}. Complete \
                  the prompt there; setup continues by itself when it clears.",
                 kind.instruction()
             ),
         };
         Self {
-            provider,
+            provider: None,
+            site: site.to_string(),
             kind,
             step,
             instructions,
+        }
+    }
+}
+
+/// What the Tier-2 harness asks the operator to approve before a committing
+/// action (`specs/Email-Login-Link-Forwarding.md` § 5, "Rules the harness
+/// enforces", rule 4). Every field comes from what the harness read, never
+/// from the model's words; the login address appears as `<login address>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    /// The call number.
+    pub seq: u32,
+    /// The tool (`click`, `check`, …).
+    pub tool: &'static str,
+    /// The page path.
+    pub page_path: String,
+    /// The element's role.
+    pub role: String,
+    /// The element's accessible name (redacted).
+    pub name: String,
+    /// What a `check` sets the control to.
+    pub checked: Option<bool>,
+    /// The option a `select` chooses (its label, redacted).
+    pub option: Option<String>,
+    /// The slot a `fill` types and how its value is shown (`<login
+    /// address>`, the domain, the rule name).
+    pub slot: Option<(String, String)>,
+    /// The form values the page shows (name, value; redacted, capped).
+    pub form_values: Vec<(String, String)>,
+}
+
+impl ApprovalRequest {
+    /// The question shown to the operator.
+    pub fn render(&self) -> String {
+        let verb = match (self.tool, self.checked) {
+            ("check", Some(true)) => "turn on".to_string(),
+            ("check", Some(false)) => "turn off".to_string(),
+            ("press_enter", _) => "press Enter in".to_string(),
+            ("select", _) => format!(
+                "choose \"{}\" in",
+                self.option.as_deref().unwrap_or_default()
+            ),
+            ("fill", _) => format!(
+                "type {} into",
+                self.slot.as_ref().map(|(_, shown)| shown.as_str()).unwrap_or_default()
+            ),
+            (tool, _) => tool.replace('_', " "),
+        };
+        let mut out = format!(
+            "The setup agent wants to {verb} the {} \"{}\" on {}.",
+            self.role, self.name, self.page_path
+        );
+        if !self.form_values.is_empty() {
+            out.push_str("\nThe page's form shows:");
+            for (name, value) in &self.form_values {
+                out.push_str(&format!("\n  {name}: {value}"));
+            }
+        }
+        out.push_str("\nAllow it?");
+        out
+    }
+}
+
+/// A question the Tier-2 setup asks the operator (origin confirmation, the
+/// model data-egress consent, the gate's summary and probe steps). Carries
+/// no secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperatorQuestion {
+    /// Confirm the origins the agent may act on, and the forwarding
+    /// confirmation's sender domain.
+    Origins {
+        /// The confirmed origins.
+        origins: Vec<String>,
+        /// The setup-scoped forwarding-confirmation sender domain.
+        confirmation_sender_domain: String,
+    },
+    /// Consent, once for the run, to send the web-mail's page content (the
+    /// login address and codes redacted) to the setup agent's model.
+    DataEgress {
+        /// The model, as configured (`None`: the deployment's default).
+        model: Option<String>,
+        /// The origins whose pages are read.
+        origins: Vec<String>,
+    },
+    /// Confirm the rule the harness read (gate part (a)).
+    RuleSummary {
+        /// The rendered summary and question.
+        text: String,
+    },
+    /// Request a sign-in mail from the LLM provider (gate part (b)).
+    RequestProbeMail {
+        /// The sender domains the mail comes from.
+        sender_domains: Vec<String>,
+        /// The account's address, when known.
+        account_email: Option<String>,
+    },
+    /// Send the negative probe's check mail (gate part (c)).
+    SendCheckMail {
+        /// The account's address, when known.
+        to: Option<String>,
+        /// The subject.
+        subject: String,
+        /// The body.
+        body: String,
+    },
+    /// Confirm that the check mail arrived in the account's inbox.
+    CheckMailArrived {
+        /// Its subject.
+        subject: String,
+    },
+}
+
+impl OperatorQuestion {
+    /// The question as shown at the terminal.
+    pub fn text(&self) -> String {
+        match self {
+            Self::Origins {
+                origins,
+                confirmation_sender_domain,
+            } => format!(
+                "The setup agent may act only on {}. The web-mail's forwarding confirmation is \
+                 accepted from {confirmation_sender_domain} only. Continue?",
+                origins.join(", ")
+            ),
+            Self::DataEgress { model, origins } => format!(
+                "The setup agent reads the pages of {} and sends their content (the login \
+                 address and confirmation codes removed) to {} through the deployment's LLM \
+                 proxy, which leaves this machine. Allow it for this setup?",
+                origins.join(", "),
+                model.as_deref().map_or("the deployment's default model".to_string(), |m| {
+                    format!("the model {m}")
+                })
+            ),
+            Self::RuleSummary { text } => text.clone(),
+            Self::RequestProbeMail {
+                sender_domains,
+                account_email,
+            } => format!(
+                "Delivery check: in any browser, open the LLM provider's sign-in page, enter {} \
+                 and ask for the sign-in email (it comes from {}). Do not open the mail's link; \
+                 it expires unused. Have you requested it?",
+                account_email.as_deref().unwrap_or("the account's email address"),
+                sender_domains.join(", ")
+            ),
+            Self::SendCheckMail { to, subject, body } => format!(
+                "Negative check: from another address you own, send a mail to {} with the \
+                 subject\n  {subject}\nand the body\n  {body}\nHave you sent it?",
+                to.as_deref().unwrap_or("the account's email address")
+            ),
+            Self::CheckMailArrived { subject } => {
+                format!("Did the check mail \"{subject}\" arrive in the account's inbox?")
+            }
         }
     }
 }
@@ -193,6 +360,23 @@ pub trait OperatorPrompter: Send + Sync {
     /// Something the operator must do or know (for example, adding the
     /// forwarding address by hand on the consumer Gmail API path).
     async fn notice(&self, message: &str);
+
+    /// Tier 2: approve a committing action. The default declines: a
+    /// prompter that cannot ask approves nothing.
+    async fn approve(&self, _request: &ApprovalRequest) -> bool {
+        false
+    }
+
+    /// Tier 2: a yes-or-no question. The default answers no.
+    async fn confirm(&self, _question: &OperatorQuestion) -> bool {
+        false
+    }
+
+    /// Tier 2: the setup agent asks the operator (`request_operator`); the
+    /// operator's optional answer. The default answers nothing.
+    async fn guidance(&self, _message: &str) -> Option<String> {
+        None
+    }
 }
 
 /// A prompter that tells nobody anything (library callers that report
@@ -226,6 +410,72 @@ impl SetupCancel {
     /// Whether the run was cancelled.
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Whether the active page is (still) a step-up challenge: the Tier-1
+/// runner asks its provider's detectors, the Tier-2 harness its generic
+/// triggers.
+#[async_trait::async_trait]
+pub(crate) trait ChallengeProbe: Send + Sync {
+    /// The challenge the page shows now, if any.
+    async fn challenged(&self) -> Result<Option<StepUpKind>, PlaybookError>;
+}
+
+/// What a step-up pause needs.
+pub(crate) struct PauseContext<'a> {
+    pub browser: &'a dyn SetupBrowser,
+    pub prompter: &'a dyn OperatorPrompter,
+    pub cancel: &'a SetupCancel,
+    pub target: &'a PlaybookTarget,
+    pub timeout: Duration,
+    pub poll: Duration,
+}
+
+/// The step-up pause shared by the Tier-1 runner and the Tier-2 harness
+/// (`specs/Email-Login-Link-Forwarding.md` § 4, "Pause for human step-up and
+/// resume"): bring the window to the front, prove it visible again (the
+/// operator must see it to complete the challenge), prompt, then poll once
+/// per `poll` until `probe` reports no challenge, the timeout elapses, the
+/// operator cancels, or the window closes.
+pub(crate) async fn pause_for_step_up(
+    cx: &PauseContext<'_>,
+    prompt: &StepUpPrompt,
+    probe: &dyn ChallengeProbe,
+) -> Result<(), PlaybookError> {
+    // The window may be behind other windows: show it before asking. Only a
+    // closed window stops the run here; failing to raise it is not a reason
+    // to give up on the operator.
+    if let Err(BrowserError::WindowClosed) = cx.browser.bring_to_front().await {
+        return Err(PlaybookError::WindowClosed);
+    }
+    let mode = cx.browser.window_mode();
+    if mode != WindowMode::Hidden {
+        let evidence = match cx.browser.verify_visible().await {
+            Ok(evidence) => evidence,
+            Err(BrowserError::WindowClosed) => return Err(PlaybookError::WindowClosed),
+            Err(error) => {
+                return Err(PlaybookError::WindowNotVisible(format!(
+                    "the window's visibility could not be read: {error}"
+                )));
+            }
+        };
+        enforce_window_policy(mode, Some(&evidence), cx.target)?;
+    }
+    cx.prompter.step_up_required(prompt).await;
+    let deadline = Instant::now() + cx.timeout;
+    loop {
+        if cx.cancel.is_cancelled() {
+            return Err(PlaybookError::Cancelled);
+        }
+        if probe.challenged().await?.is_none() {
+            cx.prompter.step_up_cleared(prompt).await;
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(PlaybookError::StepUpTimedOut(prompt.step));
+        }
+        tokio::time::sleep(cx.poll).await;
     }
 }
 

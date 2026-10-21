@@ -56,6 +56,7 @@
 //! - [cgroup v2 Documentation](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 //! - [Control Group v2](https://www.kernel.org/doc/Documentation/cgroup-v2.txt)
 
+pub mod adopt;
 pub mod container;
 pub mod detect;
 pub mod freeze;
@@ -63,6 +64,7 @@ pub mod kill;
 pub mod spawn;
 
 // Re-export main types for convenience
+pub use adopt::{AdoptError, AdoptedCgroup, own_cgroup_dir};
 pub use container::{CgroupContainedProcess, CgroupContainer, CgroupContainerConfig};
 pub use detect::{CGROUP_ROOT, CgroupCapabilities};
 

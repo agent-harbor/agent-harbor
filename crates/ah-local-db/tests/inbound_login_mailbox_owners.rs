@@ -23,9 +23,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ah_local_db::{
-    ClosePendingOutcome, Database, HoldOutcome, InboundLoginMailboxOwners,
-    InboundLoginMailboxStore, LoginMailKey, LoginMailboxCreateOutcome, NewLoginMailbox,
-    NewPendingLogin, PoolConfig, PostgresConfig, RotatedAddress, SslMode, login_token_sha256,
+    CHANNEL_STATE_ACTIVE, CHANNEL_STATE_PENDING_VERIFICATION, ClosePendingOutcome, Database,
+    HoldOutcome, InboundLoginMailboxOwners, InboundLoginMailboxStore, LoginMailKey,
+    LoginMailboxCreateOutcome, NewLoginMailbox, NewPendingLogin, PoolConfig, PostgresConfig,
+    RotatedAddress, SslMode, login_token_sha256,
 };
 use test_log::TestLog;
 
@@ -98,6 +99,7 @@ async fn create(
             token_sha256: &token,
             created_at: now_ms(),
             max_per_user,
+            channel_state: CHANNEL_STATE_ACTIVE,
         },
     )
     .await
@@ -421,6 +423,7 @@ async fn inbound_login_mailbox_owners_store_sqlite() {
     uniqueness_and_cap(&mut log, Arc::clone(&db), &org).await;
     atomic_rotate(&mut log, Arc::clone(&db), &org).await;
     atomic_delete(&db, &org).await;
+    channel_state_and_arrivals(&mut log, &db, &org).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -431,4 +434,192 @@ async fn inbound_login_mailbox_owners_store_postgres() {
     uniqueness_and_cap(&mut log, Arc::clone(&db), &org).await;
     atomic_rotate(&mut log, Arc::clone(&db), &org).await;
     atomic_delete(&db, &org).await;
+    channel_state_and_arrivals(&mut log, &db, &org).await;
+}
+
+/// Credential-Automation M23 part T2A (`specs/Email-Login-Link-Forwarding.md`
+/// § 5, "Activation" and "Arrival record"): a mailbox set up as M3B does is
+/// `active`; a Tier-2 one starts `pending-verification`; an open login
+/// records its purpose and a taken probe is recorded; activation moves the
+/// mailbox to `active` once, for its owner only; the arrival record holds
+/// metadata only, is read by mailbox id and time, and is pruned after 24
+/// hours.
+async fn channel_state_and_arrivals(log: &mut TestLog, db: &Database, org: &str) {
+    let owner = Owner {
+        org: org.to_string(),
+        user: "tier2-user".to_string(),
+    };
+    let stranger = Owner {
+        org: org.to_string(),
+        user: "tier2-stranger".to_string(),
+    };
+    let LoginMailboxCreateOutcome::Created(m3b) = create(db, &owner, "m3b-acct", 10).await else {
+        panic!("the M3B-style mailbox is created");
+    };
+    assert_eq!(m3b.channel_state, CHANNEL_STATE_ACTIVE);
+
+    let mailbox_id = uuid::Uuid::now_v7().to_string();
+    let token = fresh_token();
+    let mut tx = db.pool().begin().await.expect("tx");
+    let outcome = InboundLoginMailboxOwners::create(
+        tx.as_mut(),
+        &NewLoginMailbox {
+            mailbox_id: &mailbox_id,
+            org_id: &owner.org,
+            user_id: &owner.user,
+            account: "tier2-acct",
+            slug: Some("tier2"),
+            token_sha256: &token,
+            created_at: now_ms(),
+            max_per_user: 10,
+            channel_state: CHANNEL_STATE_PENDING_VERIFICATION,
+        },
+    )
+    .await
+    .expect("create");
+    tx.commit().await.expect("commit");
+    let LoginMailboxCreateOutcome::Created(row) = outcome else {
+        panic!("the Tier-2 mailbox is created");
+    };
+    assert_eq!(row.channel_state, CHANNEL_STATE_PENDING_VERIFICATION);
+    assert_eq!(row.activated_at, None);
+
+    let nonce = uuid::Uuid::now_v7().to_string();
+    let now = now_ms();
+    let domains = vec!["mail.anthropic.com".to_string()];
+    let mut tx = db.pool().begin().await.expect("tx");
+    let (opened, _) = InboundLoginMailboxOwners::open_pending_with_purpose(
+        tx.as_mut(),
+        &owner.org,
+        &owner.user,
+        "tier2-acct",
+        &NewPendingLogin {
+            nonce: &nonce,
+            allowed_sender_domains: &domains,
+            subject_contains: None,
+            issued_at: now,
+            expires_at: now + 300_000,
+        },
+        "claude",
+        "probe",
+    )
+    .await
+    .expect("open")
+    .expect("the owner's mailbox");
+    tx.commit().await.expect("commit");
+    assert_eq!(opened.pending_purpose.as_deref(), Some("probe"));
+    assert_eq!(opened.pending_profile.as_deref(), Some("claude"));
+
+    let mut conn = db.pool().acquire().await.expect("conn");
+    InboundLoginMailboxOwners::record_probe_taken(&mut conn, &mailbox_id, &nonce)
+        .await
+        .expect("record the probe");
+    let row = InboundLoginMailboxOwners::get(&mut conn, &owner.org, &owner.user, "tier2-acct")
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(row.probe_taken_nonce.as_deref(), Some(nonce.as_str()));
+
+    let record = r#"{"mode":"agent-interactive"}"#;
+    assert!(
+        InboundLoginMailboxOwners::activate(
+            &mut conn,
+            &stranger.org,
+            &stranger.user,
+            "tier2-acct",
+            record,
+            now
+        )
+        .await
+        .expect("activate")
+        .is_none(),
+        "another owner cannot activate it"
+    );
+    let active = InboundLoginMailboxOwners::activate(
+        &mut conn,
+        &owner.org,
+        &owner.user,
+        "tier2-acct",
+        record,
+        now,
+    )
+    .await
+    .expect("activate")
+    .expect("activated");
+    assert_eq!(active.channel_state, CHANNEL_STATE_ACTIVE);
+    assert_eq!(active.activated_at, Some(now));
+    assert!(
+        InboundLoginMailboxOwners::activate(
+            &mut conn,
+            &owner.org,
+            &owner.user,
+            "tier2-acct",
+            record,
+            now
+        )
+        .await
+        .expect("activate")
+        .is_none(),
+        "an active mailbox is not activated again"
+    );
+    assert!(
+        InboundLoginMailboxOwners::activate(
+            &mut conn,
+            &owner.org,
+            &owner.user,
+            "m3b-acct",
+            record,
+            now
+        )
+        .await
+        .expect("activate")
+        .is_none(),
+        "an M3B mailbox is active already"
+    );
+
+    let store = InboundLoginMailboxStore::new(db.pool());
+    let old = now - ah_local_db::LOGIN_ARRIVAL_RETENTION_MS - 60_000;
+    store
+        .record_arrival(&mailbox_id, old, "old.example.org", true, "delivered")
+        .await
+        .expect("record");
+    store
+        .record_arrival(&mailbox_id, now, "Mail.Anthropic.COM", true, "delivered")
+        .await
+        .expect("record");
+    store
+        .record_arrival(
+            &mailbox_id,
+            now + 1,
+            "checks.example.net",
+            false,
+            "unauthenticated",
+        )
+        .await
+        .expect("record");
+    let recent = InboundLoginMailboxOwners::arrivals(&mut conn, &mailbox_id, now - 1_000)
+        .await
+        .expect("arrivals");
+    log.record(format!("arrivals: {recent:?}"));
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0].sender_domain, "mail.anthropic.com");
+    assert!(recent[0].authenticated);
+    assert_eq!(recent[1].sender_domain, "checks.example.net");
+    assert!(!recent[1].authenticated);
+    assert_eq!(recent[1].outcome, "unauthenticated");
+    assert!(
+        InboundLoginMailboxOwners::arrivals(&mut conn, &mailbox_id, old - 1)
+            .await
+            .expect("arrivals")
+            .iter()
+            .all(|a| a.sender_domain != "old.example.org"),
+        "arrivals older than 24 hours are pruned"
+    );
+    assert!(
+        InboundLoginMailboxOwners::arrivals(&mut conn, &m3b.mailbox_id, 0)
+            .await
+            .expect("arrivals")
+            .is_empty(),
+        "arrivals are read by mailbox"
+    );
 }

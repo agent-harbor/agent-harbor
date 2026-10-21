@@ -49,6 +49,24 @@
 //! * **Part C**: the Fastmail-like and Proton-like mocks stand in for Fastmail
 //!   and Proton for the same reasons; Proton's invitation goes through the
 //!   same signed inbound message API as Gmail's confirmation.
+//! * **Tier 2 (part T2A)**: the setup agent's model is `ScriptedSetupPolicy`.
+//!   The setup agent's model is the only non-deterministic component. These
+//!   tests verify guarantees the harness enforces for any model output: the
+//!   tool schema and its rejection of other calls, redaction of what leaves
+//!   the machine, sensitive-field and destructive-action refusals, operator
+//!   approvals, budgets, and a gate that reads the page and tests delivery
+//!   itself. Because the guarantees must hold whatever the model does, a
+//!   scripted or recorded model, including adversarial scripts, tests them
+//!   completely, and deterministically. A live model would make the tests
+//!   non-deterministic and costly, would need a provider credential in CI,
+//!   and would send mock page content to a third party on every run. The
+//!   web-mail is the custom mock (`webmail/custom.rs`), which no Tier-1
+//!   playbook knows, because a real corporate web-mail cannot be used in CI;
+//!   the operator is `AgentOperator`, which answers the approvals and probe
+//!   steps and "requests" the probe and check mails by having the mock
+//!   receive them (the only way to produce mail from `mail.anthropic.com`
+//!   without the real provider). The shared fixtures are in
+//!   `tier2_agent_support`, whose header gives the same reasons.
 //!
 //! When the browser stack (the built Electron automation host or a
 //! Chromium-family browser) is missing, the test reports a skip through the
@@ -58,6 +76,8 @@
 mod inbound_email_support;
 #[path = "../../ah-rest-server/tests/login_mailboxes_support/mod.rs"]
 mod login_mailboxes_support;
+#[path = "../../ah-rest-server/tests/tier2_agent_support/mod.rs"]
+mod tier2_agent_support;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -1414,5 +1434,144 @@ async fn test_real_browser_backend_drives_mock_proton_end_to_end() -> anyhow::Re
         "{:?}",
         closed.cleanup_warning
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// CM5 Tier 2 (part T2A): the setup agent's harness in the real window
+// ---------------------------------------------------------------------------
+
+/// The real setup window on the custom mock's confirmed origin.
+fn real_window() -> tier2_agent_support::BrowserChoice {
+    Box::new(|mock, planned| {
+        let options = ah_cli::credentials::setup_browser::AgentSetupBrowserOptions {
+            settings_origins: planned.validated.origins.clone(),
+            target: PlaybookTarget::hermetic(&mock.base).expect("loopback"),
+            start_url: planned.validated.start_url.clone(),
+            profile: SetupProfile::Throwaway,
+            display: SetupDisplay::Hermetic,
+        };
+        Box::pin(async move {
+            let browser = ElectronSetupBrowser::open_for_origins(options)
+                .await
+                .expect("the setup window opens");
+            assert!(browser.evidence().is_visible(), "{:?}", browser.evidence());
+            Box::new(browser) as Box<dyn SetupBrowser>
+        })
+    })
+}
+
+/// CM5 Tier 2 (T2A) verification in a headed real Chromium (Xvfb): the
+/// setup agent's harness drives the custom web-mail with no Tier-1 playbook
+/// through the real `ElectronSetupBrowser` — the accessibility outline from
+/// CDP `Accessibility.getFullAXTree`, element references, the host's
+/// reference actions and text search — with a scripted policy (the scripted
+/// model is justified in `tier2_agent_support`): the security check's code
+/// field is sensitive and its fill becomes a step-up the person completes in
+/// the window; the address is registered and confirmed with the mailed code
+/// taken through the real inbound message API; the sender-scoped rule is
+/// created after the approvals; the gate reads the page itself, the probes
+/// pass, and the mailbox becomes active. No observation carries the address
+/// or the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_agent_harness_drives_custom_webmail_in_real_browser() -> anyhow::Result<()> {
+    use ah_cred_test_server::webmail::custom::{CustomStepUp, CustomVariant, RuleCondition};
+    use tier2_agent_support::*;
+
+    if let Some(reason) = missing_browser_stack() {
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    let mut log = TestLog::new("forwarding-setup-agent-real-browser-m23");
+    let shared = SharedDatabase::sqlite();
+    let server = Arc::new(
+        Box::pin(Replica::start(&ServerSetup::single_user(
+            &shared.database_path,
+            &[(KEY, "agent-window-user")],
+        )))
+        .await,
+    );
+    let owner = server.api_key(KEY);
+    let account = "custom-in-a-window";
+    let mut script = register_and_confirm(true);
+    script.extend(create_rule("Messages from", Some("sender_pattern:0")));
+    script.extend(finish(true));
+    let run = run_agent_with(
+        &server,
+        KEY,
+        account,
+        real_window(),
+        (CustomVariant::default(), CustomStepUp::OnSettingsArea),
+        script,
+        |_| {},
+    )
+    .await;
+    log.record(format!("outcome: {}", run.outcome.value));
+    if let Some(error) = &run.outcome.error {
+        panic!("the run failed: {error:#}\n{}", run.outcome.value);
+    }
+    let document = &run.outcome.value;
+    assert_eq!(document["gate"]["channelState"], "active");
+    assert_eq!(document["gate"]["globalForwardingChecked"], true);
+    assert_eq!(owner.get(account).await.body["channelState"], "active");
+    assert!(
+        document["agent"]["policyViolations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["kind"] == "sensitive-field")
+    );
+    assert!(*run.operator.step_ups.lock().unwrap() >= 1);
+    // The registration and the rule were committed only after the operator
+    // approved them, and no approval names the address.
+    let approvals = run.operator.approvals.lock().unwrap().clone();
+    assert!(
+        approvals.iter().any(|a| a.contains("\"Add address\"")),
+        "{approvals:?}"
+    );
+    assert!(
+        approvals.iter().any(|a| a.contains("\"Save rule\"")),
+        "{approvals:?}"
+    );
+    let probes = &document["gate"];
+    assert_eq!(probes["positiveProbe"]["outcome"], "passed");
+    assert_eq!(probes["negativeProbe"]["outcome"], "passed");
+    assert_eq!(probes["operatorConfirmed"], true);
+    // The harness read the real window's outline and acted by reference.
+    let actions = document["agent"]["actions"].as_array().unwrap();
+    assert!(actions.iter().any(|a| a["tool"] == "outline" && a["outcome"] == "ok"));
+    assert!(
+        actions
+            .iter()
+            .any(|a| a["tool"] == "fill" && a["slot"] == "login_address" && a["outcome"] == "ok"),
+        "{actions:?}"
+    );
+    let addresses = run.mock.addresses();
+    assert_eq!(addresses.len(), 1);
+    assert!(addresses[0].confirmed);
+    let rules = run.mock.rules();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(
+        rules[0].condition,
+        RuleCondition::From(format!("@{CLAUDE_SENDER}"))
+    );
+    assert_eq!(
+        rules[0].copy_to.as_deref(),
+        Some(addresses[0].email.as_str())
+    );
+    let seen = observed(&run.policy).to_lowercase();
+    let local = addresses[0].email.split('@').next().unwrap().to_string();
+    assert!(!seen.contains(&local), "an observation leaked the address");
+    for approval in &approvals {
+        assert!(
+            !approval.to_lowercase().contains(&local),
+            "an approval named the address"
+        );
+    }
+    for code in run.mock.issued_codes() {
+        assert!(
+            !seen.contains(code.as_str()),
+            "an observation leaked the code"
+        );
+    }
     Ok(())
 }
