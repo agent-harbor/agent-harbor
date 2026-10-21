@@ -18,6 +18,7 @@ import { useNavigate, useSearchParams } from '@solidjs/router';
 import { LoginPage } from '@agent-harbor/platform-contract/auth';
 import { apiClient } from '~/lib/api';
 import { PlatformOnly } from '~/components/platform/PlatformOnly';
+import { resolvePostLoginTarget } from '~/lib/auth-redirect';
 
 function LoginForm() {
   const navigate = useNavigate();
@@ -26,7 +27,14 @@ function LoginForm() {
     const v = searchParams[key];
     return typeof v === 'string' ? v : undefined;
   };
-  return <LoginPage api={apiClient} navigate={navigate} getParam={getParam} />;
+  // Return the viewer to wherever they were denied. The redirect that sent them
+  // here records it in `next`; `resolvePostLoginTarget` applies it only to the
+  // page's plain dashboard default (so the invite flow keeps priority) and only
+  // when it names a same-document path (so `next` cannot become an open
+  // redirect).
+  const navigateAfterLogin = (path: string, options?: { replace?: boolean }) =>
+    navigate(resolvePostLoginTarget(path, getParam('next')), options);
+  return <LoginPage api={apiClient} navigate={navigateAfterLogin} getParam={getParam} />;
 }
 
 export default function LoginRoute() {
