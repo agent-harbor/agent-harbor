@@ -63,6 +63,9 @@ mail-parser = { workspace = true }
 password-hash = "0.5"
 rand = { version = "0.8", features = ["std"] }
 
+# M23 CM5 Tier 2: hex of the digest of the harness-read rule text in the
+# verification record.
+hex = { workspace = true }
 # M23 CM5: signs Google service-account JWT-bearer assertions (RS256, RFC 7523)
 # for the Google Workspace forwarding playbook.
 jsonwebtoken = { version = "10.0", default-features = false, features = [
@@ -72,6 +75,8 @@ jsonwebtoken = { version = "10.0", default-features = false, features = [
 # Regular expressions
 regex = "1.10"
 reqwest = { workspace = true }
+# M23 CM5 Tier 2: SHA-256 of the harness-read rule text (verification record).
+sha2 = { workspace = true }
 # M23 CM5: loopback checks of hermetic playbook targets (`url::Host`).
 url = { workspace = true }
 

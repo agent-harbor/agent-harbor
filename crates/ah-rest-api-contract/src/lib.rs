@@ -44,9 +44,10 @@ pub use link_map::{
 };
 pub use llm_proxy::*;
 pub use login_mailboxes::{
-    CreateLoginMailboxRequest, LoginMailboxAddressResponse, LoginMailboxView,
-    OpenPendingLoginRequest, OpenPendingLoginResponse, PendingLoginSummary,
-    TakePendingLoginResponse, login_mailbox_problem,
+    ActivateLoginMailboxRequest, CreateLoginMailboxRequest, LoginMailboxAddressResponse,
+    LoginMailboxArrival, LoginMailboxView, NegativeProbeRecord, OpenPendingLoginRequest,
+    OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
+    login_mailbox_problem,
 };
 pub use recording::*;
 pub use speculation::*;

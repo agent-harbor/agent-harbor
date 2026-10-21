@@ -157,15 +157,17 @@ pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
 /// point, Inbound Email M3B): the tenant-scoped owner rows whose mailbox ids
 /// key the tenant-less login tables.
 pub use inbound_login_mailbox_owners::{
-    ClosePendingOutcome, InboundLoginMailboxOwners, LOGIN_MAILBOX_OWNERS_TABLE, LoginMailboxChange,
+    CHANNEL_STATE_ACTIVE, CHANNEL_STATE_PENDING_VERIFICATION, ClosePendingOutcome,
+    InboundLoginMailboxOwners, LOGIN_MAILBOX_OWNERS_TABLE, LoginArrivalRow, LoginMailboxChange,
     LoginMailboxCreateOutcome, LoginMailboxOwnerRow, NewLoginMailbox, NewPendingLogin,
     RotatedAddress,
 };
 /// Shared login-mailbox state of the inbound email bridge: the login address
 /// registry, pending logins and the sealed login mail held for them.
 pub use inbound_login_mailboxes::{
-    HoldOutcome, INBOUND_LOGIN_MAIL_KEY_ENV, InboundLoginMailboxStore, LoginAddressRow,
-    LoginMailKey, LoginRequestRow, NewLoginRequest, TakeOutcome, login_token_sha256,
+    HoldOutcome, INBOUND_LOGIN_MAIL_KEY_ENV, InboundLoginMailboxStore, LOGIN_ARRIVAL_RETENTION_MS,
+    LoginAddressRow, LoginMailKey, LoginRequestRow, NewLoginRequest, TakeOutcome,
+    login_token_sha256,
 };
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
