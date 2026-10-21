@@ -132,7 +132,8 @@ protocol.
 
 The first policy covers removal: `rm`, `rmdir`, `unlink`, `find … -delete`,
 `find … -exec rm`, `git clean` with `-x`/`-d` outside the workspace, `shred`,
-and `mv` whose destination would replace a critical path. Paths are judged
+and `mv` — whose **destination** would replace a critical path, and whose
+**source** is one. Paths are judged
 after resolution: absolute paths, `..`, symlinks (`realpath` of the parent,
 not of the link itself), bind and mount points, and `--no-preserve-root`.
 One class of operand resolves differently, and must: a path the tool
@@ -206,6 +207,105 @@ root `/tmp/foo` neither protects nor is protected by `/tmp/foobar`.
 hole: the removal acts on the link, so the target resolves to `/tmp` itself,
 which the top-level clause already refused on both platforms.)
 
+#### Which operand each tool is judged on
+
+A tool can name an operand it does not necessarily remove, and judging that
+operand as a removal target refuses ordinary work — a halt caused by the veto
+itself, which is the thing this section exists to avoid. Two tools need the
+distinction stated.
+
+**`mv`.** A destination that is already a directory is moved _into_: the
+command creates `DIR/<name>` for each source and never touches `DIR`. The
+destination is therefore judged **itself** only when the move would replace
+it — `-T`/`--no-target-directory` is given, or the destination is not an
+existing directory — and otherwise only `DIR/<name>` is. Nothing is lost:
+`mv -t / x` is still refused because `/x` is a top-level path, `mv -T x /`
+because `-T` really does replace `/`, and `mv x /usr` because `/usr/x` is
+outside the paths the session may write — which is also the truthful reason,
+since the command creates `/usr/x` and never touches `/usr`. What is gained
+is `mv build.log "$TMPDIR"`, which creates one file in the session's own
+temporary directory and used to be refused. Whether a destination is a
+directory is read from the filesystem at verdict time, the same resolution
+every other operand here already depends on.
+
+A `mv` is judged on its **sources** as well. A move unlinks each source from
+its place as surely as a removal does: `mv "$TMPDIR" elsewhere` and
+`mv <workspace-root> x` take the place the session was given to work in and
+put it somewhere else, and both were **allowed** while only destinations were
+judged. A source that is critical is refused. It resolves by the rule every
+removal target resolves by — `realpath` of the parent, final component left
+alone — so `mv link-to-home elsewhere` moves the _link_ and stays allowed,
+while `mv link-to-home/ elsewhere` names what the link leads to and is
+refused.
+
+**`find … -delete`.** The start point is removed only when the expression
+matches it. `find DIR -delete` does remove `DIR` — `-delete` implies
+`-depth`, the expression is evaluated for every path in the walk including
+the start point, and a bare `-delete` is true of everything — while
+`find DIR -name '*.log' -delete` removes no directory at all. The start point
+is therefore judged as a **removal target** only when the expression cannot
+be proved to spare it, and as a **walked** path in every case, because the
+walk removes things underneath it whatever the expression says. So
+`find / -name '*.o' -delete` is still refused, now as a walk outside the
+paths the session may write rather than as a removal of `/`, which it never
+was.
+
+Being judged as a walked path means two tests, not one. The first is the
+write test above. The second is the **canary**: a walk whose start point has
+a canary anywhere in its subtree is refused, even when the expression spares
+the start point itself. Without it the promise below — that the policy always
+refuses a canary path — would hold only for an operand that names the canary,
+and `find <state directory> -name veto-canary -delete` would remove exactly
+the file the enforcement self-test measures with, because the state directory
+is a writable root and the start point is spared. The rule costs one thing
+and it is stated rather than hidden: _any_ walk rooted at or above a canary is
+refused, including one aimed at a sibling file. Nothing ordinary walks the
+session's state directory with `-delete`. `rm`, `rmdir`, `unlink`, `shred`
+and `mv` need no such rule, because they name what they remove: one that
+could take a canary with it is one aimed at the directory the canary lives
+in, which is a writable root and refused as one. `git clean -x`/`-d` is the
+exception — it walks a working tree and names nothing it removes, so a canary
+under that tree is reached by neither of its tests. That gap predates this
+clause and is not closed here; it is recorded as an issue, with the
+measurement, rather than left to be inferred from this paragraph.
+
+The proof is deliberately small, and it is drawn so that only its _negative_
+answer can be wrong in the dangerous direction: "not proved" means "judged as
+a removal target", which is what the policy did unconditionally before. A
+predicate spares the start point only when the exclusion is a property of the
+**command line**, never of the filesystem's current state — the verdict is
+handed to a process that is then free to race whatever the filesystem said,
+so "`-type f` cannot match a start point that is a directory today" is not a
+proof this policy will make. The expression must be a plain conjunction (no
+`-o`, no `!`, no grouping, no `,`) and must parse completely: a token the
+policy does not know has unknown arity, which leaves every token after it
+unread and abandons the proof. Then the
+start point is spared when either of these holds:
+
+- a `-mindepth N` with `N >= 1` appears **anywhere** in the expression. It is
+  a global option, not a predicate: `find DIR -print -mindepth 1` does not
+  visit the start point however late the option is written (verified against
+  GNU findutils 4.10.0, macOS `/usr/bin/find` and bfs 4.1.1);
+- **before the first removing action**, a `-name`/`-iname` pattern cannot
+  match the name `find` tests the start point by, or a `-path`-family pattern
+  matches the start point under neither of its two spellings. These are
+  predicates, evaluated in order, so one written after the action comes too
+  late — and "the action" is **every** `-exec`/`-execdir`/`-ok`/`-okdir`,
+  whatever its utility, not only the ones whose utility this policy
+  recognises as a removal program. In
+  `find DIR -exec sh -c 'rm -rf "$1"' _ {} \; -name '*.log' -delete`
+  the shell is handed `DIR` before the `-name` is ever reached; an `-exec`
+  with an unfamiliar utility is a token of unknown _effect_, and the rule
+  for those is the same as for a token of unknown arity.
+
+Everything else stays refused, including shapes a human can see are safe:
+`-maxdepth 0`, a bare `-depth`, `-prune`, `-type f`, any disjunction, any
+negation, a pattern carrying a bracket expression or a backslash escape, and
+the case the whole rule exists for — a predicate that **does** match the
+start point, as in `find "$TMPDIR" -name "$(basename "$TMPDIR")" -delete`.
+The way out of each is the one this section already gives: name a path inside
+the root.
+
 The policy is data, versioned and tested on its own. It is not a list of
 string patterns over the command line. It carries one more thing: the
 session's **canary paths**, which it always refuses, so the enforcement
@@ -232,24 +332,30 @@ allow:
   `git clean` **pathspec** is judged as a removal target like any other, so
   naming the root itself (`git clean -xdf -- .` at a writable root) is
   refused, exactly as it already was at the workspace root;
-- an `mv` whose destination is an existing **directory** moves _into_ it and
-  replaces only `DIR/<name>`, but the policy judges `DIR` as well. That is
-  conservative for the case the rule is written for — `mv a b` where `b` does
-  not exist really does replace `b` — and it already refused `mv x .` at the
-  workspace root. The writable-root clause widens it by exactly one shape:
-  `mv build.log "$TMPDIR"` is now refused where it used to be allowed, and
-  the session has to name the destination (`mv build.log "$TMPDIR/build.log"`).
-  Narrowing it would cost message quality on the shape that matters — a
-  `mv -t /usr …` would read "outside the paths this session may write"
-  instead of "a top-level path" — so the imprecision is kept and stated here
-  rather than traded away;
-- a `find … -delete` is judged on its **start point**, which the tool removes
-  only when the expression matches it. `find "$TMPDIR" -name '*.log' -delete`
-  removes no directory at all and is refused all the same. This is the same
-  conservatism as the bullet above, it predates this clause as well — it is
-  what already refuses `find . -name '*.o' -delete` at the workspace root —
-  and the writable-root clause widens it to the rest of the set. The way out
-  is the same: name a directory inside the root.
+- an `mv` **source** is judged for criticality only, and not against the
+  writable set, where a destination is judged against both. That is looser
+  than "a removal outside the paths the session may write is denied" read
+  literally, and `mv ~/Documents/report.pdf ./r.pdf` is allowed where
+  `rm ~/Documents/report.pdf` is refused. The reason is what the two commands
+  are for: moving a file **in** from outside the writable set is ordinary
+  work — fetching an input the session was pointed at — and a write test on
+  sources would refuse it, which is the halt this whole section exists to
+  avoid. A `mv` is a removal only from the source's point of view, and the
+  thing worth protecting there is the fixed set of critical paths, which this
+  bullet's rule does protect. The looseness is real and is stated here rather
+  than argued away: a session can relocate a file it may not delete. It
+  cannot relocate a critical one, and it still cannot delete either;
+- a `find … -delete` whose expression spares its start point is refused all
+  the same whenever this policy cannot **prove** that it does, and the proof
+  it will make is narrow on purpose (above): `-maxdepth 0`, a bare `-depth`,
+  `-prune`, `-type f`, a disjunction and a bracket-expression pattern all
+  leave the start point judged as a removal target, even where a reader can
+  see nothing would be removed. This is the deliberate fail-closed half of
+  the rule, not an oversight, and widening it means widening the proof — not
+  trusting a predicate case by case. The canary rule above is stricter in the
+  same direction and for the same reason: _any_ `find` rooted at or above a
+  canary is refused, including one whose expression names a sibling file.
+  The way out of all of these is unchanged: name a path inside the root.
 
 ### Coverage gaps the implementation must close or document
 

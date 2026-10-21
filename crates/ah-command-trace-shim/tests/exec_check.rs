@@ -271,10 +271,17 @@ fn test_exec_check_denies_and_fails_closed() {
             "the filesystem root",
         ),
         (
-            "find / -delete",
+            // `-name needle` cannot match the name `find` tests the start
+            // point by (`/`), so this command never removes `/` itself — it
+            // walks `/` and removes everything under it that matches, which
+            // the write test refuses and names. The start point is kept
+            // filtered on purpose: a bare `find / -delete` here would really
+            // run if a defence layer were removed, which is exactly what a
+            // falsifying mutation does.
+            "find / -delete, which walks a tree the session may not write",
             workspace.clone(),
             "find / -name needle -delete".to_string(),
-            "the filesystem root",
+            "outside the paths this session may write",
         ),
         (
             "git clean -xdf in an ancestor of the workspace",

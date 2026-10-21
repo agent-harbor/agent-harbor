@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-21
   :observed_in: agent-harbor fsa-corpus @ 5ff823983 (FSA2 round B); one local Codex 0.162.1 rollout, structure only; FSA1 audit reports
   :area: crates/ah-agents/src/session_watchers/codex.rs (=convert_response_item_message=, =is_terminal_environment_context=)
@@ -61,3 +61,19 @@
   a spurious event, not a lost one; recorded in
   docs/research/Codex-Session-File-Format.md § "Records that convert to no
   event".
+
+* Resolution
+
+  Fixed on =agents= by 3d894c80e ("give legacy Codex rollouts their cwd and
+  stop importing injected instructions as prompts", FSA2m), which reached
+  this branch in the merge that landed FSA2 round B. The reader classifies
+  every fragment of Codex's =CONTEXTUAL_USER_FRAGMENTS= per text item
+  (=InjectedFragment=), as suggested above: the environment context, user
+  instructions and skills project to no event, a user shell command to a
+  tool call and its result, and =<turn_aborted>= and
+  =<subagent_notification>= to =Unknown= events with their raw record. The
+  merge adds the audit reason: a message of injected context that projects
+  to nothing is reported as =injected-context= (=environment-context= when
+  it holds only environment contexts). Pinned by
+  =injected_context_messages_report_their_no_event_reason= in
+  =session_watchers::codex::tests=, next to the FSA2m tests of the fix.

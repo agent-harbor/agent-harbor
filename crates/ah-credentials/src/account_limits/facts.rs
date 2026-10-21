@@ -419,6 +419,8 @@ async fn read_factor_sidecar(
         public_key_sec1: None,
         rp_id: None,
         origin: None,
+        local_only: false,
+        verified_at: None,
     })
 }
 

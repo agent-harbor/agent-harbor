@@ -1081,6 +1081,14 @@ landed.
   variant =inter_agent_communication_metadata=", and
   =test_token_usage_record_…_are_handed_on= fails with "an unknown record
   type was not handed on".
+- Merge with =agents=: 3d894c80e (FSA2m) had meanwhile fixed the
+  injected-context issue this round recorded, with =InjectedFragment= and
+  the held legacy header. The merge keeps both. A user message of injected
+  context that projects to nothing now reports =injected-context=, or
+  =environment-context= when it holds only environment contexts
+  (=injected_context_messages_report_their_no_event_reason=). The issue is
+  closed as resolved by that commit, and the research doc's "Records that
+  convert to no event" follows the "Injected user messages" rules.
 
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:

@@ -44,6 +44,7 @@ pub mod gmail;
 pub mod gmail_api;
 pub mod graph_api;
 pub mod html;
+pub mod manual;
 pub mod outline;
 pub mod outlook;
 pub mod proton;
@@ -66,6 +67,7 @@ pub use graph_api::{
     DeviceCodeGrant, DeviceCodeSignIn, GraphApiPlaybook, GraphRules, GraphToken, MicrosoftAccount,
 };
 pub use html::Locator;
+pub use manual::{ManualRecipe, generic_recipe, manual_recipe};
 pub use outline::{ElementRef, FoundText, Outline, OutlineElement, RefAction};
 pub use outlook::{OutlookUiLocators, OutlookUiPlaybook, parse_outlook_rule};
 pub use proton::{ProtonUiLocators, ProtonUiPlaybook, parse_proton_row};

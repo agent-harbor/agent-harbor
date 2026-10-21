@@ -87,8 +87,13 @@ pub enum CodexNoEventReason {
     /// Any other `event_msg` but `task_complete`: UI events that mirror
     /// response items.
     UiEvent,
-    /// A user message that is exactly Codex's `<environment_context>` block.
+    /// A user message whose only fragments are Codex's
+    /// `<environment_context>` (`InjectedFragment::EnvironmentContext`).
     EnvironmentContext,
+    /// A user message of other context Codex injects and that projects to
+    /// nothing: user instructions (`AGENTS.md`), a skill, or a mix with the
+    /// environment context (`InjectedFragment`).
+    InjectedContext,
     /// A message, or a user-message event, with no text (an image-only
     /// prompt, or an empty one).
     EmptyContent,
@@ -114,6 +119,7 @@ impl CodexNoEventReason {
             Self::UserMessageEvent => "user-message-event",
             Self::UiEvent => "ui-event",
             Self::EnvironmentContext => "environment-context",
+            Self::InjectedContext => "injected-context",
             Self::EmptyContent => "empty-content",
             Self::Instructions => "instructions",
             Self::OtherRole => "other-role",
@@ -122,12 +128,6 @@ impl CodexNoEventReason {
             Self::Incomplete => "incomplete",
         }
     }
-}
-
-/// What one rollout record projects to.
-enum Projection {
-    Events(Vec<SessionFileEvent>),
-    NoEvent(CodexNoEventReason),
 }
 
 /// Incrementally frame and project Codex rollout JSONL bytes.
@@ -139,9 +139,27 @@ enum Projection {
 /// live watcher does. A single record can project to multiple events (for
 /// example, a terminal legacy `local_shell_call` becomes `ToolUse` followed by
 /// `ToolResult`) or no events when the record contains execution metadata.
+///
+/// # A header that names no working directory is held back
+///
+/// A rollout written before Codex 0.32 has no cwd in its header line: Codex
+/// recorded it only in the `<environment_context>` user message it injected
+/// as the second or third item (`docs/research/Codex-Session-File-Format.md`
+/// § "Legacy rollouts"). So the parser keeps per-session state: a
+/// `SessionHeader` whose `cwd` is empty is held back, an environment context
+/// that arrives while it is held fills its `cwd`, and the header is released
+/// with that record's result. It is also released, still without a cwd, in
+/// front of the first record that projects conversation, so it always precedes
+/// every conversation event and a session that recorded no environment
+/// context is not delayed further. A current rollout's `session_meta` always
+/// names its cwd and is never held; the same rule would apply to one that did
+/// not. A header held at the end of the input is released by
+/// [`Self::finish`] or [`Self::release_held_header`].
 #[derive(Debug)]
 pub struct CodexSessionEventParser {
     jsonl: IncrementalJsonlParser,
+    /// A `SessionHeader` with no cwd, waiting for the environment context.
+    held_header: Option<SessionFileEvent>,
 }
 
 impl CodexSessionEventParser {
@@ -149,6 +167,7 @@ impl CodexSessionEventParser {
     pub fn new(start_offset: u64) -> Self {
         Self {
             jsonl: IncrementalJsonlParser::new(start_offset),
+            held_header: None,
         }
     }
 
@@ -165,28 +184,86 @@ impl CodexSessionEventParser {
             .parse_new_content(content)
             .into_iter()
             .map(|(line_offset, json_line)| {
-                CodexSessionWatcher::project_entry(line_offset, &json_line)
+                let projected = CodexSessionWatcher::project_record(line_offset, &json_line);
+                self.sequence(projected)
             })
             .collect()
     }
 
-    /// Project the final buffered record of a completed rollout, if any.
+    /// Apply the held-header rule (see the type's docs) to one record's
+    /// projection. A record that fails to parse leaves a held header held.
+    fn sequence(
+        &mut self,
+        projected: SessionWatcherResult<ProjectedRecord>,
+    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+        let ProjectedRecord {
+            mut events,
+            environment_cwd,
+            ..
+        } = projected?;
+
+        let mut cwd_filled = false;
+        if let (Some(cwd), Some(header)) = (environment_cwd, self.held_header.as_mut()) {
+            if let SessionEntryType::SessionHeader {
+                cwd: header_cwd, ..
+            } = &mut header.entry_type
+            {
+                *header_cwd = cwd;
+                cwd_filled = true;
+            }
+        }
+
+        if self.held_header.is_none() {
+            if let Some(index) = events.iter().position(|event| {
+                matches!(&event.entry_type,
+                    SessionEntryType::SessionHeader { cwd, .. } if cwd.trim().is_empty())
+            }) {
+                self.held_header = Some(events.remove(index));
+            }
+        }
+
+        if cwd_filled || !events.is_empty() {
+            if let Some(header) = self.held_header.take() {
+                events.insert(0, header);
+            }
+        }
+        Ok(events)
+    }
+
+    /// Project the final buffered record of a completed rollout, if any, and
+    /// release a header still held at the end of the input.
     ///
     /// JSON Lines permits the last value to omit a line terminator. Feeding a
     /// synthetic delimiter through the same incremental framer preserves the
     /// live parser's trimming and UTF-8 behavior. The parser's public offset is
     /// restored to the physical file length, so the synthetic byte can never
-    /// leak into offsets reported to callers.
+    /// leak into offsets reported to callers. When the final record fails to
+    /// parse, its error is returned and a held header stays available from
+    /// [`Self::release_held_header`].
     pub fn finish(&mut self) -> Option<SessionWatcherResult<Vec<SessionFileEvent>>> {
         if !self.jsonl.has_partial_line() {
-            return None;
+            return self.release_held_header().map(|header| Ok(vec![header]));
         }
 
         let physical_end = self.jsonl.offset();
         let mut projected = self.parse_new_content(b"\n");
         self.jsonl.reset(physical_end);
         debug_assert!(projected.len() <= 1);
-        projected.pop()
+        projected.pop().map(|result| {
+            result.map(|mut events| {
+                events.extend(self.release_held_header());
+                events
+            })
+        })
+    }
+
+    /// Release the header held for its environment context, if any.
+    ///
+    /// The live watcher calls this when it has read to the end of the file
+    /// and when it stops, so a rollout that never records an environment
+    /// context still yields its header.
+    pub fn release_held_header(&mut self) -> Option<SessionFileEvent> {
+        self.held_header.take()
     }
 
     /// Return the physical byte offset consumed from the rollout.
@@ -200,8 +277,217 @@ impl CodexSessionEventParser {
     }
 
     /// Clear buffered data and resume at a new physical file offset.
+    ///
+    /// A held header is discarded with the buffered bytes: it belonged to the
+    /// content before the reset, which is read again (a truncated file) or
+    /// replaced. The watcher releases it whenever it reaches the end of the
+    /// file, so a reopen of a replaced file never discards one.
     pub fn reset(&mut self, new_offset: u64) {
         self.jsonl.reset(new_offset);
+        self.held_header = None;
+    }
+}
+
+/// What one rollout record projects to, before the
+/// [`CodexSessionEventParser`]'s held-header rule applies.
+#[derive(Debug)]
+struct ProjectedRecord {
+    events: Vec<SessionFileEvent>,
+    /// The working directory an injected `<environment_context>` user
+    /// message in this record names.
+    environment_cwd: Option<String>,
+    /// Why the record projects to no event, when `events` is empty.
+    no_event_reason: Option<CodexNoEventReason>,
+}
+
+impl ProjectedRecord {
+    /// A record that carries no conversation, for a documented reason.
+    fn no_event(reason: CodexNoEventReason) -> Self {
+        Self {
+            events: Vec::new(),
+            environment_cwd: None,
+            no_event_reason: Some(reason),
+        }
+    }
+}
+
+impl From<Vec<SessionFileEvent>> for ProjectedRecord {
+    fn from(events: Vec<SessionFileEvent>) -> Self {
+        Self {
+            events,
+            environment_cwd: None,
+            no_event_reason: None,
+        }
+    }
+}
+
+/// A fragment Codex injects as one text item of a `user`-role message: model
+/// context of Codex's own, not something the user typed
+/// (`codex-rs/core/src/contextual_user_message.rs`,
+/// `CONTEXTUAL_USER_FRAGMENTS`). Codex keeps every one of them out of the
+/// transcript it shows (`docs/research/Codex-Session-File-Format.md`
+/// § "Injected user messages" has the history and the census), so none
+/// becomes a `UserMessage`. What each projects to depends on what it records:
+///
+/// | fragment                  | projects to                                   |
+/// | ------------------------- | --------------------------------------------- |
+/// | [`Self::EnvironmentContext`]  | nothing; its cwd fills a held header      |
+/// | [`Self::UserInstructions`]    | nothing (prompt scaffolding)              |
+/// | [`Self::Skill`]               | nothing (prompt scaffolding)              |
+/// | [`Self::UserShellCommand`]    | `ToolUse` + `ToolResult`                  |
+/// | [`Self::TurnAborted`]         | `Unknown`, carried raw                    |
+/// | [`Self::SubagentNotification`] | `Unknown`, carried raw                   |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InjectedFragment {
+    /// `<environment_context>`: terminal settings (cwd, shell, sandbox and
+    /// approval policy, date) from openai/codex#2243 (2025-08-14). Every
+    /// field it holds is also in the `turn_context` record (or, before 0.32,
+    /// nowhere else but the cwd, which the parser lifts into the header).
+    EnvironmentContext,
+    /// The user's instructions (`AGENTS.md`, the `instructions` config):
+    /// `<user_instructions>` until 0.53, then (openai/codex#6010, 0.54)
+    /// `# AGENTS.md instructions for <dir>` … `</INSTRUCTIONS>`, and by 0.160
+    /// `# AGENTS.md instructions` without the directory. Input to
+    /// the model, like the `developer` messages (which also project to
+    /// nothing); Codex's memory pipeline drops it as "prompt scaffolding
+    /// rather than conversation content" (`is_memory_excluded_contextual_user_fragment`).
+    UserInstructions,
+    /// `<skill>`: a skill's `SKILL.md`, injected when the user names one. The
+    /// same kind of scaffolding as [`Self::UserInstructions`] (Codex's memory
+    /// drops both); the prompt that named the skill is a message of its own.
+    Skill,
+    /// `<user_shell_command>`: a command the user ran from the composer
+    /// (`!cmd`), with its exit code, duration and output
+    /// (`codex-rs/core/src/user_shell_command.rs`). It is a tool execution
+    /// the user started, so it projects as one.
+    UserShellCommand,
+    /// `<turn_aborted>`: the marker Codex adds when the user interrupts a
+    /// turn (`codex-rs/core/src/tasks/mod.rs`). Like `task_complete`, it is a
+    /// turn boundary, so it is carried as an `Unknown` event with its raw
+    /// record.
+    TurnAborted,
+    /// `<subagent_notification>`: a sub-agent's final status (`{"agent_path",
+    /// "status"}`, `codex-rs/core/src/session_prefix.rs`). The sub-agent's
+    /// own rollout holds its conversation; the notification is carried as an
+    /// `Unknown` event with its raw record, never as the user's prompt.
+    SubagentNotification,
+}
+
+impl InjectedFragment {
+    /// Each fragment's open and close markers. `# AGENTS.md instructions`
+    /// covers both the `… for <dir>` form and the later one without it.
+    const MARKERS: &'static [(Self, &'static str, &'static str)] = &[
+        (
+            Self::EnvironmentContext,
+            "<environment_context>",
+            "</environment_context>",
+        ),
+        (
+            Self::UserInstructions,
+            "<user_instructions>",
+            "</user_instructions>",
+        ),
+        (
+            Self::UserInstructions,
+            "# AGENTS.md instructions",
+            "</INSTRUCTIONS>",
+        ),
+        (Self::Skill, "<skill>", "</skill>"),
+        (
+            Self::UserShellCommand,
+            "<user_shell_command>",
+            "</user_shell_command>",
+        ),
+        (Self::TurnAborted, "<turn_aborted>", "</turn_aborted>"),
+        (
+            Self::SubagentNotification,
+            "<subagent_notification>",
+            "</subagent_notification>",
+        ),
+    ];
+
+    /// The fragment `text` is, when it is one whole.
+    ///
+    /// Requiring the complete outer wrapper keeps an ordinary prompt that
+    /// merely mentions a marker a prompt, while covering the variations in
+    /// the fields Codex puts inside. This mirrors Codex's
+    /// `ContextualUserFragmentDefinition::matches_text`
+    /// (`codex-rs/instructions/src/fragment.rs`): outer whitespace is
+    /// ignored, marker case is ASCII-insensitive, and no particular separator
+    /// between a marker and its body is required. Unlike Codex, the two
+    /// markers may not overlap.
+    fn of(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let has = |marker: &str, at_start: bool| {
+            let candidate = if at_start {
+                text.get(..marker.len())
+            } else {
+                text.get(text.len().saturating_sub(marker.len())..)
+            };
+            candidate.is_some_and(|candidate| candidate.eq_ignore_ascii_case(marker))
+        };
+        Self::MARKERS
+            .iter()
+            .find(|(_, open, close)| {
+                text.len() >= open.len() + close.len() && has(open, true) && has(close, false)
+            })
+            .map(|(fragment, _, _)| *fragment)
+    }
+
+    /// What this fragment, item `index` of the message at `line_offset`,
+    /// projects to.
+    fn entries(self, line_offset: u64, index: usize, text: &str) -> Vec<SessionEntryType> {
+        match self {
+            Self::EnvironmentContext | Self::UserInstructions | Self::Skill => Vec::new(),
+            Self::UserShellCommand => match Self::user_shell_command(text) {
+                Some((command, result)) => {
+                    let tool_id = format!("user-shell-command-{line_offset}-{index}");
+                    // Codex writes `Exit code: <n>` first in the result.
+                    let is_error = result
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix("Exit code:"))
+                        .and_then(|code| code.trim().parse::<i64>().ok())
+                        .is_some_and(|code| code != 0);
+                    vec![
+                        SessionEntryType::ToolUse {
+                            tool_name: "Bash".to_string(),
+                            tool_id: Some(tool_id.clone()),
+                            args: serde_json::json!({
+                                "command": command,
+                                "initiator": "user",
+                            }),
+                        },
+                        SessionEntryType::ToolResult {
+                            tool_id,
+                            content: result.to_string(),
+                            is_error,
+                        },
+                    ]
+                }
+                None => vec![SessionEntryType::Unknown {
+                    description: "Codex user_shell_command without <command> and <result>".into(),
+                }],
+            },
+            Self::TurnAborted => vec![SessionEntryType::Unknown {
+                description: "Codex turn_aborted".into(),
+            }],
+            Self::SubagentNotification => vec![SessionEntryType::Unknown {
+                description: "Codex subagent_notification".into(),
+            }],
+        }
+    }
+
+    /// The command and the result body of a `<user_shell_command>` fragment:
+    /// `<command>\n{command}\n</command>\n<result>\n{result}\n</result>`.
+    /// The command is the text up to the first `</command>`, and the result
+    /// runs to the last `</result>`, since neither is escaped and the output
+    /// may contain anything.
+    fn user_shell_command(text: &str) -> Option<(&str, &str)> {
+        let (_, rest) = text.split_once("<command>")?;
+        let (command, rest) = rest.split_once("</command>")?;
+        let (_, rest) = rest.split_once("<result>")?;
+        let (result, _) = rest.rsplit_once("</result>")?;
+        Some((command.trim(), result.trim()))
     }
 }
 
@@ -270,7 +556,9 @@ impl CodexSessionWatcher {
         self
     }
 
-    /// Project one complete Codex rollout record into semantic events.
+    /// Project one complete Codex rollout record into semantic events, with
+    /// the working directory its injected environment context names (which
+    /// the [`CodexSessionEventParser`] gives to a header that has none).
     ///
     /// Most entry types produce a single event, but `LocalShellCall` entries
     /// with output produce two events: a `ToolUse` followed by a `ToolResult`.
@@ -278,23 +566,15 @@ impl CodexSessionWatcher {
     /// Records that carry no conversation produce no events, each for a
     /// documented [`CodexNoEventReason`]. A record of a type this reader does
     /// not know is handed on as one `Unknown` event with its raw line, never
-    /// refused. Byte framing belongs to [`CodexSessionEventParser`], which is
-    /// the reusable public API.
-    fn project_entry(
-        line_offset: u64,
-        json_line: &str,
-    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+    /// refused. Byte framing and the per-session held-header rule belong to
+    /// [`CodexSessionEventParser`], which is the reusable public API.
+    fn project_record(line_offset: u64, json_line: &str) -> SessionWatcherResult<ProjectedRecord> {
         let raw_value: serde_json::Value =
             serde_json::from_str(json_line).map_err(|e| SessionWatcherError::JsonParse {
                 offset: line_offset,
                 message: format!("Failed to parse Codex rollout JSON: {}", e),
             })?;
-        Ok(
-            match Self::project_value(line_offset, json_line, &raw_value)? {
-                Projection::Events(events) => events,
-                Projection::NoEvent(_) => Vec::new(),
-            },
-        )
+        Self::project_value(line_offset, json_line, &raw_value)
     }
 
     /// Why `record`, one parsed rollout line, projects to no event.
@@ -306,8 +586,8 @@ impl CodexSessionWatcher {
     /// (`specs/Fleet-Session-Archive.md` §6).
     pub fn no_event_reason(record: &serde_json::Value) -> Option<CodexNoEventReason> {
         match Self::project_value(0, "", record) {
-            Ok(Projection::NoEvent(reason)) => Some(reason),
-            Ok(Projection::Events(_)) | Err(_) => None,
+            Ok(projected) if projected.events.is_empty() => projected.no_event_reason,
+            Ok(_) | Err(_) => None,
         }
     }
 
@@ -330,13 +610,13 @@ impl CodexSessionWatcher {
         line_offset: u64,
         json_line: &str,
         raw_value: &serde_json::Value,
-    ) -> SessionWatcherResult<Projection> {
+    ) -> SessionWatcherResult<ProjectedRecord> {
         match raw_value.get("type").and_then(|value| value.as_str()) {
             Some("session_meta") => {
                 return Ok(
                     match Self::parse_current_session_meta(line_offset, json_line, raw_value) {
-                        Some(event) => Projection::Events(vec![event]),
-                        None => Projection::NoEvent(CodexNoEventReason::Incomplete),
+                        Some(event) => vec![event].into(),
+                        None => ProjectedRecord::no_event(CodexNoEventReason::Incomplete),
                     },
                 );
             }
@@ -353,11 +633,11 @@ impl CodexSessionWatcher {
                     AgentType::Codex,
                 );
                 event.raw_json = Some(json_line.to_owned());
-                return Ok(Projection::Events(vec![event]));
+                return Ok(vec![event].into());
             }
             Some("response_item") => {
                 let Some(payload) = raw_value.get("payload") else {
-                    return Ok(Projection::NoEvent(CodexNoEventReason::Incomplete));
+                    return Ok(ProjectedRecord::no_event(CodexNoEventReason::Incomplete));
                 };
                 return Ok(Self::project_response_item(line_offset, json_line, payload));
             }
@@ -373,15 +653,15 @@ impl CodexSessionWatcher {
             // Untyped records only exist in pre-0.32 rollouts: the
             // `SessionMeta` header and `record_type` state snapshots.
             None => {
-                if let Some(projection) =
+                if let Some(projected) =
                     Self::parse_legacy_untyped_line(line_offset, json_line, raw_value)
                 {
-                    return Ok(projection);
+                    return Ok(projected);
                 }
             }
             Some(record_type) => {
                 if let Some(reason) = Self::non_conversational_reason(record_type, raw_value) {
-                    return Ok(Projection::NoEvent(reason));
+                    return Ok(ProjectedRecord::no_event(reason));
                 }
                 // A Codex record (it has the `type` + `payload` envelope) of
                 // a type this reader does not know: Codex adds record types
@@ -393,11 +673,12 @@ impl CodexSessionWatcher {
                 if !Self::ROLLOUT_LINE_FALLBACK_TYPES.contains(&record_type)
                     && raw_value.get("payload").is_some()
                 {
-                    return Ok(Projection::Events(vec![Self::unknown_record_event(
+                    return Ok(vec![Self::unknown_record_event(
                         line_offset,
                         json_line,
                         record_type,
-                    )]));
+                    )]
+                    .into());
                 }
             }
         }
@@ -481,7 +762,16 @@ impl CodexSessionWatcher {
             }
         }
 
-        Ok(Projection::Events(events))
+        Ok(events.into())
+    }
+
+    /// The events of one record, without the parser's held-header rule.
+    #[cfg(test)]
+    fn project_entry(
+        line_offset: u64,
+        json_line: &str,
+    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+        Self::project_record(line_offset, json_line).map(|record| record.events)
     }
 
     #[cfg(test)]
@@ -537,25 +827,59 @@ impl CodexSessionWatcher {
     }
 
     /// Project one `ResponseItem` (the `payload` of a current
-    /// `response_item` line, or a bare legacy line) to at most one event.
+    /// `response_item` line, or a bare legacy line) to its events (one,
+    /// except for a user message with [`InjectedFragment`]s), and take the
+    /// cwd from an injected environment context.
     fn project_response_item(
         line_offset: u64,
         json_line: &str,
         payload: &serde_json::Value,
-    ) -> Projection {
-        let entry_type = match Self::response_item_entry_type(payload) {
-            Ok(entry_type) => entry_type,
-            Err(reason) => return Projection::NoEvent(reason),
-        };
+    ) -> ProjectedRecord {
+        let environment_cwd = Self::environment_context_cwd(payload);
+        let (entries, no_event_reason) =
+            match Self::injected_user_message_entries(line_offset, payload) {
+                Some(entries) => {
+                    let reason = entries.is_empty().then(|| Self::injected_context_reason(payload));
+                    (entries, reason)
+                }
+                None => match Self::response_item_entry_type(payload) {
+                    Ok(entry_type) => (vec![entry_type], None),
+                    Err(reason) => (Vec::new(), Some(reason)),
+                },
+            };
+        let events = entries
+            .into_iter()
+            .map(|entry_type| {
+                let mut event = SessionFileEvent::new(
+                    format!("codex-{}", Uuid::new_v4()),
+                    entry_type,
+                    line_offset,
+                    AgentType::Codex,
+                );
+                event.raw_json = Some(json_line.to_string());
+                event
+            })
+            .collect();
+        ProjectedRecord {
+            events,
+            environment_cwd,
+            no_event_reason,
+        }
+    }
 
-        let mut event = SessionFileEvent::new(
-            format!("codex-{}", Uuid::new_v4()),
-            entry_type,
-            line_offset,
-            AgentType::Codex,
-        );
-        event.raw_json = Some(json_line.to_string());
-        Projection::Events(vec![event])
+    /// Why a user message made only of [`InjectedFragment`]s that project to
+    /// nothing yields no event: `environment-context` when every fragment in
+    /// it is the environment context, `injected-context` otherwise (user
+    /// instructions, a skill, or a mix).
+    fn injected_context_reason(payload: &serde_json::Value) -> CodexNoEventReason {
+        if Self::message_text_items(payload)
+            .filter_map(InjectedFragment::of)
+            .all(|fragment| fragment == InjectedFragment::EnvironmentContext)
+        {
+            CodexNoEventReason::EnvironmentContext
+        } else {
+            CodexNoEventReason::InjectedContext
+        }
     }
 
     /// Why a top-level record of `record_type` carries no conversation, or
@@ -662,18 +986,20 @@ impl CodexSessionWatcher {
     /// - The first line, `SessionMetaWithGit`: `id` (the conversation UUID),
     ///   `timestamp`, `instructions` and an optional `git`
     ///   (`commit_hash`, `branch`, `repository_url`). It becomes the
-    ///   `SessionHeader`; the header records no working directory. Its
-    ///   timestamp is the session's start, so it stamps the event.
+    ///   `SessionHeader`. The header records no working directory: the
+    ///   [`CodexSessionEventParser`] holds it until the injected environment
+    ///   context supplies one. Its timestamp is the session's start, so it
+    ///   stamps the event.
     fn parse_legacy_untyped_line(
         line_offset: u64,
         json_line: &str,
         raw_value: &serde_json::Value,
-    ) -> Option<Projection> {
+    ) -> Option<ProjectedRecord> {
         // Only `state` is known; any other `record_type` is refused so that
         // the audit surfaces it instead of it vanishing as a no-event line.
         if let Some(record_type) = raw_value.get("record_type") {
             return (record_type.as_str() == Some("state"))
-                .then_some(Projection::NoEvent(CodexNoEventReason::StateSnapshot));
+                .then_some(ProjectedRecord::no_event(CodexNoEventReason::StateSnapshot));
         }
         if raw_value.get("payload").is_some() {
             return None;
@@ -700,7 +1026,7 @@ impl CodexSessionWatcher {
             event.detected_at = started_at.with_timezone(&chrono::Utc);
         }
         event.raw_json = Some(json_line.to_string());
-        Some(Projection::Events(vec![event]))
+        Some(vec![event].into())
     }
 
     /// The semantic entry a `response_item` payload carries, or why it
@@ -810,12 +1136,11 @@ impl CodexSessionWatcher {
         }
 
         match role {
-            // Codex 0.144 emits its automatically generated terminal context as
-            // a user-role response item immediately before the real prompt.
-            // It is execution metadata, not semantic user input, and recording
-            // it would add a spurious UserInput to every native AHR turn.
-            "user" if Self::is_terminal_environment_context(&content) => {
-                Err(CodexNoEventReason::EnvironmentContext)
+            // A user message that holds a fragment Codex injected is
+            // projected item by item (`project_response_item`); here, on the
+            // single-entry path, it carries no user prompt.
+            "user" if Self::has_injected_fragment(payload) => {
+                Err(Self::injected_context_reason(payload))
             }
             "user" => Ok(SessionEntryType::UserMessage { content }),
             "assistant" => Ok(SessionEntryType::AgentMessage {
@@ -830,28 +1155,100 @@ impl CodexSessionWatcher {
         }
     }
 
-    /// Identify the terminal metadata block injected by current Codex builds.
-    ///
-    /// Requiring the complete outer wrapper keeps an ordinary user prompt that
-    /// merely mentions `<environment_context>` visible as semantic input while
-    /// covering platform-specific variations in the fields Codex puts inside.
-    /// This intentionally mirrors Codex 0.144.1's
-    /// `context_fragments::matches_marked_text`: outer whitespace is ignored,
-    /// marker case is ASCII-insensitive, and no particular separator between a
-    /// marker and its body is required.
-    fn is_terminal_environment_context(content: &str) -> bool {
-        const OPEN: &str = "<environment_context>";
-        const CLOSE: &str = "</environment_context>";
+    /// Whether `payload` is a user-role `message`.
+    fn is_user_message(payload: &serde_json::Value) -> bool {
+        payload.get("type").and_then(serde_json::Value::as_str) == Some("message")
+            && payload.get("role").and_then(serde_json::Value::as_str) == Some("user")
+    }
 
-        let content = content.trim_start();
-        let starts_with_marker = content
-            .get(..OPEN.len())
-            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(OPEN));
-        let content = content.trim_end();
-        let ends_with_marker = content
-            .get(content.len().saturating_sub(CLOSE.len())..)
-            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(CLOSE));
-        starts_with_marker && ends_with_marker
+    /// Whether any text item of a message is an [`InjectedFragment`].
+    fn has_injected_fragment(payload: &serde_json::Value) -> bool {
+        Self::message_text_items(payload).any(|text| InjectedFragment::of(text).is_some())
+    }
+
+    /// The entries of a user message that holds at least one
+    /// [`InjectedFragment`], item by item, or `None` for any other payload
+    /// (which projects as usual).
+    ///
+    /// Codex itself drops the whole message from the history it shows when
+    /// any item is a fragment (`codex-rs/core/src/event_mapping.rs`,
+    /// `parse_user_message`), which is safe for Codex only because it never
+    /// puts what the user typed into the same message: the injected context
+    /// is assembled into a message of its own (`build_initial_context`). A
+    /// converter cannot rely on every writer doing that, so an item that is
+    /// not a fragment still becomes the message's `UserMessage` (items joined
+    /// by newlines) and is never lost. Each fragment item projects as
+    /// [`InjectedFragment`] documents.
+    fn injected_user_message_entries(
+        line_offset: u64,
+        payload: &serde_json::Value,
+    ) -> Option<Vec<SessionEntryType>> {
+        if !Self::is_user_message(payload) || !Self::has_injected_fragment(payload) {
+            return None;
+        }
+        let mut entries = Vec::new();
+        let mut user_text: Option<usize> = None;
+        for (index, text) in Self::message_text_items(payload).enumerate() {
+            match InjectedFragment::of(text) {
+                Some(fragment) => entries.extend(fragment.entries(line_offset, index, text)),
+                None if text.trim().is_empty() => {}
+                None => match user_text.and_then(|at| entries.get_mut(at)) {
+                    Some(SessionEntryType::UserMessage { content }) => {
+                        content.push('\n');
+                        content.push_str(text);
+                    }
+                    _ => {
+                        user_text = Some(entries.len());
+                        entries.push(SessionEntryType::UserMessage {
+                            content: text.to_string(),
+                        });
+                    }
+                },
+            }
+        }
+        Some(entries)
+    }
+
+    /// The text of each item of a message's `content` (a bare string counts
+    /// as one item).
+    fn message_text_items(payload: &serde_json::Value) -> impl Iterator<Item = &str> {
+        let content = payload.get("content");
+        let single = content.and_then(serde_json::Value::as_str);
+        let items = content
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("text").and_then(serde_json::Value::as_str));
+        single.into_iter().chain(items)
+    }
+
+    /// The working directory an injected environment context names, for a
+    /// user-role `message` payload that carries one.
+    ///
+    /// Codex rendered it two ways: `Current working directory: <path>` on a
+    /// line of its own (openai/codex#2243, 2025-08-14) and, from
+    /// openai/codex#2272 (2025-08-21), `<cwd><path></cwd>`. Neither escaped
+    /// the path, so it is taken verbatim, trimmed.
+    fn environment_context_cwd(payload: &serde_json::Value) -> Option<String> {
+        if !Self::is_user_message(payload) {
+            return None;
+        }
+        Self::message_text_items(payload)
+            .filter(|text| InjectedFragment::of(text) == Some(InjectedFragment::EnvironmentContext))
+            .find_map(|text| {
+                let tagged = text
+                    .split_once("<cwd>")
+                    .and_then(|(_, rest)| rest.split_once("</cwd>").map(|(cwd, _)| cwd));
+                let labelled = || {
+                    text.lines()
+                        .find_map(|line| line.trim().strip_prefix("Current working directory:"))
+                };
+                tagged
+                    .or_else(labelled)
+                    .map(str::trim)
+                    .filter(|cwd| !cwd.is_empty())
+                    .map(str::to_string)
+            })
     }
 
     fn response_item_text_from_value(value: &serde_json::Value) -> Option<String> {
@@ -991,6 +1388,18 @@ impl CodexSessionWatcher {
         (texts.join("\n"), is_thinking)
     }
 
+    /// Send the header `parser` holds for its environment context, if any.
+    /// Returns `false` when the receiver is gone.
+    async fn send_held_header(
+        parser: &mut CodexSessionEventParser,
+        event_tx: &mpsc::Sender<SessionFileEvent>,
+    ) -> bool {
+        match parser.release_held_header() {
+            Some(header) => event_tx.send(header).await.is_ok(),
+            None => true,
+        }
+    }
+
     /// Watch the file and emit events on the channel.
     async fn watch_loop(
         session_path: PathBuf,
@@ -1052,12 +1461,17 @@ impl CodexSessionWatcher {
 
         // Main watch loop
         loop {
+            // A stopping watcher releases the header it holds into the
+            // channel before closing it, so a one-shot read of a complete
+            // file (`read_complete_session_file`) still receives it.
             if !running.load(Ordering::Relaxed) {
+                Self::send_held_header(&mut parser, &event_tx).await;
                 return;
             }
 
             if shutdown_rx.try_recv().is_ok() {
                 running.store(false, Ordering::Relaxed);
+                Self::send_held_header(&mut parser, &event_tx).await;
                 return;
             }
 
@@ -1073,6 +1487,13 @@ impl CodexSessionWatcher {
 
             match file.read(&mut buffer).await {
                 Ok(0) => {
+                    // Everything written so far is read: a header still held
+                    // for its environment context would wait for input that
+                    // may never come.
+                    if !Self::send_held_header(&mut parser, &event_tx).await {
+                        running.store(false, Ordering::Relaxed);
+                        return;
+                    }
                     match reopen_session_file_if_size_changed(&session_path, current_offset).await {
                         Ok(Some((reopened, resume_offset))) => {
                             file = reopened;
@@ -2059,8 +2480,10 @@ mod tests {
         include_str!("../../tests/fixtures/codex/legacy-pre-session-meta.jsonl");
 
     /// Every line of a legacy rollout projects; the header supplies the
-    /// session id and start time, bare items convert like their
-    /// `response_item` counterparts, and state snapshots produce nothing.
+    /// session id and start time, the injected environment context supplies
+    /// its cwd, the injected user instructions are not a user prompt, bare
+    /// items convert like their `response_item` counterparts, and state
+    /// snapshots produce nothing.
     #[test]
     fn test_parse_legacy_pre_session_meta_rollout() -> Result<()> {
         let log = PersistentTestLog::new("legacy-pre-session-meta")?;
@@ -2084,10 +2507,18 @@ mod tests {
             }
         }
 
-        // Header: the session id and the start time come from it, and its git
-        // state is kept as session metadata.
-        let [header] = per_line[0].as_slice() else {
-            panic!("the header projects to one event; {}", log.hint());
+        // The header line names no cwd, so the parser holds it until the
+        // environment context (line 4) and releases it with that line.
+        assert!(
+            per_line[0].is_empty(),
+            "a header without a cwd is held for the environment context; {}",
+            log.hint()
+        );
+        let [header] = per_line[3].as_slice() else {
+            panic!(
+                "the environment context releases the header, alone; {}",
+                log.hint()
+            );
         };
         match &header.entry_type {
             SessionEntryType::SessionHeader {
@@ -2096,18 +2527,26 @@ mod tests {
                 metadata,
             } => {
                 assert_eq!(session_id, "0b0e2f8e-1111-4111-8111-00000000c0de");
-                assert_eq!(cwd, "", "a legacy header records no cwd; {}", log.hint());
+                assert_eq!(
+                    cwd,
+                    "/workspace/project",
+                    "the cwd comes from <environment_context>; {}",
+                    log.hint()
+                );
                 assert_eq!(metadata["git"]["branch"], "main", "{}", log.hint());
                 assert_eq!(metadata["timestamp"], "2025-07-01T10:00:00.000Z");
             }
             other => panic!("expected SessionHeader, got {other:?}; {}", log.hint()),
         }
+        assert_eq!(header.file_offset, 0, "the header keeps its own offset");
+        assert_eq!(header.raw_json.as_deref(), Some(lines[0]), "{}", log.hint());
         assert_eq!(
             header.detected_at.to_rfc3339(),
             "2025-07-01T10:00:00+00:00",
             "the header's timestamp is the session's start; {}",
             log.hint()
         );
+        assert!(parser.release_held_header().is_none(), "{}", log.hint());
         // Only `state` snapshots are known; another untyped record is refused,
         // never silently dropped.
         assert!(
@@ -2117,7 +2556,7 @@ mod tests {
         );
 
         // `record_type: "state"` snapshots carry no conversation.
-        for state_line in [1, 3, 13] {
+        for state_line in [1, 5, 15] {
             assert!(
                 per_line[state_line].is_empty(),
                 "state line {} produced events; {}",
@@ -2125,8 +2564,15 @@ mod tests {
                 log.hint()
             );
         }
+        // Injected `<user_instructions>` are prompt scaffolding, as Codex's
+        // own resume treated them, not something the user typed.
+        assert!(
+            per_line[2].is_empty(),
+            "user instructions became a user prompt; {}",
+            log.hint()
+        );
         // A reasoning item with only `encrypted_content` has no readable text.
-        assert!(per_line[7].is_empty(), "{}", log.hint());
+        assert!(per_line[9].is_empty(), "{}", log.hint());
 
         let single = |index: usize| -> &SessionEntryType {
             let [event] = per_line[index].as_slice() else {
@@ -2136,20 +2582,20 @@ mod tests {
             &event.entry_type
         };
         assert_eq!(
-            single(2),
+            single(4),
             &SessionEntryType::UserMessage {
                 content: "List the files.".into()
             }
         );
         assert_eq!(
-            single(4),
+            single(6),
             &SessionEntryType::AgentMessage {
                 content: "Listing the directory.".into(),
                 is_thinking: true,
             }
         );
         assert_eq!(
-            single(5),
+            single(7),
             &SessionEntryType::ToolUse {
                 tool_name: "shell".into(),
                 tool_id: Some("call_0001".into()),
@@ -2157,7 +2603,7 @@ mod tests {
             }
         );
         assert_eq!(
-            single(6),
+            single(8),
             &SessionEntryType::ToolResult {
                 tool_id: "call_0001".into(),
                 content: r#"{"output":"a.txt\n","metadata":{"exit_code":0}}"#.into(),
@@ -2167,7 +2613,7 @@ mod tests {
         // `local_shell_call`'s command is an argv array and its directory is
         // `working_directory`; the result arrives as a `function_call_output`.
         assert_eq!(
-            single(8),
+            single(10),
             &SessionEntryType::ToolUse {
                 tool_name: "Bash".into(),
                 tool_id: Some("call_0002".into()),
@@ -2179,7 +2625,7 @@ mod tests {
             }
         );
         assert_eq!(
-            single(9),
+            single(11),
             &SessionEntryType::ToolResult {
                 tool_id: "call_0002".into(),
                 content: "hello".into(),
@@ -2189,10 +2635,10 @@ mod tests {
         // Freeform tool calls (`custom_tool_call`, August 2025) are projected
         // by the same code as their `response_item` form, whatever that is;
         // here it only matters that they are not refused or dropped.
-        single(10);
-        single(11);
+        single(12);
+        single(13);
         assert_eq!(
-            single(12),
+            single(14),
             &SessionEntryType::AgentMessage {
                 content: "The directory holds a.txt.".into(),
                 is_thinking: false,
@@ -2450,6 +2896,431 @@ mod tests {
             "both prompts convert; {}",
             log.hint()
         );
+        Ok(())
+    }
+
+    /// The initial context current Codex writes as one user message of two
+    /// items, `AGENTS.md` instructions then the environment context, yields
+    /// no event and is reported as `injected-context`, as are instructions
+    /// alone; environment contexts alone stay `environment-context`. The
+    /// audit's reason comes from the same projection as the events, so the
+    /// two cannot disagree.
+    #[test]
+    fn injected_context_messages_report_their_no_event_reason() -> Result<()> {
+        let log = PersistentTestLog::new("injected-context-reason")?;
+        let message = |items: &[&str]| {
+            serde_json::json!({
+                "timestamp": "2026-10-01T10:00:00.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": items
+                        .iter()
+                        .map(|text| serde_json::json!({"type": "input_text", "text": text}))
+                        .collect::<Vec<_>>(),
+                },
+            })
+        };
+        let instructions = "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>";
+        let environment = "<environment_context>\n  <cwd>/workspace</cwd>\n</environment_context>";
+        for (items, reason) in [
+            (
+                &[instructions, environment][..],
+                CodexNoEventReason::InjectedContext,
+            ),
+            (&[instructions][..], CodexNoEventReason::InjectedContext),
+            (
+                &[environment, environment][..],
+                CodexNoEventReason::EnvironmentContext,
+            ),
+        ] {
+            let record = message(items);
+            let events = CodexSessionWatcher::project_entry(0, &record.to_string())?;
+            log.note(format!("items={items:?} events={events:?}"))?;
+            anyhow::ensure!(
+                events.is_empty(),
+                "{items:?} produced events; {}",
+                log.hint()
+            );
+            anyhow::ensure!(
+                CodexSessionWatcher::no_event_reason(&record) == Some(reason),
+                "{items:?} is not reported as {reason:?}; {}",
+                log.hint()
+            );
+        }
+        Ok(())
+    }
+
+    /// Codex builds of mid-August 2025 rendered the environment context as
+    /// labelled lines (`Current working directory: <path>`) before
+    /// openai/codex#2272 switched to `<cwd>` tags; the cwd is read from both.
+    #[test]
+    fn test_legacy_labelled_environment_context_names_the_cwd() -> Result<()> {
+        let log = PersistentTestLog::new("legacy-labelled-environment-context")?;
+        let fixture =
+            include_str!("../../tests/fixtures/codex/legacy-environment-context-labelled.jsonl");
+        let mut parser = CodexSessionEventParser::new(0);
+        let projected = parser.parse_new_content(fixture.as_bytes());
+        log.note(format!("{projected:#?}"))?;
+        let events: Vec<SessionFileEvent> = projected
+            .into_iter()
+            .collect::<SessionWatcherResult<Vec<_>>>()
+            .with_context(|| format!("labelled fixture refused; {}", log.hint()))?
+            .into_iter()
+            .flatten()
+            .collect();
+        let kinds: Vec<&SessionEntryType> = events.iter().map(|event| &event.entry_type).collect();
+        anyhow::ensure!(
+            matches!(
+                kinds.as_slice(),
+                [
+                    SessionEntryType::SessionHeader { cwd, .. },
+                    SessionEntryType::UserMessage { content: prompt },
+                    SessionEntryType::AgentMessage { .. },
+                ] if cwd == "/workspace/labelled" && prompt == "Say hi."
+            ),
+            "events {kinds:?}; {}",
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// The held-header rule's edges: a rollout whose conversation starts
+    /// before any environment context releases the header (without a cwd)
+    /// ahead of it, and one that ends while the header is held releases it at
+    /// the end of input, whether or not its last line is terminated. A
+    /// `session_meta` that names its cwd is never held, and one that does
+    /// not takes it from the environment context, like a legacy header.
+    #[test]
+    fn test_header_without_cwd_is_held_only_until_conversation_or_end() -> Result<()> {
+        let log = PersistentTestLog::new("held-header-edges")?;
+        let header = r#"{"id":"0b0e2f8e-3333-4333-8333-00000000c0de","timestamp":"2025-07-01T10:00:00.000Z","instructions":null}"#;
+        let state = r#"{"record_type":"state"}"#;
+        let prompt =
+            r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"Go."}]}"#;
+        let environment = r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context><cwd>/late</cwd></environment_context>"}]}"#;
+        let is_header = |event: &SessionFileEvent, expected_cwd: &str| {
+            matches!(&event.entry_type,
+                SessionEntryType::SessionHeader { cwd, .. } if cwd == expected_cwd)
+        };
+
+        // Conversation first: the header goes out ahead of it, without a cwd,
+        // and a later environment context does not emit a second header.
+        let mut parser = CodexSessionEventParser::new(0);
+        let results = parser
+            .parse_new_content(format!("{header}\n{state}\n{prompt}\n{environment}\n").as_bytes());
+        log.note(format!("conversation-first={results:#?}"))?;
+        let batches = results.into_iter().collect::<SessionWatcherResult<Vec<_>>>()?;
+        anyhow::ensure!(
+            batches[0].is_empty()
+                && batches[1].is_empty()
+                && batches[2].len() == 2
+                && is_header(&batches[2][0], "")
+                && matches!(
+                    batches[2][1].entry_type,
+                    SessionEntryType::UserMessage { .. }
+                )
+                && batches[3].is_empty(),
+            "conversation-first rollout; {}",
+            log.hint()
+        );
+        anyhow::ensure!(parser.release_held_header().is_none(), "{}", log.hint());
+
+        // Header and state only, terminated: `finish` releases the header.
+        let mut parser = CodexSessionEventParser::new(0);
+        let results = parser.parse_new_content(format!("{header}\n{state}\n").as_bytes());
+        anyhow::ensure!(
+            results.iter().all(|result| matches!(result, Ok(events) if events.is_empty())),
+            "header-only rollout emitted early: {results:?}; {}",
+            log.hint()
+        );
+        let finished = parser.finish().transpose()?.unwrap_or_default();
+        log.note(format!("header-only finish={finished:#?}"))?;
+        anyhow::ensure!(
+            matches!(finished.as_slice(), [event] if is_header(event, "")),
+            "finish did not release the held header; {}",
+            log.hint()
+        );
+        anyhow::ensure!(parser.finish().is_none(), "released twice; {}", log.hint());
+
+        // Unterminated environment context as the last line: `finish` fills
+        // the held header from it.
+        let mut parser = CodexSessionEventParser::new(0);
+        let results = parser.parse_new_content(format!("{header}\n{environment}").as_bytes());
+        anyhow::ensure!(results.len() == 1, "{results:?}; {}", log.hint());
+        let finished = parser.finish().transpose()?.unwrap_or_default();
+        anyhow::ensure!(
+            matches!(finished.as_slice(), [event] if is_header(event, "/late")),
+            "unterminated environment context: {finished:?}; {}",
+            log.hint()
+        );
+
+        // A current `session_meta` with a cwd projects at once, and the
+        // environment context leaves it alone.
+        let meta = make_session_meta();
+        let mut parser = CodexSessionEventParser::new(0);
+        let results = parser.parse_new_content(format!("{meta}\n{environment}\n").as_bytes());
+        let batches = results.into_iter().collect::<SessionWatcherResult<Vec<_>>>()?;
+        anyhow::ensure!(
+            matches!(batches[0].as_slice(), [event] if is_header(event, "/workspace"))
+                && batches[1].is_empty(),
+            "session_meta with a cwd: {batches:?}; {}",
+            log.hint()
+        );
+
+        // A `session_meta` without a cwd is held and filled, uniformly.
+        let meta = r#"{"timestamp":"2025-10-01T00:00:00.000Z","type":"session_meta","payload":{"id":"s-1","cwd":"","originator":"codex_cli_rs","cli_version":"0.40.0"}}"#;
+        let mut parser = CodexSessionEventParser::new(0);
+        let results = parser.parse_new_content(format!("{meta}\n{environment}\n").as_bytes());
+        let batches = results.into_iter().collect::<SessionWatcherResult<Vec<_>>>()?;
+        log.note(format!("session_meta without cwd={batches:#?}"))?;
+        anyhow::ensure!(
+            batches[0].is_empty()
+                && matches!(batches[1].as_slice(), [event] if is_header(event, "/late")),
+            "session_meta without a cwd was not filled; {}",
+            log.hint()
+        );
+        log.note("result=ok")?;
+        Ok(())
+    }
+
+    /// Codex's injected user instructions are not user prompts in any
+    /// format: `<user_instructions>` (until 0.53), the later
+    /// `# AGENTS.md instructions for <dir>` … `</INSTRUCTIONS>` fragment,
+    /// including Codex 0.118+'s single message that carries it and the
+    /// environment context as two items, the 0.160 form without the
+    /// directory, and a `<skill>` payload. A prompt that only mentions the
+    /// markers stays a prompt, and an environment context that is one item of
+    /// such a message still names the cwd.
+    #[test]
+    fn test_injected_user_instructions_are_not_user_prompts() -> Result<()> {
+        let log = PersistentTestLog::new("injected-user-instructions")?;
+        let current = |items: serde_json::Value| {
+            serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.000Z",
+                "type": "response_item",
+                "payload": { "type": "message", "role": "user", "content": items }
+            })
+            .to_string()
+        };
+        let text = |text: &str| serde_json::json!({ "type": "input_text", "text": text });
+        let agents_md = "# AGENTS.md instructions for /workspace\n\n<INSTRUCTIONS>\nAlways run the tests.\n</INSTRUCTIONS>";
+        let scaffolding = [
+            current(serde_json::json!([text("<user_instructions>\n\nBe terse.\n\n</user_instructions>")])),
+            current(serde_json::json!([text(agents_md)])),
+            current(serde_json::json!([
+                text(agents_md),
+                text("<environment_context>\n  <cwd>/workspace</cwd>\n</environment_context>")
+            ])),
+            r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"  <USER_INSTRUCTIONS>x</USER_INSTRUCTIONS>\n"}]}"#.to_string(),
+            current(serde_json::json!([
+                text("# AGENTS.md instructions\n\n<INSTRUCTIONS>\nAlways run the tests.\n</INSTRUCTIONS>"),
+                text("<environment_context>\n  <shell>zsh</shell>\n</environment_context>")
+            ])),
+            current(serde_json::json!([text(
+                "<skill>\n<name>demo</name>\n<path>/skills/demo/SKILL.md</path>\nDo the demo.\n</skill>"
+            )])),
+        ];
+        for (index, record) in scaffolding.iter().enumerate() {
+            let projected = CodexSessionWatcher::project_record(index as u64, record)?;
+            log.note(format!("scaffolding={record}\nprojected={projected:#?}"))?;
+            anyhow::ensure!(
+                projected.events.is_empty(),
+                "injected instructions became AHR evidence; {}",
+                log.hint()
+            );
+            if index == 2 {
+                anyhow::ensure!(
+                    projected.environment_cwd.as_deref() == Some("/workspace"),
+                    "the two-item message's environment context names no cwd; {}",
+                    log.hint()
+                );
+            }
+        }
+
+        let prompts = [
+            "Please follow <user_instructions> here.",
+            "<user_instructions>never closed",
+            "# AGENTS.md instructions for /workspace, please summarize them",
+            "Explain </INSTRUCTIONS>",
+            "<skill>never closed",
+            "</turn_aborted>",
+        ];
+        for (index, prompt) in prompts.iter().enumerate() {
+            let record = current(serde_json::json!([text(prompt)]));
+            let events = CodexSessionWatcher::project_entry(100 + index as u64, &record)?;
+            log.note(format!("prompt={prompt:?}\nevents={events:#?}"))?;
+            anyhow::ensure!(
+                matches!(
+                    events.as_slice(),
+                    [SessionFileEvent {
+                        entry_type: SessionEntryType::UserMessage { content },
+                        ..
+                    }] if content == prompt
+                ),
+                "an ordinary prompt was suppressed; {}",
+                log.hint()
+            );
+        }
+        log.note("result=ok")?;
+        Ok(())
+    }
+
+    /// The fragments that record what happened in a session are not user
+    /// prompts either, and are not dropped: a `<user_shell_command>` is the
+    /// tool execution the user started, `<turn_aborted>` and
+    /// `<subagent_notification>` are carried as `Unknown` events with their
+    /// raw record. And a message that mixes a fragment with text the user
+    /// typed (Codex never writes one, another writer might) keeps that text
+    /// as its prompt.
+    #[test]
+    fn test_injected_session_activity_is_not_a_user_prompt() -> Result<()> {
+        let log = PersistentTestLog::new("injected-session-activity")?;
+        let current = |items: serde_json::Value| {
+            serde_json::json!({
+                "timestamp": "2026-08-16T03:39:17.000Z",
+                "type": "response_item",
+                "payload": { "type": "message", "role": "user", "content": items }
+            })
+            .to_string()
+        };
+        let text = |text: &str| serde_json::json!({ "type": "input_text", "text": text });
+        let project = |offset: u64, record: &str| -> Result<Vec<SessionFileEvent>> {
+            let events = CodexSessionWatcher::project_entry(offset, record)?;
+            log.note(format!("record={record}\nevents={events:#?}"))?;
+            anyhow::ensure!(
+                events.iter().all(|event| event.raw_json.as_deref() == Some(record)),
+                "every event keeps its raw record; {}",
+                log.hint()
+            );
+            Ok(events)
+        };
+        let kinds = |events: &[SessionFileEvent]| -> Vec<SessionEntryType> {
+            events.iter().map(|event| event.entry_type.clone()).collect()
+        };
+
+        // `!ls -a` that failed, then one that succeeded.
+        let shell = |code: i32| {
+            format!(
+                "<user_shell_command>\n<command>\nls -a\n</command>\n<result>\nExit code: {code}\n\
+                 Duration: 0.0100 seconds\nOutput:\nx </result> y\n</result>\n</user_shell_command>"
+            )
+        };
+        for (offset, code) in [(7_u64, 1), (8, 0)] {
+            let record = current(serde_json::json!([text(&shell(code))]));
+            let events = project(offset, &record)?;
+            let tool_id = format!("user-shell-command-{offset}-0");
+            anyhow::ensure!(
+                kinds(&events)
+                    == vec![
+                        SessionEntryType::ToolUse {
+                            tool_name: "Bash".into(),
+                            tool_id: Some(tool_id.clone()),
+                            args: serde_json::json!({ "command": "ls -a", "initiator": "user" }),
+                        },
+                        SessionEntryType::ToolResult {
+                            tool_id,
+                            content: format!(
+                                "Exit code: {code}\nDuration: 0.0100 seconds\nOutput:\nx </result> y"
+                            ),
+                            is_error: code != 0,
+                        },
+                    ],
+                "user shell command (exit {code}); {}",
+                log.hint()
+            );
+        }
+        let broken = current(serde_json::json!([text(
+            "<user_shell_command>\nls\n</user_shell_command>"
+        )]));
+        anyhow::ensure!(
+            matches!(kinds(&project(9, &broken)?).as_slice(),
+                [SessionEntryType::Unknown { description }] if description.contains("user_shell_command")),
+            "an unreadable user shell command is carried, not dropped; {}",
+            log.hint()
+        );
+
+        for (marker, body) in [
+            (
+                "turn_aborted",
+                "The user interrupted the previous turn on purpose.",
+            ),
+            (
+                "subagent_notification",
+                r#"{"agent_path":"worker","status":{"completed":"Done."}}"#,
+            ),
+        ] {
+            let record = current(serde_json::json!([text(&format!(
+                "<{marker}>\n{body}\n</{marker}>"
+            ))]));
+            anyhow::ensure!(
+                matches!(kinds(&project(10, &record)?).as_slice(),
+                    [SessionEntryType::Unknown { description }]
+                        if description == &format!("Codex {marker}")),
+                "{marker} is carried raw, not a prompt; {}",
+                log.hint()
+            );
+        }
+
+        // Typed text beside injected items is the prompt, in item order.
+        let mixed = current(serde_json::json!([
+            text("Part one."),
+            text("<environment_context>\n  <cwd>/mixed</cwd>\n</environment_context>"),
+            text("# AGENTS.md instructions for /mixed\n\n<INSTRUCTIONS>\nx\n</INSTRUCTIONS>"),
+            text("Part two."),
+            text("<turn_aborted>\nstop\n</turn_aborted>"),
+        ]));
+        let projected = CodexSessionWatcher::project_record(11, &mixed)?;
+        log.note(format!("mixed projected={projected:#?}"))?;
+        anyhow::ensure!(
+            matches!(kinds(&projected.events).as_slice(), [
+                SessionEntryType::UserMessage { content },
+                SessionEntryType::Unknown { .. },
+            ] if content == "Part one.\nPart two.")
+                && projected.environment_cwd.as_deref() == Some("/mixed"),
+            "typed text beside injected items was lost; {}",
+            log.hint()
+        );
+        log.note("result=ok")?;
+        Ok(())
+    }
+
+    /// A one-shot read of a complete legacy rollout gets the header with its
+    /// cwd, and one with no conversation still gets its header: the watcher
+    /// releases a held header when it stops.
+    #[tokio::test]
+    async fn test_one_shot_read_releases_the_legacy_header() -> Result<()> {
+        let log = PersistentTestLog::new("one-shot-legacy-header")?;
+        let temp = TempDir::new()?;
+        let full = temp.path().join("rollout-full.jsonl");
+        std::fs::write(&full, LEGACY_ROLLOUT_FIXTURE)?;
+        let mut watcher = CodexSessionWatcher::new(full);
+        let events = crate::session_watchers::read_complete_session_file(&mut watcher).await?;
+        log.note(format!("full={events:#?}"))?;
+        anyhow::ensure!(
+            matches!(&events.first().map(|event| &event.entry_type),
+                Some(SessionEntryType::SessionHeader { cwd, .. }) if cwd == "/workspace/project"),
+            "the first event is the header with its cwd; {}",
+            log.hint()
+        );
+
+        let bare = temp.path().join("rollout-bare.jsonl");
+        std::fs::write(
+            &bare,
+            "{\"id\":\"0b0e2f8e-4444-4444-8444-00000000c0de\",\"timestamp\":\"2025-07-01T10:00:00.000Z\"}\n{\"record_type\":\"state\"}\n",
+        )?;
+        let mut watcher = CodexSessionWatcher::new(bare);
+        let events = crate::session_watchers::read_complete_session_file(&mut watcher).await?;
+        log.note(format!("bare={events:#?}"))?;
+        anyhow::ensure!(
+            matches!(events.as_slice(), [SessionFileEvent {
+                entry_type: SessionEntryType::SessionHeader { cwd, .. }, ..
+            }] if cwd.is_empty()),
+            "a header-only rollout lost its header; {}",
+            log.hint()
+        );
+        log.note("result=ok")?;
         Ok(())
     }
 

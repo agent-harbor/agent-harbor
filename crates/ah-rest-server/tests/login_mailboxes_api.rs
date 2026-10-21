@@ -1282,6 +1282,43 @@ async fn channel_state_scenario(log: &mut TestLog, shared: &SharedDatabase) {
     // Now login mail is consumed.
     owner.open(&account, "claude").await.expect(StatusCode::CREATED);
 
+    // M23 part T2C: `ah credentials email-forwarding verify` activates with
+    // record mode `verify`, without a setup-scoped confirmation domain.
+    let verified = fresh_account("t2c-verify");
+    let created = owner
+        .call(
+            Method::POST,
+            "",
+            Some(json!({ "account": verified, "channelState": "pending-verification" })),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    let verified_address = created.body["address"].as_str().expect("address").to_string();
+    let probe = owner
+        .open_with(
+            &verified,
+            json!({ "profile": "claude", "purpose": "probe" }),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    let verify_nonce = probe.body["nonce"].as_str().unwrap().to_string();
+    assert_eq!(
+        server
+            .deliver(&login_mail(CLAUDE_SENDER, &fresh_link()), &verified_address)
+            .await,
+        "delivered"
+    );
+    owner.take(&verified, &verify_nonce).await.expect(StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let mut record = verification_record(&verify_nonce, chrono::Utc::now());
+    record["mode"] = json!("verify");
+    record["confirmationSenderDomain"] = serde_json::Value::Null;
+    let activated = owner
+        .call(Method::POST, &format!("/{verified}/activate"), Some(record))
+        .await
+        .expect(StatusCode::OK);
+    assert_eq!(activated.body["channelState"], "active");
+
     // Audited without a secret.
     let rows = login_audit_rows(&server.db, &TenantContext::default()).await;
     let keys: Vec<(String, String, String)> = rows.iter().map(audit_key).collect();
@@ -1312,7 +1349,8 @@ async fn channel_state_scenario(log: &mut TestLog, shared: &SharedDatabase) {
 /// (`400`), another owner (`404`), a probe nonce the server did not see taken
 /// or a foreign arrival in the negative window (`409 verification-failed`),
 /// and an active mailbox (`409 login-mailbox-active`); an M3B registration is
-/// active. SQLite and PostgreSQL.
+/// active; a record of mode `verify` (part T2C, no confirmation domain)
+/// activates a mailbox too. SQLite and PostgreSQL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_login_mailbox_channel_state_and_activation() {
     let mut log = TestLog::new("login-mailbox-channel-state-and-activation");
