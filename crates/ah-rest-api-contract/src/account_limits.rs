@@ -174,13 +174,15 @@ pub struct AccountCredentialFacts {
     pub last_verified_at_ms: Option<i64>,
     /// `success`, `expired`, `invalid`, `error` or `skipped`.
     pub last_verify_result: Option<String>,
-    /// `none`, `soon`, `due` or `overdue`.
+    /// `none`, `rotation-due`, `expiry-re-login` or `reactive-invalidation`.
     pub refresh_urgency: Option<String>,
     /// Enrolled factors.
     pub factors: Vec<AccountCredentialFactor>,
     /// When these facts were observed (Unix milliseconds).
     pub observed_at_ms: i64,
-    /// Where they came from.
+    /// Where they came from: `credential_metadata` (derived on the device
+    /// from its registry and stored credential), `legacy_accounts_toml`, or a
+    /// collector's source (`provider_api`, `browser_page`, …).
     pub source: String,
 }
 

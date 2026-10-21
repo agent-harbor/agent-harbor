@@ -18,18 +18,27 @@
 //!   registry; the daemon records its output
 //!   (`ah_local_db::AccountLimitStore::record_import`). Until AL9 the existing
 //!   writers keep writing `telemetry.rate_limits`, and nothing here changes
-//!   them or `accounts.toml`.
+//!   them or `accounts.toml`;
+//! * [`facts`]: the credential expiry facts derived from local metadata
+//!   (milestone AL6), [`facts::derive_credential_facts`].
 
 use ah_account_limits::{
-    CredentialAuth, CredentialFacts, CredentialFamily, CredentialKindFact, CredentialShape,
-    LimitSource, ObservationId, ResetBasis, SignedInState, VerifyResultFact, WindowKind,
-    WindowObservation, WindowStatus, WindowValues, account_id, limit_provider_for,
+    CredentialAuth, CredentialFacts, CredentialFamily, CredentialShape, LimitSource, ObservationId,
+    ResetBasis, SignedInState, WindowKind, WindowObservation, WindowStatus, WindowValues,
+    account_id, limit_provider_for,
 };
 use ah_domain_types::AgentSoftware;
 
 use crate::kind::CredentialKind;
 use crate::provider_headers::{AuthMode, ProviderKind, credential_info_from_stored};
-use crate::types::{Account, AccountRegistry, RateLimitInfo, VerifyResult};
+use crate::types::{Account, AccountRegistry, RateLimitInfo};
+
+pub mod facts;
+
+pub use facts::{
+    BrowserSessionMetadata, CredentialMetadata, StoredCredentialMetadata, derive_credential_facts,
+    derive_registry_credential_facts, read_credential_metadata, read_factor_metadata, same_facts,
+};
 
 /// `source_detail` of every imported observation: the registry file it came
 /// from (a fixed name, never a path).
@@ -204,25 +213,14 @@ fn legacy_facts(account: &Account, account_id: &str, device_id: &str) -> Option<
         account_id: account_id.to_string(),
         device_id: device_id.to_string(),
         signed_in: SignedInState::Unknown,
-        credential_kind: account.credential_kind.map(|kind| match kind {
-            CredentialKind::StaticKey => CredentialKindFact::StaticKey,
-            CredentialKind::LongLivedIssuedToken => CredentialKindFact::LongLivedIssuedToken,
-            CredentialKind::RotatingToken => CredentialKindFact::RotatingToken,
-            CredentialKind::BrowserSession => CredentialKindFact::BrowserSession,
-        }),
+        credential_kind: account.credential_kind.map(facts::kind_fact),
         access_expires_at_ms: None,
         refresh_expires_at_ms: None,
         issued_token_expires_at_ms: None,
         session_expires_at_ms: None,
         plan_tier: Some(plan_tier),
         last_verified_at_ms: telemetry.last_verified.map(|at| at.timestamp_millis()),
-        last_verify_result: telemetry.last_verify_result.as_ref().map(|result| match result {
-            VerifyResult::Success => VerifyResultFact::Success,
-            VerifyResult::Expired => VerifyResultFact::Expired,
-            VerifyResult::Invalid => VerifyResultFact::Invalid,
-            VerifyResult::Error => VerifyResultFact::Error,
-            VerifyResult::Skipped => VerifyResultFact::Skipped,
-        }),
+        last_verify_result: telemetry.last_verify_result.as_ref().map(facts::verify_result_fact),
         refresh_urgency: None,
         factors: Vec::new(),
         observed_at_ms,
