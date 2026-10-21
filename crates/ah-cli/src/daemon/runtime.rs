@@ -930,6 +930,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // below — `database_path` itself is moved into the ServerConfig.
         let lease_db_path = database_path.clone();
 
+        // Account limits (AL1): import the accounts.toml usage snapshot into
+        // the daemon database's limit store, in the background. Idempotent,
+        // so it runs on every start; it never fails the daemon.
+        crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
+
         if reconcile_stale_sessions_on_startup {
             let db_url = format!("sqlite:{database_path}");
             let db = ah_local_db::Database::open(&db_url, &Default::default()).await.with_context(

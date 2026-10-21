@@ -21,6 +21,9 @@ test-support = []
 # Encryption & key management
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 
+# Account limits dashboard (AL1): the credential-shape mapping and the
+# one-time `accounts.toml` import produce its model types (`src/account_limits.rs`).
+ah-account-limits = { workspace = true }
 # Configuration integration
 ah-config-types = { path = "../ah-config-types" }
 ah-domain-types = { path = "../ah-domain-types" }

@@ -6,6 +6,7 @@
 //! This crate provides persistent storage for tasks, sessions, agent recordings,
 //! and other local state using SQLite as the backing database.
 
+pub mod account_limits;
 pub mod active_team;
 pub mod admission;
 pub mod binding_budgets;
@@ -168,6 +169,14 @@ pub use inbound_login_mailboxes::{
     HoldOutcome, INBOUND_LOGIN_MAIL_KEY_ENV, InboundLoginMailboxStore, LOGIN_ARRIVAL_RETENTION_MS,
     LoginAddressRow, LoginMailKey, LoginRequestRow, NewLoginRequest, TakeOutcome,
     login_token_sha256,
+};
+
+/// The account limits dashboard store: usage-limit windows, their history,
+/// credential facts and collector bookkeeping
+/// (specs/Account-Limits-Dashboard.md).
+pub use account_limits::{
+    AccountLimitStore, CollectorStateRow, ImportReport, LatestChange, LatestWindowRow,
+    LimitObservationRow, RecordOutcome, WindowKey,
 };
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report

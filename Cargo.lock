@@ -750,6 +750,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-account-limits"
+version = "0.6.15"
+dependencies = [
+ "ah-domain-types",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "uuid",
+]
+
+[[package]]
 name = "ah-acp-bridge"
 version = "0.6.15"
 dependencies = [
@@ -1807,6 +1820,7 @@ name = "ah-credentials"
 version = "0.6.15"
 dependencies = [
  "aes-gcm",
+ "ah-account-limits",
  "ah-authenticator",
  "ah-config-types",
  "ah-cred-test-server",
@@ -2497,6 +2511,7 @@ dependencies = [
 name = "ah-local-db"
 version = "0.6.15"
 dependencies = [
+ "ah-account-limits",
  "ah-activation-store",
  "ah-connectivity",
  "ah-credentials",

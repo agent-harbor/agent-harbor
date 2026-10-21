@@ -539,6 +539,16 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 /// * `llm_proxy_revoked_devices`: device revocations;
 /// * `llm_proxy_registrations`: the proxy's CA fingerprint report.
 ///
+/// Account limits dashboard state (Account-Limits-Dashboard.md; migration
+/// `20261021000100_account_limits`), whose stores run in the local daemon and
+/// on the open server only:
+///
+/// * `account_limit_windows`, `account_limit_observations`: usage-limit
+///   windows and their history;
+/// * `account_credential_facts`: per-device credential expiry facts;
+/// * `account_limit_collector_state`, `account_limit_sync_cursors`,
+///   `account_limit_sync_devices`: refresh and synchronization bookkeeping.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -546,7 +556,7 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 11] = [
+const UNSERVED_TENANT_TABLES: [&str; 17] = [
     "agents",
     "runtimes",
     "operations",
@@ -558,6 +568,12 @@ const UNSERVED_TENANT_TABLES: [&str; 11] = [
     "llm_proxy_tokens",
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
+    "account_limit_windows",
+    "account_limit_observations",
+    "account_credential_facts",
+    "account_limit_collector_state",
+    "account_limit_sync_cursors",
+    "account_limit_sync_devices",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

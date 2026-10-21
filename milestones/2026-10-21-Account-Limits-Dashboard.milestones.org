@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: AL0 done (spec and plan), revised after the manager's AL0 review: the milestones are reordered so a read-only dashboard (AL1-AL5) lands before the collectors. The developer should confirm the goals AL-AREQ1..AL-AREQ8 (proposed) and the Open Questions in specs/Account-Limits-Dashboard.md (the WebUI refresh POST auth, setup-token use of /api/oauth/usage, the refresh-enabled default, which device daemons run the scheduler, duplicate accounts). Then start AL1 (limit store). The stash AL1-partial-before-AL0-revision predates this renumbering and the move of the model into the ah-account-limits crate; reconcile it with the revised AL1 before reusing it.
+  :next_steps: AL1 is partially completed: crate ah-account-limits, the store, migration 20261021000100_account_limits, the legacy import at daemon start, and the live-limited merge rule (a newer limited reading is never hidden by an older one) are implemented, and every SQLite and pure test passes. Remaining for AL1: run the PostgreSQL legs (just test-rust-package-focused ah-local-db account_limits, plus migration_policy) once this worktree's ah-fs-snapshots daemon runs (it needed operator sudo), and push the platform lock commit 5cea5c3 to platform agents, then bump the platform pin here (gitlink plus its five followers, see Outstanding Tasks) before AL1 lands. The review (2026-10-21) found the merge rule sound, added a property test that pins its bounded cost, and confirmed that the four failing ah-credentials tests fail identically on origin/agents. Then start AL2 (passive proxy header recording). The developer should still confirm the goals AL-AREQ1..AL-AREQ8 and the Open Questions. The stash AL1-partial-before-AL0-revision is superseded by this implementation and can be dropped once AL1 lands.
   :last_updated: 2026-10-21
   :current_milestone: AL1
-  :executive_summary: Planned. Spec drafted (AL0) and revised after review. AL1-AL5 deliver a read-only dashboard fed by passive proxy headers (store, proxy recording, REST, CLI, WebUI). AL6-AL9 add data with no scheduler, AL10-AL14 active collection, AL15-AL17 multi-device sync, AL18-AL21 deferrable work. Nothing implemented yet.
+  :executive_summary: AL1 partially completed: model crate, store, migration and legacy import done; live-limited merge fix added; PostgreSQL test legs blocked (snapshot daemon needs sudo).
   :END:
 
 * Introduction
@@ -218,7 +218,7 @@
 
 ** AL1: Limit-window store, pure model crate, merge key and legacy import
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on:
    :complexity: medium
    :END:
@@ -231,83 +231,165 @@
     - the migration applies and rolls back on SQLite and Postgres;
     - the store round-trips windows, history and credential facts;
     - the merge key passes its property and counterexample tests;
+    - a newer limited observation is never hidden by an older non-limited
+      one of the same window, even without a reset time (added after the
+      AL0 review: a 429 with no reset headers lost to an older =ok= row);
     - an existing =accounts.toml= snapshot is imported once, and only once;
     - the dependency closure of =ah-account-limits= excludes =ah-credentials=;
     - no existing writer or reader of =telemetry.rate_limits= changes. That
       happens in AL9.
 
 *** Deliverables
-    - [ ] New crate =crates/ah-account-limits= (workspace member and workspace dependency). It depends on neither =ah-credentials= nor =ah-local-db=. Modules =model.rs=, =merge.rs=, =freshness.rs=, containing:
+    - [x] New crate =crates/ah-account-limits= (workspace member and workspace dependency). It depends on neither =ah-credentials= nor =ah-local-db=. Modules =model.rs=, =merge.rs=, =freshness.rs=, containing:
       - =WindowKind=, =LimitProvider=, =LimitSource=, =CredentialShape=, =WindowObservation=, =CredentialFacts=;
       - =limit_provider_for(agent, shape)=; =ah-credentials= computes the =CredentialShape= from =credential_info_from_stored=;
       - =merge::merge_key(row)= exactly as the spec's merge rule (instance bucket by kind, corrected observed_at, source rank, device_id, observation_id), with =future_skew= rows excluded;
       - =classify_freshness= (held, rolled over, fresh, stale) with the budget rule of spec § Staleness;
       - =availability()= returning ={state, available_at_ms, reason, stale}=, and the four-group availability sort.
-    - [ ] Migration =<ts>_account_limits.{up,down}.sql= in =crates/ah-local-db/migrations/= and =migrations/postgres/=. =<ts>= is a version after the migration head on =agents= at the moment it lands (=20261021000001= today), and it is never renumbered afterwards (issues/2026-10-20-renumbered-wa5-migration-locks-out-databases-migrated-before-it-landed.org; =docs/Database-Migrations.md= § Rules). If =agents= gains a later migration before this lands, take a newer version before landing, never after. It creates, with the columns, CHECKs and indexes of spec § Data model:
+    - [x] Migration =<ts>_account_limits.{up,down}.sql= in =crates/ah-local-db/migrations/= and =migrations/postgres/=. =<ts>= is a version after the migration head on =agents= at the moment it lands (=20261021000001= today), and it is never renumbered afterwards (issues/2026-10-20-renumbered-wa5-migration-locks-out-databases-migrated-before-it-landed.org; =docs/Database-Migrations.md= § Rules). If =agents= gains a later migration before this lands, take a newer version before landing, never after. It creates, with the columns, CHECKs and indexes of spec § Data model:
       - =account_limit_windows=
       - =account_limit_observations= (with =future_skew=)
       - =account_credential_facts=
       - =account_limit_collector_state=
       - =account_limit_sync_cursors= (device side) and =account_limit_sync_devices= (server side)
-    - [ ] Store =crates/ah-local-db/src/account_limits.rs= (=AccountLimitStore=), in the =LlmProxyStore= pattern, providing:
+    - [x] Store =crates/ah-local-db/src/account_limits.rs= (=AccountLimitStore=), in the =LlmProxyStore= pattern, providing:
       - =record_observation=, which appends history under the dedup rule and replaces the latest row when the incoming =merge_key= is greater;
       - =latest_windows= (all accounts, or one) and =history= (a plain bounded read; no pruning until AL18);
       - =upsert_credential_facts=;
       - collector-state accessors;
       - =next_local_seq=.
-    - [ ] One-time, idempotent import of =HealthTelemetry::rate_limits= and =plan_tier= from =accounts.toml= (=source = legacy_accounts_toml=), run at daemon start. The function that reads the registry and produces observations lives in =ah-credentials=; the daemon runtime records them.
-    - [ ] A test that runs =cargo metadata --format-version 1= and fails when the dependency closure of =ah-account-limits= contains =ah-credentials= or any crate that depends on it.
+    - [x] One-time, idempotent import of =HealthTelemetry::rate_limits= and =plan_tier= from =accounts.toml= (=source = legacy_accounts_toml=), run at daemon start. The function that reads the registry and produces observations lives in =ah-credentials=; the daemon runtime records them.
+    - [x] A test that runs =cargo metadata --format-version 1= and fails when the dependency closure of =ah-account-limits= contains =ah-credentials= or any crate that depends on it.
+    - [x] The merge key's live-limited rule (spec merge rule, component 1, "A newer limited reading is never hidden by an older one"), with named tests.
 
 *** Verification
     - test_name: test_account_limits_migrations_apply_and_roll_back_on_both_backends
       file: crates/ah-local-db/tests/account_limits_store.rs
       description: Applies and reverts the migration on SQLite and on ephemeral Postgres; the tables, CHECKs and unique keys exist after up and are gone after down.
-      status: pending
+      status: pending (SQLite leg passed 2026-10-21; the PostgreSQL leg is blocked by the snapshot rule, see Outstanding Tasks)
       vacuity_guard: Asserts a row insert succeeds after up and that a CHECK-violating window_kind is rejected.
       negative_control: The same schema assertions run against a database migrated only to the previous head, which lacks every account_limit table.
+    - test_name: test_store_round_trips_windows_history_and_facts_on_both_backends
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: Windows, history, replay, a server-numbered local_seq, per-device credential facts and collector state round-trip on SQLite and PostgreSQL.
+      status: pending (SQLite leg passed 2026-10-21; the PostgreSQL leg is blocked by the snapshot rule)
     - test_name: test_merge_key_prefers_newer_window_instance_over_later_observation
       file: crates/ah-account-limits/src/merge.rs
       description: A delayed observation of the previous window instance (a reset one period earlier) never replaces the current instance, even with a later observed_at. Within one instance the later observed_at wins; equal times fall to source rank, then the smaller device_id, then the smaller observation_id.
-      status: pending
+      status: passing
       falsifying_mutation: Ordering the key by observed_at before the instance bucket makes the delayed-batch case red.
     - test_name: test_merge_key_resolves_the_al0_non_transitive_counterexample
       file: crates/ah-account-limits/src/merge.rs
       description: Rows A, B and C of one rolling_5h window with resets at 0 s, 100 s and 200 s, observed in the order C, B, A, yield the same latest row for all six arrival orders.
-      status: pending
-      falsifying_mutation: Re-introducing the AL0 rule (compare reset_at only when the two differ by more than 120 s) makes at least one order disagree.
+      status: passing
+      falsifying_mutation: Re-introducing the AL0 rule (compare reset_at only when the two differ by more than 120 s) makes at least one order disagree; the test asserts this of the AL0 rule itself.
     - test_name: test_merge_key_is_order_independent
       file: crates/ah-account-limits/src/merge.rs
       description: Property test (proptest). For generated observation sets that include rows without reset_at, equal observed_at values and future_skew rows, every permutation yields the same latest row per window.
-      status: pending
+      status: passing
+    - test_name: test_merge_key_newer_limited_without_reset_replaces_older_ok_with_reset
+      file: crates/ah-account-limits/src/merge.rs
+      description: A 429-style limited reading with no reset time replaces an older ok reading with a reset time, in both arrival orders and for every periodic window kind, whichever bucket the older reset falls in.
+      status: passing
+      falsifying_mutation: Giving a limited row without reset_at the no-instance value (the pre-fix rule) makes it red.
+    - test_name: test_merge_key_newer_limited_is_not_hidden_by_older_rows_of_a_later_reset_bucket
+      file: crates/ah-account-limits/src/merge.rs
+      description: When two readings of one instance straddle a bucket boundary, a newer limited reading with the earlier reset still replaces an older ok reading with the later reset.
+      status: passing
+    - test_name: test_merge_key_live_limited_row_yields_to_the_next_instance_and_later_buckets
+      file: crates/ah-account-limits/src/merge.rs
+      description: The bounded cost of the rule. A live limited row is replaced by a later reading whose reset is past the end of its observation bucket, by every reading observed at or after that end, and by a newer limited reading; it outranks only a later reading that rolls over before that end. A limited row whose reset had passed when observed is not live.
+      status: passing
+    - test_name: test_merge_key_newer_live_limited_row_is_never_hidden
+      file: crates/ah-account-limits/src/merge.rs
+      description: Property test (proptest). In generated windows, no live limited row is observed after the row the merge key selects.
+      status: passing
+    - test_name: test_merge_key_live_limited_cost_is_exactly_bounded
+      file: crates/ah-account-limits/src/merge.rs
+      description: Property test (proptest), added in review. Against every later reading, a live limited row loses exactly when that reading is live limited or resets at or after the end E of the limited row's observation bucket, and wins otherwise (a reset before E, or none). This pins the bounded cost the spec states.
+      status: passing
+    - test_name: test_store_newer_limited_observation_without_reset_replaces_older_ok_row
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: Through the real store on a SQLite file, in both arrival orders, a newer limited weekly reading without reset becomes the latest row over an older ok reading, and availability reads unknown (limited_reset_unknown), not available.
+      status: passing
+    - test_name: test_store_latest_row_is_order_independent
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: Four observations (two devices at one time, an older reading, a delayed previous-instance reading) recorded in four orders leave the same latest row.
+      status: passing
+    - test_name: test_store_future_skew_rows_stay_in_history_only
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: An observation more than 60 s in the database's future is kept in history with future_skew = 1 and never becomes the latest row.
+      status: passing
     - test_name: test_freshness_held_rolled_over_fresh_and_stale
       file: crates/ah-account-limits/src/freshness.rs
       description: A limited window with a future reset_at observed 3 days ago is held, not stale. A window whose reset passed after its observation is rolled over, with presumed 0 % and status unknown. An ok window observed 20 minutes ago is stale with no scheduler and fresh when the account's computed interval is 2 h.
-      status: pending
+      status: passing
       falsifying_mutation: Classifying by age before checking held makes the 3-day-old limited window stale and the test red.
     - test_name: test_availability_sort_orders_fresh_now_stale_now_soonest_then_unknown
       file: crates/ah-account-limits/src/freshness.rs
       description: The sort puts fresh available accounts first (lowest peak usage first), then stale available accounts, then held accounts by earliest reset, then unknown and signed-out accounts.
-      status: pending
+      status: passing
     - test_name: test_store_dedups_identical_observations_within_ten_minutes
       file: crates/ah-local-db/tests/account_limits_store.rs
       description: 1 000 identical proxy observations within 10 minutes produce one history row and advance the latest row's observed_at; one more after 10 minutes appends a second row.
-      status: pending
+      status: passing
       vacuity_guard: Asserts that a value change inside the dedup period does append a row.
     - test_name: test_legacy_accounts_toml_rate_limits_import_once
       file: crates/ah-local-db/tests/account_limits_store.rs
       description: A fixture accounts.toml with window_seconds 18000, 604800 and none imports as rolling_5h, weekly and other. A second daemon start imports nothing. plan_tier lands in account_credential_facts. accounts.toml is byte-identical afterwards.
-      status: pending
+      status: passing
     - test_name: test_ah_account_limits_dependency_closure_excludes_login_capable_crates
       file: crates/ah-account-limits/tests/dependency_closure.rs
       description: Reads cargo metadata and fails when ah-account-limits depends, directly or transitively, on ah-credentials or a crate that depends on it.
-      status: pending
+      status: passing
       falsifying_mutation: Adding ah-credentials to crates/ah-account-limits/Cargo.toml turns the test red.
     - test_name: just test-rust-package-focused ah-account-limits
       description: The pure model and dependency tests.
-      status: pending
+      status: pending (the recipe starts ephemeral Postgres, which the snapshot rule forbids here; the same tests ran with AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-account-limits, all passing)
     - test_name: just test-rust-package-focused ah-local-db account_limits
       description: The store and migration tests (ephemeral Postgres: apply the snapshot and disk rule).
-      status: pending
+      status: pending (blocked by the snapshot rule; SQLite tests passing)
+
+*** Implementation Details
+    - The merge key is per-row and lexicographic, so it is a strict total
+      order and the store only compares the incoming row with the current
+      one. The live-limited rule changes component 1 only: every row's
+      instance is capped at its observation ceiling
+      =floor(observed_at / bucket) + 1=, and a live limited row (status
+      limited, reset absent or after observed_at) takes the ceiling. Proof
+      sketch and the bounded cost are in the spec and in =merge.rs=.
+    - The latest row is always replaced whole by the winning observation,
+      including a deduplicated one, so it is exactly one observation's
+      values. Deduplication only decides whether history gets a row.
+    - Availability gains =limited_reset_unknown= (state unknown) for a window
+      whose latest row is limited with no reset time; otherwise such an
+      account would read as available.
+    - =account_id= uses =AgentSoftware::cli_arg= (=claude:work-a=), not the
+      registry's serde spelling (=Claude=); the spec's Terminology now says so.
+    - Legacy import: observation ids are =ObservationId::derived= from
+      =(account_id, observed_at)=, so the store's replay check makes re-runs
+      no-ops without a marker table. The limit provider of an imported
+      account comes from =credential_kind= (a static key is an API key), since
+      the import never decrypts a credential. Facts rows are written only for
+      accounts with a =plan_tier=.
+    - The new tables are added to =UNSERVED_TENANT_TABLES= (=ah-migrate=) and
+      =REAL_HOSTED_UNSERVED_TENANT_TABLES= (=ah-rest-server=), as
+      =llm_proxy_*= were: no hosted path serves them.
+
+*** Key Source Files
+    - =crates/ah-account-limits/src/{model,merge,freshness}.rs=: the model, the merge key, freshness and availability.
+    - =crates/ah-account-limits/tests/dependency_closure.rs=: the structural "never logs in" check.
+    - =crates/ah-local-db/migrations/{,postgres/}20261021000100_account_limits.{up,down}.sql=: the schema.
+    - =crates/ah-local-db/src/account_limits.rs=: =AccountLimitStore=.
+    - =crates/ah-local-db/tests/account_limits_store.rs=: migration, store, merge-through-store and import tests.
+    - =crates/ah-credentials/src/account_limits.rs=: =credential_shape_from_stored= and =legacy_import=.
+    - =crates/ah-cli/src/daemon/account_limits_import.rs=: the daemon-start import (spawned from =runtime.rs=).
+
+*** Outstanding Tasks
+    - [ ] Run the PostgreSQL legs: =just test-rust-package-focused ah-local-db account_limits= (and =migration_policy=). Blocked on 2026-10-21: this worktree's ah-fs-snapshots daemon was not running and =sudo= was unavailable to start it ("AL1 BLOCKED: snapshot daemon needs operator sudo").
+    - [ ] Push the platform lock commit =5cea5c3= ("build(deps): lock ah-account-limits for ah-local-db", parent =4d8413f=, the pinned platform commit; committed in the =platform= submodule on its local branch =account-limits=) to the platform repository's =agents= (a fast-forward while platform =agents= is still =4d8413f=; otherwise merge platform =agents= into it). Then bump the pin here in one commit, as =dacd050ad8= did: the gitlink and its five followers (=flake.lock= =nodes.platform.locked=, =tests/devops_modules_ci_contract.py=, the two =PLATFORM_IDENTITY_ORACLES=, and OT8's identity sentences in =milestones/Org-Team.milestones.org=), with the =narHash= and =lastModified= that =nix flake prefetch github:agent-harbor/platform/<rev> --json= reports; the =platform-pin-agreement= hook refuses anything less, and the prefetch needs the pushed commit, so the bump is not in the AL1 commit. It is needed: =ah-local-db= is a cross-workspace path dependency of the platform workspace, and without the entry =cargo metadata --locked= on =platform/Cargo.toml= fails with "cannot update the lock file" (checked 2026-10-21). Same pattern as =ah-foreign-sqlite= (platform =5b7fc13=).
+    - [ ] Before landing, confirm no later migration landed on =agents=; renumber =20261021000100= only before landing, never after. Checked at review (2026-10-21, =agents= @ =1990a91d29=): the head there is still =20261021000001=.
+    - Known failures not caused by AL1 (identical on a clean =origin/agents= @ =1990a91d29= checkout, 2026-10-21 review): =ah-credentials= =types::tests::test_usage_record_schema_round_trip= and =config_precedence_integration= =test_credentials_config_extraction_from_merged_config=, =test_config_precedence_user_over_system=, =test_config_precedence_repo_over_user=.
 
 *** Modules to Study & Entry Points
     - =crates/ah-local-db/src/llm_proxy.rs= =LlmProxyStore= and =migrations/20261018000001_llm_proxy_tokens.up.sql=: the store and migration pattern; =src/migrations.rs= =SQLITE_MIGRATOR= / =POSTGRES_MIGRATOR=; =docs/Database-Migrations.md=.
