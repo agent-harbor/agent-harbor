@@ -414,6 +414,10 @@ ah-ipc = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+# Credential-Automation M23 part T2B: the setup agent's `LlmSetupPolicy` reads
+# chat-completions answers with the helper `HttpManagerLlm` uses
+# (`ah_manager_agent::openai_chat`); already linked through ah-rest-server.
+ah-manager-agent = { workspace = true }
 
 # UI and TUI dependencies
 ah-analytics = { workspace = true }

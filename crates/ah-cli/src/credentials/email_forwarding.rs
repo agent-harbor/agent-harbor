@@ -52,7 +52,7 @@ use uuid::Uuid;
 
 use super::email_forwarding_agent::{
     AgentInteractiveOptions, ApproveArg, ProbeTriggerArg, SurfaceArg, TerminalOperator,
-    drive_agent_setup, egress_notice, plan_agent_interactive, resolve_policy,
+    plan_agent_interactive, resolve_policy, run_agent_session, write_agent_result,
 };
 use super::email_forwarding_playbook::{
     MicrosoftAccountArg, PlaybookOptions, ProviderArg, ViaArg, finish_setup_window,
@@ -1141,53 +1141,49 @@ async fn run_agent_interactive_command(
     server: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    let planned =
+    let mut planned =
         plan_agent_interactive(options, false).map_err(|e| anyhow!("{e} ({})", e.code()))?;
-    // Part T2B wires the model; without one nothing is created.
-    let policy =
-        resolve_policy(planned.llm_model.as_deref()).map_err(|e| anyhow!("{e} ({})", e.code()))?;
-    let operator = TerminalOperator;
-    eprintln!("{}", egress_notice(&planned));
-    planned
-        .plan
-        .confirm(
-            &planned.validated,
-            &operator,
-            TerminalOperator::interactive(),
-            planned.egress_flag,
-            planned.llm_model.as_deref(),
-        )
-        .await
-        .map_err(|e| anyhow!("{e} ({})", e.code()))?;
+    // The model: the deployment's LLM API proxy; without one nothing is
+    // created.
+    let policy = resolve_policy(
+        &mut planned,
+        &|name| std::env::var(name).ok(),
+        config.config.llm_provider(),
+    )
+    .map_err(|e| anyhow!("{e} ({})", e.code()))?;
+    let operator = TerminalOperator::default();
     let (registry, local) = local_account(credentials_config, account).await?;
     let client = resolve_client(server, config, credentials_config)?;
-    if let Some(name) = &browser_profile {
-        eprintln!(
-            "{}",
-            super::email_forwarding_playbook::browser_profile_warning(name)
-        );
-    }
-    let browser = ElectronSetupBrowser::open_for_origins(AgentSetupBrowserOptions {
-        settings_origins: planned.validated.origins.clone(),
-        target: PlaybookTarget::Production,
-        start_url: planned.validated.start_url.clone(),
-        profile: browser_profile.map_or(SetupProfile::Throwaway, SetupProfile::Managed),
-        display: SetupDisplay::Operator,
-    })
-    .await
-    .context("open the setup window")?;
-    let outcome = drive_agent_setup(
+    let origins = planned.validated.origins.clone();
+    let start_url = planned.validated.start_url.clone();
+    let open_window = async move {
+        if let Some(name) = &browser_profile {
+            eprintln!(
+                "{}",
+                super::email_forwarding_playbook::browser_profile_warning(name)
+            );
+        }
+        ElectronSetupBrowser::open_for_origins(AgentSetupBrowserOptions {
+            settings_origins: origins,
+            target: PlaybookTarget::Production,
+            start_url,
+            profile: browser_profile.map_or(SetupProfile::Throwaway, SetupProfile::Managed),
+            display: SetupDisplay::Operator,
+        })
+        .await
+        .context("open the setup window")
+    };
+    let (outcome, browser) = run_agent_session(
         &planned,
+        &policy,
+        &operator,
+        open_window,
         &client,
         &local.name,
         slug,
         PlaybookTarget::Production,
-        &browser,
-        &operator,
-        policy.as_ref(),
-        true,
     )
-    .await;
+    .await?;
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -1210,15 +1206,7 @@ async fn run_agent_interactive_command(
         json,
     )
     .await;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&outcome.value)?);
-    } else if outcome.error.is_none() {
-        println!(
-            "The forwarding rule passed the scope and delivery gate; the login mailbox of \
-             account '{}' is active.",
-            local.name
-        );
-    }
+    write_agent_result(&mut std::io::stdout().lock(), &outcome, &local.name, json)?;
     outcome.error.map_or(Ok(()), Err)
 }
 

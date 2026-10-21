@@ -15,6 +15,7 @@
 
 use serde_json::Value;
 
+use super::redact::Redactor;
 use super::tools::RawToolCall;
 
 /// One entry of the conversation the policy sees.
@@ -56,6 +57,12 @@ pub struct AgentTurn<'a> {
     pub tools: &'a Value,
     /// The conversation so far.
     pub transcript: &'a [TranscriptEntry],
+    /// The run's secrets (the login address, codes, sensitive values), for
+    /// the outbound scan a policy that sends the conversation off the
+    /// machine runs over every request before it leaves (§ 5,
+    /// "Redaction"). The observations are already redacted; the scan is the
+    /// second line, and a request it flags is not sent.
+    pub redactor: &'a Redactor,
 }
 
 /// The policy's answer: its text and its tool call. A turn without a call is
@@ -87,6 +94,22 @@ pub enum SetupPolicyError {
     /// The model provider failed (part T2B).
     #[error("the setup agent's model failed: {0}")]
     Provider(String),
+    /// The model backend behind the endpoint cannot make tool calls (it
+    /// answered a request that carried `tools` with tool calls written out
+    /// as text, or refused the `tools` parameter). The run refuses the
+    /// backend rather than degrade to parsing prose (part T2B).
+    #[error(
+        "the setup agent's model backend does not support tool calls \
+         (model-without-tool-calls): {0}; choose another model with --llm-model"
+    )]
+    ToolCallsUnsupported(String),
+    /// The outbound scan found a secret in a request about to leave the
+    /// machine; it was not sent (part T2B).
+    #[error(
+        "the outbound scan found the login address, a code or a sensitive value in the \
+         request to the model; it was not sent"
+    )]
+    OutboundSecret,
 }
 
 /// The seam (module documentation).

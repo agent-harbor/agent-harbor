@@ -18,40 +18,40 @@ const features: FeatureBubbleItem[] = [
     title: 'Parallel orchestration without infrastructure drag',
     description: (
       <>
-        Coordinate many local agents at once with <strong>10x faster</strong> startup than git
-        worktrees and <strong>100x lower</strong> disk usage, ideal for work involving parallel
-        running gents.
+        Coordinate many concurrent agents with <strong>10x faster</strong> startup than git
+        worktrees and <strong>100x lower</strong> disk usage through copy-on-write workspace
+        branches.
+      </>
+    ),
+    href: '/features/time-travel',
+  },
+  {
+    title: 'Sandboxing, secret shielding, and egress control',
+    description: (
+      <>
+        Isolate filesystem writes, process trees, and network access with{' '}
+        <strong>outbound secret tokenisation</strong> and human-approved{' '}
+        <strong>egress and sudo brokers</strong>.
       </>
     ),
     href: '/features/sandboxing',
   },
   {
-    title: 'Anti-halting keeps parallel runs moving',
+    title: 'Three-tier fleet and cross-department orchestration',
     description: (
       <>
-        When one branch fails, supervisors detect it, rollback automatically, and keep the broader
-        workflow progressing. <strong>Self-healing</strong> agents with{' '}
-        <strong>targeted web research</strong> attempt hard problems without manual intervention.
+        Connect workstations, servers, and auto-scaled cloud VMs over mTLS QUIC, directed by a{' '}
+        <strong>C-suite Manager Agent</strong> across engineering, marketing, finance, and legal.
       </>
     ),
+    href: '/features/fleet-and-cloud',
   },
   {
-    title: 'Built for production-grade orchestration',
+    title: 'Session recording, live attach, and time travel',
     description: (
       <>
-        Run leader-follower pipelines where agents execute test suites and validate patches on{' '}
-        <strong>every operating system</strong> in parallel.{' '}
-      </>
-    ),
-    href: '/guides/workflows/multi-os-testing',
-  },
-  {
-    title: 'Recording & replay',
-    description: (
-      <>
-        Every session is captured for later analysis: full PTY stream with exact timing, snapshot
-        markers for navigation, Brotli compression for efficient storage. Extract branch points for
-        intervention.
+        Capture every session in <code>.ahr</code> format with full PTY streams, filesystem
+        snapshots at tool boundaries, and live terminal attach from any device.
       </>
     ),
     href: '/features/session-recording',

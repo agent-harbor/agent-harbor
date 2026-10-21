@@ -246,8 +246,12 @@ allow:
     **beat** both `CLAUDE_CODE_SHELL` and `SHELL` in the process environment
     — the Bash tool ran `/bin/zsh`. Agent Harbor cannot win that from the
     environment and must not edit an operator's settings file, so a session
-    is not armed when any settings source Claude Code merges pins `SHELL`,
-    `CLAUDE_CODE_SHELL` or `CLAUDE_CODE_SHELL_PREFIX` in its `env` block.
+    is not armed when any settings source Claude Code merges **and Agent
+    Harbor can read** pins `SHELL`, `CLAUDE_CODE_SHELL` or
+    `CLAUDE_CODE_SHELL_PREFIX` in its `env` block. The qualifier is not
+    hedging: one of the sources is a _cache_ of what a server delivered, and
+    the part of it that has not been cached yet is named below and in
+    § Coverage gaps rather than claimed.
     Those three are the whole key set: `bys` reads no other name, and the
     override it is given is used as an absolute path tested with
     `accessSync(X_OK)`, so there is no indirect pin through `env.PATH`.
@@ -260,27 +264,143 @@ allow:
     of this list is how a source goes missing from one of them, which is
     exactly how this gap was reopened once already.
 
-    | Claude Code's name | What is read                                                                                                                                                                                                                                                     |
-    | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-    | `policySettings`   | `<managed dir>/managed-settings.json`, **and every `*.json` in `<managed dir>/managed-settings.d`** (sorted, files or symlinks, dotfiles skipped). The managed dir is `/Library/Application Support/ClaudeCode`, `/etc/claude-code` or the two Windows locations |
-    | macOS MDM          | the `com.anthropic.claudecode` preference domain under `/Library/Managed Preferences`, and the same file in **each per-user directory**, converted with `plutil`                                                                                                 |
-    | `userSettings`     | `<CLAUDE_CONFIG_DIR or $HOME/.claude>/settings.json`, or **`cowork_settings.json`** under `CLAUDE_CODE_USE_COWORK_PLUGINS`                                                                                                                                       |
-    | `projectSettings`  | `<cwd>/.claude/settings.json` — the **agent's cwd**, which `ah agent record --repo <dir>` run from elsewhere makes a different directory from the workspace root                                                                                                 |
-    | `localSettings`    | `<git root, else cwd>/.claude/settings.local.json`, plus the second cwd-rooted one Claude Code adds when the git root differs                                                                                                                                    |
-    | `flagSettings`     | `--settings`, a file path or inline JSON                                                                                                                                                                                                                         |
+    | Claude Code's name      | What is read                                                                                                                                                                                                                                                               |
+    | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+    | remote managed settings | `<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json` — the cache of the settings the server delivered. The **highest** administrator tier, above the next two. `CLAUDE_CODE_REMOTE_SETTINGS_PATH` is read **as well as** this path, never instead of it (see below) |
+    | `policySettings`        | `<managed dir>/managed-settings.json`, **and every `*.json` in `<managed dir>/managed-settings.d`** (sorted, files or symlinks, dotfiles skipped). The managed dir is `/Library/Application Support/ClaudeCode`, `/etc/claude-code` or the two Windows locations           |
+    | macOS MDM               | the `com.anthropic.claudecode` preference domain under `/Library/Managed Preferences`, and the same file in **each per-user directory**, converted with `plutil`                                                                                                           |
+    | `userSettings`          | `<CLAUDE_CONFIG_DIR or $HOME/.claude>/settings.json`, or **`cowork_settings.json`** under `CLAUDE_CODE_USE_COWORK_PLUGINS`                                                                                                                                                 |
+    | `projectSettings`       | `<cwd>/.claude/settings.json` — the **agent's cwd**, which `ah agent record --repo <dir>` run from elsewhere makes a different directory from the workspace root                                                                                                           |
+    | `localSettings`         | `<git root, else cwd>/.claude/settings.local.json`, plus the second cwd-rooted one Claude Code adds when the git root differs                                                                                                                                              |
+    | `flagSettings`          | `--settings`, a file path or inline JSON                                                                                                                                                                                                                                   |
 
     A source that exists but cannot be read, **listed**, parsed or converted
     counts as pinning: "could not look" is not "nothing is there". That
     applies to the drop-in and per-user directories as directories, not only
-    to the documents in them.
+    to the documents in them. A source whose **path cannot be worked out at
+    all** counts as pinning for the same reason, one step earlier — see the
+    next paragraph.
+
+    **`<CLAUDE_CONFIG_DIR or $HOME/.claude>` is shorthand.** Two rows above
+    use it, and the long form decides whether those two documents are found.
+    It is Claude Code's `be()`, read out of the 2.1.272 bundle as
+    `(s() ?? join(homedir(), ".claude")).normalize("NFC")` where `s()` is the
+    bare `process.env.CLAUDE_CONFIG_DIR`. Three of its cases are not what the
+    shorthand suggests, and Agent Harbor reproduces each of them in
+    `ah_recorder::claude_code_settings::config_dir`:
+    - an **empty** `CLAUDE_CONFIG_DIR` is a value, not an absence — `??` only
+      falls through on null/undefined, so `be()` is `""`, `join("", …)` is a
+      bare file name, and both documents move to the **agent's cwd** (not to
+      the home directory);
+    - an **empty or unset** `HOME` does not mean "no document". Claude Code
+      2.1.272 is a Bun 1.4.3 executable, and Bun's POSIX `os.homedir()` takes
+      `HOME` only when it is set and non-empty and otherwise reads
+      `getpwuid_r(geteuid()).pw_dir`. A session with no `HOME` still has a
+      user settings document and a remote-settings cache, in the **passwd**
+      home;
+    - when the passwd lookup also fails, `be()` throws and there is no
+      directory at all. Agent Harbor reports that as an obstacle rather than
+      as an absence: if it cannot say where Claude Code will read its
+      settings from, it cannot say the shell is not pinned there, and the
+      session is not armed.
+
+    This is a _runtime_ property as well as a Claude Code one, so it is
+    recorded with the runtime: Node's `os.homedir()` is libuv's
+    `uv_os_homedir`, whose `HOME` lookup succeeds on an empty string, so a
+    Claude Code rebuilt on Node would put the empty-`HOME` case on the cwd
+    instead of in the passwd home. The drift guard
+    (`the_configuration_directory_is_still_resolved_the_way_this_module_resolves_it`)
+    reads the shape of `be()` out of the pinned binary — the bare
+    `process.env` accessor, the `??`, and the `.claude` joined onto the
+    module's `homedir` import — and fails when any of the three changes.
+
+    **Why the remote source is in the list, measured on 2.1.272.** Claude
+    Code fetches "remote managed settings" from `/api/claude_code/settings`
+    and caches them in the file above. There is per-key filtering on that
+    path — `policyHelper` is never honoured from remote, and
+    `spinnerTipsOverride.tipsFile` is ignored from it — so whether `env`
+    survives it had to be read rather than assumed. It does, at every step:
+    the disk read (`Hu` → `Fu` → `ifn`) strips only `$`-prefixed keys other
+    than `$schema`; an **unverified** payload is narrowed by `si`, an
+    `omitBy` over one denylist (`oi`) of proxy, endpoint, credential and
+    config-home names that contains none of the three shell keys; a
+    **verified** payload (`FR` → `ri`) skips `si` and is served raw; `C5`
+    places the result at tier 0, above the MDM plist and
+    `managed-settings.json`, and `za` unions the admin tiers' `env` per key
+    (`Ua`) with tier 0 winning, so a remote pin beats an administrator's own
+    file; `$Mr` merges `policySettings` last of all sources; and
+    `applyConfigEnvironmentVariables` copies its `env` into `process.env`
+    through `filterSettingsEnv`, whose drop sets (`k`, `x`, `J`, `z`, and the
+    project-scope set `b`) hold none of the three. The early "safe" pass
+    applies `userSettings`, `flagSettings` and `policySettings` wholesale
+    (gated only by `vr`); the `XKe` benign-key filter is the **later** pass
+    over `qo()`, and none of the three is in that benign set (`_l`) either —
+    so neither pass is a filter on them. From there `bys` reads `CLAUDE_CODE_SHELL`
+    then `SHELL`, and the Bash tool wraps with `CLAUDE_CODE_SHELL_PREFIX`.
+    An env-only payload also needs no approval in the managed-settings
+    security dialog: the consent gate (`qr` → `Hr`) fires on policy helpers,
+    marketplaces and payload slots, and `seedFromDisk` consents an env-only
+    payload unconditionally.
+
+    **Both declared overrides are dead in 2.1.272, and the live path is the
+    default.** `FV()` is `vw() ?? join(be(), "remote-settings.json")` and
+    `vw` is `function vw(){return}`, so `CLAUDE_CODE_REMOTE_SETTINGS_PATH`
+    relocates nothing: Claude Code always reads the default path.
+    `CLAUDE_CODE_MOCK_REMOTE_SETTINGS` is deader still — its three
+    occurrences in the bundle are the env-registry entry
+    (`CLAUDE_CODE_MOCK_REMOTE_SETTINGS:()=>wL`), the typed accessor
+    `wL = I.str()` and membership in the `si` denylist `oi`; nothing reads
+    it. Agent Harbor therefore enumerates the override path **in addition
+    to** the default and never instead of it. Checking only the override
+    would check a file Claude Code does not read and skip the one it does,
+    so an exported `CLAUDE_CODE_REMOTE_SETTINGS_PATH` — or one passed with
+    `ah agent record -e` — would blind the check and arm a session
+    veto-dead. Nobody should point that variable at an empty or absent file
+    expecting it to disable remote settings; it does not.
+
+    **What the cache cannot tell us.** The cache is written _after_ a fetch
+    succeeds, so settings the server has delivered but that have never been
+    cached are not on this machine at arm time. There is no local artefact to
+    read and no switch that turns the fetch off: 2.1.272 has no
+    `CLAUDE_CODE_DISABLE_REMOTE_SETTINGS`, and neither declared override is
+    live, so Agent Harbor cannot point the fetch at an empty file either.
+    Failing closed at arm time would mean refusing every session on every
+    machine signed in to a first-party account, cache or no cache, which is a
+    defence nobody would leave switched on. It is a named residual in
+    § Coverage gaps, not a covered case.
+
+    **A second channel that would make the cache go stale, currently
+    inert.** The save function `oe(e, n, s)` has a branch under
+    `if (N() && n !== undefined && !vw())` that writes the payload to the v5
+    **storage backend**, calls only `ape(FV(), s)` — the
+    `remote-settings.json.signature.json` sidecar, **not** the settings file
+    — and returns; `Fu()` correspondingly prefers `qn()?.content` over the
+    file. On that branch the file Agent Harbor reads is never written: it
+    goes stale, or never appears, while Claude Code serves the payload from
+    the backend. It is unreachable in 2.1.272 because the only thing that
+    can supply that backend is a stub: the chunk re-exports `Bdn` under its
+    own name, `tryCreateV5Backend`, and its whole body is
+    `function Bdn(){if(!N())return;return}` — `undefined` on both paths.
+    `pinStorageV5FromEnv` (`Iqn`, called with no argument from the CLI
+    entry) takes it as its default provider, so `n` is `undefined` whatever
+    the run-time pin `N()` says, and `cgt` returns early with "storage prime
+    skipped". Every literal it needs is already in the binary, so the drift
+    guard below would stay green through that switch — which is why it is
+    written down rather than left to be rediscovered, with
+    `tryCreateV5Backend` growing a body the thing to re-check.
 
     **Keeping the list honest against a future Claude Code.**
     `crates/ah-recorder/tests/claude_code_settings_sources.rs` reads the
     version-pinned `claude` binary and fails when the marker of any source
     above is no longer in it, so a renamed or removed source breaks the build
     rather than the guarantee. It cannot catch an _added_ source — a new file
-    leaves a literal nobody is looking for — so the module cites Claude
-    Code's own function names (`zAe`, `x2t`, `to`, `Pm`, `Nm`, `ame`) for
+    leaves a literal nobody is looking for — and it cannot catch a path that
+    is **already in the binary and merely switches on**, of which the remote
+    cache's storage-backend branch above is a live example: every literal it
+    needs is present today, so the guard stays green the day it becomes
+    reachable. Both limits need a person reading the changelog, which is why
+    the module cites Claude Code's own function names (`zAe`, `x2t`, `to`,
+    `Pm`, `Nm`, `ame`, and `A5`/`FR`/`Hu`/`FV`/`oe` for the remote cache) for
     whoever re-derives the list against the next version.
 
   Both surfaces of the gate inherit this. The MCP permission-prompt tool is a
@@ -318,6 +438,37 @@ allow:
   armed, every safety prompt parks, and the log names every candidate and why
   it was refused.
 
+- **Remote managed settings the server has delivered but not yet cached.**
+  Measured on 2.1.272 (see § "Why the remote source is in the list"): an
+  `env` block fetched from `/api/claude_code/settings` is honoured in full
+  and outranks every local settings file, so it can pin `SHELL`,
+  `CLAUDE_CODE_SHELL` or `CLAUDE_CODE_SHELL_PREFIX` and leave a session
+  recorded veto-live while the agent's commands run through a shell the veto
+  is not loaded into. Agent Harbor reads the **cache** of that payload
+  (`<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json`) as a settings
+  source and refuses to arm on it, under the same fail-closed rules as the
+  files. What it cannot see is a payload that has never been cached: the
+  cache is written after a fetch succeeds, so a first-ever fetch in an
+  already-armed session can install a pin that was nowhere on disk when the
+  session was measured. There is nothing local to read and nothing to switch
+  off (2.1.272 has no `CLAUDE_CODE_DISABLE_REMOTE_SETTINGS`, and
+  `CLAUDE_CODE_REMOTE_SETTINGS_PATH`'s reader is the stub
+  `function vw(){return}`), and the only way to fail closed on it would be to
+  refuse every session on every first-party-authenticated machine. **What
+  would settle it,** either of two routes. (a) A Claude Code that lets a
+  caller disable the remote fetch or pin it to a local file — then Agent
+  Harbor points it at an empty document and the gap closes, with `vw` and
+  `tryCreateV5Backend` growing bodies the thing to re-check each version. (b) Narrow
+  the window instead of closing it: re-check mid-session and **disarm**
+  rather than only deciding at arm time. The bundle offers a better signal
+  than the settings file for this — `ape(FV(), …)` rewrites
+  `remote-settings.json.signature.json` on every successful fetch **and on a
+  304 Not Modified** (`d9e(s,{verified:!0}), await ape(FV(), h.signature)`),
+  so the sidecar's mtime is a "a fetch happened" edge even when the content
+  is unchanged. Polling that sidecar alongside the cache and disarming the
+  safety-prompt answering on a pin turns "invisible forever" into "invisible
+  for at most one polling interval". Neither is implemented here. The
+  milestone's Outstanding Tasks carries both.
 - **Static binaries** and binaries that issue `unlink`/`rmdir` syscalls
   without exec (a Python `shutil.rmtree`, a build tool) are not seen by an
   exec check. The filesystem sandbox is the protection there.

@@ -285,6 +285,7 @@ impl SessionMigrateArgs {
                     source_agent: input.agent.or(self.from),
                     agy_data_dirs: &self.source_args.agy_data_dirs,
                     agy_database: input.agy_database.as_deref(),
+                    sqlite_session_id: None,
                 },
                 target_agent: self.to,
                 identity: &overrides,

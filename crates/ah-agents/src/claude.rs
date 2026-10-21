@@ -1199,7 +1199,12 @@ impl AgentExecutor for ClaudeAgent {
             }
         }
 
-        if config.unrestricted {
+        if config.unrestricted
+            && !crate::passthrough_args::contains_option(
+                &config.passthrough_args,
+                &crate::passthrough_args::DANGEROUSLY_SKIP_PERMISSIONS,
+            )
+        {
             // For interactive mode with unrestricted flag, bypass permission prompts.
             //
             // Note: we used to also set `CLAUDE_CODE_BUBBLEWRAP=1` here to opt out

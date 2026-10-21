@@ -62,7 +62,7 @@ use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus, Wor
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand, ValueEnum};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::rest_cli::{print_json, write_stderr_line, write_stdout, write_stdout_line};
 
@@ -93,6 +93,19 @@ pub enum SessionFileCommands {
     /// Inspect an Agent Harbor AHR recording file.
     #[command(name = "inspect-ahr")]
     InspectAhr(SessionFileInspectAhrArgs),
+    /// Dry-run the import of every native session on this machine: parse it,
+    /// derive its provenance, convert it to AHR and extract its index text,
+    /// and report aggregates and structural signatures only.
+    ///
+    /// Read-only. Reports, per agent and agent version, files, bytes, the
+    /// failures of each phase (parse, panics caught per file, provenance,
+    /// conversion, index text), records the converter does not know, and AHR
+    /// event-count mismatches, plus the structural signature (record type,
+    /// field path, agent version) of each failure class. Agent Harbor's own
+    /// test sessions in the real stores are counted apart. It never prints
+    /// session content, file names or working directories
+    /// (specs/Fleet-Session-Archive.md §6).
+    Audit(crate::session_file_audit::SessionFileAuditArgs),
 }
 
 /// How a source reference is resolved; shared by `list`, `inspect`,
@@ -231,7 +244,9 @@ pub struct SessionFileInspectAhrArgs {
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq, Serialize)]
+#[derive(
+    Debug, Clone, Copy, ValueEnum, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionFileAgent {
     ClaudeCode,
@@ -474,15 +489,20 @@ struct AhrSummary {
     last_timestamp_ns: Option<u64>,
 }
 
-struct NativeSessionRead {
-    path: PathBuf,
-    source_agent: SessionFileAgent,
-    events: Vec<SessionFileEvent>,
-    timeline: ObservedEventTimeline,
+pub(crate) struct NativeSessionRead {
+    pub(crate) path: PathBuf,
+    pub(crate) source_agent: SessionFileAgent,
+    pub(crate) events: Vec<SessionFileEvent>,
+    pub(crate) timeline: ObservedEventTimeline,
     /// Non-empty lines that failed to parse.
-    skipped_lines: usize,
+    pub(crate) skipped_lines: usize,
+    /// The byte offsets of the entries the parser rejected, where it
+    /// records them ([`ah_agents::session_watchers::EntryParseFailures`]).
+    pub(crate) rejected_offsets: Vec<u64>,
+    /// Indices into `events` of the tool results that completed no call.
+    pub(crate) orphan_tool_results: Vec<usize>,
     /// What the source says about its own ID and working directory.
-    identity: SourceIdentity,
+    pub(crate) identity: SourceIdentity,
     /// The AntiGravity conversation database, when there is one.
     agy_database: Option<PathBuf>,
 }
@@ -496,6 +516,10 @@ pub(crate) struct NativeReadOptions<'a> {
     /// The AntiGravity conversation database, when resolution found it;
     /// otherwise it is looked up next to the transcript.
     pub(crate) agy_database: Option<&'a Path>,
+    /// For a SQLite store holding many sessions (OpenCode `opencode.db`,
+    /// Goose `sessions.db`): read this session instead of the most recently
+    /// updated one.
+    pub(crate) sqlite_session_id: Option<&'a str>,
 }
 
 /// Where a conversion writes.
@@ -615,6 +639,7 @@ impl SessionFileArgs {
             SessionFileCommands::Inspect(args) => args.run(json).await,
             SessionFileCommands::Convert(args) => args.run(json).await,
             SessionFileCommands::InspectAhr(args) => args.run(json).await,
+            SessionFileCommands::Audit(args) => args.run(json).await,
         }
     }
 }
@@ -660,6 +685,7 @@ impl SessionFileInspectArgs {
                 source_agent: input.agent.or(self.agent),
                 agy_data_dirs: &self.source.agy_data_dirs,
                 agy_database: input.agy_database.as_deref(),
+                sqlite_session_id: None,
             },
         )
         .await?;
@@ -733,6 +759,7 @@ impl SessionFileConvertArgs {
                             source_agent: input.agent.or(self.from),
                             agy_data_dirs: &self.source.agy_data_dirs,
                             agy_database: input.agy_database.as_deref(),
+                            sqlite_session_id: None,
                         },
                         target_agent: self.to,
                         identity: &overrides,
@@ -1108,7 +1135,10 @@ fn default_native_import_output_filename(input: &Path) -> PathBuf {
     input.with_file_name(format!("{file_name}.ahr"))
 }
 
-fn write_timeline_to_ahr(timeline: &ObservedEventTimeline, output: &Path) -> Result<usize> {
+pub(crate) fn write_timeline_to_ahr(
+    timeline: &ObservedEventTimeline,
+    output: &Path,
+) -> Result<usize> {
     let mut writer = AhrWriter::create(output, WriterConfig::default())
         .with_context(|| format!("failed to create imported AHR {}", output.display()))?;
     let mut event_idx: u32 = 0;
@@ -1400,29 +1430,110 @@ fn datetime_to_ns(timestamp: DateTime<Utc>) -> u64 {
     timestamp.timestamp_nanos_opt().unwrap_or_default() as u64
 }
 
-async fn read_native_session(
+/// Why [`read_native_session`] refused an input, for callers that classify
+/// failures without reading their messages (`ah session-file audit` reports a
+/// failure class, never a message, because messages name paths).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum NativeReadFailure {
+    /// The path does not exist.
+    NotFound,
+    /// The path is a directory.
+    IsDirectory,
+    /// A JSONL format was handed a SQLite database (R2).
+    SqliteNotJsonl,
+    /// The first non-empty line is not a JSON object (R2).
+    FirstLineNotJsonObject,
+    /// More than half of the non-empty lines are not JSON objects (R2).
+    MostlyNotJsonObjects,
+    /// The parser produced no events (R2).
+    NoEvents,
+    /// More than half of the non-empty lines failed to parse (R2).
+    MostlyUnparseable,
+    /// The requested session is not in the SQLite store.
+    SqliteSessionMissing,
+}
+
+impl NativeReadFailure {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not-found",
+            Self::IsDirectory => "is-directory",
+            Self::SqliteNotJsonl => "sqlite-not-jsonl",
+            Self::FirstLineNotJsonObject => "first-line-not-json-object",
+            Self::MostlyNotJsonObjects => "mostly-not-json-objects",
+            Self::NoEvents => "no-events",
+            Self::MostlyUnparseable => "mostly-unparseable",
+            Self::SqliteSessionMissing => "sqlite-session-missing",
+        }
+    }
+}
+
+/// A refusal of [`read_native_session`]: its class, and the message the
+/// command prints.
+#[derive(Debug)]
+pub(crate) struct NativeReadError {
+    pub(crate) failure: NativeReadFailure,
+    message: String,
+}
+
+impl std::fmt::Display for NativeReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NativeReadError {}
+
+fn read_failure(failure: NativeReadFailure, message: String) -> anyhow::Error {
+    anyhow::Error::new(NativeReadError { failure, message })
+}
+
+pub(crate) async fn read_native_session(
     path: &Path,
     options: NativeReadOptions<'_>,
 ) -> Result<NativeSessionRead> {
     if !path.exists() {
-        bail!("session file does not exist: {}", path.display());
+        return Err(read_failure(
+            NativeReadFailure::NotFound,
+            format!("session file does not exist: {}", path.display()),
+        ));
     }
     if path.is_dir() {
-        bail!(
-            "expected one native session file, got directory {}; use `ah session-file list` first",
-            path.display()
-        );
+        return Err(read_failure(
+            NativeReadFailure::IsDirectory,
+            format!(
+                "expected one native session file, got directory {}; use `ah session-file list` \
+                 first",
+                path.display()
+            ),
+        ));
     }
 
     let (mut watcher, source_agent) = create_watcher(path, options.source_agent).await?;
+    let is_sqlite_store = path.extension().is_some_and(|extension| extension == "db");
     // An OpenCode SQLite store: its `session` row is the source's identity
     // (R3, R4). Pin the parser to that session so the events and the identity
     // come from the same one, even if the store changes while it is read.
-    let opencode_session = if source_agent == SessionFileAgent::Opencode
-        && path.extension().is_some_and(|extension| extension == "db")
-    {
-        let session = OpenCodeSessionWatcher::select_sqlite_session(path)
-            .with_context(|| format!("failed to read the session table of {}", path.display()))?;
+    let opencode_session = if source_agent == SessionFileAgent::Opencode && is_sqlite_store {
+        let session = match options.sqlite_session_id {
+            Some(id) => {
+                let session =
+                    OpenCodeSessionWatcher::sqlite_session_by_id(path, id).with_context(|| {
+                        format!("failed to read the session table of {}", path.display())
+                    })?;
+                if session.is_none() {
+                    return Err(read_failure(
+                        NativeReadFailure::SqliteSessionMissing,
+                        format!("{} holds no session {id}", path.display()),
+                    ));
+                }
+                session
+            }
+            None => OpenCodeSessionWatcher::select_sqlite_session(path).with_context(|| {
+                format!("failed to read the session table of {}", path.display())
+            })?,
+        };
         if let Some(session) = &session {
             watcher = Box::new(OpenCodeSessionWatcher::new_pinned(
                 path.to_path_buf(),
@@ -1433,6 +1544,16 @@ async fn read_native_session(
     } else {
         None
     };
+    // Goose's shared store: a requested session pins the parser to it;
+    // otherwise the parser reads the most recently updated one.
+    if source_agent == SessionFileAgent::Goose && is_sqlite_store {
+        if let Some(id) = options.sqlite_session_id {
+            watcher = Box::new(GooseSessionWatcher::new_pinned(
+                path.to_path_buf(),
+                id.to_string(),
+            ));
+        }
+    }
     // R2: refuse input that is not what a JSONL parser expects before it runs.
     let scan = if reads_jsonl(source_agent, path) {
         Some(scan_jsonl_input(path, source_agent, options.agy_data_dirs)?)
@@ -1455,7 +1576,8 @@ async fn read_native_session(
     }
     watcher.stop().await.ok();
 
-    let watcher_failures = failures.map_or(0, |failures| failures.count() as usize);
+    let watcher_failures = failures.as_ref().map_or(0, |failures| failures.count() as usize);
+    let rejected_offsets = failures.map(|failures| failures.offsets()).unwrap_or_default();
     let (non_empty_lines, skipped_lines) = match scan {
         Some(scan) => (
             Some(scan.non_empty_lines),
@@ -1463,25 +1585,33 @@ async fn read_native_session(
         ),
         None => (None, watcher_failures),
     };
-    let mut timeline = events_to_timeline(source_agent, &events);
+    let (mut timeline, orphan_tool_results) =
+        events_to_timeline_with_orphans(source_agent, &events);
     if timeline.events.is_empty() {
         let lines = non_empty_lines
             .map(|lines| format!("; {lines} non-empty lines, {skipped_lines} failed to parse"))
             .unwrap_or_default();
-        bail!(
-            "parsed no events from {} as a {} session{lines}; is this the right file and --agent?",
-            path.display(),
-            source_agent.as_str()
-        );
+        return Err(read_failure(
+            NativeReadFailure::NoEvents,
+            format!(
+                "parsed no events from {} as a {} session{lines}; is this the right file and \
+                 --agent?",
+                path.display(),
+                source_agent.as_str()
+            ),
+        ));
     }
     if let Some(lines) = non_empty_lines {
         if more_than_half(skipped_lines, lines) {
-            bail!(
-                "{skipped_lines} of {lines} non-empty lines in {} failed to parse as {} session \
-                 entries (more than half); refusing to use a mostly unparseable file",
-                path.display(),
-                source_agent.as_str()
-            );
+            return Err(read_failure(
+                NativeReadFailure::MostlyUnparseable,
+                format!(
+                    "{skipped_lines} of {lines} non-empty lines in {} failed to parse as {} \
+                     session entries (more than half); refusing to use a mostly unparseable file",
+                    path.display(),
+                    source_agent.as_str()
+                ),
+            ));
         }
     }
     // R3/R4: what the source says about its own identity. For AntiGravity
@@ -1514,6 +1644,8 @@ async fn read_native_session(
         events,
         timeline,
         skipped_lines,
+        rejected_offsets,
+        orphan_tool_results,
         identity,
         agy_database,
     })
@@ -1537,6 +1669,31 @@ fn read_live_state(session: &NativeSessionRead) -> Option<Vec<LiveStateItem>> {
         Err(err) => {
             let _ = write_stderr_line(format!("warning: live state not checked: {err}"));
             None
+        }
+    }
+}
+
+#[cfg(test)]
+impl NativeSessionRead {
+    /// A read with the given parts, for the audit's record-accounting tests.
+    pub(crate) fn for_audit_test(
+        source_agent: SessionFileAgent,
+        events: Vec<SessionFileEvent>,
+        timeline: ObservedEventTimeline,
+        orphan_tool_results: Vec<usize>,
+        rejected_offsets: Vec<u64>,
+        identity: SourceIdentity,
+    ) -> Self {
+        Self {
+            path: PathBuf::new(),
+            source_agent,
+            events,
+            timeline,
+            skipped_lines: rejected_offsets.len(),
+            rejected_offsets,
+            orphan_tool_results,
+            identity,
+            agy_database: None,
         }
     }
 }
@@ -1573,7 +1730,7 @@ const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 /// Does this agent read `path` as JSONL? Formats whose native store really is
 /// SQLite are exempt from sniffing: OpenCode always (its stores are SQLite or
 /// single JSON documents), and Goose's current `sessions.db`.
-fn reads_jsonl(agent: SessionFileAgent, path: &Path) -> bool {
+pub(crate) fn reads_jsonl(agent: SessionFileAgent, path: &Path) -> bool {
     match agent {
         SessionFileAgent::Opencode => false,
         SessionFileAgent::Goose => path.extension().is_none_or(|extension| extension != "db"),
@@ -1604,12 +1761,15 @@ fn scan_jsonl_input(
         .fill_buf()
         .with_context(|| format!("failed to read session file {}", path.display()))?;
     if head.starts_with(SQLITE_HEADER) {
-        bail!(
-            "{} is a SQLite database, not a {} JSONL session file; refusing to parse it{}",
-            path.display(),
-            agent.as_str(),
-            wrong_input_hint(path, agent, agy_data_dirs)
-        );
+        return Err(read_failure(
+            NativeReadFailure::SqliteNotJsonl,
+            format!(
+                "{} is a SQLite database, not a {} JSONL session file; refusing to parse it{}",
+                path.display(),
+                agent.as_str(),
+                wrong_input_hint(path, agent, agy_data_dirs)
+            ),
+        ));
     }
 
     let mut scan = JsonlScan {
@@ -1637,27 +1797,33 @@ fn scan_jsonl_input(
             serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| value.is_object());
         if !is_object {
             if scan.non_empty_lines == 1 {
-                bail!(
-                    "{} is not a {} JSONL session file: its first non-empty line (line \
-                     {line_number}) is not a JSON object; refusing to parse it{}",
-                    path.display(),
-                    agent.as_str(),
-                    wrong_input_hint(path, agent, agy_data_dirs)
-                );
+                return Err(read_failure(
+                    NativeReadFailure::FirstLineNotJsonObject,
+                    format!(
+                        "{} is not a {} JSONL session file: its first non-empty line (line \
+                         {line_number}) is not a JSON object; refusing to parse it{}",
+                        path.display(),
+                        agent.as_str(),
+                        wrong_input_hint(path, agent, agy_data_dirs)
+                    ),
+                ));
             }
             scan.bad_lines += 1;
         }
     }
     if more_than_half(scan.bad_lines, scan.non_empty_lines) {
-        bail!(
-            "{} of {} non-empty lines in {} are not JSON objects (more than half); it is not a \
-             {} JSONL session file{}",
-            scan.bad_lines,
-            scan.non_empty_lines,
-            path.display(),
-            agent.as_str(),
-            wrong_input_hint(path, agent, agy_data_dirs)
-        );
+        return Err(read_failure(
+            NativeReadFailure::MostlyNotJsonObjects,
+            format!(
+                "{} of {} non-empty lines in {} are not JSON objects (more than half); it is \
+                 not a {} JSONL session file{}",
+                scan.bad_lines,
+                scan.non_empty_lines,
+                path.display(),
+                agent.as_str(),
+                wrong_input_hint(path, agent, agy_data_dirs)
+            ),
+        ));
     }
     Ok(scan)
 }
@@ -1735,10 +1901,14 @@ async fn create_watcher(
 /// entries; [`read_native_session`] then applies the source identity. The
 /// process working directory is never used (R4, trap T5), and the file stem
 /// is never the session ID (R3, trap T4).
-fn events_to_timeline(
+///
+/// Also returned: the indices (into `events`) of the tool results that
+/// completed no pending call. Those results reach no AHR event;
+/// `ah session-file audit` reports them.
+fn events_to_timeline_with_orphans(
     source_agent: SessionFileAgent,
     events: &[SessionFileEvent],
-) -> ObservedEventTimeline {
+) -> (ObservedEventTimeline, Vec<usize>) {
     let mut metadata = SessionMetadata::new(String::new(), PathBuf::new());
     for event in events {
         if let Some(ObservedEventKind::SessionInfo {
@@ -1771,14 +1941,19 @@ fn events_to_timeline(
         positional_fallback: source_agent == SessionFileAgent::AntiGravity,
         ..ToolCallPairing::default()
     };
-    for event in events {
+    let mut orphans = Vec::new();
+    for (event_index, event) in events.iter().enumerate() {
         if let SessionEntryType::ToolResult {
             tool_id,
             content,
             is_error,
         } = &event.entry_type
         {
-            if let Some(index) = pending_calls.complete(tool_id) {
+            let completed = pending_calls.complete(tool_id);
+            if completed.is_none() {
+                orphans.push(event_index);
+            }
+            if let Some(index) = completed {
                 if let Some(ObservedEventKind::ToolExecution { result, .. }) =
                     timeline.events.get_mut(index).map(|event| &mut event.kind)
                 {
@@ -1805,7 +1980,7 @@ fn events_to_timeline(
             event.file_offset,
         ));
     }
-    timeline
+    (timeline, orphans)
 }
 
 /// Pairs tool results with the timeline index of the call they complete.
@@ -1920,12 +2095,16 @@ pub fn resolve_session_inputs(
             input.display()
         );
     }
-    Ok(
-        discover_session_files_with(input, agent, &roots, source.agy_options())?
-            .into_iter()
-            .map(ResolvedSessionInput::from)
-            .collect(),
-    )
+    Ok(discover_session_files_with(
+        input,
+        agent,
+        &roots,
+        source.agy_options(),
+        Some(MAX_DISCOVERY_FILES),
+    )?
+    .into_iter()
+    .map(ResolvedSessionInput::from)
+    .collect())
 }
 
 /// The error for a directory that holds no file the agent's discovery
@@ -1948,20 +2127,20 @@ pub fn no_session_files_error(input: &Path, agent: Option<SessionFileAgent>) -> 
 
 /// AntiGravity data roots, computed on first use: computing them scans the
 /// process table for running `agy` processes.
-struct LazyAgyRoots<'a> {
+pub(crate) struct LazyAgyRoots<'a> {
     flag_roots: &'a [PathBuf],
     roots: OnceCell<AgyDataRoots>,
 }
 
 impl<'a> LazyAgyRoots<'a> {
-    fn new(flag_roots: &'a [PathBuf]) -> Self {
+    pub(crate) fn new(flag_roots: &'a [PathBuf]) -> Self {
         Self {
             flag_roots,
             roots: OnceCell::new(),
         }
     }
 
-    fn get(&self) -> &AgyDataRoots {
+    pub(crate) fn get(&self) -> &AgyDataRoots {
         self.roots.get_or_init(|| AgyDataRoots::for_current_user(self.flag_roots))
     }
 }
@@ -1976,6 +2155,7 @@ fn discover_session_files(
         source_agent,
         &LazyAgyRoots::new(&[]),
         AgyResolveOptions::default(),
+        Some(MAX_DISCOVERY_FILES),
     )
 }
 
@@ -1988,11 +2168,16 @@ fn discover_session_files(
 /// AntiGravity conversation under its preferred transcript
 /// (`transcript_full.jsonl`, else the lossy `transcript.jsonl`), with symlinks
 /// resolved.
-fn discover_session_files_with(
+///
+/// `max_files` bounds how many files are examined: an interactive command
+/// fails rather than walk a mistyped `/`, while a store-wide reader
+/// (`ah session-file audit`) passes `None`.
+pub(crate) fn discover_session_files_with(
     path: &Path,
     source_agent: Option<SessionFileAgent>,
     roots: &LazyAgyRoots<'_>,
     agy_options: AgyResolveOptions,
+    max_files: Option<usize>,
 ) -> Result<Vec<DiscoveredSessionFile>> {
     let classify = |file: &Path| -> Option<SessionFileAgent> {
         let inferred = SessionFileAgent::from_agent_type(&infer_agent_type_from_path(file));
@@ -2053,11 +2238,11 @@ fn discover_session_files_with(
                 continue;
             }
             visited_files += 1;
-            if visited_files > MAX_DISCOVERY_FILES {
+            if let Some(max_files) = max_files.filter(|max_files| visited_files > *max_files) {
                 bail!(
                     "session-file discovery under {} examined more than {} files; narrow the path",
                     path.display(),
-                    MAX_DISCOVERY_FILES
+                    max_files
                 );
             }
             let Some(agent) = classify(&entry_path) else {
@@ -2282,7 +2467,7 @@ fn format_native_session_summary(summary: &NativeSessionSummary) -> String {
     out
 }
 
-fn read_ahr_events(path: &Path) -> Result<Vec<AhrEvent>> {
+pub(crate) fn read_ahr_events(path: &Path) -> Result<Vec<AhrEvent>> {
     reject_json_recording_file(path)?;
     let mut reader = AhrReader::new(path)
         .with_context(|| format!("failed to open AHR recording {}", path.display()))?;
@@ -2600,7 +2785,7 @@ impl SessionFileAgent {
         }
     }
 
-    fn to_agent_type(self) -> AgentType {
+    pub(crate) fn to_agent_type(self) -> AgentType {
         match self {
             SessionFileAgent::ClaudeCode => AgentType::ClaudeCode,
             SessionFileAgent::Codex => AgentType::Codex,
@@ -3213,6 +3398,7 @@ mod tests {
             Some(SessionFileAgent::AntiGravity),
             &LazyAgyRoots::new(&[]),
             AgyResolveOptions { require_full: true },
+            Some(MAX_DISCOVERY_FILES),
         );
         assert!(
             strict.is_err(),
@@ -3290,7 +3476,8 @@ mod tests {
             result("agy:3:0", "second output"),
         ];
         let results = |agent| {
-            events_to_timeline(agent, &events)
+            events_to_timeline_with_orphans(agent, &events)
+                .0
                 .events
                 .into_iter()
                 .map(|event| match event.kind {

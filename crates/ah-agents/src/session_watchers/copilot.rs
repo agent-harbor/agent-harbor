@@ -573,7 +573,11 @@ impl CopilotSessionWatcher {
                                 }
                             }
                             Err(error) => {
-                                parse_failures.record("CopilotSessionWatcher", None, &error);
+                                parse_failures.record(
+                                    "CopilotSessionWatcher",
+                                    error.offset(),
+                                    &error,
+                                );
                             }
                         }
                     }

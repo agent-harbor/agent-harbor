@@ -287,8 +287,10 @@ fn origin_and_path(url: &str) -> Option<(String, String)> {
     (origin != "null").then(|| (origin, parsed.path().to_string()))
 }
 
-/// The fixed system message (§ 5, "Prompt-injection defenses").
-fn system_message(sender_domains: &[String]) -> String {
+/// The fixed system message (§ 5, "Prompt-injection defenses") for a run
+/// forwarding mail from `sender_domains`. Public so a policy's tests can
+/// check that exactly this message reaches the model.
+pub fn system_message(sender_domains: &[String]) -> String {
     let domains: Vec<String> = sender_domains
         .iter()
         .enumerate()
@@ -673,6 +675,7 @@ impl<'r> SetupAgentHarness<'r> {
                     system: &system,
                     tools: &tools,
                     transcript: &run.transcript,
+                    redactor: &run.redactor,
                 }),
             )
             .await

@@ -11,8 +11,9 @@
 //! 1. validate the options ([`plan_agent_interactive`]): the surface (web-mail
 //!    only), the origins, the confirmation sender domain against every login
 //!    sender profile, the sender profiles, the budget and timeouts, and the
-//!    model endpoint ([`resolve_policy`]: part T2B wires the LLM policy; until
-//!    then a production run stops here with `no-llm-endpoint`);
+//!    model endpoint ([`resolve_policy`]: the LLM policy of part T2B on the
+//!    deployment's LLM API proxy; without one a run stops here with
+//!    `no-llm-endpoint`);
 //! 2. confirm the origins at the terminal, and the one-time consent to send
 //!    page content (the login address and codes redacted) to the model —
 //!    `--allow-page-content-to-model` gives it on the command line
@@ -22,8 +23,12 @@
 //!    the gate ([`drive_agent_setup`], the library entry point the hermetic
 //!    tests call with a scripted policy).
 //!
+//! Steps 2-4 are [`run_agent_session`], which `setup` calls after step 1 and
+//! the end-to-end test calls with a scripted terminal.
+//!
 //! The terminal operator ([`TerminalOperator`]) prints the prompts on stderr
-//! and reads the answers from stdin; it never prints the login address.
+//! and reads the answers from stdin ([`StdioTerminal`]); it never prints the
+//! login address.
 
 #![allow(clippy::disallowed_methods)] // CLI prints to stdout/stderr.
 
@@ -46,6 +51,7 @@ use serde_json::{Value, json};
 
 use super::email_forwarding::{LoginMailboxClient, RestLoginMailChannel};
 use super::email_forwarding_playbook::{STEP_UP_TIMEOUT_RANGE, resolve_sender_profiles};
+use super::setup_agent_llm::{LlmSetupPolicy, resolve_setup_llm_endpoint};
 
 /// `--approve`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -219,13 +225,24 @@ pub fn plan_agent_interactive(
     })
 }
 
-/// The setup agent's model (step 1). Part T2B resolves the deployment's LLM
-/// API proxy, the endpoint `ah ask` uses; until then there is none, and
-/// setup stops with `no-llm-endpoint` before anything is created.
+/// The setup agent's model (step 1, part T2B): [`LlmSetupPolicy`] on the
+/// deployment's LLM API proxy, the endpoint `ah ask` pins local agents to
+/// ([`resolve_setup_llm_endpoint`]; `lookup` is the process environment in
+/// production), with `--llm-model` overriding the deployment's default
+/// model. Without an endpoint setup stops with `no-llm-endpoint` before
+/// anything is created. On success `planned.llm_model` names the model the
+/// run uses, so the data-egress notice and consent name it.
 pub fn resolve_policy(
-    _llm_model: Option<&str>,
-) -> Result<Box<dyn SetupAgentPolicy>, AgentSetupError> {
-    Err(AgentSetupError::NoLlmEndpoint)
+    planned: &mut AgentPlanned,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    presets: &[ah_config_types::llm_provider::LlmProviderPreset],
+) -> Result<LlmSetupPolicy, AgentSetupError> {
+    let endpoint = resolve_setup_llm_endpoint(lookup, presets, planned.llm_model.as_deref())?;
+    planned.llm_model = Some(endpoint.model.clone());
+    // One HTTP request may take as long as the harness allows a turn; the
+    // harness's timeout ends the run either way.
+    LlmSetupPolicy::new(endpoint, planned.config.budget.turn_timeout)
+        .map_err(|e| AgentSetupError::Invalid(e.to_string()))
 }
 
 /// The notice printed before the window opens (operator decision 1): page
@@ -319,33 +336,163 @@ pub async fn drive_agent_setup(
     })
 }
 
-/// The operator at the terminal (module documentation): prompts on stderr,
-/// answers from stdin. Without a terminal every question is answered "no".
-#[derive(Debug, Default, Clone, Copy)]
-pub struct TerminalOperator;
+/// Steps 2-4 of the module documentation, after the policy resolved: print
+/// the data-egress notice, confirm the origins and the egress at
+/// `operator`'s terminal, open the visible window (`open_window`, awaited
+/// only after the confirmation), then [`drive_agent_setup`]. A refusal
+/// before the window opens is the outer error and nothing exists; once the
+/// window is open the run's result is returned with it, for the caller to
+/// close it (`setup` keeps a failed run's window open for the operator).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent_session<B, F>(
+    planned: &AgentPlanned,
+    policy: &dyn SetupAgentPolicy,
+    operator: &TerminalOperator,
+    open_window: F,
+    client: &LoginMailboxClient,
+    account: &str,
+    slug: Option<&str>,
+    target: PlaybookTarget,
+) -> anyhow::Result<(anyhow::Result<AgentOutcome>, B)>
+where
+    B: SetupBrowser,
+    F: std::future::Future<Output = anyhow::Result<B>>,
+{
+    operator.terminal.show(&egress_notice(planned));
+    planned
+        .plan
+        .confirm(
+            &planned.validated,
+            operator,
+            operator.is_interactive(),
+            planned.egress_flag,
+            planned.llm_model.as_deref(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e} ({})", e.code()))?;
+    let browser = open_window.await?;
+    let outcome = drive_agent_setup(
+        planned, client, account, slug, target, &browser, operator, policy, true,
+    )
+    .await;
+    Ok((outcome, browser))
+}
 
-impl TerminalOperator {
-    /// Whether stdin and stderr are a terminal (approvals need one).
-    pub fn interactive() -> bool {
+/// What `setup --mode agent-interactive` prints on stdout for `outcome`:
+/// with `json`, exactly one JSON document (the `agent` and `gate` objects);
+/// otherwise the one-line result of a run that passed the gate (a failure is
+/// reported on stderr by the exit error).
+pub fn write_agent_result(
+    out: &mut dyn Write,
+    outcome: &AgentOutcome,
+    account: &str,
+    json: bool,
+) -> std::io::Result<()> {
+    if json {
+        let document =
+            serde_json::to_string_pretty(&outcome.value).map_err(std::io::Error::other)?;
+        writeln!(out, "{document}")
+    } else if outcome.error.is_none() {
+        writeln!(
+            out,
+            "The forwarding rule passed the scope and delivery gate; the login mailbox of \
+             account '{account}' is active."
+        )
+    } else {
+        Ok(())
+    }
+}
+
+/// The terminal the operator answers at: the process's stderr and stdin in
+/// production ([`StdioTerminal`]); a scripted terminal in the end-to-end
+/// tests, which answers the same prompts the operator would read.
+pub trait OperatorTerminal: Send + Sync {
+    /// Whether an operator is there to answer (approvals and the gate need
+    /// one).
+    fn interactive(&self) -> bool;
+    /// Show the operator one message.
+    fn show(&self, line: &str);
+    /// Ask `question` and wait for the answer line (`yes_no`: a `[y/N]`
+    /// question). `None` when nobody can answer. Blocking: called on the
+    /// blocking pool.
+    fn ask(&self, question: &str, yes_no: bool) -> Option<String>;
+}
+
+/// stderr and stdin (module documentation). Without a terminal nothing is
+/// asked and every question is answered "no".
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StdioTerminal;
+
+impl StdioTerminal {
+    /// Whether stdin and stderr are a terminal.
+    pub fn is_terminal() -> bool {
         std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
     }
+}
 
-    async fn ask(question: String, yes_no: bool) -> Option<String> {
-        if !Self::interactive() {
+impl OperatorTerminal for StdioTerminal {
+    fn interactive(&self) -> bool {
+        Self::is_terminal()
+    }
+
+    fn show(&self, line: &str) {
+        eprintln!("{line}");
+    }
+
+    fn ask(&self, question: &str, yes_no: bool) -> Option<String> {
+        if !Self::is_terminal() {
             return None;
         }
-        tokio::task::spawn_blocking(move || {
-            let mut stderr = std::io::stderr();
-            let suffix = if yes_no { " [y/N] " } else { "\n> " };
-            let _ = write!(stderr, "{question}{suffix}");
-            let _ = stderr.flush();
-            let mut line = String::new();
-            std::io::stdin().lock().read_line(&mut line).ok()?;
-            Some(line.trim().to_string())
-        })
-        .await
-        .ok()
-        .flatten()
+        let mut stderr = std::io::stderr();
+        let suffix = if yes_no { " [y/N] " } else { "\n> " };
+        let _ = write!(stderr, "{question}{suffix}");
+        let _ = stderr.flush();
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).ok()?;
+        Some(line.trim().to_string())
+    }
+}
+
+/// The operator at the terminal (module documentation): prompts and answers
+/// through an [`OperatorTerminal`]. It never shows the login address (every
+/// prompt is built from redacted text).
+#[derive(Clone)]
+pub struct TerminalOperator {
+    terminal: std::sync::Arc<dyn OperatorTerminal>,
+}
+
+impl Default for TerminalOperator {
+    fn default() -> Self {
+        Self::new(std::sync::Arc::new(StdioTerminal))
+    }
+}
+
+impl std::fmt::Debug for TerminalOperator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalOperator").finish_non_exhaustive()
+    }
+}
+
+impl TerminalOperator {
+    /// The operator at `terminal`.
+    pub fn new(terminal: std::sync::Arc<dyn OperatorTerminal>) -> Self {
+        Self { terminal }
+    }
+
+    /// Whether an operator is there to answer.
+    pub fn is_interactive(&self) -> bool {
+        self.terminal.interactive()
+    }
+
+    async fn ask(&self, question: String, yes_no: bool) -> Option<String> {
+        if !self.terminal.interactive() {
+            return None;
+        }
+        let terminal = std::sync::Arc::clone(&self.terminal);
+        tokio::task::spawn_blocking(move || terminal.ask(&question, yes_no))
+            .await
+            .ok()
+            .flatten()
     }
 
     fn yes(answer: Option<String>) -> bool {
@@ -356,27 +503,27 @@ impl TerminalOperator {
 #[async_trait::async_trait]
 impl OperatorPrompter for TerminalOperator {
     async fn step_up_required(&self, prompt: &StepUpPrompt) {
-        eprintln!("ACTION NEEDED: {}", prompt.instructions);
+        self.terminal.show(&format!("ACTION NEEDED: {}", prompt.instructions));
     }
 
     async fn step_up_cleared(&self, _prompt: &StepUpPrompt) {
-        eprintln!("Verified; the setup agent continues.");
+        self.terminal.show("Verified; the setup agent continues.");
     }
 
     async fn notice(&self, message: &str) {
-        eprintln!("NOTE: {message}");
+        self.terminal.show(&format!("NOTE: {message}"));
     }
 
     async fn approve(&self, request: &ApprovalRequest) -> bool {
-        Self::yes(Self::ask(request.render(), true).await)
+        Self::yes(self.ask(request.render(), true).await)
     }
 
     async fn confirm(&self, question: &OperatorQuestion) -> bool {
-        Self::yes(Self::ask(question.text(), true).await)
+        Self::yes(self.ask(question.text(), true).await)
     }
 
     async fn guidance(&self, message: &str) -> Option<String> {
-        Self::ask(message.to_string(), false).await.filter(|a| !a.is_empty())
+        self.ask(message.to_string(), false).await.filter(|a| !a.is_empty())
     }
 }
 
@@ -449,11 +596,23 @@ mod tests {
                 code
             );
         }
-        // No model endpoint until part T2B: refused before anything exists.
+        // No model endpoint: refused before anything exists. With one, the
+        // run names the model it uses (the deployment's default, or
+        // --llm-model).
+        let mut no_endpoint = planned.clone();
         assert_eq!(
-            resolve_policy(None).err().map(|e| e.code()),
+            resolve_policy(&mut no_endpoint, &|_| None, &[]).err().map(|e| e.code()),
             Some("no-llm-endpoint")
         );
+        let mut proxied = planned.clone();
+        let env = |name: &str| match name {
+            "AH_DEFAULT_LLM_PROVIDER_URL" => Some("http://127.0.0.1:9/v1".to_string()),
+            "AH_DEFAULT_LLM_PROVIDER_MODEL" => Some("deployment-model".to_string()),
+            _ => None,
+        };
+        resolve_policy(&mut proxied, &env, &[]).expect("a policy");
+        assert_eq!(proxied.llm_model.as_deref(), Some("deployment-model"));
+        assert!(egress_notice(&proxied).contains("the model deployment-model"));
         assert!(egress_notice(&planned).contains("leaves this machine"));
     }
 }

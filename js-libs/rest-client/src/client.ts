@@ -1196,7 +1196,15 @@ export class ApiClient {
       return undefined as T;
     }
 
-    return JSON.parse(text) as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      // A 2xx body that is not JSON means something other than the API answered
+      // (an SPA fallback route, a CDN error page, a sign-in redirect). Report
+      // that instead of letting a bare `SyntaxError: Unexpected token '<'`
+      // escape, which gives the caller nothing to act on.
+      throw ApiClientError.fromNonJsonBody(response, text);
+    }
   }
 
   /**

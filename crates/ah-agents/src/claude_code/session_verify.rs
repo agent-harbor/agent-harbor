@@ -721,14 +721,42 @@ pub fn find_routing_managed_settings(
         .map(|found| (found.source, found.reason))
 }
 
-/// [`find_routing_managed_settings`] on this machine's locations.
+/// [`find_routing_managed_settings`] on this machine's locations, plus the
+/// one administrator source whose path comes from the environment rather
+/// than from a fixed location: the cache of the settings the server
+/// delivered.
+///
+/// That cache is merged into `policySettings` at a **higher** tier than
+/// either of the two above (`C5` puts it at tier 0), and a routing key in
+/// its `env` reaches `claude` exactly as one in `managed-settings.json`
+/// does — a *verified* payload skips the `si` narrowing entirely, so
+/// `ANTHROPIC_BASE_URL` and the rest survive it. Leaving it out here would
+/// be the thin second copy of the enumeration
+/// `ah_recorder::claude_code_settings` exists to prevent.
 fn routing_managed_settings_on_this_machine() -> Option<(PathBuf, String)> {
     let dirs: Vec<PathBuf> = MANAGED_SETTINGS_DIRS.iter().map(PathBuf::from).collect();
     #[cfg(target_os = "macos")]
     let preferences = Some(Path::new("/Library/Managed Preferences"));
     #[cfg(not(target_os = "macos"))]
     let preferences: Option<&Path> = None;
-    find_routing_managed_settings(&dirs, preferences)
+    let from_env = |name: &str| std::env::var_os(name);
+    // An anchor for a `CLAUDE_CONFIG_DIR` that resolves to a relative path
+    // (`ah_recorder::claude_code_settings::config_dir`). It is deliberately
+    // *this* process's cwd and not the verification run's: that run sets
+    // `current_dir(request.cwd)` and an absolute `CLAUDE_CONFIG_DIR` of its
+    // own, so no relative `be()` of the ambient environment can reach the
+    // `claude` it launches, and `request.cwd` is not in scope here anyway.
+    // What the anchor buys is that an ambient empty or relative
+    // `CLAUDE_CONFIG_DIR` still names a directory this check can read,
+    // rather than an `Unresolvable` that would refuse every verification on
+    // the host. Reading a cache the child will not read is the same
+    // fail-closed over-read the rest of the enumeration already makes.
+    let cwd = std::env::current_dir().ok();
+    let remote =
+        ah_recorder::claude_code_settings::remote_managed_sources(&from_env, cwd.as_deref());
+    ah_recorder::claude_code_settings::find_env_key(&remote, &is_routing_env_key)
+        .map(|found| (found.source, found.reason))
+        .or_else(|| find_routing_managed_settings(&dirs, preferences))
 }
 
 /// Why `claude` cannot be verified safely on this machine, if it cannot:

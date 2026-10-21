@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA3 (faithful import to AHR, SessionEvent payloads, prefix-stable conversion) and FSA4 (import registration, native-file check, session_import token in both deployment modes) next on gpu-server-002; FSA1 continues on nixos-ci-bare-002
+:next_steps: FSA2 (nixos-ci-bare-002): a synthetic fixture, a failing test and a fix for each of FSA1's classes 1–11 (class 12 is FSA6's), then re-run the audit (high-mem-server included); FSA2m (m4) and FSA2w (eli-pc) can start; FSA3 continues on gpu-server-002
 :last_updated: 2026-10-21
-:current_milestone: FSA3
+:current_milestone: FSA2
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
 :END:
 
@@ -292,19 +292,19 @@ Findings for later milestones:
 
 ** FSA1: Import dry-run audit and first audit of the Linux stores
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on:
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] =ah session import --audit [--agents …] [--json] [--root <dir>]= (or
+- [x] =ah session import --audit [--agents …] [--json] [--root <dir>]= (or
   =ah session-file audit=, if that is where the code fits best; the spec
   follows the code). As Fleet-Session-Archive.md §6 specifies, it dry-runs
   the import over every native session it discovers (the discovery of
   Federated-Session-Search.md §4): parse, provenance, AHR conversion and
-  index-text extraction.
-- [ ] It reports per agent and agent version:
+  index-text extraction. Built as =ah session-file audit=; §6 says why.
+- [x] It reports per agent and agent version:
   - files and bytes;
   - parse failures, panics (caught per file) and conversion failures;
   - unknown record types and field paths;
@@ -312,11 +312,11 @@ Findings for later milestones:
   - the structural signature of each failure class.
 
   It never prints content.
-- [ ] A test-pollution filter (Codex =originator: "mock-agent"=,
+- [x] A test-pollution filter (Codex =originator: "mock-agent"=,
   test-dataset and temporary-root cwds), reported as a separate count.
-- [ ] Synthetic-fixture tests for the audit itself, including a fixture
+- [x] Synthetic-fixture tests for the audit itself, including a fixture
   carrying a secret-looking string that must not appear in the report.
-- [ ] A first audit run on nixos-ci-bare-002. Then, over SSH with the shipped
+- [x] A first audit run on nixos-ci-bare-002. Then, over SSH with the shipped
   binary, on high-mem-server, nixos-ci-bare-001/003/004, gpu-server-001/002
   and arch (where its disk allows). The aggregate reports go in this
   milestone's Implementation Details, one table per host.
@@ -325,12 +325,332 @@ Findings for later milestones:
 - test_name: just test-rust-package-focused ah-cli --test session_file_audit
   file: Justfile
   description: Audit over synthetic stores of every SessionFileAgent format: counts match the fixture, a planted malformed record is counted (not fatal), a planted panic trigger is caught per file, and the secret marker never appears in text or JSON output
-  status: pending
+  status: passing 2026-10-21; 2 passed
   negative_control: a clean fixture store reports zero failures
+  falsifying_mutation: letting signatures look inside tool arguments (dropping the payload-key guard in session_file_audit/structure.rs) puts the secret marker in the JSON report, and the planted-faults test goes red
+
+*** Implementation Details
+
+The import dry run is =ah session-file audit [--agents …] [--json] [--root
+<dir>] [--jobs <n>] [--file-timeout-secs <s>]= (Fleet-Session-Archive.md §6,
+CLI/session.md). Its unit tests (30) run under
+=just test-rust-package-focused ah-cli session_file_audit=.
+
+- *Discovery* (=discovery.rs=): the FSS §4 store directories of every
+  =SessionFileAgent=, walked with =discover_session_files_with= without the
+  interactive 20,000-file cap, plus Codex =archived_sessions/=. OpenCode
+  =opencode.db= and Goose =sessions.db= are split into one session per row
+  (=list_sqlite_sessions=, new in both watchers); a store session without
+  messages is =empty=. Files written to within 60 s are left out as
+  =active=. Every store file is also counted by extension (outside a
+  fixed list of common extensions, as =<other>=).
+- *Phases* (=session_audit.rs=, =phases.rs=), each counted: parse
+  (=read_native_session=, with typed refusal classes); provenance (no
+  native session id is a failure; cwd, timestamps, git branch and
+  repository, sub-agent parent counted); AHR write and read-back; index text
+  through =build_session_blind_index=.
+- *Record accounting*: every native line is =converted=, =unknown=,
+  =no-event=, =orphan-tool-result=, =rejected=, =malformed=,
+  =not-an-object=, =unterminated= or =unread=. Lines are matched to events by
+  the converters' =raw_json=; rejected lines by the offsets
+  =EntryParseFailures= now records. Lost records carry
+  =parentUuid-chain=broken= and =position=after-last-read= where those
+  describe them.
+- *Isolation*: one worker process per session (hidden =--worker=), because
+  release builds abort on panic; a dead worker costs one session and is
+  reported with its panic hook's source location. Workers dump no core,
+  log nothing, keep scratch files in the parent's temporary directory, and
+  their stderr is discarded.
+- *Exclusions*: test pollution (=ah_agents::session_pollution=, reusable by
+  FSA6) per §3: Codex =mock-agent= / =mock-api-server= originators, first
+  recorded cwd in a test dataset or a temporary root. The "recorded by
+  Agent Harbor" rules need the recorder's ledger and are FSA6's; the first
+  audit used a provisional check (the =SessionInfo= id of each AHR under the
+  recordings root), removed after FSA0 settled §3, which found nothing to
+  exclude (class 12 below).
+- *Privacy*: reports hold counts, versions, record signatures (values of
+  =type/subtype/role/kind= to three object levels, never inside tool
+  payloads) and key paths to two levels; any string that is not a plain
+  identifier, or is shaped like a generated ID, is =<redacted>=; a version
+  must be version-shaped (numeric core, restricted suffix). The integration
+  test plants a secret marker in content, a nested tool-argument =type=, a
+  cwd, a project directory name, a non-session file's extension, a version
+  field and a panic message, and checks, in any letter case, the stdout and
+  stderr of the text and JSON reports and that no store path appears.
+  Identifier-shaped record type values and field names are kept by design
+  (they are each format's schema), so a word placed in such a position by a
+  tool would be reported; the real reports were checked for this.
+
+**** How the first audit ran (2026-10-21)
+
+=nix build .#ah= (=.#ah-musl= for arch, which has no Nix), =nix copy
+--no-check-sigs --to ssh-ng://<host>=, then over SSH =nice -n 19 ionice -c3
+ah session-file audit --json --jobs 2=, all hosts in parallel; arch got the
+static binary in a temporary directory, removed afterwards. Free disk stayed
+above 80 GB everywhere. The full JSON reports are kept outside the repository
+on nixos-ci-bare-002, under =~/.local/state/fsa-corpus/audit/=.
+
+high-mem-server (load average ~270, 1 h 52 min) ran an earlier build, which
+lacks the =position=after-last-read= marker and the generated-ID redaction
+(its report was post-processed with the same redaction); FSA2's re-run
+supersedes it. Every other host ran the final reporting code.
+
+**** Per-host aggregates
+
+Columns not shown are zero on every host: panics, conversion failures,
+timeouts, AHR count mismatches, provenance and index-text failures.
+=parse-fail= are refused sessions, =rec-fail= rejected or malformed records.
+"Agent Harbor recordings" is what the provisional check found.
+
+***** nixos-ci-bare-002
+
+Totals: 369 sessions (89 empty) in 282 files, 572 MiB, 189375 records; failures 0; records the AHR does not account for: unknown 107375, no-event 7, orphan tool results 0; index text 658266 tokens, 2314 URLs.
+
+| agent | version | sessions | empty | MiB | records | parse-fail | rec-fail | unknown | no-event | orphan |
+|---+---+---+---+---+---+---+---+---+---+---|
+| claude-code | 2.1.280 | 82 | 0 | 184.8 | 60414 | 0 | 0 | 26661 | 0 | 0 |
+| claude-code | 2.1.300 | 197 | 0 | 387.8 | 128950 | 0 | 0 | 80713 | 0 | 0 |
+| codex | 0.162.1 | 1 | 0 | 0 | 11 | 0 | 0 | 1 | 7 | 0 |
+| goose | unrecorded | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opencode | unrecorded | 87 | 87 | 0.2 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+Excluded: codex mock-agent-originator 26, opencode temporary-cwd 46. Not read: claude-code active 3. Agent Harbor recordings: 0 (0 name no native id).
+
+***** nixos-ci-bare-001
+
+Totals: 435 sessions (80 empty) in 356 files, 729 MiB, 217712 records; failures 10; records the AHR does not account for: unknown 114836, no-event 2130, orphan tool results 0; index text 843713 tokens, 4019 URLs.
+
+| agent | version | sessions | empty | MiB | records | parse-fail | rec-fail | unknown | no-event | orphan |
+|---+---+---+---+---+---+---+---+---+---+---|
+| claude-code | 2.1.280 | 185 | 0 | 352.7 | 91417 | 0 | 0 | 36506 | 844 | 0 |
+| claude-code | 2.1.300 | 158 | 0 | 376.2 | 126154 | 0 | 0 | 78329 | 1272 | 0 |
+| claude-code | unrecorded | 10 | 0 | 0.2 | 120 | 10 | 0 | 0 | 0 | 0 |
+| codex | 0.162.1 | 2 | 0 | 0 | 21 | 0 | 0 | 1 | 14 | 0 |
+| opencode | unrecorded | 80 | 80 | 0.2 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+Excluded: codex mock-agent-originator 28, opencode temporary-cwd 69, qwen temporary-cwd 4. Not read: claude-code active 4, goose empty-store 1. Agent Harbor recordings: 19 (19 name no native id).
+
+***** nixos-ci-bare-003
+
+Totals: 368 sessions (63 empty) in 306 files, 592 MiB, 190663 records; failures 1; records the AHR does not account for: unknown 98246, no-event 7, orphan tool results 0; index text 721360 tokens, 3608 URLs.
+
+| agent | version | sessions | empty | MiB | records | parse-fail | rec-fail | unknown | no-event | orphan |
+|---+---+---+---+---+---+---+---+---+---+---|
+| claude-code | 2.1.280 | 188 | 0 | 342.1 | 104501 | 1 | 0 | 44186 | 0 | 0 |
+| claude-code | 2.1.300 | 116 | 0 | 249.7 | 86151 | 0 | 0 | 54059 | 0 | 0 |
+| codex | 0.162.1 | 1 | 0 | 0 | 11 | 0 | 0 | 1 | 7 | 0 |
+| opencode | unrecorded | 63 | 63 | 0.1 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+Excluded: claude-code temporary-cwd 2, codex mock-agent-originator 17, opencode temporary-cwd 37, qwen temporary-cwd 1. Not read: goose empty-store 1. Agent Harbor recordings: 0 (0 name no native id).
+
+***** nixos-ci-bare-004
+
+Totals: 422 sessions (43 empty) in 380 files, 1004 MiB, 634582 records; failures 9919; records the AHR does not account for: unknown 123721, no-event 350572, orphan tool results 0; index text 859870 tokens, 3907 URLs.
+
+| agent | version | sessions | empty | MiB | records | parse-fail | rec-fail | unknown | no-event | orphan |
+|---+---+---+---+---+---+---+---+---+---+---|
+| claude-code | 2.1.272 | 1 | 0 | 3.8 | 1885 | 0 | 0 | 841 | 534 | 0 |
+| claude-code | 2.1.280 | 105 | 0 | 177.9 | 57044 | 0 | 0 | 25894 | 317 | 0 |
+| claude-code | 2.1.300 | 24 | 0 | 56 | 22346 | 0 | 0 | 14531 | 0 | 0 |
+| codex | 0.0.0 | 70 | 0 | 2.4 | 210 | 0 | 0 | 0 | 70 | 0 |
+| codex | 0.159.2 | 16 | 0 | 414 | 323501 | 0 | 4822 | 43222 | 204455 | 0 |
+| codex | 0.162.1 | 156 | 0 | 350 | 229537 | 0 | 5097 | 39233 | 145181 | 0 |
+| opencode | unrecorded | 43 | 43 | 0.2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| anti-gravity | unrecorded | 7 | 0 | 0 | 59 | 0 | 0 | 0 | 15 | 0 |
+
+Excluded: claude-code temporary-cwd 11, codex mock-agent-originator 38, codex temporary-cwd 13, opencode temporary-cwd 171. Not read: codex active 9, goose empty-store 1. Agent Harbor recordings: 0 (0 name no native id).
+
+***** gpu-server-001
+
+Totals: 2640 sessions (13 empty) in 2629 files, 6393 MiB, 2154493 records; failures 22376; records the AHR does not account for: unknown 286615, no-event 1460389, orphan tool results 3; index text 4947975 tokens, 5711 URLs.
+
+| agent | version | sessions | empty | MiB | records | parse-fail | rec-fail | unknown | no-event | orphan |
+|---+---+---+---+---+---+---+---+---+---+---|
+| claude-code | 2.1.220 | 352 | 0 | 594.2 | 209556 | 1 | 0 | 37872 | 692 | 2 |
+| claude-code | 2.1.272 | 2 | 0 | 7.5 | 2582 | 0 | 0 | 813 | 0 | 0 |
+| claude-code | 2.1.280 | 111 | 0 | 572.4 | 155057 | 1 | 0 | 50952 | 5703 | 0 |
+| claude-code | 2.1.300 | 49 | 0 | 138.2 | 50024 | 0 | 0 | 29824 | 0 | 1 |
+| codex | 0.0.0 | 1884 | 0 | 51 | 5652 | 0 | 0 | 0 | 1884 | 0 |
+| codex | 0.137.0 | 1 | 0 | 0.3 | 202 | 0 | 0 | 2 | 79 | 0 |
+| codex | 0.144.1 | 3 | 0 | 2.8 | 1855 | 0 | 0 | 736 | 895 | 0 |
+| codex | 0.156.0 | 14 | 0 | 533.3 | 212266 | 0 | 6376 | 32213 | 142055 | 0 |
+| codex | 0.159.2 | 207 | 0 | 4492.8 | 1517265 | 0 | 15998 | 134201 | 1309061 | 0 |
+| codex | 0.162.1 | 2 | 0 | 0.1 | 30 | 0 | 0 | 2 | 20 | 0 |
+| goose | unrecorded | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opencode | unrecorded | 12 | 12 | 0.1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| anti-gravity | unrecorded | 2 | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+
+Excluded: claude-code temporary-cwd 2, codex mock-agent-originator 7, codex temporary-cwd 230, opencode temporary-cwd 12. Not read: claude-code active 1, codex active 2. Agent Harbor recordings: 38 (31 name no native id).
+
+***** gpu-server-002
+
+Totals: 1917 sessions (69 empty) in 1851 files, 8008 MiB, 961811 records; failures 1005; records the AHR does not account for: unknown 370650, no-event 90029, orphan tool results 14; index text 4360312 tokens, 36025 URLs.
+
+| agent | version | sessions | empty | MiB | records | parse-fail | rec-fail | unknown | no-event | orphan |
+|---+---+---+---+---+---+---+---+---+---+---|
+| claude-code | 2.1.220 | 374 | 0 | 657.3 | 198570 | 0 | 0 | 51141 | 860 | 13 |
+| claude-code | 2.1.272 | 42 | 0 | 117.6 | 47613 | 1 | 0 | 18931 | 0 | 0 |
+| claude-code | 2.1.280 | 994 | 0 | 6526.2 | 462906 | 6 | 0 | 213557 | 11869 | 1 |
+| claude-code | 2.1.300 | 141 | 0 | 353.6 | 123153 | 0 | 0 | 74724 | 6186 | 0 |
+| codex | 0.0.0 | 125 | 0 | 3.7 | 375 | 0 | 0 | 0 | 125 | 0 |
+| codex | 0.142.3 | 130 | 0 | 161.4 | 67890 | 0 | 0 | 2524 | 33904 | 0 |
+| codex | 0.144.1 | 4 | 0 | 14.2 | 12537 | 0 | 0 | 672 | 11277 | 0 |
+| codex | 0.156.0 | 12 | 0 | 131.1 | 35617 | 0 | 945 | 8375 | 23409 | 0 |
+| codex | 0.159.2 | 9 | 0 | 17.4 | 3249 | 0 | 53 | 723 | 2216 | 0 |
+| codex | 0.162.1 | 1 | 0 | 0 | 15 | 0 | 0 | 1 | 10 | 0 |
+| goose | unrecorded | 11 | 11 | 0.1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opencode | unrecorded | 58 | 58 | 0.6 | 0 | 0 | 0 | 0 | 0 | 0 |
+| grok | unrecorded | 7 | 0 | 1.1 | 201 | 0 | 0 | 2 | 10 | 0 |
+| anti-gravity | unrecorded | 9 | 0 | 23.1 | 9685 | 0 | 0 | 0 | 163 | 0 |
+
+Excluded: claude-code temporary-cwd 13, codex mock-agent-originator 22, codex temporary-cwd 11, goose temporary-cwd 1, opencode temporary-cwd 76, qwen temporary-cwd 4, anti-gravity temporary-cwd 2. Not read: none. Agent Harbor recordings: 347 (341 name no native id).
+
+***** arch
+
+Totals: 8923 sessions (11 empty) in 8911 files, 4753 MiB, 1618142 records; failures 19140; records the AHR does not account for: unknown 325428, no-event 655481, orphan tool results 84; index text 14994413 tokens, 24865 URLs.
+
+| agent | version | sessions | empty | MiB | records | parse-fail | rec-fail | unknown | no-event | orphan |
+|---+---+---+---+---+---+---+---+---+---+---|
+| claude-code | 2.1.220 | 542 | 0 | 877.3 | 317033 | 0 | 0 | 64568 | 0 | 4 |
+| claude-code | 2.1.272 | 1 | 0 | 0.1 | 26 | 0 | 0 | 24 | 0 | 0 |
+| claude-code | 2.1.280 | 441 | 0 | 955.1 | 247834 | 41 | 0 | 69370 | 0 | 0 |
+| claude-code | 2.1.300 | 47 | 0 | 95.9 | 36040 | 0 | 0 | 22096 | 0 | 0 |
+| codex | 0.0.0 | 7602 | 0 | 123.2 | 22806 | 0 | 0 | 0 | 7602 | 0 |
+| codex | 0.128.0 | 1 | 0 | 0 | 8 | 0 | 0 | 1 | 4 | 0 |
+| codex | 0.144.1 | 2 | 0 | 0.6 | 398 | 0 | 0 | 122 | 192 | 0 |
+| codex | 0.156.0 | 16 | 0 | 368.4 | 111314 | 0 | 2311 | 20087 | 76932 | 0 |
+| codex | 0.159.2 | 158 | 0 | 1865.8 | 580688 | 0 | 11462 | 105295 | 384707 | 0 |
+| codex | 0.162.1 | 63 | 0 | 429.4 | 284840 | 0 | 5326 | 43865 | 185673 | 0 |
+| goose | unrecorded | 7 | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opencode | unrecorded | 7 | 4 | 1.2 | 239 | 0 | 0 | 0 | 0 | 80 |
+| anti-gravity | unrecorded | 36 | 0 | 35.5 | 16916 | 0 | 0 | 0 | 371 | 0 |
+
+Excluded: claude-code temporary-cwd 2, codex temporary-cwd 319. Not read: codex active 2. Agent Harbor recordings: 0 (0 name no native id).
+
+***** high-mem-server
+
+Totals: 9753 sessions (52 empty) in 9699 files, 65444 MiB, 76496038 records; failures 2770; records the AHR does not account for: unknown 488482, no-event 74680032, orphan tool results 100; index text 10623491 tokens, 67086 URLs.
+
+| agent | version | sessions | empty | MiB | records | parse-fail | rec-fail | unknown | no-event | orphan |
+|---+---+---+---+---+---+---+---+---+---+---|
+| claude-code | 2.1.170 | 276 | 0 | 344.9 | 194032 | 0 | 0 | 61811 | 0 | 1 |
+| claude-code | 2.1.207 | 11 | 0 | 8.6 | 3351 | 0 | 0 | 1719 | 0 | 0 |
+| claude-code | 2.1.220 | 1828 | 0 | 2747.6 | 1019626 | 0 | 0 | 195191 | 0 | 99 |
+| claude-code | 2.1.272 | 5 | 0 | 21.1 | 7019 | 0 | 0 | 2076 | 0 | 0 |
+| claude-code | 2.1.280 | 355 | 0 | 1061.5 | 328271 | 5 | 0 | 139593 | 0 | 0 |
+| claude-code | 2.1.300 | 15 | 0 | 14.8 | 5014 | 0 | 0 | 3005 | 0 | 0 |
+| codex | 0.0.0 | 6243 | 0 | 29.2 | 18725 | 0 | 0 | 0 | 6241 | 0 |
+| codex | 0.128.0 | 12 | 0 | 0.4 | 110 | 0 | 0 | 12 | 59 | 0 |
+| codex | 0.137.0 | 263 | 0 | 316.5 | 276130 | 0 | 0 | 5566 | 203296 | 0 |
+| codex | 0.144.1 | 508 | 0 | 37205.6 | 46984044 | 0 | 2713 | 78198 | 46813599 | 0 |
+| codex | 0.153.3 | 168 | 0 | 23692.8 | 27659537 | 0 | 52 | 1311 | 27656793 | 0 |
+| goose | unrecorded | 52 | 52 | 0.1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| opencode | unrecorded | 4 | 0 | 0.4 | 8 | 0 | 0 | 0 | 0 | 0 |
+| gemini | unrecorded | 4 | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| copilot | 1.0.40 | 6 | 0 | 0.2 | 48 | 0 | 0 | 0 | 34 | 0 |
+| anti-gravity | unrecorded | 3 | 0 | 0.2 | 119 | 0 | 0 | 0 | 10 | 0 |
+
+Excluded: claude-code temporary-cwd 9, codex mock-agent-originator 66, codex temporary-cwd 62, goose temporary-cwd 5, opencode temporary-cwd 36, qwen temporary-cwd 14. Not read: claude-code active 1. Agent Harbor recordings: 170 (170 name no native id).
+
+**** Failure classes: FSA2's input
+
+Structural signatures only; each is reproducible as a minimal synthetic
+fixture of the named record shapes. Counts are fleet totals over the eight
+hosts.
+
+1. *Codex rejects =type=inter_agent_communication_metadata=* (fields
+   =ordinal, payload, payload.trigger_turn, timestamp, type=; Codex
+   0.144.1–0.162.1; 6 hosts, ~640 sessions, ~55,000 records). The record is
+   valid JSON that =CodexRolloutLine= fails to deserialize: counted as
+   =rejected= (record parse failure). The only record-level parse failure
+   on the fleet.
+2. *Claude Code metadata-only transcripts are refused* (=read:no-events=;
+   2.1.280; gpu-server-002 6, gpu-server-001 1, nixos-ci-bare-003 1): files
+   whose records are only =type=mode=, =permission-mode=, =cost-state=,
+   =last-prompt=, =file-history-snapshot=, =system/informational=. Nothing
+   to convert, but the read treats it as a failure.
+3. *Claude Code sub-agent transcripts yield no events* (=read:no-events=;
+   2.1.220/2.1.280; arch 41, high-mem-server 5, gpu-server-001 1): full
+   conversations (=user/tool_result=, =assistant/tool_use|thinking|text=,
+   =attachment= records) whose records all carry =agentId=. Consistent with
+   class 4: the first record's =parentUuid= is in the parent session's file,
+   so the causal gate holds every record, and the 250 ms idle drain of
+   =read_native_session= stops the watcher before the gate's 5 s release.
+4. *Claude Code records under a missing parent are lost* (=no-event …
+   parentUuid-chain=broken=; 2.1.220–2.1.300; 4 hosts; ~27,500
+   records of every type, user and assistant included): records whose
+   =parentUuid= chain reaches a record the file does not hold (resumed,
+   forked, compacted sessions; up to 16 sessions per class). =ParentChainGate= holds them; the drain stops
+   first; the watcher's =stop()= releases them into a channel nobody reads.
+5. *Reads stop early on a loaded host* (=no-event … position=after-last-read=;
+   Codex 0.142.3–0.162.1 and Claude Code 2.1.220–2.1.300; gpu-server-001/002
+   (load ~80) and nixos-ci-bare-001; up to 10 sessions per class; ~238,000
+   convertible records in those tails: =function_call=, =custom_tool_call=,
+   =message/output_text=, =assistant=, =tool_result=). The whole tail after
+   some record is lost: the idle-based 250 ms drain ends while a niced, starved
+   watcher is still reading. high-mem-server's run lacks the position marker,
+   but its =function_call= / =custom_tool_call= / =output_text= =no-event=
+   classes (Codex 0.144.1/0.153.3, ~650 sessions, ~300,000 records, load
+   ~270) have the same shape.
+6. *Codex =event_msg/user_message= records produce no event* (Codex
+   0.128.0–0.153.3; 4 hosts, ~1,085 sessions, ~28,500 records). Harmless if
+   the same prompt also converts from its =response_item= user message, a
+   lost prompt if not; FSA2 settles it with a fixture per version shape.
+7. *Codex =response_item= user messages produce no event*
+   (=payload.content[].type=input_text payload.role=user=; ~9,700 sessions,
+   mostly Codex =0.0.0= one-prompt rollouts on arch and high-mem-server).
+   Either the deliberate =<environment_context>= skip or empty content; FSA2
+   decides with fixtures of both.
+8. *Orphan tool results*:
+   - OpenCode (=type=tool= parts; arch 80 records, and Agent Harbor's own
+     OpenCode writer reproduces it): the reader names a result
+     =<tool>:<callID>= and its call =<callID>=, so they never pair and the
+     output is lost (reproduced locally with =session-file convert --to
+     opencode= of a Claude session with one tool call).
+   - Claude Code (=user/tool_result=; 2.1.170–2.1.300, mostly 2.1.220; 4
+     hosts, ~20 sessions, ~120 records): results whose =tool_use= is not in
+     the file before them.
+9. *Non-transcript JSONL under =~/.claude/projects=* (nixos-ci-bare-001, 10
+   files): records =type=launched|started|result= with fields =agentId, key,
+   label, phase, result=. Discovery takes every =.jsonl= there for a
+   session; it is refused as =read:no-events=.
+10. *Unknown record types* (=unknown=, all formats): Claude Code's
+    non-message records (=attachment/*=, =api-request*=, =queue-operation=,
+    =mode=, =permission-mode=, =ai-title=, =last-prompt=, =pr-link=,
+    =system/*=, =file-history-*=, =cost-state=, …) and Codex's
+    =event_msg/task_complete=; Codex's =token_count=, =token_usage_record=,
+    =turn_context=, =world_state=, =reasoning=, =item_completed/*=,
+    =compacted=, =developer= messages, AntiGravity's =SYSTEM_MESSAGE=,
+    =CHECKPOINT=, =ERROR_MESSAGE= and Copilot's =session.*=,
+    =assistant.turn_*=, =system.message= produce no event. FSA2 converts
+    each or carries it as a raw AHR record, documenting why. =pr-link=
+    (Claude Code, every host) matters for the PR provenance goal.
+11. *Store layouts the converters do not read*: Grok stores hold only
+    =<session>/summary.json= and =session_search.sqlite= on every host (no
+    =chat_history.jsonl=); Gemini CLI stores hold only =.project_root=.
+    Empty stores, not failures: OpenCode (sessions without messages,
+    80–170 per host) and Goose.
+12. *Sessions Agent Harbor recorded are not recognized from its recordings*:
+    574 recordings on 4 hosts, 561 naming no native session id. This
+    confirms Fleet-Session-Archive.md §3 ("the recording itself cannot
+    serve"); the exclusion is the recorder's =recorded-native-sessions.jsonl=
+    ledger plus the agent-home rule, which FSA6 builds. Not an FSA2 converter
+    fix and not an open defect: an input to FSA6.
+
+*** Key Source Files
+- crates/ah-cli/src/session_file_audit/mod.rs - CLI arguments, orchestration
+- crates/ah-cli/src/session_file_audit/discovery.rs - store directories, sessions, quiet period, store census
+- crates/ah-cli/src/session_file_audit/structure.rs - record signatures, field paths, versions, line hashes
+- crates/ah-cli/src/session_file_audit/session_audit.rs - the per-session phases and record accounting
+- crates/ah-cli/src/session_file_audit/phases.rs - provenance and index-text phases
+- crates/ah-cli/src/session_file_audit/worker.rs - worker processes and their protocol
+- crates/ah-cli/src/session_file_audit/report.rs - aggregation, text and JSON report
+- crates/ah-agents/src/session_pollution.rs - the test-pollution filter
+- crates/ah-cli/tests/session_file_audit.rs - the integration test
 
 ** FSA2: Converter fixes from the Linux stores
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA1
 :complexity: large
 :END:
@@ -359,7 +679,7 @@ Findings for later milestones:
 
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA1
 :complexity: medium
 :requires: os.macos

@@ -1,195 +1,91 @@
-# Sandboxing
+---
+title: Sandboxing & Egress/Sudo Brokers
+description: OS-native sandboxing, DevContainers, microVMs, and runtime human-in-the-loop brokers for network domains and sudo commands.
+---
 
-Agent Harbor provides comprehensive sandbox isolation to ensure AI coding agents cannot harm your computer, access sensitive files, or interfere with each other.
+import { Callout } from 'nextra/components';
 
-## Security Posture
+# Sandboxing & Egress/Sudo Brokers
 
-The sandbox is designed with a clear threat model: **agents execute potentially hostile code**. Defense-in-depth principles apply throughout:
+AI coding agents execute arbitrary shell commands, install dependencies, and make network requests. Agent Harbor isolates every agent session using defence-in-depth sandboxing combined with real-time brokers for network egress and privileged commands.
 
-- No publicly known sandbox escapes
-- Least privilege everywhere
-- Host, secrets, and other tenants protected
+## Three Sandbox Tiers (`--sandbox-type`)
 
-## Sandbox Strategies
+Select the isolation level that matches your workload using `--sandbox-type <local|devcontainer|vm>` (or disable sandboxing explicitly with `--no-sandbox`):
 
-Agent Harbor supports multiple sandboxing approaches:
-
-| Strategy                | Description                               | Use Case                    |
-| ----------------------- | ----------------------------------------- | --------------------------- |
-| **Local Sandbox**       | OS-native isolation (namespaces, seccomp) | Default for most users      |
-| **Docker Devcontainer** | Containerized environment                 | VS Code / devcontainer.json |
-| **Virtual Machine**     | Full VM isolation                         | Maximum security            |
-| **No Sandbox**          | Pre-sandboxed environment                 | Corporate VDI, Codespaces   |
-
-## Filesystem Isolation
-
-### Read-Only Baseline
-
-The host filesystem is treated as read-only:
-
-- Agents see your project files but cannot modify them directly
-- All writes go to a copy-on-write overlay
-- Changes are discarded when the session ends (unless explicitly saved)
-
-### Sensitive Areas Shielded
-
-By default, access to sensitive directories is blocked:
-
-| Path               | Content            | Access  |
-| ------------------ | ------------------ | ------- |
-| `~/.ssh`           | SSH keys           | Blocked |
-| `~/.gnupg`         | GPG keys           | Blocked |
-| `~/.aws`           | AWS credentials    | Blocked |
-| `~/.config/gcloud` | GCloud credentials | Blocked |
-| `~/.azure`         | Azure credentials  | Blocked |
-
-### Dynamic Read Allow-List
-
-Two access control models are available:
-
-**Default (Interactive Approval)**
-
-- First access to a non-allowed path blocks until you approve or deny
-- Access can be granted without restarting the session
-- Choices can be saved to user, project, or organization config
-
-**Relaxed Mode (Blacklist)**
-
-- Read-only view with configurable blacklist for sensitive directories
-- Configurable set of writable overlays
-- No interactive gating
-
-### Writable Carve-Outs
-
-Package manager caches can be made writable for efficiency:
-
-```toml
-# .ah/config.toml
-[sandbox.writable_paths]
-paths = [
-  "~/.cargo/registry",
-  "~/.cache/pip",
-  "~/.npm/_cacache",
-  "~/.cache/go-build"
-]
-```
-
-## Process Isolation
-
-Agents see only their own session processes:
-
-- `ps`, `kill`, and similar commands only show session processes
-- No cross-tenant visibility
-- Debugging is supported within the sandbox
-
-## Network Isolation
-
-Network access is controlled per-session:
-
-| Setting                    | Behavior                                   |
-| -------------------------- | ------------------------------------------ |
-| **Default**                | Egress disabled, no inbound                |
-| **`--allow-network true`** | Egress enabled (opt-in)                    |
-| **Inbound**                | Never allowed unless explicitly configured |
-
-## Resource Governance
-
-Per-session limits prevent runaway builds/tests:
-
-| Resource | Control              |
-| -------- | -------------------- |
-| CPU      | Core limits          |
-| Memory   | Memory ceiling       |
-| PIDs     | Process count limit  |
-| I/O      | Bandwidth throttling |
-
-## Nested Virtualization
-
-Launching containers and VMs inside the sandbox is supported:
+| Sandbox Type        | Isolation Mechanism                                                                                                                                                                                    | Best For                                                                     |
+| :------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------- |
+| `local` _(default)_ | **macOS**: Seatbelt (`sandbox-exec`)<br/>**Linux**: Bubblewrap (`bwrap`), Landlock LSM, user/mount/PID namespaces, seccomp-bpf<br/>**Windows**: Job Objects, Restricted AppContainer Tokens, NTFS ACLs | Day-to-day local coding with near-zero startup overhead.                     |
+| `devcontainer`      | Builds and launches the repository's `.devcontainer/devcontainer.json` via Docker or Podman, injecting the `ah` guest supervisor.                                                                      | Reproducible multi-service stacks and custom Linux toolchains.               |
+| `vm`                | Boots a hardware-virtualised microVM (Firecracker/KVM on Linux, Virtualization.framework on macOS, WSL2/WHPX on Windows).                                                                              | Untrusted code execution, kernel-level isolation, and full guest OS testing. |
 
 ```bash
-# Allow container operations (Docker, Podman)
-ah agent start --agent claude --sandbox --allow-containers true --prompt "Build image"
+# Default local OS sandbox
+ah claude "Refactor the CLI argument parser"
 
-# Allow KVM/VM operations
-ah agent start --agent claude --sandbox --allow-kvm true --prompt "Test in VM"
+# Run inside the repository's DevContainer
+ah codex --sandbox-type devcontainer "Upgrade PostgreSQL client migrations"
+
+# Run inside an isolated microVM
+ah gemini --sandbox-type vm "Execute the untrusted third-party test suite"
 ```
 
-Note: These options enable controlled access without exposing host control sockets.
+---
 
-## Privilege Model
+## Filesystem Boundaries (`--working-copy` & `--mount`)
 
-- **No-sudo startup** — Privileged steps happen in short-lived helpers that drop privileges immediately
-- **Capabilities dropped** — Workloads run with minimal privileges
-- **Supervisor external** — The supervisor process stays outside the sandboxed context
+Inside a `local` sandbox, Agent Harbor restricts filesystem visibility and write permissions:
 
-## Usage
+- **Workspace (`rw`)**: Only the active workspace or Copy-on-Write branch directory (`--working-copy in-place|cow|worktree|clone`), `/tmp`, and the agent's own configuration folder are writable.
+- **System Toolchains (`ro`)**: `/usr`, `/bin`, `/lib`, `/nix/store`, and Homebrew prefixes are mounted read-only.
+- **Home Directory (`deny`)**: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`, and browser profiles are masked so the agent cannot read personal files or SSH keys.
 
-### Enable Sandbox
+To grant explicit access to an additional directory outside the workspace, pass `--mount`:
 
 ```bash
-ah agent start --agent claude --sandbox --prompt "Run tests"
+ah claude --mount /Users/alice/shared-datasets:/data:ro --mount ./artifacts:/out:rw "Benchmark the dataset in /data"
 ```
 
-### With Specific Sandbox Type
+---
+
+## Network Egress Broker
+
+By default, sandboxed agents route outbound HTTP/HTTPS and DNS traffic through Agent Harbor's local Egress Proxy.
+
+1. **Default Allowlist**: Standard AI model endpoints (Anthropic, OpenAI, Google, xAI) and common package registries (`crates.io`, `npmjs.org`, `pypi.org`, `github.com`) are permitted according to your policy profile.
+2. **Dynamic Domain Requests (`--allow-dynamic-domains`)**: When an agent needs to contact an unapproved domain (or invokes `ah agent request-domain <domain> --reason "..."`), the Egress Broker pauses the request and displays an interactive approval prompt in your attached TUI, Desktop App, Web UI, or Slack/Telegram channel.
 
 ```bash
-# Local process sandbox (default)
-ah agent start --agent claude --sandbox --sandbox-type local --prompt "Run tests"
-
-# Devcontainer
-ah agent start --agent claude --sandbox --sandbox-type devcontainer --prompt "Build"
-
-# VM isolation
-ah agent start --agent claude --sandbox --sandbox-type vm --prompt "Run untrusted code"
+# Restrict network access to an explicit allowlist, with live approval prompts for new domains
+ah claude \
+  --net-allow api.anthropic.com,crates.io,docs.rs \
+  --allow-dynamic-domains \
+  "Fetch the latest OpenAPI schema from our staging gateway and update the client"
 ```
 
-### With Network Access
+When prompted, you can approve the domain **Once**, **For This Session**, or **Permanently for the Workspace**, or deny the request.
+
+---
+
+## Sudo Broker (`--allowed-sudo-commands` & `--allow-dynamic-sudo`)
+
+Agents frequently need to run specific administrative commands—such as installing a system package, restarting a systemd service, or inspecting network interfaces—without being granted unrestricted `root` access.
+
+Agent Harbor replaces `sudo` inside the sandbox with a shim connected to the host **Sudo Broker**:
+
+- **Pre-Approved Command Patterns (`--allowed-sudo-commands`)**: Specify comma-separated command prefixes that the agent may execute as root without prompting.
+- **Dynamic Sudo Approval (`--allow-dynamic-sudo`)**: When the agent runs `sudo <cmd>` (or `ah agent request-sudo --reason "..." -- <cmd>`) for a command not on the pre-approved list, the Sudo Broker intercepts the invocation and prompts the operator for real-time approval.
 
 ```bash
-ah agent start --agent claude --sandbox --allow-network true --prompt "Install dependencies"
+# Pre-approve apt-get update/install and prompt dynamically for any other sudo command
+ah claude \
+  --allowed-sudo-commands "apt-get update,apt-get install -y libpq-dev,systemctl status postgresql" \
+  --allow-dynamic-sudo \
+  "Install PostgreSQL development headers and verify the local service status"
 ```
 
-### With Container Access
-
-```bash
-ah agent start --agent claude --sandbox --allow-containers true --prompt "Build Docker image"
-```
-
-## CLI Options
-
-| Flag                        | Description                           | Default |
-| --------------------------- | ------------------------------------- | ------- |
-| `--sandbox`                 | Enable sandbox mode                   | false   |
-| `--sandbox-type <TYPE>`     | Sandbox type: local, devcontainer, vm | local   |
-| `--allow-network <BOOL>`    | Allow network egress                  | false   |
-| `--allow-containers <BOOL>` | Allow container operations            | false   |
-| `--allow-kvm <BOOL>`        | Allow KVM/VM operations               | false   |
-
-## Platform Support
-
-| Feature              | Linux | macOS               | Windows |
-| -------------------- | ----- | ------------------- | ------- |
-| Filesystem isolation | Yes   | Yes                 | Yes     |
-| Process isolation    | Yes   | Via sandbox profile | Planned |
-| Network isolation    | Yes   | Planned             | Planned |
-| Resource governance  | Yes   | Planned             | Planned |
-| Container access     | Yes   | Yes                 | Yes     |
-| KVM access           | Yes   | No                  | No      |
-
-<Callout type="info">
-  The local process sandbox (`--sandbox-type local`) with full namespace isolation, seccomp
-  filtering, cgroup resource limits, and network isolation is currently **Linux-only**. On macOS and
-  Windows, filesystem isolation is provided by AgentHarborFS overlays, but process-level sandboxing
-  features are under development.
+<Callout type="warning">
+  Every command executed via the Sudo Broker—along with its exit code, stdout/stderr, and the
+  operator identity that approved it—is cryptographically recorded in the session's `.ahr` audit
+  log.
 </Callout>
-
-## Acceptance Criteria
-
-A properly configured sandbox:
-
-- Launches and tears down in seconds with no host residue
-- Prevents writes outside approved locations
-- Blocks secrets access without explicit approval
-- Allows debugging of in-session processes while hiding host processes
-- Makes internet/container/VM access a conscious, explicit action

@@ -1,155 +1,69 @@
-# Executor Enrollment
+---
+title: Enrolling Executors
+description: Enlist workstations, headless Linux/macOS/Windows servers, and cloud VMs as mTLS QUIC fleet executors.
+---
 
-<Callout type="warning">
-  **Experimental Feature** — Executor enrollment and fleet identity management are under active
-  development. Configuration formats and identity provider interfaces may change between releases.
-</Callout>
+# Enrolling Executors
 
-Executor enrollment establishes secure mTLS connections between executors (workers) and the access point (control plane). This guide covers identity provider configuration for production deployments.
+Every machine that executes agents in an Agent Harbor fleet runs the `ah` executor service and authenticates with the Central Hub using mutual TLS (mTLS 1.3 over QUIC).
 
-## Overview
+## Workstation Enrolment (`ah login`)
 
-Agent Harbor supports multiple identity providers for executor authentication:
-
-| Provider   | Use Case                            | Complexity |
-| ---------- | ----------------------------------- | ---------- |
-| **Files**  | Development, manual PKI             | Low        |
-| **SPIFFE** | Production with SPIRE               | Medium     |
-| **Vault**  | Enterprise PKI with HashiCorp Vault | Medium     |
-| **Exec**   | Custom PKI integrations             | Variable   |
-
-## Quick Start
-
-For local development, the default dev identity provider works out of the box:
+On an interactive desktop or laptop (macOS, Linux, or Windows), running `ah login` authenticates your user account and automatically registers the local daemon as a personal executor:
 
 ```bash
-# Access point (control plane)
-ah agent access-point --fleet-listen 127.0.0.1:4433
-
-# Executor (worker) - dev mode uses self-signed certs
-ah agent enroll --remote-server https://127.0.0.1:4433 --name worker-1
+ah login
+ah executors list
 ```
 
-## Production Identity Providers
+---
 
-For production deployments, configure a proper identity provider:
+## Headless Server Enrolment (`ah enroll`)
 
-### Files Provider (Manual PKI)
+For headless build servers, GPU workstations, or on-premise nodes, use token-based enrolment so you never need to copy personal user credentials onto the server.
 
-Use existing X.509 certificates from your PKI:
+### Step 1: Mint a Scoped Enrolment Token
+
+From any logged-in workstation, mint a single-use token and attach hardware/OS capability labels:
 
 ```bash
-ah agent enroll \
-  --remote-server https://access-point.example.com:4433 \
-  --identity files \
-  --cert /etc/ah/executor.pem \
-  --key /etc/ah/executor-key.pem \
-  --ca /etc/ah/ca.pem
+ah executors mint-token \
+  --name gpu-node-01 \
+  --labels os=linux,arch=x86_64,gpu=a100,storage=zfs \
+  --ttl 15m
 ```
 
-See [Files Provider Guide](./enrollment-files) for certificate generation instructions.
+### Step 2: Install the System Service on the Target Host
 
-### SPIFFE Provider (Recommended)
-
-Use SPIRE for automatic SVID provisioning:
+On `gpu-node-01`, run `ah enroll install`:
 
 ```bash
-ah agent enroll \
-  --remote-server https://access-point.example.com:4433 \
-  --identity spiffe \
-  --spiffe-socket /run/spire/agent.sock \
-  --expected-server-id spiffe://example.org/ah/serve
+sudo ah enroll install \
+  --token <token> \
+  --server https://agent-harbor.com
 ```
 
-See [SPIFFE Deployment Guide](./enrollment-spiffe) for SPIRE setup.
+`ah enroll install` performs four actions:
 
-### Vault Provider (Enterprise)
+1. Generates a hardware-bound Ed25519 keypair on the host.
+2. Exchanges the single-use enrolment token for a client mTLS certificate signed by your hub's fleet CA.
+3. Configures and starts the native OS service (`systemd` on Linux, `launchd` on macOS, or Windows Service Manager on Windows).
+4. Establishes a persistent outbound QUIC connection to the hub (no inbound firewall ports required).
 
-Use HashiCorp Vault PKI secrets engine:
+---
+
+## Managing Enlisted Executors
 
 ```bash
-ah agent enroll \
-  --remote-server https://access-point.example.com:4433 \
-  --identity vault \
-  --vault-addr https://vault.example.com:8200 \
-  --vault-pki-path pki_int/issue/executor
+# Check health, CoW storage driver, and active sessions across all executors
+ah executors list
+
+# Temporarily stop scheduling new sessions onto a host before maintenance
+ah executors drain gpu-node-01
+
+# Resume scheduling
+ah executors undrain gpu-node-01
+
+# Revoke an executor's mTLS certificate and remove it from the fleet
+ah executors remove gpu-node-01
 ```
-
-See [Vault Integration Guide](./enrollment-vault) for Vault PKI configuration.
-
-### Exec Provider (Custom)
-
-Run a custom script to obtain certificates:
-
-```bash
-ah agent enroll \
-  --remote-server https://access-point.example.com:4433 \
-  --identity exec \
-  --exec-command /usr/local/bin/get-executor-cert.sh
-```
-
-See [Exec Provider Guide](./enrollment-exec) for script interface specification.
-
-## Access Point Configuration
-
-The access point must also be configured with a server identity:
-
-```bash
-ah agent access-point \
-  --fleet-listen 0.0.0.0:4433 \
-  --server-identity spiffe \
-  --spiffe-socket /run/spire/agent.sock \
-  --executor-san-uri-prefix "spiffe://example.org/ah/agent/"
-```
-
-### Server Identity Options
-
-- `dev` - Self-signed certificate for development
-- `files` - Load certificate from files
-- `spiffe` - Fetch SVID from SPIRE Workload API
-
-### Executor Validation
-
-The access point validates executor certificates using:
-
-- `--executor-san-uri-prefix` - SPIFFE ID prefix (e.g., `spiffe://example.org/ah/agent/`)
-- `--executor-san-dns` - DNS SAN allowlist
-- `--executor-san-ip` - IP SAN allowlist
-
-## Certificate Rotation
-
-All identity providers support automatic certificate rotation:
-
-- **Files**: Watches certificate files for changes (inotify/kqueue)
-- **SPIFFE**: Subscribes to SVID updates from Workload API
-- **Vault**: Renews before TTL expiry
-- **Exec**: Runs command periodically based on `--exec-refresh-interval`
-
-Rotation is seamless - existing connections continue while new connections use fresh certificates.
-
-## Troubleshooting
-
-Common enrollment issues:
-
-| Error                       | Cause                      | Solution                               |
-| --------------------------- | -------------------------- | -------------------------------------- |
-| `certificate expired`       | Clock skew or expired cert | Sync system time, renew cert           |
-| `certificate verify failed` | CA mismatch                | Ensure executor trusts access point CA |
-| `connection refused`        | Firewall or service down   | Check port 4433 is open                |
-| `SPIFFE ID mismatch`        | Wrong trust domain         | Check trust domain configuration       |
-
-See [Troubleshooting Guide](./enrollment-troubleshooting) for detailed diagnostics.
-
-## Security Considerations
-
-- **Certificate TTL**: Use short-lived certificates (hours, not days)
-- **Private Key Protection**: Store keys with 0600 permissions
-- **Trust Domain Isolation**: Use separate trust domains for dev/staging/prod
-- **Audit Logging**: Enable enrollment audit logs for compliance
-
-## Next Steps
-
-- [Files Provider Guide](./enrollment-files) - Manual PKI setup
-- [SPIFFE Deployment Guide](./enrollment-spiffe) - SPIRE configuration
-- [Vault Integration Guide](./enrollment-vault) - Enterprise PKI
-- [Troubleshooting Guide](./enrollment-troubleshooting) - Common issues
