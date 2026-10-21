@@ -44,21 +44,11 @@ export default function Hero() {
       </h1>
 
       <p
-        className="font-body text-xl md:text-2xl text-on-surface-variant max-w-3xl mb-6 leading-relaxed"
+        className="font-body text-xl md:text-2xl text-on-surface-variant max-w-3xl mb-10 leading-relaxed"
         data-no-matrix-hover
       >
         Efficiently manage hundreds of concurrent agents on tasks across development, marketing,
         finance and legal. A one stop solution for building fully agentic companies.
-      </p>
-
-      <p
-        className="font-body text-sm md:text-base text-on-surface-variant/80 max-w-2xl mb-8"
-        data-no-matrix-hover
-      >
-        Brief an executive Manager Agent or prefix any CLI agent with{' '}
-        <code className="font-mono text-primary">ah</code> — backed by copy-on-write filesystem
-        sandboxes, self-healing anti-halting supervision, and fleet orchestration across macOS,
-        Linux, Windows, and your cloud.
       </p>
 
       <div className="flex w-full flex-col items-center gap-5 mb-12">
