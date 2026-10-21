@@ -262,8 +262,10 @@ pub(crate) fn is_lock_contention(error: &std::io::Error) -> bool {
     false
 }
 
-/// Whether `pid` has exited and only awaits reaping by its parent
-/// (`/proc/<pid>/stat` state `Z`). Linux-only; elsewhere `false`.
+/// Whether `pid` has exited and only awaits reaping by its parent: state `Z`
+/// in `/proc/<pid>/stat` on Linux, and on macOS a pid that `kill(pid, 0)` finds
+/// while `proc_pidinfo` refuses with `ESRCH`. `false` on other platforms, which
+/// have neither reader.
 ///
 /// [`is_pid_alive`] answers `true` for such a process, because `kill(pid, 0)`
 /// succeeds until the parent reaps it. Code that waits for a daemon it asked to
@@ -283,7 +285,26 @@ pub fn is_zombie(pid: u32) -> bool {
             })
             .unwrap_or(false)
     }
-    #[cfg(not(target_os = "linux"))]
+    // XNU has no `/proc`. `proc_pidinfo` answers `ESRCH` for a zombie exactly
+    // as it does for a pid that does not exist, and `ah-proc-inspect` already
+    // tells the two apart with `kill(pid, 0)`: `ProcessExited` means "the pid
+    // exists and the kernel will not describe it", which IS a zombie (see
+    // `macos::libproc::map_errno`). Any other answer -- a live process, a
+    // permission refusal, a pid that is gone -- is not one.
+    //
+    // This matters beyond the tests. `is_pid_alive` is `kill(pid, 0)`, which
+    // SUCCEEDS for a zombie, so without this `ensure_daemon_stopped` could
+    // never confirm that a SIGTERM'd daemon had stopped on macOS whenever its
+    // parent had not yet reaped it: the client refused to replace a daemon
+    // that had already exited.
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            ah_proc_inspect::macos::libproc::short_info(pid),
+            Err(ah_proc_inspect::InspectError::ProcessExited(_))
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         false

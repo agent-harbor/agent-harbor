@@ -45,11 +45,25 @@ import {
   createMemo,
   createResource,
   createEffect,
+  on,
   onCleanup,
   onMount,
   type JSX,
 } from 'solid-js';
-import { useNavigate, useParams } from '@solidjs/router';
+import { useNavigate, useParams, useSearchParams } from '@solidjs/router';
+import {
+  historyQueryToRestParams,
+  parseHistoryQuery,
+} from '@agent-harbor/webui-shared/lib/history-query';
+import {
+  emptyHistoryFacets,
+  normalizeHistoryFacets,
+  type HistoryFacets,
+} from '@agent-harbor/webui-shared/lib/history-completion';
+import {
+  addHistoryQueryFilterValue,
+  historyQueryAdmitsLocalCodingSession,
+} from '@agent-harbor/webui-shared/lib/history-query-edit';
 import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { isLinkSpansEvent } from '@agent-harbor/rest-client';
@@ -112,6 +126,7 @@ import {
   TaskListItem,
   type TaskListItemProps,
 } from '../../../components/task-details/TaskListItem';
+import { HistorySearch } from '../../../components/task-details/HistorySearch';
 import { useModifiedFiles } from '../../../hooks/useModifiedFiles';
 import { useContextFiles } from '../../../hooks/useContextFiles';
 import { useTokenUsage } from '../../../hooks/useTokenUsage';
@@ -300,6 +315,24 @@ function formatSessionAgentLabel(agent: unknown): string | undefined {
     return formatAgentLabel(candidate.agent.software);
   }
   return undefined;
+}
+
+/**
+ * The provider name of a session's agent, lower-cased as the history filter
+ * language spells it (`claude`, `codex`), from either an agent string or an
+ * agent object (`{ type }` or `{ agent: { software } }`).
+ */
+function sessionAgentProvider(agent: unknown): string | undefined {
+  if (typeof agent === 'string') return agent.trim().toLowerCase() || undefined;
+  if (!agent || typeof agent !== 'object') return undefined;
+  const candidate = agent as { type?: unknown; agent?: { software?: unknown } };
+  const raw =
+    typeof candidate.type === 'string'
+      ? candidate.type
+      : typeof candidate.agent?.software === 'string'
+        ? candidate.agent.software
+        : undefined;
+  return raw?.trim().toLowerCase() || undefined;
 }
 
 function taskSessionAgent(session: TaskSessionsResponse['sessions'][number]): string | undefined {
@@ -511,23 +544,21 @@ export interface ChatHistorySessionDetailDto {
   turns: ChatHistoryTurnDto[];
 }
 
+/**
+ * Lists sidebar sessions. `params` are the structured parameters of
+ * `GET /api/v1/chat-history/sessions` (§7.1 of
+ * `specs/Encrypted-Chat-History-Database.md`), as `historyQueryToRestParams`
+ * maps them from the search box's query; no `kind` means both kinds.
+ */
 async function fetchChatHistorySessions(
-  kind: 'all' | 'coding' | 'chat',
-  query: string,
-  limit = 100,
+  params: Record<string, string>,
 ): Promise<ChatHistorySessionItemDto[]> {
   if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
     return [];
   }
   try {
-    const params = new URLSearchParams({
-      kind,
-      limit: String(limit),
-    });
-    if (query.trim().length > 0) {
-      params.set('q', query.trim());
-    }
-    const response = await window.fetch(`/api/v1/chat-history/sessions?${params.toString()}`);
+    const search = new URLSearchParams(params);
+    const response = await window.fetch(`/api/v1/chat-history/sessions?${search.toString()}`);
     if (!response || !response.ok) return [];
     const data = (await response.json()) as ChatHistorySessionsResponseDto;
     return Array.isArray(data?.items) ? data.items : [];
@@ -535,6 +566,23 @@ async function fetchChatHistorySessions(
     return [];
   }
 }
+
+/** Completion and advanced-search values (`GET /api/v1/chat-history/facets`). */
+async function fetchChatHistoryFacets(): Promise<HistoryFacets> {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
+    return emptyHistoryFacets();
+  }
+  try {
+    const response = await window.fetch('/api/v1/chat-history/facets');
+    if (!response || !response.ok) return emptyHistoryFacets();
+    return normalizeHistoryFacets(await response.json());
+  } catch {
+    return emptyHistoryFacets();
+  }
+}
+
+/** How long the sidebar waits after the last keystroke before it queries. */
+const SIDEBAR_QUERY_DEBOUNCE_MS = 200;
 
 /** Decode a percent-encoded route segment once; a malformed encoding is returned unchanged. */
 function decodeRouteSegment(segment: string): string {
@@ -1164,8 +1212,46 @@ function TaskDetailsPageInner() {
     };
   });
 
-  const [sidebarKindFilter, setSidebarKindFilter] = createSignal<'all' | 'coding' | 'chat'>('all');
-  const [sidebarSearchQuery, setSidebarSearchQuery] = createSignal('');
+  // The sidebar's history query (filter language of
+  // specs/Encrypted-Chat-History-Database.md, "Filter language and advanced
+  // search in the history sidebar"). It is mirrored in the URL as `?q=`, so a
+  // filtered view survives a reload and can be bookmarked; the default (no
+  // query) lists every session, coding and chat.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlHistoryQuery = () => {
+    const q = searchParams['q'];
+    return typeof q === 'string' ? q : '';
+  };
+  const [sidebarSearchQuery, setSidebarSearchQuery] = createSignal(urlHistoryQuery());
+  // What the list and the URL follow: the query once typing pauses.
+  const [settledSidebarQuery, setSettledSidebarQuery] = createSignal(sidebarSearchQuery());
+  createEffect(() => {
+    const query = sidebarSearchQuery();
+    const timer = setTimeout(() => setSettledSidebarQuery(query), SIDEBAR_QUERY_DEBOUNCE_MS);
+    onCleanup(() => clearTimeout(timer));
+  });
+  createEffect(() => {
+    const query = settledSidebarQuery();
+    if (!clientMounted() || query === urlHistoryQuery()) return;
+    setSearchParams({ q: query === '' ? undefined : query }, { replace: true });
+  });
+  // Back/forward or an edited address changes `?q=` from outside. Our own
+  // write is reported back with the settled value itself, so it is ignored.
+  createEffect(
+    on(urlHistoryQuery, query => {
+      if (query === settledSidebarQuery()) return;
+      setSidebarSearchQuery(query);
+      setSettledSidebarQuery(query);
+    }),
+  );
+  const parsedSidebarQuery = createMemo(() => parseHistoryQuery(settledSidebarQuery()));
+  /** A sidebar route that keeps the current history query. */
+  const withSidebarQuery = (path: string) => {
+    const query = settledSidebarQuery();
+    return query === '' ? path : `${path}?${new URLSearchParams({ q: query }).toString()}`;
+  };
+
+  const [historyFacets, setHistoryFacets] = createSignal<HistoryFacets>(emptyHistoryFacets());
   const [unifiedSidebarSessions, setUnifiedSidebarSessions] = createSignal<
     ChatHistorySessionItemDto[]
   >([]);
@@ -1173,13 +1259,29 @@ function TaskDetailsPageInner() {
   const [activeChatSession, setActiveChatSession] =
     createSignal<ChatHistorySessionDetailDto | null>(null);
 
-  // Fetch unified coding + chat sessions for the left sidebar when filter or search query changes.
+  // Facets feed completion and the advanced-search panel; they carry no
+  // content. Refreshed whenever the listed sessions change, so a newly
+  // synced account becomes completable without a reload.
+  createEffect(
+    on(unifiedSidebarSessions, () => {
+      if (!clientMounted()) return;
+      let cancelled = false;
+      void fetchChatHistoryFacets().then(facets => {
+        if (!cancelled) setHistoryFacets(facets);
+      });
+      onCleanup(() => {
+        cancelled = true;
+      });
+    }),
+  );
+
+  // Fetch unified coding + chat sessions for the left sidebar when the settled query changes.
+  // Invalid terms are not sent (the parser excludes them), so a typo narrows nothing.
   createEffect(() => {
     if (!clientMounted()) return;
-    const kind = sidebarKindFilter();
-    const query = sidebarSearchQuery();
+    const params = historyQueryToRestParams(parsedSidebarQuery(), { limit: 100 });
     let cancelled = false;
-    void fetchChatHistorySessions(kind, query, 100).then(items => {
+    void fetchChatHistorySessions(params).then(items => {
       if (!cancelled) {
         setUnifiedSidebarSessions(items);
       }
@@ -1274,21 +1376,37 @@ function TaskDetailsPageInner() {
     return [item];
   });
 
-  const filteredCodingTaskHistoryItems = createMemo((): TaskListItemProps[] => {
-    if (sidebarKindFilter() === 'chat') return [];
-    const query = sidebarSearchQuery().trim().toLowerCase();
-    const baseItems = taskHistoryItems();
-    const filteredBase =
-      query.length === 0
-        ? baseItems
-        : baseItems.filter(
-            item =>
-              item.prompt.toLowerCase().includes(query) ||
-              item.sessionId.toLowerCase().includes(query) ||
-              (item.agentName?.toLowerCase().includes(query) ?? false),
-          );
+  // The provider (coding agent) of each of the current task's own sessions,
+  // for matching `provider:` filters against sessions the sidebar lists
+  // without the server.
+  const localSessionProviders = createMemo(() => {
+    const providers = new Map<string, string>();
+    sessionOptions().forEach(session => {
+      const agent = sessionAgentProvider(taskSessionAgent(session));
+      if (agent) providers.set(session.id, agent);
+    });
+    const currentTaskId = taskId();
+    const agent = sessionAgentProvider(task()?.agent);
+    if (currentTaskId && agent && !providers.has(currentTaskId)) {
+      providers.set(currentTaskId, agent);
+    }
+    return providers;
+  });
 
-    const existingIds = new Set(baseItems.map(item => item.sessionId));
+  const filteredCodingTaskHistoryItems = createMemo((): TaskListItemProps[] => {
+    const query = parsedSidebarQuery();
+    const providers = localSessionProviders();
+    const baseItems = taskHistoryItems();
+    const filteredBase = baseItems.filter(item =>
+      historyQueryAdmitsLocalCodingSession(query, {
+        provider: providers.get(item.sessionId),
+        searchTexts: [item.prompt, item.sessionId, item.agentName ?? ''],
+      }),
+    );
+
+    // A session the server matched but the local check could not (it has no
+    // timestamps locally, say) still shows, from the server's result.
+    const existingIds = new Set(filteredBase.map(item => item.sessionId));
     const indexedCoding = unifiedSidebarSessions()
       .filter(item => item.sessionKind === 'coding' && !existingIds.has(item.id))
       .map(
@@ -1302,7 +1420,7 @@ function TaskDetailsPageInner() {
           ...(item.provider ? { agentName: item.provider } : {}),
           onClick: id => {
             setSelectedChatSessionId(null);
-            navigate(`/tasks/${encodeURIComponent(id)}`);
+            navigate(withSidebarQuery(`/tasks/${encodeURIComponent(id)}`));
           },
         }),
       );
@@ -1311,11 +1429,10 @@ function TaskDetailsPageInner() {
   });
 
   const sidebarChatHistoryItems = createMemo((): ChatHistorySessionItemDto[] => {
-    if (sidebarKindFilter() === 'coding') return [];
     const chats = unifiedSidebarSessions().filter(item => item.sessionKind === 'chat');
     // Browse newest conversation first by its real last activity; a keyword
-    // search keeps the server's relevance order.
-    return sidebarSearchQuery().trim().length > 0 ? chats : sortByLastActivity(chats);
+    // search keeps the server's relevance order (filters alone do not rank).
+    return parsedSidebarQuery().freeText.trim().length > 0 ? chats : sortByLastActivity(chats);
   });
 
   const diffTarget = createMemo(() => {
@@ -2214,7 +2331,8 @@ function TaskDetailsPageInner() {
     if (typeof window === 'undefined') return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      // An Esc already handled (a popup closing) is not a request to leave.
+      if (event.key === 'Escape' && !event.defaultPrevented) {
         event.preventDefault();
         navigate('/');
       }
@@ -2531,37 +2649,10 @@ function TaskDetailsPageInner() {
                   </svg>
                   New Task
                 </button>
-                <div
-                  class="grid grid-cols-3 gap-1 rounded-lg border border-bdr-subtle bg-surface-page p-0.5"
-                  role="tablist"
-                  aria-label="Session kind filter"
-                  data-testid="sidebar-session-kind-toggle"
-                >
-                  {(['all', 'coding', 'chat'] as const).map(kind => (
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={sidebarKindFilter() === kind}
-                      data-testid={`sidebar-session-kind-${kind}`}
-                      onClick={() => setSidebarKindFilter(kind)}
-                      class={`rounded-md px-2 py-1 text-[11px] font-medium capitalize transition-colors ${
-                        sidebarKindFilter() === kind
-                          ? 'bg-brand/15 text-brand'
-                          : 'text-secondary hover:text-primary'
-                      }`}
-                    >
-                      {kind}
-                    </button>
-                  ))}
-                </div>
-                <input
-                  type="search"
+                <HistorySearch
                   value={sidebarSearchQuery()}
-                  onInput={event => setSidebarSearchQuery(event.currentTarget.value)}
-                  placeholder="Search coding & chat history..."
-                  aria-label="Search coding and chat history"
-                  data-testid="sidebar-session-search-input"
-                  class="w-full rounded-lg border border-bdr-subtle bg-surface-page px-2.5 py-1.5 text-xs text-primary placeholder:text-muted focus:border-brand/50 focus:outline-none"
+                  onChange={setSidebarSearchQuery}
+                  facets={historyFacets()}
                 />
               </div>
               <div class="flex-1 space-y-0.5 overflow-y-auto p-2">
@@ -2575,12 +2666,26 @@ function TaskDetailsPageInner() {
                       activeChatSession()?.id === chatItem.id;
                     const accountLabel = () =>
                       chatItem.accountEmail || chatItem.profileName || null;
+                    // Tag clicks add the tag as a filter (spec: "Clicking a
+                    // provider or account tag on a sidebar item adds that
+                    // filter"). The label shows the account email, else the
+                    // browser profile, so the filter key follows suit.
+                    const addTagFilter = (key: 'provider' | 'account' | 'profile', value: string) =>
+                      setSidebarSearchQuery(query => addHistoryQueryFilterValue(query, key, value));
+                    const addAccountFilter = () => {
+                      if (chatItem.accountEmail) addTagFilter('account', chatItem.accountEmail);
+                      else if (chatItem.profileName) addTagFilter('profile', chatItem.profileName);
+                    };
+                    const tagClass =
+                      'relative z-10 cursor-pointer rounded hover:text-brand focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50';
                     return (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedChatSessionId(chatItem.id)}
+                      // The title button is stretched over the whole card
+                      // (its ::after covers it), so the card selects on a
+                      // click anywhere; the tag buttons sit above it.
+                      <div
                         data-testid={`chat-history-sidebar-item-${chatItem.id}`}
-                        class={`w-full cursor-pointer rounded-lg border px-3 py-2 text-left transition-colors duration-150 ${
+                        data-session-kind="chat"
+                        class={`relative w-full rounded-lg border px-3 py-2 text-left transition-colors duration-150 ${
                           isSelected()
                             ? 'border-brand/30 bg-surface-hover'
                             : 'border-transparent hover:bg-surface-hover/50'
@@ -2592,19 +2697,25 @@ function TaskDetailsPageInner() {
                             class="h-2 w-2 flex-shrink-0 rounded-full bg-brand/70"
                             title="Chat session"
                           />
-                          <span
-                            class={`truncate font-mono text-xs ${
+                          <button
+                            type="button"
+                            onClick={() => setSelectedChatSessionId(chatItem.id)}
+                            aria-current={isSelected() ? 'page' : undefined}
+                            class={`min-w-0 cursor-pointer truncate text-left font-mono text-xs after:absolute after:inset-0 after:rounded-lg focus-visible:outline-none ${
                               isSelected() ? 'text-primary' : 'text-secondary'
                             }`}
                           >
                             {chatItem.title}
-                          </span>
-                          <span
-                            class="flex-shrink-0 rounded border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-muted"
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => addTagFilter('provider', chatItem.provider)}
+                            title={`Filter by provider:${chatItem.provider.toLowerCase()}`}
+                            class={`flex-shrink-0 border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-muted ${tagClass}`}
                             data-testid={`chat-history-sidebar-provider-${chatItem.id}`}
                           >
                             {chatItem.provider}
-                          </span>
+                          </button>
                           <Show when={formatLastActivity(chatItem.updatedAt)}>
                             {label => (
                               <time
@@ -2619,11 +2730,20 @@ function TaskDetailsPageInner() {
                           </Show>
                         </div>
                         <Show when={accountLabel()}>
-                          <div
-                            class="mt-1 ml-4 truncate font-mono text-[10px] text-muted"
-                            data-testid={`chat-history-sidebar-account-${chatItem.id}`}
-                          >
-                            {accountLabel()}
+                          <div class="mt-1 ml-4 flex min-w-0">
+                            <button
+                              type="button"
+                              onClick={addAccountFilter}
+                              title={
+                                chatItem.accountEmail
+                                  ? `Filter by account:${chatItem.accountEmail}`
+                                  : `Filter by profile:${chatItem.profileName ?? ''}`
+                              }
+                              class={`truncate text-left font-mono text-[10px] text-muted ${tagClass}`}
+                              data-testid={`chat-history-sidebar-account-${chatItem.id}`}
+                            >
+                              {accountLabel()}
+                            </button>
                           </div>
                         </Show>
                         <Show when={chatItem.snippet}>
@@ -2631,7 +2751,7 @@ function TaskDetailsPageInner() {
                             {chatItem.snippet}
                           </div>
                         </Show>
-                      </button>
+                      </div>
                     );
                   }}
                 </For>

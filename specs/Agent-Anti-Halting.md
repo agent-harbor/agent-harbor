@@ -1919,7 +1919,12 @@ relays every trace notification to it, so no bridge shadows another.
   output the monitor is behind on is dropped, never blocking a traced `write()`) and
   `CommandEnd` from the shim; file writes from the shim's `FileWrite` and — since the shim's
   `write` hook watches the standard streams only — from the agent's own successful
-  file-writing tool calls in its native session file (`AgentFileWrites`).
+  file-writing tool calls in its native session file (`AgentFileWrites`). **Today the agent's
+  own edits are the only live source:** the monitor accepts the shim's `FileWrite`, but nothing
+  in this build emits that message (`send_file_write` has no caller), so a traced command that
+  writes files does not itself count as a write. A shim-side producer would widen what counts
+  as progress here and what ends a loop window (§ "Agent Loop Detector"), so it is a change to
+  make deliberately rather than by wiring alone.
 - **At a conclusion the monitor notifies; it does not terminate.** The conclusion is published
   as one class-1 `stall.concluded` on the session's own queue (M7's `AntiHaltingChannel`, run for
   the session, with the `LadderEventForwarder` installed on every monitor through a
@@ -2386,17 +2391,44 @@ Beyond OS-level hangs, agents can get stuck in **behavioral loops**: repeatedly 
 The system maintains a rolling window of:
 
 - Last K commands + content hashes
-- Last K files read (+ line ranges)
-- Last K test runs (same failing tests)
+- Last K files read, by **path**: the substrate sees which file a read-tool
+  call returned, not which lines of it the agent looked at, and a path is
+  what it compares
+- Last K test runs (the test command and how it ended)
+- Last K files **changed** — the agent's edits and writes, which is what
+  ends a run of repeats (below)
 
 **Loop Detection Rules:**
 
-| Pattern               | Threshold                     | Classification |
-| --------------------- | ----------------------------- | -------------- |
-| Same command repeated | >3 times with <5% diff        | `command_loop` |
-| Same file ranges read | >3 times without edits        | `read_loop`    |
-| Same test failures    | >2 runs with identical output | `test_loop`    |
-| Alternating commands  | A→B→A→B pattern >2 cycles     | `oscillation`  |
+Every count is **inclusive** of its threshold: `command_repeat_threshold = 3`
+concludes on the third occurrence, which is the first moment the evidence
+exists, and a window of "3 or more" is what the implementation and the
+configuration both mean.
+
+| Pattern               | Threshold                                                 | Classification |
+| --------------------- | --------------------------------------------------------- | -------------- |
+| Same command repeated | ≥3 times with <5% diff, **and no change between them**    | `command_loop` |
+| Same file read        | ≥3 times **without an edit between them**                 | `read_loop`    |
+| Same test failures    | ≥3 runs with the same outcome, **no change between them** | `test_loop`    |
+| Alternating commands  | A→B→A→B, ≥3 cycles, **no change between them**            | `oscillation`  |
+
+**A change ends the run.** Every pattern above is counted over the actions
+**since the agent last changed a file** (`ActionHistory::since_last_change`):
+an edit or a write is itself an action, and it resets the window for all
+four patterns rather than merely diluting it. This is what separates a loop
+from the ordinary rhythm of working — read a file, edit it, run the tests,
+read the failure, edit again, run them again. Without the rule, a healthy
+session that builds three times while fixing three different things reads
+as a `command_loop`, and `cargo test` after each of three edits reads as a
+`test_loop`. The conclusion is a class-1, `trust: substrate` event injected
+into the agent's own context, so a false positive costs more than silence.
+
+A repeated test takes the same three runs as a repeated command, rather than
+the two an earlier draft of this table set. Two identical failing runs are the
+ordinary shape of reading a failure and re-running it once to be sure, and the
+rule above already requires that nothing changed between them; a threshold that
+concludes on the second run would report that rhythm as a loop. The three
+thresholds are deliberately the same number for the same reason.
 
 **Intervention Response:**
 
@@ -2434,9 +2466,64 @@ enabled = true
 window_size = 20  # commands to track
 command_repeat_threshold = 3
 file_read_repeat_threshold = 3
-test_repeat_threshold = 2
+test_repeat_threshold = 3
+oscillation_cycles = 3  # A→B→A→B→A→B is three cycles
 min_diff_percent = 5  # below this, commands are "same"
 ```
+
+Every key above is honoured (`LoopDetectorSettings` → `AntiHaltingConfig`;
+`min_diff_percent` is carried as the similarity floor the detector compares
+with, so 5 % is 0.95, and a value outside 0–100 is clamped and reported;
+`oscillation_cycles` is clamped to at least 1, since a threshold of zero
+would conclude on an empty window).
+
+#### How it is wired, and what it sees
+
+The detector is the session's, not a command's: it lives on one further
+`AntiHaltingMonitor` that `LiveCommands` keeps for the session and never
+starts a process on (`record_command_action` rather than `start_command`).
+A monitor that watches one command can never see a repeat of it.
+
+Its inputs, and where each really comes from:
+
+| Signal                         | Source                                                                                                                                                                           | Covered for                                                                                                                                                           |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| a command the agent ran        | the command-trace shim's `CommandStart`, through the live monitor's own command selection                                                                                        | every recorded session the shim loads in                                                                                                                              |
+| a test command's outcome       | the same command's `CommandEnd` exit code, for a command whose words name a test runner (`cargo test`, `cargo nextest`, `pytest`, `jest`, `go test`, `npm test`, `just test`, …) | the same                                                                                                                                                              |
+| a file the agent read          | the agent's **own session file**: a successful read-tool call and the path in its arguments (`AgentActivityReader`)                                                              | the nine agents with a recorder session watcher — Claude Code, Codex, Goose, opencode, Grok, Gemini CLI, Qwen Code, Copilot CLI, AntiGravity, ACP sessions among them |
+| a new instruction from a human | the same session file's user messages — it clears the history, because the agent was just told something else                                                                    | the same nine                                                                                                                                                         |
+
+There is no third source, and nothing is inferred: a file read starts no
+process, so an agent with no session watcher contributes commands only. For
+such an agent a `command_loop` and an `oscillation` are detected and a
+`read_loop` is not; that is stated here rather than discovered.
+
+An **ACP** session is not a fourth source. Its agent's `session/update`
+`tool_call` frames carry the same tool calls, and for the nine watched
+agents — which is every ACP agent Agent Harbor launches with a watcher —
+reading both would count each tool call twice. The watcher reads the agent's
+own file whatever transport drives it, so an ACP session is covered by the
+table above; an ACP agent outside those nine contributes commands only, like
+any other unwatched agent.
+
+The **test unit is the test command**, not an individual test case: what the
+substrate observes is the command the agent ran and the exit code it ended
+with, and parsing each runner's output for case names would be guessing at
+text the command printed. A test command run again **after it passed** is a
+check, not a loop — the spec's rule is "same test _failures_" — so it is
+never concluded.
+
+#### The intervention
+
+A concluded loop is published as one class-1 `loop.detected` on the session's
+notification queue
+([Agent-Notification-Channel.md § The two behavioural detectors](Agent-Notification-Channel.md#the-two-behavioural-detectors-m12)):
+once while it stands, retracted when the agent does something else. Its
+summary names the closed-vocabulary pattern and the count and quotes none of
+the command — that text is the agent's own, often assembled out of a file it
+read, and a `trust: substrate` summary must not carry it. The full
+intervention message above, which does name the command, is the in-band
+`AgentFeedback` the monitor composes for the command's own output path.
 
 ### Agent Thinking Stall Detector
 
@@ -2649,12 +2736,76 @@ monitored_paths = ["src/**", "crates/**", "tests/**"]
 excluded_paths = [".ah/**", "target/**", "node_modules/**"]
 ```
 
+`enabled`, `warning_timeout`, `stall_timeout`, `track_file_edits` and
+`track_tool_call_rate` are honoured. The other four are **reported, not
+silently accepted** (`settings_notices`), each with the reason the live
+monitor observes no signal for it: `track_status_updates` (it does not read
+a milestone file's deliverable or verification counts — a file the agent
+writes counts, whichever file it is), `track_evidence_accumulation`
+(evidence artifacts are written by the hang ladder, not by the agent),
+`min_tool_call_rate` (the detector classifies by what has happened since its
+baseline, not by a per-minute rate) and `monitored_paths`/`excluded_paths`
+(the file signals are the agent's own tool calls and the shim's writes, not a
+scan of the workspace).
+
+#### How it is wired, and what "meaningful progress" means here
+
+Like the loop detector, it is the session's — the same further
+`AntiHaltingMonitor`, checked on every sampling interval. Its baseline moves
+when, and only when, one of three **cumulative** counters changes
+(`AntiHaltingMonitor::update_workspace_progress`):
+
+- a **file was written** — by a traced command (the shim's `FileWrite`, which
+  no producer emits in this build) or by the agent's own successful
+  file-editing tool call (`AgentFileWrites`, wired in M10 and today the only
+  live source). `track_file_edits = false` withholds this one;
+- **output was produced** by a monitored command, in any quantity worth a
+  line;
+- a **new command** was run. Running the _same_ command again is not
+  progress — that is the loop detector's business.
+
+What deliberately does **not** move it: model turns and file reads. Those are
+counted instead, and they are what the classification is made of —
+`analysis_paralysis` (turns without a change, `track_tool_call_rate =
+false` stops counting them), `research_loop` (reads without a write),
+`thrashing` (write/delete cycles on the same files).
+
+`warning_timeout` is an advisory in the monitor's log and nothing else, as
+the algorithm above says: only `stall_timeout` concludes.
+
+A stall is concluded only while the agent is **still working**: there must
+have been activity — a model turn or a file read — inside `warning_timeout`.
+The same objection twice: a **`complete_stall`** (no activity of any kind
+since the baseline) is detected and logged and **never published**, and a
+session where nothing at all has happened lately is not even detected.
+Neither can be told from a session idling between human turns — an agent
+that made ten tool calls and then stopped while its human went to lunch
+looks exactly like one that is stuck — and the recorder has no turn-end
+signal to separate them. What the two rules leave is the case worth
+reporting: the agent is doing things and none of them changes anything. A
+new instruction from a human resets the baseline, which is the same signal
+from the other side.
+
+A concluded stall is published as one class-1 `thinking.stall`, with the
+same once-and-retracted contract and the same substrate-only summary as
+`loop.detected`
+([Agent-Notification-Channel.md § The two behavioural detectors](Agent-Notification-Channel.md#the-two-behavioural-detectors-m12)).
+The re-anchor message above is the in-band `AgentFeedback`.
+
 **SSE Events:**
 
 - `thinking_stall.warning` — Approaching stall timeout, no intervention yet
 - `thinking_stall.detected` — Stall confirmed, intervention triggered
 - `thinking_stall.reanchored` — Re-anchor message injected
 - `thinking_stall.resolved` — Agent resumed meaningful progress
+
+What the monitor emits today is `stall_detected` and `stall_cleared`
+(`AntiHaltingEvent`), the detection and its clearing, with the loop
+detector's `loop_detected` / `loop_cleared` beside them; the warning
+threshold is a log line, not an event. There is no `reanchored` event
+because nothing injects the re-anchor message yet: the conclusion reaches
+the agent as the class-1 `thinking.stall` line on its queue, and what the
+reader does with it is the reader's.
 
 ### Progress-Aware Timeouts
 
@@ -2946,6 +3097,73 @@ fn is_stdin_allowed(command: &str) -> bool {
 | `docker pull`           | `--quiet`                      |
 | `curl`                  | `-sS` (silent, show errors)    |
 
+#### How the recorder applies this
+
+The defaults are set by **`ah-recorder` on the command it records**
+(`PtyRecorder::build_pty_command`, and the passthrough recorder's piped and
+remote spawn paths), so every command the agent then runs inherits them —
+which is the point, because the agent's commands are where the prompts
+appear. `ah_recorder::non_interactive` owns the table
+(`NON_INTERACTIVE_ENV`), the decision and the rule.
+
+**Only in a non-interactive session.** A recording is non-interactive when
+the launcher says so — `ah agent start --non-interactive` (the agent takes
+one turn and exits, which is how the REST executor runs every task), carried
+to the recorder as `ah agent record --non-interactive` — or when a CI
+variable is set in the recorder's own environment
+(`recorded_session_is_non_interactive`). Deliberately **not** "stdin is not
+a TTY": a recorder started by the daemon never has a terminal on its standard
+input, whether a person is driving the session from a tmux pane or nothing
+is, and `TERM=dumb`, `PAGER=cat` and `CI=1` in front of an agent drawing its
+own TUI for a person would be a regression, not a safeguard.
+`--headless` is a different question — whether the live viewer draws — and
+does not imply it.
+
+**Never over an operator's own value.** A variable already set for this
+recording (`ah agent record --env KEY=VALUE`) or already in the recorder's
+own environment is left exactly as it is. These are defaults, not policy.
+
+**Auto-flags are a strict subset, allowed per program.** The catalogue
+(`get_command_auto_flags`) lists everything each tool offers for unattended
+use, and not all of it is interaction: `git clean -f` deletes files,
+`helm --wait` changes when the command returns, `pipenv --skip-lock` changes
+what it installs, `--progress` and `--reporter silent` change the output the
+agent reads back. The recorder appends only `PROMPT_SUPPRESSING_FLAGS` —
+flags whose whole effect is to stop that program asking a question — and
+only when the command does not already carry them, in any position. The
+allowlist is **per program**, because the same spelling is not the same
+thing everywhere: `--yes` makes `npm init` accept its prompts and makes
+`az group delete` go through with the deletion. Four entries the catalogue
+offers are deliberately withheld, each for a reason:
+
+| Withheld                 | Why                                                                                                                                                                                                                                                            |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `yarn --non-interactive` | Yarn 2 removed the option; a Berry project would get `Unsupported option name` instead of a prompt, and a tool's major version cannot be read off the command line. The environment half (`YARN_ENABLE_IMMUTABLE_INSTALLS`, `CI`) covers Yarn without guessing |
+| `az --yes`               | confirms the operation, deletions included — consenting on the operator's behalf, not declining to be asked                                                                                                                                                    |
+| `gcloud --quiet`         | "disable all interactive prompts … using the default", and a destructive prompt's default is to go ahead                                                                                                                                                       |
+| `jest --ci`              | makes Jest **fail** on a missing snapshot instead of writing one: not prompting is a side effect of a change in what the test run means                                                                                                                        |
+
+`ssh`/`scp` get `-o BatchMode=yes` and not the catalogue's
+`-o StrictHostKeyChecking=accept-new` beside it, which decides whether to
+trust an unknown host.
+
+**Where the flags go.** Before a `--` terminator, never after it: a word
+after `--` belongs to the command the tool runs, so appending to
+`npm test -- --watch` would hand `--yes` to the test command rather than to
+npm. A command the operator wrote is otherwise launched exactly as written,
+and everything appended is logged once at `info` with the variable names and
+the flags, because an argument nobody wrote is a thing they must be able to
+find in the log.
+
+**A launch sent to another host.** The remote command-exec path spawns the
+child on the far side, whose environment this process cannot read. The
+"already set" test is therefore asked of the request itself — the values the
+operator passed with `--env KEY=VALUE` are still honoured — and never of the
+recorder's own environment, which would answer a remote question with local
+facts. The _decision_ is not host-specific in the same way: `--non-interactive`
+and a CI variable say that nobody is watching this session, which holds
+wherever its commands run.
+
 ### Evidence Redaction Policy
 
 `HangEvidenceBundle` artifacts may contain secrets. Apply redaction before storage.
@@ -3192,14 +3410,30 @@ mapped onto the monitor by `AntiHaltingSettings::to_monitor_config`. **Honoured:
   command may be taken over at all, the auto-termination timeout of a taken-over tree (a
   wall-clock deadline, checked by the live monitor's sampling tick), how many trees it holds at
   once, and whether the `[AH-ANTI-HALT]` block shows alternatives. Durations need a unit.
+- `[anti_halting.loop_detector]` `enabled`, `window_size`, `command_repeat_threshold`,
+  `file_read_repeat_threshold`, `test_repeat_threshold`, `oscillation_cycles`,
+  `min_diff_percent` — the session's agent
+  loop detector (§ "Agent Loop Detector" → "How it is wired"). Each threshold is inclusive
+  (3 means "the third occurrence concludes"), counted over the actions since the agent last
+  changed a file; `oscillation_cycles` is clamped to at least 1; `min_diff_percent` is carried as
+  the similarity floor the detector compares with, and a value outside 0–100 is clamped and
+  reported;
+- `[anti_halting.thinking_stall]` `enabled`, `warning_timeout`, `stall_timeout`,
+  `track_file_edits`, `track_tool_call_rate` — the session's thinking-stall detector
+  (§ "Agent Thinking Stall Detector" → "How it is wired"). Durations need a unit. The table's
+  four other keys name signals the live monitor does not observe and are reported below.
 
 **Not honoured yet** — set, each is reported once with its owner (`settings_notices`), never
 silently accepted:
 
 - `[anti_halting.process_grouping]`: its Linux cgroup v2 / pidfd and Windows Job Object keys
   are Agent Notification Channel M13 (macOS process-tree containment is wired);
-- `[anti_halting.loop_detector]` and `[anti_halting.thinking_stall]`: Agent Notification Channel
-  M12;
+- `[anti_halting.thinking_stall]` `track_status_updates`, `track_evidence_accumulation`,
+  `min_tool_call_rate`, `monitored_paths`, `excluded_paths`: the live monitor observes no signal
+  for any of them — it reads no milestone file's progress, counts no evidence artifact as the
+  agent's work, classifies by what happened since its baseline rather than by a rate, and takes
+  its file signals from the agent's own tool calls and the shim's writes rather than from a scan
+  of the workspace (§ "Agent Thinking Stall Detector" → "Configuration");
 - `[anti_halting.output_guard]` `enabled`, `output_dir`, `warn_patterns`,
   `immediate_redirect_patterns`, `retention_hours`, `max_total_size`: the output guard's
   redirection and retention, `milestones/Agent-Anti-Halting.status.md` M23 — the live monitor only

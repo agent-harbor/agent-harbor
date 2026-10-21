@@ -17,7 +17,7 @@
 | History export/import between devices (`AHH1` bundle)          | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4) |
 | Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                            |
 | Page-level database encryption, lockable history key           | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                 |
-| History sidebar filter language                                | ⚠     | Query parser only (`webui/shared/src/lib/history-query.ts`, HSF1); REST filters and the sidebar UI are planned (HSF2, HSF3)                                                                         |
+| History sidebar filter language                                | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                            |
 
 ## Known Defects
 
@@ -1043,11 +1043,34 @@ ends with the `error` (the first line of it), not with the retry time
   `https://docs.example.com/errors/history-unavailable` and the reason in
   `detail`; there is no fallback key.
 
-- **`GET /api/v1/chat-history/sessions?kind=all|coding|chat&q=<keywords>&provider=<p>&limit=100`:**
-  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`).
-  - When `q` is non-empty, executes `EncryptedChatHistoryStore::search_unified(q, kind_filter, origin_filter, provider, limit)` using the HMAC-SHA-256 blind index (`chat_blind_index`) + BM25 post-decryption ranker (and merges matching active coding tasks/sessions from `SessionStore` / `TaskStore` when `kind` includes `coding`).
-  - When `q` is empty, returns the most recent sessions matching `kind` (`All`, `Coding`, or `Chat`) via `EncryptedChatHistoryStore::list_sessions(kind_filter, origin_filter, provider, limit)`.
+- **`GET /api/v1/chat-history/sessions?q=&kind=&provider=&not_provider=&account=&profile=&origin=&model=&after=&before=&has=&limit=`:**
+  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`), after indexing live coding sessions from `SessionStore` when the result can contain coding sessions.
+  - Parameters (implementation: `crates/ah-rest-server/src/handlers/chat_history/filters.rs` and `crates/ah-local-db/src/chat_history/structured.rs`). They are exactly what `historyQueryToRestParams` in `webui/shared/src/lib/history-query.ts` emits. A list parameter takes comma-separated alternatives (OR); different parameters combine with AND; an absent or empty parameter does not filter:
+
+    | Parameter      | Values                                                                             | Matches                                                                                            |
+    | -------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+    | `q`            | free text                                                                          | blind index + BM25 (§4); results are ranked instead of newest-first                                |
+    | `kind`         | `all`, `coding`, `chat` (legacy `both`, `code`, `tasks`, `chats`, `conversations`) | `session_kind`; `all`, or both kinds, does not filter                                              |
+    | `provider`     | list of provider or agent names                                                    | `provider`, full value, ASCII case-insensitive                                                     |
+    | `not_provider` | list of provider or agent names                                                    | excludes those `provider` values                                                                   |
+    | `account`      | list of account emails or handles                                                  | `account_email`, full value, ASCII case-insensitive; rows without one never match                  |
+    | `profile`      | list of browser profile names                                                      | `profile_name`, full value, ASCII case-insensitive                                                 |
+    | `origin`       | `human`, `agent_ask`, `all` (legacy `human_only`, `agent_ask_only`)                | `origin_kind`, for every kind (coding sessions are `human`)                                        |
+    | `model`        | list of model id prefixes                                                          | start of the model in the decrypted summary, ASCII case-insensitive                                |
+    | `after`        | one RFC 3339 instant (any offset)                                                  | `updated_at >=` the instant                                                                        |
+    | `before`       | one RFC 3339 instant (any offset)                                                  | `updated_at <` the instant                                                                         |
+    | `has`          | `citations`, `attachments`                                                         | a turn with `citations`; a turn with an `*Attachment: …*` line or a citation of kind `file` (§3.4) |
+    | `limit`        | integer, default 100                                                               | clamped to 1–500                                                                                   |
+
+  - `kind`, `provider`, `not_provider`, `account`, `profile`, `origin`, `after` and `before` are SQL predicates over the plaintext routing columns, applied before any row is decrypted (for `q`, to the blind-index candidates). `model` and `has` are evaluated after decryption, on the surviving rows only; without `q`, rows are fetched in pages until `limit` sessions pass.
+  - **`kind=chat` without `origin` still means human chats only**, as before the structured filters, so existing callers and §5's "agent consultations hidden from the chat view by default" keep working. An explicit `origin` (including `origin=all` or `origin=human,agent_ask`) replaces that default. With no `kind`, or `kind=all`, there is no origin default.
+  - An invalid value (an unknown enumerated value, an empty alternative such as `provider=claude,`, a value with control characters or over 256 characters, more than 64 alternatives, an `after`/`before` that is not RFC 3339, a non-numeric `limit`) returns `400` with a problem-details body whose `detail` names the parameter: ``invalid value for parameter `origin`: "ask" is not one of human, agent_ask, all``. The client sends `origin=agent_ask` for `origin:ask`.
   - Each returned item includes `session_id`, `session_kind` (`"coding"` | `"chat"`), `provider`, `profile_name`, `account_email`, `title`, `preview_snippet`, `model`, `turn_count`, `created_at`, `updated_at`, `task_id`, and `origin`.
+
+- **`GET /api/v1/chat-history/facets`:**
+  - Returns `{ providers: [{value, count}], accounts: [{value, provider, count}], profiles: [{value, provider, count}], models: [{value, count}] }`, every list ordered by descending count and then by value. It carries no titles, snippets or turn content.
+  - Providers, accounts and profiles are `GROUP BY` queries over the routing columns. Accounts skip rows without `account_email`, and profiles count chat sessions only, because coding sessions carry the synthetic `profile_name` `coding`, which is not a browser profile. Models are counted from the decrypted summaries only (never the payloads), kept in daemon memory (`ChatModelFacetCache`) and recomputed after any session write. The cache key is the store's identity plus a SHA-256 fingerprint, over every row in `session_id` order, of the columns the model facet is derived from: `session_id`, `content_hash` (the payload HMAC, which covers the model), and the summary's AAD inputs `provider`, `origin_kind` and `schema_version`. Inserts, updates and deletes from any process, including `ah chat-history backfill` writing within the same millisecond, therefore invalidate it; checking the key reads those narrow columns, never a blob.
+  - Like every other endpoint, it opens the store with the master key from `AppState::chat_history_keys` and answers `503` `history-unavailable` when that key cannot be loaded; neither the routing-column counts nor the cached models are served without it.
 - **`GET /api/v1/chat-history/sessions/{id}`:**
   - Opens and decrypts the full `DecryptedChatSession` for `id` (`session_id`, `session_kind`, `provider`, `profile_name`, `account_email`, `provider_conversation_id`, `origin`, `summary`, `payload.turns`, `created_at`, `updated_at`, `turn_count`).
   - Each turn is `{ turnIndex, role, content, timestamp?, createdAt?, model?, citations? }`, with `content` and `citations` as specified in §3.4. The source capture is not returned.
@@ -1055,8 +1078,8 @@ ends with the `error` (the first line of it), not with the retry time
 ### 7.2 WebUI Unified Sidebar & Conversation History Viewer (`webui/app/src/routes/(app)/tasks/[id].tsx`)
 
 - **Unified Left Sidebar (`taskList`):**
-  - Displays a segmented filter toggle (**`All` | `Coding` | `Chat`**) and a live keyword search input (`Search sessions...`) backed by `GET /api/v1/chat-history/sessions`. Planned: the toggle is replaced by the filter language and advanced-search panel in § "Filter language and advanced search in the history sidebar".
-  - Renders both coding tasks/sessions and synced/interactive chat sessions in a single chronological/BM25-ranked list, badging chat entries with their provider (`ChatGPT`, `Claude`, `Gemini`, `Grok`) and account (`account_email` or `profile_name`).
+  - Displays one search box (`HistorySearch`, `webui/shared/src/components/task-details/HistorySearch.tsx`) that takes the filter language of § "Filter language and advanced search in the history sidebar": recognized filters render as token chips, a popup completes keys and values (from `GET /api/v1/chat-history/facets`), and a button at its end opens the advanced-search panel (`HistoryAdvancedSearchPanel.tsx`), which edits the same text. The debounced query is sent to `GET /api/v1/chat-history/sessions` as its structured parameters and mirrored in the route's `?q=`. There is no kind toggle: with no query the list holds both coding and chat sessions. The current task's own coding sessions, which the sidebar lists without the server, are filtered locally by `historyQueryAdmitsLocalCodingSession` (`webui/shared/src/lib/history-query-edit.ts`).
+  - Renders both coding tasks/sessions and synced/interactive chat sessions in a single chronological/BM25-ranked list, badging chat entries with their provider (`ChatGPT`, `Claude`, `Gemini`, `Grok`) and account (`account_email` or `profile_name`). Clicking the provider or account tag adds `provider:` or `account:` to the query (`profile:` when the tag shows a profile).
 - **Task Details as Conversation History Viewer:**
   - Selecting a chat session in the sidebar navigates to `/tasks/{session_id}` and renders the **Conversation History** view inside `TaskDetailsShell`, displaying the conversation title, provider badge, authenticated account/profile, model, turn count, timestamps, and the full multi-turn Markdown transcript.
 
@@ -1290,13 +1313,86 @@ Constraints this places on SDS3 and later work:
     Chromium decryption through the crate's own reader would remove this
     gap. That is follow-up work.
 
-    Not hardened yet: the opens that write into a third-party agent's live
-    store to resume a session. These are the Goose and OpenCode session
-    writers, the import of a carried Goose session, and the Cursor
-    credential copy. Their open cannot be read-only. They need the same
-    settings on a read-write connection, with `quick_check` before the
-    first write. This remains open, and it is listed in the SDS2 next
-    steps. The tests are in
+    Read-write opens, implemented 2026-10-20 (verified on Linux). Some
+    opens write into a store Agent Harbor did not create, so they cannot
+    be read-only. They go through `open_foreign_sqlite_read_write` in the
+    same crate, which shares the read-only open's code. It sets the same
+    settings, including the blocked `ATTACH`, and reads them back. It
+    checks that the connection really is writable, and it always runs
+    `quick_check` before it returns, so nothing is written into a file
+    that fails the scan. It observes the isolation tripwire like a
+    read-only open. It never creates a missing file. It honours the
+    store's locks and `-wal` file, so it writes consistently into a store
+    that a running agent keeps in WAL mode, and an optional busy timeout
+    waits out that agent's lock. `trusted_schema = OFF` matters most on
+    this path, because a write fires the file's triggers. A planted
+    trigger that calls a function that is not innocuous is refused, while
+    the built-in functions of ordinary agent triggers still run. These
+    sites use it:
+    - the carried Goose session import (`carry_goose_session`) writes into
+      the `sessions.db` that goose runs with. The import used to `ATTACH`
+      the seed; it now reads the seed's rows through the hardened
+      read-only open and inserts them with bound parameters;
+    - the OpenCode session writer, when it rebuilds a trimmed or extended
+      session from a stored `opencode.db` that serves as its schema
+      template;
+    - the Cursor credential copy, which writes `cursorAuth/*` rows into the
+      `state.vscdb` in the agent's home;
+    - the Chromium cookie writer of `browser-credentials-migration`, which
+      writes into a browser profile's `Cookies` store. The grep audit for
+      other read-write opens found this site; every other read-write open
+      in the workspace is of a database Agent Harbor creates.
+
+    The Goose and OpenCode session writers also read a stored database
+    back. They opened that copy read-write, and now open it read-only and
+    immutable through `open_foreign_sqlite`, because the staged copy is
+    private and nothing else writes it.
+
+    The cost of `quick_check` on a large store was measured for the Cursor
+    credential lookup, which reads a few `cursorAuth/*` rows from
+    `ItemTable` of a `state.vscdb` that a long-used Cursor profile grows to
+    hundreds of megabytes, almost all of it chat state in `cursorDiskKV`.
+    `crates/ah-foreign-sqlite/examples/quick_check_cost.rs` builds a
+    synthetic 202 MB store of that shape and times the lookup in a release
+    build (SQLite 3.39.4 / SQLCipher 4.5.3, Linux, NVMe, 2026-10-20, two
+    runs of five). With the whole-file scan the lookup takes 76–80 ms. With
+    the scan bounded to `ItemTable` it takes about 0.09 ms, and with no
+    scan about 0.05 ms. The whole-file figure is a warm read. The host's
+    ZFS cache ignores the request to drop the file from memory, so a cold
+    read could not be measured without root. A cold read of the whole file
+    on a slower disk costs a full 200 MB read. The scan grows with the
+    file, and the lookup runs on every Cursor launch and status check, so
+    the lookup now uses a bounded scan, `IntegrityScan::QuickCheckTables`.
+    It runs `PRAGMA quick_check('sqlite_master')` and then
+    `PRAGMA quick_check('ItemTable')` (SQLite 3.33+). The second verifies
+    every page of the table's b-tree, its indexes and its overflow chains.
+    It does not check the schema b-tree or the free-page list: SQLite's
+    partial check covers the free-page list only when root page 1 is among
+    its roots. Every statement on the connection parses the schema, so the
+    first check covers it, and with it the free-page list. The scan then
+    requires `ItemTable` to be a plain table that can be read under
+    `trusted_schema = OFF`. The security property holds for this reader:
+    every page its connection parses has been checked before the caller's
+    first query, and no other page of the file is read. As with the
+    whole-file scan, SQLite parses the schema to compile the first pragma,
+    before any check has run; `cell_size_check` covers that parse. A view
+    or a virtual table under the checked name would make the bounded scan
+    check nothing, so it is refused. An empty table list falls back to the
+    whole-file scan. Re-measured with the schema check included (same
+    host, five runs), the bounded lookup takes 0.096 ms warm and 0.091 ms
+    with the file evicted, against 73 ms for the whole-file scan. The
+    tests `test_bounded_quick_check_verifies_the_named_tables_only`,
+    `test_bounded_quick_check_refuses_masquerade_and_non_database` and
+    `test_bounded_quick_check_checks_the_schema_table` cover it. A corrupt
+    page in another table is not read, a corrupt page in the named table
+    is refused, a schema b-tree whose keys are out of order is refused
+    (it still loads and reads without a scan), and a view, a virtual table
+    or a non-database file is refused. The Cursor test refuses an
+    `ItemTable` that is a view.
+    The read-write opens keep the whole-file scan, because a write can
+    touch any page.
+
+    The read-only tests are in
     `crates/ah-foreign-sqlite/tests/hardened_open.rs`. A valid fixture
     opens with every setting in effect. The connection can write no row,
     no schema and no attached file. A planted view that calls
@@ -1312,6 +1408,35 @@ Constraints this places on SDS3 and later work:
     The Goose watcher, the recorder's
     discovery, agy and the resumed-session sources are covered only by
     their existing tests on valid stores.
+
+    The read-write tests are in
+    `crates/ah-foreign-sqlite/tests/hardened_write_open.rs`. A valid
+    store opens with every setting in effect, is writable, and takes the
+    write, and its own trigger, which uses only built-in functions, still
+    fires. The write also lands in a store whose owner holds it open in WAL
+    mode with frames not yet checkpointed, and the owner's connection sees
+    it. A planted trigger that calls `sqlcipher_export()` is refused on the
+    insert that would fire it. An unhardened control fires the same trigger
+    and exports the whole store into an attached file. `ATTACH` is refused.
+    A store with one corrupt page is refused before any write, and it is
+    left byte for byte unchanged with no journal beside it. An unhardened
+    control writes into the same file. A missing file is not created, and
+    a file the process cannot write is refused. The isolation tests cover
+    the read-write open in both directions. Each routed site has a
+    regression test that fails when the site goes back to a plain open:
+    `goose_carry_writes_the_store_through_hardened_open` and
+    `goose_session_is_imported_into_a_store_in_wal_use` (carried Goose
+    import), `test_trim_uses_hardened_opens_for_the_stored_database`
+    (OpenCode writer),
+    `test_trim_and_inject_read_the_stored_database_through_hardened_open`
+    (Goose writer),
+    `test_populate_database_with_credentials_uses_hardened_read_write_open`
+    (Cursor) and
+    `test_write_cookies_refuses_planted_unsafe_trigger_through_hardened_open`
+    (Chromium writer). The planted-trigger tests first check that the
+    engine is SQLCipher. On plain SQLite `sqlcipher_export` does not exist,
+    so a plain open would fail with the same error and the test could not
+    tell the two opens apart.
 
   - Second condition, enforced by a tripwire (verified on Linux). The
     rule is a property of a process, so `ah_foreign_sqlite::isolation`
@@ -1433,7 +1558,21 @@ continue while history is locked.
 File size, page count, WAL growth and write timing remain observable. They
 reveal how much history exists and when it changes, not what it says.
 
-### ☐ Filter language and advanced search in the history sidebar
+### ✓ Filter language and advanced search in the history sidebar
+
+> **Implementation status (2026-10-20):** implemented by milestones HSF1–HSF3
+> of `milestones/2026-10-18-History-Sidebar-Filters.milestones.org`: the
+> parser and the structured query edits (`webui/shared/src/lib/history-query.ts`,
+> `history-query-edit.ts`), completion (`history-completion.ts`), the REST
+> filters and facets of §7.1, and the sidebar components of §7.2. Browser
+> tests: `webui/e2e-tests/tests/history-sidebar-filters.spec.ts`. Esc in the
+> completion popup only closes it; the task page's own Esc shortcut (back to
+> the dashboard) does not also fire. The browser tests stub the history
+> endpoints and assert the exact parameters the sidebar sends; the server's
+> filtering is covered by the HSF2 tests against a real store. The full
+> `ah-rest-server` and `ah-local-db` package suites ran on 2026-10-20 with
+> AgentHarborFS snapshots and an ephemeral Postgres; the only failures were
+> pre-existing ones outside chat history (recorded in the milestone).
 
 The sidebar's `All | Coding | Chat` toggle filters on one dimension only.
 Browsing the history of a single account or provider needs filters on the
@@ -1538,6 +1677,28 @@ Filters on plaintext routing columns (`kind`, `provider`, `account`,
 `profile`, `origin`, `after`, `before`) are SQL predicates applied before
 decryption. `model` and `has` are evaluated after decryption, on the rows
 that survive the other filters.
+
+The server (HSF2, §7.1) settles what the rules above leave open:
+
+- **`kind:chat` alone hides agent consultations.** The API kept its
+  existing default that `kind=chat` without `origin` lists human chats
+  only (§5), for backward compatibility. So the query `kind:chat` shows
+  human chats, and `kind:chat origin:human,ask` shows all chats. A query
+  without `kind:` is not affected.
+- **`origin` applies to coding sessions too.** It matches `origin_kind` on
+  every row; coding sessions are stored as `human`, so `origin:ask`
+  excludes them. (The pre-HSF2 code ignored `origin` for coding sessions.)
+- **Case.** Case-insensitive matching of `provider`, `account`, `profile`
+  and the `model` prefix folds ASCII letters only (SQLite's `LOWER`).
+  `model` is case-insensitive although the parser keeps its spelling.
+- **`has:attachments`** means a turn with an `*Attachment: …*` line (the
+  §3.4 convention for uploaded files) or a citation of kind `file`.
+- **Strict values.** An unknown `kind`, `origin` or `has` value, an empty
+  alternative, or a date that is not RFC 3339 is a 400 naming the
+  parameter; before HSF2 an unknown `kind` silently meant `all`.
+- **Profiles are browser profiles.** The `profiles` facet counts chat
+  sessions only. Coding sessions are stored with the synthetic
+  `profile_name` `coding`, which completion does not offer.
 
 #### Value completion
 

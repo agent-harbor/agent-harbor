@@ -2,58 +2,364 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The browser a playbook drives (`specs/Email-Login-Link-Forwarding.md` § 4,
-//! "Step model" and "Visible-window requirement").
+//! "Step model", "Visible-window requirement" and "Visible-window browser
+//! backend").
 //!
 //! [`SetupBrowser`] is the small action vocabulary the settings-UI playbooks
-//! need — navigate, fill, check, select, click, and read the current page —
-//! addressed by [`Locator`]s. A production backend drives a visible window
-//! (the operator's browser profile or a visible managed window) and passes
-//! [`Locator::css`] to its automation engine; that backend is not part of
-//! M23 part A (see the spec's status note).
+//! need — navigate, fill, check, select, click, wait for an element, read the
+//! elements a [`Locator`] matches, and the window operations the runner needs
+//! (bring to front, prove it is visible). Nothing in it returns a page's
+//! markup, cookies or storage: [`PageSnapshot`] carries the URL and the
+//! headings only, and [`ElementInfo`] the role, name, capped text and form
+//! state of the elements one locator matches (spec, "What the backend never
+//! reads").
 //!
-//! [`FormBrowser`] (feature `test-support`) is the hermetic backend: it
+//! The production backend is `ElectronSetupBrowser` in `ah-cli`: a headed
+//! real Chromium on the operator's display, driven by the Electron automation
+//! host. [`FormBrowser`] (feature `test-support`) is the hermetic backend: it
 //! performs the requests a browser would perform against the server-rendered
-//! mock web-mail UIs of `ah-cred-test-server`, and it is the only
-//! [`WindowMode::Hidden`] browser. It refuses every non-loopback URL, so it
-//! cannot be pointed at a real provider even by mistake.
+//! mock web-mail UIs of `ah-cred-test-server`, resolves locators against the
+//! markup it loaded ([`super::dom`]), and is the only [`WindowMode::Hidden`]
+//! browser. It refuses every non-loopback URL, so it cannot be pointed at a
+//! real provider even by mistake.
 
-use super::html::{self, Element, Locator};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::html::Locator;
 use super::target::WindowMode;
 
-/// The current page as the browser sees it: its URL and serialized markup.
-#[derive(Clone, PartialEq, Eq)]
+/// The most text [`ElementInfo::text`] carries, in bytes.
+pub const MAX_ELEMENT_TEXT: usize = 2048;
+/// The smallest window that counts as visible (spec, "Visibility evidence").
+pub const MIN_VISIBLE_WIDTH: u32 = 400;
+/// See [`MIN_VISIBLE_WIDTH`].
+pub const MIN_VISIBLE_HEIGHT: u32 = 300;
+/// The most elements one [`SetupBrowser::query`] reports; more is
+/// [`BrowserError::TooMany`] (the automation host's `MAX_QUERY_ELEMENTS`).
+pub const MAX_QUERY_ELEMENTS: usize = 200;
+
+/// The active page as the playbook may see it: its URL and the text of its
+/// headings (elements with the `heading` role), which step-up page markers
+/// match. Never the markup.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PageSnapshot {
     /// The page URL after redirects.
     pub url: String,
-    /// The serialized markup (`document.documentElement.outerHTML` for a
-    /// real browser).
-    pub html: String,
+    /// The text of each heading, in document order.
+    #[serde(default)]
+    pub headings: Vec<String>,
 }
 
 impl std::fmt::Debug for PageSnapshot {
-    // The markup can carry the inbound address; print its size only.
+    // A heading could quote the inbound address; print the count only.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PageSnapshot")
             .field("url", &self.url)
-            .field("html_len", &self.html.len())
+            .field("headings", &self.headings.len())
             .finish()
     }
 }
 
-impl PageSnapshot {
-    /// Every element `locator` matches.
-    pub fn find(&self, locator: &Locator) -> Vec<Element> {
-        html::find(&self.html, locator)
+/// One option of a select element.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementOption {
+    /// The option's value.
+    pub value: String,
+    /// Its label (the `label` attribute or its text).
+    pub label: String,
+    /// Whether it is selected.
+    pub selected: bool,
+}
+
+/// What `query` reports about one matched element (spec, "Scoped queries"):
+/// never its markup.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElementInfo {
+    /// The ARIA role (empty when it has none).
+    #[serde(default)]
+    pub role: String,
+    /// The accessible name.
+    #[serde(default)]
+    pub name: String,
+    /// The whitespace-collapsed text content, at most [`MAX_ELEMENT_TEXT`]
+    /// bytes.
+    #[serde(default)]
+    pub text: String,
+    /// Whether [`Self::text`] was cut. A reader that must see the whole text
+    /// to decide a security property refuses a truncated one.
+    #[serde(default)]
+    pub text_truncated: bool,
+    /// The value of a form control.
+    #[serde(default)]
+    pub value: Option<String>,
+    /// The checked state of a radio button or checkbox.
+    #[serde(default)]
+    pub checked: Option<bool>,
+    /// Whether the control is disabled.
+    #[serde(default)]
+    pub disabled: bool,
+    /// A select's options.
+    #[serde(default)]
+    pub options: Vec<ElementOption>,
+}
+
+impl std::fmt::Debug for ElementInfo {
+    // Text, values and options can carry the inbound address: sizes only.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ElementInfo")
+            .field("role", &self.role)
+            .field("name_len", &self.name.len())
+            .field("text_len", &self.text.len())
+            .field("text_truncated", &self.text_truncated)
+            .field("has_value", &self.value.is_some())
+            .field("checked", &self.checked)
+            .field("disabled", &self.disabled)
+            .field("options", &self.options.len())
+            .finish()
+    }
+}
+
+/// A rectangle in device-independent pixels: a window's outer bounds or a
+/// display's work area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WindowBounds {
+    /// The left edge (may be negative on a multi-monitor desktop).
+    pub left: i64,
+    /// The top edge.
+    pub top: i64,
+    /// The width.
+    pub width: i64,
+    /// The height.
+    pub height: i64,
+}
+
+impl WindowBounds {
+    /// The width and height of the intersection of `self` and `other` (zero
+    /// when they do not intersect).
+    pub fn overlap(&self, other: &WindowBounds) -> (i64, i64) {
+        let width =
+            (self.left + self.width).min(other.left + other.width) - self.left.max(other.left);
+        let height =
+            (self.top + self.height).min(other.top + other.height) - self.top.max(other.top);
+        (width.max(0), height.max(0))
+    }
+}
+
+/// How the window's position is decided (spec, "Visible-window hardening",
+/// "Wayland").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowPlacement {
+    /// The browser positions its window in global desktop coordinates (X11,
+    /// including Xvfb, macOS, Windows): the on-screen check applies. The
+    /// default, so evidence that does not say is checked.
+    #[default]
+    Global,
+    /// A Wayland compositor places the window (xdg-shell has no position
+    /// request, <https://wayland.app/protocols/xdg-shell>): the on-screen
+    /// check does not apply.
+    Compositor,
+}
+
+/// What the browser proved about its window (spec, "Visibility evidence"
+/// and, for part B, "Visible-window hardening").
+///
+/// Every field the host reports is raw data; [`Self::is_visible`] decides on
+/// the numbers and strings alone, so a host bug that reports a verdict (such
+/// as [`Self::on_screen`]) cannot pass a production run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisibilityEvidence {
+    /// The browser was launched headed, and neither [`Self::product`] nor
+    /// [`Self::user_agent`] reports headless mode (the host's verdict;
+    /// [`Self::is_visible`] checks the strings again).
+    pub headed: bool,
+    /// The window state CDP `Browser.getWindowForTarget` reported:
+    /// `normal`, `maximized`, `fullscreen` or `minimized`.
+    pub window_state: String,
+    /// The window's outer width in pixels.
+    pub width: u32,
+    /// The window's outer height in pixels.
+    pub height: u32,
+    /// `document.visibilityState` of the page after `bringToFront`, read
+    /// without the Page Visibility override.
+    pub visibility_state: String,
+    /// Whether the backend restored the window once before this evidence.
+    #[serde(default)]
+    pub restore_attempted: bool,
+    /// Part B: the window's outer bounds (`left`, `top`, `width`, `height`
+    /// of CDP `Browser.getWindowForTarget`). `None` fails the on-screen check
+    /// for [`WindowPlacement::Global`].
+    #[serde(default)]
+    pub bounds: Option<WindowBounds>,
+    /// Part B: the work area of every connected display (Electron
+    /// `screen.getAllDisplays()`,
+    /// <https://www.electronjs.org/docs/latest/api/screen#screengetalldisplays>).
+    #[serde(default)]
+    pub work_areas: Vec<WindowBounds>,
+    /// Part B: the page's `screen.availLeft`, `availTop`, `availWidth` and
+    /// `availHeight` (<https://drafts.csswg.org/cssom-view/#the-screen-interface>):
+    /// the fallback screen when the host reports no display.
+    #[serde(default)]
+    pub page_screen: Option<WindowBounds>,
+    /// Part B: whether the window's position is the browser's to decide.
+    #[serde(default)]
+    pub placement: WindowPlacement,
+    /// Part B: whether the host moved the window back on-screen before this
+    /// evidence (the second `Browser.setWindowBounds` call of the repair).
+    #[serde(default)]
+    pub moved: bool,
+    /// Part B: the host's own on-screen verdict, reported for the operator
+    /// and never trusted: [`Self::is_visible`] recomputes it.
+    #[serde(default)]
+    pub on_screen: Option<bool>,
+    /// Part B: CDP `Browser.getVersion` `product` (`Chrome/…`, or
+    /// `HeadlessChrome/…` in headless mode,
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-getVersion>).
+    /// Read at the browser level, so no page script can change it. `None`
+    /// is not visible: the headed check needs it.
+    #[serde(default)]
+    pub product: Option<String>,
+    /// Part B: CDP `Browser.getVersion` `userAgent`.
+    #[serde(default)]
+    pub user_agent: Option<String>,
+}
+
+/// The marker Chromium's headless mode puts in `Browser.getVersion`'s
+/// `product` and `userAgent`.
+const HEADLESS_MARKER: &str = "HeadlessChrome";
+
+impl VisibilityEvidence {
+    /// The evidence of a browser with no window at all.
+    pub fn hidden() -> Self {
+        Self {
+            headed: false,
+            window_state: "none".to_string(),
+            width: 0,
+            height: 0,
+            visibility_state: "hidden".to_string(),
+            restore_attempted: false,
+            bounds: None,
+            work_areas: Vec::new(),
+            page_screen: None,
+            placement: WindowPlacement::Global,
+            moved: false,
+            on_screen: None,
+            product: None,
+            user_agent: None,
+        }
     }
 
-    /// Whether `locator` matches anything.
-    pub fn has(&self, locator: &Locator) -> bool {
-        !self.find(locator).is_empty()
+    /// Whether the browser runs headed: the host says so, it reported its
+    /// product, and neither the product nor the user agent names Chromium's
+    /// headless mode.
+    pub fn runs_headed(&self) -> bool {
+        self.headed
+            && self.product.as_deref().is_some_and(|p| !p.trim().is_empty())
+            && ![self.product.as_deref(), self.user_agent.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|s| s.contains(HEADLESS_MARKER))
     }
 
-    /// The visible text (for page markers).
-    pub fn visible_text(&self) -> String {
-        html::visible_text(&self.html)
+    /// The screens the window must overlap: the host's work areas, or the
+    /// page's screen when the host reported no display.
+    fn screens(&self) -> Vec<WindowBounds> {
+        if self.work_areas.is_empty() {
+            self.page_screen.into_iter().collect()
+        } else {
+            self.work_areas.clone()
+        }
+    }
+
+    /// The on-screen rule (spec, "On-screen check"): for a
+    /// [`WindowPlacement::Global`] window, its bounds must overlap one screen
+    /// by at least [`MIN_VISIBLE_WIDTH`] × [`MIN_VISIBLE_HEIGHT`]. Missing
+    /// bounds or screens fail. A [`WindowPlacement::Compositor`] window passes.
+    pub fn is_on_screen(&self) -> bool {
+        if self.placement == WindowPlacement::Compositor {
+            return true;
+        }
+        let Some(bounds) = self.bounds else {
+            return false;
+        };
+        self.screens().iter().any(|screen| {
+            let (width, height) = bounds.overlap(screen);
+            width >= i64::from(MIN_VISIBLE_WIDTH) && height >= i64::from(MIN_VISIBLE_HEIGHT)
+        })
+    }
+
+    /// Whether every check of the spec holds: launched headed (and not
+    /// headless by its own report), not minimized, at least 400 × 300, the
+    /// page reports `visible`, and the window lies on a screen.
+    pub fn is_visible(&self) -> bool {
+        self.runs_headed()
+            && matches!(
+                self.window_state.as_str(),
+                "normal" | "maximized" | "fullscreen"
+            )
+            && self.width >= MIN_VISIBLE_WIDTH
+            && self.height >= MIN_VISIBLE_HEIGHT
+            && self.visibility_state == "visible"
+            && self.is_on_screen()
+    }
+
+    /// Why the evidence fails, for the operator (no secret in it: window
+    /// coordinates and screen sizes are not secret).
+    pub fn failure(&self) -> Option<String> {
+        if self.is_visible() {
+            return None;
+        }
+        let mut reasons = Vec::new();
+        if !self.runs_headed() {
+            reasons.push(if self.headed && self.product.is_none() {
+                "the browser did not report its version, so it cannot be shown to run headed"
+                    .to_string()
+            } else {
+                "the browser runs headless".to_string()
+            });
+        }
+        if !matches!(
+            self.window_state.as_str(),
+            "normal" | "maximized" | "fullscreen"
+        ) {
+            reasons.push(format!("the window is {}", self.window_state));
+        }
+        if self.width < MIN_VISIBLE_WIDTH || self.height < MIN_VISIBLE_HEIGHT {
+            reasons.push(format!(
+                "the window is {}x{} (at least {MIN_VISIBLE_WIDTH}x{MIN_VISIBLE_HEIGHT} is needed)",
+                self.width, self.height
+            ));
+        }
+        if self.visibility_state != "visible" {
+            reasons.push(format!("the page reports {}", self.visibility_state));
+        }
+        if !self.is_on_screen() {
+            let screens = self
+                .screens()
+                .iter()
+                .map(|s| format!("{}x{} at ({}, {})", s.width, s.height, s.left, s.top))
+                .collect::<Vec<_>>();
+            reasons.push(match self.bounds {
+                None => "the window's position was not reported".to_string(),
+                Some(b) if screens.is_empty() => format!(
+                    "the window ({}x{} at ({}, {})) cannot be placed: no screen was reported",
+                    b.width, b.height, b.left, b.top
+                ),
+                Some(b) => format!(
+                    "the window lies outside every screen (window {}x{} at ({}, {}); screens {})",
+                    b.width,
+                    b.height,
+                    b.left,
+                    b.top,
+                    screens.join(", ")
+                ),
+            });
+        }
+        Some(reasons.join("; "))
     }
 }
 
@@ -63,16 +369,28 @@ pub enum BrowserError {
     /// No element matches the locator.
     #[error("no element matches {0}")]
     NotFound(String),
+    /// Several elements match a locator an action needs exactly one of.
+    #[error("several elements match {0}")]
+    Ambiguous(String),
     /// The element cannot take the action (not a link or a submit control,
     /// not an input, …).
     #[error("element {0} cannot take this action")]
     WrongElement(String),
-    /// The URL is not one this browser may load.
+    /// The URL is not one this browser may load, or the active page is not on
+    /// an origin this action may touch.
     #[error("refused to load {0}: {1}")]
     Refused(String, String),
-    /// The page could not be loaded.
+    /// The page could not be loaded, or the browser failed.
     #[error("navigation failed: {0}")]
     Navigation(String),
+    /// The operator closed the setup window (or the browser exited).
+    #[error("the setup window was closed")]
+    WindowClosed,
+    /// More elements match than one query may report
+    /// ([`MAX_QUERY_ELEMENTS`]): a reader that must see every match (a rule
+    /// list) refuses rather than read part of it.
+    #[error("more than {MAX_QUERY_ELEMENTS} elements match {0}")]
+    TooMany(String),
 }
 
 /// The browser a settings-UI playbook drives (module documentation).
@@ -84,21 +402,43 @@ pub trait SetupBrowser: Send + Sync {
     /// Navigate to `url`.
     async fn goto(&self, url: &str) -> Result<PageSnapshot, BrowserError>;
 
-    /// Type `value` into the input `locator` addresses.
+    /// Type `value` into the one input `locator` addresses.
     async fn fill(&self, locator: &Locator, value: &str) -> Result<(), BrowserError>;
 
-    /// Check the radio button or checkbox `locator` addresses.
+    /// Check the one radio button or checkbox `locator` addresses.
     async fn check(&self, locator: &Locator) -> Result<(), BrowserError>;
 
-    /// Select the option `value` of the select `locator` addresses.
+    /// Select the option `value` of the one select `locator` addresses.
     async fn select(&self, locator: &Locator, value: &str) -> Result<(), BrowserError>;
 
-    /// Click the link or submit control `locator` addresses, and return the
-    /// page that results.
+    /// Click the one element `locator` addresses, wait for the page to
+    /// settle, and return the page that results (which may be a popup the
+    /// click opened).
     async fn click(&self, locator: &Locator) -> Result<PageSnapshot, BrowserError>;
 
-    /// The current page as it is now (a step-up wait polls this).
+    /// Press Enter in the one text input `locator` addresses (pickers such
+    /// as Outlook on the web's rule conditions add the typed value that
+    /// way), wait for the page to settle, and return the page that results.
+    /// Enter is the only key: nothing the playbooks need takes another, and
+    /// a narrower action is easier to audit.
+    async fn press_enter(&self, locator: &Locator) -> Result<PageSnapshot, BrowserError>;
+
+    /// The active page as it is now (a step-up wait polls this).
     async fn snapshot(&self) -> Result<PageSnapshot, BrowserError>;
+
+    /// Whether `locator` matches at least one element of the active page
+    /// within `timeout`.
+    async fn wait_for(&self, locator: &Locator, timeout: Duration) -> Result<bool, BrowserError>;
+
+    /// What every element `locator` matches on the active page reports;
+    /// [`BrowserError::TooMany`] when more than [`MAX_QUERY_ELEMENTS`] match.
+    async fn query(&self, locator: &Locator) -> Result<Vec<ElementInfo>, BrowserError>;
+
+    /// Bring the window to the front (before a step-up prompt).
+    async fn bring_to_front(&self) -> Result<(), BrowserError>;
+
+    /// Prove the window is visible (spec, "Visibility evidence").
+    async fn verify_visible(&self) -> Result<VisibilityEvidence, BrowserError>;
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -107,12 +447,19 @@ pub use form_browser::FormBrowser;
 #[cfg(any(test, feature = "test-support"))]
 mod form_browser {
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use reqwest::Url;
 
-    use super::super::html::{FormEdits, FormMethod, Locator, form_submission, is_submitter};
+    use super::super::dom::Document;
+    use super::super::html::{
+        Element, FormEdits, FormMethod, Locator, default_button, form_submission, is_submitter,
+    };
     use super::super::target::is_loopback_url;
-    use super::{BrowserError, PageSnapshot, SetupBrowser, WindowMode};
+    use super::{
+        BrowserError, ElementInfo, MAX_QUERY_ELEMENTS, PageSnapshot, SetupBrowser,
+        VisibilityEvidence, WindowMode,
+    };
 
     /// The hermetic test browser (module documentation of
     /// [`super`](crate::forwarding_setup::browser)). Test support only.
@@ -121,9 +468,26 @@ mod form_browser {
         state: Mutex<State>,
     }
 
+    /// A loaded page: its URL, markup and tree.
+    #[derive(Clone)]
+    struct Loaded {
+        url: String,
+        html: String,
+        doc: Document,
+    }
+
+    impl Loaded {
+        fn snapshot(&self) -> PageSnapshot {
+            PageSnapshot {
+                url: self.url.clone(),
+                headings: self.doc.headings(),
+            }
+        }
+    }
+
     #[derive(Default)]
     struct State {
-        page: Option<PageSnapshot>,
+        page: Option<Loaded>,
         edits: FormEdits,
     }
 
@@ -159,7 +523,7 @@ mod form_browser {
             })
         }
 
-        fn current(&self) -> Result<PageSnapshot, BrowserError> {
+        fn current(&self) -> Result<Loaded, BrowserError> {
             self.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -185,24 +549,54 @@ mod form_browser {
                     status.as_u16()
                 )));
             }
-            let page = PageSnapshot { url, html };
+            let doc = Document::parse(&html);
+            let page = Loaded { url, html, doc };
+            let snapshot = page.snapshot();
             let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.page = Some(page.clone());
+            state.page = Some(page);
             state.edits = FormEdits::default();
-            Ok(page)
+            Ok(snapshot)
         }
 
-        fn single(
-            &self,
-            locator: &Locator,
-        ) -> Result<(PageSnapshot, super::Element), BrowserError> {
+        /// The one element `locator` matches (strict, as Playwright is).
+        fn single(&self, locator: &Locator) -> Result<(Loaded, Element), BrowserError> {
             let page = self.current()?;
-            let element = page
-                .find(locator)
-                .into_iter()
-                .next()
-                .ok_or_else(|| BrowserError::NotFound(locator.css()))?;
-            Ok((page, element))
+            let matches = page.doc.resolve(locator);
+            match matches.as_slice() {
+                [] => Err(BrowserError::NotFound(locator.to_string())),
+                [one] => {
+                    let element = page.doc.element(*one);
+                    Ok((page, element))
+                }
+                _ => Err(BrowserError::Ambiguous(locator.to_string())),
+            }
+        }
+
+        /// Submit `submitter`'s form with the edits made so far and load
+        /// the answer (a click on it, or Enter in one of its fields).
+        async fn submit(
+            &self,
+            page: &Loaded,
+            page_url: &Url,
+            submitter: &Element,
+            locator: &Locator,
+        ) -> Result<PageSnapshot, BrowserError> {
+            let edits = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .edits
+                .clone();
+            // A form with a `target` opens a new window in a real browser;
+            // this browser follows it in place.
+            let submission = form_submission(&page.html, page_url, submitter, &edits)
+                .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?;
+            let target = checked_url(submission.url.as_str())?;
+            let request = match submission.method {
+                FormMethod::Get => self.client.get(target).query(&submission.fields),
+                FormMethod::Post => self.client.post(target).form(&submission.fields),
+            };
+            self.load(request).await
         }
     }
 
@@ -223,7 +617,7 @@ mod form_browser {
                 "input" | "textarea" => element.attr("name").map(str::to_string),
                 _ => None,
             }
-            .ok_or_else(|| BrowserError::WrongElement(locator.css()))?;
+            .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?;
             let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             state.edits.values.push((name, value.to_string()));
             Ok(())
@@ -233,11 +627,11 @@ mod form_browser {
             let (_, element) = self.single(locator)?;
             let kind = element.attr("type").unwrap_or_default().to_ascii_lowercase();
             if element.tag != "input" || !matches!(kind.as_str(), "radio" | "checkbox") {
-                return Err(BrowserError::WrongElement(locator.css()));
+                return Err(BrowserError::WrongElement(locator.to_string()));
             }
             let name = element
                 .attr("name")
-                .ok_or_else(|| BrowserError::WrongElement(locator.css()))?
+                .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?
                 .to_string();
             let value = element.attr("value").filter(|v| !v.is_empty()).unwrap_or("on").to_string();
             let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -248,11 +642,11 @@ mod form_browser {
         async fn select(&self, locator: &Locator, value: &str) -> Result<(), BrowserError> {
             let (_, element) = self.single(locator)?;
             if element.tag != "select" {
-                return Err(BrowserError::WrongElement(locator.css()));
+                return Err(BrowserError::WrongElement(locator.to_string()));
             }
             let name = element
                 .attr("name")
-                .ok_or_else(|| BrowserError::WrongElement(locator.css()))?
+                .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?
                 .to_string();
             let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             state.edits.values.push((name, value.to_string()));
@@ -265,29 +659,38 @@ mod form_browser {
             if element.tag == "a" {
                 let href = element
                     .attr("href")
-                    .ok_or_else(|| BrowserError::WrongElement(locator.css()))?;
+                    .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?;
                 let target =
                     page_url.join(href).map_err(|e| BrowserError::Navigation(e.to_string()))?;
                 let target = checked_url(target.as_str())?;
                 return self.load(self.client.get(target)).await;
             }
             if !is_submitter(&element) {
-                return Err(BrowserError::WrongElement(locator.css()));
+                return Err(BrowserError::WrongElement(locator.to_string()));
             }
-            let edits = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .edits
-                .clone();
-            let submission = form_submission(&page.html, &page_url, &element, &edits)
-                .ok_or_else(|| BrowserError::WrongElement(locator.css()))?;
-            let target = checked_url(submission.url.as_str())?;
-            let request = match submission.method {
-                FormMethod::Get => self.client.get(target).query(&submission.fields),
-                FormMethod::Post => self.client.post(target).form(&submission.fields),
-            };
-            self.load(request).await
+            self.submit(&page, &page_url, &element, locator).await
+        }
+
+        async fn press_enter(&self, locator: &Locator) -> Result<PageSnapshot, BrowserError> {
+            // Enter in a text input of a server-rendered page is the form's
+            // implicit submission through its default button
+            // (<https://html.spec.whatwg.org/#implicit-submission>); a page
+            // that models an "add with Enter" picker without JavaScript
+            // reacts to that submission.
+            let (page, element) = self.single(locator)?;
+            let kind = element.attr("type").unwrap_or("text").to_ascii_lowercase();
+            if element.tag != "input"
+                || !matches!(
+                    kind.as_str(),
+                    "text" | "email" | "search" | "url" | "tel" | "password"
+                )
+            {
+                return Err(BrowserError::WrongElement(locator.to_string()));
+            }
+            let page_url = checked_url(&page.url)?;
+            let button = default_button(&page.html, &element)
+                .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?;
+            self.submit(&page, &page_url, &button, locator).await
         }
 
         async fn snapshot(&self) -> Result<PageSnapshot, BrowserError> {
@@ -296,6 +699,33 @@ mod form_browser {
             let current = self.current()?;
             let url = checked_url(&current.url)?;
             self.load(self.client.get(url)).await
+        }
+
+        async fn wait_for(
+            &self,
+            locator: &Locator,
+            _timeout: Duration,
+        ) -> Result<bool, BrowserError> {
+            // The loaded markup does not change while waiting.
+            Ok(!self.current()?.doc.resolve(locator).is_empty())
+        }
+
+        async fn query(&self, locator: &Locator) -> Result<Vec<ElementInfo>, BrowserError> {
+            let page = self.current()?;
+            let matches = page.doc.resolve(locator);
+            if matches.len() > MAX_QUERY_ELEMENTS {
+                return Err(BrowserError::TooMany(locator.to_string()));
+            }
+            Ok(matches.into_iter().map(|id| page.doc.info(id)).collect())
+        }
+
+        async fn bring_to_front(&self) -> Result<(), BrowserError> {
+            Ok(())
+        }
+
+        async fn verify_visible(&self) -> Result<VisibilityEvidence, BrowserError> {
+            // The hidden browser has no window: the honest answer.
+            Ok(VisibilityEvidence::hidden())
         }
     }
 }
@@ -308,6 +738,7 @@ mod tests {
     async fn the_hidden_browser_refuses_real_providers() {
         let browser = FormBrowser::new().unwrap();
         assert_eq!(browser.window_mode(), WindowMode::Hidden);
+        assert!(!browser.verify_visible().await.unwrap().is_visible());
         for url in [
             "https://mail.google.com/mail/u/0/#settings/fwdandpop",
             "http://192.0.2.1/",
@@ -318,5 +749,112 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    /// Visible evidence of a 1280 x 900 window on a 1920 x 1080 screen.
+    fn visible_evidence() -> VisibilityEvidence {
+        VisibilityEvidence {
+            headed: true,
+            window_state: "normal".into(),
+            width: 1280,
+            height: 900,
+            visibility_state: "visible".into(),
+            restore_attempted: false,
+            bounds: Some(WindowBounds {
+                left: 100,
+                top: 50,
+                width: 1280,
+                height: 900,
+            }),
+            work_areas: vec![WindowBounds {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            }],
+            page_screen: None,
+            placement: WindowPlacement::Global,
+            moved: false,
+            on_screen: Some(true),
+            product: Some("Chrome/141.0.0.0".into()),
+            user_agent: Some(
+                "Mozilla/5.0 (X11; Linux x86_64) Chrome/141.0.0.0 Safari/537.36".into(),
+            ),
+        }
+    }
+
+    #[test]
+    fn visibility_evidence_follows_the_spec() {
+        let visible = visible_evidence();
+        assert!(visible.is_visible() && visible.failure().is_none());
+        for broken in [
+            VisibilityEvidence {
+                headed: false,
+                ..visible.clone()
+            },
+            VisibilityEvidence {
+                window_state: "minimized".into(),
+                ..visible.clone()
+            },
+            VisibilityEvidence {
+                width: 399,
+                ..visible.clone()
+            },
+            VisibilityEvidence {
+                height: 299,
+                ..visible.clone()
+            },
+            VisibilityEvidence {
+                visibility_state: "hidden".into(),
+                ..visible.clone()
+            },
+            VisibilityEvidence {
+                product: None,
+                ..visible.clone()
+            },
+            VisibilityEvidence {
+                bounds: None,
+                ..visible.clone()
+            },
+        ] {
+            assert!(!broken.is_visible());
+            assert!(broken.failure().is_some());
+        }
+        let info = ElementInfo {
+            text: "owner.login-secret@example.test".into(),
+            ..ElementInfo::default()
+        };
+        assert!(!format!("{info:?}").contains("secret"));
+    }
+
+    #[test]
+    fn rectangles_overlap_like_rectangles() {
+        let screen = WindowBounds {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let inside = WindowBounds {
+            left: 10,
+            top: 10,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(inside.overlap(&screen), (800, 600));
+        let half_off = WindowBounds {
+            left: 1700,
+            top: 900,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(half_off.overlap(&screen), (220, 180));
+        let far = WindowBounds {
+            left: -5000,
+            top: -5000,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(far.overlap(&screen), (0, 0));
     }
 }

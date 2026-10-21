@@ -1979,6 +1979,26 @@ When `--llm-api-proxy-url` is specified, the agent uses an LLM API proxy for req
 - **Request Routing**: All LLM API calls are routed through the proxy with the prepared session configuration
 - **Session Management**: Sessions automatically expire after 3 days of inactivity or can be explicitly ended
 
+**Remote LLM proxy (remote mode):**
+
+When the configuration sets `[llm-proxy] url`, or `--llm-api-proxy-url` is
+given while `[llm-proxy]` configures `url`, `server` or `ca-sha256`, the launch
+is in remote mode ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md) § Client
+side, decision Q5): the flag's URL, if given, names the remote proxy instead of
+a `/prepare-session` proxy. No flag is added for it. Before the agent starts,
+`ah` obtains a device proxy token from the vouching server, the proxy's CA
+certificate verified against the server's fingerprint report, and a capture
+session; it then runs the agent behind a loopback device relay
+(`HTTPS_PROXY`), with the verified CA in its process-scoped trust variables,
+the placeholder `ah-proxy-managed` as its only credential, and every provider
+credential the operator exported removed. Remote mode applies with
+`--no-monitoring` as well. An unreachable proxy or server, a fingerprint
+mismatch, a pin that disagrees with the server, a refused token or a refused
+capture session fails the launch before the agent starts; there is no
+fallback to direct provider access. Remote mode refuses devcontainer and VM
+executors, the ACP client, the browser-automation agents and `agy` on macOS.
+See [LLM-Request-Capture.md § Remote-mode launch](../LLM-Request-Capture.md#remote-mode-launch-device-relay).
+
 **Environment Variables (VM / devcontainer launch — SC6–SC10):**
 
 When `--sandbox vm` or `--sandbox devcontainer` is in effect, the
@@ -2595,6 +2615,7 @@ BEHAVIOR:
   - macOS: `$TMPDIR/ah/task-manager.sock` (or `/tmp/ah/task-manager.sock` if `TMPDIR` is not set)
   - Other Unix systems: `/tmp/ah/task-manager.sock`
 - **Recorder IPC Socket**: For communication with `ah agent fs snapshot` commands, a temporary IPC socket is created in a temporary directory with the name `recorder.sock` and exposed via the `AH_RECORDER_IPC_SOCKET` environment variable.
+- **Non-interactive sessions**: a recording the launcher marks unattended — `ah agent start --non-interactive`, carried here as the hidden `--non-interactive`, or a CI environment variable — launches its command with the proactive non-interactive defaults, so every command the agent then runs inherits them: `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_NO_INPUT=1`, `NPM_CONFIG_YES=true` and the rest of the table in [Agent-Anti-Halting.md § Proactive Non-Interactive Defaults](../Agent-Anti-Halting.md#proactive-non-interactive-defaults), plus the recorded command's own prompt-suppressing flags. A value or flag the caller wrote is never overridden, and `--headless` does not imply it: that is about the live viewer, not about whether a person is there.
 
 ### ah show-sandbox-execution
 

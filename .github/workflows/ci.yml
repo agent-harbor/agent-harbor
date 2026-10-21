@@ -64,7 +64,31 @@ env:
 
 jobs:
   lint:
-    runs-on: [self-hosted, linux, x64]
+    # Pinned to bare-metal, for the reason the cargo-heavy jobs below are:
+    # this job substitutes the devshell and builds the workspace (the `ah`
+    # CLI that `ah lint` runs, plus the rustfmt/clippy hooks), and only the
+    # persistent hosts carry a warm CARGO_TARGET_DIR. The generic
+    # `[self-hosted, linux, x64]` set this used to carry also matches the
+    # ephemeral `garm-*` guests, whose target dir is empty.
+    #
+    # Raising the timeout was tried first and is not enough. Measured on the
+    # same tree in run 39466852231 vs 39433389667:
+    #
+    #   garm-qno8igtdf1nq (ephemeral, cold)          120m52s -> CANCELLED at 120
+    #   gpu-server-002-agent-harbor-002 (bare-metal)  19m01s -> reported real errors
+    #
+    # The 60 -> 120 raise recorded below bought nothing: a cold guest simply
+    # spends whatever it is given. A timed-out job also reports as
+    # `cancelled`, not `failure`, which is why this read as flaky rather than
+    # as a required gate that never got to speak -- every earlier `lint` in
+    # that session was cancelled, so its two one-line failures stayed hidden
+    # behind a capacity story for a day.
+    #
+    # `bare-metal` is a live label and ten other jobs already select it. Do
+    # NOT substitute the retired `eph-linux-x64` class, which no runner
+    # serves. `sandbox-isolation` keeps `ephemeral` deliberately -- it needs a
+    # fresh guest for cgroup delegation, and the branch contract pins it.
+    runs-on: [self-hosted, linux, x64, bare-metal]
     # Warm persistent runners finish in 14-45 min; a cold ephemeral guest
     # substitutes the devshell and builds the release binaries from scratch
     # and hit 60 min in "Build release binaries" (2026-09-28).
@@ -488,12 +512,25 @@ jobs:
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
         run: just probe-account-cache-affinity
 
+      # `!cancelled()` rather than the implicit `success()`, on this step and the
+      # four it needs. A suite earlier in this job is an independent package, but
+      # with `success()` its failure SKIPS everything after it -- so in run
+      # 39416216194 one flaky `ah-extensions` test (a barrier-synchronised
+      # eight-thread race; see
+      # issues/2026-10-20-the-extensions-trust-anchor-reader-rejects-a-concurrently-replaced-file.org)
+      # skipped the library-unit shard entirely, and the promotion the shard
+      # exists to measure got no Linux result at all. That was the second Linux
+      # measurement lost in a row.
+      #
+      # The job still FAILS on the real failure -- nothing here suppresses an
+      # error. What changes is that the expensive, load-bearing measurement is no
+      # longer hidden behind a cheap one.
       - name: Build sandbox helper binary (Linux)
-        if: matrix.name == 'x86_64-linux'
+        if: ${{ !cancelled() && matrix.name == 'x86_64-linux' }}
         run: just build-sbx-helper-release
 
       - name: Build cgroup enforcement test binaries (Linux)
-        if: matrix.name == 'x86_64-linux'
+        if: ${{ !cancelled() && matrix.name == 'x86_64-linux' }}
         run: just build-cgroup-tests
 
       # TODO: Enable test filesystems and daemon for full E2E coverage.
@@ -526,12 +563,15 @@ jobs:
       #   run: just start-ah-fs-snapshots-daemon
 
       - name: Install Node.js dependencies
+        if: ${{ !cancelled() }}
         run: yarn install --frozen-lockfile
 
       - name: Clean CI skipped tests directory
+        if: ${{ !cancelled() }}
         run: just clean-ci-skipped-tests
 
       - name: Run library-unit tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+        if: ${{ !cancelled() }}
         # The workspace-wide integration suite mixes real-agent, VM, remote-SSH,
         # editor, and host-service tests. Those belong in capability-specific
         # workflows; running them on a generic PR worker makes unavailable host
@@ -584,6 +624,9 @@ jobs:
           name: test-logs-${{ matrix.name }}-${{ matrix.shard }}
           path: |
             target/test-logs/
+            target/ah-w6f/
+            target/ah-report/
+            target/sandbox-core-tests/
             target/nextest/single/junit.xml
             target/nextest/default/junit.xml
           if-no-files-found: ignore
@@ -851,6 +894,15 @@ jobs:
 
       # `test-sandbox-isolation` writes the default nextest profile's junit;
       # the sandboxed session suites run with `--profile single`.
+      # `target/test-logs/` is not the only place these suites write. Grepping
+      # the test sources for `../../target/<dir>` finds three log roots, not
+      # one: `ah-w6f` (`sandbox_repository_boundary`, `sandbox_external_git_dir`),
+      # `ah-report` (`sub_session_reporting`) and `sandbox-core-tests`. Those
+      # tests panic with ONLY that path -- "the worktree must be writable:
+      # .../target/ah-w6f/sandbox-git-provider-*.log" -- so collecting
+      # `test-logs` alone left every failure in them undiagnosable from CI,
+      # exactly the gap the shards' upload step above records having had. In run
+      # 39398329158 eleven failures in this job could not be read at all.
       - name: Upload isolation test logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -858,6 +910,9 @@ jobs:
           name: sandbox-isolation-logs
           path: |
             target/test-logs/
+            target/ah-w6f/
+            target/ah-report/
+            target/sandbox-core-tests/
             target/nextest/default/junit.xml
             target/nextest/single/junit.xml
           if-no-files-found: ignore
@@ -1822,6 +1877,16 @@ jobs:
       # under test. v0.2.7 is the first tag whose portable roots include the
       # recipe's repository; v0.2.7-v0.2.9 were never published, and this
       # must name a PUBLISHED release.
+      #
+      # v0.2.10 cannot pass across runners: it lacks reprobuild 11e79544 (a
+      # directory listing above an action's outputs is the graph's view, not
+      # the checkout's), so two checkout paths derive different keys.
+      # v0.2.11 and v0.2.12 cannot run the build at all: they check `uses`
+      # ranges (b5eda6c0c) against stdlib npm records that declared no
+      # version, so `npm >=10` is refused before any action runs. Move this
+      # to the first published release containing reprobuild a49608e63
+      # (which also contains 11e79544), and expect one failing, publishing
+      # run after the move.
       CACHE_CHECK_REPRO_VERSION: v0.2.10
       # The package built from the empty store, and the catalog revision it is
       # built at. gemini-cli is the proven case (Cache-Scope P3.4c served all six
@@ -1979,8 +2044,14 @@ jobs:
           # REPROBUILD_SRC; point it at the release's own copy (no `../reprobuild`
           # sits beside this checkout).
           $env:REPROBUILD_SRC = $env:CACHE_CHECK_REPRO_SOURCE
+          # --no-runquota: the release archive ships no runquotad and the runner
+          # has none on PATH, and under tarball provisioning the engine refuses
+          # to run unleased without being told to (reprobuild-pm issue
+          # 2026-10-20-windows-release-archive-cannot-build-a-from-source-recipe-
+          # without-runquotad). One build on a dedicated runner has nothing to
+          # share leases with.
           Push-Location $packages
-          repro build $env:CACHE_CHECK_TARGET --daemon=off --tool-provisioning=tarball --measure=trace "--write-report=$report"
+          repro build $env:CACHE_CHECK_TARGET --daemon=off --no-runquota --tool-provisioning=tarball --measure=trace "--write-report=$report"
           $code = $LASTEXITCODE
           Pop-Location
           if ($code -ne 0) {
@@ -2016,7 +2087,7 @@ jobs:
           $env:REPROBUILD_SRC = $env:CACHE_CHECK_REPRO_SOURCE
           Push-Location (Join-Path $env:CACHE_CHECK_ROOT 'reprobuild-packages')
           # The same command as the first build.
-          repro build $env:CACHE_CHECK_TARGET --daemon=off --tool-provisioning=tarball --measure=trace "--write-report=$report"
+          repro build $env:CACHE_CHECK_TARGET --daemon=off --no-runquota --tool-provisioning=tarball --measure=trace "--write-report=$report"
           $code = $LASTEXITCODE
           Pop-Location
           if (-not (Test-Path -LiteralPath $report)) {

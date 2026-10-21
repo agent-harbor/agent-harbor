@@ -57,6 +57,20 @@
 //! position from that transaction ([`DrainResponse::MonitorRecorded`]). The
 //! trusted side bounds the position by the session's newest event, so a
 //! holder cannot mark events delivered that do not exist yet.
+//!
+//! ## The monitor's stream
+//!
+//! Every sandbox hides the daemon database from the agent
+//! (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every other
+//! path"), so a session's own monitor inside one cannot read its queue there
+//! either. It reads through the same monitor endpoint: `read` carries the
+//! position `through` it has written out and is answered with the session's
+//! events after it, at most [`MAX_EVENTS_PER_MONITOR_READ`], and whether the
+//! session had ended when the read began ([`DrainResponse::MonitorEvents`]).
+//! The lifecycle is read before the events, as the database route reads it, so
+//! a monitor that sees `ended` with nothing `remaining` has seen every event
+//! appended before the end. A read consumes nothing: the monitor still records
+//! each delivery before it writes it out.
 //! - [`request_drain`] is the bounded client exchange.
 //! - [`notice_of`] is the one projection of a queued event into the
 //!   [`AgentNotice`] every reader renders.
@@ -109,6 +123,12 @@ pub const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(10);
 /// this bound the client delivers nothing and the events wait.
 pub const CLIENT_DEADLINE: Duration = Duration::from_secs(10);
 
+/// The most events one monitor `read` answers with (module docs, "The
+/// monitor's stream"); the rest are reported as `remaining` and read next.
+/// Keeps an answer well inside [`MAX_RESPONSE_BYTES`] however long the queue
+/// grew while no monitor read it.
+pub const MAX_EVENTS_PER_MONITOR_READ: usize = 256;
+
 /// One request: "the next batch, please". Nothing in it can choose a queue.
 ///
 /// `deny_unknown_fields` is load-bearing: the fields a holder of the endpoint
@@ -157,6 +177,10 @@ pub enum DrainOp {
     RecordDelivery,
     /// The session's own monitor exits (`MonitorPresence::withdraw`).
     Withdraw,
+    /// The session's own monitor reads the events after `through`, and
+    /// whether the session has ended (module docs, "The monitor's stream").
+    /// Consumes nothing.
+    Read,
 }
 
 impl DrainRequest {
@@ -186,7 +210,8 @@ impl DrainRequest {
 
     /// A monitor-presence request: [`DrainOp::Heartbeat`] or
     /// [`DrainOp::RecordDelivery`] with the position `through`, or
-    /// [`DrainOp::Withdraw`] with none.
+    /// [`DrainOp::Withdraw`] with none, or a [`DrainOp::Read`] of the events
+    /// after `through`.
     #[must_use]
     pub fn monitor(op: DrainOp, through: Option<u64>) -> Self {
         Self {
@@ -259,6 +284,20 @@ pub enum DrainResponse {
     },
     /// A monitor's heartbeat or withdrawal was recorded.
     Acknowledged,
+    /// A monitor's read: the session's events after the position it asked
+    /// from, oldest first, in the queue's own event shape (the monitor writes
+    /// them out as they are).
+    MonitorEvents {
+        /// The session the endpoint is scoped to.
+        session_id: String,
+        /// Whether the session had ended when the read began, before its
+        /// events were read.
+        ended: bool,
+        /// The events, at most [`MAX_EVENTS_PER_MONITOR_READ`].
+        events: Vec<NotificationEvent>,
+        /// How many further events wait beyond these.
+        remaining: usize,
+    },
     /// The request was not served, and why. Nothing was drained.
     Refused {
         /// The substrate's reason, for the client's log.

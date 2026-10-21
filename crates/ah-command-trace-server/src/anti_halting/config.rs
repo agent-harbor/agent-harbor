@@ -357,6 +357,12 @@ pub struct AntiHaltingConfig {
     #[serde(skip)]
     pub process_timeouts: ProcessTimeouts,
 
+    /// `[anti_halting.loop_detector]` and `[anti_halting.thinking_stall]`
+    /// beyond the two knobs [`Self::loop_threshold`] and
+    /// [`Self::stall_timeout`] already carry.
+    #[serde(default)]
+    pub behaviour: BehaviourTuning,
+
     /// `[anti_halting.interactive_background]`: the `auto_background` takeover's
     /// [`ah_background_proc::BackgroundProcessManager`] configuration. Resolved
     /// by the monitor's owner, not the monitor itself, so it is skipped from
@@ -395,6 +401,61 @@ pub struct EngineTuning {
     /// Prompt patterns (regular expressions) beside the built-in ones
     /// (`interactive_patterns`).
     pub interactive_patterns: Vec<String>,
+}
+
+/// The loop detector's and thinking-stall detector's knobs
+/// (`specs/Agent-Anti-Halting.md` §§ "Agent Loop Detector" and "Agent
+/// Thinking Stall Detector"), beyond the two
+/// [`AntiHaltingConfig::loop_threshold`] and
+/// [`AntiHaltingConfig::stall_timeout`] already carry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BehaviourTuning {
+    /// `[anti_halting.loop_detector] window_size`: how many of the agent's
+    /// recent actions the loop detector keeps. Default 20.
+    pub loop_window: usize,
+    /// `[anti_halting.loop_detector] file_read_repeat_threshold`. Default 3.
+    pub read_loop_threshold: usize,
+    /// `[anti_halting.loop_detector] test_repeat_threshold`. Default 3.
+    pub test_loop_threshold: usize,
+    /// `[anti_halting.loop_detector] oscillation_cycles`: how many `A→B`
+    /// cycles, with nothing changed between them, are an `oscillation`.
+    /// Default 3 — the spec's "A→B→A→B pattern >2 cycles".
+    pub oscillation_cycles: usize,
+    /// `[anti_halting.loop_detector] min_diff_percent`, as the similarity
+    /// score the detector compares with: two commands that differ by less
+    /// than this percentage are "the same". Default 5 % → 0.95.
+    pub loop_similarity_threshold: f64,
+    /// `[anti_halting.thinking_stall] warning_timeout`: how long without a
+    /// meaningful change before the monitor logs an advisory (it publishes
+    /// nothing — only [`AntiHaltingConfig::stall_timeout`] concludes).
+    /// Default 5 minutes.
+    pub stall_warning_timeout: Duration,
+    /// `[anti_halting.thinking_stall] track_file_edits`: whether a file the
+    /// agent wrote counts as meaningful progress. Default true. With it off
+    /// the thinking-stall detector ignores writes, which makes a stall far
+    /// easier to reach — the key exists because an operator may want exactly
+    /// that for a session whose work is not edits.
+    pub track_file_edits: bool,
+    /// `[anti_halting.thinking_stall] track_tool_call_rate`: whether the
+    /// agent's model turns count toward `analysis_paralysis`. Default true.
+    pub track_tool_call_rate: bool,
+}
+
+impl Default for BehaviourTuning {
+    fn default() -> Self {
+        let loops = ah_loop_detector::LoopDetectorConfig::default();
+        Self {
+            loop_window: loops.history_depth,
+            read_loop_threshold: loops.read_loop_threshold,
+            test_loop_threshold: loops.test_loop_threshold,
+            oscillation_cycles: loops.oscillation_cycles,
+            loop_similarity_threshold: loops.similarity_threshold,
+            stall_warning_timeout: Duration::from_secs(5 * 60),
+            track_file_edits: true,
+            track_tool_call_rate: true,
+        }
+    }
 }
 
 impl EngineTuning {
@@ -443,6 +504,7 @@ impl Default for AntiHaltingConfig {
             line_rate_limit: default_line_rate_limit(),
             engine_tuning: EngineTuning::default(),
             process_timeouts: ProcessTimeouts::default(),
+            behaviour: BehaviourTuning::default(),
             interactive_background: InteractiveBackgroundSettings::default(),
         }
     }
@@ -485,6 +547,7 @@ impl AntiHaltingConfig {
             line_rate_limit: default_line_rate_limit(),
             engine_tuning: EngineTuning::default(),
             process_timeouts: ProcessTimeouts::default(),
+            behaviour: BehaviourTuning::default(),
             interactive_background: InteractiveBackgroundSettings::default(),
         }
     }
@@ -519,6 +582,7 @@ impl AntiHaltingConfig {
             line_rate_limit: default_line_rate_limit(),
             engine_tuning: EngineTuning::default(),
             process_timeouts: ProcessTimeouts::default(),
+            behaviour: BehaviourTuning::default(),
             interactive_background: InteractiveBackgroundSettings::default(),
         }
     }
@@ -700,8 +764,14 @@ impl AntiHaltingConfig {
     /// Converts this config into a `LoopDetectorConfig` for the loop detector.
     #[must_use]
     pub fn to_loop_detector_config(&self) -> ah_loop_detector::LoopDetectorConfig {
+        let tuning = &self.behaviour;
         ah_loop_detector::LoopDetectorConfig::default()
-            .with_command_loop_threshold(self.loop_threshold)
+            .with_history_depth(tuning.loop_window.max(1))
+            .with_command_loop_threshold(self.loop_threshold.max(1))
+            .with_read_loop_threshold(tuning.read_loop_threshold.max(1))
+            .with_test_loop_threshold(tuning.test_loop_threshold.max(1))
+            .with_oscillation_cycles(tuning.oscillation_cycles.max(1))
+            .with_similarity_threshold(tuning.loop_similarity_threshold.clamp(0.0, 1.0))
     }
 
     /// Converts this config into a `StallDetectorConfig` for the stall detector.
@@ -754,6 +824,12 @@ pub struct AntiHaltingSettings {
     /// `[anti_halting.interactive_background]`.
     #[serde(alias = "interactive-background")]
     pub interactive_background: InteractiveBackgroundSettings,
+    /// `[anti_halting.loop_detector]`.
+    #[serde(alias = "loop-detector")]
+    pub loop_detector: LoopDetectorSettings,
+    /// `[anti_halting.thinking_stall]`.
+    #[serde(alias = "thinking-stall")]
+    pub thinking_stall: ThinkingStallSettings,
 }
 
 impl Default for AntiHaltingSettings {
@@ -767,6 +843,99 @@ impl Default for AntiHaltingSettings {
             output_guard: OutputGuardSettings::default(),
             process_timeouts: ProcessTimeoutSettings::default(),
             interactive_background: InteractiveBackgroundSettings::default(),
+            loop_detector: LoopDetectorSettings::default(),
+            thinking_stall: ThinkingStallSettings::default(),
+        }
+    }
+}
+
+/// `[anti_halting.loop_detector]` (`specs/Agent-Anti-Halting.md` § "Agent
+/// Loop Detector" → "Configuration"), with the spec's defaults. Every key is
+/// honoured.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoopDetectorSettings {
+    /// Whether the loop detector runs. Default `true`.
+    pub enabled: bool,
+    /// How many of the agent's recent actions are kept. Default 20.
+    #[serde(alias = "window-size")]
+    pub window_size: usize,
+    /// Repeats of one command before a `command_loop`. Default 3.
+    #[serde(alias = "command-repeat-threshold")]
+    pub command_repeat_threshold: usize,
+    /// Repeats of one file read before a `read_loop`. Default 3.
+    #[serde(alias = "file-read-repeat-threshold")]
+    pub file_read_repeat_threshold: usize,
+    /// Repeats of one failing test command before a `test_loop`. Default 3.
+    #[serde(alias = "test-repeat-threshold")]
+    pub test_repeat_threshold: usize,
+    /// `A→B` cycles, with nothing changed between them, before an
+    /// `oscillation`. Default 3.
+    #[serde(alias = "oscillation-cycles")]
+    pub oscillation_cycles: usize,
+    /// Below this percentage of difference two commands are "the same".
+    /// Default 5.
+    #[serde(alias = "min-diff-percent")]
+    pub min_diff_percent: f64,
+}
+
+impl Default for LoopDetectorSettings {
+    fn default() -> Self {
+        let defaults = BehaviourTuning::default();
+        Self {
+            enabled: true,
+            window_size: defaults.loop_window,
+            command_repeat_threshold: AntiHaltingConfig::default().loop_threshold,
+            file_read_repeat_threshold: defaults.read_loop_threshold,
+            test_repeat_threshold: defaults.test_loop_threshold,
+            oscillation_cycles: defaults.oscillation_cycles,
+            min_diff_percent: (1.0 - defaults.loop_similarity_threshold) * 100.0,
+        }
+    }
+}
+
+/// `[anti_halting.thinking_stall]` (`specs/Agent-Anti-Halting.md` § "Agent
+/// Thinking Stall Detector" → "Configuration"), with the spec's defaults.
+///
+/// The keys this build does **not** honour are reported by
+/// [`settings_notices`] rather than silently accepted:
+/// `track_status_updates` and `track_evidence_accumulation` (the live
+/// monitor observes neither milestone-file progress nor evidence artifacts
+/// as a progress signal), `min_tool_call_rate` (the detector classifies by
+/// counts since the baseline, not by a rate) and
+/// `monitored_paths`/`excluded_paths` (the file signals are the agent's own
+/// tool calls and the shim's writes, not a workspace scan).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThinkingStallSettings {
+    /// Whether the thinking-stall detector runs. Default `true`.
+    pub enabled: bool,
+    /// How long without a meaningful change before an advisory is logged.
+    /// Default 5 minutes; needs a unit.
+    #[serde(with = "duration_text", alias = "warning-timeout")]
+    pub warning_timeout: Duration,
+    /// How long without a meaningful change before a stall is concluded.
+    /// Default 10 minutes; needs a unit.
+    #[serde(with = "duration_text", alias = "stall-timeout")]
+    pub stall_timeout: Duration,
+    /// Whether a file the agent wrote counts as meaningful progress.
+    /// Default `true`.
+    #[serde(alias = "track-file-edits")]
+    pub track_file_edits: bool,
+    /// Whether the agent's model turns count toward `analysis_paralysis`.
+    /// Default `true`.
+    #[serde(alias = "track-tool-call-rate")]
+    pub track_tool_call_rate: bool,
+}
+
+impl Default for ThinkingStallSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            warning_timeout: Duration::from_secs(5 * 60),
+            stall_timeout: Duration::from_secs(10 * 60),
+            track_file_edits: true,
+            track_tool_call_rate: true,
         }
     }
 }
@@ -928,6 +1097,27 @@ impl AntiHaltingSettings {
             .with_redaction(self.redaction.clone())
             .with_process_timeouts(self.process_timeouts.validated().0)
             .with_interactive_background(self.interactive_background.clone());
+        // `[anti_halting.loop_detector]` and `[anti_halting.thinking_stall]`.
+        let loops = &self.loop_detector;
+        let stall = &self.thinking_stall;
+        config = config
+            .with_loop_detection(loops.enabled)
+            .with_loop_threshold(loops.command_repeat_threshold.max(1))
+            .with_stall_detection(stall.enabled)
+            .with_stall_timeout(stall.stall_timeout);
+        config.behaviour = BehaviourTuning {
+            loop_window: loops.window_size.max(1),
+            read_loop_threshold: loops.file_read_repeat_threshold.max(1),
+            test_loop_threshold: loops.test_repeat_threshold.max(1),
+            oscillation_cycles: loops.oscillation_cycles.max(1),
+            // A percentage of allowed difference is a similarity floor; an
+            // out-of-range value is clamped rather than refused, and
+            // reported by `settings_notices`.
+            loop_similarity_threshold: 1.0 - (loops.min_diff_percent.clamp(0.0, 100.0) / 100.0),
+            stall_warning_timeout: stall.warning_timeout,
+            track_file_edits: stall.track_file_edits,
+            track_tool_call_rate: stall.track_tool_call_rate,
+        };
         if let Some(dir) = &self.diagnostics.artifacts_dir {
             config = config.with_evidence_dir(dir.clone());
         }
@@ -987,14 +1177,6 @@ const DEFERRED_TABLES: &[(&str, &str)] = &[
          Channel M13 (macOS process-tree containment is wired)",
     ),
     (
-        "loop_detector",
-        "Agent Notification Channel M12 honours it (the loop detector's runtime wiring)",
-    ),
-    (
-        "thinking_stall",
-        "Agent Notification Channel M12 honours it (the thinking-stall detector's runtime wiring)",
-    ),
-    (
         "diagnostic_agent",
         "no milestone implements the diagnostic agent yet (milestones/Agent-Anti-Halting.status.md \
          names none)",
@@ -1004,6 +1186,54 @@ const DEFERRED_TABLES: &[(&str, &str)] = &[
 /// The keys of `[anti_halting.interactive_background]`.
 const INTERACTIVE_BACKGROUND_KEYS: &[&str] =
     &["enabled", "timeout", "max_concurrent", "show_alternatives"];
+
+/// The keys of `[anti_halting.loop_detector]`, all honoured.
+const LOOP_DETECTOR_KEYS: &[&str] = &[
+    "enabled",
+    "window_size",
+    "command_repeat_threshold",
+    "file_read_repeat_threshold",
+    "test_repeat_threshold",
+    "oscillation_cycles",
+    "min_diff_percent",
+];
+
+/// The keys of `[anti_halting.thinking_stall]` this build honours.
+const THINKING_STALL_KEYS: &[&str] = &[
+    "enabled",
+    "warning_timeout",
+    "stall_timeout",
+    "track_file_edits",
+    "track_tool_call_rate",
+];
+
+/// The keys of `[anti_halting.thinking_stall]` the spec defines that the live
+/// monitor does not observe a signal for, and why. Reported, never silently
+/// accepted.
+const THINKING_STALL_UNOBSERVED_KEYS: &[(&str, &str)] = &[
+    (
+        "track_status_updates",
+        "is not honoured: the live monitor does not read a milestone file's deliverable or \
+         verification counts as a progress signal; a file the agent writes counts, whichever \
+         file it is",
+    ),
+    (
+        "track_evidence_accumulation",
+        "is not honoured: evidence artifacts are written by the hang ladder, not by the agent, \
+         so their count is not a signal of the agent's own progress",
+    ),
+    (
+        "min_tool_call_rate",
+        "is not honoured: the thinking-stall detector classifies by what has happened since its \
+         baseline (model turns, reads, writes), not by a per-minute rate",
+    ),
+    (
+        "monitored_paths",
+        "is not honoured: the file signals are the agent's own file-tool calls and the command \
+         shim's writes, not a scan of the workspace, so there is no path set to restrict",
+    ),
+    ("excluded_paths", "is not honoured: see monitored_paths"),
+];
 
 /// The keys each honoured table models.
 const TIMEOUT_KEYS: &[&str] = &[
@@ -1108,6 +1338,50 @@ pub fn settings_notices(table: &serde_json::Value) -> Vec<SettingsNotice> {
                         notices.push(warn(
                             format!("process_timeouts.{}", problem.key),
                             problem.message,
+                        ));
+                    }
+                }
+            }
+            "loop_detector" => {
+                for (inner, inner_value) in value.as_object().into_iter().flatten() {
+                    let inner_normalized = inner.replace('-', "_");
+                    if !LOOP_DETECTOR_KEYS.contains(&inner_normalized.as_str()) {
+                        notices.push(warn(
+                            format!("loop_detector.{inner_normalized}"),
+                            "is not an [anti_halting] key and is ignored".into(),
+                        ));
+                        continue;
+                    }
+                    if inner_normalized == "min_diff_percent"
+                        && !inner_value.as_f64().is_some_and(|v| (0.0..=100.0).contains(&v))
+                    {
+                        notices.push(warn(
+                            "loop_detector.min_diff_percent".into(),
+                            format!(
+                                "{inner_value} is not a percentage between 0 and 100; it is \
+                                 clamped into that range"
+                            ),
+                        ));
+                    }
+                }
+            }
+            "thinking_stall" => {
+                for inner in value.as_object().into_iter().flatten().map(|(inner, _)| inner) {
+                    let inner_normalized = inner.replace('-', "_");
+                    if let Some((_, reason)) = THINKING_STALL_UNOBSERVED_KEYS
+                        .iter()
+                        .find(|(key, _)| *key == inner_normalized)
+                    {
+                        notices.push(warn(
+                            format!("thinking_stall.{inner_normalized}"),
+                            (*reason).to_string(),
+                        ));
+                        continue;
+                    }
+                    if !THINKING_STALL_KEYS.contains(&inner_normalized.as_str()) {
+                        notices.push(warn(
+                            format!("thinking_stall.{inner_normalized}"),
+                            "is not an [anti_halting] key and is ignored".into(),
                         ));
                     }
                 }
@@ -1650,8 +1924,8 @@ mod tests {
             },
             "interactive_background": { "enabled": true, "max_concurrent": 4, "frobnicate": true },
             "process_grouping": { "linux_use_cgroup_v2": true },
-            "loop_detector": { "enabled": true },
-            "thinking_stall": { "enabled": true },
+            "loop_detector": { "enabled": true, "frobnicate": 1 },
+            "thinking_stall": { "enabled": true, "min_tool_call_rate": 0.5 },
             "diagnostic_agent": { "enabled": true },
             "timeouts": { "base_timeout": "5m", "stuck_threshold": 2.0, "warp_factor": 9 },
             "diagnostics": { "level": "auto", "freeze_before_capture": true },
@@ -1709,8 +1983,25 @@ mod tests {
             );
         }
         assert!(said("process_grouping", "M13"));
-        assert!(said("loop_detector", "M12"));
-        assert!(said("thinking_stall", "M12"));
+        // The two behavioural tables are honoured (M12): neither is reported
+        // as deferred, an unknown key inside one still is, and a key naming
+        // a signal the live monitor does not observe says which and why.
+        for honoured in [
+            "loop_detector",
+            "thinking_stall",
+            "loop_detector.enabled",
+            "thinking_stall.enabled",
+        ] {
+            assert!(
+                !notices.iter().any(|notice| notice.key == honoured),
+                "{honoured}: {notices:#?}"
+            );
+        }
+        assert!(said(
+            "loop_detector.frobnicate",
+            "not an [anti_halting] key"
+        ));
+        assert!(said("thinking_stall.min_tool_call_rate", "baseline"));
         assert!(said("diagnostic_agent", "no milestone"));
         assert!(said("interactive_patterns", "(unclosed"));
         assert!(said("timeouts.stuck_threshold", "between 0 and 1"));

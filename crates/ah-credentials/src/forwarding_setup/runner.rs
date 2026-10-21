@@ -19,7 +19,19 @@
 //!    again and re-runs that step from its start — at most
 //!    [`RunnerConfig::max_step_ups_per_step`] times;
 //! 4. a failed run closes the pending confirmation login and reports exactly
-//!    the changes it applied ([`SetupFailure`]).
+//!    the changes it applied ([`SetupFailure`]);
+//! 5. before the first step of a production run it asks the browser to prove
+//!    its window is visible ([`SetupBrowser::verify_visible`]); before each
+//!    step-up prompt it brings the window to the front and asks for that
+//!    proof again (part B: a window that cannot be shown then ends the run
+//!    with [`PlaybookError::WindowNotVisible`], because the operator cannot
+//!    complete a step-up in a window they cannot see); and a window the
+//!    operator closed ends the run like a cancellation
+//!    ([`PlaybookError::WindowClosed`], the applied changes reported);
+//! 6. it applies the scope gate of the provider's
+//!    [`ForwardingModel`](super::scope::ForwardingModel), and a run that
+//!    stops because sender-scoped forwarding is impossible (or the delivery
+//!    probe failed) lists the [`Fallback`]s, running none of them.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -27,12 +39,13 @@ use std::time::{Duration, Instant};
 use crate::login_mail_channel::LoginMailChannel;
 
 use super::PlaybookError;
-use super::browser::{PageSnapshot, SetupBrowser};
+use super::browser::{BrowserError, ElementInfo, PageSnapshot, SetupBrowser};
 use super::html::Locator;
 use super::provider::MailProvider;
 use super::scope::{ForwardingState, ScopeReport, ScopeViolation, verify_scope};
 use super::session::{ConfirmationFollower, ForwardingSetupSession};
 use super::step_up::{OperatorPrompter, SetupCancel, StepUpKind, StepUpPrompt, detect_step_up};
+use super::target::WindowMode;
 use super::target::{PlaybookTarget, enforce_window_policy};
 
 /// The kind of a playbook step.
@@ -111,6 +124,9 @@ pub enum AppliedChange {
     GlobalForwardingDisabled,
     /// The sender-scoped filter was created.
     SenderFilterCreated,
+    /// Part B: the sender-scoped redirect rule was created (Outlook; part C:
+    /// a Fastmail "Send a copy to" rule).
+    RedirectRuleCreated,
 }
 
 impl AppliedChange {
@@ -121,6 +137,7 @@ impl AppliedChange {
             Self::ForwardingAddressConfirmed => "forwarding-address-confirmed",
             Self::GlobalForwardingDisabled => "global-forwarding-disabled",
             Self::SenderFilterCreated => "sender-filter-created",
+            Self::RedirectRuleCreated => "redirect-rule-created",
         }
     }
 
@@ -135,9 +152,92 @@ impl AppliedChange {
                 "nothing to undo: global forwarding in {provider} pointed at the Agent Harbor \
                  address and is now off"
             ),
+            // Part C: Proton's filter is a forwarding rule, whose Delete also
+            // removes the registered destination.
+            Self::SenderFilterCreated if provider == MailProvider::ProtonMail => format!(
+                "delete the forwarding rule to the Agent Harbor login address in {provider} \
+                 (Settings → All settings → Forward and auto-reply → Forward emails; the rule's \
+                 actions → Delete)"
+            ),
             Self::SenderFilterCreated => format!(
                 "delete the filter that forwards to the Agent Harbor login address in {provider}"
             ),
+            // Part C: Fastmail's "Send a copy to" rules are redirects too.
+            Self::RedirectRuleCreated if provider == MailProvider::Fastmail => format!(
+                "delete each rule \"Agent Harbor login mail\" in {provider} (Settings → Filters & \
+                 Rules)"
+            ),
+            Self::RedirectRuleCreated => format!(
+                "delete the rule \"Agent Harbor login mail\" in {provider} (Settings → Mail → \
+                 Rules)"
+            ),
+        }
+    }
+}
+
+/// A way to receive login mail when sender-scoped forwarding is impossible
+/// (`specs/Email-Login-Link-Forwarding.md` § 4, "Fallbacks when
+/// sender-scoped forwarding is impossible"). A run only lists them; each has
+/// a cost the operator chooses. Mailbox-wide forwarding is never one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fallback {
+    /// Forward the single login mail by hand and relay it.
+    ManualRelay,
+    /// Move the LLM account's login address to a provider that can scope.
+    ChangeLoginAddress,
+    /// Opt-in IMAP read of the whole mailbox (not least privilege).
+    ImapRead,
+}
+
+impl Fallback {
+    /// Every fallback, in the spec's order.
+    pub const ALL: [Fallback; 3] = [Self::ManualRelay, Self::ChangeLoginAddress, Self::ImapRead];
+
+    /// The stable identifier used in reports.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ManualRelay => "manual-relay",
+            Self::ChangeLoginAddress => "change-login-address",
+            Self::ImapRead => "imap-read",
+        }
+    }
+
+    /// What the operator does for it: the command or the setting.
+    pub fn how(self) -> &'static str {
+        match self {
+            Self::ManualRelay => {
+                "manual relay (least privilege, not unattended): at login time forward the one \
+                 login mail to the login address by hand, then run `ah credentials \
+                 email-forwarding receive <ACCOUNT> --profile claude --reveal`, or enter the \
+                 code at the login prompt"
+            }
+            Self::ChangeLoginAddress => {
+                "change the login address of the LLM account to an address on a provider that can \
+                 forward by sender (for example Gmail or Fastmail, or a domain with Cloudflare \
+                 Email Routing rules)"
+            }
+            Self::ImapRead => {
+                "opt-in IMAP read with an app password (explicit and not least privilege: it \
+                 grants Agent Harbor read access to the whole mailbox)"
+            }
+        }
+    }
+
+    /// The fallbacks a failure offers: all of them when sender-scoped
+    /// forwarding is unavailable or the delivery probe failed, none
+    /// otherwise.
+    pub fn for_error(error: &PlaybookError) -> Vec<Fallback> {
+        let offered = match error {
+            PlaybookError::SenderScopedForwardingUnavailable { .. } => true,
+            PlaybookError::ScopeViolations(violations) => {
+                violations.iter().any(|v| matches!(v, ScopeViolation::DeliveryProbeFailed(_)))
+            }
+            _ => false,
+        };
+        if offered {
+            Self::ALL.to_vec()
+        } else {
+            Vec::new()
         }
     }
 }
@@ -175,6 +275,9 @@ pub struct SetupReport {
     pub applied: Vec<AppliedChange>,
     /// What the gate established.
     pub scope: ScopeReport,
+    /// What the operator should know about the result (part B: Microsoft
+    /// 365 tenant policy, a rule left unchanged, …). Never secret.
+    pub notes: Vec<String>,
 }
 
 /// A failed or cancelled run, with exactly what it left behind.
@@ -192,6 +295,10 @@ pub struct SetupFailure {
     /// Whether the run's pending confirmation login was still open and was
     /// closed now. `false` when there was none or it was already consumed.
     pub confirmation_login_closed: bool,
+    /// The fallbacks the failure offers ([`Fallback::for_error`]).
+    pub fallbacks: Vec<Fallback>,
+    /// What the operator should know (as [`SetupReport::notes`]).
+    pub notes: Vec<String>,
 }
 
 impl SetupFailure {
@@ -208,6 +315,15 @@ impl SetupFailure {
                     change.code(),
                     change.undo_hint(self.provider)
                 ));
+            }
+        }
+        for note in &self.notes {
+            out.push_str(&format!("\nNote: {note}"));
+        }
+        if !self.fallbacks.is_empty() {
+            out.push_str("\nWhat you can do instead (none of these was done):");
+            for fallback in &self.fallbacks {
+                out.push_str(&format!("\n  - {}: {}", fallback.code(), fallback.how()));
             }
         }
         out
@@ -353,6 +469,13 @@ impl RunContext<'_> {
         Ok(page)
     }
 
+    /// Press Enter in a text input, then check for a step-up.
+    pub async fn press_enter(&self, locator: &Locator) -> Result<PageSnapshot, PlaybookError> {
+        let page = self.browser()?.press_enter(locator).await?;
+        self.check_step_up(&page)?;
+        Ok(page)
+    }
+
     /// Type into an input.
     pub async fn fill(&self, locator: &Locator, value: &str) -> Result<(), PlaybookError> {
         Ok(self.browser()?.fill(locator, value).await?)
@@ -361,6 +484,28 @@ impl RunContext<'_> {
     /// Check a radio button or checkbox.
     pub async fn check(&self, locator: &Locator) -> Result<(), PlaybookError> {
         Ok(self.browser()?.check(locator).await?)
+    }
+
+    /// Whether `locator` appears on the active page within `timeout`. When
+    /// it does not, the page is checked for a step-up challenge first
+    /// (`Err(StepUpDetected)`), so a playbook waiting for a settings element
+    /// pauses for the operator instead of failing on a challenge page.
+    pub async fn wait_for(
+        &self,
+        locator: &Locator,
+        timeout: Duration,
+    ) -> Result<bool, PlaybookError> {
+        let browser = self.browser()?;
+        if browser.wait_for(locator, timeout).await? {
+            return Ok(true);
+        }
+        self.check_step_up(&browser.snapshot().await?)?;
+        Ok(false)
+    }
+
+    /// What the elements `locator` matches on the active page report.
+    pub async fn query(&self, locator: &Locator) -> Result<Vec<ElementInfo>, PlaybookError> {
+        Ok(self.browser()?.query(locator).await?)
     }
 
     /// Select an option.
@@ -395,6 +540,19 @@ pub trait Playbook: Send + Sync {
         cx: &RunContext<'_>,
     ) -> Result<Vec<AppliedChange>, PlaybookError>;
 
+    /// What the operator should know about the state the run leaves (part
+    /// B: provider policies, rules left unchanged). Never secret; the default
+    /// has nothing to say.
+    fn notes(&self, _state: &ForwardingState, _cx: &RunContext<'_>) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// A hint added to a failed delivery probe's reason (part B: the
+    /// Microsoft 365 tenant policy that blocks external forwarding).
+    fn delivery_failure_hint(&self) -> Option<String> {
+        None
+    }
+
     /// Enter a confirmation code, for a provider that confirms by code in its
     /// settings UI. The default refuses.
     async fn enter_confirmation_code(
@@ -424,6 +582,8 @@ struct RunState<'r> {
     transcript: Vec<StepRecord>,
     applied: Vec<AppliedChange>,
     session: Option<ForwardingSetupSession<'r>>,
+    /// The playbook's notes on the state it read last.
+    notes: Vec<String>,
 }
 
 impl<'r> PlaybookRunner<'r> {
@@ -479,6 +639,7 @@ impl<'r> PlaybookRunner<'r> {
             transcript: Vec::new(),
             applied: Vec::new(),
             session: None,
+            notes: Vec::new(),
         };
         let result = self.run_inner(playbook, request, &mut run).await;
         // A run never leaves its confirmation login open.
@@ -492,13 +653,16 @@ impl<'r> PlaybookRunner<'r> {
                 transcript: run.transcript,
                 applied: run.applied,
                 scope,
+                notes: run.notes,
             }),
             Err(error) => Err(Box::new(SetupFailure {
                 provider,
+                fallbacks: Fallback::for_error(&error),
                 error,
                 transcript: run.transcript,
                 applied: run.applied,
                 confirmation_login_closed: closed,
+                notes: run.notes,
             })),
         }
     }
@@ -525,9 +689,17 @@ impl<'r> PlaybookRunner<'r> {
             ));
         }
         // The visible-window rule is checked before anything touches the
-        // provider, for any browser the runner was given.
+        // provider, for any browser the runner was given. A production run
+        // also needs the browser to prove its window is visible: a visible
+        // mode that is only claimed is not enough.
         if let Some(browser) = self.browser {
-            enforce_window_policy(browser.window_mode(), &request.target)?;
+            let mode = browser.window_mode();
+            let evidence = if !request.target.is_hermetic() && mode.is_visible() {
+                Some(browser.verify_visible().await?)
+            } else {
+                None
+            };
+            enforce_window_policy(mode, evidence.as_ref(), &request.target)?;
         } else if playbook.uses_browser() {
             return Err(PlaybookError::BrowserRequired);
         }
@@ -572,10 +744,19 @@ impl<'r> PlaybookRunner<'r> {
                 }
                 StepKind::Verify => {
                     state = self.observe(playbook, &cx, run).await?;
-                    let mut report = verify_scope(&state, cx.inbound(), cx.sender_domains())
-                        .map_err(PlaybookError::ScopeViolations)?;
+                    let mut report = verify_scope(
+                        &state,
+                        cx.inbound(),
+                        cx.sender_domains(),
+                        provider.forwarding_model(),
+                    )
+                    .map_err(PlaybookError::ScopeViolations)?;
                     if let Some(probe) = self.probe {
                         probe.probe().await.map_err(|why| {
+                            let why = match playbook.delivery_failure_hint() {
+                                Some(hint) => format!("{why}. {hint}"),
+                                None => why,
+                            };
                             PlaybookError::ScopeViolations(vec![
                                 ScopeViolation::DeliveryProbeFailed(why),
                             ])
@@ -655,6 +836,10 @@ impl<'r> PlaybookRunner<'r> {
         let mut interruptions = 0;
         loop {
             match playbook.observe(cx).await {
+                Ok(state) => {
+                    run.notes = playbook.notes(&state, cx);
+                    return Ok(state);
+                }
                 Err(PlaybookError::StepUpDetected(kind)) => {
                     interruptions += 1;
                     if interruptions > self.config.max_step_ups_per_step {
@@ -681,6 +866,27 @@ impl<'r> PlaybookRunner<'r> {
     ) -> Result<(), PlaybookError> {
         let browser = cx.browser()?;
         let prompt = StepUpPrompt::new(cx.provider, kind, step);
+        // The window may be behind other windows: show it before asking.
+        // Only a closed window stops the run here; failing to raise it is
+        // not a reason to give up on the operator.
+        if let Err(BrowserError::WindowClosed) = browser.bring_to_front().await {
+            return Err(PlaybookError::WindowClosed);
+        }
+        // The operator must see the window to complete the step-up: prove it
+        // again (the backend repairs once), as before the first step.
+        let mode = browser.window_mode();
+        if mode != WindowMode::Hidden {
+            let evidence = match browser.verify_visible().await {
+                Ok(evidence) => evidence,
+                Err(BrowserError::WindowClosed) => return Err(PlaybookError::WindowClosed),
+                Err(error) => {
+                    return Err(PlaybookError::WindowNotVisible(format!(
+                        "the window's visibility could not be read: {error}"
+                    )));
+                }
+            };
+            enforce_window_policy(mode, Some(&evidence), cx.target())?;
+        }
         self.prompter.step_up_required(&prompt).await;
         let deadline = Instant::now() + self.config.step_up_timeout;
         loop {

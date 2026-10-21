@@ -57,6 +57,17 @@ pub struct PtyRecorderConfig {
     /// requests): a shared `set_current_dir` would race across spawns and cause
     /// spurious "failed to spawn child under PTY" errors.
     pub cwd: Option<std::path::PathBuf>,
+    /// Whether this recording is **non-interactive** — the launcher's
+    /// `--non-interactive` (the agent takes one turn and exits).
+    ///
+    /// When it is, the child is launched with the prompt-suppressing
+    /// environment defaults and auto-flags of
+    /// [`crate::non_interactive`]: every command the recording runs inherits
+    /// them, which is where the prompts that hang an agent actually appear.
+    /// A CI environment says the same thing on its own
+    /// ([`crate::non_interactive::recorded_session_is_non_interactive`]), so
+    /// `false` here does not by itself mean "interactive".
+    pub non_interactive: bool,
 }
 
 pub const RECORDED_CHILD_DEFAULT_RUST_LOG: &str = "error";
@@ -146,6 +157,7 @@ impl Default for PtyRecorderConfig {
             capture_input: false,
             env_vars: Vec::new(),
             cwd: None,
+            non_interactive: false,
         }
     }
 }
@@ -347,9 +359,30 @@ impl PtyRecorder {
     /// asserted without opening a PTY or starting a real agent — the divergence
     /// this guards against produces a child that runs perfectly, in the wrong
     /// directory, so there is nothing else to observe.
-    fn build_pty_command(cmd: &str, args: &[String], config: &PtyRecorderConfig) -> CommandBuilder {
+    ///
+    /// `pub(crate)` so the non-interactive defaults
+    /// ([`crate::non_interactive`]) can be asserted against the real launch
+    /// this builds, rather than against a copy of the rule.
+    pub(crate) fn build_pty_command(
+        cmd: &str,
+        args: &[String],
+        config: &PtyRecorderConfig,
+    ) -> CommandBuilder {
+        // The non-interactive defaults of `specs/Agent-Anti-Halting.md`
+        // § "Proactive Non-Interactive Defaults", applied to this launch:
+        // the environment every command the recording runs inherits, and the
+        // recorded command's own prompt-suppressing flags. A no-op for an
+        // interactive session, and never over a value the caller set.
+        let mut args = args.to_vec();
+        let mut env_vars = config.env_vars.clone();
+        crate::non_interactive::apply_non_interactive_launch(
+            config.non_interactive,
+            cmd,
+            &mut args,
+            &mut env_vars,
+        );
         let mut cmd_builder = CommandBuilder::new(cmd);
-        cmd_builder.args(args);
+        cmd_builder.args(&args);
 
         // Prefer an explicit per-spawn cwd (concurrency-safe); fall back to the
         // launching process's cwd only when the caller did not request one.
@@ -368,7 +401,7 @@ impl PtyRecorder {
         // requested them; otherwise a nested recorder/test harness can inherit
         // an unrelated LD_PRELOAD/DYLD shim and fail before the PTY child starts.
         for key in ambient_command_trace_env_keys() {
-            if !has_env_var(&config.env_vars, key) {
+            if !has_env_var(&env_vars, key) {
                 cmd_builder.env_remove(key);
             }
         }
@@ -391,7 +424,7 @@ impl PtyRecorder {
         // no-op semantically on Unix (the values match `vars_os`) and fixes
         // the lost-`PATH` bug on Windows.
         for (key, value) in std::env::vars_os() {
-            if should_inherit_ambient_env_var(&key, &config.env_vars) {
+            if should_inherit_ambient_env_var(&key, &env_vars) {
                 cmd_builder.env(key, value);
             }
         }
@@ -414,7 +447,7 @@ impl PtyRecorder {
         }
 
         // Set environment variables
-        for (key, value) in &config.env_vars {
+        for (key, value) in &env_vars {
             cmd_builder.env(key, value);
         }
 

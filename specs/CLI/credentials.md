@@ -356,6 +356,13 @@ DESCRIPTION
 
 ```text
 ah credentials email-forwarding setup <ACCOUNT> --mode manual [--slug <SLUG>] [--server <NAME|URL>]
+ah credentials email-forwarding setup <ACCOUNT> --mode playbook --provider <PROVIDER>
+    [--via <browser|api>] [--sender-profile <NAME>]... [--browser-profile <NAME>]
+    [--gmail-access-token-file <FILE>] [--service-account-key <FILE> --workspace-user <EMAIL>]
+    [--microsoft-account <personal|work>]
+    [--graph-access-token-file <FILE> | --graph-device-code --graph-client-id <ID>]
+    [--proton-accept-e2ee-off]
+    [--step-up-timeout-seconds <N>] [--slug <SLUG>] [--server <NAME|URL>] [--json]
 ah credentials email-forwarding status [<ACCOUNT>] [--server <NAME|URL>]
 ah credentials email-forwarding rotate <ACCOUNT> [--server <NAME|URL>]
 ah credentials email-forwarding revoke <ACCOUNT> [--server <NAME|URL>]
@@ -377,12 +384,87 @@ DESCRIPTION
            shipped playbook (options and status in Email-Login-Link-Forwarding.md § 4, "Tier-1
            Playbook Contract"). `--mode auto` and `--mode agent-interactive` exit non-zero with
            "not implemented yet (CM5)".
+           --via api      The provider's settings API (Gmail API; Workspace delegation;
+                          Microsoft Graph). Yahoo, Fastmail and Proton Mail have none.
+           --via browser  The default. The settings UI in a visible browser window: a headed
+                          Chromium-family browser (Google Chrome preferred) on the operator's
+                          display, which the operator watches and in which they complete
+                          sign-in and step-up prompts. There is no option that hides it. The
+                          window opens, and must prove it is visible, before the mailbox is
+                          created. On success it closes; on a failure at a terminal it stays open
+                          until the operator closes it or presses Enter. Without a display the
+                          operator can see (only Agent Harbor's nested compositor, or none),
+                          setup refuses before anything is created (M23 part A2;
+                          Email-Login-Link-Forwarding.md § 4, "Visible-window browser backend").
+           --browser-profile <NAME>
+                          `--via browser` only. Drive the web-mail in the existing Agent Browser
+                          Profile <NAME> (its managed Chromium directory) and keep the session
+                          there; `setup` warns that `ah credentials push` seals that session into
+                          the vault and syncs it to the operator's other devices. Without it the
+                          window uses a throw-away profile, deleted when the window closes; the
+                          operator signs in to the web-mail in the window. Never creates a
+                          profile, never imports or exports cookies, and refuses a profile that
+                          `ah browser` holds.
+           --json         One JSON document: the address fields plus a `playbook` object (the
+                          report, or `playbook-failed` with the applied changes, the fallbacks
+                          offered and the reason). Prompts and progress go to stderr.
+           Part B (M23, implemented 2026-10-20; Email-Login-Link-Forwarding.md § 4, "Outlook /
+           Microsoft 365 playbook" and "Yahoo Mail playbook"):
+           --provider outlook
+                          Requires --microsoft-account personal|work. --via browser drives
+                          Outlook on the web Settings → Mail → Rules; --via api uses Microsoft
+                          Graph and needs either --graph-access-token-file <FILE> (a token with
+                          MailboxSettings.ReadWrite, never echoed) or --graph-device-code with
+                          --graph-client-id <ID> (device authorization grant; prints Microsoft's
+                          verification URL and user code on stderr; no refresh token is
+                          requested or stored). Agent Harbor ships no Entra app: --graph-device-code
+                          without --graph-client-id is refused. The rule redirects mail whose
+                          sender address includes @<profile domain> to the login address.
+                          --microsoft-account is refused with any other provider, the Graph
+                          options with any other provider, and the Gmail options with Outlook.
+           --provider yahoo
+                          --via browser only. Configures a per-sender forward only when Yahoo's
+                          filter editor offers one that does not need mailbox-wide forwarding;
+                          otherwise exits non-zero with sender-scoped-forwarding-unavailable,
+                          changes nothing at Yahoo and lists the fallbacks. Until the live
+                          verification confirms Yahoo's controls, a production run always ends
+                          so (the per-sender path runs against the hermetic mock only).
+                          --via api is refused.
+           Part B also makes --via browser refuse a window it cannot move onto a connected
+           screen, and a browser that a wrapper made headless (window-not-visible), and
+           makes `yahoo-forwarding-confirmation` a forwarding-confirmation profile that
+           --sender-profile refuses, as it refuses `google-forwarding-confirmation`.
+           Part C (M23, implemented 2026-10-20 against hermetic mocks; Email-Login-Link-Forwarding.md
+           § 4, "Fastmail playbook" and "Proton Mail playbook"):
+           --provider fastmail
+                          --via browser only (Fastmail's API tokens reach no rules or Sieve
+                          scripts). Drives Settings → Filters & Rules and creates, per profile
+                          domain, a rule "From contains @<domain>" → "Send a copy to" the login
+                          address. Fastmail documents no confirmation of the destination, so no
+                          confirmation mail is awaited. The report notes that the forwarding
+                          targets of the account's own addresses (Settings → My email addresses)
+                          were not read (`scope.globalForwardingChecked` false).
+           --provider proton
+                          --via browser only (Proton publishes no settings API), and requires
+                          --proton-accept-e2ee-off: Proton turns off end-to-end encryption for
+                          mail to and from the forwarded address while a rule forwards it outside
+                          Proton. Without the flag, setup refuses before anything is created; the
+                          flag is refused with any other provider. With it, the consequence is
+                          printed on stderr before the window opens. Drives Settings → Forward and
+                          auto-reply → Forward emails: one forwarding rule to the login address
+                          whose conditions are "the sender contains @<domain>" (match any), then
+                          "Send confirmation email"; the invitation Proton mails to the login
+                          address is taken and accepted through the login mailbox
+                          (`proton-forwarding-confirmation`, refused by --sender-profile). A free
+                          plan (no forwarding) ends with sender-scoped-forwarding-unavailable
+                          (reason forwarding-needs-paid-plan) and the fallbacks, nothing changed.
   status   Metadata only (slug, registered and rotated times, the open pending login).
   rotate   Registers a fresh address, unregisters the old one and closes any open pending login;
            prints the new address once.
   revoke   Unregisters the address, closes the pending login and deletes the mailbox.
   receive  Opens a pending login with a sender profile (`claude`, `openai`, `cursor`,
-           `google-forwarding-confirmation`, or one the server defines), prints its nonce and
+           `google-forwarding-confirmation`, `yahoo-forwarding-confirmation`,
+           `proton-forwarding-confirmation`, or one the server defines), prints its nonce and
            expiry, polls every 2 seconds and closes the login on timeout (default: its window) or
            Ctrl-C. On success prints `consumed` with the sender domain and nonce; the link or code
            only with `--reveal`, and only to stdout. This is the operator path and the manual
@@ -445,8 +527,11 @@ DESCRIPTION
   ([Email-Login-Link-Forwarding.md § Automated Forwarding Setup Across Email Providers](../Email-Login-Link-Forwarding.md#automated-forwarding-setup-across-email-providers)).
   ✓ The first slice (Inbound Email M3B) — `setup --mode manual`, `status`, `rotate`, `revoke`
   and `receive`, plus revocation by `ah credentials remove` — is implemented; see
-  [ah credentials email-forwarding](#ah-credentials-email-forwarding). The automated modes,
-  `--all-claude` and `--browser-profile` remain planned
+  [ah credentials email-forwarding](#ah-credentials-email-forwarding). `--mode playbook` with
+  `--via api` (M23 part A) and `--via browser` with `--browser-profile` (M23 part A2) for Gmail
+  and Google Workspace are implemented, tested against hermetic mocks; the M23 live verification
+  against a real account is pending. `--mode auto`, `--mode agent-interactive` and
+  `--all-claude` remain planned
   ([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`

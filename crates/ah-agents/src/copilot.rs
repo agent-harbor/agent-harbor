@@ -859,6 +859,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_publishes_the_real_cross_platform_copilot_home()
     -> anyhow::Result<()> {
         let log_dir =
@@ -921,6 +922,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_after_agent_launch_config_preserves_both_copilot_credential_roles() {
         let agent = CopilotAgent::new();
         let home = tempfile::TempDir::new().unwrap();
@@ -1678,6 +1680,7 @@ mod tests {
 
     /// Verifies MCP config JSON generated with default tools wildcard.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
         use crate::traits::AgentLaunchConfig;
@@ -1815,6 +1818,7 @@ mod tests {
 
     /// Verifies custom tools field preserved in MCP config.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_custom_tools_field() {
         use crate::mcp_config::McpServerConfig;
         use crate::traits::AgentLaunchConfig;
@@ -1891,6 +1895,7 @@ mod tests {
 
     /// Verifies no MCP config file created when no servers configured.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_without_mcp_servers() {
         use crate::traits::AgentLaunchConfig;
 

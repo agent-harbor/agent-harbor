@@ -12,6 +12,7 @@ pub mod refresh;
 pub mod refresh_adapter;
 pub mod remote_refresh;
 pub mod service_credentials;
+pub mod setup_browser;
 pub mod share;
 pub mod sync;
 pub mod usage_refresh;

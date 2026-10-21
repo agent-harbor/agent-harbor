@@ -1330,12 +1330,29 @@ fn find_native_command_trace_shim_for_proxy(proxy_bin: &str) -> Option<PathBuf> 
     None
 }
 
+/// Locate the `llm-api-proxy` executable for a transparent-capture wrapper.
+///
+/// An explicit `AH_LLM_API_PROXY_BIN` (or `LLM_API_PROXY`) is authoritative:
+/// a path must name an existing file and a bare name must resolve on `PATH`.
+/// When it does not, capture is unavailable (`None`) rather than handing the
+/// launch a program that cannot start: capture fails open for a trusted
+/// session, and the recording then reports the degraded capability
+/// (`specs/LLM-Request-Capture.md` §"Current Implementation Status"). The
+/// configured value is never silently replaced by a different binary.
 pub(crate) fn find_llm_api_proxy_bin() -> Option<String> {
-    if let Ok(path) =
+    if let Ok(configured) =
         std::env::var("AH_LLM_API_PROXY_BIN").or_else(|_| std::env::var("LLM_API_PROXY"))
     {
-        if !path.trim().is_empty() {
-            return Some(path);
+        let configured = configured.trim();
+        if !configured.is_empty() {
+            let resolved = resolve_configured_executable(configured);
+            if resolved.is_none() {
+                tracing::warn!(
+                    configured,
+                    "the configured llm-api-proxy executable does not exist; request capture is unavailable"
+                );
+            }
+            return resolved;
         }
     }
     if let Ok(current_exe) = std::env::current_exe() {
@@ -1350,20 +1367,63 @@ pub(crate) fn find_llm_api_proxy_bin() -> Option<String> {
             }
         }
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(if cfg!(windows) {
-            "llm-api-proxy.exe"
-        } else {
-            "llm-api-proxy"
-        });
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().to_string());
-        }
-    }
-    None
+    find_file_on_path(if cfg!(windows) {
+        "llm-api-proxy.exe"
+    } else {
+        "llm-api-proxy"
+    })
+    .map(|path| path.to_string_lossy().to_string())
 }
 
+/// The first `PATH` directory entry named `file_name` that is a file.
+fn find_file_on_path(file_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(file_name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Resolve an operator-configured executable: a value with a directory part
+/// must be an existing file, and a bare name is looked up on `PATH` (with
+/// `.exe` appended on Windows when the name has no extension).
+fn resolve_configured_executable(configured: &str) -> Option<String> {
+    let path = std::path::Path::new(configured);
+    if path.components().count() > 1 || path.is_absolute() {
+        return path.is_file().then(|| configured.to_string());
+    }
+    let file_name = if cfg!(windows) && path.extension().is_none() {
+        format!("{configured}.exe")
+    } else {
+        configured.to_string()
+    };
+    find_file_on_path(&file_name).map(|path| path.to_string_lossy().to_string())
+}
+
+/// How a transparent-capture wrapper treats a Codex child's authentication.
+///
+/// Capture must not change which credential the agent uses
+/// (`specs/LLM-Request-Capture.md` §"Codex keeps its own authentication").
+/// Every other agent ignores this value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexCaptureAuth {
+    /// The launch has a credential of its own (an API key, or an `auth.json`
+    /// with a ChatGPT login or a key). The wrapper only routes Codex through
+    /// the MITM's explicit HTTP proxy interface and trusts its CA. It sets no
+    /// key and no base URL, because a base URL would also move a ChatGPT login
+    /// off `chatgpt.com`.
+    Native,
+    /// There is no credential to keep, or a test chose a scenario key with
+    /// `AH_REQUEST_CAPTURE_CODEX_API_KEY`. The wrapper pins Codex to the
+    /// OpenAI API origin with that non-secret key, so a broken redirect is
+    /// rejected by the real provider instead of reaching it with a user token.
+    Placeholder,
+}
+
+/// [`wrap_command_with_transparent_request_capture_backend`] with no backend
+/// override and [`CodexCaptureAuth::Placeholder`], the shape most wrapper
+/// tests check. Production calls the full form, which `ah agent start` needs
+/// for the Codex authentication choice.
+#[cfg(test)]
 pub(crate) fn wrap_command_with_transparent_request_capture(
     agent: AgentSoftware,
     command: String,
@@ -1378,6 +1438,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         session_id,
         agent_version,
         None,
+        CodexCaptureAuth::Placeholder,
     )
 }
 
@@ -1388,6 +1449,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     session_id: &str,
     agent_version: Option<&str>,
     backend_override: Option<&str>,
+    codex_auth: CodexCaptureAuth,
 ) -> Option<(String, Vec<String>, String)> {
     let backend_override = backend_override.map(str::trim).filter(|backend| !backend.is_empty());
     if backend_override.is_none() && !transparent_request_capture_requested() {
@@ -1662,22 +1724,29 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         // proxy because LD_PRELOAD cannot interpose a static executable.
         append_raw_mitm_proxy_child_env(&mut wrapper_args);
 
-        // Use the OpenAI-compatible provider origin so transparent capture has
-        // a deterministic route and can intercept either HTTPS or WebSocket
-        // Responses traffic. The key is intentionally non-secret: if redirect
-        // setup is broken, the real provider rejects the request instead of
-        // leaking a user's account token. Tests may override it with a
-        // mock-scenario key such as `test-key-main_agent`.
-        let codex_api_key = request_capture_codex_api_key();
-        for assignment in [
-            "OPENAI_BASE_URL=https://api.openai.com/v1",
-            "OPENAI_API_BASE=https://api.openai.com/v1",
-            "CODEX_API_BASE=https://api.openai.com/v1",
-            &format!("OPENAI_API_KEY={codex_api_key}"),
-            &format!("CODEX_API_KEY={codex_api_key}"),
-        ] {
-            wrapper_args.push("--child-env-template".to_string());
-            wrapper_args.push(assignment.to_string());
+        // With a credential of its own, Codex keeps it and its own provider
+        // origin: `api.openai.com` for a key, `chatgpt.com/backend-api/codex`
+        // for a ChatGPT login. Both hosts are capture routes, and the proxy
+        // environment above already sends either one through the MITM.
+        if codex_auth == CodexCaptureAuth::Placeholder {
+            // Use the OpenAI-compatible provider origin so transparent capture
+            // has a deterministic route and can intercept either HTTPS or
+            // WebSocket Responses traffic. The key is intentionally
+            // non-secret: if redirect setup is broken, the real provider
+            // rejects the request instead of leaking a user's account token.
+            // Tests may override it with a mock-scenario key such as
+            // `test-key-main_agent`.
+            let codex_api_key = request_capture_codex_api_key();
+            for assignment in [
+                "OPENAI_BASE_URL=https://api.openai.com/v1",
+                "OPENAI_API_BASE=https://api.openai.com/v1",
+                "CODEX_API_BASE=https://api.openai.com/v1",
+                &format!("OPENAI_API_KEY={codex_api_key}"),
+                &format!("CODEX_API_KEY={codex_api_key}"),
+            ] {
+                wrapper_args.push("--child-env-template".to_string());
+                wrapper_args.push(assignment.to_string());
+            }
         }
     }
     if let Some(upstream_ca_cert) = std::env::var_os("AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT")
@@ -1812,12 +1881,21 @@ fn acp_wrapped_command_is_grok(args: &[String]) -> bool {
     acp_wrapped_command_has_basename(args, &["grok", "grok.exe"])
 }
 
-fn request_capture_codex_api_key() -> String {
+/// The scenario key a hermetic test chose for a captured Codex launch with
+/// `AH_REQUEST_CAPTURE_CODEX_API_KEY`, if any. Choosing one selects
+/// [`CodexCaptureAuth::Placeholder`] even when a native credential exists.
+pub(crate) fn request_capture_codex_scenario_api_key() -> Option<String> {
     std::env::var("AH_REQUEST_CAPTURE_CODEX_API_KEY")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "ah-mock-api-key".to_string())
+}
+
+/// The key a [`CodexCaptureAuth::Placeholder`] launch gives Codex: the test's
+/// scenario key, else the non-secret Codex placeholder.
+pub(crate) fn request_capture_codex_api_key() -> String {
+    request_capture_codex_scenario_api_key()
+        .unwrap_or_else(|| ah_agents::llm_credentials::CODEX_PLACEHOLDER_API_KEY.to_string())
 }
 
 fn append_loopback_mitm_route(routes: &mut Vec<String>, source_host: &str, loopback_host: &str) {
@@ -2326,6 +2404,32 @@ impl AgentLaunch {
             env_vars.push(format!("{key}={value}"));
         }
 
+        // Remote LLM proxy (milestone M5, decision Q15): the capture session
+        // is opened before the recorder starts, so the recording's session
+        // metadata names it, and the inner launch joins it.
+        let llm_proxy = crate::agent::remote_llm_proxy::prepare_recorded_launch(
+            self.common.cwd.as_deref(),
+            self.common.llm_api_proxy_url.as_deref(),
+            agent,
+            matches!(
+                crate::agent::start::ExecutionTarget::resolve(
+                    !self.common.no_sandbox,
+                    &self.common.sandbox_type
+                ),
+                crate::agent::start::ExecutionTarget::Devcontainer
+                    | crate::agent::start::ExecutionTarget::Vm
+            ),
+            &session_id,
+            self.common.account.as_deref(),
+        )
+        .await?;
+        if let Some(value) = &llm_proxy {
+            env_vars.push(format!(
+                "{}={value}",
+                crate::agent::remote_llm_proxy::RECORD_LLM_PROXY_ENV
+            ));
+        }
+
         let mut record_args = ah_tui::record::RecordArgs {
             before_teardown: crate::session_report::launch_reports_dir().map(|context| {
                 ah_recorder::passthrough_recorder::SessionExitObserver {
@@ -2346,6 +2450,14 @@ impl AgentLaunch {
             process_timeouts_mode: None,
             rows: None,
             headless,
+            // M12: `--non-interactive` means the agent takes one turn and
+            // exits with nobody at its terminal, which is exactly when the
+            // proactive non-interactive defaults apply
+            // (`specs/Agent-Anti-Halting.md` § "Proactive Non-Interactive
+            // Defaults"). `headless` is a different question — whether the
+            // live viewer draws — and a headless launch a person is watching
+            // in a tmux pane is still interactive.
+            non_interactive: self.common.non_interactive,
             overlay_key: 2,
             gutter: ah_tui::record::CliGutterPosition::Left,
             line_numbers: false,
@@ -2379,6 +2491,7 @@ impl AgentLaunch {
                 .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
                 .unwrap_or(false),
             remote_starting_point,
+            llm_proxy,
             anti_halting: None,
         };
         // M10: the session's live Anti-Halting Monitor (the recorder's
@@ -4395,6 +4508,104 @@ mod tests {
                 .any(|pair| { pair[0] == "--native-hide-preload-skip-count" && pair[1] == "2" }),
             "Codex transparent capture must keep the native redirect shim through the Nix shell wrapper: {args:?}"
         );
+    }
+
+    /// HL3 (G3): a Codex launch with a credential of its own is routed through
+    /// the MITM's proxy interface and nothing else. A key or base-URL template
+    /// would replace the user's login (a base URL moves a ChatGPT login off
+    /// `chatgpt.com`), so none is emitted, while CA trust and routing stay.
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_keeps_native_codex_auth() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let _socket = EnvGuard::unset("AH_NOTIFICATION_SOCKET");
+        let _codex_capture_key = EnvGuard::set("AH_REQUEST_CAPTURE_CODEX_API_KEY", "unused");
+
+        let (_program, args, _used_socket) = wrap_command_with_transparent_request_capture_backend(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "session",
+            None,
+            None,
+            CodexCaptureAuth::Native,
+        )
+        .expect("wrapper should be configured");
+
+        let templates: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--child-env-template")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        for prefix in [
+            "OPENAI_API_KEY=",
+            "CODEX_API_KEY=",
+            "OPENAI_BASE_URL=",
+            "OPENAI_API_BASE=",
+            "CODEX_API_BASE=",
+        ] {
+            assert!(
+                !templates.iter().any(|template| template.starts_with(prefix)),
+                "native Codex auth must not be overridden with {prefix}…: {templates:?}"
+            );
+        }
+        assert!(
+            templates.contains(&"HTTPS_PROXY=http://{mitm_addr}"),
+            "{templates:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--inject-codex-ca"),
+            "{args:?}"
+        );
+        // Both of Codex's provider origins are capture routes: the API-key
+        // origin and the ChatGPT-login origin.
+        for host in ["api.openai.com", "chatgpt.com"] {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--route" && pair[1].starts_with(&format!("{host}="))),
+                "{host} must be a capture route: {args:?}"
+            );
+        }
+    }
+
+    /// An explicitly configured `llm-api-proxy` that does not exist makes
+    /// capture unavailable (so the launch fails open and records the degraded
+    /// capability) instead of naming a program that cannot start, and is never
+    /// silently replaced by another binary.
+    #[test]
+    #[serial_test::serial(env)]
+    fn configured_llm_api_proxy_must_exist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let present = dir.path().join("llm-api-proxy");
+        std::fs::write(&present, "").expect("write stand-in proxy");
+        let missing = dir.path().join("missing").join("llm-api-proxy");
+        let _legacy = EnvGuard::unset("LLM_API_PROXY");
+        let _path = EnvGuard::set("PATH", &dir.path().to_string_lossy());
+
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &missing.to_string_lossy());
+        assert_eq!(find_llm_api_proxy_bin(), None);
+
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &present.to_string_lossy());
+        assert_eq!(
+            find_llm_api_proxy_bin().as_deref(),
+            Some(present.to_string_lossy().as_ref())
+        );
+
+        // A bare name resolves on PATH, or not at all.
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", "llm-api-proxy");
+        assert_eq!(
+            find_llm_api_proxy_bin().map(PathBuf::from),
+            Some(present.clone())
+        );
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", "no-such-llm-api-proxy");
+        assert_eq!(find_llm_api_proxy_bin(), None);
     }
 
     #[test]

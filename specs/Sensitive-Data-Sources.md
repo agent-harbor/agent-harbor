@@ -141,6 +141,19 @@ ever holding the credential. Observed: a granted session queries a database
 through a local port, while the credential appears nowhere in the session's
 environment, files or traffic.
 
+### SDS-AREQ12: Whatever the UI displays is assumed to be extracted
+
+`[status:proposed]`
+
+Same-user malware is assumed to be able to capture the screen and run OCR on
+it, so anything an Agent Harbor UI displays can be extracted. The goal is not
+to prevent that, which is impossible on an ordinary desktop, but to make a
+**full extraction** slow, visible and incomplete: displaying content costs read
+budget like fetching it, secrets stay masked unless revealed one at a time, and
+every reveal is audited. Observed: an automated loop that pages through the
+history in the GUI exhausts the principal's read budget at the same point as
+the equivalent API loop, and gets masked secrets throughout.
+
 ## Current state
 
 What exists today, stated plainly so the planned work is measured against it:
@@ -451,8 +464,10 @@ principal. Methods, configured by `step-up-methods`:
 - **History passphrase:** the fallback on Linux, and required for `locked`
   sources.
 
-A grant raises the principal's read budget, lifts masking for its responses,
-and satisfies `human-access = "step-up"`.
+A grant raises the principal's read budget and satisfies
+`human-access = "step-up"`. Lifting masking is a separate, per-item grant with
+its own small budget ([Display is disclosure](#display-is-disclosure)), so one
+step-up does not unmask a whole conversation on screen.
 
 ### Read budgets
 
@@ -469,9 +484,46 @@ Before content leaves the daemon, secrets are replaced with typed placeholders
 (`[masked: api-key …1a2b]`). Masking reuses the detectors of
 [Outbound-Secret-Shielding.md](Outbound-Secret-Shielding.md) plus high-entropy
 token heuristics. Masking is applied server-side for every principal, so the
-WebUI, Electron, TUI and CLI all show the masked form. A step-up grant returns
-unmasked content for that principal only. Agent sessions always get masked
-content.
+WebUI, Electron, TUI and CLI all show the masked form. A per-item unmask grant
+returns that one value unmasked, for that principal only, for a short time
+([Display is disclosure](#display-is-disclosure)). Agent sessions always get
+masked content.
+
+### Display is disclosure
+
+The UIs are a read path like any other (SDS-AREQ12):
+
+- **Display is charged like a fetch.** Showing a conversation, a message, a
+  search result preview or a list row with content snippets is charged to the
+  principal's read budget exactly as the API fetch of the same content would
+  be. Over budget, the UI shows titles and metadata only, with the
+  step-up prompt.
+- **Unmasking is per item, short-lived and separately budgeted.** Step-up
+  reveals one masked value (one secret in one message), not a whole
+  conversation. The revealed value is shown for a short time (default 30
+  seconds) and then masked again, and it is not left on screen when the view
+  changes. Unmask grants have their own small budget (default 10 per hour),
+  separate from the read budget. Copying a revealed value to the clipboard is
+  audited, and the clipboard is cleared after a timeout where the OS allows it.
+- **Capture exclusion is cheap friction, not protection.** Windows that show
+  revealed secrets set `WDA_EXCLUDEFROMCAPTURE` on Windows
+  (`SetWindowDisplayAffinity`) and `setContentProtection(true)` in Electron on
+  macOS. On Windows this blanks the window in most capture APIs. On recent
+  macOS versions ScreenCaptureKit-based capture is not reliably blocked by it,
+  so it is weaker there. Neither stops a camera or a process that reads the
+  window's memory. They are applied because they cost nothing and defeat
+  casual screen scrapers.
+- **OS capture permissions differ.** macOS requires the Screen Recording
+  permission (TCC) for any process that captures other apps' windows, and the
+  user sees and grants it. Wayland compositors require a portal consent
+  dialog per capture session. Windows and X11 have no such gate: any process of
+  the user can capture the screen silently. Budgets, masking and audit are
+  therefore the controls that apply on every platform. The OS permission is an
+  extra obstacle where it exists, and `ah health` reports which applies.
+- **The screen activity archive does not launder content.** It excludes Agent
+  Harbor windows by default, or, when the user opts in, stores their entries at
+  the sensitivity of the source they show
+  ([Screen-Activity-Archive.md § SAA-AREQ9](Screen-Activity-Archive.md#saa-areq9-the-archive-cannot-launder-agent-harbor-content-past-its-controls)).
 
 ### Audit
 
@@ -524,3 +576,8 @@ Planned (see the milestones file for exact names):
 - After reading a source restricted to account A, a credential switch to account B is refused for that session.
 - A sandboxed agent cannot open `daemon.sqlite` or the key file, and with network allowed still cannot reach the daemon port without its token.
 - The third transcript fetch over a budget of two returns `step-up-required`. After a step-up it succeeds, unmasked.
+- Paging through history in the WebUI with a scripted browser exhausts the read
+  budget after the same amount of content as the equivalent API loop.
+- A per-item unmask reveals one value, re-masks it after the timeout, and is
+  refused beyond the unmask budget; each reveal and each clipboard copy appears
+  in the audit log.

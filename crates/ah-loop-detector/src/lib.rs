@@ -110,6 +110,216 @@ pub use similarity::{command_similarity, normalize_command, normalized_levenshte
 mod tests {
     use super::*;
 
+    /// A healthy edit-and-build cycle is not a loop.
+    ///
+    /// `edit → cargo build` three times over is three builds, and the agent
+    /// changed the code before every one of them. Counting them as a
+    /// `command_loop` was the shipped behaviour before Agent Notification
+    /// Channel M12's review; the line it publishes is `trust: substrate`
+    /// class 1, injected into the agent's own context, so a false positive
+    /// there is worse than silence.
+    #[test]
+    fn an_edit_between_repeats_is_not_a_command_loop() {
+        let mut detector = LoopDetector::new(LoopDetectorConfig::default());
+        for _ in 0..3 {
+            detector.record_action(AgentAction::file_write("/work/src/lib.rs"));
+            detector.record_action(AgentAction::command("cargo build"));
+        }
+        assert_eq!(
+            detector.detect().map(|pattern| pattern.pattern_type()),
+            None,
+            "the agent changed the code before every build: {:?}",
+            detector.detect()
+        );
+
+        // The same three builds with nothing changed between them are the
+        // loop this detector exists for.
+        detector.clear();
+        detector.record_action(AgentAction::file_write("/work/src/lib.rs"));
+        for _ in 0..3 {
+            detector.record_action(AgentAction::command("cargo build"));
+        }
+        assert!(
+            matches!(
+                detector.detect(),
+                Some(LoopPattern::CommandLoop { count: 3, .. })
+            ),
+            "three builds and nothing changed is a loop: {:?}",
+            detector.detect()
+        );
+    }
+
+    /// Two commands alternating is not an oscillation at the shipped
+    /// default.
+    ///
+    /// `cargo build → cargo test → cargo build → cargo test` is what a
+    /// working session looks like. The spec's threshold is "A→B→A→B pattern
+    /// **>2 cycles**", which [`DEFAULT_OSCILLATION_CYCLES`] now matches; and
+    /// an edit anywhere in the run ends it whatever the threshold.
+    #[test]
+    fn two_cycles_and_a_cycle_with_an_edit_are_not_oscillations() {
+        let mut detector = LoopDetector::new(LoopDetectorConfig::default());
+        for _ in 0..2 {
+            detector.record_action(AgentAction::command("cargo build"));
+            detector.record_action(AgentAction::command("cargo test"));
+        }
+        assert_eq!(
+            detector.detect().map(|pattern| pattern.pattern_type()),
+            None,
+            "two cycles is under the threshold: {:?}",
+            detector.detect()
+        );
+
+        // Three cycles, nothing changed: the pattern the spec names.
+        detector.record_action(AgentAction::command("cargo build"));
+        detector.record_action(AgentAction::command("cargo test"));
+        assert!(
+            matches!(detector.detect(), Some(LoopPattern::Oscillation { .. })),
+            "three cycles and nothing changed is an oscillation: {:?}",
+            detector.detect()
+        );
+
+        // The same three cycles with an edit in the middle are not.
+        detector.clear();
+        for cycle in 0..3 {
+            if cycle == 1 {
+                detector.record_action(AgentAction::file_write("/work/src/lib.rs"));
+            }
+            detector.record_action(AgentAction::command("cargo build"));
+            detector.record_action(AgentAction::command("cargo test"));
+        }
+        assert_eq!(
+            detector.detect().map(|pattern| pattern.pattern_type()),
+            None,
+            "the agent changed the code mid-run: {:?}",
+            detector.detect()
+        );
+    }
+
+    /// The read-before-edit contract is not a read loop.
+    ///
+    /// Claude Code's Edit tool refuses to run until the file has been read,
+    /// so `read X → edit X → read X → edit X → read X` is the shape its
+    /// own contract forces on every multi-edit. The spec already says a
+    /// `read_loop` is the same file read "without edits"; this is that
+    /// sentence, tested.
+    #[test]
+    fn the_read_before_edit_contract_is_not_a_read_loop() {
+        let mut detector = LoopDetector::new(LoopDetectorConfig::default());
+        for index in 0..3 {
+            detector.record_action(AgentAction::file_read("/work/src/lib.rs"));
+            if index < 2 {
+                detector.record_action(AgentAction::file_write("/work/src/lib.rs"));
+            }
+        }
+        assert_eq!(
+            detector.detect().map(|pattern| pattern.pattern_type()),
+            None,
+            "the agent edited the file between the reads: {:?}",
+            detector.detect()
+        );
+
+        // Reading the same file three times and changing nothing is the
+        // loop.
+        detector.clear();
+        for _ in 0..3 {
+            detector.record_action(AgentAction::file_read("/work/src/lib.rs"));
+        }
+        assert!(
+            matches!(
+                detector.detect(),
+                Some(LoopPattern::ReadLoop { count: 3, .. })
+            ),
+            "three reads and nothing changed is a loop: {:?}",
+            detector.detect()
+        );
+    }
+
+    /// Re-running a failing test **after** changing the code is the right
+    /// thing to do, and is not a test loop.
+    #[test]
+    fn an_edit_between_failing_test_runs_is_not_a_test_loop() {
+        let failed = || TestResult::Failed {
+            message: "assertion failed".to_string(),
+        };
+        let mut detector = LoopDetector::new(
+            // A command threshold out of reach, so only the test rule can
+            // fire here.
+            LoopDetectorConfig::default().with_command_loop_threshold(50),
+        );
+        for _ in 0..4 {
+            detector.record_action(AgentAction::file_write("/work/src/auth.rs"));
+            detector.record_action(AgentAction::test_run("cargo test -p auth", failed()));
+        }
+        assert_eq!(
+            detector.detect().map(|pattern| pattern.pattern_type()),
+            None,
+            "the agent changed the code before every run: {:?}",
+            detector.detect()
+        );
+
+        detector.clear();
+        for _ in 0..4 {
+            detector.record_action(AgentAction::test_run("cargo test -p auth", failed()));
+        }
+        assert!(
+            matches!(detector.detect(), Some(LoopPattern::TestLoop { .. })),
+            "four identical failures and nothing changed is a loop: {:?}",
+            detector.detect()
+        );
+    }
+
+    /// The window itself: what [`ActionHistory::since_last_change`] returns.
+    #[test]
+    fn the_window_is_everything_since_the_last_change() {
+        let mut history = ActionHistory::new(20);
+        history.push(AgentAction::command("a"));
+        history.push(AgentAction::file_read("/x"));
+        // No change yet: the window is the whole history.
+        assert_eq!(history.since_last_change().len(), 2);
+        assert_eq!(history.commands_since_change(), vec!["a"]);
+
+        history.push(AgentAction::file_write("/x"));
+        assert!(
+            history.since_last_change().is_empty(),
+            "a change ends the window, and nothing has happened since"
+        );
+        assert!(history.commands_since_change().is_empty());
+        assert!(history.file_reads_since_change().is_empty());
+        assert!(history.test_runs_since_change().is_empty());
+        // …while the unscoped projections still see everything.
+        assert_eq!(history.commands(), vec!["a"]);
+        assert_eq!(history.file_reads().len(), 1);
+
+        history.push(AgentAction::command("b"));
+        history.push(AgentAction::test_run("t", TestResult::Passed));
+        assert_eq!(history.since_last_change().len(), 2);
+        assert_eq!(history.commands_since_change(), vec!["b"]);
+        assert_eq!(history.test_runs_since_change().len(), 1);
+    }
+
+    /// A write is an action like any other: it is in the history, it has a
+    /// type and a description, and it is the only one that is a change.
+    #[test]
+    fn a_write_is_an_action_and_the_only_change() {
+        let write = AgentAction::file_write("/work/src/lib.rs");
+        assert_eq!(write.action_type(), "file_write");
+        assert_eq!(write.brief_description(), "lib.rs");
+        assert_eq!(
+            write.as_file_write().map(std::path::PathBuf::as_path),
+            Some(std::path::Path::new("/work/src/lib.rs"))
+        );
+        assert!(write.timestamp().is_some());
+        assert!(write.is_change());
+        for other in [
+            AgentAction::command("cargo build"),
+            AgentAction::file_read("/work/src/lib.rs"),
+            AgentAction::test_run("t", TestResult::Passed),
+        ] {
+            assert!(!other.is_change(), "{other} is not a change");
+        }
+    }
+
     /// Test that detects a simple command loop (same command repeated N times).
     #[test]
     fn test_command_loop() {

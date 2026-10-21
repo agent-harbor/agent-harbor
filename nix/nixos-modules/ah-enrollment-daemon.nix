@@ -47,7 +47,6 @@ let
     in
     if lib.hasPrefix "/var/lib/" path then lib.removePrefix "/var/lib/" path else null;
 
-
   # The served workspace directories, as the daemon reads them from
   # AH_EXECUTOR_WORKSPACE_ROOTS (an OS path list).
   workspaceRoots = map toString cfg.workspaceRoots;

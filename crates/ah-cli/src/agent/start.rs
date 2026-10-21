@@ -3037,6 +3037,12 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
 
+    /// The remote LLM proxy this launch routes its agent through
+    /// (`specs/Remote-LLM-Proxy.md`, milestone M5), decided by `run` through
+    /// [`crate::agent::remote_llm_proxy::resolve_for_launch`]. Not a flag.
+    #[arg(skip)]
+    pub remote_llm_proxy: Option<crate::agent::remote_llm_proxy::RemoteLlmProxyLaunch>,
+
     /// The arguments a direct launcher received after `--`
     /// (`ah <agent> … -- AGENT_ARGS…`), forwarded to the agent CLI verbatim
     /// and in order (`specs/CLI/direct-launchers.md`).
@@ -3721,6 +3727,32 @@ impl AgentStartArgs {
         explicitly_requested || self.custom_llm_api_capture_backend(agent_software).is_some()
     }
 
+    /// How a captured Codex launch built from `config` authenticates.
+    ///
+    /// A scenario key chosen with `AH_REQUEST_CAPTURE_CODEX_API_KEY` keeps the
+    /// hermetic placeholder route. Otherwise a launch with a credential of its
+    /// own ([`ah_agents::codex::launch_has_native_credential`]) keeps it, and
+    /// only a launch with nothing to keep gets the placeholder.
+    async fn codex_capture_auth(
+        config: &AgentLaunchConfig,
+    ) -> crate::agent_launchers::CodexCaptureAuth {
+        use crate::agent_launchers::CodexCaptureAuth;
+        let auth = if crate::agent_launchers::request_capture_codex_scenario_api_key().is_some() {
+            CodexCaptureAuth::Placeholder
+        } else if ah_agents::codex::launch_has_native_credential(config).await {
+            CodexCaptureAuth::Native
+        } else {
+            CodexCaptureAuth::Placeholder
+        };
+        tracing::info!(
+            ?auth,
+            "Selected Codex authentication for transparent request capture"
+        );
+        auth
+    }
+
+    /// The fresh, AH-owned `CODEX_HOME` of a placeholder-authenticated
+    /// captured Codex launch ([`crate::agent_launchers::CodexCaptureAuth::Placeholder`]).
     fn request_capture_codex_home(session_id: &str) -> anyhow::Result<PathBuf> {
         let sanitized_session_id: String = session_id
             .chars()
@@ -3814,13 +3846,42 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
     ) -> anyhow::Result<(tokio::process::Command, bool)> {
+        // Remote LLM proxy (milestone M5): the agent runs behind the device
+        // relay instead, whatever `--no-monitoring` says. The relay is a
+        // wrapper with an `--out-dir` like the capture wrapper, which the
+        // sandbox arms make visible to it.
+        if let Some(remote) = &self.remote_llm_proxy {
+            let command = super::remote_llm_proxy::prepare_agent_command(
+                remote,
+                agent,
+                agent_software,
+                config,
+                self.session_id.as_deref(),
+                self.account.as_deref(),
+                // The Linux sandbox arm runs this command (the relay) inside
+                // the namespace sandbox.
+                cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local",
+            )
+            .await?;
+            return Ok((command, true));
+        }
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
-        if capture_requested
+        let codex_capture = capture_requested
             && matches!(
                 agent_software,
                 AgentSoftware::Codex | AgentSoftware::CloudCodex
-            )
-        {
+            );
+        let codex_auth = if codex_capture {
+            Self::codex_capture_auth(&config).await
+        } else {
+            crate::agent_launchers::CodexCaptureAuth::Placeholder
+        };
+        // A Codex launch with a credential of its own keeps it, its
+        // `CODEX_HOME` and its provider origin; the wrapper only routes it
+        // through the MITM's `HTTPS_PROXY` interface.
+        let codex_placeholder_capture =
+            codex_capture && codex_auth == crate::agent_launchers::CodexCaptureAuth::Placeholder;
+        if codex_placeholder_capture {
             // Prepare Codex for the OpenAI-compatible provider origin before
             // building the command so transparent capture can route traffic to
             // the raw MITM. Do not disable WebSockets here: the MITM records
@@ -3828,11 +3889,7 @@ impl AgentStartArgs {
             // The key is intentionally non-secret: if redirect setup is
             // broken, the real provider rejects the request. Tests may override
             // it with a mock-scenario key such as `test-key-main_agent`.
-            let codex_api_key = std::env::var("AH_REQUEST_CAPTURE_CODEX_API_KEY")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "ah-mock-api-key".to_string());
+            let codex_api_key = crate::agent_launchers::request_capture_codex_api_key();
             for (key, value) in [
                 ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
                 ("OPENAI_API_BASE", "https://api.openai.com/v1"),
@@ -3867,10 +3924,7 @@ impl AgentStartArgs {
         if !capture_requested {
             return Ok((prepared, false));
         }
-        if matches!(
-            agent_software,
-            AgentSoftware::Codex | AgentSoftware::CloudCodex
-        ) {
+        if codex_placeholder_capture {
             let codex_home = Self::request_capture_codex_home(&session_id)
                 .with_context(|| "Failed to prepare Codex home for transparent request capture")?;
             prepared.as_std_mut().env("CODEX_HOME", &codex_home);
@@ -3911,30 +3965,25 @@ impl AgentStartArgs {
             Some(version) => version,
             None => probe_agent_version(agent, AGENT_VERSION_PROBE_TIMEOUT).await,
         };
-        let custom_backend = self.custom_llm_api_capture_backend(agent_software);
-        let wrapped = match custom_backend {
-            Some(backend) => {
-                crate::agent_launchers::wrap_command_with_transparent_request_capture_backend(
-                    agent_software,
-                    child_program,
-                    child_args,
-                    &session_id,
-                    agent_version.as_deref(),
-                    Some(backend),
-                )
-            }
-            None => crate::agent_launchers::wrap_command_with_transparent_request_capture(
-                agent_software,
-                child_program,
-                child_args,
-                &session_id,
-                agent_version.as_deref(),
-            ),
-        };
+        let wrapped = crate::agent_launchers::wrap_command_with_transparent_request_capture_backend(
+            agent_software,
+            child_program,
+            child_args,
+            &session_id,
+            agent_version.as_deref(),
+            self.custom_llm_api_capture_backend(agent_software),
+            codex_auth,
+        );
         let Some((proxy_program, proxy_args, notification_socket)) = wrapped else {
+            // Fail open: a trusted session still launches, without capture.
+            // The agent's `AH_MONITORING_CAPABILITIES` keeps the uncaptured
+            // profile `build_agent_config` gave it, and the recorder reports
+            // the degraded capability because no capture proxy ever binds
+            // the notification socket (`specs/LLM-Request-Capture.md`).
             tracing::warn!(
                 agent = %agent.name(),
-                "Request capture was requested but no transparent capture wrapper was available"
+                "Request capture was requested but no transparent capture wrapper was available; \
+                 the session runs without request capture"
             );
             return Ok((prepared, false));
         };
@@ -3985,6 +4034,12 @@ impl AgentStartArgs {
             wrapper.env(key, value);
         }
         wrapper.env("AH_REQUEST_CAPTURE_ACTIVE", "1");
+        // Only now is it true that the agent's traffic is captured. (Capture
+        // is never requested under `--no-monitoring`.)
+        wrapper.env(
+            "AH_MONITORING_CAPABILITIES",
+            monitoring_capabilities_json(MonitoringProfile::Captured),
+        );
 
         tracing::info!(
             agent = %agent.name(),
@@ -4005,7 +4060,9 @@ impl AgentStartArgs {
         let agent_home_cleanup = self
             .agent_home_session_cleanup_target(agent_software, &config.home_dir)
             .map(|home_dir| (agent_software, home_dir));
-        if !self.request_capture_should_wrap_agent(agent_software) {
+        if !self.request_capture_should_wrap_agent(agent_software)
+            && self.remote_llm_proxy.is_none()
+        {
             // Raw `exec` replaces the process image, so the materialized Extra
             // artifacts must remain on disk for the agent to read them for the
             // whole session; there is no post-child point at which to tear them
@@ -6634,6 +6691,23 @@ impl AgentStartArgs {
         // proxy's provider and its switching alternates — stays inside it.
         let repo_llm_policy = self.resolve_repo_llm_policy().await?;
 
+        // Remote LLM proxy (milestone M5), decided before any account is
+        // resolved, a continuation's re-binding below included: in remote
+        // mode `--account` names an account of the proxy host's registry
+        // (decision Q2), which travels in the capture-session request and is
+        // resolved there. The device's own registry is not consulted, and
+        // nothing of it is projected into the session home (decision Q12).
+        // Every remote-mode step lives in `super::remote_llm_proxy`.
+        self.remote_llm_proxy = super::remote_llm_proxy::resolve_for_launch(
+            self.cwd.as_deref(),
+            self.llm_api_proxy_url.as_deref(),
+            self.agent,
+            matches!(
+                self.execution_target(),
+                ExecutionTarget::Devcontainer | ExecutionTarget::Vm
+            ),
+        )?;
+
         // RAR4: durable session-to-account affinity. A continuation (a resume
         // after `Session::deliver` or a daemon/host crash, a `switch-os`
         // target) re-binds its persisted account instead of re-running
@@ -6655,7 +6729,19 @@ impl AgentStartArgs {
         }
 
         // Resolve credentials account if --account specified or defaults available
-        let resolved_credentials = self.resolve_credentials(repo_llm_policy.as_ref()).await?;
+        let resolved_credentials = match &self.remote_llm_proxy {
+            Some(remote) => {
+                super::remote_llm_proxy::refuse_policy_restricted(
+                    repo_llm_policy.as_ref().is_some_and(|policy| policy.restricts())
+                        || crate::agent::session_affinity::persisted_restricts(
+                            self.launch_affinity.persisted.as_ref(),
+                        ),
+                    &remote.proxy,
+                )?;
+                ResolvedCredentials::EnvironmentFallback
+            }
+            None => self.resolve_credentials(repo_llm_policy.as_ref()).await?,
+        };
         if let (Some(record), ResolvedCredentials::Account(account)) =
             (session_record.as_ref(), &resolved_credentials)
         {
@@ -6863,7 +6949,15 @@ impl AgentStartArgs {
         // Build the selected-account projection before proxy preparation so a
         // selected Claude account can refresh before the proxy captures provider
         // credentials. This is required for local and remote proxy launches.
+        //
+        // Remote LLM proxy (milestone M5): decided before account resolution
+        // above, so `resolved_credentials` is the environment fallback and no
+        // device-side provider credential is projected into the session home
+        // (the proxy injects the credential, decision Q12).
         let mut config = self.build_agent_config(agent_software, &resolved_credentials).await?;
+        if self.remote_llm_proxy.is_some() {
+            config = super::remote_llm_proxy::launch_config(config);
+        }
 
         // The session's notification readers are bound to it here, while
         // `AH_HOME` and `AH_DAEMON_DB_PATH` still name its database: the scrub
@@ -6958,9 +7052,11 @@ impl AgentStartArgs {
         //
         // The agent is launched for it too: the adapter starts the conversation
         // under the id the spec pinned and allows exactly the bootstrapped
-        // command (`AgentLaunchConfig::monitor_bootstrap`).
-        let proxied = self.llm_api_proxy_url.is_some()
-            || self.request_capture_should_wrap_agent(agent_software);
+        // command (`AgentLaunchConfig::monitor_bootstrap`). A remote-mode
+        // launch (decided above) has no local MITM to start it.
+        let proxied = self.remote_llm_proxy.is_none()
+            && (self.llm_api_proxy_url.is_some()
+                || self.request_capture_should_wrap_agent(agent_software));
         self.monitor_bootstrap = match monitor_bootstrap_for_launch(
             agent_software,
             agent.as_ref(),
@@ -7067,25 +7163,36 @@ impl AgentStartArgs {
         // agent's environment. A session whose monitor would have neither
         // that route nor the database write gets no note: delivering it would
         // duplicate every event the monitor streams.
+        //
+        // Every sandbox also hides the daemon database from the agent
+        // (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every other
+        // path"), so the session's own monitor inside this arm's Linux local
+        // sandbox reads its queue through the same endpoint too: the arm binds
+        // one for every session it sandboxes, not only for one with a note.
         #[cfg(target_os = "linux")]
         let mut monitor_drain_endpoint = None;
-        let monitor_socket =
-            if self.proxy_note.is_some() || self.monitor_bootstrap.is_some() || tui_inject_armed {
-                match inherited_monitor_socket.clone() {
-                    Some(socket) => Some(socket),
-                    #[cfg(target_os = "linux")]
-                    None if self.sandbox && self.sandbox_type == "local" => {
-                        monitor_drain_endpoint =
-                            session_binding.as_ref().and_then(bind_monitor_drain_endpoint);
-                        monitor_drain_endpoint
-                            .as_ref()
-                            .map(|endpoint| endpoint.socket_path().to_path_buf())
-                    }
-                    None => None,
+        let own_monitor_is_sandboxed =
+            cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local";
+        let monitor_socket = if self.proxy_note.is_some()
+            || self.monitor_bootstrap.is_some()
+            || tui_inject_armed
+            || own_monitor_is_sandboxed
+        {
+            match inherited_monitor_socket.clone() {
+                Some(socket) => Some(socket),
+                #[cfg(target_os = "linux")]
+                None if self.sandbox && self.sandbox_type == "local" => {
+                    monitor_drain_endpoint =
+                        session_binding.as_ref().and_then(bind_monitor_drain_endpoint);
+                    monitor_drain_endpoint
+                        .as_ref()
+                        .map(|endpoint| endpoint.socket_path().to_path_buf())
                 }
-            } else {
-                None
-            };
+                None => None,
+            }
+        } else {
+            None
+        };
         match (monitor_socket.as_ref(), session_binding.as_ref()) {
             (Some(socket), Some(binding)) => {
                 config = config
@@ -7163,8 +7270,9 @@ impl AgentStartArgs {
             .await;
         }
 
-        // Handle LLM API proxy configuration.
-        if let Some(proxy_url) = &self.llm_api_proxy_url {
+        // Handle LLM API proxy configuration. In remote mode the flag names
+        // the remote proxy (decision Q5), which `remote_llm_proxy` serves.
+        if let (Some(proxy_url), None) = (&self.llm_api_proxy_url, &self.remote_llm_proxy) {
             let session_api_key = Self::prepare_proxy_session_for_launch_with(
                 agent_software,
                 &config,
@@ -7944,6 +8052,25 @@ impl AgentStartArgs {
                 // comparing the two paths (`branch_context::view_presence`) —
                 // without this it could only refuse.
                 extended_mount_rw.extend(crate::branch_context::provider_path_to_keep_visible());
+                // The AH-managed agent home (`config.home_dir`, under
+                // `AH_HOME/agents/<agent>`) is a launch input: it holds the
+                // agent's seeded configuration and credentials and the prompt
+                // hand-off file its stdin is redirected from. An `AH_HOME`
+                // under `/tmp` puts it under the sandbox's private `/tmp`,
+                // where it would not exist for the agent: the prompt
+                // redirect then fails before the agent starts.
+                // Binding it carries it across that tmpfs; elsewhere it is a
+                // self-bind of a directory the dynamic posture already lets the
+                // agent write, as the macOS arm grants it. A host-home launch
+                // runs against the caller's real home, which is not ours to
+                // bind.
+                if self.home_isolation.enabled() && config.home_dir.is_dir() {
+                    tracing::info!(
+                        home_dir = %config.home_dir.display(),
+                        "Linux sandbox: binding the managed agent home read-write"
+                    );
+                    extended_mount_rw.push(config.home_dir.clone());
+                }
 
                 let allow_vms = self.allow_vms.unwrap_or(true) || self.allow_kvm == Some(true);
                 let allow_kvm = self.allow_kvm.unwrap_or_else(|| {
@@ -8123,11 +8250,21 @@ impl AgentStartArgs {
                 // `claude-code-acp` unable to resolve api.anthropic.com).
                 let egress_agent =
                     egress_agent_software(agent_software, self.acp_agent_cmd.as_deref());
-                let llm_egress_hosts = llm_endpoint_egress_hosts(
-                    config.api_server.as_deref(),
-                    &env_vars,
-                    egress_agent,
-                );
+                // Remote LLM proxy: the relay runs in here with the agent, and
+                // the proxy is where every LLM request goes, so it — not the
+                // provider — is the LLM endpoint the allowlist admits.
+                let remote_route = self
+                    .remote_llm_proxy
+                    .as_ref()
+                    .map(super::remote_llm_proxy::RemoteLlmProxyLaunch::linux_sandbox_route);
+                let llm_egress_hosts = match &remote_route {
+                    Some(route) => route.egress_hosts.clone(),
+                    None => llm_endpoint_egress_hosts(
+                        config.api_server.as_deref(),
+                        &env_vars,
+                        egress_agent,
+                    ),
+                };
                 let egress_firewall_requested = !allow_network
                     || resolver_control_fd.is_some()
                     || !extras_egress_allowlist_hosts.is_empty();
@@ -8141,8 +8278,12 @@ impl AgentStartArgs {
                          determined; the sandboxed agent may be unable to reach its model"
                     );
                 }
-                let host_loopback_ports =
-                    llm_endpoint_host_loopback_ports(config.api_server.as_deref(), &env_vars);
+                let host_loopback_ports = match remote_route {
+                    Some(route) => route.host_loopback_ports,
+                    None => {
+                        llm_endpoint_host_loopback_ports(config.api_server.as_deref(), &env_vars)
+                    }
+                };
                 let egress_plan = sandbox_egress_plan(
                     allow_network,
                     resolver_control_fd.is_some(),
@@ -10167,7 +10308,14 @@ impl AgentStartArgs {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
         config = config.working_dir(cwd);
 
-        let monitoring_capabilities = monitoring_capabilities_json(!self.no_monitoring);
+        // No capture is claimed here: whether a capture wrapper runs is only
+        // known once `prepare_agent_command_with_optional_request_capture`
+        // has built it, and that is where the claim is upgraded.
+        let monitoring_capabilities = monitoring_capabilities_json(if self.no_monitoring {
+            MonitoringProfile::Disabled
+        } else {
+            MonitoringProfile::Uncaptured
+        });
         config = config
             .env("AH_MONITORING", if self.no_monitoring { "0" } else { "1" })
             .env("AH_MONITORING_CAPABILITIES", monitoring_capabilities);
@@ -10690,7 +10838,14 @@ impl AgentStartArgs {
         {
             self.launch_affinity.persisted = Some(persisted);
         }
-        if self.account.is_some() || self.should_skip_stored_credentials_for_custom_llm_api() {
+        // A remote-mode launch selects its account on the proxy host
+        // (decision Q2), so a continuation is not re-bound against the
+        // device's registry; its persisted allow-lists still reach
+        // `refuse_policy_restricted` through `persisted` above.
+        if self.account.is_some()
+            || self.should_skip_stored_credentials_for_custom_llm_api()
+            || self.remote_llm_proxy.is_some()
+        {
             return Ok(());
         }
         let credentials_config = self.load_credentials_config()?;
@@ -14544,9 +14699,31 @@ impl AgentStartArgs {
     }
 }
 
-fn monitoring_capabilities_json(enabled: bool) -> String {
-    if enabled {
-        serde_json::json!({
+/// What monitoring an agent launched by `ah agent start` actually gets, as
+/// told to the agent in `AH_MONITORING_CAPABILITIES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonitoringProfile {
+    /// `--no-monitoring`.
+    Disabled,
+    /// Monitoring is on but no transparent-capture wrapper runs around the
+    /// agent: capture was not requested, the agent has no capture route, or
+    /// the proxy or its redirect shim could not be found.
+    Uncaptured,
+    /// A transparent-capture wrapper runs the agent.
+    Captured,
+}
+
+/// The `AH_MONITORING_CAPABILITIES` value for `profile`.
+///
+/// It uses the shape of the AHR monitoring capability event
+/// (`specs/LLM-Request-Capture.md` §"Monitoring Capability Model") and claims
+/// request capture only for [`MonitoringProfile::Captured`], which is set on
+/// the command only once the wrapper exists. Event fusion is reported from
+/// this process's view; the recorder can also fuse native session files, and
+/// its AHR event is the authoritative record.
+fn monitoring_capabilities_json(profile: MonitoringProfile) -> String {
+    match profile {
+        MonitoringProfile::Captured => serde_json::json!({
             "enabled": true,
             "transport": "transparent-mitm-or-proxy",
             "llm_request_capture": true,
@@ -14554,10 +14731,17 @@ fn monitoring_capabilities_json(enabled: bool) -> String {
             "tool_boundary_source": "llm-proxy+session-file",
             "snapshot_indicators": true,
             "event_fusion": "full",
-        })
-        .to_string()
-    } else {
-        serde_json::json!({
+        }),
+        MonitoringProfile::Uncaptured => serde_json::json!({
+            "enabled": true,
+            "transport": "command-trace/session-hooks",
+            "llm_request_capture": false,
+            "token_usage_source": "session-file-if-available",
+            "tool_boundary_source": "session-file-or-command-trace",
+            "snapshot_indicators": true,
+            "event_fusion": "degraded",
+        }),
+        MonitoringProfile::Disabled => serde_json::json!({
             "enabled": false,
             "transport": "none",
             "llm_request_capture": false,
@@ -14565,9 +14749,9 @@ fn monitoring_capabilities_json(enabled: bool) -> String {
             "tool_boundary_source": "session-file-if-available",
             "snapshot_indicators": false,
             "event_fusion": "session-files-only",
-        })
-        .to_string()
+        }),
     }
+    .to_string()
 }
 
 // ---------------------------------------------------------------------------

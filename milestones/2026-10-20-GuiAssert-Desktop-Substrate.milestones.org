@@ -1,0 +1,323 @@
+#+TITLE: GuiAssert Desktop Substrate Milestones
+
+* Document
+:PROPERTIES:
+:next_steps: GA1: wait for the macOS campaign to fold (or decline) contract change requests C1–C17 into GuiAssert's Desktop-Substrate.md before GuiAssert GS2 freezes contract 1.0, then reconcile specs/Computer-Use/GuiAssert-Substrate.md with the frozen contract and close GA1. GA2 and GA3 start when GuiAssert GS2 publishes the guiassert and guiassert-fixture flake packages.
+:last_updated: 2026-10-20
+:current_milestone: GA1
+:executive_summary: Agent Harbor's consumer spec for GuiAssert as its desktop substrate is written and its contract review (C1–C17) is recorded in GuiAssert's ledger; the binding waits for GuiAssert GS2.
+:END:
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: Drive every `ah desktop` mechanism (capture, recording, OCR, accessibility tree, element actions, input, application launch, off-screen sessions) through GuiAssert's `guiassert` CLI and `guiassert serve` daemon over its fixed JSON contract, behind a thin Rust binding that carries no desktop logic; keep every policy (session lifecycle, grants, MCP, archive storage, encryption, budgets, masking) in Agent Harbor; make it opt-in with the native backends as default, flip the default per platform only after GuiAssert's parity evidence for that platform, and remove the duplicated native code only after parity holds on every platform.
+:related_specs: [[file:../specs/Computer-Use/GuiAssert-Substrate.md][specs/Computer-Use/GuiAssert-Substrate.md]], [[file:../specs/Computer-Use/Computer-Use.md][specs/Computer-Use/Computer-Use.md]], [[file:../specs/CLI/desktop.md][specs/CLI/desktop.md]], [[file:../specs/VM-Orchestration/VM-Orchestration-Overview.md][specs/VM-Orchestration/VM-Orchestration-Overview.md]], [[file:../specs/Screen-Activity-Archive.md][specs/Screen-Activity-Archive.md]], [[https://github.com/metacraft-labs/GuiAssert/blob/agents/Planned-Work/Desktop-Substrate.md][GuiAssert Planned-Work/Desktop-Substrate.md]], [[https://github.com/metacraft-labs/GuiAssert/blob/agents/Planned-Work/Desktop-Substrate.milestones.org][GuiAssert Planned-Work/Desktop-Substrate.milestones.org]] (external prerequisites GuiAssert/GS2, GuiAssert/GS4, GuiAssert/GS12, GuiAssert/GS13, GuiAssert/GS14)
+:END:
+
+This file tracks the Agent Harbor side of GuiAssert's Desktop Substrate
+initiative. The design is [[file:../specs/Computer-Use/GuiAssert-Substrate.md][specs/Computer-Use/GuiAssert-Substrate.md]];
+the wire contract (=guiassert-desktop/1=) is GuiAssert's
+=Planned-Work/Desktop-Substrate.md= §5–§8, and GuiAssert's own ledger
+(=Planned-Work/Desktop-Substrate.milestones.org=) orders both campaigns. That
+ledger's GS3 is GA1–GA3 here, its GS4 consumer part is GA4, its GS15 is
+GA5a–GA5c, and its GS16 is GA6. The companion campaign (owner tag
+=companion/linux= there) does every milestone in this file and updates GS3,
+GS15 and GS16 in GuiAssert's ledger as these milestones move.
+
+The milestones follow the gosti substrate's pattern
+([[file:../specs/VM-Orchestration/VM-Orchestration-Overview.md][VM-Orchestration-Overview.md § The gosti substrate]]):
+a binding that parses a frozen envelope and branches on exit codes, a
+Nix-pinned binary on the dev shell =PATH=, and contract tests against the
+substrate's own sanctioned fixture backend (=guiassert-fixture=), with
+~AH_REQUIRE_GUIASSERT_FIXTURE=1~ turning a missing fixture into a failure.
+
+Hard rules for every milestone: GuiAssert is never linked and none of its code
+is copied into Agent Harbor; the native backends stay the default until GA5a–GA5c
+flip them platform by platform; tests use invented fixtures and loopback only.
+
+* Milestones
+
+** GA1: Consumer specification and contract review
+:PROPERTIES:
+:status: in_progress
+:depends_on:
+:complexity: medium
+:END:
+
+Write Agent Harbor's consumer specification and review GuiAssert's contract
+against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
+
+*** Deliverables
+
+- [x] =specs/Computer-Use/GuiAssert-Substrate.md=: what is delegated and what
+  Agent Harbor keeps; the two transports; the verb mapping for every
+  =ah desktop= / MCP operation; the exit-code and reason mapping; the
+  contract-version check and mismatch behaviour; selection
+  (=--substrate=, =AH_DESKTOP_SUBSTRATE=) and configuration
+  (=AH_GUIASSERT_*=); Nix packaging; the contract-test gate; the per-platform
+  switch-over and the removal conditions.
+- [x] Links from =specs/Computer-Use/Computer-Use.md= (Related
+  Specifications), =specs/CLI/desktop.md= and =specs/Screen-Activity-Archive.md=.
+- [x] Contract review of GuiAssert spec §5–§8 against =crates/ah-cli/src/use_cmd/desktop/=,
+  =crates/ah-cli/src/display_session.rs=, =crates/ah-vm-computer-use/=,
+  =tests/computer-use/= and the computer-use specs, recorded as change
+  requests C1–C17 under GuiAssert GS0's Outstanding Tasks.
+- [ ] The frozen contract 1.0 reconciled with the spec: every request folded
+  in or declined, and the spec's mapping table and change-request table
+  updated to the frozen text.
+
+*** Verification
+
+- test_name: just lint-specs
+  description: Markdown, link, spelling, prose and Mermaid lint over specs/, including the new GuiAssert-Substrate.md and the changed link sites.
+  status: passing 2026-10-20
+- test_name: cargo run -q -p ah-cli --bin ah -- lint --check-tests milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org
+  description: This file passes the milestone linter with test-name verification (the linter that just lint-milestone-files runs over the whole directory).
+  status: passing 2026-10-20
+
+*** Modules to Study & Entry Points
+
+- =specs/VM-Orchestration/VM-Orchestration-Overview.md= section "The gosti substrate (=GostiOrchestrator=)" — the structure the consumer spec mirrors.
+- =crates/ah-cli/src/use_cmd/desktop/provider.rs= (=fetch_tree=, =perform_action=, =type_text=, =press_key=, =click_at=, =scroll_at=, =drag=, =list_apps=, =list_windows=) — the dispatch seam the mapping table starts from.
+- =crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs= (the =desktop_*= tool schemas) — the MCP side of every mapped operation.
+
+*** Key Source Files
+
+- specs/Computer-Use/GuiAssert-Substrate.md - the consumer specification
+- specs/Computer-Use/Computer-Use.md - links the substrate spec from Related Specifications
+- specs/CLI/desktop.md - links the substrate spec near the domain-spec reference
+- specs/Screen-Activity-Archive.md - records the GuiAssert integration decision
+
+*** Outstanding Tasks
+
+- [ ] Reconcile with the frozen contract once GuiAssert GS2 lands (the last
+  deliverable above).
+- [ ] =just lint-milestone-files= is red repository-wide on 2026-10-20
+  (1084 errors in other milestone files; this file reports none). It needs the
+  =platform= submodule initialised to build =ah-cli=. This file is verified with
+  the same linter scoped to it (Verification above) until the directory-wide
+  recipe is green.
+
+** GA2: Nix packaging of guiassert and guiassert-fixture
+:PROPERTIES:
+:status: planned
+:depends_on: GA1
+:external_prereqs: GuiAssert/GS2
+:complexity: small
+:END:
+
+*** Deliverables
+
+- [ ] A =guiassert= flake input in =flake.nix= pinning a GuiAssert revision
+  (=github:metacraft-labs/GuiAssert/<rev>=, =inputs.nixpkgs.follows=), with a
+  comment naming the consumer spec and the lowest supported revision, as the
+  =vm-harness= input has.
+- [ ] =nix/devshell.nix=: =guiassert= and =guiassert-fixture= on the dev shell
+  =PATH=.
+- [ ] =nix/packages.nix=: =guiassert= among the =agent-harbor= package's
+  runtime dependencies, so the =ah= wrapper's =PATH= resolves the bare
+  =guiassert= name.
+
+*** Verification
+
+- test_name: nix develop --command guiassert-fixture --contract 1 version
+  description: The pinned fixture binary is on the dev shell PATH and reports contract guiassert-desktop major 1.
+  status: pending
+- test_name: nix develop --command guiassert --contract 1 capabilities
+  description: The pinned production binary is on the dev shell PATH and answers one envelope with exit 0.
+  status: pending
+
+*** Modules to Study & Entry Points
+
+- =flake.nix= (the =vm-harness= input and its comment block) — the pattern to copy.
+- =nix/devshell.nix= (=inputs'.vm-harness.packages.default=) and =nix/packages.nix= (=vmSessionHardDeps=) — where gosti is put on the dev-shell and runtime =PATH=.
+
+** GA3: Binding crate, opt-in selection and contract tests
+:PROPERTIES:
+:status: planned
+:depends_on: GA2
+:external_prereqs: GuiAssert/GS2
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] =crates/ah-desktop-guiassert=: the thin binding (CLI and serve
+  transports, envelope and NDJSON parsing, exit-code and reason mapping to
+  =DesktopError=, contract-version check, per-session input serialization,
+  typed text kept off =argv=, OCR box to desktop coordinate mapping); no
+  capture, OCR, tree, input or session logic of its own.
+- [ ] Opt-in selection: =ah desktop --substrate native|guiassert= and
+  =AH_DESKTOP_SUBSTRATE=, with =native= the default on every platform; the
+  =AH_GUIASSERT_BIN=, =AH_GUIASSERT_TRANSPORT=, =AH_GUIASSERT_SOCKET=,
+  =AH_GUIASSERT_STATE_DIR= and =AH_GUIASSERT_TIMEOUT_MS= variables.
+- [ ] =provider.rs=, =capture.rs=, =ocr.rs=, =doctor.rs=, =convenience.rs= and
+  =session.rs= call the binding when the GuiAssert substrate is selected; the
+  MCP server and =run-script= use the serve transport.
+- [ ] Justfile recipe =test-guiassert-binding= (mirrors
+  =test-gosti-binding=; sets ~AH_REQUIRE_GUIASSERT_FIXTURE=1~; needs no
+  ephemeral Postgres) and a CI step running it on the required Linux and macOS
+  legs.
+
+*** Verification
+
+- test_name: e2e_ah_drives_guiassert_fixture_over_cli
+  description: Every verb Agent Harbor uses, through the binding, against the real pinned guiassert-fixture binary, each verb a separate process; state composes across processes (typing into the fixture field and clicking Submit make the status label appear in both tree and ocr).
+  status: pending
+  negative_control: Without the click, neither the tree nor the OCR words contain the status label.
+  allowed_mocks: guiassert-fixture is GuiAssert's own sanctioned fixture backend, below the CLI, serve and contract under test.
+- test_name: e2e_ah_drives_guiassert_fixture_over_serve
+  description: The same scenario over guiassert-fixture serve --stdio, plus hello, cancellation of a delayed verb (exit 8), per-session ordering of input, and an owner-lifetime session stopped when the daemon's stdin closes.
+  status: pending
+  allowed_mocks: guiassert-fixture is GuiAssert's own sanctioned fixture backend.
+- test_name: test_ah_maps_every_guiassert_exit_code
+  description: Exit codes 1–8 injected with GUIASSERT_FIXTURE_FAIL map to the DesktopError of the spec's table, over both transports; the binding never parses message text.
+  status: pending
+  falsifying_mutation: Replacing the fixture's message with unrelated text must not change any mapped error; mapping on message text would turn the test red.
+- test_name: test_ah_rejects_unsupported_guiassert_contract_major
+  description: A binary answering contract-unsupported on --contract 1, or a serve hello with accepted false, is reported as a contract mismatch and no verb runs.
+  status: pending
+- test_name: test_ah_never_puts_typed_text_in_guiassert_argv
+  description: On the CLI transport the spawned argv never contains the typed text, and the envelope and Agent Harbor's output report only its length.
+  status: pending
+  vacuity_guard: The fixture's text field holds the typed value afterwards, so the text was delivered.
+- test_name: test_ah_maps_ocr_boxes_to_desktop_coordinates
+  description: An OCR word from a fixture capture with a non-zero origin and a scale other than 1 maps to the fixture element's desktop bounds.
+  status: pending
+- test_name: test_ah_desktop_substrate_defaults_to_native
+  description: With neither --substrate nor AH_DESKTOP_SUBSTRATE set, no guiassert process is spawned on any platform; an unknown value is a usage error; guiassert selected with the binary missing is a capability error, not a native fallback.
+  status: pending
+- test_name: just test-guiassert-binding
+  description: The binding's gate, with AH_REQUIRE_GUIASSERT_FIXTURE=1 so a missing guiassert-fixture fails instead of recording a skip.
+  status: pending
+
+*** Modules to Study & Entry Points
+
+- =crates/ah-vm/src/backends/gosti.rs= (=GostiOrchestrator::invoke=, =run_local=, =run_remote=, =map_error=) — the binding shape to mirror: argv over two transports, branch on the exit code.
+- =crates/ah-vm/tests/t_ah_creates_vm_via_gosti.rs= (=locate_gosti=, =require_gosti=) and =crates/ci-skip-tracker/src/lib.rs= (=record_skipped_test=) — the required-fixture pattern.
+- =Justfile= recipe =test-gosti-binding= — the recipe to mirror.
+- =crates/ah-domain-types/src/desktop_protocol.rs= (=DesktopError=, =DesktopResult=, =AccessibilityNode=) — the Agent Harbor shapes the binding maps into.
+- =crates/ah-cli/src/use_cmd/desktop/session.rs= (=resolve_or_create_target_session=, =InternalSessionHostArgs::run=) and =lifecycle.rs= (=DesktopSessionLifecycle::new_agent_owned=) — where GuiAssert sessions replace the native bootstrap.
+
+** GA4: Agent Harbor use of the vision verbs
+:PROPERTIES:
+:status: planned
+:depends_on: GA3
+:external_prereqs: GuiAssert/GS4
+:complexity: small
+:END:
+
+*** Deliverables
+
+- [ ] Binding support for =vision-compare=, =vision-segment= and
+  =vision-windows= with typed results, on both transports.
+- [ ] The Screen Activity Archive's change detection and pixel window
+  detection consume them through the binding (no SSIM or window detection
+  reimplemented in Rust).
+
+*** Verification
+
+- test_name: test_ah_vision_compare_via_guiassert_fixture
+  description: Identical fixture frames compare with ssim 1.0; a frame after the Submit click compares lower; differently sized frames are a bad-args error.
+  status: pending
+- test_name: test_ah_vision_segment_and_windows_via_guiassert_fixture
+  description: A two-state PNG frame sequence yields two segments through the binding, and a two-window frame yields two window rects.
+  status: pending
+
+** GA5a: Default flip on Linux
+:PROPERTIES:
+:status: planned
+:depends_on: GA3
+:external_prereqs: GuiAssert/GS13
+:requires: os.linux desktop.automation
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] Agent Harbor's Linux computer-use suite (=tests/computer-use/e2e_linux_*=)
+  green with ~AH_DESKTOP_SUBSTRATE=guiassert~, through a recipe that runs it so.
+- [ ] Every change request the Linux mappings rely on is in the contract.
+- [ ] The Linux default of =AH_DESKTOP_SUBSTRATE= becomes =guiassert=;
+  =--substrate native= still works.
+
+*** Verification
+
+- test_name: just computer-use-guiassert-linux
+  description: The Linux computer-use suite with the GuiAssert substrate selected, in an isolated session.
+  status: pending
+- test_name: e2e_linux_desktop_substrate_default_is_guiassert
+  description: With no selection set, a Linux ah desktop tree runs through guiassert; with --substrate native it runs through the native provider.
+  status: pending
+
+** GA5b: Default flip on macOS
+:PROPERTIES:
+:status: planned
+:depends_on: GA3
+:external_prereqs: GuiAssert/GS12
+:requires: os.macos desktop.automation
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] Agent Harbor's macOS computer-use suite, including the isolated
+  executor session cases, green with ~AH_DESKTOP_SUBSTRATE=guiassert~.
+- [ ] The macOS default of =AH_DESKTOP_SUBSTRATE= becomes =guiassert=.
+
+*** Verification
+
+- test_name: just computer-use-guiassert-macos
+  description: The macOS computer-use suite with the GuiAssert substrate selected, on a managed executor image holding the grants for GuiAssert's signed helper.
+  status: pending
+
+** GA5c: Default flip on Windows
+:PROPERTIES:
+:status: planned
+:depends_on: GA3
+:external_prereqs: GuiAssert/GS14
+:requires: os.windows desktop.automation
+:complexity: medium
+:END:
+
+Until this milestone completes, Windows keeps the native Rust path as its
+default.
+
+*** Deliverables
+
+- [ ] Agent Harbor's Windows computer-use suite green with
+  ~AH_DESKTOP_SUBSTRATE=guiassert~.
+- [ ] The Windows default of =AH_DESKTOP_SUBSTRATE= becomes =guiassert=.
+
+*** Verification
+
+- test_name: just computer-use-guiassert-windows
+  description: The Windows computer-use suite with the GuiAssert substrate selected.
+  status: pending
+
+** GA6: Removal of the duplicated native desktop backends
+:PROPERTIES:
+:status: planned
+:depends_on: GA5a GA5b GA5c
+:complexity: medium
+:END:
+
+Only after parity holds on every platform: the native capture, OCR, tree,
+input and off-screen session code under =crates/ah-cli/src/use_cmd/desktop/=
+is removed, and the GuiAssert binding is the only implementation. Agent
+Harbor's policy layers, remote view, speech capture and
+=crates/ah-vm-computer-use= are untouched.
+
+*** Deliverables
+
+- [ ] The native mechanisms deleted, with =--substrate= and
+  =AH_DESKTOP_SUBSTRATE= retired (or kept as accepted no-ops for one release,
+  as the spec decides at that time).
+- [ ] =specs/Computer-Use/Computer-Use.md= and the consumer spec describe the
+  GuiAssert substrate as the only implementation.
+
+*** Verification
+
+- test_name: verify_ah_has_no_native_desktop_backends
+  description: The computer-use suites are green on Linux, macOS and Windows with the native backends deleted, and no Agent Harbor source spawns grim, wf-recorder, wtype, wlrctl, screencapture or tesseract for desktop automation.
+  status: pending

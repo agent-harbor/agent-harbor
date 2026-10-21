@@ -12,8 +12,10 @@ use super::{
     BrowserFamily, BrowserInstallation, BrowserProfileInfo, Cookie, CookieError, CookieExpiry,
     CookieReader, CookieValue, CookieWriter, SameSite,
 };
-use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
-use rusqlite::{Connection, OpenFlags, params};
+use ah_foreign_sqlite::{
+    ForeignOpenOptions, ForeignWriteOptions, open_foreign_sqlite, open_foreign_sqlite_read_write,
+};
+use rusqlite::{Connection, params};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -262,12 +264,14 @@ impl ChromiumCookieStore {
 
         let needs_init = prepare_cookie_db_file_for_write(&db_path)?;
 
-        let conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        // The store may be a browser's own (a profile the browser has
+        // written), so it is opened with the untrusted-database hardening
+        // (`ah-foreign-sqlite`): `quick_check` runs before the first write,
+        // and a planted trigger on `cookies` cannot call a function that is
+        // not innocuous when the cookies are inserted. A store that
+        // `prepare_cookie_db_file_for_write` has just created is empty, which
+        // passes the check; the hardened open never creates a file itself.
+        let conn = open_foreign_sqlite_read_write(&db_path, ForeignWriteOptions::new())?;
 
         if needs_init {
             self.initialize_schema(&conn)?;
@@ -649,9 +653,20 @@ fn create_cookie_db_file_owner_only(db_path: &Path) -> Result<bool, CookieError>
     }
 }
 
+/// Without Unix modes the file is created plainly. It must exist before the
+/// hardened read-write open, which never creates a file.
 #[cfg(not(unix))]
-fn create_cookie_db_file_owner_only(_db_path: &Path) -> Result<bool, CookieError> {
-    Ok(true)
+fn create_cookie_db_file_owner_only(db_path: &Path) -> Result<bool, CookieError> {
+    use std::io::ErrorKind;
+
+    match fs::OpenOptions::new().read(true).write(true).create_new(true).open(db_path) {
+        Ok(file) => {
+            drop(file);
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[cfg(unix)]
@@ -1004,6 +1019,44 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// SDS2: the writer opens an existing store with the hardened read-write
+    /// open. A planted trigger that calls `sqlcipher_export()` (not innocuous)
+    /// on every cookie insert is refused under `trusted_schema = OFF` before
+    /// any cookie is written. A plain read-write open would fire it instead
+    /// (the crate's `hardened_write_open.rs` has that control), so this test
+    /// fails if the writer is switched back to one.
+    #[test]
+    fn test_write_cookies_refuses_planted_unsafe_trigger_through_hardened_open() {
+        let dir = TempDir::new().unwrap();
+        let store = ChromiumCookieStore::new(dir.path());
+        let db_path = store.cookie_db_path();
+        let conn = Connection::open(&db_path).unwrap();
+        // The planted function must exist, or a plain open would fail on it
+        // too ("no such function") and the test could not tell them apart.
+        let cipher: String = conn
+            .query_row("PRAGMA cipher_version", [], |row| row.get(0))
+            .unwrap_or_default();
+        assert!(!cipher.is_empty(), "the test needs the SQLCipher engine");
+        store.initialize_schema(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER planted AFTER INSERT ON cookies
+             BEGIN SELECT sqlcipher_export('planted'); END",
+        )
+        .unwrap();
+        drop(conn);
+
+        let error = store.write_cookies(&[sample_cookie()]).unwrap_err();
+        assert!(
+            error.to_string().contains("unsafe use of sqlcipher_export"),
+            "{error}"
+        );
+        let count: i64 = Connection::open(&db_path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM cookies", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "no cookie was written");
     }
 
     #[test]

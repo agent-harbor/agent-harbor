@@ -805,7 +805,11 @@ async fn run() -> Result<()> {
         Some(Commands::Threads(args)) => args.run(&config_result).await,
         Some(Commands::ChatHistory(args)) => args.run(cli.json, &config_result).await,
         Some(Commands::Research(args)) => args.run(&config_result.config, &ah_lib).await,
-        Some(Commands::Spec(args)) => args.run(&config_result.config, &ah_lib, cli.json).await,
+        Some(Commands::Spec(args)) => {
+            args.with_repo_flag(cli.repo.clone())
+                .run(&config_result.config, &ah_lib, cli.json)
+                .await
+        }
         Some(Commands::Plan(args)) => args.run(&config_result.config, &ah_lib, cli.json).await,
         Some(Commands::Exec(args)) => {
             let repo_root =

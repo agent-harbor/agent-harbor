@@ -278,15 +278,25 @@ mod tests {
         assert_eq!(
             registered,
             vec![
-                // Class 1 — halting and stall detection: the conclusion (M7)
-                // and its periodic reminder while the command stays stuck
-                // (M11, `[anti_halting.process_timeouts]`).
+                // Class 1 — halting and stall detection: the hang ladder's
+                // conclusion (M7), its periodic reminder while the command
+                // stays stuck (M11, `[anti_halting.process_timeouts]`), and
+                // the two behavioural detectors' conclusions — the agent
+                // loop detector and the thinking-stall detector (M12).
+                (
+                    "loop.detected".to_string(),
+                    AdmissionClass::HaltingAndStalls
+                ),
                 (
                     "process.timeout".to_string(),
                     AdmissionClass::HaltingAndStalls
                 ),
                 (
                     "stall.concluded".to_string(),
+                    AdmissionClass::HaltingAndStalls
+                ),
+                (
+                    "thinking.stall".to_string(),
                     AdmissionClass::HaltingAndStalls
                 ),
                 // Class 2 — progress from sessions this agent spawned.
@@ -323,7 +333,7 @@ mod tests {
             "the registered set changed: update the spec's enumerated kinds and this \
              assertion together, deliberately",
         );
-        assert_eq!(allowlist.len(), 9);
+        assert_eq!(allowlist.len(), 11);
 
         // Everything the spec explicitly refuses stays refused — `register`
         // admits a kind, never a neighbourhood of it.

@@ -497,7 +497,6 @@ fn is_executable_candidate(path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::test_support::EnvVarGuard;
-    use serial_test::serial;
     use std::io::Write;
     use std::time::SystemTime;
     use tempfile::TempDir;
@@ -558,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn uses_env_override_and_expands_tilde() {
         let (mut log, log_path) = create_test_log("uses_env_override_and_expands_tilde");
 
@@ -587,7 +586,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn codex_prefers_highest_version_on_path() {
         let (mut log, log_path) = create_test_log("codex_prefers_highest_version_on_path");
 
@@ -628,7 +627,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn codex_prefers_user_local_bin_over_nix_store() {
         let (mut log, log_path) = create_test_log("codex_prefers_user_local_bin_over_nix_store");
 
@@ -671,7 +670,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn codex_falls_back_to_nix_store_when_no_local_install() {
         let (mut log, log_path) =
             create_test_log("codex_falls_back_to_nix_store_when_no_local_install");
@@ -709,7 +708,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn falls_back_to_path_when_no_user_candidate() {
         let (mut log, log_path) = create_test_log("falls_back_to_path_when_no_user_candidate");
 

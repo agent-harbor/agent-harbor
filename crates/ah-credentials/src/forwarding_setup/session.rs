@@ -22,7 +22,7 @@ use chrono::Utc;
 use reqwest::Url;
 
 use crate::login_mail_channel::{LoginMailChannel, LoginMailChannelError, PendingLogin};
-use crate::login_sender_profiles::GOOGLE_FORWARDING_CONFIRMATION_PROFILE;
+use crate::login_sender_profiles::FORWARDING_CONFIRMATION_PROFILE_NAMES;
 
 use super::PlaybookError;
 use super::html::{self, FormEdits, FormMethod};
@@ -33,7 +33,7 @@ use super::target::PlaybookTarget;
 /// The sender profiles a `ForwardingSetupSession` may open with: the
 /// providers' forwarding-confirmation profiles, and nothing that carries
 /// login mail.
-pub const FORWARDING_CONFIRMATION_PROFILES: &[&str] = &[GOOGLE_FORWARDING_CONFIRMATION_PROFILE];
+pub const FORWARDING_CONFIRMATION_PROFILES: &[&str] = &FORWARDING_CONFIRMATION_PROFILE_NAMES;
 
 /// The confirmation a provider mailed to the inbound address. The link and
 /// the code are bearer material: `Debug` prints whether each is present.

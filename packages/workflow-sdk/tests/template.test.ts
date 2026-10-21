@@ -78,6 +78,12 @@ describe('quoteArg', () => {
     expect(quoteArg('C:\\plans\\p.org')).toBe('"C:\\\\plans\\\\p.org"');
   });
 
+  it('escapes newlines so a multi-line argument stays on the directive line', () => {
+    const quoted = quoteArg('## Parameters\n\n- one');
+    expect(quoted).toBe('"## Parameters\\n\\n- one"');
+    expect(quoted).not.toContain('\n');
+  });
+
   it('quotes the empty string so it survives as an argument', () => {
     expect(quoteArg('')).toBe('""');
   });

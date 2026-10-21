@@ -388,10 +388,21 @@ impl L1Classifier {
             return (l0_result.category, l0_result.confidence);
         }
 
-        // Count categories across threads
+        // Count categories across threads. A thread classified `Unknown` (a
+        // running thread shows no syscall or wait channel) is the absence of
+        // evidence, not a reading: it dilutes the agreement below, but it
+        // cannot outvote what L0 saw. Counted as a category, one running
+        // thread "agreed" on `Unknown` at full confidence and overrode L0's
+        // busy-loop reading, which also stopped the ladder before L2 could
+        // sample its stack.
         let mut category_counts: HashMap<BlockedCategory, u32> = HashMap::new();
         for thread in threads {
-            *category_counts.entry(thread.category).or_insert(0) += 1;
+            if thread.category != BlockedCategory::Unknown {
+                *category_counts.entry(thread.category).or_insert(0) += 1;
+            }
+        }
+        if category_counts.is_empty() {
+            return (l0_result.category, l0_result.confidence);
         }
 
         // Find the dominant category
@@ -516,6 +527,22 @@ mod tests {
 
         // Should return L0 result when no threads
         assert_eq!(category, BlockedCategory::Unknown);
+        assert!((confidence - 0.5).abs() < f32::EPSILON);
+    }
+
+    /// Threads that show nothing (`Unknown`: a running thread has no
+    /// syscall or wait channel) leave L0's reading as it was, rather than
+    /// overriding it at full confidence.
+    #[test]
+    fn test_aggregate_threads_that_show_nothing_keep_the_l0_reading() {
+        let classifier = L1Classifier::new();
+        let threads = vec![BlockedInfo::new(1, BlockedCategory::Unknown)];
+        let l0_result = Classification::new(BlockedCategory::BusyLoop, 0.5);
+
+        let (category, confidence) =
+            classifier.aggregate_thread_classifications(&threads, &l0_result);
+
+        assert_eq!(category, BlockedCategory::BusyLoop);
         assert!((confidence - 0.5).abs() < f32::EPSILON);
     }
 

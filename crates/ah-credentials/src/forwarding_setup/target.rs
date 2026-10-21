@@ -12,13 +12,18 @@
 //! * a [`PlaybookTarget::Hermetic`] can be built only from a loopback URL
 //!   ([`HermeticEndpoint::new`]);
 //! * [`enforce_window_policy`] refuses [`WindowMode::Hidden`] with any other
-//!   target, and the runner calls it before the first step.
+//!   target, and, for a production target, also requires the browser's
+//!   [`VisibilityEvidence`] to prove the window is visible (a browser that
+//!   only *claims* a visible mode is not enough). The runner calls it before
+//!   the first step.
 
 use std::net::IpAddr;
 
 use reqwest::Url;
 
 use super::PlaybookError;
+use super::browser::VisibilityEvidence;
+use super::provider::MailProvider;
 
 /// The kind of browser window a playbook drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,21 +127,55 @@ impl PlaybookTarget {
             Self::Hermetic(endpoint) => origin == endpoint.origin(),
         }
     }
+
+    /// The origins `provider`'s settings pages live on under this target:
+    /// the only origins a setup browser's `goto` may load (the mock's origin
+    /// for a hermetic target).
+    pub fn settings_origins(&self, provider: MailProvider) -> Vec<String> {
+        match self {
+            Self::Production => provider.settings_origins().iter().map(|o| o.to_string()).collect(),
+            Self::Hermetic(endpoint) => vec![endpoint.origin()],
+        }
+    }
+
+    /// The origins of the popups `provider`'s settings pages open (Gmail's
+    /// forwarding confirmation dialog); a popup there becomes the active page.
+    pub fn dialog_origins(&self, provider: MailProvider) -> Vec<String> {
+        match self {
+            Self::Production => provider.dialog_origins().iter().map(|o| o.to_string()).collect(),
+            Self::Hermetic(endpoint) => vec![endpoint.origin()],
+        }
+    }
 }
 
-/// Refuse a hidden window unless the target is a hermetic mock.
+/// Refuse a hidden window unless the target is a hermetic mock, and, for a
+/// production target, a window whose `evidence` does not prove it visible
+/// (or that brought no evidence).
 pub fn enforce_window_policy(
     window: WindowMode,
+    evidence: Option<&VisibilityEvidence>,
     target: &PlaybookTarget,
 ) -> Result<(), PlaybookError> {
-    if window == WindowMode::Hidden && !target.is_hermetic() {
+    if target.is_hermetic() {
+        return Ok(());
+    }
+    if window == WindowMode::Hidden {
         return Err(PlaybookError::HiddenWindowRefused);
     }
-    Ok(())
+    match evidence {
+        Some(evidence) if evidence.is_visible() => Ok(()),
+        Some(evidence) => Err(PlaybookError::WindowNotVisible(
+            evidence.failure().unwrap_or_default(),
+        )),
+        None => Err(PlaybookError::WindowNotVisible(
+            "the browser offered no visibility evidence".to_string(),
+        )),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::browser::WindowBounds;
     use super::*;
 
     #[test]
@@ -162,14 +201,58 @@ mod tests {
     #[test]
     fn hidden_window_only_with_a_hermetic_target() {
         let hermetic = PlaybookTarget::hermetic("http://127.0.0.1:1").unwrap();
-        assert!(enforce_window_policy(WindowMode::Hidden, &hermetic).is_ok());
+        let production = PlaybookTarget::Production;
+        let visible = VisibilityEvidence {
+            headed: true,
+            window_state: "maximized".into(),
+            width: 1280,
+            height: 900,
+            visibility_state: "visible".into(),
+            bounds: Some(WindowBounds {
+                left: 0,
+                top: 0,
+                width: 1280,
+                height: 900,
+            }),
+            work_areas: vec![WindowBounds {
+                left: 0,
+                top: 0,
+                width: 1280,
+                height: 1000,
+            }],
+            product: Some("Chrome/141.0.0.0".into()),
+            ..VisibilityEvidence::hidden()
+        };
+        assert!(enforce_window_policy(WindowMode::Hidden, None, &hermetic).is_ok());
         assert!(matches!(
-            enforce_window_policy(WindowMode::Hidden, &PlaybookTarget::Production),
+            enforce_window_policy(WindowMode::Hidden, Some(&visible), &production),
             Err(PlaybookError::HiddenWindowRefused)
         ));
-        for visible in [WindowMode::OperatorBrowser, WindowMode::VisibleManaged] {
-            assert!(enforce_window_policy(visible, &PlaybookTarget::Production).is_ok());
+        for mode in [WindowMode::OperatorBrowser, WindowMode::VisibleManaged] {
+            assert!(enforce_window_policy(mode, Some(&visible), &production).is_ok());
+            // A claimed visible mode without evidence, or with evidence that
+            // fails, is refused.
+            assert!(matches!(
+                enforce_window_policy(mode, None, &production),
+                Err(PlaybookError::WindowNotVisible(_))
+            ));
+            let minimized = VisibilityEvidence {
+                window_state: "minimized".into(),
+                ..visible.clone()
+            };
+            assert!(matches!(
+                enforce_window_policy(mode, Some(&minimized), &production),
+                Err(PlaybookError::WindowNotVisible(_))
+            ));
         }
+        assert_eq!(
+            production.settings_origins(MailProvider::ConsumerGmail),
+            ["https://mail.google.com"]
+        );
+        assert_eq!(
+            hermetic.dialog_origins(MailProvider::ConsumerGmail),
+            ["http://127.0.0.1:1"]
+        );
     }
 
     #[test]

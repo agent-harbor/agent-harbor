@@ -620,6 +620,12 @@ x509-parser = "0.16"
 # command-trace shim from the build directory; `testing::require_fresh`
 # refuses a stale one rather than letting the test pass vacuously.
 ah-command-relay = { workspace = true }
+# Credential-Automation M23 CM5 part A2: `forwarding_setup_browser_m23` drives the
+# real setup window against the hermetic Gmail mock.
+ah-cred-test-server = { path = "../ah-cred-test-server" }
+# Credential-Automation M23 CM5 part B: the `setup --json` tests drive the real
+# Yahoo playbook against the hermetic mock in the hidden `FormBrowser`.
+ah-credentials = { workspace = true, features = ["test-support"] }
 ah-credentials-tests = { path = "../ah-credentials-tests" }
 # Task-Resource-Management M12: the live Tart+Incus container substrate for the
 # two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
@@ -647,6 +653,13 @@ ah-test-paths = { workspace = true }
 # the whole process tree they start (recorder, launcher, agent, its MCP servers
 # and commands) on success, failure, panic and termination signals.
 ah-test-process-tree = { workspace = true }
+# M13's acceptance gate: the walk validates its own component list through
+# `AcceptancePath`, so a run with a mocked executor or a hand-rolled enrollment
+# is refused at setup rather than passing and proving nothing.
+# The live-recorder anti-halting harness (`tests/common/takeover_session.rs`
+# re-exports it): the real `ah agent record` session, its queue and the
+# stand-in agent harnesses, shared with the two stuck-command suites.
+anti-halting-recorded-harness = { workspace = true }
 assert_cmd = "2.0"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["tokio", "macros"] }
@@ -666,9 +679,6 @@ ed25519-dalek = { version = "2.2", default-features = false, features = [
 # test targets inherit — see the comment there.
 # T15.3 Schema validation tests - agentharborfs-proto already in main dependencies
 ethereum_ssz = { workspace = true }
-# M13's acceptance gate: the walk validates its own component list through
-# `AcceptancePath`, so a run with a mocked executor or a hand-rolled enrollment
-# is refused at setup rather than passing and proving nothing.
 fleet-connect-e2e = { path = "../../tests/fleet-connect-e2e" }
 futures = { workspace = true }
 futures-core = "0.3"

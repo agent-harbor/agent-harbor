@@ -5588,6 +5588,14 @@ impl LocalServices for InVmLocalServices {
             args: spawn_args,
             spawn_identity,
             env_vars,
+            // M12: an unattended launch gets the proactive non-interactive
+            // defaults, so every command the agent runs in the VM inherits
+            // the prompt-suppressing environment
+            // (`specs/Agent-Anti-Halting.md` § "Proactive Non-Interactive
+            // Defaults"). This path builds its own recorder configuration
+            // rather than going through `ah agent record`, so it carries the
+            // request's own answer.
+            non_interactive: request.non_interactive,
             session_socket_path: None,
             pty_cols: cols,
             pty_rows: rows,
@@ -6904,7 +6912,11 @@ fn spawn_cmdtrace_server_with_trigger(
                     // allowlist ops are handled by the ACP client's allowlist
                     // authority. Ignore them here.
                     ah_command_trace_proto::Request::AllowlistInsert(_)
-                    | ah_command_trace_proto::Request::AllowlistMatchConsume(_) => {
+                    | ah_command_trace_proto::Request::AllowlistMatchConsume(_)
+                    // The exec-time veto is answered by the CommandTraceServer
+                    // itself (from the session's removal policy), never by a
+                    // recorder-side sink. @spec specs/Agent-Safety-Prompts.md
+                    | ah_command_trace_proto::Request::ExecCheck(_) => {
                         return None;
                     }
                 };

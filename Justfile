@@ -232,6 +232,13 @@ CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON := "-p ah-fs-snapshots-daemon"
 # those tests (they must not skip), so the package has to be built before
 # nextest starts.
 CARGO_BUILD_HANG_DIAG_FIXTURES := "-p ah-hang-diag-fixtures"
+# The stuck-command scenario fixtures (`stuck_stdin`, `stuck_deadlock`, ...),
+# spawned by path from `target/debug` by the two stuck-command suites
+# (`tests/e2e-tests/acp-client-runs-scenario/tests/stuck_command_scenarios.rs`
+# and `tests/agent-matrix/stuck-commands`), which drive them through a real
+# `ah agent record` session. Same rationale as the hang fixtures above: a
+# missing fixture must fail those tests, not make them skip.
+CARGO_BUILD_STUCK_BINARIES := "-p stuck-binaries"
 # The remote-session daemon bin is deployed+launched by the SSH-remote loopback
 # tests (ah-remote-session, ah-cli), so it must be freshly built for them.
 CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
@@ -253,6 +260,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AGENTHARBORFS_DAEMON + " " + \
   CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON + " " + \
   CARGO_BUILD_HANG_DIAG_FIXTURES + " " + \
+  CARGO_BUILD_STUCK_BINARIES + " " + \
   CARGO_BUILD_AGENTHARBORFS_INTERPOSE_TEST + " " + \
   CARGO_BUILD_DEBUGGING_ENFORCEMENT + " " + \
   CARGO_BUILD_TUI_TESTING + " " + \

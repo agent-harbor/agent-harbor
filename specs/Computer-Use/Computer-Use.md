@@ -986,6 +986,8 @@ The following questions from earlier drafts have been resolved:
 
 ### Related Specifications
 
+- [GuiAssert-Substrate](GuiAssert-Substrate.md) — GuiAssert as the desktop substrate behind `ah desktop`: transports, verb and error mapping, opt-in selection, and the per-platform parity gates
+- [VM-Powered-Computer-Use](VM-Powered-Computer-Use.md) — Visual-only driving of a guest VM through its hypervisor's screen
 - [Browser-Automation](../Browser-Automation/README.md) — Web application automation via Playwright
 - [Agent-Browser-Profiles](../Agent-Browsers/Agent-Browser-Profiles.md) — Profile management for persistent sessions
 - [Cloud-Automation](../../milestones/Cloud-Automation.status.md) — Cloud agent integration status

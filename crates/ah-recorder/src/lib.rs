@@ -10,6 +10,10 @@
 // See: specs/ah-agent-record.md for complete specification
 
 pub mod command_exec;
+/// The enforcement self-test: whether this session's exec-time veto actually
+/// works, recorded on the session for the auto-accept gate to read.
+/// @spec specs/Agent-Safety-Prompts.md § "Enforcement self-test"
+pub mod enforcement_self_test;
 pub mod event_fusion;
 pub mod format;
 pub mod ipc;
@@ -35,6 +39,9 @@ pub mod writer;
 
 // Re-export key types for convenience
 pub use command_exec::{EnvVar, SpawnAck, SpawnRequest};
+pub use enforcement_self_test::{
+    EnforcementSelfTest, SelfTestOutcome, session_is_veto_live, session_veto_status,
+};
 pub use event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
 pub use format::{
     AhrBlockHeader, REC_DATA, REC_RESIZE, REC_SNAPSHOT, REC_SNAPSHOT_BLOB, REC_SNAPSHOT_INDEX,

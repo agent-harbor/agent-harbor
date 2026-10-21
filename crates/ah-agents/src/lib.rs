@@ -345,11 +345,11 @@ pub use terminal_interceptor::{
 
 // Re-export command trace bridge types
 pub use command_trace_bridge::{
-    AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch, CommandTakeover,
-    CommandTraceBridge, CommandTraceBridgeConfig, EnvScriptLaunch, LiveAntiHalting,
-    LiveAntiHaltingInput, LiveAntiHaltingSetup, agent_shim_incompatibility, convert_command_end,
-    convert_request_to_session_event, env_script_launch, recorded_image_blocker,
-    recorded_image_blocker_in, shim_environment_vars,
+    AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
+    CommandTakeover, CommandTraceBridge, CommandTraceBridgeConfig, EnvScriptLaunch,
+    LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup, agent_shim_incompatibility,
+    convert_command_end, convert_request_to_session_event, env_script_launch,
+    recorded_image_blocker, recorded_image_blocker_in, shim_environment_vars,
 };
 #[cfg(unix)]
 pub use command_trace_bridge::{RelayTakeover, find_relay_binary};
@@ -664,6 +664,7 @@ mod tests {
     /// set `current_dir` and never touched `PWD`, so `child_pwd_override` returned
     /// `None`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn pwd_sensitive_agents_pin_the_workspace_through_cwd_and_pwd() {
         let mut checked: Vec<&str> = Vec::new();
         let mut unavailable: Vec<(&str, String)> = Vec::new();
@@ -725,6 +726,7 @@ mod tests {
     /// The ACP bridge and the GUI-class agents have no agent command line for
     /// these arguments and are refused upstream, so they are not listed.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn every_cli_adapter_forwards_passthrough_args_verbatim() {
         const CLI_AGENTS: &[&str] = &[
             #[cfg(feature = "claude")]

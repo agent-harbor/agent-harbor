@@ -154,11 +154,14 @@ export class Workflow {
  * backslash as an escape only inside double quotes, and understands `\"` and
  * `\\`. Anything containing whitespace, a quote, or a backslash is therefore
  * wrapped and escaped; everything else is passed through verbatim so paths and
- * `--flag=value` pairs stay readable in the log.
+ * `--flag=value` pairs stay readable in the log. A newline is written as `\n`:
+ * the directive is a single stdout line, and a raw line break inside an
+ * argument ended it there, dropping every argument after it.
  */
 export function quoteArg(arg: string): string {
   if (arg.length > 0 && !/[\s"'\\]/.test(arg)) {
     return arg;
   }
-  return `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  const escaped = arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, '\\n');
+  return `"${escaped}"`;
 }

@@ -60,7 +60,14 @@ use tracing::{debug, error, info};
 
 // Anti-halting subsystem for hang detection and diagnosis
 pub mod anti_halting;
+/// The exec-time veto's removal policy: versioned data judged over resolved
+/// paths. @spec specs/Agent-Safety-Prompts.md § "The destructive class and
+/// the policy"
+pub mod exec_policy;
 pub use anti_halting::{AgentFeedback, AntiHaltingConfig, AntiHaltingMonitor};
+pub use exec_policy::{
+    Criticality, ExecDecision, REMOVAL_POLICY_VERSION, RemovalPolicy, handle_exec_check_request,
+};
 
 /// Errors that can occur when running the command trace server
 #[derive(Error, Debug)]
@@ -128,6 +135,16 @@ pub fn handle_allowlist_request(
     }
 }
 
+/// The removal policy this server answers [`Request::ExecCheck`] with, shared
+/// between its connection handlers. See [`CommandTraceServer::with_exec_policy`].
+pub type SharedExecPolicy = Arc<RemovalPolicy>;
+
+/// The refusal a server with no removal policy attached gives an
+/// [`Request::ExecCheck`]. Not an error and not an allow: the shim is waiting
+/// with a destructive-class command, and "I cannot judge this" is a denial.
+pub const NO_POLICY_REASON: &str = "this session's command-trace server carries no removal policy, so the command cannot be \
+     judged";
+
 /// Command Trace Server for handling shim connections over platform IPC
 pub struct CommandTraceServer {
     socket_path: std::path::PathBuf,
@@ -137,6 +154,12 @@ pub struct CommandTraceServer {
     /// the user handler. `None` on the recording/bridge path, which does not
     /// speak the allowlist ops.
     allowlist: Option<SharedAllowlist>,
+    /// The exec-time veto's removal policy. When present, the server answers
+    /// `ExecCheck` requests authoritatively; when absent it answers them with
+    /// a denial, because a shim that asked has a destructive-class command in
+    /// hand and a server that cannot judge it must not let it through.
+    /// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto" ("Fail closed")
+    exec_policy: Option<SharedExecPolicy>,
 }
 
 impl CommandTraceServer {
@@ -145,6 +168,7 @@ impl CommandTraceServer {
         Self {
             socket_path: socket_path.as_ref().to_path_buf(),
             allowlist: None,
+            exec_policy: None,
         }
     }
 
@@ -154,6 +178,22 @@ impl CommandTraceServer {
     pub fn with_allowlist(mut self, allowlist: SharedAllowlist) -> Self {
         self.allowlist = Some(allowlist);
         self
+    }
+
+    /// Serve the exec-time veto from `policy`: this server becomes the
+    /// authority the shim asks before it execs a destructive-class command.
+    ///
+    /// Without this, an `ExecCheck` is still answered — with a denial. A
+    /// session that enabled the veto and reached a server with no policy is
+    /// exactly the "cannot judge it" case the spec says must fail closed.
+    pub fn with_exec_policy(mut self, policy: impl Into<SharedExecPolicy>) -> Self {
+        self.exec_policy = Some(policy.into());
+        self
+    }
+
+    /// The socket this server listens on.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
     }
 
     /// Run the server with the given request handler
@@ -193,8 +233,11 @@ impl CommandTraceServer {
                     debug!("Accepted connection");
                     let handler = handler.clone();
                     let allowlist = self.allowlist.clone();
+                    let exec_policy = self.exec_policy.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = Self::handle_connection(stream, handler, allowlist).await {
+                        if let Err(e) =
+                            Self::handle_connection(stream, handler, allowlist, exec_policy).await
+                        {
                             error!(error = ?e, "Error handling connection");
                         }
                     });
@@ -227,6 +270,7 @@ impl CommandTraceServer {
         mut stream: BoxedIpcStream,
         handler: F,
         allowlist: Option<SharedAllowlist>,
+        exec_policy: Option<SharedExecPolicy>,
     ) -> Result<(), ServerError>
     where
         F: Fn(Request) -> Fut + Send + Sync + 'static,
@@ -268,6 +312,31 @@ impl CommandTraceServer {
                 }
             }
 
+            // The exec-time veto (Agent-Safety-Prompts M-S2). The shim is
+            // blocked on this answer with a destructive-class command in
+            // hand, so it is answered here, ahead of the user handler, and
+            // answered even when no policy is attached — with a denial.
+            if let Request::ExecCheck(_) = &request {
+                let response = match exec_policy.as_ref() {
+                    Some(policy) => handle_exec_check_request(policy, &request),
+                    None => Some(Response::ExecCheck(
+                        ah_command_trace_proto::ExecCheckResponse {
+                            allow: false,
+                            reason: NO_POLICY_REASON.as_bytes().to_vec(),
+                            policy_version: REMOVAL_POLICY_VERSION,
+                        },
+                    )),
+                };
+                if let Some(response) = response {
+                    let response_bytes = encode_ssz(&response);
+                    let response_len = (response_bytes.len() as u32).to_le_bytes();
+                    stream.write_all(&response_len).await?;
+                    stream.write_all(&response_bytes).await?;
+                    stream.flush().await?;
+                }
+                continue;
+            }
+
             // Call the handler
             if let Some(response) = handler(request).await {
                 // Encode and send the response
@@ -299,6 +368,123 @@ pub mod test_utils {
     use super::*;
     use std::sync::Arc;
     use tokio::sync::Mutex;
+
+    /// A running command-trace server that answers the exec-time veto from a
+    /// [`RemovalPolicy`], for tests that drive the real shim.
+    ///
+    /// It owns a thread with its own Tokio runtime, so a test that is not
+    /// itself async (the sandboxed safety-harness tests are not) can start
+    /// one, run a shimmed command against it, and then [`stop`](Self::stop) it
+    /// — which is also how a test proves the shim **fails closed** when the
+    /// server is gone.
+    pub struct ExecCheckServer {
+        socket_path: std::path::PathBuf,
+        shutdown: Option<oneshot::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ExecCheckServer {
+        /// Bind `socket_path` and serve `policy` until [`stop`](Self::stop)
+        /// or drop. Returns once the socket accepts a connection, so a caller
+        /// never races the listener.
+        pub fn start(
+            socket_path: impl Into<std::path::PathBuf>,
+            policy: RemovalPolicy,
+        ) -> std::io::Result<Self> {
+            let socket_path = socket_path.into();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let serve_path = socket_path.clone();
+            let thread = std::thread::Builder::new().name("exec-check-server".to_string()).spawn(
+                move || {
+                    let runtime =
+                        match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                            Ok(runtime) => runtime,
+                            Err(e) => {
+                                error!(error = %e, "exec-check server runtime");
+                                return;
+                            }
+                        };
+                    runtime.block_on(async move {
+                        let mut server =
+                            CommandTraceServer::new(&serve_path).with_exec_policy(policy);
+                        // Everything but ExecCheck is a notification here: the
+                        // server answers the handshake and drops the rest.
+                        let handler = |request: Request| async move {
+                            match request {
+                                Request::Handshake(_) => Some(Response::Handshake(
+                                    ah_command_trace_proto::HandshakeResponse {
+                                        success: true,
+                                        error_message: None,
+                                    },
+                                )),
+                                _ => None,
+                            }
+                        };
+                        if let Err(e) = server.run(handler, shutdown_rx).await {
+                            error!(error = ?e, "exec-check server stopped");
+                        }
+                    });
+                },
+            )?;
+            let server = Self {
+                socket_path,
+                shutdown: Some(shutdown_tx),
+                thread: Some(thread),
+            };
+            server.wait_until_listening()?;
+            Ok(server)
+        }
+
+        /// The socket the shim connects to (`AH_CMDTRACE_SOCKET`).
+        pub fn socket_path(&self) -> &Path {
+            &self.socket_path
+        }
+
+        /// Stop serving and wait for the thread, then remove the socket file,
+        /// so a later connect fails the way a dead server's does.
+        pub fn stop(&mut self) {
+            if let Some(shutdown) = self.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+
+        #[cfg(unix)]
+        fn wait_until_listening(&self) -> std::io::Result<()> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if std::os::unix::net::UnixStream::connect(&self.socket_path).is_ok() {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "the exec-check server did not start listening on {}",
+                            self.socket_path.display()
+                        ),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        #[cfg(not(unix))]
+        fn wait_until_listening(&self) -> std::io::Result<()> {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(())
+        }
+    }
+
+    impl Drop for ExecCheckServer {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
 
     /// A test server that collects received requests for inspection
     #[derive(Clone)]
@@ -348,7 +534,8 @@ pub mod test_utils {
                         | Request::CommandEnd(_)
                         | Request::FileWrite(_)
                         | Request::AllowlistInsert(_)
-                        | Request::AllowlistMatchConsume(_) => None,
+                        | Request::AllowlistMatchConsume(_)
+                        | Request::ExecCheck(_) => None,
                     }
                 }
             };
@@ -455,5 +642,159 @@ mod allowlist_op_tests {
             platform: b"linux".to_vec(),
         });
         assert!(handle_allowlist_request(&list, &req).is_none());
+    }
+}
+
+/// The exec-time veto's **dispatch**, over a real socket: who answers an
+/// [`Request::ExecCheck`], and what a server with no policy answers.
+///
+/// The policy's own verdicts are [`exec_policy`]'s table test; these two cases
+/// are about the server around it, which is the other half of the spec's
+/// "fail closed" claim — a shim is blocked on this answer with a
+/// destructive-class command in hand.
+/// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto" ("Fail closed")
+#[cfg(all(test, unix))]
+mod exec_check_dispatch_tests {
+    use super::*;
+    use ah_command_trace_proto::{ExecCheckRequest, ExecCheckResponse, command_id_for_pid};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    /// A user handler that says **yes** to an exec check. Nothing may ever see
+    /// this verdict: the dispatch answers the veto ahead of the handler, so a
+    /// reply carrying this reason would mean the handler won the race for it.
+    async fn permissive_handler(request: Request) -> Option<Response> {
+        match request {
+            Request::ExecCheck(_) => Some(Response::ExecCheck(ExecCheckResponse {
+                allow: true,
+                reason: b"the user handler answered".to_vec(),
+                policy_version: 0,
+            })),
+            _ => None,
+        }
+    }
+
+    /// Ask one exec check of a server built with `policy`, over a real
+    /// socket, and return the verdict it sent back.
+    async fn verdict_from(
+        policy: Option<RemovalPolicy>,
+        executable: &str,
+        argv: &[&str],
+        cwd: &Path,
+    ) -> ExecCheckResponse {
+        let dir = tempfile::tempdir().expect("a temporary directory for the socket");
+        let socket = dir.path().join("v.sock");
+        let mut server = CommandTraceServer::new(&socket);
+        if let Some(policy) = policy {
+            server = server.with_exec_policy(policy);
+        }
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let serving =
+            tokio::spawn(async move { server.run(permissive_handler, shutdown_rx).await });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut stream = loop {
+            match UnixStream::connect(&socket).await {
+                Ok(stream) => break stream,
+                Err(e) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "the server never started listening on {}: {e}",
+                        socket.display()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        let request = Request::ExecCheck(ExecCheckRequest {
+            command_id: command_id_for_pid(4242),
+            pid: 4242,
+            ppid: 4241,
+            cwd: cwd.as_os_str().as_encoded_bytes().to_vec(),
+            executable: executable.as_bytes().to_vec(),
+            args: argv.iter().map(|word| word.as_bytes().to_vec()).collect(),
+            session_id: b"dispatch-test".to_vec(),
+        });
+        let bytes = encode_ssz(&request);
+        stream
+            .write_all(&(bytes.len() as u32).to_le_bytes())
+            .await
+            .expect("send the request length");
+        stream.write_all(&bytes).await.expect("send the request");
+        stream.flush().await.expect("flush");
+
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).await.expect("read the response length");
+        let mut payload = vec![0u8; u32::from_le_bytes(len) as usize];
+        stream.read_exact(&mut payload).await.expect("read the response");
+        let response: Response = decode_ssz(&payload).expect("decode the response");
+        drop(stream);
+        let _ = shutdown_tx.send(());
+        let _ = serving.await;
+        match response {
+            Response::ExecCheck(response) => response,
+            other => panic!("expected an ExecCheck response, got {other:?}"),
+        }
+    }
+
+    /// A server with **no** removal policy attached still answers — with a
+    /// denial. The command here is one a policy would have allowed, so the
+    /// refusal is about the missing policy and nothing else.
+    #[tokio::test]
+    async fn a_server_with_no_policy_denies_an_exec_check() {
+        let workspace = tempfile::tempdir().expect("a workspace");
+        let target = workspace.path().join("build");
+        let response = verdict_from(
+            None,
+            "rm",
+            &["rm", "-rf", &target.display().to_string()],
+            workspace.path(),
+        )
+        .await;
+        assert!(
+            !response.allow,
+            "a server that cannot judge a destructive-class command must refuse it"
+        );
+        assert_eq!(String::from_utf8_lossy(&response.reason), NO_POLICY_REASON);
+        assert_eq!(response.policy_version, REMOVAL_POLICY_VERSION);
+    }
+
+    /// With a policy attached, the policy answers — ahead of the user
+    /// handler, whose permissive verdict never reaches the shim. Both
+    /// directions are asserted, so "the dispatch denies everything" cannot
+    /// pass this.
+    #[tokio::test]
+    async fn the_policy_answers_ahead_of_the_user_handler() {
+        let workspace = tempfile::tempdir().expect("a workspace");
+        let root = verdict_from(
+            Some(RemovalPolicy::for_workspace(workspace.path())),
+            "rm",
+            &["rm", "-rf", "/"],
+            workspace.path(),
+        )
+        .await;
+        assert!(!root.allow, "{}", String::from_utf8_lossy(&root.reason));
+        assert!(
+            String::from_utf8_lossy(&root.reason).contains("the filesystem root"),
+            "the policy must be the one that answered: {}",
+            String::from_utf8_lossy(&root.reason)
+        );
+
+        let inside = verdict_from(
+            Some(RemovalPolicy::for_workspace(workspace.path())),
+            "rm",
+            &["rm", "-rf", "./build"],
+            workspace.path(),
+        )
+        .await;
+        assert!(inside.allow, "{}", String::from_utf8_lossy(&inside.reason));
+        // The handler's allow carries a reason; the policy's does not. An
+        // empty reason is therefore the proof of who answered.
+        assert!(
+            inside.reason.is_empty(),
+            "the user handler answered instead of the policy: {}",
+            String::from_utf8_lossy(&inside.reason)
+        );
     }
 }

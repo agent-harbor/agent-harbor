@@ -1,6 +1,23 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+//! Transparent request capture, end to end through `ah`, the recorder, the
+//! real `llm-api-proxy` MITM and the command-trace shim, checked on the AHR the
+//! recorder writes.
+//!
+//! Stand-ins, and why each is needed:
+//! - Provider endpoints are local HTTPS/HTTP fixtures (`start_upstream_https`,
+//!   `start_backend_http`): hermetic tests must never reach a real provider
+//!   (`specs/LLM-Request-Capture.md`).
+//! - The matrix's "agent" is `https_origin_client`, a small HTTPS client that
+//!   sends a provider-shaped request, because a real agent CLI needs a real
+//!   account and a real model.
+//! - The host-home launch tests (HL3) run the real `ah <agent>` launchers
+//!   against `fake_agent_cli`, installed through each agent's binary override:
+//!   what they check is what Agent Harbor records and tells the agent, not what
+//!   the agent does, and the stand-in records the environment it was given.
+//!   They use fake credentials and temporary HOME and `AH_HOME` directories.
+
 use std::{
     fs::OpenOptions,
     io::Write as _,
@@ -433,6 +450,370 @@ async fn no_monitoring_ahr_records_degraded_capability_without_llm_events() {
     assert_eq!(monitoring["event_fusion"], "session-files-only");
 }
 
+/// A stand-in agent for the host-home launch composition, launched through its
+/// real `ah <launcher>` direct launcher with its binary override.
+struct StandInAgent {
+    launcher: &'static str,
+    binary_env: &'static str,
+    /// Fake provider credentials, so the adapter needs no login.
+    fake_env: &'static [(&'static str, &'static str)],
+    /// Whether the recorder fuses this agent's native session files (FM1),
+    /// which keeps `event_fusion` "full" without request capture.
+    has_session_watcher: bool,
+}
+
+const STAND_IN_CLAUDE: StandInAgent = StandInAgent {
+    launcher: "claude",
+    binary_env: "AH_CLAUDE_BINARY",
+    fake_env: &[("ANTHROPIC_API_KEY", "test-key-not-a-real-credential")],
+    has_session_watcher: true,
+};
+
+const STAND_IN_AMP: StandInAgent = StandInAgent {
+    launcher: "amp",
+    binary_env: "AH_AMP_BINARY",
+    fake_env: &[("AMP_API_KEY", "test-key-not-a-real-credential")],
+    has_session_watcher: false,
+};
+
+/// What one recorded host-home launch left behind.
+struct HostHomeLaunch {
+    events: Vec<SessionEvent>,
+    /// `AH_MONITORING_CAPABILITIES` as the agent process saw it.
+    agent_capabilities: serde_json::Value,
+    log_path: PathBuf,
+}
+
+/// Run the wrapper's composition, `ah <agent> --no-sandbox --working-copy
+/// in-place --fs-snapshots disable --home-isolation host`, recorded to an AHR,
+/// with request capture requested, against a `fake_agent_cli` stand-in.
+///
+/// `env` is added to the launch environment and `removed_env` taken out of it,
+/// on top of the isolation every case gets: temporary HOME (`_AH_TEST_HOME`)
+/// and `AH_HOME`, a fresh git workspace, no inherited capture overrides.
+async fn run_recorded_host_home_launch(
+    ah: &Path,
+    agent: &StandInAgent,
+    label: &str,
+    env: &[(&str, std::ffi::OsString)],
+    removed_env: &[&str],
+) -> HostHomeLaunch {
+    let log_path = unique_test_log(&format!("{label}-{}", agent.launcher));
+    let temp = tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    let stand_in_dir = temp.path().join("stand-in");
+    for dir in [&workspace, &stand_in_dir] {
+        std::fs::create_dir_all(dir).expect("create launch directory");
+    }
+    for args in [
+        &["init", "--quiet"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=hl3-test",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        let status = StdCommand::new("git")
+            .args(args)
+            .current_dir(&workspace)
+            .status()
+            .expect("run git");
+        assert!(
+            status.success(),
+            "git {args:?} failed in the test workspace"
+        );
+    }
+
+    let fake_agent_cli = ah_test_paths::find_executable("fake_agent_cli").unwrap_or_else(|| {
+        panic!(
+            "`fake_agent_cli` not found. Build it with: cargo build -p ah-agents \
+             (`just test-rust-package ah-command-trace-e2e-tests` pre-builds it)"
+        )
+    });
+    let argv_log = temp.path().join("argv.log");
+    let env_log = temp.path().join("env.log");
+    let stand_in = ah_agents::fake_agent_cli::install(
+        &fake_agent_cli,
+        &stand_in_dir,
+        agent.launcher,
+        &ah_agents::fake_agent_cli::FakeAgentCli {
+            argv_log: Some(argv_log.clone()),
+            append_log: Some(ah_agents::fake_agent_cli::FakeAppendLog::new(
+                &env_log,
+                vec![(
+                    "capabilities",
+                    ah_agents::fake_agent_cli::FakeLogValue::Env(
+                        "AH_MONITORING_CAPABILITIES".to_string(),
+                    ),
+                )],
+            )),
+            // Version probes read this; the launch itself ignores it.
+            stdout: "0.0.0".to_string(),
+            ..Default::default()
+        },
+    )
+    .expect("install the stand-in agent");
+
+    let ahr_path = temp.path().join("session.ahr");
+    let mut cmd = Command::new(ah);
+    cmd.arg(agent.launcher)
+        .args([
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--home-isolation",
+            "host",
+            "--cwd",
+        ])
+        .arg(&workspace)
+        .current_dir(&workspace)
+        .env(agent.binary_env, &stand_in)
+        .env("AH_RECORD_OUT_FILE", &ahr_path)
+        .env("AH_REQUEST_CAPTURE", "1")
+        .env("NO_COLOR", "1");
+    for key in [
+        "AH_REQUEST_CAPTURE_ACTIVE",
+        "AH_REQUEST_CAPTURE_ROUTES",
+        "AH_REQUEST_CAPTURE_ROUTE",
+        "AH_REQUEST_CAPTURE_ORIGINS",
+        "AH_REQUEST_CAPTURE_BACKEND",
+        "AH_REQUEST_CAPTURE_OUT_DIR",
+        "AH_NOTIFICATION_SOCKET",
+    ]
+    .iter()
+    .chain(removed_env)
+    {
+        cmd.env_remove(key);
+    }
+    for (key, value) in agent.fake_env {
+        cmd.env(key, value);
+    }
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    apply_isolated_agent_harbor_env(&mut cmd, temp.path());
+    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+
+    let output = timeout(RECORD_TIMEOUT, cmd.output())
+        .await
+        .unwrap_or_else(|_| panic!("ah {} ({label}) timed out", agent.launcher))
+        .unwrap_or_else(|error| panic!("run ah {} ({label}): {error}", agent.launcher));
+    write_command_log(&log_path, &output);
+    let recorded_argv = std::fs::read_to_string(&argv_log).unwrap_or_default();
+    let recorded_env = std::fs::read_to_string(&env_log).unwrap_or_default();
+    append_fixture_log(
+        &log_path,
+        &format!(
+            "\n--- stand-in argv ---\n{recorded_argv}\n--- stand-in env ---\n{recorded_env}\n"
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "ah {} ({label}) must still launch when request capture is unavailable; log={} size={} bytes",
+        agent.launcher,
+        log_path.display(),
+        file_size(&log_path)
+    );
+    // The fake appends one block per invocation; version probes run it too,
+    // and the launch itself is the last invocation.
+    let agent_capabilities = recorded_env
+        .lines()
+        .filter_map(|line| line.strip_prefix("capabilities: "))
+        .next_back()
+        .map(|json| serde_json::from_str(json).expect("agent capabilities JSON"))
+        .unwrap_or_else(|| {
+            panic!(
+                "ah {} ({label}): the stand-in agent never ran; log={}",
+                agent.launcher,
+                log_path.display()
+            )
+        });
+
+    let events = session_events_from_ahr(&ahr_path);
+    append_fixture_log(
+        &log_path,
+        &format!(
+            "--- capability events ---\n{:#?}\n",
+            all_monitoring_capabilities(&events)
+        ),
+    );
+    HostHomeLaunch {
+        events,
+        agent_capabilities,
+        log_path,
+    }
+}
+
+/// The recording of a launch whose request capture did not run reports it:
+/// monitoring on, no request capture, the command-trace/session-hook profile,
+/// no proxy socket, shielding off, and no `LlmRequest` event. The agent was
+/// told the same through `AH_MONITORING_CAPABILITIES`.
+fn assert_uncaptured_recording(launch: &HostHomeLaunch, agent: &StandInAgent, label: &str) {
+    let context = format!(
+        "ah {} ({label}); log={}",
+        agent.launcher,
+        launch.log_path.display()
+    );
+    let monitoring = monitoring_capabilities(&launch.events);
+    assert_eq!(monitoring["enabled"], true, "{context}");
+    assert_eq!(
+        monitoring["llm_request_capture"], false,
+        "the recording must not claim request capture that never ran: {context}"
+    );
+    assert_eq!(
+        monitoring["transport"], "command-trace/session-hooks",
+        "{context}"
+    );
+    assert_eq!(
+        monitoring["token_usage_source"], "session-file-if-available",
+        "{context}"
+    );
+    assert_eq!(monitoring["notification_socket"], false, "{context}");
+    assert_eq!(monitoring["secret_shielding"], "off", "{context}");
+    // FM1: a native session-file watcher is a real fusion source on its own;
+    // without one there is nothing to fuse.
+    let expected_fusion = if agent.has_session_watcher {
+        "full"
+    } else {
+        "degraded"
+    };
+    assert_eq!(monitoring["event_fusion"], expected_fusion, "{context}");
+    assert!(
+        llm_request_events(&launch.events).is_empty(),
+        "no capture ran, so no LlmRequest can have been recorded: {context}"
+    );
+    assert_eq!(
+        launch.agent_capabilities["llm_request_capture"], false,
+        "the agent must not be told that its requests are captured: {context}"
+    );
+    assert_eq!(launch.agent_capabilities["enabled"], true, "{context}");
+}
+
+/// HL3 (G2): when `llm-api-proxy` cannot be found, the launch fails open and
+/// its AHR records the degraded capability.
+///
+/// Two ways the proxy goes missing, both real:
+/// - an `ah` installed without its capture helpers (G5): the real `ah` binary
+///   is hard-linked into an otherwise empty directory, so no `llm-api-proxy`
+///   sits next to it, and every `PATH` entry holding one is dropped;
+/// - an explicitly configured `AH_LLM_API_PROXY_BIN` that does not exist,
+///   which used to hand the launch a program that could not start.
+///
+/// Before the fix the recorder claimed `llm_request_capture: true` because the
+/// launcher hands every monitored session a notification socket. The claim is
+/// now superseded at session end, because no capture proxy ever bound that
+/// socket. claude has a native session-file watcher (event fusion stays
+/// "full"); amp has none (event fusion is "degraded").
+#[tokio::test]
+async fn capture_wrapper_unavailable_records_degraded_capability() {
+    let ah = ah_path();
+    let proxy_name = if cfg!(windows) {
+        "llm-api-proxy.exe"
+    } else {
+        "llm-api-proxy"
+    };
+
+    // An installed-looking `ah`: same binary, no helpers beside it. The link
+    // lives under Cargo's target tmp dir, on the same filesystem as `ah`.
+    let lone_dir = tempfile::Builder::new()
+        .prefix("hl3-lone-ah-")
+        .tempdir_in({
+            let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+            std::fs::create_dir_all(&tmp).expect("create Cargo target tmp dir");
+            tmp
+        })
+        .expect("lone ah dir");
+    let lone_ah = lone_dir.path().join(ah.file_name().expect("ah file name"));
+    if std::fs::hard_link(&ah, &lone_ah).is_err() {
+        std::fs::copy(&ah, &lone_ah).expect("copy ah next to no helpers");
+    }
+    assert!(!lone_dir.path().join(proxy_name).exists());
+    let path_without_proxy = std::env::join_paths(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|dir| !dir.join(proxy_name).exists()),
+    )
+    .expect("join PATH");
+    let no_proxy_anywhere = [
+        "AH_LLM_API_PROXY_BIN",
+        "LLM_API_PROXY",
+        "LLM_API_PROXY_BIN",
+        "AH_CMDTRACE_SHIM_PATH",
+        "AH_COMMAND_TRACE_SHIM",
+    ];
+    for agent in [&STAND_IN_CLAUDE, &STAND_IN_AMP] {
+        let launch = run_recorded_host_home_launch(
+            &lone_ah,
+            agent,
+            "installed-without-capture-helpers",
+            &[("PATH", path_without_proxy.clone())],
+            &no_proxy_anywhere,
+        )
+        .await;
+        assert_uncaptured_recording(&launch, agent, "installed-without-capture-helpers");
+    }
+
+    let missing_proxy = lone_dir.path().join("missing").join(proxy_name);
+    let launch = run_recorded_host_home_launch(
+        &ah,
+        &STAND_IN_CLAUDE,
+        "configured-proxy-missing",
+        &[("AH_LLM_API_PROXY_BIN", missing_proxy.into_os_string())],
+        &["LLM_API_PROXY"],
+    )
+    .await;
+    assert_uncaptured_recording(&launch, &STAND_IN_CLAUDE, "configured-proxy-missing");
+}
+
+/// HL3 (G4): amp has no production capture route (`ampcode.com` speaks amp's
+/// own wire and is `HermeticTestOnly`), so an amp launch with capture
+/// requested and every capture helper available runs without a wrapper. Its
+/// AHR must report exactly that: either it records a captured `LlmRequest`,
+/// or it records the degraded capability; it never claims capture without
+/// events. The stand-in sends no request, so the recording is degraded.
+///
+/// Before the fix the recording claimed `llm_request_capture: true` with no
+/// event behind it.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test]
+async fn amp_launch_reports_capture_capability_truthfully() {
+    let ah = ah_path();
+    // Make the proxy and shim discoverable as in a dev tree, so the only
+    // reason capture does not run is amp's missing route.
+    let proxy = llm_api_proxy_path();
+    let shim = ah_command_trace_e2e_tests::find_shim_path();
+    let launch = run_recorded_host_home_launch(
+        &ah,
+        &STAND_IN_AMP,
+        "amp-capture-requested",
+        &[
+            ("AH_LLM_API_PROXY_BIN", proxy.into_os_string()),
+            ("AH_CMDTRACE_SHIM_PATH", shim.into_os_string()),
+        ],
+        &["LLM_API_PROXY"],
+    )
+    .await;
+
+    let monitoring = monitoring_capabilities(&launch.events);
+    let captured_requests = llm_request_events(&launch.events).len();
+    assert_eq!(
+        monitoring["llm_request_capture"] == true,
+        captured_requests > 0,
+        "amp's recording claims request capture exactly when it holds captured requests \
+         (claim={}, requests={captured_requests}); log={}",
+        monitoring["llm_request_capture"],
+        launch.log_path.display()
+    );
+    assert_uncaptured_recording(&launch, &STAND_IN_AMP, "amp-capture-requested");
+}
+
 async fn run_transparent_ahr_case(
     case: AhrCaptureCase,
     ah: &Path,
@@ -789,23 +1170,37 @@ fn session_events_from_ahr(path: &Path) -> Vec<SessionEvent> {
         .collect()
 }
 
+/// The session's effective monitoring capability: the LAST capability event.
+///
+/// The recorder writes one when the session starts and supersedes it at the
+/// end when the evidence differs (capture that never attached, a shielding
+/// degrade), so the last one is authoritative
+/// (`specs/LLM-Request-Capture.md` §"Monitoring Capability Model").
 fn monitoring_capabilities(events: &[SessionEvent]) -> serde_json::Value {
-    for event in events {
-        let SessionEvent::Orchestration(orchestration) = event else {
-            continue;
-        };
-        if orchestration.kind.as_slice() != b"monitoring_capabilities" {
-            continue;
-        }
-        let payload = orchestration
-            .payload
-            .as_ref()
-            .expect("monitoring capability event should carry payload");
-        let value: serde_json::Value =
-            serde_json::from_slice(payload).expect("monitoring capability payload json");
-        return value["monitoring"].clone();
-    }
-    panic!("AHR did not contain monitoring capability event");
+    all_monitoring_capabilities(events)
+        .pop()
+        .expect("AHR did not contain monitoring capability event")
+}
+
+/// Every monitoring capability event in the AHR, in order.
+fn all_monitoring_capabilities(events: &[SessionEvent]) -> Vec<serde_json::Value> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Orchestration(orchestration)
+                if orchestration.kind.as_slice() == b"monitoring_capabilities" =>
+            {
+                let payload = orchestration
+                    .payload
+                    .as_ref()
+                    .expect("monitoring capability event should carry payload");
+                let value: serde_json::Value =
+                    serde_json::from_slice(payload).expect("monitoring capability payload json");
+                Some(value["monitoring"].clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn llm_request_events(

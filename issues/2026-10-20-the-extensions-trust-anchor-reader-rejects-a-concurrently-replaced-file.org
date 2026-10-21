@@ -1,0 +1,147 @@
+#+TITLE: =ah-extensions= concurrent registration fails: the trust-anchor reader rejects =publishers.toml= as hard-linked
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: promotion PR #658, run 39416216194, =Rust tests | x86_64-linux (1/1)= job 118631249619, runner agent-harbor-002
+  :area: crates/ah-extensions/src/payload.rs (=check_metadata=); crates/ah-extensions/src/market.rs (=load_publishers=, =save_publishers=); crates/ah-extensions/tests/verified_payload.rs
+  :END:
+
+* Observed
+
+  =ah-extensions::verified_payload concurrent_cross_generation_registration_never_rekeys_or_loses_publishers=
+  failed with 7 of 8 concurrent publications succeeding:
+
+  #+begin_example
+  assertion `left == right` failed: same_account=false; failed publications:
+    ["version=1.0.4; error=failed to read publisher trust anchor: \
+      hard-linked payload file is forbidden"]
+    left: 7
+   right: 8
+  #+end_example
+
+  So =Market::load_publishers= -> =read_file(root, PUBLISHERS_FILE)= ->
+  =payload::check_metadata(.., false)= observed =metadata.nlink() != 1= for
+  =publishers.toml= (payload.rs:123).
+
+* Why this is not a regression from the promotion range
+
+  - =git log b6f60ef74..e544106367 -- crates/ah-extensions= is *empty*: nothing in the
+    range touches the crate.
+  - The same step ran *169 tests: 169 passed* in run 39360178834 (head =b6f60ef74=), the
+    previous run whose Linux leg got this far, with identical code.
+  - The test is barrier-synchronised: eight threads =barrier.wait()= and then publish
+    concurrently, and with =same_account=false= all eight must succeed. One losing the race
+    is enough to fail it.
+
+  So this is a pre-existing race that load decides, not something the range introduced.
+
+* What is established, and what is not
+
+  Established: the failing read is of =publishers.toml=, the rejection is the
+  =nlink() == 1= guard in =check_metadata=, and concurrent =register_publisher= calls are
+  what put a writer and readers on that file at once (each holds
+  =payload::publisher_lock= for its own registration, so the serialisation is per
+  registration, not across the read).
+
+  *Not* established: why the link count is above one. =save_publishers= stages with
+  =tempfile::NamedTempFile::new_in= and installs with =.persist()=, which is a =rename= --
+  and a rename does not raise the link count of either inode. Two candidates, neither
+  confirmed:
+
+  - =tempfile='s =persist= falling back to a =link=+=unlink= sequence on this filesystem
+    (the runner's root is =/build/cargo/agent-harbor-002/=), which would leave the target
+    at =nlink == 2= for the window between the two calls; or
+  - a filesystem on that runner reporting a transient link count during replacement.
+
+  Reading the code cannot choose between them. The next step is a reproduction that prints
+  =nlink= and the =st_ino= of what the reader opened, under the same concurrency.
+
+* Why it matters more than one flaky test
+
+  This step is =Run complete Extras package tests=, step 10 of the Linux leg, and the
+  remaining steps run =if: success()=. So this single test failing *skips step 21, the
+  library-unit shard* -- the shard the whole promotion is being measured on. In run
+  39416216194 the leg reported one failure and ran none of the unit tests at all.
+
+  The same shape has now cost this promotion two Linux measurements: 39360178834 died at
+  the unit shard's *compile* (a since-reverted sandbox guard), and 39416216194 died before
+  reaching it. A cheap early step that gates the expensive one is worth either hardening or
+  moving after it.
+
+* Expected
+
+  Either the guard tolerates the window its own writer creates (compare =st_dev=/=st_ino=
+  against the opened handle rather than counting links, which is what the guard is actually
+  for -- "this payload is not an alias for another file"), or =save_publishers= installs in
+  a way that never raises the count. Until then the test is a load-dependent gate on the
+  whole Linux leg.
+
+* Update 2026-10-20: does not reproduce on macOS/APFS in 15 attempts
+
+  =just test-rust-package-focused ah-extensions -E
+  "test(concurrent_cross_generation_registration_never_rekeys_or_loses_publishers)"=, fifteen
+  consecutive runs on m3 (macOS 26.5.1, APFS): *15 passed, 0 failed*.
+
+  That is weak evidence and worth labelling as such. Fifteen attempts rule out a race that
+  reproduces easily; they say little about a rare interleaving, and the host was also busy
+  enough that the timing profile is not the runner's. What it does do is shift weight toward
+  the second candidate above -- something filesystem- or platform-specific about the Linux
+  runner -- rather than a plain logic race that any host would show, because the writer's
+  install really is a =rename= and a rename cannot raise either inode's link count on a
+  POSIX filesystem.
+
+  The measurement that would settle it has to run on the runner class that failed: log
+  =st_dev=, =st_ino= and =st_nlink= of the handle the reader opened, next to the same three
+  for the temp file the writer persisted, under the same eight-thread barrier. On an overlay
+  filesystem the two inode numbers disagreeing would be the answer by itself.
+
+  Not pursued further here. It is not this campaign's crate, the mechanism is not
+  establishable from the platform I can run, and the consequence that mattered -- a single
+  flaky test in step 10 skipping the library-unit shard in step 21 -- is closed separately by
+  the =!cancelled()= change to =ci.yml=. What remains is one required-gate test that fails
+  under load on one runner class, which wants its owner and a reproduction there.
+
+* Update 2026-10-20 (later): candidate 1 is ruled out, and the guard now reports its numbers
+
+  *Candidate 1 is dead, by reading the pinned source rather than by argument.*
+  =tempfile 3.27.0= (=Cargo.lock=) implements =NamedTempFile::persist= as
+  =imp::persist(old, new, overwrite = true)=, and =src/file/imp/unix.rs:94= is:
+
+  #+begin_example
+  pub fn persist(old_path: &Path, new_path: &Path, overwrite: bool) -> io::Result<()> {
+      if overwrite {
+          rename(old_path, new_path)?;
+  #+end_example
+
+  A plain =rename=, with no =link=+=unlink= anywhere on the overwrite path -- that fallback
+  exists only in the =persist_noclobber= branch, which this code does not call. So the
+  writer cannot be what raises the link count, and the earlier "two candidates, neither
+  confirmed" is now one candidate.
+
+  *The guard now says what it measured.* =check_metadata= rejected with only
+  "hard-linked payload file is forbidden", which cannot distinguish a real alias from a
+  transient count -- the single most useful fact was the one not printed. On unix it now
+  reports =st_nlink=, =st_dev= and =st_ino= of the handle it rejected. The verdict is
+  unchanged (=nlink() == 1= still), 54 lib tests still pass including
+  =publisher_lock_refuses_hard_links_and_directory_without_changing_contents=, and Windows
+  keeps its old message because =dev=/=ino= are not its identity pair.
+
+  This is the same move that closed the sandbox failures in the same session: the
+  =Sandbox isolation= job was unreadable for three runs until its artifact was collected,
+  and once it was, ten failures turned out to be one defect in an afternoon. A guard that
+  fires in CI on a runner class I cannot reproduce on should carry its own evidence.
+
+  *What the next occurrence will settle, without a reproduction:*
+
+  - =st_nlink=2= with =st_dev= equal to the market root's: a second name really exists, and
+    the writer is not the only one -- look for whoever creates it.
+  - =st_nlink=2= with a =st_dev= that is not the root's: the reader opened an inode on a
+    different filesystem than the one it thinks it is reading, which is a layering effect
+    (an overlay upper/lower pair, or a bind) and not an aliasing bug at all.
+  - =st_nlink= above 2, or varying between failures: the filesystem is reporting a count
+    that is not a link count, and the guard needs a different question.
+
+  Still not this campaign's crate to own, and still assigned. What changed is that the
+  owner no longer needs to reproduce it to learn the mechanism.

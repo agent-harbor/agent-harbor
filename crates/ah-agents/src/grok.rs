@@ -1217,6 +1217,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_prepare_launch_headless() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1250,6 +1251,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_prepare_launch_headless_uses_proxy_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1316,6 +1318,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_api_key_preserves_operator_key_in_grok_environment() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1425,6 +1428,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_prepare_launch_headless_honors_max_turns_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1455,6 +1459,7 @@ exit 0
 
     /// Optional live integration: requires `grok` on PATH and seeded auth in the user home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[ignore = "live grok binary integration; run manually when grok is installed"]
     async fn test_grok_prepare_launch_headless_live() {
         if which::which("grok").is_err() {
@@ -1489,6 +1494,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_prepare_launch_acp_stdio() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1538,6 +1544,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_prepare_launch_rejects_noninteractive_without_prompt() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();

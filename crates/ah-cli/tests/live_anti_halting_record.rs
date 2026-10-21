@@ -1551,6 +1551,229 @@ async fn test_a_stalled_commands_reminders_back_off_on_a_live_monitor_until_it_i
 }
 
 // ---------------------------------------------------------------------------
+// Agent Notification Channel M12: the agent **loop detector** on a real
+// `ah agent monitor` stream — one line for a standing loop, retracted when
+// the agent does something else.
+// ---------------------------------------------------------------------------
+
+/// A real `ah agent record` session whose stand-in agent runs the **same
+/// command twice** and then, once the test unblocks it, something else.
+///
+/// Everything is the production path: the recorder injects the shim, the shim
+/// reports each command the agent spawns, the session's behavioural detectors
+/// (`AntiHaltingMonitor`'s `LoopDetector`, fed by `LiveCommands`) conclude a
+/// `command_loop`, and the class-1 producer publishes it onto the session's
+/// queue — which a real `ah agent monitor` process is streaming.
+///
+/// What it pins:
+///
+/// * **exactly one line** for the standing loop, however many sampling
+///   intervals see it (here: several seconds' worth at 100 ms);
+/// * the line's summary names the closed-vocabulary pattern and the count
+///   and quotes **none** of the command the agent ran;
+/// * the loop is concluded at the threshold `[anti_halting.loop_detector]
+///   command_repeat_threshold` sets — two here, where the built-in default
+///   is three, so the table is proven honoured rather than coincidentally
+///   agreeing;
+/// * running a **different** command retracts it, on the same live stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_loop_the_agent_falls_into_reaches_a_live_monitor_once_and_is_retracted() {
+    let test = "loop_detector_live_monitor";
+    let mut fixture = Fixture::new(test);
+    let mut log = TestLog::new(test);
+    let session_id = format!("ses_{test}");
+    let store = prepare_session_database(&fixture.ah_home, &session_id).await;
+
+    // No command in this session may be concluded by the hang ladder: the
+    // only thing that can publish is the loop detector.
+    let config = fixture.dir().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[anti_halting.timeouts]\n\
+             base_timeout = \"10m\"\n\
+             max_extended_timeout = \"10m\"\n\
+             extension_increment = \"10m\"\n\
+             sample_interval = \"100ms\"\n\
+             min_runtime_before_stuck_check = \"10m\"\n\
+             \n\
+             [anti_halting.diagnostics]\n\
+             artifacts_dir = \"{}\"\n\
+             \n\
+             [anti_halting.loop_detector]\n\
+             enabled = true\n\
+             window_size = 20\n\
+             command_repeat_threshold = 2\n\
+             min_diff_percent = 5\n\
+             \n\
+             [anti_halting.thinking_stall]\n\
+             enabled = false\n",
+            fixture.evidence.display()
+        ),
+    )
+    .expect("write the configuration");
+
+    // The stand-in agent: the same command twice — long enough for the shim
+    // to report each as a command and for the monitor to see it — then a
+    // wait, then a different command, then done.
+    let agent = fixture.dir().join("agent.sh");
+    std::fs::write(
+        &agent,
+        format!(
+            "set -u\n\
+             \"$BASH\" -c 'sleep 1; exit 1' || true\n\
+             \"$BASH\" -c 'sleep 1; exit 1' || true\n\
+             for _ in $(seq 1 1800); do [ -e '{unblock}' ] && break; sleep 0.1; done\n\
+             \"$BASH\" -c 'sleep 1; echo moved-on'\n\
+             echo agent-done\n",
+            unblock = fixture.unblock.display()
+        ),
+    )
+    .expect("write the stand-in agent");
+
+    let live = MonitorStream::spawn(&mut fixture.tree, &fixture.ah_home, &session_id);
+    let stderr = fixture.dir().join("recorder.stderr");
+    let recorder_log = fixture.dir().join("recorder.log");
+    let recorder = fixture
+        .tree
+        .spawn(
+            Command::new(env!("CARGO_BIN_EXE_ah"))
+                .arg("--config")
+                .arg(&config)
+                .args([
+                    "agent",
+                    "record",
+                    "--headless",
+                    "--passthrough",
+                    "--session-id",
+                    &session_id,
+                ])
+                .arg("--repo")
+                .arg(&fixture.work)
+                .arg("--out-file")
+                .arg(fixture.dir().join("recording.ahr"))
+                .arg("--")
+                .arg(tool_from_path("bash"))
+                .arg(&agent)
+                .current_dir(&fixture.work)
+                .env("AH_HOME", &fixture.ah_home)
+                .env("AH_TENANT_ID", ORG)
+                .env("AH_LOG_FILE", &recorder_log)
+                .env("RUST_LOG", "ah_agents=debug,ah_cli=debug,info")
+                .env_remove("AH_DAEMON_DB_PATH")
+                .env_remove("AH_SESSION_ID")
+                .env_remove("AH_TASK_MANAGER_SOCKET")
+                .env_remove("AH_CMDTRACE_SOCKET")
+                .env_remove("AH_RECORDINGS_DIR")
+                .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
+                .env_remove("AH_SANDBOX_TOOLS_DIR")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(File::create(&stderr).expect("recorder stderr")),
+        )
+        .expect("spawn ah agent record");
+    let diagnostics = |log: &TestLog| {
+        let tail = |path: &Path| {
+            let text = strip_ansi(&std::fs::read_to_string(path).unwrap_or_default());
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(60)..].join("\n")
+        };
+        format!(
+            "{log}\n--- recorder stderr ---\n{}\n--- recorder log ({}) ---\n{}",
+            tail(&stderr),
+            recorder_log.display(),
+            tail(&recorder_log)
+        )
+    };
+
+    // The loop reaches the live stream.
+    let streamed = live.wait_for(1, Duration::from_secs(90)).await;
+    log.line(format!("live stream at the loop: {streamed:#?}"));
+    assert_eq!(streamed.len(), 1, "{}", diagnostics(&log));
+    let detected = streamed[0].clone();
+    assert_eq!(detected["kind"], "loop.detected", "{}", diagnostics(&log));
+    assert_eq!(detected["trust"], "substrate", "{}", diagnostics(&log));
+    let summary = detected["summary"].as_str().unwrap_or_default();
+    assert!(
+        summary.contains("command_loop") && summary.contains("2 times"),
+        "the summary names the pattern and the count ({summary}): {}",
+        diagnostics(&log)
+    );
+    assert!(
+        !summary.contains("sleep 1") && !summary.contains("exit 1"),
+        "and never the command the agent ran ({summary}): {}",
+        diagnostics(&log)
+    );
+
+    // Several seconds of sampling later it is still exactly one line: a
+    // standing condition is not re-reported every tick.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let streamed = live.events();
+    log.line(format!("live stream after three seconds: {streamed:#?}"));
+    assert_eq!(
+        streamed.len(),
+        1,
+        "the standing loop is one line, not one per sampling interval: {}",
+        diagnostics(&log)
+    );
+
+    // The agent runs something else: the loop stops and its line is
+    // retracted on the same stream.
+    std::fs::write(&fixture.unblock, b"").expect("unblock the agent");
+    let streamed = live.wait_for(2, Duration::from_secs(60)).await;
+    log.line(format!(
+        "live stream after the agent moved on: {streamed:#?}"
+    ));
+    assert!(streamed.len() >= 2, "{}", diagnostics(&log));
+    let retraction = streamed[1].clone();
+    assert_eq!(
+        retraction["supersedes"],
+        detected["id"],
+        "the retraction names the line it withdraws: {}",
+        diagnostics(&log)
+    );
+    assert_eq!(
+        retraction["source"],
+        ah_notification_routing::RETRACTION_SOURCE,
+        "{}",
+        diagnostics(&log)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = recorder.try_wait().expect("poll the recorder") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    log.line(format!("recorder exit: {status:?}"));
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "the recording ends once the agent exits: {}",
+        diagnostics(&log)
+    );
+
+    let queue = queue_events(&store, &session_id).await;
+    log.line(format!("queue at the end: {queue:#?}"));
+    assert_eq!(
+        queue.len(),
+        2,
+        "the conclusion and its retraction, and nothing else: {}",
+        diagnostics(&log)
+    );
+    assert!(
+        queue[0].retracted && queue[0].kind.as_str() == "loop.detected",
+        "{}",
+        diagnostics(&log)
+    );
+    drop(fixture.tree.teardown());
+    drop(live.finish());
+}
+
+// ---------------------------------------------------------------------------
 // Agent Notification Channel M11 phase 2b: the `auto_background` takeover
 // through the real recorder, the real command-trace shim and the real
 // `ah-command-relay` transport, against stand-in harnesses that spawn, wait

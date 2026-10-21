@@ -57,6 +57,17 @@
 //! to a monitor that cannot write the database gives the session no note
 //! (`ah agent start`). Presence failures cost a log line, never the stream.
 //!
+//! ## Reading through the endpoint
+//!
+//! Every sandbox also hides the daemon database itself
+//! (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every other
+//! path"), so the own monitor inside one cannot read its queue there either.
+//! When its launch handed it a monitor endpoint for exactly its session, it
+//! reads the session's lifecycle and events through that endpoint
+//! (`DrainOp::Read`), which reads them on the trusted side in the same order
+//! the database route does — the lifecycle first — and falls back to the
+//! database only when nothing listens there.
+//!
 //! ## Tenancy
 //!
 //! `--session <id>` is a **request**, not an authorization.  The id is
@@ -193,6 +204,34 @@ impl AgentMonitorArgs {
             "attaching to the agent notification queue"
         );
 
+        let own_endpoint = own_monitor_read_endpoint(&session_id, |name| std::env::var(name).ok());
+        if let Some(socket) = own_endpoint.as_deref() {
+            if let Some(streamed) = self
+                .run_through_endpoint(socket, &session_id, &authenticated_org, &database)
+                .await
+            {
+                return streamed;
+            }
+        }
+
+        if let Some(hidden) = database_hidden_here(&database) {
+            let reader = if enclosing_session_from(|name| std::env::var(name).ok())
+                .is_some_and(|enclosing| enclosing == session_id)
+            {
+                MonitorReader::Own {
+                    endpoint: own_endpoint.as_deref(),
+                }
+            } else {
+                MonitorReader::OtherSession
+            };
+            return Err(refusal_for_hidden_database(
+                &session_id,
+                &database,
+                hidden,
+                reader,
+            ));
+        }
+
         let pool = open_session_pool(&database).await?;
         let session_id = expand_session_id_prefix(&pool, &authenticated_org, &session_id).await?;
         let records = SqliteAgentSessionRecords::new(pool.clone());
@@ -224,6 +263,95 @@ impl AgentMonitorArgs {
             presence.withdraw().await;
         }
         streamed
+    }
+
+    /// Stream the session's queue through the monitor endpoint its launch
+    /// bound outside the sandbox (module docs, "Reading through the
+    /// endpoint"). `None` when nothing listens there, so the database route
+    /// may be tried; otherwise the stream's outcome.
+    async fn run_through_endpoint(
+        &self,
+        socket: &Path,
+        session_id: &str,
+        authenticated_org: &str,
+        database: &Path,
+    ) -> Option<Result<()>> {
+        use ah_notification_routing::drain_endpoint::{
+            DrainClientError, DrainOp, DrainRequest, exchange,
+        };
+        // A first read tells a live endpoint from a dead one before anything
+        // is recorded through it.
+        match exchange(
+            socket,
+            &DrainRequest::monitor(DrainOp::Read, Some(NO_EVENT_SEEN)),
+        )
+        .await
+        {
+            Err(error @ DrainClientError::Unreachable { .. }) => {
+                debug!(
+                    component = "ah-cli",
+                    operation = "agent_monitor",
+                    session_id = %session_id,
+                    "the monitor endpoint is unreachable; reading the database: {error}"
+                );
+                return None;
+            }
+            Err(error) => {
+                return Some(Err(anyhow::Error::new(error).context(
+                    "could not read the session's queue through its monitor endpoint",
+                )));
+            }
+            Ok(_) => {}
+        }
+        info!(
+            component = "ah-cli",
+            operation = "agent_monitor",
+            session_id = %session_id,
+            socket = %socket.display(),
+            "reading the session's queue through the monitor endpoint its launch bound"
+        );
+        // The endpoint scopes the session, its organization and its database
+        // on the trusted side; the target here only names them for the
+        // database fallbacks below.
+        let target = ResolvedAgentSession {
+            session_id: session_id.to_string(),
+            org_id: authenticated_org.to_string(),
+            status: "unknown".to_string(),
+            lifecycle: SessionLifecycle::Live,
+        };
+        // Opened lazily: a sandbox hides the database, and the presence's and
+        // the note position's database fallbacks then fail (logged) without
+        // the stream depending on them.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_lazy_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(database)
+                .create_if_missing(false)
+                .busy_timeout(Duration::from_secs(5)),
+        );
+        let queue = AgentEventQueue::new(pool.clone(), AdmissionAllowlist::new());
+        let presence = own_reader_presence(&target, pool, |name| std::env::var(name).ok());
+        let since = match (self.since, presence.as_ref()) {
+            (Some(since), _) => since,
+            (None, Some(presence)) => own_monitor_start(&queue, presence, &target).await,
+            (None, None) => NO_EVENT_SEEN,
+        };
+        let mut stdout = std::io::stdout().lock();
+        let streamed = stream_from(
+            &QueueSource::Endpoint {
+                socket,
+                queue: &queue,
+            },
+            &target,
+            since,
+            &mut stdout,
+            POLL_INTERVAL,
+            presence.as_ref(),
+        )
+        .await;
+        if let Some(presence) = &presence {
+            presence.withdraw().await;
+        }
+        Some(streamed)
     }
 
     /// The session to stream and, when something names them, the database
@@ -278,6 +406,110 @@ pub(crate) fn own_reader_presence(
             None => presence,
         },
     )
+}
+
+/// The monitor endpoint to read `session_id`'s queue through: the one the
+/// launch handed this process for exactly that session
+/// ([`crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET`]), when the
+/// session is the one this process runs inside. Every sandbox hides the daemon
+/// database (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every
+/// other path"), so a session's own monitor inside one reads through the
+/// endpoint as it records through it.
+fn own_monitor_read_endpoint(
+    session_id: &str,
+    variable: impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    use crate::notification_drain::{DrainReader, inherited_endpoint_for};
+    enclosing_session_from(&variable).filter(|enclosing| enclosing == session_id)?;
+    inherited_endpoint_for(DrainReader::Monitor, session_id, &variable)
+}
+
+/// How a sandbox hides the daemon database from this process, when it does
+/// (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every other
+/// path"): the Linux sandbox binds `/dev/null` over it, so the path is there
+/// but is not a regular file; Seatbelt denies reading it, metadata included.
+/// `None` for a database this process can see, and for a missing one (which
+/// [`open_session_pool`] reports as such).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HiddenDatabase {
+    /// The path is not a regular file here (a Linux sandbox's `/dev/null`).
+    NotARegularFile,
+    /// Reading it is denied here (a macOS Seatbelt deny rule).
+    ReadDenied,
+}
+
+pub(crate) fn database_hidden_here(database: &Path) -> Option<HiddenDatabase> {
+    match std::fs::metadata(database) {
+        Ok(metadata) if metadata.is_file() => None,
+        Ok(_) => Some(HiddenDatabase::NotARegularFile),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Some(HiddenDatabase::ReadDenied)
+        }
+        Err(_) => None,
+    }
+}
+
+/// The error `ah agent monitor` answers with when the daemon database is
+/// hidden here and no monitor endpoint serves the session, instead of the
+/// SQLite I/O error opening it would give
+/// (`specs/Agent-Notification-Channel.md` § "The command").
+///
+/// A monitor inside a sandbox reads a queue only through the monitor
+/// endpoint its launch binds, and that endpoint is scoped to the launch's own
+/// session. Following **another** session from inside a sandbox is therefore
+/// refused: no route reads another session's queue there, and none is given,
+/// because the sessions an agent launches publish their progress to the
+/// agent's own queue. The session's **own** monitor is refused only when its
+/// launch handed it no endpoint.
+pub(crate) fn refusal_for_hidden_database(
+    session_id: &str,
+    database: &Path,
+    hidden: HiddenDatabase,
+    reader: MonitorReader<'_>,
+) -> anyhow::Error {
+    let how = match hidden {
+        HiddenDatabase::NotARegularFile => "it is not a regular file here",
+        HiddenDatabase::ReadDenied => "reading it is denied here",
+    };
+    match reader {
+        MonitorReader::Own {
+            endpoint: Some(endpoint),
+        } => anyhow::anyhow!(
+            "cannot read session `{session_id}`'s notification queue: the sandbox hides the \
+             daemon database ({} — {how}) and nothing listens on the monitor endpoint its \
+             launch handed this monitor ({}); that launch has ended or never served it",
+            database.display(),
+            endpoint.display(),
+        ),
+        MonitorReader::Own { endpoint: None } => anyhow::anyhow!(
+            "cannot read session `{session_id}`'s notification queue: the sandbox hides the \
+             daemon database ({} — {how}) and the launch that built it handed this monitor no \
+             monitor endpoint ({} with {}). Launch the agent through a launcher that hosts one: \
+             `ah sandbox --session-id <ID>` on Linux, or `ah agent start`'s Linux local sandbox",
+            database.display(),
+            crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET,
+            crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+        ),
+        MonitorReader::OtherSession => anyhow::anyhow!(
+            "cannot follow session `{session_id}` from inside this sandbox: the sandbox hides the \
+             daemon database ({} — {how}), and a monitor inside a sandbox reads only its own \
+             session's queue, through the monitor endpoint its launch binds. The sessions this \
+             agent launched publish their progress (session.finished, session.slow, \
+             issue.confirmed) to this agent's own queue: stream it with `ah agent monitor` and \
+             no --session, or follow the session from outside the sandbox",
+            database.display(),
+        ),
+    }
+}
+
+/// Whose queue a refused monitor was reading ([`refusal_for_hidden_database`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MonitorReader<'a> {
+    /// The session's own monitor, with the monitor endpoint its launch handed
+    /// it, if any.
+    Own { endpoint: Option<&'a Path> },
+    /// A monitor following a session other than the one it runs inside.
+    OtherSession,
 }
 
 /// The session this process runs inside, as an agent launch told it: the
@@ -782,6 +1014,123 @@ pub async fn stream_events_with_presence<W: Write>(
     poll_interval: Duration,
     presence: Option<&OwnReaderPresence>,
 ) -> Result<()> {
+    stream_from(
+        &QueueSource::Database { queue, records },
+        target,
+        since,
+        out,
+        poll_interval,
+        presence,
+    )
+    .await
+}
+
+/// Where a monitor reads its session's lifecycle and events.
+enum QueueSource<'a> {
+    /// The daemon database, directly.
+    Database {
+        queue: &'a AgentEventQueue,
+        records: &'a dyn AgentSessionRecords,
+    },
+    /// The monitor endpoint the launch bound outside the sandbox, which reads
+    /// the database on the trusted side (`DrainOp::Read`). `queue` is the
+    /// (hidden, lazily opened) database, for the note position's fallback.
+    Endpoint {
+        socket: &'a Path,
+        queue: &'a AgentEventQueue,
+    },
+}
+
+/// One poll of a [`QueueSource`]: the lifecycle observed **before** the
+/// events, the events after the cursor, and how many more wait beyond them.
+struct Poll {
+    lifecycle: SessionLifecycle,
+    events: Vec<ah_notification_routing::NotificationEvent>,
+    remaining: usize,
+}
+
+impl QueueSource<'_> {
+    fn queue(&self) -> &AgentEventQueue {
+        match self {
+            Self::Database { queue, .. } | Self::Endpoint { queue, .. } => queue,
+        }
+    }
+
+    async fn poll(&self, target: &ResolvedAgentSession, cursor: EventId) -> Result<Poll> {
+        match self {
+            Self::Database { queue, records } => {
+                let lifecycle = match records
+                    .resolve_within_org(&target.org_id, &target.session_id)
+                    .await
+                    .context("could not re-read the session record")?
+                {
+                    Some(resolved) => resolved.lifecycle,
+                    None => {
+                        // The record was removed while we streamed.  For a
+                        // reader that is termination, not an error: there is
+                        // nothing left to produce events.
+                        warn!(
+                            component = "ah-cli",
+                            operation = "agent_monitor",
+                            session_id = %target.session_id,
+                            "the session record disappeared; treating it as the end of the \
+                             stream"
+                        );
+                        SessionLifecycle::Ended
+                    }
+                };
+                let events = queue
+                    .read_from(&target.org_id, &target.session_id, cursor)
+                    .await
+                    .context("could not read the session's notification queue")?;
+                Ok(Poll {
+                    lifecycle,
+                    events,
+                    remaining: 0,
+                })
+            }
+            Self::Endpoint { socket, .. } => {
+                use ah_notification_routing::drain_endpoint::{
+                    DrainOp, DrainRequest, DrainResponse, exchange,
+                };
+                match exchange(socket, &DrainRequest::monitor(DrainOp::Read, Some(cursor)))
+                    .await
+                    .context("could not read the session's queue through its monitor endpoint")?
+                {
+                    DrainResponse::MonitorEvents {
+                        ended,
+                        events,
+                        remaining,
+                        ..
+                    } => Ok(Poll {
+                        lifecycle: if ended {
+                            SessionLifecycle::Ended
+                        } else {
+                            SessionLifecycle::Live
+                        },
+                        events,
+                        remaining,
+                    }),
+                    DrainResponse::Refused { reason } => {
+                        bail!("the monitor endpoint refused to read the session's queue: {reason}")
+                    }
+                    other => bail!("the monitor endpoint answered a read with {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// [`stream_events_with_presence`] over either [`QueueSource`].
+async fn stream_from<W: Write>(
+    source: &QueueSource<'_>,
+    target: &ResolvedAgentSession,
+    since: EventId,
+    out: &mut W,
+    poll_interval: Duration,
+    presence: Option<&OwnReaderPresence>,
+) -> Result<()> {
+    let queue = source.queue();
     let mut cursor = since;
     let mut last_heartbeat: Option<std::time::Instant> = None;
     loop {
@@ -791,30 +1140,11 @@ pub async fn stream_events_with_presence<W: Write>(
                 last_heartbeat = Some(std::time::Instant::now());
             }
         }
-        let lifecycle = match records
-            .resolve_within_org(&target.org_id, &target.session_id)
-            .await
-            .context("could not re-read the session record")?
-        {
-            Some(resolved) => resolved.lifecycle,
-            None => {
-                // The record was removed while we streamed.  For a reader
-                // that is termination, not an error: there is nothing left
-                // to produce events.
-                warn!(
-                    component = "ah-cli",
-                    operation = "agent_monitor",
-                    session_id = %target.session_id,
-                    "the session record disappeared; treating it as the end of the stream"
-                );
-                SessionLifecycle::Ended
-            }
-        };
-
-        let events = queue
-            .read_from(&target.org_id, &target.session_id, cursor)
-            .await
-            .context("could not read the session's notification queue")?;
+        let Poll {
+            lifecycle,
+            events,
+            remaining,
+        } = source.poll(target, cursor).await?;
         // The session's own monitor records how far it is about to write
         // **before** it writes, and in the same transaction learns how far the
         // session's Active Proxy note has delivered into the same agent. The
@@ -869,6 +1199,11 @@ pub async fn stream_events_with_presence<W: Write>(
             out.flush().context("could not flush stdout")?;
         }
 
+        if remaining > 0 {
+            // More events already wait: read them before deciding anything,
+            // so an ended session's stream still closes only after its last.
+            continue;
+        }
         if lifecycle.has_ended() {
             info!(
                 component = "ah-cli",
@@ -1828,5 +2163,155 @@ mod tests {
             .is_none(),
             "a monitor watching another session records nothing"
         );
+    }
+
+    /// The session's own monitor **reads** through the monitor endpoint its
+    /// launch handed it for exactly its session — every sandbox hides the
+    /// daemon database — and through the database otherwise: with no
+    /// endpoint, with one scoped to another session, and when it watches a
+    /// session other than its own.
+    ///
+    /// Fails if a sandboxed own monitor ignores its endpoint (it would open
+    /// the hidden database and fail), or reads another session's queue
+    /// through an endpoint not scoped to it.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn the_own_monitor_reads_through_the_endpoint_handed_for_its_session() {
+        use crate::notification_drain::{
+            ENV_NOTIFICATION_DRAIN_SESSION_ID, ENV_NOTIFICATION_MONITOR_SOCKET,
+        };
+        let environment = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+            }
+        };
+        let socket = "/run/ah/mon-x/drain.sock";
+        assert_eq!(
+            own_monitor_read_endpoint(
+                "ses_own",
+                environment(&[
+                    (ENV_SESSION_ID, "ses_own"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                    (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_own"),
+                ]),
+            ),
+            Some(PathBuf::from(socket))
+        );
+        assert_eq!(
+            own_monitor_read_endpoint(
+                "ses_own",
+                environment(&[
+                    (ENV_SESSION_ID, "ses_own"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                    (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_other"),
+                ]),
+            ),
+            None,
+            "an endpoint scoped to another session is not read"
+        );
+        assert_eq!(
+            own_monitor_read_endpoint(
+                "ses_child",
+                environment(&[
+                    (ENV_SESSION_ID, "ses_own"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                    (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_own"),
+                ]),
+            ),
+            None,
+            "a monitor watching another session reads that session's queue, not its own endpoint"
+        );
+        assert_eq!(
+            own_monitor_read_endpoint("ses_own", environment(&[(ENV_SESSION_ID, "ses_own")])),
+            None,
+            "no endpoint, the database"
+        );
+    }
+
+    /// How a sandbox hides the daemon database is told apart from a database
+    /// this process can read and from one that does not exist: the Linux
+    /// sandbox's `/dev/null` bind is not a regular file, and a path whose
+    /// metadata cannot be read for permission (Seatbelt's deny) is denied.
+    #[cfg(unix)]
+    #[test]
+    fn a_hidden_daemon_database_is_told_apart_from_a_missing_or_readable_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let readable = dir.path().join("daemon.sqlite");
+        std::fs::write(&readable, b"").expect("write");
+        assert_eq!(database_hidden_here(&readable), None, "a readable database");
+        assert_eq!(
+            database_hidden_here(&dir.path().join("missing.sqlite")),
+            None,
+            "a missing database is reported as missing, not as hidden"
+        );
+        assert_eq!(
+            database_hidden_here(Path::new("/dev/null")),
+            Some(HiddenDatabase::NotARegularFile),
+            "the Linux sandbox's /dev/null bind"
+        );
+        let sealed = dir.path().join("sealed");
+        std::fs::create_dir(&sealed).expect("mkdir");
+        std::fs::write(sealed.join("daemon.sqlite"), b"").expect("write");
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let denied = database_hidden_here(&sealed.join("daemon.sqlite"));
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert_eq!(denied, Some(HiddenDatabase::ReadDenied), "a denied read");
+    }
+
+    /// A monitor that cannot read a hidden daemon database says why, and what
+    /// route it lacks, instead of failing on SQLite's I/O error: following
+    /// another session from inside a sandbox is refused (the monitor endpoint
+    /// serves only the launch's own session), and the session's own monitor
+    /// names the endpoint its launch did not hand it, or the one nothing
+    /// serves.
+    #[test]
+    fn a_monitor_refused_by_a_hidden_database_names_the_route_it_lacks() {
+        let database = Path::new("/home/u/.local/share/agent-harbor/daemon.sqlite");
+        let other = refusal_for_hidden_database(
+            "ses_child",
+            database,
+            HiddenDatabase::NotARegularFile,
+            MonitorReader::OtherSession,
+        )
+        .to_string();
+        assert!(
+            other.contains("cannot follow session `ses_child` from inside this sandbox"),
+            "{other}"
+        );
+        assert!(other.contains("this agent's own queue"), "{other}");
+        assert!(other.contains(&database.display().to_string()), "{other}");
+
+        let own = refusal_for_hidden_database(
+            "ses_own",
+            database,
+            HiddenDatabase::ReadDenied,
+            MonitorReader::Own { endpoint: None },
+        )
+        .to_string();
+        assert!(
+            own.contains("handed this monitor no monitor endpoint"),
+            "{own}"
+        );
+        assert!(own.contains("AH_NOTIFICATION_MONITOR_SOCKET"), "{own}");
+        assert!(own.contains("reading it is denied here"), "{own}");
+
+        let dead = refusal_for_hidden_database(
+            "ses_own",
+            database,
+            HiddenDatabase::NotARegularFile,
+            MonitorReader::Own {
+                endpoint: Some(Path::new("/run/ah/mon-x/drain.sock")),
+            },
+        )
+        .to_string();
+        assert!(
+            dead.contains("nothing listens on the monitor endpoint"),
+            "{dead}"
+        );
+        assert!(dead.contains("/run/ah/mon-x/drain.sock"), "{dead}");
     }
 }
