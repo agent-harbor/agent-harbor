@@ -81,6 +81,9 @@ pub mod copilot;
 pub mod gemini;
 pub mod goose;
 pub mod grok;
+pub mod one_shot;
+#[cfg(test)]
+mod one_shot_tests;
 pub mod opencode;
 pub mod qwen;
 pub mod recorder_ingest;
@@ -106,6 +109,7 @@ pub use copilot::CopilotSessionWatcher;
 pub use gemini::GeminiSessionWatcher;
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
+pub use one_shot::{holds_recognized_records, read_complete_session_file};
 pub use opencode::{OpenCodeSessionWatcher, OpenCodeSqliteSession};
 pub use qwen::QwenSessionWatcher;
 
@@ -528,11 +532,53 @@ pub trait SessionFileWatcher: Send + Sync {
     /// `current_offset` counts emitted events and whose watched path is a
     /// SQLite database.
     fn is_caught_up(&self) -> bool {
-        match std::fs::metadata(self.session_path()) {
-            Ok(metadata) => self.current_offset() >= metadata.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => false,
-        }
+        byte_offset_reached_end(self.session_path(), self.current_offset())
+    }
+
+    /// Declare, before [`Self::start`], that the source is a complete file to
+    /// be read once rather than a live one to be tailed.
+    ///
+    /// Reading a finished file must not depend on the wall clock: a watcher
+    /// that bounds a wait by time because more input may still arrive (Claude
+    /// Code's causal gate, [`ParentChainGate`]) waits for the end of the input
+    /// instead, and the reader stops it there ([`read_complete_session_file`]).
+    /// Watchers whose live behaviour is already right for a complete file keep
+    /// the default, which does nothing. Live tailing never calls this.
+    fn prepare_complete_read(&mut self) {}
+
+    /// Whether the watcher has read the whole source once: every byte (or
+    /// row) the source held has gone through the parser, although records the
+    /// watcher deliberately holds back may not have been forwarded yet.
+    ///
+    /// This, not [`Self::is_caught_up`], is what a one-shot read of a
+    /// complete file waits for before it stops the watcher. `is_caught_up`
+    /// also waits for held records to be released, which in a complete file
+    /// means waiting for input that will never arrive: a Claude Code record
+    /// whose parent lives in another file, an OpenCode message that was never
+    /// finished, a last line without a newline. Stopping at the end of input
+    /// instead, and reading the channel until the watcher closes it, is what
+    /// gets those records out ([`read_complete_session_file`]).
+    ///
+    /// The default is [`Self::is_caught_up`], which is the same thing for a
+    /// watcher that holds nothing back. A watcher that holds records back
+    /// must override this.
+    fn has_read_to_end(&self) -> bool {
+        self.is_caught_up()
+    }
+}
+
+/// Whether a watcher that has consumed `offset` bytes of `path` has reached
+/// its end: the rule behind [`SessionFileWatcher::is_caught_up`] for a watcher
+/// whose offset is a byte offset into a single append-only file.
+///
+/// A missing file counts as consumed: there is nothing left in it. A
+/// `metadata` failure that cannot be classified counts as not consumed, so a
+/// caller keeps waiting rather than truncating a read on a transient error.
+pub(crate) fn byte_offset_reached_end(path: &Path, offset: u64) -> bool {
+    match std::fs::metadata(path) {
+        Ok(metadata) => offset >= metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
     }
 }
 
@@ -583,6 +629,12 @@ pub const CAUSAL_HOLD_LIMIT: Duration = Duration::from_secs(5);
 ///   compaction root — is released in file order after [`CAUSAL_HOLD_LIMIT`].
 /// - Timestamps are re-stamped on release so a downstream consumer that reads
 ///   `detected_at` never sees time run backwards.
+/// - For a one-shot read of a complete file ([`Self::for_complete_file`]) the
+///   gate knows every `uuid` the file holds. A record whose parent is not
+///   among them is a root, and passes at once, in file order; a record whose
+///   parent comes later in the file waits for it, however long reading takes.
+///   No wait is bounded by time, so the order of a complete read does not
+///   depend on how fast the host is.
 ///
 /// The gate is pure and clock-injected: callers pass `now`, so tests do not
 /// sleep. It lives here rather than in the Claude watcher because Qwen's
@@ -598,6 +650,9 @@ pub struct ParentChainGate {
     /// The `detected_at` of the most recently released event, so re-stamping
     /// can keep the stream monotonic.
     last_emitted: Option<DateTime<Utc>>,
+    /// For a complete file: every `uuid` it holds. A parent outside this set
+    /// will never arrive, so a record pointing at it is not held.
+    file_uuids: Option<HashSet<String>>,
 }
 
 #[derive(Debug)]
@@ -612,6 +667,24 @@ impl ParentChainGate {
     /// A gate that has seen nothing.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A gate for a one-shot read of a complete file whose records carry
+    /// `file_uuids`.
+    ///
+    /// A record whose parent is not in `file_uuids` (the first record of a
+    /// sub-agent transcript, whose parent is in the parent session's file; a
+    /// resumed, forked or compacted session's root) passes at once instead of
+    /// waiting for [`CAUSAL_HOLD_LIMIT`]: the file is complete, so that parent
+    /// will never arrive. A record whose parent IS in the file still waits for
+    /// it, so an inverted batch is put back in causal order. The caller does
+    /// not call [`Self::release_expired`]; [`Self::drain`] at the end of the
+    /// input releases whatever a malformed chain (a cycle) still holds.
+    pub fn for_complete_file(file_uuids: HashSet<String>) -> Self {
+        Self {
+            file_uuids: Some(file_uuids),
+            ..Self::default()
+        }
     }
 
     /// Record a `uuid` as seen WITHOUT emitting anything.
@@ -643,6 +716,15 @@ impl ParentChainGate {
             (None, _) => None,
             (Some(_), None) => None,
             (Some(_), Some(parent)) if self.seen.contains(parent) => None,
+            // A complete file that does not hold the parent never will.
+            (Some(_), Some(parent))
+                if self
+                    .file_uuids
+                    .as_ref()
+                    .is_some_and(|file_uuids| !file_uuids.contains(parent)) =>
+            {
+                None
+            }
             (Some(_), Some(parent)) => Some(parent.clone()),
         };
 

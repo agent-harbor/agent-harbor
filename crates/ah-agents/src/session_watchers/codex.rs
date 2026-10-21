@@ -38,6 +38,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
@@ -133,6 +134,14 @@ impl CodexSessionEventParser {
     }
 }
 
+/// How a watch loop reads its file: where it starts, and the test-only
+/// pause before each read ([`CodexSessionWatcher::read_pause`]).
+#[derive(Debug, Clone, Copy)]
+struct WatchMode {
+    start_from_end: bool,
+    read_pause: Duration,
+}
+
 /// Codex session file watcher.
 ///
 /// This watcher monitors a Codex rollout session file (JSONL format) and emits
@@ -153,6 +162,10 @@ pub struct CodexSessionWatcher {
     offset: Arc<AtomicU64>,
     /// Entries that failed to parse; see [`EntryParseFailures`].
     parse_failures: Arc<EntryParseFailures>,
+    /// A pause before every read after the first, for the tests that show a
+    /// one-shot read does not depend on how fast the watcher runs (a starved
+    /// watcher on a loaded host). Always zero outside those tests.
+    read_pause: Duration,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -173,8 +186,17 @@ impl CodexSessionWatcher {
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
             parse_failures: EntryParseFailures::new(),
+            read_pause: Duration::ZERO,
             shutdown_tx: None,
         }
+    }
+
+    /// Pause before every read after the first: a stand-in for a watcher task
+    /// that the scheduler starves, which a test cannot produce on demand.
+    #[cfg(test)]
+    pub(crate) fn with_read_pause(mut self, pause: Duration) -> Self {
+        self.read_pause = pause;
+        self
     }
 
     /// Project one complete Codex rollout record into semantic events.
@@ -671,8 +693,12 @@ impl CodexSessionWatcher {
         parse_failures: Arc<EntryParseFailures>,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
+        mode: WatchMode,
     ) {
+        let WatchMode {
+            start_from_end,
+            read_pause,
+        } = mode;
         let mut parser = CodexSessionEventParser::new(0);
         let mut buffer = vec![0u8; 8192];
 
@@ -730,6 +756,9 @@ impl CodexSessionWatcher {
             }
 
             let current_offset = offset.load(Ordering::Relaxed);
+            if current_offset > 0 && !read_pause.is_zero() {
+                tokio::time::sleep(read_pause).await;
+            }
             if let Err(e) = file.seek(SeekFrom::Start(current_offset)).await {
                 warn!("CodexSessionWatcher: Error seeking: {}", e);
                 tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
@@ -837,6 +866,7 @@ impl SessionFileWatcher for CodexSessionWatcher {
         let running = self.running.clone();
         let offset = self.offset.clone();
         let parse_failures = self.parse_failures.clone();
+        let read_pause = self.read_pause;
 
         tokio::spawn(async move {
             Self::watch_loop(
@@ -846,7 +876,10 @@ impl SessionFileWatcher for CodexSessionWatcher {
                 parse_failures,
                 event_tx,
                 shutdown_rx,
-                start_from_end,
+                WatchMode {
+                    start_from_end,
+                    read_pause,
+                },
             )
             .await;
         });
