@@ -1,0 +1,87 @@
+#+TITLE: The Gemini usage collector calls a quota API shape that does not exist
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ c7326da697 (code reading against the gemini-cli source in third-party/gemini-cli; not measured against a live account)
+  :area: crates/ah-cli/src/browser_usage_runtime.js, crates/ah-cli/src/browser.rs, electron-app/src/main/browser-automation/adapters/gemini/usage.ts
+  :END:
+
+* Observed
+
+  =ah credentials refresh-usage= collects Gemini usage through
+  =geminiUsage()= in =crates/ah-cli/src/browser_usage_runtime.js=. It issues
+  a cookie-authenticated =GET= with no body to
+  =new URL('/v1internal:retrieveUserQuota', baseUrl)=. The base URL defaults
+  to =https://gemini.google.com= (=prepare_browser_script= in
+  =crates/ah-cli/src/browser.rs=, the ="gemini" => "https://gemini.google.com"=
+  arm). The Electron adapter
+  (=electron-app/src/main/browser-automation/adapters/gemini/usage.ts=,
+  =GEMINI_QUOTA_PATH=) makes the same request against =window.location.origin=.
+  The parser then looks for =messages_used=, =window_seconds= and similar
+  fields in the response body.
+
+  Gemini CLI, which defines this API, calls it differently:
+
+  - =CodeAssistServer.retrieveUserQuota= is a =POST= through =requestPost=
+    with a ={project}= body
+    (=third-party/gemini-cli/packages/core/src/code_assist/server.ts=, around
+    lines 367-373). The host is =cloudcode-pa.googleapis.com= (=server.ts=,
+    around lines 73-74), and the client authenticates with the Google OAuth
+    bearer token, not with gemini.google.com cookies.
+  - The response is =buckets[]= of
+    ={remainingAmount, remainingFraction, resetTime, tokenType, modelId}=
+    (=code_assist/types.ts=, around lines 250-265). None of the fields the
+    collector reads appear in it.
+
+  The fixture tests (=e2e_usage_gemini_adapter_returns_window= in
+  =crates/ah-cli/tests/browser_instance.rs=) pass because the fixture serves
+  the shape the collector expects, at the path it requests. They do not show
+  that the real API answers this request.
+
+  Consequence: against a real account the collector cannot return Gemini
+  usage. It either fails with =USAGE_DOM_DRIFT= or gets a non-success status.
+  Gemini accounts therefore never get limit telemetry, and
+  =SelectionStrategy::Auto= scores them with no window data.
+
+* Expected
+
+  =specs/Credentials-Management.md= § "=ah credentials refresh-usage=" says
+  the command refreshes "browser-backed Claude and Gemini usage telemetry".
+  The AH-Browser M5 deliverable
+  (=milestones/Browser-Automation/AH-Browser.milestones.org=) says the "Gemini
+  adapter scrapes =v1internal:retrieveUserQuota= via authenticated fetch".
+  The request and response shapes should therefore be the ones the provider
+  serves, and the fixture should mirror the real response. The same M5
+  milestone already lists live verification as outstanding.
+
+* Evidence
+
+  Code reading at =c7326da697= against the gemini-cli clone in
+  =third-party/gemini-cli=; no live account was used. Reproduce with:
+
+  #+begin_example
+  grep -n "retrieveUserQuota" -A6 crates/ah-cli/src/browser_usage_runtime.js
+  grep -n '"gemini" =>' crates/ah-cli/src/browser.rs
+  grep -n "GEMINI_QUOTA_PATH" electron-app/src/main/browser-automation/adapters/gemini/usage.ts
+  grep -n "CODE_ASSIST_ENDPOINT =\|async retrieveUserQuota" -A6 ../third-party/gemini-cli/packages/core/src/code_assist/server.ts
+  grep -n "interface BucketInfo" -A7 ../third-party/gemini-cli/packages/core/src/code_assist/types.ts
+  #+end_example
+
+  That the real endpoint rejects a cookie-authenticated =GET= on
+  gemini.google.com is inferred from the client source, not measured.
+
+* Suggested direction
+
+  Call =retrieveUserQuota= the way Gemini CLI does: a =POST= to
+  =cloudcode-pa.googleapis.com= with the account's OAuth access token, after
+  =loadCodeAssist= has resolved the project. Do not refresh the token in AH;
+  see specs/Account-Limits-Dashboard.md § "Provider API collectors". Map each
+  bucket to its own limit window. Base the fixture on a real response with
+  the values replaced. specs/Account-Limits-Dashboard.md (AL6) plans this
+  change.
+
+* Related
+
+  - issues/2026-10-21-usage-observations-merge-the-5-hour-and-weekly-windows-into-one-record.org
