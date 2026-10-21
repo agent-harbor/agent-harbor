@@ -240,6 +240,47 @@ test.describe('History sidebar filters (HSF3)', () => {
     await expectLastSessionsQuery(requests, {});
   });
 
+  // SDS5: a WebUI opened without the one-time login link gets `401
+  // data-auth-required` from the history endpoints. The sidebar says how to
+  // sign in instead of showing an empty history that reads as "no history".
+  // The refusal is the daemon's (`crates/ah-rest-server/src/data_auth.rs`;
+  // its HTTP behaviour is tested in `tests/data_endpoint_auth.rs`).
+  test('history_sidebar_asks_to_sign_in_when_the_daemon_refuses', async ({ page }) => {
+    const requests = await installRoutes(page);
+    const refuse = (route: import('@playwright/test').Route) =>
+      route.fulfill({
+        status: 401,
+        contentType: 'application/problem+json',
+        headers: { 'WWW-Authenticate': 'AhSessionToken, AhUiToken' },
+        body: JSON.stringify({
+          type: 'https://docs.example.com/errors/data-auth-required',
+          title: 'Data Endpoint Authentication Required',
+          status: 401,
+        }),
+      });
+    // Registered after `installRoutes`, so these take precedence.
+    await page.route('**/api/v1/chat-history/facets', refuse);
+    await page.route('**/api/v1/chat-history/sessions?**', route => {
+      requests.push(new URL(route.request().url()).searchParams);
+      return refuse(route);
+    });
+    await openTask(page);
+
+    const notice = page.getByTestId('history-sign-in-required');
+    await expect(notice).toBeVisible();
+    await expect(notice).toContainText('ah webui --open');
+    await expect(page.getByTestId(`chat-history-sidebar-item-${CHAT_ITEM.id}`)).toHaveCount(0);
+    // The task's own coding session is not history and stays listed.
+    await expect(page.getByTestId(`task-list-item-${SESSION_ID}`)).toBeVisible();
+  });
+
+  test('history_sidebar_shows_no_sign_in_notice_when_signed_in', async ({ page }) => {
+    await installRoutes(page);
+    await openTask(page);
+    await expect(page.getByTestId(`chat-history-sidebar-item-${CHAT_ITEM.id}`)).toBeVisible();
+    await expect(page.getByTestId('history-sign-in-required')).toHaveCount(0);
+  });
+
   test('history_search_completion_keyboard', async ({ page }) => {
     const requests = await installRoutes(page);
     await openTask(page);
