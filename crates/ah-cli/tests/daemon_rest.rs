@@ -1923,6 +1923,10 @@ async fn agent_record_terminal_reaches_daemon_pty_stream_live_and_after_restart(
 /// the history handler answered, with the status (`200`) or, when this host
 /// keeps no history key the daemon can load, `503 history-unavailable`.
 /// Either way it is not the `401 data-auth-required` of a refused caller.
+/// Only the `cfg(target_os = "linux")` tests below call this, so on every other
+/// target it is dead code and the workspace's `-D warnings` clippy hook refuses
+/// the build. The gate matches its callers'.
+#[cfg(target_os = "linux")]
 fn passed_data_auth(status: reqwest::StatusCode, body: &str) -> bool {
     let problem = serde_json::from_str::<Value>(body)
         .ok()
