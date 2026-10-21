@@ -5,7 +5,8 @@
  * The Electron GUI's credential for the daemon's data endpoints (SDS5,
  * `specs/Sensitive-Data-Sources.md` § "Daemon authentication as implemented").
  *
- * The daemon's data endpoints (`/api/v1/chat-history/*`) refuse callers that
+ * The daemon's data endpoints (`/api/v1/chat-history/*`,
+ * `/api/v1/account-limits/*`) refuse callers that
  * present no credential, even on loopback. The GUI obtains a token over IPC:
  * the main process runs `ah webui --gui-token`, whose control-socket request
  * the daemon answers only for an attested, unsandboxed Agent Harbor process,
@@ -31,9 +32,12 @@ export interface GuiCredential {
 /**
  * Path prefixes of the daemon's data endpoints, mirroring
  * `ah_rest_server::data_auth::data_endpoint_sources`. The token is attached to
- * these requests only.
+ * these requests only. `/api/v1/account-limits` covers the account limits
+ * dashboard's list, per-account reads and SSE stream
+ * (`specs/Account-Limits-Dashboard.md` § Electron app); without it the desktop
+ * app's window would show the dashboard's sign-in notice.
  */
-export const DATA_ENDPOINT_PATH_PREFIXES = ['/api/v1/chat-history'];
+export const DATA_ENDPOINT_PATH_PREFIXES = ['/api/v1/chat-history', '/api/v1/account-limits'];
 
 /** The `Authorization` scheme of the GUI token. */
 export const UI_TOKEN_SCHEME = 'AhUiToken';

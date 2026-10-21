@@ -81,6 +81,7 @@ pub mod manager_channel_handler;
 pub mod matrix_inbound;
 pub mod middleware;
 pub mod milestone_parser;
+pub mod mock_account_limits;
 pub mod mock_control;
 pub mod mock_control_store;
 pub mod mock_dependencies;

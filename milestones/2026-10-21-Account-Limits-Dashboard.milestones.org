@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: AL1 is partially completed: crate ah-account-limits, the store, migration 20261021000100_account_limits, the legacy import at daemon start, and the live-limited merge rule (a newer limited reading is never hidden by an older one) are implemented, and every SQLite and pure test passes. Remaining for AL1: run the PostgreSQL legs (just test-rust-package-focused ah-local-db account_limits, plus migration_policy) once this worktree's ah-fs-snapshots daemon runs (it needed operator sudo), and push the platform lock commit 5cea5c3 to platform agents, then bump the platform pin here (gitlink plus its five followers, see Outstanding Tasks) before AL1 lands. The review (2026-10-21) found the merge rule sound, added a property test that pins its bounded cost, and confirmed that the four failing ah-credentials tests fail identically on origin/agents. AL2 (passive proxy header recording) is partially completed: the shared header table, the proxy recorder (sink a) on the base-URL and MITM paths, the inference fixture and every verification test pass under cargo nextest; the two just-recipe legs are pending on the same snapshot daemon, and its NEEDS-LIVE step (one ah claude and one ah codex prompt, then read account_limit_windows) is the operator's. A pre-existing proxy defect found while testing is recorded in issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. The AL2 review (2026-10-21) kept a spent lower-priority allowance (-slow-budget-*) from lengthening a 5-hour wait-out, kept an explicit rejected status through an out-of-range utilization, removed a panic on huge Go durations, pinned the classifier fixtures by hand, and recorded the pre-existing overage semantics question in issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (the NEEDS-LIVE step reports the live overage row). AL3 (read-only REST list, one account and SSE) is partially completed: the three routes under /api/v1/account-limits as an SDS5 data endpoint of the account-limits source, cross-process change detection (an in-process broadcast plus a PRAGMA data_version watcher, ah_local_db::account_limit_changes), the TypeScript client and the API documentation are done, and every AL3 test passes under cargo nextest; the just-recipe leg and the PostgreSQL watcher wait on the same snapshot daemon. The AL3 review (2026-10-21) replaced the PostgreSQL watcher's fingerprint (row counts and newest updated_at_ms, which missed an update stamped no later than the maximum) with a digest of every row's xmin, made the watcher-stop test observe the stop, and added the unreadable-registry 503 leg and a real-daemon test of the registry wiring. AL2 gained the missing automated test of ah agent start filling SessionAccountBinding.device_id. AL4 (read-only ah credentials status: table, --json, --watch, offline fallback) is partially completed: every AL4 test passes under cargo nextest against a daemon the command itself starts; the just-recipe leg waits on the same snapshot daemon. The AL4 review (2026-10-21) fixed the 12-hour GUI token every run left behind (a polling script would have exhausted the daemon's 4096 UI secrets and locked the WebUI and GUI out) with a connection-bound GUI token the daemon revokes when the minting control connection closes, made a credits window print its balance (unit, unlimited) and never a percentage, and made an offline database without the account limits store a clear error. Next: AL5, which depends only on AL3. The developer should still confirm the goals AL-AREQ1..AL-AREQ8 and the Open Questions. The stash AL1-partial-before-AL0-revision is superseded by this implementation and can be dropped once AL1 lands.
+  :next_steps: AL1 is partially completed: crate ah-account-limits, the store, migration 20261021000100_account_limits, the legacy import at daemon start, and the live-limited merge rule (a newer limited reading is never hidden by an older one) are implemented, and every SQLite and pure test passes. Remaining for AL1: run the PostgreSQL legs (just test-rust-package-focused ah-local-db account_limits, plus migration_policy) once this worktree's ah-fs-snapshots daemon runs (it needed operator sudo), and push the platform lock commit 5cea5c3 to platform agents, then bump the platform pin here (gitlink plus its five followers, see Outstanding Tasks) before AL1 lands. The review (2026-10-21) found the merge rule sound, added a property test that pins its bounded cost, and confirmed that the four failing ah-credentials tests fail identically on origin/agents. AL2 (passive proxy header recording) is partially completed: the shared header table, the proxy recorder (sink a) on the base-URL and MITM paths, the inference fixture and every verification test pass under cargo nextest; the two just-recipe legs are pending on the same snapshot daemon, and its NEEDS-LIVE step (one ah claude and one ah codex prompt, then read account_limit_windows) is the operator's. A pre-existing proxy defect found while testing is recorded in issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. The AL2 review (2026-10-21) kept a spent lower-priority allowance (-slow-budget-*) from lengthening a 5-hour wait-out, kept an explicit rejected status through an out-of-range utilization, removed a panic on huge Go durations, pinned the classifier fixtures by hand, and recorded the pre-existing overage semantics question in issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (the NEEDS-LIVE step reports the live overage row). AL3 (read-only REST list, one account and SSE) is partially completed: the three routes under /api/v1/account-limits as an SDS5 data endpoint of the account-limits source, cross-process change detection (an in-process broadcast plus a PRAGMA data_version watcher, ah_local_db::account_limit_changes), the TypeScript client and the API documentation are done, and every AL3 test passes under cargo nextest; the just-recipe leg and the PostgreSQL watcher wait on the same snapshot daemon. The AL3 review (2026-10-21) replaced the PostgreSQL watcher's fingerprint (row counts and newest updated_at_ms, which missed an update stamped no later than the maximum) with a digest of every row's xmin, made the watcher-stop test observe the stop, and added the unreadable-registry 503 leg and a real-daemon test of the registry wiring. AL2 gained the missing automated test of ah agent start filling SessionAccountBinding.device_id. AL4 (read-only ah credentials status: table, --json, --watch, offline fallback) is partially completed: every AL4 test passes under cargo nextest against a daemon the command itself starts; the just-recipe leg waits on the same snapshot daemon. The AL4 review (2026-10-21) fixed the 12-hour GUI token every run left behind (a polling script would have exhausted the daemon's 4096 UI secrets and locked the WebUI and GUI out) with a connection-bound GUI token the daemon revokes when the minting control connection closes, made a credits window print its balance (unit, unlimited) and never a percentage, and made an offline database without the account limits store a clear error. AL5 (the read-only WebUI dashboard, /portal/account-limits, and the Electron token for /api/v1/account-limits) is partially completed: every deliverable is done and every automated verification passes, including the Playwright e2e against the mock server through just webui-test (the mock server gained /__mock__/account-limits seeding through the real store and a WebUI sign-in through the real ui-login exchange); only its NEEDS-LIVE step remains. The AL5 review (2026-10-21) added a real-server test that the /__mock__ account-limits and login-code routes answer 404 outside the mock server, made the page update its cards in place rather than recreating them every second (which closed expanded sections and dropped focus), and made the polling fallback reopen a stream the browser gave up on. Next: AL6. The developer should still confirm the goals AL-AREQ1..AL-AREQ8 and the Open Questions. The stash AL1-partial-before-AL0-revision is superseded by this implementation and can be dropped once AL1 lands.
   :last_updated: 2026-10-21
-  :current_milestone: AL3
-  :executive_summary: AL1-AL3 partially completed: store, proxy header recording, REST and SSE done; Postgres and just legs blocked (sudo); AL2 live check pending.
+  :current_milestone: AL5
+  :executive_summary: AL1-AL5 partially completed: store, proxy recording, REST/SSE, CLI, WebUI done; Postgres/just legs need sudo; live checks pending.
   :END:
 
 * Introduction
@@ -710,7 +710,7 @@
 
 ** AL5: WebUI account limits dashboard (read-only)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL3
    :complexity: large
    :END:
@@ -723,52 +723,96 @@
     mock server seeded with account-limits data, and the Electron GUI token
     reaches the endpoint. There is no refresh button yet (AL11).
 
+*** Status
+    Every deliverable is done and every automated verification passes (2026-10-21). Only the NEEDS-LIVE step below is outstanding, which is why the milestone is =partially_completed=. Nothing here needed the snapshot daemon or PostgreSQL: the WebUI e2e harness runs the mock REST server over an in-memory SQLite database and the admin API over a SQLite file.
+
 *** Deliverables
-    - [ ] =webui/shared/src/viewmodel/account-limits-vm.ts= (pure) with its re-export =webui/app/src/viewmodel/account-limits-vm.ts= (the =credentials-vm.ts= pattern), =webui/app/src/components/portal/AccountLimitsDashboard.tsx=, =webui/app/src/routes/portal/account-limits.tsx= and a nav entry "Account limits".
-    - [ ] Per-provider grouping, the availability sort toggle, filters, meters with client-side countdowns re-based on SSE, the rolled-over dashed presumed-0 state, the held state, freshness and source badges, expiry rows reusing =expirySeverity=, the "no limit source" state, the sign-in notice on 401, and the 60 s polling fallback.
-    - [ ] Mock-server support: seed account-limits data through the =/__mock__= control surface, emit SSE updates, and answer an authenticated principal for proxied browser requests (the gaps that keep the Credential-Automation M13 e2e pending; close them for this route).
-    - [ ] Add =/api/v1/account-limits= to =DATA_ENDPOINT_PATH_PREFIXES= in =electron-app/src/main/daemon-ui-token.ts=, so the desktop app's GUI window sends its token to the list and the SSE stream.
-    - [ ] Update =specs/WebUI-PRD.md= with an "Account limits" page section.
+    - [x] =webui/shared/src/viewmodel/account-limits-vm.ts= (pure) with its re-export =webui/app/src/viewmodel/account-limits-vm.ts= (the =credentials-vm.ts= pattern), =webui/app/src/components/portal/AccountLimitsDashboard.tsx=, =webui/app/src/routes/portal/account-limits.tsx= and a nav entry "Account limits".
+    - [x] Per-provider grouping, the availability sort toggle, filters, meters with client-side countdowns re-based on SSE, the rolled-over dashed presumed-0 state, the held state, freshness and source badges, expiry rows reusing =expirySeverity=, the "no limit source" state, the sign-in notice on 401, and the 60 s polling fallback.
+    - [x] Mock-server support: seed account-limits data through the =/__mock__= control surface, emit SSE updates, and answer an authenticated principal for proxied browser requests (the gaps that keep the Credential-Automation M13 e2e pending; close them for this route).
+    - [x] Add =/api/v1/account-limits= to =DATA_ENDPOINT_PATH_PREFIXES= in =electron-app/src/main/daemon-ui-token.ts=, so the desktop app's GUI window sends its token to the list and the SSE stream.
+    - [x] Update =specs/WebUI-PRD.md= with an "Account limits" page section.
 
 *** Verification
     - test_name: account-limits view model groups, sorts by availability and presumes rolled-over windows
       file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
-      description: Pure view model tests for grouping, the four-group availability sort, countdown formatting, held and presumed-rollover windows, freshness badges and expiry severity reuse.
-      status: pending
+      description: Pure view model tests for grouping, the four-group availability sort, countdown formatting, held and presumed-rollover windows, freshness badges and expiry severity reuse. As built it also covers credits balances, the client-side rollover and hold expiry while the page is open, applying =window_updated= / =credentials_updated= with the clock re-based (and an update for an unknown account reporting "re-read"), the state and provider filters, collector notes, and the "no limit source" and "no observations yet" states.
+      status: passing (2026-10-21, yarn vitest run src/viewmodel/__tests__/account-limits-vm.test.ts: 32 passed)
     - test_name: account-limits view model never renders secret-looking fields
       file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
-      description: A wire object polluted with token, cookie and seed fields yields a render model containing none of their byte strings.
-      status: pending
+      description: A wire object polluted with token, cookie and seed fields yields a render model containing none of their byte strings. The account, every window, the credential facts, a factor and a collector are each polluted; neither the card nor the dashboard model carries a value or a key.
+      status: passing (2026-10-21)
     - test_name: e2e_webui_account_limits_dashboard_shows_windows_live
       file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
-      description: Against the seeded mock server, the page groups accounts by provider, shows 5h and weekly meters with ticking countdowns and an expiry row, re-sorts by availability, and applies an SSE window_updated in place.
-      status: pending
+      description: Against the seeded mock server, the page groups accounts by provider, shows 5h and weekly meters with ticking countdowns and an expiry row, re-sorts by availability, and applies an SSE window_updated in place. As built the page is served by the real account-limits handlers and SSE stream over the mock server's real database, behind the real SDS5 gate: the browser signs in through the real =/api/v1/auth/ui-login= exchange (a code from =/__mock__/ui-login-code=), and the seed writes through =AccountLimitStore= (=/__mock__/account-limits=). It also checks the held account, the credits balance, provenance, the no-source card, no reload on update, and a re-sort when a later observation limits an account.
+      status: passing (2026-10-21, just webui-test: 2 passed, both tests of the file)
     - test_name: e2e_webui_account_limits_dashboard_shows_sign_in_notice_on_401
       file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
-      description: An unauthenticated page shows the notice naming ah webui --open, not an empty list.
-      status: pending
+      description: An unauthenticated page shows the notice naming ah webui --open, not an empty list. As built the 401 is the mock server's real data-endpoint refusal (the test waits for it), not a routed response, and the page stays on its route.
+      status: passing (2026-10-21)
     - test_name: daemon-ui-token injects the GUI token for account-limits requests only from the GUI window
       file: electron-app/src/main/__tests__/daemon-ui-token.test.ts
       description: A request to /api/v1/account-limits and to /api/v1/account-limits/events from the GUI window's web contents carries the token; the same request from another web contents does not.
-      status: pending
-      falsifying_mutation: Leaving DATA_ENDPOINT_PATH_PREFIXES as ['/api/v1/chat-history'] makes the first assertion red.
+      status: passing (2026-10-21)
+      falsifying_mutation: Leaving DATA_ENDPOINT_PATH_PREFIXES as ['/api/v1/chat-history'] makes the first assertion red (checked 2026-10-21: red at =expect(fake.send(list)).toEqual(signed)=).
+    - test_name: a_seed_entry_without_an_id_gets_a_fresh_one_and_keeps_a_given_one
+      file: crates/ah-rest-server/src/mock_account_limits.rs
+      description: Added. The mock seed route's parsing: a fresh ULID when a seed entry has none, a given one kept, and a malformed entry refused with a reason (=a_malformed_seed_entry_is_refused_with_a_reason=).
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --lib mock_account_limits: 2 passed)
+    - test_name: isSignInRequiredError
+      file: webui/app/src/lib/chat-history-access.test.ts
+      description: Added. The REST client's own =ApiClientError= of a =401 data-auth-required= is a sign-in problem; other 401s, a 403 or 503 and non-errors are not.
+      status: passing (2026-10-21)
+    - test_name: e2e_mock_account_limits_routes_are_absent_from_the_real_server
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: Added by the review. A real server (=DefaultServerDependencies=, as the daemon builds it) answers =404= to =POST /__mock__/ui-login-code= and =POST= / =DELETE /__mock__/account-limits=, with and without a GUI token, mints no code, and keeps every row through the "reset". The control half runs the same requests against =MockServerDependencies=, where the code mints and redeems (=303=), the seed answers =200= and the reset =204=.
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --test account_limits_api --test data_endpoint_auth --lib mock_account_limits account_limits data_auth ui_login: 17 passed)
+      falsifying_mutation: Merging =mock_account_limits_router()= outside the =mock_control_state= branch of =Server::build_app= makes it red (checked 2026-10-21: the real server minted, 200 not 404).
+    - test_name: AccountLimitsDashboard
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: Added by the review. The real component over real view-model output in jsdom: the one-second rebuild updates each card, meter and expanded "1 more device" in place (the same elements, the section stays open, the countdown text changes); a change of availability order moves the card element rather than recreating it; wire text with markup renders as text; every meter, sort button, filter, group and card has its accessible name.
+      status: passing (2026-10-21: 4 passed)
+      falsifying_mutation: Rendering the lists with identity-keyed =For= (the original component) makes the two in-place tests red (checked 2026-10-21).
+    - test_name: the account limits page
+      file: webui/app/src/__tests__/account-limits-page.test.tsx
+      description: Added by the review. The real route, client, view model and component, with fake =fetch= and =EventSource= (justified in the file header): the sign-in notice on =401 data-auth-required= with no stream and no poll; polling every 60 s while the stream is down and reopening a stream the browser gave up on after a successful poll; keeping a stream the browser is retrying and stopping the poll when it delivers; a 401 during polling turning into the notice and stopping the poll.
+      status: passing (2026-10-21: 4 passed)
+      falsifying_mutation: Removing the reopen after a successful poll makes the "reopens a stream the browser gave up on" test red (checked 2026-10-21).
     - test_name: just webui-test-unit
-      description: The WebUI vitest suite, including the new view model tests.
-      status: pending
+      description: The WebUI vitest suite, including the new view model, component and route tests.
+      status: passing (2026-10-21 review, just webui-test-unit: 261 files, 6728 passed; webui-shared: 153 passed)
     - test_name: just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts
-      description: The dashboard Playwright e2e.
-      status: pending
+      description: The dashboard Playwright e2e. The recipe must run inside the dev shell (=./scripts/nix-env.sh -c 'just …'=): from a plain shell its =target_dir= resolves to =target/= while the dev shell builds the mock server into =CARGO_TARGET_DIR=, and the harness reports =ah-admin-api= missing. The review added a check that the card element survives the ticks and the SSE update.
+      status: passing (2026-10-21 review: 2 passed, run twice)
     - test_name: yarn workspace agent-harbor-gui run test --project=unit src/main/__tests__/daemon-ui-token.test.ts
-      description: The Electron token-injection unit test.
-      status: pending
+      description: The Electron token-injection unit test. The review added plain and percent-encoded dot segments and =/api/v1/account-limits-admin= to the URLs that must not carry the token.
+      status: passing (2026-10-21 review: 7 passed)
+
+*** Implementation Details
+    - The view model takes the render time explicitly. Each list and SSE event records =server now_ms - Date.now()=, so countdowns run on the server's clock and are re-based on every update. Between updates it applies the two transitions time alone causes: a window whose reset has passed since it was observed rolls over (presumed 0 %, status unknown), and an account held until a passed time is available. Staleness is left to the server, whose budget depends on scheduler state the page does not see.
+    - The client-side availability sort mirrors =ah_account_limits::availability_order= (the same four groups and tie-breakers); the peak leaves out credits balances, as =ah credentials status= does.
+    - A credits window renders its balance (=50.00 credits=, =12.50 USD=, =unlimited=), never a meter.
+    - The provenance badge shows the newest observation's freshness, and a held reading is badged =held=, never by its age.
+    - Credential facts render as soon as rows exist (AL6 fills them); until then a card says "Credential expiry not recorded yet". The newest device is shown, the others collapse behind "N more devices".
+    - Sign-in: =isSignInRequiredError= in =webui/app/src/lib/chat-history-access.ts= (beside the history sidebar's =isSignInRequired=, sharing its problem type and =SIGN_IN_COMMAND=). On 401 the page closes the stream and stops polling.
+    - Mock server: =crates/ah-rest-server/src/mock_account_limits.rs= is mounted only when the mock control state is present (the mock server), and only it mints a WebUI login code over HTTP. The gate is a runtime one, not a Cargo feature: only =MockServerDependencies= sets the state, and =DefaultServerDependencies= (the daemon) has a single construction site that leaves it unset; =e2e_mock_account_limits_routes_are_absent_from_the_real_server= pins this. Seeds go to the default organization, the one the data-endpoint gate scopes a signed-in single-user WebUI to.
+    - Rendering (review, 2026-10-21): the route rebuilds the model every second, so the component renders its lists keyed by account id, window key, device and provider (=KeyedFor=), not by object identity. With identity-keyed =For= every card was recreated once a second, which closed an expanded "more devices" section and dropped keyboard focus.
+    - Fallback (review, 2026-10-21): a stream the browser gave up on (a non-200 answer, e.g. while the daemon restarts) is reopened after the next successful poll, instead of the page polling for as long as it stays open.
+    - Not done here, as the milestone scopes it: the Credential-Automation M13 credentials e2e stays pending; its gaps (a credentials provider in the mock and an =X-User-Id= principal) are not the account-limits route's.
+
+*** Key Source Files
+    - =webui/shared/src/viewmodel/account-limits-vm.ts=, =webui/app/src/components/portal/AccountLimitsDashboard.tsx=, =webui/app/src/routes/portal/account-limits.tsx=.
+    - =crates/ah-rest-server/src/mock_account_limits.rs=, =webui/e2e-tests/test-helpers/account-limits.ts=.
+    - =electron-app/src/main/daemon-ui-token.ts=.
 
 *** Manual steps required
-    NEEDS-LIVE (the operator, on their workstation; the end-to-end check of the read-only dashboard that AL1-AL5 deliver):
+    NEEDS-LIVE (the operator, on their workstation, with =ah= and the Electron app built from this branch so the daemon serves the new page; the end-to-end check of the read-only dashboard that AL1-AL5 deliver):
 
     1. Run one short prompt through =ah claude= and one through =ah codex=, as in AL2.
-    2. Run =ah webui --open= and open Account limits. Each account used in step 1 shows 5h and weekly meters with source "proxy" and a ticking countdown. Every other registry account is listed, with no window or with "no limit source".
-    3. Run another prompt with the page open. The account's meter updates without a reload.
-    4. Open Account limits in the Electron app. It shows the same values and no sign-in notice.
+    2. Run =ah webui --open= and click "Account limits" in the portal navigation. The header indicator reads "Live". Each account used in step 1 shows a "5-hour" and a "Weekly" meter with a percentage, a "resets in …" countdown that ticks every second, and "From proxy" with a "fresh" badge. Every other registry account is listed too, saying "No limit observed yet." or "No limit source: …".
+    3. With the page open, run another prompt through one of those accounts. Its meter changes within a few seconds without a reload.
+    4. Open Account limits in the Electron app. It shows the same values, and not the "Sign in to see your account limits" notice.
+
 
 *** Modules to Study & Entry Points
     - =webui/app/src/routes/portal/credentials.tsx=, =webui/app/src/components/portal/CredentialsManager.tsx=, =webui/shared/src/viewmodel/credentials-vm.ts= (=expirySeverity=, =formatExpiry=).

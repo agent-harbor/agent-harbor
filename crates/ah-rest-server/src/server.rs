@@ -2609,6 +2609,10 @@ impl Server {
         if let Some(mock_state) = &state.mock_control_state {
             let mock_router = crate::mock_control::mock_control_router();
             router = router.merge(mock_router.with_state(mock_state.clone()));
+            // The account limits seeding and WebUI sign-in routes need the
+            // application state (the real store and UI auth), so they stay
+            // `Router<AppState>` and take it below (AL5).
+            router = router.merge(crate::mock_account_limits::mock_account_limits_router());
             router = router.layer(axum::middleware::from_fn_with_state(
                 mock_state.clone(),
                 crate::mock_control::mock_expectation_middleware,

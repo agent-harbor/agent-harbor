@@ -12,6 +12,11 @@
  */
 
 export { PortalDashboard, type PortalDashboardProps } from './PortalDashboard';
+export {
+  AccountLimitsDashboard,
+  type AccountLimitsDashboardProps,
+  type LiveMode,
+} from './AccountLimitsDashboard';
 export { CredentialsManager, type CredentialsManagerProps } from './CredentialsManager';
 export { PortalApiKeyManager, type PortalApiKeyManagerProps } from './PortalApiKeyManager';
 export { PortalUsageChart, type PortalUsageChartProps } from './PortalUsageChart';

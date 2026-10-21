@@ -120,6 +120,7 @@ test.describe('installDaemonAuthorization', () => {
   test('targets only the daemon data endpoints', () => {
     expect(dataEndpointPatterns(CREDENTIAL)).toEqual([
       'http://127.0.0.1:3001/api/v1/chat-history*',
+      'http://127.0.0.1:3001/api/v1/account-limits*',
     ]);
     expect(isDataEndpointRequest(CREDENTIAL, 'http://127.0.0.1:3001/api/v1/chat-history')).toBe(
       true,
@@ -129,6 +130,13 @@ test.describe('installDaemonAuthorization', () => {
     ).toBe(true);
     for (const url of [
       'http://127.0.0.1:3001/api/v1/chat-historyx',
+      'http://127.0.0.1:3001/api/v1/account-limitsx',
+      'http://127.0.0.1:3002/api/v1/account-limits',
+      // Dot segments, plain or percent-encoded, are resolved by the URL parser
+      // before the prefix is compared, so they cannot climb out of the tree.
+      'http://127.0.0.1:3001/api/v1/account-limits/../sessions',
+      'http://127.0.0.1:3001/api/v1/account-limits/%2e%2e/sessions',
+      'http://127.0.0.1:3001/api/v1/account-limits-admin',
       'http://127.0.0.1:3001/api/v1/sessions',
       'http://127.0.0.1:3002/api/v1/chat-history/sessions',
       'http://example.test/api/v1/chat-history/sessions',
@@ -141,7 +149,12 @@ test.describe('installDaemonAuthorization', () => {
   test('adds the token to data-endpoint requests and nowhere else', () => {
     const fake = fakeHook();
     installDaemonAuthorization(fake.hook, CREDENTIAL, GUI_WEB_CONTENTS_ID);
-    expect(fake.filter()).toEqual({ urls: ['http://127.0.0.1:3001/api/v1/chat-history*'] });
+    expect(fake.filter()).toEqual({
+      urls: [
+        'http://127.0.0.1:3001/api/v1/chat-history*',
+        'http://127.0.0.1:3001/api/v1/account-limits*',
+      ],
+    });
 
     expect(
       fake.send('http://127.0.0.1:3001/api/v1/chat-history/sessions/s1', { Accept: 'x' }),
@@ -169,5 +182,32 @@ test.describe('installDaemonAuthorization', () => {
     // attributes to no web contents, get nothing.
     expect(fake.send(url, {}, { webContentsId: GUI_WEB_CONTENTS_ID + 1 })).toEqual({});
     expect(fake.send(url, {}, {})).toEqual({});
+  });
+
+  // Account-Limits-Dashboard AL5: the dashboard's list and its SSE stream are
+  // data endpoints of the `account-limits` source, so the desktop app's GUI
+  // window must present its token there too, or it shows the sign-in notice.
+  // Falsified by leaving DATA_ENDPOINT_PATH_PREFIXES as ['/api/v1/chat-history'].
+  test('daemon-ui-token injects the GUI token for account-limits requests only from the GUI window', () => {
+    const fake = fakeHook();
+    installDaemonAuthorization(fake.hook, CREDENTIAL, GUI_WEB_CONTENTS_ID);
+    const signed = { Authorization: 'AhUiToken invented-gui-token' };
+    const list = 'http://127.0.0.1:3001/api/v1/account-limits?sort=availability';
+    const events = 'http://127.0.0.1:3001/api/v1/account-limits/events';
+    const one = 'http://127.0.0.1:3001/api/v1/account-limits/claude%3Awork-a';
+
+    expect(fake.send(list)).toEqual(signed);
+    expect(fake.send(events, { Accept: 'text/event-stream' })).toEqual({
+      Accept: 'text/event-stream',
+      ...signed,
+    });
+    expect(fake.send(one)).toEqual(signed);
+
+    // The same requests from another web contents in the session, or from
+    // none, carry no token.
+    for (const url of [list, events, one]) {
+      expect(fake.send(url, {}, { webContentsId: GUI_WEB_CONTENTS_ID + 1 }), url).toEqual({});
+      expect(fake.send(url, {}, {}), url).toEqual({});
+    }
   });
 });

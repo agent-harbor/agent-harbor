@@ -1232,6 +1232,127 @@ async fn e2e_account_limits_responses_contain_no_secret_bytes() {
     }
 }
 
+/// The WebUI e2e's control routes (`ah_rest_server::mock_account_limits`,
+/// AL5) write account limits rows and **mint a WebUI login code** over plain
+/// HTTP. They are mounted only when the application state carries the mock
+/// control state, which only `MockServerDependencies` (the `mock_server`
+/// binary) sets; `DefaultServerDependencies`, which the daemon and every real
+/// server use, leaves it unset. This proves the real server does not answer
+/// them, whoever asks, and that its rows survive a "reset". The second half
+/// is the control: the same requests against the mock server succeed, so the
+/// 404s are not an artefact of a misspelled path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "mock_routes_absent");
+    let http = client();
+    let gui = format!("AhUiToken {}", server.gui_token());
+    let before = get_json(&http, &server.url(""), &gui).await;
+    let seed = serde_json::json!({ "windows": [], "credentials": [] });
+
+    for authorization in [None, Some(gui.as_str())] {
+        let requests = [
+            (
+                "POST /__mock__/ui-login-code",
+                http.post(format!("{}/__mock__/ui-login-code", server.base)),
+            ),
+            (
+                "POST /__mock__/account-limits",
+                http.post(format!("{}/__mock__/account-limits", server.base)).json(&seed),
+            ),
+            (
+                "DELETE /__mock__/account-limits",
+                http.delete(format!("{}/__mock__/account-limits", server.base)),
+            ),
+        ];
+        for (label, request) in requests {
+            let request = match authorization {
+                Some(value) => request.header(header::AUTHORIZATION, value),
+                None => request,
+            };
+            let (status, body, _) = read(request.send().await.expect("request")).await;
+            log.record(format_args!(
+                "real server {label} (signed in: {}): {status}",
+                authorization.is_some()
+            ));
+            // Neither message echoes the body: on a regression it would hold a
+            // live login code.
+            assert_eq!(status, StatusCode::NOT_FOUND, "{label} is mounted");
+            assert!(
+                !body.contains("\"code\""),
+                "{label}: a login code was minted"
+            );
+        }
+    }
+    let after = get_json(&http, &server.url(""), &gui).await;
+    assert_eq!(
+        account_ids(&after),
+        account_ids(&before),
+        "the DELETE removed nothing"
+    );
+    assert_eq!(
+        after["accounts"].to_string().matches("\"window_kind\"").count(),
+        before["accounts"].to_string().matches("\"window_kind\"").count(),
+        "every window is still there"
+    );
+
+    // Control: the mock server mounts the same routes.
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        ..ServerConfig::default()
+    };
+    let deps = ah_rest_server::mock_dependencies::MockServerDependencies::new(config.clone())
+        .await
+        .expect("mock dependencies");
+    let mock = Server::with_state(config, deps.into_state()).await.expect("mock server");
+    let bound = mock.bind().await.expect("bind the mock server");
+    let mock_base = format!("http://{}", bound.local_addr());
+    let mock_handle = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    let (status, body, _) = read(
+        http.post(format!("{mock_base}/__mock__/ui-login-code"))
+            .send()
+            .await
+            .expect("mint request"),
+    )
+    .await;
+    log.record(format_args!("mock server mint: {status}"));
+    assert_eq!(status, StatusCode::OK, "the mock server mints");
+    let code = serde_json::from_str::<Value>(&body).expect("JSON")["code"]
+        .as_str()
+        .map(str::to_string)
+        .expect("a code");
+    // The code is redeemed exactly as `ah webui --open`'s is (never logged).
+    let redeemed = http
+        .get(format!("{mock_base}/api/v1/auth/ui-login"))
+        .query(&[("code", code.as_str())])
+        .send()
+        .await
+        .expect("redeem request");
+    log.record(format_args!("mock server redeem: {}", redeemed.status()));
+    assert_eq!(redeemed.status(), StatusCode::SEE_OTHER);
+    let (status, _, _) = read(
+        http.post(format!("{mock_base}/__mock__/account-limits"))
+            .json(&seed)
+            .send()
+            .await
+            .expect("seed request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the mock server seeds");
+    let (status, _, _) = read(
+        http.delete(format!("{mock_base}/__mock__/account-limits"))
+            .send()
+            .await
+            .expect("reset request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "the mock server resets");
+    mock_handle.abort();
+}
+
 fn sample_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
         execution_profile: None,
