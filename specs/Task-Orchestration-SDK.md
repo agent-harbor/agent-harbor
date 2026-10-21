@@ -580,6 +580,11 @@ and re-emitted by the server, preserving formatting). Cheaper and
 safer than fetching the whole file, mutating it in the Manager's
 context window, and writing it back.
 
+☐ A `milestone_started` payload carries `base`, the commit the milestone's work
+starts from. Loops pass it to the completion gate as `--diff-base`, which checks the
+milestone's review record against the diff since then
+([Milestones-Files.md → What the gates enforce](Milestones-Files.md#what-the-gates-enforce)).
+
 **Privileged entry types are role-gated.** Entries of type
 `supervisor_decision`, `milestone_completed`, `milestone_started`, and
 `manager_note` are authoritative loop-driver signals and may be appended

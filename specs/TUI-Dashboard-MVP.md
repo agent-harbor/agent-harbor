@@ -1,7 +1,7 @@
 ---
 title: TUI Dashboard MVP
 status: draft
-last_updated: 2026-02-19
+last_updated: 2026-10-21
 ---
 
 # TUI Dashboard MVP
@@ -134,6 +134,17 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.plan.org`.
 - Stop action MUST send an interrupt (Ctrl+C) only; it must not hard-terminate sessions.
 - Clear action MUST force-terminate task sessions/windows and remove the card.
 - Clearing tasks and exiting the dashboard MUST best-effort clean up AH tmux windows and AH task sessions to prevent orphan buildup.
+
+### R11: Managers row and inbox navigation (☐ proposed 2026-10-21)
+
+- A one-line row above the cards lists the live manager sessions — the fleet manager
+  first, then each campaign manager — with alias, plan progress and state, as the
+  WebUI [managers strip](WebUI-PRD.md#managers-strip). Enter on a manager opens its
+  session; `a` attaches to it in a new multiplexer window
+  (`ah session attach @<alias> --split none`).
+- `]` and `[` walk the inbox order (Next / Prev) through the waiting items, opening
+  each item's session view at its question, as the WebUI does
+  ([Inbox-Prioritization.md → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)).
 
 ## Verification
 

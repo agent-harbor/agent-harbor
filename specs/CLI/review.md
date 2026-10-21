@@ -593,6 +593,8 @@ DESCRIPTION
 
 OPTIONS
   --run-tests           Also run referenced tests before closing.
+  --diff-base <REV>     ☐ Also check the milestone's review record against the
+                        diff since REV, as `ah milestone complete --diff-base`.
 
 EXIT CODES
   0   Review passed; milestone status set to `completed`

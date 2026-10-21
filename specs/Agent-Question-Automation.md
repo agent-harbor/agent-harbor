@@ -1,7 +1,7 @@
 ---
 title: Agent Question Automation & Test Design
 status: Draft
-last_updated: 2026-10-20
+last_updated: 2026-10-21
 ---
 
 # Agent Question Automation & Test Design
@@ -319,6 +319,61 @@ _when_ to walk through it. ☐ A proposed timing mode also evaluates the decisio
 the session's prompt cache expires
 ([Inbox Prioritization → Cost-Aware Auto-Answer Timing](Inbox-Prioritization.md#cost-aware-auto-answer-timing)).
 
+### The answering timeline
+
+☐ Proposed (2026-10-21). Every item that waits for the operator — a blocking
+question, a permission gate, an ended turn, an async feedback request — follows one
+timeline, measured from the moment it entered the inbox:
+
+| Time                    | What happens                                                                                                                               | Gated by                                                    |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------- |
+| 0                       | The item enters the [inbox](Inbox-Prioritization.md) and the operator is notified through [Notification Routing](Notification-Routing.md). | —                                                           |
+| `time-to-prepare-draft` | A manager prepares a **draft answer**, shown on the item with a one-click **Send draft** (editable before sending).                        | the item's category in `auto-draft`                         |
+| `time-to-answer`        | The manager **answers** on the operator's behalf, following its draft when it has one.                                                     | the item's category in `auto-answer`, and the autonomy bias |
+
+- **Drafting without answering is a supported configuration**, and the expected one
+  for an operator who wants every decision to pass through their hands but not to
+  write every answer: `auto-draft = ["all"]`, `auto-answer = ["none"]`.
+- **The operator's answer ends the timeline.** Sending the draft, editing it, or
+  answering directly cancels every later step. A draft that arrives after the
+  operator answered is discarded.
+- **An item on the operator's screen is not answered for them.** While the operator
+  has the item open (its task-details page shows it), the `time-to-answer` timer is
+  held; it resumes, with the time already elapsed, when they navigate away. Drafting
+  is not held: a draft appearing while they read is help, not a race.
+- **Who drafts** is `manager.drafter`: `campaign-manager` (the default) drafts in a
+  short-lived fork of the session's campaign manager, which already knows the
+  campaign; `fresh-agent` starts a new session told to read the specs and the
+  session's status. A session with no campaign manager, or whose manager's agent
+  cannot fork, is drafted by a fresh agent. See
+  [Manager-Agent-Invocations.md → Draft answer](Manager-Agent-Invocations.md#-draft-answer).
+- **The answer step is the existing decision.** At `time-to-answer` the Manager runs
+  [Answer implementer question](Manager-Agent-Invocations.md#answer-implementer-question)
+  with the draft injected as its recommendation; `--auto-answer` remains the hard
+  gate, and a category outside it is never answered, whatever the timer says. The
+  `continue` action stays always allowed, as `ConsentBoundary` already makes it.
+- **Timing modes compose.** `time-to-answer` is the `elapsed` arm of
+  `--auto-answer-timing`; under `cache-deadline` or `earliest` the answer fires at
+  the cache deadline minus the fire margin when that comes first
+  ([Inbox Prioritization → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing)).
+  An explicitly configured autonomy curve overrides `time-to-answer` for the
+  categories it covers.
+- **Defaults** follow `--auto-answer`'s engine-derived default: under the
+  `agent-harbor` and `manager-harness` engines `auto-draft` defaults to `all`; under
+  `native`, to `none`. `time-to-prepare-draft` defaults to 1 minute and
+  `time-to-answer` to 10 minutes.
+
+| Key                             | CLI / env                                                         | Type                           | Default            |
+| ------------------------------- | ----------------------------------------------------------------- | ------------------------------ | ------------------ |
+| `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer` | engine-derived     |
+| `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`              | `1m`               |
+| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration or `off`              | `10m`              |
+| `manager.drafter`               | `--drafter <campaign-manager\|fresh-agent>` / `AH_DRAFTER`        | enum                           | `campaign-manager` |
+
+All four are precedence-participating, with defaults applied after the layers merge,
+and are carried per task on `CreateTaskRequest` beside `autoAnswer`
+(`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m", "drafter": "campaign-manager" } }`).
+
 ## Human Fallback: Inline Card + Inbox-on-Stop
 
 When a blocking question's category is **not** in `--auto-answer` (so Agent Harbor will not
@@ -338,6 +393,10 @@ answer it automatically), the question must reach a human:
   Input-Required inbox in [`WebUI-PRD.md`](WebUI-PRD.md). The blocked question sorts into the
   **blocked (agent stopped)** bucket, ahead of async feedback requests. Answering it from the
   inbox delivers through the same `Session::deliver` path (resuming the session if dormant).
+
+☐ When a draft exists ([The answering timeline](#the-answering-timeline)), the card
+shows it pre-selected or pre-filled, marked as the manager's draft with its
+rationale and confidence, and a **Send draft** button beside **Submit**.
 
 This is the human half of the same mechanism the Manager uses when a category **is** in
 `--auto-answer`: the answer transport (`Session::deliver`) and the originating request's

@@ -1,7 +1,7 @@
 ---
 title: Milestone Files Specification
 status: Draft
-last_updated: 2026-10-06
+last_updated: 2026-10-21
 ---
 
 # Milestone Files Specification
@@ -19,6 +19,9 @@ Milestone files use **Emacs Org-mode format** (`.milestones.org`) instead of Mar
 - Establish clear patterns for agent session workflows
 - Support the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) orchestration
 - Eliminate superfluous sections through strict linting
+- ☐ Be the durable record of what a campaign changed, structured so that a reviewer's
+  view — spec changes, then tests, then implementation details, then code — is
+  extracted from the file rather than generated ([Review Record](#review-record))
 
 ## File Naming and Location
 
@@ -120,6 +123,9 @@ Milestone files have a strict structure with **exactly these sections** in order
 *** Deliverables
     - [ ] Deliverable 1
     - [ ] Deliverable 2
+
+*** Spec Changes
+    (Populated when the milestone changes a spec; see Review Record)
 
 *** Verification
     - test_name: <greppable_test_name>
@@ -359,13 +365,14 @@ wiki directory, the supervisor updates the detail page only.
 
 Document-level properties are placed in a `* Document` section at the top of the file (after `#+TITLE`):
 
-| Property              | Required | Description                                                                                                                         |
-| --------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `#+TITLE`             | Yes      | Initiative name followed by "Milestones"                                                                                            |
-| `:next_steps:`        | Yes      | Current actionable next steps (updated each session)                                                                                |
-| `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                                                                                                    |
-| `:current_milestone:` | Yes      | ID of milestone currently being worked on                                                                                           |
-| `:executive_summary:` | Yes      | One-line (~120 chars) high-level status for dashboard display. Updated by the Manager Agent. Includes any compromises or deviations |
+| Property              | Required | Description                                                                                                                                                                                                                               |
+| --------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `#+TITLE`             | Yes      | Initiative name followed by "Milestones"                                                                                                                                                                                                  |
+| `:next_steps:`        | Yes      | Current actionable next steps (updated each session)                                                                                                                                                                                      |
+| `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                                                                                                                                                                                                          |
+| `:current_milestone:` | Yes      | ID of milestone currently being worked on                                                                                                                                                                                                 |
+| `:executive_summary:` | Yes      | One-line (~120 chars) high-level status for dashboard display. Updated by the Manager Agent. Includes any compromises or deviations                                                                                                       |
+| `:manager:`           | No       | ☐ Alias of the campaign manager that drives this plan (`@<plan-slug>`), written when one is assigned ([Manager-Agent.md → The campaign manager](../specs/Manager-Agent.md#the-campaign-manager)). Empty or absent: no manager is assigned |
 
 ### Introduction Section Properties
 
@@ -714,6 +721,87 @@ Milestones serve as authoritative acceptance boundaries. A passing test suite pr
 
   When mocks are used, declare `allowed_mocks` with the rationale.
 
+## Review Record
+
+☐ Proposed (2026-10-21). A milestones file is the record a reviewer reads to learn
+what a campaign changed, in the order a reviewer cares about it:
+
+1. **Spec changes** — the most important, and never to be missed.
+2. **Tests** — what was developed, which pass and which fail.
+3. **Implementation details** — the architecture of the change.
+4. **Code** — rarely read in full.
+
+Agents already maintain these facts as part of their work, so the record costs no
+extra tokens, and it outlives the sessions that wrote it as the long-term account of
+what the campaign changed. The task-details sidebar
+([WebUI-PRD.md → Review sidebar](../specs/WebUI-PRD.md#review-sidebar)) and the
+inbox are built from it by a parser, never by a model.
+
+Each of the four is one milestone subsection:
+
+| Reviewer's view        | Subsection                   | What it holds                                                                                                                                                            |
+| ---------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Spec changes           | `*** Spec Changes`           | One entry per spec file the milestone changed (below)                                                                                                                    |
+| Tests                  | `*** Verification`           | The tests the milestone developed or relies on, with their status (unchanged format)                                                                                     |
+| Implementation details | `*** Implementation Details` | The architecture of the change: components added or changed, how data and control flow between them, decisions taken and their reasons, deviations from the spec or plan |
+| Code                   | `*** Key Source Files`       | The files that carry the change, each with what it does; the view adds the actual diff                                                                                   |
+
+### `*** Spec Changes`
+
+```org
+*** Spec Changes
+    - spec: specs/Manager-Agent.md
+      sections: Manager Roles; Triggers
+      summary: Splits the Manager into a fleet manager and campaign managers, and wakes them on events instead of a timer.
+      commits: 9f1c2ab 77d0e14
+      approval: approved 2026-10-21 by operator (feedback fb-81c2)
+```
+
+| Field      | Required | Meaning                                                                                                                                                           |
+| ---------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                           |
+| `sections` | No       | `;`-separated headings the change touches                                                                                                                         |
+| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change |
+| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                     |
+| `approval` | Yes      | `pending`; `approved <date> by <who> (feedback <id>)`; or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph)           |
+
+The value grammar is the Verification entries' (raw to end-of-line). A spec file
+changed in several commits of one milestone has one entry listing all of them; a
+spec changed by two milestones has an entry in each.
+
+**Approval.** A spec change the operator has not approved is not done.
+`approval: pending` is how a milestone says so, and the agent asks for the approval
+with an async feedback request that names the entry — it reaches the operator
+through the ordinary [inbox](../specs/Inbox-Prioritization.md). The response's
+feedback id is what `approved` cites, so the claim can be checked. Under
+`[milestones] spec-approval = "required"` (the default) the completion gate refuses
+a milestone with a `pending` entry; `"advisory"` reports it and closes.
+
+### What the gates enforce
+
+`ah milestone check` and `ah milestone complete` take `--diff-base <REV>`, the
+commit the milestone's work started from (loops pass the one recorded with
+`milestone_started`; [Task-Orchestration-SDK.md → appendMilestoneEntry](../specs/Task-Orchestration-SDK.md#appendmilestoneentry)).
+With it, the completion gate adds these rules, each a deterministic comparison of
+the file with `git diff <REV>..HEAD`:
+
+1. Every changed file under the project's spec roots (default `specs/`) has a
+   `*** Spec Changes` entry in this milestone, and every entry names a changed file.
+2. Every entry's `commits` are in `<REV>..HEAD` and touch its `spec`.
+3. No entry is `pending` when `spec-approval = "required"`.
+4. Every test file the diff adds is the `file` of at least one Verification entry of
+   this milestone.
+5. Every source file the diff adds outside the spec roots and test directories is
+   listed in `*** Key Source Files`.
+6. `*** Implementation Details` is non-empty when the diff changes anything outside
+   the spec roots.
+
+A failing rule names the file and the rule, so the agent can fix the record in one
+step. Without `--diff-base` the gate checks the structure only, as before. The
+[milestone review prompts](../ah-lib/workflows/milestone-execution/review.md) also ask each
+reviewer to check that the record says what the diff does — the part no
+comparison can check: a summary that misstates a spec change is a blocking finding.
+
 ## Section Lifecycle
 
 ### Initial State (Planning Phase)
@@ -782,6 +870,7 @@ Every agent session working on a milestone file MUST follow this pattern:
 2. Run verification tests and update their status
 3. Add implementation details as decisions are made
 4. Add key source files as code is written
+5. ☐ Add or extend a `*** Spec Changes` entry in the same commit as each spec change, and ask for approval of any change that is not editorial
 
 ### 3. Session End (MANDATORY)
 
@@ -843,6 +932,7 @@ The linter enforces that **only these sections** are present:
 ### Milestone Subsections (under each `** M<N>: <Name>`)
 
 - `*** Deliverables` (required)
+- `*** Spec Changes` (required once the milestone changed a spec; see [Review Record](#review-record))
 - `*** Verification` (required)
 - `*** Modules to Study & Entry Points` (strongly recommended for non-trivial milestones)
 - `*** Implementation Details` (optional, required when milestone started)
@@ -894,6 +984,7 @@ The `ah lint` command validates milestone files (dispatched by the `.milestones.
 3. `* Milestones` section exists
 4. Each milestone has required subsections (Deliverables, Verification)
 5. No superfluous sections exist
+6. ☐ `*** Spec Changes` entries have `spec`, `summary`, `commits` and `approval`, and `approval` uses one of its three forms
 
 #### Test Name Validation
 

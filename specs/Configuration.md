@@ -1173,6 +1173,17 @@ The `manager.auto-answer` knob is the **hard capability gate**; the Manager's au
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
 
+☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
+[Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
+
+```toml
+[manager]
+auto-draft = ["all"]               # categories a manager drafts answers for (engine-derived default)
+time-to-prepare-draft = "1m"       # when the draft is prepared, from the item entering the inbox
+time-to-answer = "10m"             # when an auto-answer category is answered for the operator
+drafter = "campaign-manager"       # campaign-manager | fresh-agent
+```
+
 ### `[notifications]` Section
 
 The soft threshold after which a running command reports itself as `session.slow`
@@ -1859,7 +1870,7 @@ provider's endpoint is enabled by its secret.
 ### `[workspace-feed]` Section (server)
 
 Tunes the REST server's workspace feed commit sweep
-([Coordinator-Agent.md §"What it is fed"](Coordinator-Agent.md#what-it-is-fed)). The
+([Workspace-Feed.md §"What the feed carries"](Workspace-Feed.md#what-the-feed-carries)). The
 server reads the section from its own TOML file (`ah-rest-server --config`;
 `TomlWorkspaceFeedConfig`, `crates/ah-rest-server/src/config.rs`,
 `deny_unknown_fields`) and refuses to start when an entry is malformed.

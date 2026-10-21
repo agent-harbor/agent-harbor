@@ -1,0 +1,189 @@
+---
+status: Draft
+last_updated: 2026-10-21
+---
+
+# Workspace Feed
+
+## Summary
+
+The workspace feed is one ordered log, per workspace, of the facts the substrate
+records about it: session lifecycle, commits on tracked branches, and the issue,
+plan and spec changes those commits carry. A reader subscribes with a durable
+checkpoint and is told what happened since. Its consumer is the
+[fleet manager](Manager-Agent.md#the-fleet-manager), whose job is to know what is
+going on everywhere.
+
+This text was specified as the input of the [Coordinator](Coordinator-Agent.md),
+which the fleet manager supersedes. The feed itself is implemented (EP17) and is
+unchanged by that move; only its consumer changed.
+
+## Two subscriptions, sized by the consumer
+
+The [agent notification channel](Agent-Notification-Channel.md) is deliberately
+narrow: its consumer is an agent doing something else, and every admitted event
+spends that agent's attention, so only three classes are admitted. The fleet
+manager is the opposite case: consuming news **is** its work, so it subscribes to
+this wide feed, while a working agent subscribes to the narrow one.
+
+Same substrate, two subscriptions. A working agent must not be told about every
+commit; the fleet manager must not be told about only three kinds of thing. A
+consumer that has a reason to want wide news is a reason to subscribe it to this
+feed, never a reason to widen the notification channel.
+
+## What the feed carries
+
+The wide feed is derived from facts the substrate records, not a new reporting
+obligation on other agents:
+
+- **sessions**: started, finished, slow, stalled, cancelled — the notification channel's
+  own kinds, plus the ones too routine to admit there;
+- **version control**: commits landing on tracked branches, branches created and
+  merged, pushes;
+- **issues**: a file appearing in or disappearing from `issues/` (see
+  [Recording-Issues](../ah-lib/guides/Recording-Issues.md) — closing an issue is
+  deleting its file, so both directions are observable);
+- **plans**: milestone status transitions and `:executive_summary:` changes in
+  `milestones/*.org`;
+- **decisions**: additions to the canonical-terms registry
+  ([Glossary.md](Glossary.md)) and to specs.
+
+Only the session class is produced today, and only per session: lifecycle events
+in each session's event stream (with per-consumer cursors), and the notification
+channel's session kinds. Nothing produces the other classes as events. The feed
+therefore adds one producer and one log:
+
+- **One producer for commits.** The server fetches the branches the workspace
+  declares for each enrolled repository on a periodic sweep, and records each ref
+  update (a branch created, advanced or deleted) and each newly reachable commit
+  exactly once, a merge commit as a merge. The issue, plan and decision classes
+  are derived from the paths those commits change — a file added to or deleted
+  from `issues/`; a `:status:` or `:executive_summary:` change in
+  `milestones/*.org`; an entry added to `specs/Glossary.md`; a file added under
+  `specs/` — so a change that is never committed is never an event.
+- **One log.** Session events and commit-derived events are appended to one
+  workspace-ordered log, each with its class, kind, the artifact it names
+  (session ID, commit SHA, path, milestone ID) and the time the substrate observed
+  it. Each subscriber has a durable consumption checkpoint in that log; delivery
+  and acknowledgement follow
+  [Persistent Agents → Lifecycle](Persistent-Agents.md#lifecycle).
+
+A subscriber is thus a consumer of facts the substrate records — session state
+and commits — which is what keeps the feed from becoming a tax on every other agent.
+
+**Implemented (EP17, 2026-10-14).** The log is `workspace_feed_events`, ordered
+per workspace, with `workspace_feed_checkpoints` holding each subscriber's
+checkpoint (`ah_local_db::workspace_feed`). Each event records its fact under a
+key unique in its workspace, so a replayed fact is never appended twice. Every
+writer of `session_events` records the lifecycle events in the same transaction:
+`session.started`, `session.awaiting_input`, `session.resumed` and
+`session.ended`. The notification channel's `session.finished` and
+`session.slow` are mirrored when they are published. A session whose task named
+no workspace reaches no log. On hosted PostgreSQL the mirror reads the session's
+row under forced row-level security, so request traffic appends session events
+in the session organization's signed tenant transaction; a mirror that cannot
+see the session is logged as an error, never skipped silently, and the
+session's own event is still recorded. The commit producer is
+`ah_rest_server::workspace_feed::CommitProducer`. Its first sweep of a repository
+records the branch tips as a baseline and appends nothing. Later sweeps append
+`commit` or `merge` for each newly reachable commit, then the events derived
+from its paths: `issue.opened` and `issue.closed`, `milestone.status` and
+`plan.executive_summary`, `glossary.entry` and `spec.added`. Each sweep ends with
+`branch.created`, `branch.advanced` or `branch.deleted`. A force-push is a
+`branch.advanced` with `forced` set. Merge commits derive no path events,
+because the commits they bring in are recorded themselves. The producer reads
+its repositories and branches from a `TrackedRepositorySource`.
+
+The branches a workspace tracks are part of its repository membership
+([Workspace Repositories → Tracked branches](Workspace-Repositories.md#project-materializer-protocol)).
+The plain Git membership file declares them per repository with `track`; without
+it the repository's `ref` is tracked when it is a branch of the remote, the
+remote's `HEAD` branch when `ref` is absent, and nothing when it is a tag or a
+commit. The Reprobuild adapter will track each repo fragment's `branch` (planned,
+Workspace-and-Execution-Profiles WA2b). The materializer's `plan` reports them as
+each repository's `track`.
+
+**Implemented (EP17, 2026-10-15).** The server builds its
+`TrackedRepositorySource` from the catalog and that membership
+(`ah_rest_server::workspace_feed_sweep::CatalogTrackedRepositories`): for each
+workspace whose enrollment is in force and accepted a revision, it plans every
+project of the workspace's catalog from the resolution snapshot recorded for the
+accepted commit in its project materializer directory (the catalog records the
+commit, not the source's location, so the server plans what `ah workspace
+materialize` or a launch resolved, as an execution profile preview does), and
+each repository of the closure with a non-empty `track` is swept. A workspace
+whose accepted commit nobody resolved yet has nothing to sweep. The server plans
+with its built-in plain Git materializer, as previews do; planning through the
+materializer a workspace names is planned with the Reprobuild adapter
+(Workspace-and-Execution-Profiles WA2b). The sweep starts
+with the server, runs at once and then every `workspace_feed_sweep_interval` (one
+minute by default); a server without a project materializer directory (a
+multi-tenant one that is not configured with one) does not start it. It is
+tenant-global and runs on the background login. A multi-tenant server fetches
+anonymous network URLs only (`https`, `http` and `git`), never a local path or
+`file://`, and runs Git with only those transports allowed.
+
+A multi-tenant server never fetches a tenant's URL with its own credentials
+(Hosted-Tenant-Isolation, "The server's own credentials"): a tenant naming a
+private repository the server's account can read would otherwise receive its
+history in their log. Every Git process of its sweep starts from an empty
+environment that keeps only `PATH`, the locale, the TLS trust anchors and the
+egress proxy, with `HOME` and `XDG_CONFIG_HOME` in a fresh, empty, private
+directory removed after the sweep, `GIT_CONFIG_NOSYSTEM=1` and
+`GIT_CONFIG_GLOBAL=/dev/null` (the transport allow-list still applied with
+`-c` and `GIT_ALLOW_PROTOCOL`), `credential.helper` and `http.extraHeader`
+reset, no netrc, no Kerberos ticket cache, no askpass program, no prompt
+(`GIT_TERMINAL_PROMPT=0`) and no SSH agent. SSH URLs (`ssh://` and the
+scp-like form) are refused: SSH always authenticates, so an anonymous SSH
+fetch reaches nothing, and the server has no trusted host key to check a
+tenant's host against; its SSH command is still pinned to offer no identity
+and trust no host key, as a second wall. Such a server therefore sweeps
+public repositories only. A repository that needs a credential fails
+visibly: the sweep logs it and reports it unreachable with Git's reason, and
+records nothing for it. Scoped repository credentials, released for one
+tenant's repository by the admission path planned with
+Workspace-and-Execution-Profiles WA5, will make private repositories,
+SSH ones included, reachable. Nor does a multi-tenant server lend a tenant its
+network position (Hosted-Tenant-Isolation, "The server's network position"):
+it resolves each repository's host once and refuses the repository, reported
+unreachable with the address and its class and logged, when any address is
+not globally routable (loopback, private, link-local and the cloud metadata
+address, unique-local, carrier-grade NAT, multicast, documentation ranges and
+the IPv6 forms embedding them) unless the operator allow-lists the host or
+network with `workspace-feed.fetch-allow`. Git is pinned to the vetted
+addresses (`http.curloptResolve`, or the address itself for `git://`), so DNS
+rebinding cannot redirect the fetch, and follows no HTTP redirect
+(`http.followRedirects=false`). A single-tenant server's repositories are its
+operator's, and it fetches them with the operator's credentials, from
+anywhere. Every
+key of the feed's tables leads with the organization, so rows that another
+organization writes under the same workspace identity neither collide with nor
+reveal this workspace's positions, dedup keys, checkpoints or branch tips.
+
+## Delivery to a long-lived manager
+
+A subscriber's checkpoint advances only when it acknowledges an event, so a
+restart redelivers whatever was not acknowledged, and an intervention made in
+response is deduplicated by event and recipient.
+
+Delivering news one event at a time to a large-context session is the sparse-use
+worst case for prompt caching: events arriving further apart than the cache
+lifetime pay a full cache write each. Unread events are therefore delivered
+together, as one turn, at most once per cache lifetime of the subscriber's
+session. An event of a kind the [Manager's trigger table](Manager-Agent.md#triggers)
+marks as immediate is delivered at once, together with every other unread event.
+
+## Subscribers
+
+- The [fleet manager](Manager-Agent.md#the-fleet-manager), one checkpoint per
+  workspace it manages.
+- An [ad-hoc oracle](Persistent-Agents.md#ad-hoc-instances) whose domain is a
+  workspace's activity may be given a checkpoint of its own.
+
+## Cross-references
+
+- [Manager Agent → The fleet manager](Manager-Agent.md#the-fleet-manager)
+- [Persistent Agents → Lifecycle](Persistent-Agents.md#lifecycle)
+- [Workspace Repositories → Tracked branches](Workspace-Repositories.md#project-materializer-protocol)
+- [Hosted Tenant Isolation](Hosted-Tenant-Isolation.md)
+- [Enabled Practices → EP17](../milestones/2026-10-06-Enabled-Practices.milestones.org)

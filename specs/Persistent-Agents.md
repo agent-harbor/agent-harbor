@@ -7,8 +7,10 @@ last_updated: 2026-10-12
 
 <!-- cspell:words fixpoint -->
 
-> **Status:** ☐ Proposed. Instances: the [Coordinator](Coordinator-Agent.md) and the
-> [Spec Index agent](Spec-Index-Agent.md).
+> **Status:** ☐ Proposed. Instances: the [Spec Index agent](Spec-Index-Agent.md), the
+> [fleet manager](Manager-Agent.md#the-fleet-manager), and
+> [ad-hoc oracles](#ad-hoc-instances). The [Coordinator](Coordinator-Agent.md) was
+> specified as the first accumulating instance and is superseded by the fleet manager.
 
 ## Summary
 
@@ -22,14 +24,16 @@ and specified here.
 An instance is declared by an Extension's `[[persistent_agents]]` part
 ([Extensions](Extensions.md#persistent_agents)), usually shipped as an
 [enabled practice](Enabled-Practices.md), and maintained by the server
-(see [Lifecycle](#lifecycle)).
+(see [Lifecycle](#lifecycle)). Two kinds of instance are not declared by a part: the
+fleet manager, which the server maintains under `[fleet_manager]`, and
+[ad-hoc instances](#ad-hoc-instances), which a fleet manager starts and retires.
 
 ## Two Ways to Hold Context
 
-| Kind             | Context is                                                   | Kept current by                           | Bounded by                                         | Instance                            |
-| ---------------- | ------------------------------------------------------------ | ----------------------------------------- | -------------------------------------------------- | ----------------------------------- |
-| **Accumulating** | the history of a feed the agent consumed                     | delivering new events as ordinary turns   | compaction at a token budget                       | [Coordinator](Coordinator-Agent.md) |
-| **Materialized** | a synthetic session that read one artifact, plus an edit log | appending synthetic edits of the artifact | a size budget on the artifact and periodic rebuild | [Spec Index](Spec-Index-Agent.md)   |
+| Kind             | Context is                                                   | Kept current by                           | Bounded by                                         | Instance                                            |
+| ---------------- | ------------------------------------------------------------ | ----------------------------------------- | -------------------------------------------------- | --------------------------------------------------- |
+| **Accumulating** | the history of a feed the agent consumed                     | delivering new events as ordinary turns   | compaction at a token budget                       | [Fleet manager](Manager-Agent.md#the-fleet-manager) |
+| **Materialized** | a synthetic session that read one artifact, plus an edit log | appending synthetic edits of the artifact | a size budget on the artifact and periodic rebuild | [Spec Index](Spec-Index-Agent.md)                   |
 
 An accumulating agent's knowledge exists only in its context, so losing context
 loses knowledge. A materialized agent's knowledge is a file, so its session can be
@@ -70,8 +74,9 @@ agent — its feed events — are always ordinary turns.
 A fork is the persistent agent's common tactic, not an edge case: the agent's
 context is its product, so anything that would spend that context on one
 question's digression happens in a fork instead. Forks are also how a session is
-**seeded** from a persistent agent — a Manager can start as a fork of the
-Coordinator and begin already informed (see [Seeding a session](#seeding-a-session)).
+**seeded** from a persistent agent — a campaign manager can start as a fork of an
+oracle that already knows its domain and begin informed (see
+[Seeding a session](#seeding-a-session)).
 
 ### How a fork is made
 
@@ -137,9 +142,8 @@ as the parent's agent process. The seeded session has its own role, prompt mode,
 working directory and task, and its task arrives as its first prompt. Like a
 question's fork, it writes nothing to the parent. Seeding carries knowledge, not
 the parent's cache: a different role prompt or working directory is a
-prefix-breaker, so the seeded session's first request is a cache write. A Manager
-started this way from `@coordinator` begins informed, which is what the
-[Coordinator](Coordinator-Agent.md#forking) forks for.
+prefix-breaker, so the seeded session's first request is a cache write. A campaign
+manager started this way from a domain oracle begins informed.
 
 ## What a Persistent Agent May Assert
 
@@ -309,6 +313,32 @@ Rules:
 - **A size budget on the artifact**, set by the instance, keeps every fork's
   inherited context small.
 
+## Ad-hoc Instances
+
+☐ A fleet manager may start a persistent agent without a practice when it sees the
+need: an expert on one subsystem that several campaigns keep asking about, or a
+reader of one long investigation that other agents should consult instead of
+repeating it ([Manager Agent → The fleet manager](Manager-Agent.md#the-fleet-manager)).
+
+```text
+ah session new --alias <NAME> --description <TEXT> --prompt-mode fork \
+               --persistent [--feed workspace] [--seed-from <ALIAS|ID>] \
+               [--context-token-budget <N>] <TASK>
+```
+
+- `--persistent` asks the server to keep the session under this spec's
+  [Lifecycle](#lifecycle): one session per alias, owned under the supervision lease,
+  woken by its feed if it has one, suspended rather than ended. Its owner is the
+  principal that started it, not a practice.
+- An accumulating ad-hoc instance requires `--context-token-budget`, by the same rule
+  that refuses an unbudgeted accumulating part; a materialized one is not offered
+  ad hoc.
+- `ah session list` marks it "ad-hoc oracle, started by <principal>"; its owner
+  retires it with `ah session stop @NAME`, which suspends it with its checkpoint as
+  retirement does for a practice-owned instance, and `--reset` discards it.
+- Its cost is attributed to its alias like any persistent agent's, so the operator can
+  see what each oracle costs against how often it is asked.
+
 ## Lifecycle
 
 For each instantiation scope in which its Extension is effective, the server
@@ -383,7 +413,7 @@ sessions are listed as "managed by practice <title>" by `ah session list` and
 
 ## Related Specifications
 
-- [Coordinator](Coordinator-Agent.md) and [Spec Index](Spec-Index-Agent.md) — instances
+- [Spec Index](Spec-Index-Agent.md) and the [fleet manager](Manager-Agent.md#the-fleet-manager) — instances; [Coordinator](Coordinator-Agent.md) — superseded
 - [Extensions → `[[persistent_agents]]`](Extensions.md#persistent_agents)
 - [Enabled Practices](Enabled-Practices.md)
 - [Server-Initiated Workflows](Server-Initiated-Workflows.md)

@@ -1,7 +1,7 @@
 ---
 title: Manager Agent
 status: Draft
-last_updated: 2026-10-20
+last_updated: 2026-10-21
 ---
 
 # Manager Agent
@@ -17,19 +17,193 @@ last_updated: 2026-10-20
 
 The Manager Agent is the evolution of the Start-Up Agent defined in [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md). Where the Start-Up Agent wakes up, picks a strategy, and terminates, the Manager Agent maintains rich external state that makes it feel like a persistent collaborator — even though each session is stateless. It uses the [Semantic Index](Semantic-Index.md) to understand the full project landscape, [Agent Memory](Agent-Memory.md) to recall past decisions and user preferences, and [Communication Channels](Communication-Channels.md) to interact with users across multiple interfaces.
 
+☐ The Manager takes one of two roles ([Manager Roles](#manager-roles)): the
+**fleet manager**, the operator's single point of contact, which turns requests into
+initiatives, keeps the fleet supplied and healthy, and watches every campaign for
+duplicated or conflicting work; and a **campaign manager**, which drives one
+milestones campaign to completion across the fleet's executors. Both run as
+long-lived, aliased sessions that the operator can see on the dashboard and talk to
+directly. Their durable state stays external, so either session can be compacted or
+rebuilt at any time.
+
 ## Goals
 
 - Provide continuity across stateless sessions by reconstructing context from external state on every startup.
 - Route tasks intelligently by querying the Semantic Index for relevant specs, prior art, and related decisions.
-- Proactively surface issues and suggest actions via configurable heartbeat check-ins.
+- Proactively surface issues and suggest actions, woken by the events that call for a decision rather than by a timer.
 - Maintain a holistic understanding of all projects under its control.
-- Remain stateless per-session: no in-memory state survives between invocations.
+- Keep every durable fact outside the session: milestones files, the workspace feed checkpoint, Agent Memory and the substrate's records. A Manager session is a cache of that state, never its only copy.
+- ☐ Give every initiative an owner with a checkable goal, and give the operator one place to ask about all of them.
 
 ## Non-Goals
 
-- Becoming a long-running daemon. The Manager Agent is invoked, does its work, and terminates.
+- Holding state that exists nowhere else. A Manager session may live for days, but anything it would need after a compaction or a rebuild is written down first.
 - Replacing human architectural judgment. The Manager Agent advises; the user decides.
-- Managing infrastructure or deployment (that is the domain of CI/CD and ops tooling).
+- Provisioning infrastructure or deploying. The fleet manager handles fleet operations only through Agent Harbor's own commands (placement, session control, garbage collection, account selection) and routes anything that needs the operator's credentials or root access to the operator.
+
+## Manager Roles
+
+☐ Proposed (2026-10-21). In field use, one manager spread over about forty sessions
+on fourteen hosts could not understand any campaign well enough to drive it, while
+agents with one goal and a checkable end state read the relevant specs properly and
+drove their campaigns to completion. The two roles below split the work along that
+line: depth belongs to campaign managers; breadth, and the operator's attention,
+belong to the fleet manager.
+
+| Role             | How many                                              | Goal it can be checked against                               | Started by                                         |
+| ---------------- | ----------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------- |
+| Fleet manager    | One per operator of a server                          | Every initiative has an owner; the fleet is used and healthy | The server, when `[fleet_manager] enabled`         |
+| Campaign manager | One per milestones campaign (or set of sibling plans) | Every selected milestone reaches a terminal status           | `ah implement`, or the fleet manager assigning one |
+
+There is no third tier. `ah implement` already starts the Manager that drives a
+campaign, and that Manager reaches the whole fleet through sub-sessions placed on
+other executors ([Task-Orchestration-SDK.md → Requirements, not resources](Task-Orchestration-SDK.md#requirements-not-resources)),
+so a separate per-initiative manager would only relay between the two.
+
+### The fleet manager
+
+The fleet manager is the operator's delegate at the operator's own scope. Its
+responsibilities, in priority order:
+
+1. **Point of contact.** The operator asks it for new work and asks it where things
+   stand. It answers from the substrate's records and cites them (see
+   [What a Manager may assert](#what-a-manager-may-assert)).
+2. **The initiative pipeline.** Every request for new work goes through four
+   stages, and the fleet manager makes sure each happens before the next starts:
+   1. **Specify.** A spec-writing session is started on a branch for the change. A
+      spec change is not landed until the operator approves it.
+   2. **Approve.** The operator approves the spec change, and it lands.
+   3. **Plan.** A milestones plan is written ([Milestones-Files.md](Milestones-Files.md))
+      and shown to the operator before it lands.
+   4. **Assign.** A campaign manager is assigned, and its alias is written into the
+      plan's `:manager:` property.
+
+   An initiative's stage is derived, never kept in a separate ledger: before its plan
+   exists the initiative is its spec-writing session (aliased, with a description);
+   afterwards it is the plan, whose `:manager:`, milestone statuses and
+   `:executive_summary:` say the rest.
+
+3. **Awareness and conflict detection.** It consumes the wide
+   [workspace feed](Workspace-Feed.md) of every workspace it manages: session
+   lifecycle, commits, issues, milestone status and executive-summary changes, specs
+   added. From that it keeps a high-level picture of every campaign, good enough to
+   notice two campaigns building the same thing, a campaign acting on a decision
+   another one reversed, or a plan that contradicts a landed spec. This replaces the
+   separate [Coordinator](Coordinator-Agent.md) oracle, which in field use was rarely
+   consulted: the fleet manager is the reader of the whole that the Coordinator was
+   meant to be, and it acts on what it reads.
+4. **Fleet operations.** Problems that affect many sessions are its to solve:
+   executors running out of disk, memory or CPU, accounts at their limits or logged
+   out, executors lost after an outage, a broken shared tool. It acts on the
+   [capacity signals](Fleet-Capacity.md), starts a fix task scoped so it cannot
+   disturb the sessions it fixes for, tells the affected campaign managers what is
+   happening and when it is resolved, and reports to the operator what only the
+   operator can do (logging in, root access, billing).
+5. **Keeping the fleet used.** When the capacity signals say there is room or token
+   surplus and ready work exists, it starts more work, or tells the campaign
+   managers they may widen. When the backlog outgrows the fleet, it tells the
+   operator which resource is the bottleneck.
+6. **Reorganizing management.** It may assign a campaign manager to several sibling
+   plans, merge or split campaigns between managers, retire a manager whose campaign
+   ended, and start **ad-hoc oracles**: persistent agents that build expertise in
+   one domain and answer other agents' questions in forks
+   ([Persistent-Agents.md → Ad-hoc instances](Persistent-Agents.md#ad-hoc-instances)).
+   Each change is reported to the operator with its reason.
+
+It gets depth by delegating: a question that needs reading code or logs is answered
+by a short-lived investigator session, and the fleet manager keeps the conclusion,
+not the files.
+
+**Its envelope is the operator's, not a task's.** A campaign manager runs inside one
+task's envelope and learns nothing about which executors or accounts exist
+([Task-Orchestration-SDK.md → What the SDK is — and is not](Task-Orchestration-SDK.md#what-the-sdk-is--and-is-not)).
+The fleet manager has to see them, because placing work and solving fleet problems
+is its job. It therefore runs as a distinct principal with the operator's read access
+to executors, accounts, tasks and sessions across the workspaces it manages, and with
+permission to create tasks, message and steer sessions, pause and resume them, and
+run Agent Harbor's own maintenance commands. Cancelling another principal's session,
+deleting a branch or a snapshot, and any action the consent boundary does not grant
+([The consent boundary](#the-consent-boundary-and-the---auto-answer-knob)) go to the
+operator as a request.
+
+### The campaign manager
+
+A campaign manager is the Manager of one `ah implement` campaign, at any point on
+the outer-loop spectrum that has a Manager (`smart`, `agentic`, `program`;
+[Long-Horizon-Task-Execution.md → Axis A](Long-Horizon-Task-Execution.md#axis-a--the-rigiddynamic-spectrum-the-outer-loop)).
+Its goal is checkable: every milestone it was given reaches a terminal status
+through the boundary gate. It:
+
+- drives its milestones across the fleet by sub-sessions whose placement the server
+  chooses from their requirements, preferring executors with room
+  ([Fleet-Capacity.md → Placement](Fleet-Capacity.md#placement-prefers-room));
+- keeps the plan current, including `:executive_summary:` and the review record that
+  task details are built from ([Milestones-Files.md → Review record](Milestones-Files.md#review-record));
+- sends the operator's questions to the inbox, and drafts or answers them per the
+  [answering timeline](Agent-Question-Automation.md#the-answering-timeline);
+- tells the fleet manager about problems beyond its campaign — a full disk, an
+  exhausted account, a conflict with another campaign — with
+  `ah agent command message @fleet-manager`, instead of working around them.
+
+### Visible, attachable sessions
+
+A manager is never a hidden sub-agent. Both roles run as long-lived sessions with an
+alias and a description (`@fleet-manager`; a campaign manager is aliased after its
+plan, `@<plan-slug>`):
+
+- the main dashboard lists them in a managers strip
+  ([WebUI-PRD.md → Managers strip](WebUI-PRD.md#managers-strip)), and the TUI
+  dashboard does the same;
+- each can be opened in its own terminal-multiplexer window with
+  `ah session attach @<alias> --split none`, where the operator types to it as to
+  any agent; `ah session attach --running` restores one window per manager after a
+  reboot ([Self-Hosted-Fleet.md §3.5](Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement));
+- the operator's messages to it are ordinary turns, attributed per
+  [Multi-Participant Sessions](Multi-Participant-Sessions.md).
+
+A long-lived manager session is bounded like an accumulating
+[persistent agent](Persistent-Agents.md#bounding-an-accumulating-agent-compaction):
+it compacts at a token budget with instructions toward references, and on waking it
+re-reads what its references point at. The per-situation prompts of
+[Manager-Agent-Invocations.md](Manager-Agent-Invocations.md) are delivered to it as
+turns. Where a situation would spend the manager's context on a digression — drafting
+one answer, investigating one question — it runs in a short-lived fork instead. The
+`smart` loop's per-decision invocations remain stateless fresh sessions, as described
+in [Session Lifecycle](#session-lifecycle).
+
+### Reading structured status, not screens
+
+Managers learn what a session is doing from records the substrate keeps, not from
+terminal captures: `ah session status` (goal, current milestone, blockers, open
+questions with their options and ages, last landed commit), `ah session transcript`
+(the conversation, without the tool noise), `ah session diff` against its base and
+the commits it landed ([CLI/session.md](CLI/session.md#ah-session-status)). A
+manager's picture of the fleet is assembled from these and from the plans, so it
+cannot drift the way a hand-kept dossier does.
+
+### What a Manager may assert
+
+The citation discipline of [persistent agents](Persistent-Agents.md#what-a-persistent-agent-may-assert)
+applies to both roles, and most of all to the fleet manager, whose overview the
+operator acts on:
+
+- A claim **cites artifacts**: session IDs and aliases, commit SHAs, plan and
+  milestone IDs, issue filenames.
+- What it read is `Trust::External`. Agent prose and repository content do not become
+  substrate-authored by passing through it.
+- It says **"I do not know"** when it does not, and re-measures a problem it earlier
+  reported as blocked instead of repeating the earlier state.
+
+### How it intervenes in other campaigns
+
+When the fleet manager sees duplicated or conflicting work, it messages the sessions
+concerned (`ah agent command message`, [Cross-Agent-Messaging.md](Cross-Agent-Messaging.md))
+with the observation and the evidence, not an instruction — "`@vault-rework` and
+`@credential-sync` both edit `vault.rs` since 14:02; commits abc123 and def456" —
+because the receiving manager knows things it does not. It escalates to the operator
+when the two plans disagree on a decision only the operator can make. "I noticed
+something" is not a reason to send: an intervention must change what its recipient
+should do next.
 
 ## Relationship to the Start-Up Agent
 
@@ -191,17 +365,33 @@ When a task starts and is received by the Manager session:
 
 ## Heartbeat System
 
-The Manager Agent can be invoked periodically (not just on user request) to proactively manage ongoing work.
+The Manager Agent is woken (not just on user request) to proactively manage ongoing work.
 
 ### Triggers
 
-| Trigger           | Description                                     | Default Interval                |
-| ----------------- | ----------------------------------------------- | ------------------------------- |
-| Periodic          | Timer-based check-in                            | Every 30 minutes (configurable) |
-| Task completion   | When an implementation agent finishes           | Immediate                       |
-| Feedback received | When user responds to a feedback request        | Immediate                       |
-| Error threshold   | When a task accumulates N consecutive failures  | Immediate                       |
-| Idle detection    | When no task progress for configurable duration | After 1 hour                    |
+☐ Managers are woken by the events that call for a decision. A timer is only a
+fallback. In field use, a manager woken every thirty minutes produced a stream of
+cheap "no change" turns, and still lacked the one prompt that mattered: what should
+this campaign do next.
+
+| Trigger                 | Source                                                                                                                                                                      | Woken                                                               | Default                       |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------- |
+| Question asked          | `session.awaiting_input`, a new feedback request                                                                                                                            | Campaign manager of the session                                     | Immediate                     |
+| Session finished        | `session.finished` / `session.ended` of a session it launched                                                                                                               | Its launcher                                                        | Immediate                     |
+| Feedback received       | The operator responds to a feedback request                                                                                                                                 | The requester's manager                                             | Immediate                     |
+| Halt concluded          | `stall.concluded`, `loop.detected`, `thinking.stall`, `safety.prompt.parked` ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#1-halting-and-stall-detection)) | Campaign manager; fleet manager when several campaigns are affected | Immediate                     |
+| Account limit hit       | A limit window reaching its cap, a credential expiring ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                         | Fleet manager                                                       | Immediate                     |
+| Capacity signal changed | A [capacity signal](Fleet-Capacity.md) starting or clearing                                                                                                                 | Fleet manager                                                       | Immediate                     |
+| Error threshold         | A task accumulates N consecutive failures                                                                                                                                   | Campaign manager                                                    | Immediate                     |
+| Feed events             | Unread [workspace feed](Workspace-Feed.md) events (commits, plan and issue changes)                                                                                         | Fleet manager                                                       | Batched to the cache lifetime |
+| Operator message        | The operator types to the manager, or appends to its instructions inbox                                                                                                     | That manager                                                        | Immediate                     |
+| Fallback timer          | No other wake for the interval                                                                                                                                              | Both roles                                                          | Every 4 hours                 |
+
+Wakes are batched the way the [workspace feed](Workspace-Feed.md#delivery-to-a-long-lived-manager)
+batches them: unread routine events are delivered together, once per cache lifetime,
+and an event of a kind listed as immediate above is delivered at once together with
+every other unread event. A fallback wake with nothing unread and no outstanding
+decision is skipped rather than delivered.
 
 ### Abstract `HeartbeatPolicy` Trait
 
@@ -429,6 +619,13 @@ based on **heavy web research**. Recommendation timing is configurable:
 - **on request** (triggered by a UI gesture), or
 - **after a configured elapsed time**.
 
+☐ A recommendation is shown to the operator as a **draft answer** that they can send
+with one click. Drafts are prepared on the
+[answering timeline](Agent-Question-Automation.md#the-answering-timeline) at
+`time-to-prepare-draft`, by the agent `drafter` selects. The heavy web research
+below is the drafter's tool when the question needs it, not a requirement of every
+draft.
+
 If the Manager has already produced a recommendation and later (per the autonomy curve)
 decides to **act**, it follows **its own recommendation**. If it decides to act but has not
 yet produced one, it performs the **same heavy web research** at that point to make the
@@ -484,7 +681,7 @@ the user's consent and safety boundaries.
 ```toml
 [manager_agent]
 enabled = true
-heartbeat_interval_secs = 1800    # 30 minutes
+heartbeat_interval_secs = 14400   # fallback wake only; events wake the manager first
 max_memory_entries_per_session = 20
 max_semantic_results = 5
 context_budget_tokens = 8000
@@ -500,6 +697,18 @@ always_cite_specs = true
 include_past_decisions = true
 max_cited_specs = 5
 max_past_decisions = 3
+
+# ☐ Proposed: the fleet manager (see Manager Roles)
+[fleet_manager]
+enabled = false                   # the server starts @fleet-manager when true
+workspaces = ["*"]                # workspaces whose feeds it consumes and whose campaigns it oversees
+context-token-budget = 200000     # compaction budget of the long-lived session
+agent = "claude"                  # pinned agent and model of the session
+model = "opus"
+
+# ☐ Proposed: campaign managers' long-lived sessions
+[manager_agent.campaign]
+context-token-budget = 150000
 ```
 
 ## Comparison with OpenClaw
@@ -543,5 +752,9 @@ See [Semantic Index](Semantic-Index.md) and [Repository Layout](Repository-Layou
 - [Voice Channel](Voice-Channel.md) — voice-specific communication channel
 - [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) — the execution framework; Manager Agent subsumes the Start-Up Agent role
 - [Organizational Context](Organizational-Context.md) — who is who in the org, per-person request authority, and escalation chains; refines the consent boundary and autonomy curve per requester when configured
+- [Workspace Feed](Workspace-Feed.md) — the wide event log the fleet manager consumes
+- [Fleet Capacity](Fleet-Capacity.md) — host room, token surplus and backlog pressure, the fleet manager's operational signals
+- [Inbox Prioritization](Inbox-Prioritization.md) and [Agent Question Automation → The answering timeline](Agent-Question-Automation.md#the-answering-timeline) — how waiting items reach the operator, and when a manager drafts or answers
+- [Coordinator](Coordinator-Agent.md) — superseded by the fleet manager
 - [Workspaces](Workspaces.md) — workspace model that scopes the Manager Agent
 - [Repository Layout](Repository-Layout.md) — crate placement within the workspace

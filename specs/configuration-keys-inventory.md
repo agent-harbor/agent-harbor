@@ -312,8 +312,8 @@ Configuration keys:
   tenant repositories from; empty by default, so only globally routable addresses are
   reached. A malformed entry stops the server.
   - **Sources**: Configuration.md §"`[workspace-feed]` Section (server)",
-    Hosted-Tenant-Isolation.md §"The server's network position", Coordinator-Agent.md
-    §"What it is fed"
+    Hosted-Tenant-Isolation.md §"The server's network position", Workspace-Feed.md
+    §"What the feed carries"
 
 **Subsystem Config Type**: `TomlWorkspaceFeedConfig` → `ServerConfig::workspace_feed_fetch_allow`
 

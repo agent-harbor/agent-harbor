@@ -74,7 +74,11 @@ fixtures), otherwise prepended to the first user turn. In substance:
    Write it to `$AH_SESSION_REPORT_FILE`, and end with it as your final message
    too.
 2. **Shape.** First line `outcome: done | partial | blocked | failed` and one
-   sentence. Then, as they apply: commits (sha and subject, branch, pushed or
+   sentence. ☐ A `blocked` outcome is followed by a line
+   `waiting_on: operator | reviewer | resource | dependency` naming what would
+   unblock it — `blocked` is not `failed`: a session that landed everything it
+   could and waits on decisions has not failed, and a manager must not report it
+   as such. Then, as they apply: commits (sha and subject, branch, pushed or
    not); what changed and why; verification — the exact commands, their
    results and the commit they ran against; what you could **not** verify and
    why (static-only is not verified); open items; artifact paths.

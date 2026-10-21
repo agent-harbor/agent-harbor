@@ -1238,6 +1238,97 @@ released, nothing is printed to stdout, and the command exits with an error. The
 fork mechanism per agent is specified in
 [Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made).
 
+### Planned Changes: Manager Visibility
+
+☐ Proposed (2026-10-21). A manager that learns what sessions are doing by scraping
+their terminals spends its context on noise and still misreads them: a dim
+suggested prompt looks like typed input, a pane outlives the work it showed, and a
+session that finished everything it could while waiting on three decisions looks
+the same as one that failed. These commands give managers
+([Manager-Agent.md → Reading structured status](../Manager-Agent.md#reading-structured-status-not-screens))
+and the operator the same facts as records. Each is concise by default, takes
+`--json`, and works on any session the caller can see, local or on any connected
+server.
+
+<a id="ah-session-status"></a>
+
+#### ah session status
+
+```text
+ah session status <SESSION_ID>... [OPTIONS]
+
+DESCRIPTION
+  Structured status of a session, derived from what the substrate records:
+  nothing in it is written by a model for this command.
+
+OPTIONS
+  --review          Also print the task's review record (spec changes, tests,
+                    implementation details, key source files), as the WebUI
+                    review sidebar shows it
+  --children        Include each sub-session's one-line status
+  --json            Machine-readable output
+```
+
+| Field               | Derived from                                                                                                                                                                                |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `goal`              | The session's description, else the first line of its task prompt                                                                                                                           |
+| `plan`, `milestone` | The plan the task runs (`ah implement`), its `:current_milestone:`, that milestone's status and deliverables done/total                                                                     |
+| `state`             | Lifecycle (`running`, `awaiting_input`, `ended`, …) with the time it entered it, and the run's phase when it has one                                                                        |
+| `waiting_on`        | `operator` (an open inbox item), `reviewer`, `sub-session`, `placement` (an unmet requirement), `account` (a limit wait-out), or none                                                       |
+| `questions`         | Every open inbox item of the session: kind, prompt, options, age, whether a draft exists                                                                                                    |
+| `blockers`          | Concluded halts, an unmet placement requirement, an account wait-out, a `blocked` report with its `waiting_on`                                                                              |
+| `last_landed`       | The newest commit of the session reachable from a tracked branch ([Workspace Feed](../Workspace-Feed.md)), with its subject and time; and the count of the session's commits not yet landed |
+| `summary`           | The plan's `:executive_summary:`, else the session's stored summary, with its age                                                                                                           |
+| `manager`           | The campaign manager that launched or owns it                                                                                                                                               |
+
+A session's **stored summary** is a one-line status for sessions without a plan,
+written with `ah session summary <SESSION_ID> --set <TEXT>` by the session itself
+or by its manager (the Summary refresh situation of
+[Manager-Agent-Invocations.md](../Manager-Agent-Invocations.md#-summary-refresh)).
+It is a durable record with its own timestamp, never generated on read.
+
+#### ah session transcript
+
+```text
+ah session transcript <SESSION_ID> [OPTIONS]
+
+DESCRIPTION
+  The session's conversation: the prompts it received (with their senders),
+  the agent's messages, the questions it asked and the answers it got. Tool
+  calls are one line each (name, target, exit status), or omitted.
+  `ah session logs` is the raw output stream; this is the readable dialogue.
+
+OPTIONS
+  --turns <N>            Only the last N turns (default: 10)
+  --since <TIME|EVENT>   Only turns after a time or a session event id
+  --no-tools             Omit tool-call lines
+  --questions            Only questions and their answers
+  --json                 One object per turn
+```
+
+The agent's words are framed as external content, under the same banner as the
+agent-written sections of `ah session report`.
+
+#### ah session diff (additions)
+
+```text
+  --base                 Diff from the commit the session started from to its
+                         current state, committed and uncommitted
+  --landed               Only the changes of the session's commits that are
+                         reachable from a tracked branch
+  --commits              List the session's commits instead of a diff, each
+                         marked landed, pushed or local
+```
+
+#### ah session list (additions)
+
+```text
+  --waiting              Only sessions with an open inbox item, oldest first
+  --launched-by <ALIAS|ID>  Only sessions launched by that session (a manager's campaign)
+  --executor <ID>        Only sessions placed on that executor
+  --managers             Only manager sessions (fleet and campaign managers)
+```
+
 ---
 
 [← Back to CLI Overview](README.md)

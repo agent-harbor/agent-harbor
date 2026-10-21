@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EP1, EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next are EP2 (prompt assembly) and EP5 (owned schedules), both unblocked by EP1, then EP3, EP4, EP6 and EP7; EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) then needs EP11 besides EP14, EP16 and EP17; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
+  :next_steps: EP1, EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next are EP2 (prompt assembly) and EP5 (owned schedules), both unblocked by EP1, then EP3, EP4, EP6 and EP7; EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) is superseded by the fleet manager (specs/Manager-Agent.md), which consumes the EP17 feed; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
   :last_updated: 2026-10-18
   :current_milestone: EP2
   :executive_summary: EP1, EP8, EP10, EP14, EP16 and EP17 done: practices are Extensions with categories, exclusive slots, depends_on/conflicts checks explained by origin, duration options, default-enabled built-ins and per-scope enable/disable over the renamed extensions fragment; the workspace event feed (log, checkpoints, producers) is swept by the server over each enrolled workspace's tracked branches; prompt assembly (EP2) next.
@@ -1007,7 +1007,8 @@
 
 ** EP12: The Coordinator
    :PROPERTIES:
-   :status: planned
+   :status: superseded
+   :superseded_by: specs/Manager-Agent.md "The fleet manager"; the fleet-management milestones plan
    :depends_on: EP11 EP14 EP16 EP17
    :complexity: large
    :END:

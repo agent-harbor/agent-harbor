@@ -1060,7 +1060,7 @@ receive it. The rule is the credential counterpart of
 declaration must not make the server read what only the server may read.
 
 The workspace feed's commit sweep is the one such fetcher today
-([Coordinator-Agent.md](Coordinator-Agent.md#what-it-is-fed)). On a
+([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)). On a
 multi-tenant server it fetches the repository URLs tenants' workspace
 memberships declare, and every Git process it runs starts from an empty
 environment: only `PATH`, the locale, the TLS trust anchors and the egress
@@ -1114,7 +1114,7 @@ registries). Any other IPv6 address outside the global unicast space
 `2000::/3`, which IANA has not allocated or has reserved, is refused too.
 
 The workspace feed's commit sweep is the one such fetcher of tenant URLs
-today ([Coordinator-Agent.md](Coordinator-Agent.md#what-it-is-fed)). Before a
+today ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)). Before a
 repository's network commands run, the sweep resolves its host once and
 refuses the repository when **any** resolved address is not global and not
 allow-listed: it is reported unreachable with the host, the address and its

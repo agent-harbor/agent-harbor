@@ -195,12 +195,30 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: A long-lived agent session whose accumulated context is its product, consulted by questions that are answered in short-lived forks. Either **accumulating** (context is the history of a feed, bounded by compaction) or **materialized** (a synthetic session that read one artifact plus an edit log, rebuilt periodically).
 - **Code**: Planned; declared by an Extension's `[[persistent_agents]]` part. No code yet.
-- **Notes**: See [Persistent-Agents.md](Persistent-Agents.md). Addressed by a **Session Alias**. Instances: **Coordinator**, **Spec Index Agent**.
+- **Notes**: See [Persistent-Agents.md](Persistent-Agents.md). Addressed by a **Session Alias**. Instances: **Fleet Manager**, **Spec Index Agent**, and ad-hoc oracles a fleet manager starts. The **Coordinator** was specified as one and is superseded.
+
+**Fleet Manager**
+
+- **Definition**: The Manager in the role of the operator's single point of contact (`@fleet-manager`): it takes requests for new work through the initiative pipeline (spec, operator approval, milestones plan, assigned campaign manager), consumes the **Workspace Feed** of every workspace it manages, detects duplicated or conflicting work, solves problems that affect many sessions, and keeps the fleet used.
+- **Code**: Planned; started by the server under `[fleet_manager]`. No code yet.
+- **Notes**: See [Manager-Agent.md → The fleet manager](Manager-Agent.md#the-fleet-manager). Supersedes the **Coordinator**.
+
+**Campaign Manager**
+
+- **Definition**: The Manager of one milestones campaign (`ah implement` with a `smart`, `agentic` or `program` outer loop), aliased after its plan. Its goal is that every milestone it was given reaches a terminal status; it reaches the whole fleet through sub-sessions placed by requirement.
+- **Code**: The Manager of `ah implement`; the long-lived, aliased form is planned.
+- **Notes**: See [Manager-Agent.md → The campaign manager](Manager-Agent.md#the-campaign-manager). Recorded in its plan's `:manager:` property.
+
+**Workspace Feed**
+
+- **Definition**: The ordered per-workspace log of substrate-recorded facts — session lifecycle, commits on tracked branches, and the issue, plan and spec changes they carry — read by subscribers with durable checkpoints.
+- **Code**: `ah_local_db::workspace_feed` (`workspace_feed_events`, `workspace_feed_checkpoints`); `ah_rest_server::workspace_feed::CommitProducer`.
+- **Notes**: See [Workspace-Feed.md](Workspace-Feed.md). Its consumer is the **Fleet Manager**.
 
 **Coordinator**
 
-- **Definition**: The accumulating persistent agent of a workspace (`@coordinator`): it consumes the wide event feed, answers "what is the state of development here?" with cited overviews, and intervenes only by messaging the sessions concerned.
-- **Code**: Planned; shipped as the `coordinator` built-in practice. No code yet.
+- **Definition**: Superseded (2026-10-21) by the **Fleet Manager**. Was specified as the accumulating persistent agent of a workspace (`@coordinator`) that consumed the wide event feed and intervened by messaging the sessions concerned.
+- **Code**: Never built; the `coordinator` practice is withdrawn.
 - **Notes**: See [Coordinator-Agent.md](Coordinator-Agent.md). **Not** the **Auditor**, which held this name until 2026-09-30.
 
 **Spec Index Agent**
