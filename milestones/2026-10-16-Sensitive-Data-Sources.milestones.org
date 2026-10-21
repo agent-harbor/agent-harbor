@@ -148,14 +148,58 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   file: crates/ah-foreign-sqlite/tests/hardened_open.rs
   description: A valid invented cookie store opens read-only and immutable, reads all of its rows, and reports trusted_schema 0, cell_size_check 1, mmap_size 0, DEFENSIVE on and read-only. It also asserts that the tests run on the SQLCipher engine.
   status: passing on Linux 2026-10-20; macOS and Windows pending CI
-- test_name: test_key_holder_process_refuses_foreign_open, test_foreign_open_process_cannot_become_key_holder, test_keyed_options_make_process_refuse_foreign_opens, test_process_that_opened_foreign_database_refuses_to_key
-  file: crates/ah-foreign-sqlite/tests/isolation_key_holder_first.rs, crates/ah-foreign-sqlite/tests/isolation_foreign_first.rs, crates/ah-local-db/tests/sqlcipher_key_holder_isolation.rs, crates/ah-local-db/tests/sqlcipher_foreign_first_isolation.rs
+- test_name: test_key_holder_process_refuses_foreign_open
+  file: crates/ah-foreign-sqlite/tests/isolation_key_holder_first.rs
   description: The tripwire in both directions, alone and through the keying helpers. Each test is the only test in its binary, because the flags are process-global. After keyed_sqlite_connect_options, foreign opens fail with KeyHolderProcess. After a foreign open, keyed_sqlite_connect_options and key_connection refuse.
   status: passing on Linux 2026-10-20; macOS and Windows pending CI
   falsifying_mutation: Removing declare_history_key_holder() from keyed_sqlite_connect_options. (Applied 2026-10-20: both ah-local-db tests failed; reverted.)
-- test_name: test_non_database_cookie_store_is_rejected_by_hardened_open, test_classify_refuses_non_database_store_through_hardened_open, test_read_cookies_refuses_non_database_store, test_read_firefox_cookies_refuses_non_database_store, source_store_validation_refuses_non_database_through_hardened_open, rookie_backend_validates_store_before_rookie_reads_it, test_extract_cursor_auth_data_uses_hardened_open, test_sqlite_reads_refuse_non_database_store, test_ingest_docset_refuses_non_database_index_through_hardened_open
-  file: crates/agent-browser-profiles-utils/src/cookie_check.rs, crates/ah-browser-detect/src/linux.rs, crates/browser-credentials-migration/src/chromium.rs, crates/browser-credentials-migration/src/firefox.rs, crates/ah-cli/src/login_acquisition/import.rs, crates/ah-agents/src/cursor.rs, crates/ah-agents/src/session_watchers/opencode.rs, crates/ah-semantic-index/src/docset_ingester.rs
+- test_name: test_foreign_open_process_cannot_become_key_holder
+  file: crates/ah-foreign-sqlite/tests/isolation_foreign_first.rs
+  description: One of the group described at =test_key_holder_process_refuses_foreign_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_keyed_options_make_process_refuse_foreign_opens
+  file: crates/ah-local-db/tests/sqlcipher_key_holder_isolation.rs
+  description: One of the group described at =test_key_holder_process_refuses_foreign_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_process_that_opened_foreign_database_refuses_to_key
+  file: crates/ah-local-db/tests/sqlcipher_foreign_first_isolation.rs
+  description: One of the group described at =test_key_holder_process_refuses_foreign_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_non_database_cookie_store_is_rejected_by_hardened_open
+  file: crates/agent-browser-profiles-utils/src/cookie_check.rs
   description: Call-site regressions. Each test proves that its site goes through the hardened open. The error is the hardening's quick_check rejection, not a plain SQLite error from the first query. ah-browser-detect's browser_detect_skips_browser_whose_cookie_store_is_refused shows that the survey still reports the other browsers.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_classify_refuses_non_database_store_through_hardened_open
+  file: crates/ah-browser-detect/src/linux.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_read_cookies_refuses_non_database_store
+  file: crates/browser-credentials-migration/src/chromium.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_read_firefox_cookies_refuses_non_database_store
+  file: crates/browser-credentials-migration/src/firefox.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: source_store_validation_refuses_non_database_through_hardened_open
+  file: crates/ah-cli/src/login_acquisition/import.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: rookie_backend_validates_store_before_rookie_reads_it
+  file: crates/ah-cli/src/login_acquisition/import.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_extract_cursor_auth_data_uses_hardened_open
+  file: crates/ah-agents/src/cursor.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_sqlite_reads_refuse_non_database_store
+  file: crates/ah-agents/src/session_watchers/opencode.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_ingest_docset_refuses_non_database_index_through_hardened_open
+  file: crates/ah-semantic-index/src/docset_ingester.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
   status: passing on Linux 2026-10-20; macOS and Windows pending CI
 - test_name: test_sqlite_polling_read_keeps_trusted_schema_off
   file: crates/ah-agents/src/session_watchers/opencode.rs
@@ -175,28 +219,68 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   status: passing on Linux 2026-10-20; macOS and Windows pending CI
   negative_control: An unhardened read-write connection opens a copy of the corrupted file and writes into it, changing its bytes.
   falsifying_mutation: Removing quick_check from open_foreign_sqlite_read_write. (Applied 2026-10-20: this test failed; reverted.)
-- test_name: test_read_write_open_writes_valid_store_with_every_setting_in_effect, test_read_write_open_writes_store_with_wal_in_use_by_owner, test_read_write_open_blocks_attach, test_read_write_open_does_not_create_missing_store, test_read_write_open_refuses_store_it_cannot_write
+- test_name: test_read_write_open_writes_valid_store_with_every_setting_in_effect
   file: crates/ah-foreign-sqlite/tests/hardened_write_open.rs
   description: A valid store opens writable with every setting read back (trusted_schema 0, cell_size_check 1, mmap_size 0, DEFENSIVE, busy_timeout), takes a write, and its own trigger that uses only built-in functions still fires. A store whose owner holds it in WAL mode with uncheckpointed frames is read through the WAL and written, and the owner's open connection sees the write. ATTACH fails with "too many attached databases". A missing file is SQLITE_CANTOPEN and is not created. A 0400 file comes back read-only from SQLite and is refused (HardeningNotApplied SQLITE_OPEN_READ_WRITE); under root, where the premise does not hold, the test records that it was not exercised.
   status: passing on Linux 2026-10-20; macOS and Windows pending CI
   negative_control: An unhardened connection attaches the same database.
   falsifying_mutation: Allowing ATTACH (limit 10, no read-back): test_read_write_open_blocks_attach and test_hardened_connection_cannot_write failed. Dropping the writable read-back: test_read_write_open_refuses_store_it_cannot_write failed. (Applied 2026-10-20; reverted.)
-- test_name: test_read_write_foreign_open_process_cannot_become_key_holder, test_key_holder_process_refuses_foreign_open
-  file: crates/ah-foreign-sqlite/tests/isolation_foreign_write_first.rs, crates/ah-foreign-sqlite/tests/isolation_key_holder_first.rs
-  description: The tripwire for the read-write open, in both directions. After a read-write foreign open and write, declare_history_key_holder fails. In a key-holding process the read-write open fails with KeyHolderProcess and leaves the file unchanged.
+- test_name: test_read_write_open_writes_store_with_wal_in_use_by_owner
+  file: crates/ah-foreign-sqlite/tests/hardened_write_open.rs
+  description: One of the group described at =test_read_write_open_writes_valid_store_with_every_setting_in_effect= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_read_write_open_blocks_attach
+  file: crates/ah-foreign-sqlite/tests/hardened_write_open.rs
+  description: One of the group described at =test_read_write_open_writes_valid_store_with_every_setting_in_effect= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_read_write_open_does_not_create_missing_store
+  file: crates/ah-foreign-sqlite/tests/hardened_write_open.rs
+  description: One of the group described at =test_read_write_open_writes_valid_store_with_every_setting_in_effect= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_read_write_open_refuses_store_it_cannot_write
+  file: crates/ah-foreign-sqlite/tests/hardened_write_open.rs
+  description: One of the group described at =test_read_write_open_writes_valid_store_with_every_setting_in_effect= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_read_write_foreign_open_process_cannot_become_key_holder
+  file: crates/ah-foreign-sqlite/tests/isolation_foreign_write_first.rs
+  description: The tripwire for the read-write open, in both directions. After a read-write foreign open and write, declare_history_key_holder fails. In a key-holding process the read-write open fails with KeyHolderProcess and leaves the file unchanged. =test_key_holder_process_refuses_foreign_open= (its own entry above) covers the other direction.
   status: passing on Linux 2026-10-20; macOS and Windows pending CI
   falsifying_mutation: Skipping the tripwire in open_foreign_sqlite_read_write. (Applied 2026-10-20: both tests failed; reverted.)
-- test_name: goose_carry_writes_the_store_through_hardened_open, goose_session_is_imported_into_a_store_in_wal_use, test_trim_uses_hardened_opens_for_the_stored_database, test_trim_and_inject_read_the_stored_database_through_hardened_open, test_populate_database_with_credentials_uses_hardened_read_write_open, test_write_cookies_refuses_planted_unsafe_trigger_through_hardened_open
-  file: crates/ah-agents/src/resumed_session.rs, crates/ah-agents/src/opencode_session/session_writer.rs, crates/ah-agents/src/goose/session_writer.rs, crates/ah-agents/src/cursor.rs, crates/browser-credentials-migration/src/chromium.rs
+- test_name: goose_carry_writes_the_store_through_hardened_open
+  file: crates/ah-agents/src/resumed_session.rs
   description: Call-site regressions for the read-write sites. A planted trigger that calls sqlcipher_export() (crate::test_support::plant_unsafe_trigger, which first asserts the SQLCipher engine) is refused with "unsafe use of sqlcipher_export" and nothing is written; a non-database store is refused by quick_check and left unchanged; the carry imports into a goose store held in WAL mode with uncheckpointed frames, and goose's open connection sees the import; the writers trim a store whose header says WAL; the Cursor copy does not create a missing target.
   status: passing on Linux 2026-10-20; macOS and Windows pending CI
   falsifying_mutation: Switching each site back to a plain rusqlite open, five sites at once (each pinned by a different test), plus Cursor's lookup back to the whole-file scan. (Applied 2026-10-20: all six tests failed. The carry and Cursor copy failed with "unknown database planted", which is sqlcipher_export actually running, and the writers' read-back failed with "file is not a database" from the first query instead of quick_check. The OpenCode template write was mutated alone: the test failed with "insert opencode part row: unknown database planted". Reverted.)
-- test_name: test_bounded_quick_check_verifies_the_named_tables_only, test_bounded_quick_check_refuses_masquerade_and_non_database
+- test_name: goose_session_is_imported_into_a_store_in_wal_use
+  file: crates/ah-agents/src/resumed_session.rs
+  description: One of the group described at =goose_carry_writes_the_store_through_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_trim_uses_hardened_opens_for_the_stored_database
+  file: crates/ah-agents/src/opencode_session/session_writer.rs
+  description: One of the group described at =goose_carry_writes_the_store_through_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_trim_and_inject_read_the_stored_database_through_hardened_open
+  file: crates/ah-agents/src/goose/session_writer.rs
+  description: One of the group described at =goose_carry_writes_the_store_through_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_populate_database_with_credentials_uses_hardened_read_write_open
+  file: crates/ah-agents/src/cursor.rs
+  description: One of the group described at =goose_carry_writes_the_store_through_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_write_cookies_refuses_planted_unsafe_trigger_through_hardened_open
+  file: crates/browser-credentials-migration/src/chromium.rs
+  description: One of the group described at =goose_carry_writes_the_store_through_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_bounded_quick_check_verifies_the_named_tables_only
   file: crates/ah-foreign-sqlite/tests/hardened_open.rs
   description: The bounded scan (IntegrityScan::QuickCheckTables, used by the Cursor credential lookup) verifies only the named tables. A corrupt leaf page in another table does not stop the open, and the named table reads. A corrupt leaf page in the named table is refused with IntegrityCheckFailed. A view or an FTS5 virtual table under the name is refused with MissingTable, a non-database file with IntegrityCheckFailed, and an empty table list falls back to the whole-file scan.
   status: passing on Linux 2026-10-20; macOS and Windows pending CI
   negative_control: The whole-file scan refuses the store whose only corrupt page is in the other table.
   falsifying_mutation: Dropping the plain-table check after the bounded scan: the masquerade test failed. Dropping the bounded scan itself: both tests failed. (Applied 2026-10-20; reverted.)
+- test_name: test_bounded_quick_check_refuses_masquerade_and_non_database
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: One of the group described at =test_bounded_quick_check_verifies_the_named_tables_only= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
 - test_name: test_bounded_quick_check_checks_the_schema_table
   file: crates/ah-foreign-sqlite/tests/hardened_open.rs
   description: The first two cells of page 1 (the schema b-tree) get swapped rowids, so the schema's keys are out of order while every row still parses. The bounded scan on cookies refuses the store with IntegrityCheckFailed, because it checks the schema table before the named tables.
@@ -339,9 +423,17 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   description: When the history endpoints answer 401 data-auth-required, the sidebar shows a sign-in notice naming ah webui --open instead of an empty list (the signed-in control shows no notice); the classifier is unit-tested in webui/app/src/lib/chat-history-access.test.ts.
   status: passing on Linux 2026-10-21 (just webui-test tests/history-sidebar-filters.spec.ts, 8/8)
   falsifying_mutation: Never setting the sign-in flag failed it. (Applied 2026-10-21; reverted.)
-- test_name: only_a_peer_signed_like_this_process_is_the_same_signer, loopback_port_denies_follow_the_network_allow, the_denied_loopback_port_is_unreachable_and_another_is_not
-  file: crates/ah-ipc/src/peer.rs, crates/ah-sandbox-macos/src/lib.rs
+- test_name: only_a_peer_signed_like_this_process_is_the_same_signer
+  file: crates/ah-ipc/src/peer.rs
   description: macOS: an unsigned test build accepts only its own executable as a peer, not /usr/bin/nc; the daemon port deny follows (allow network*); under sandbox-exec the denied loopback port is unreachable and another is reachable.
+  status: passing on macOS CI 2026-10-21 (run 39533777883, job 119005544885 on aarch64-darwin: the first test 1 passed and the two Seatbelt tests 2 passed, each run with --no-tests=fail; the full ah-ipc suite 8/8 and ah-sandbox-macos suite 6/6 in the same job)
+- test_name: loopback_port_denies_follow_the_network_allow
+  file: crates/ah-sandbox-macos/src/lib.rs
+  description: One of the group described at =only_a_peer_signed_like_this_process_is_the_same_signer= above.
+  status: passing on macOS CI 2026-10-21 (run 39533777883, job 119005544885 on aarch64-darwin: the first test 1 passed and the two Seatbelt tests 2 passed, each run with --no-tests=fail; the full ah-ipc suite 8/8 and ah-sandbox-macos suite 6/6 in the same job)
+- test_name: the_denied_loopback_port_is_unreachable_and_another_is_not
+  file: crates/ah-sandbox-macos/src/lib.rs
+  description: One of the group described at =only_a_peer_signed_like_this_process_is_the_same_signer= above.
   status: passing on macOS CI 2026-10-21 (run 39533777883, job 119005544885 on aarch64-darwin: the first test 1 passed and the two Seatbelt tests 2 passed, each run with --no-tests=fail; the full ah-ipc suite 8/8 and ah-sandbox-macos suite 6/6 in the same job)
 - Unit tests, Linux 2026-10-20: =data_auth::tests= (6), =the_launch_environment_carries_the_sessions_own_capability_token= (executor), =mint_ui_credential_round_trips_and_debug_redacts_the_secret= (ah-core), =ui_credential_tests= (ah-server, 2), =a_unix_peer_has_no_code_signature_attestation_off_macos= and =the_requirement_names_exactly_a_well_formed_team= (ah-ipc), =each_denied_loopback_port_gets_exactly_one_rule= (ah-sandbox-macos), =webui::tests= (2), =webui/app/src/lib/chat-history-access.test.ts= (3), and the Electron unit test =src/main/__tests__/daemon-ui-token.test.ts= (6, with the 42 existing =ah-webui-subprocess= tests; dropping the web-contents check failed the new one).
 
