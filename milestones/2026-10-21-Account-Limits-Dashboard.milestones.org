@@ -468,6 +468,11 @@
       file: crates/ah-cred-test-server/tests/mock_server.rs
       description: Added. The inference fixture answers each presented credential with its scripted status and headers in both provider shapes, counts calls per scripted account, and never echoes a credential.
       status: passing (2026-10-21, cargo nextest run -p ah-cred-test-server: 23 passed)
+    - test_name: proxy_session_binding_carries_this_devices_id_for_limit_recording
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: Added after the AL2 review (2026-10-21). The real argument parser, a real stored account (invented key) and the real binding builder: a launch the daemon registry tracks sends =/prepare-session= a =session_account_binding= whose =device_id= is this host's id, derived independently with =ah_device_id= from the enrollment state directory, in its wire form as the proxy decodes it, and the same on a second launch. Without the registry row the binding carries no device id and no database.
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --lib proxy_session_binding_carries_this_devices_id: 1 passed)
+      falsifying_mutation: A binding built with =device_id: None= (=proxy_session_account_binding=) fails the equality with this host's id (checked 2026-10-21 by the AL3 review: red at the =binding.device_id= assertion, left None).
     - test_name: just test-rust-package llm-api-proxy account_limits
       description: Proxy recording tests (they spawn helper binaries).
       status: pending (the recipe runs through run-test-suite.sh, which the snapshot rule forbids here; the same tests passed under cargo nextest, see above. After the review, llm-api-proxy, ah-cred-test-server and ah-account-limits under cargo nextest, with the helper binaries built by hand (cargo build -p ah-credential-broker --bins and -p ah-command-trace-shim): 925 passed, 1 failed, the temp-directory flake below, which passes alone)
@@ -504,7 +509,7 @@
     - Settled by the review (2026-10-21), none caused by AL2 (=git diff origin/agents HEAD= is empty for =crates/llm-api-proxy= and =crates/ah-domain-types=, and AL2 does not touch these paths): =t_a_granted_session_runs_the_broker_under_its_own_account= and =t_third_party_sentinel_sweep= pass once their helper binaries exist (=ah-credential-broker-isolation-probe=; the =ah-command-trace-shim= cdylib, which =cargo build --bins= does not produce); =test_openai_responses_api_format= asserted a stale literal model (the scenario player answers with =model_defaults::OPENAI= since 2026-10-12) and now asserts the default; =t_binding_without_a_resolved_directory_creates_nothing= snapshots the shared temporary directory, so other tests' =.tmpXXXX= directories appearing during a parallel run fail it, while it passes alone (a pre-existing test-design flake).
     - Found while testing, recorded, not fixed here: issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. Two non-switching sessions of one provider base URL share the first session's credential and the last session's binding, so the recorder can attribute one account's headers to the other in that state.
     - Recorded by the review, not fixed here: issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (a rejected =overage= window is waited for as if it were a plan window; predates AL2 in the classifier, and AL2 records it).
-    - No automated test covers =ah agent start= adding =device_id= to the binding (=proxy_limit_device_id=); the NEEDS-LIVE step covers it.
+    - Resolved after the review (2026-10-21): =proxy_session_binding_carries_this_devices_id_for_limit_recording= (=crates/ah-cli/src/agent/start_tests.rs=) covers =ah agent start= adding =device_id= to the binding (=proxy_limit_device_id=); the NEEDS-LIVE step still covers the live path end to end.
 
 *** Manual steps required
     NEEDS-LIVE (the operator, on their workstation, with their own accounts; this is the passive header collector, so it is checked live like every other collector):
