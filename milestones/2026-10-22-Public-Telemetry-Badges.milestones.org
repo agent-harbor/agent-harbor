@@ -1,0 +1,181 @@
+#+TITLE: Public Telemetry Badges Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 Agent Harbor session Git, PR, and deep-research attribution in AHR and ah-analytics
+  :last_updated: 2026-10-22
+  :current_milestone: M1
+  :executive_summary: Serve live, server-generated SVG telemetry badges at /badges/users/<handle>/telemetry.svg backed exclusively by work executed inside Agent Harbor sessions (LLM token capture, autonomous session runs, anti-halting recoveries, deep research briefs, and session-attributed Git commits/PRs/LOC deltas), with default-off granular privacy controls and ETag/Cache-Control edge caching.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Record session-attributed Git commits, pull requests, diffstat LOC, workspace inventory, and deep-research briefs inside .ahr session streams; never scrape general non-Agent-Harbor GitHub activity; deduplicate commits and PRs per user across sessions in ah-local-db and ah-analytics; optionally confirm PR merge status via forge webhooks only for commits/PRs already attributed to Agent Harbor sessions; enforce default-off per-category privacy opt-in; serve deterministic 880x232 dark/light SVG cards at GET /badges/users/:handle/telemetry.svg with ETag and stale-while-revalidate caching; expose CLI (ah profile badge) and WebUI badge configuration.
+  :related_specs: [[file:../specs/Public-Telemetry-Badges.md][Public-Telemetry-Badges.md]], [[file:../specs/Session-Analytics.md][Session-Analytics.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]]
+  :END:
+
+  Every metric on a user's telemetry badge must originate exclusively from work
+  executed through Agent Harbor sessions. No milestone may fetch or count
+  general GitHub or GitLab user activity that happened outside Agent Harbor.
+
+* Milestones
+
+** M0: Plan committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] Author =specs/Public-Telemetry-Badges.md= defining Agent Harbor-exclusive session attribution, privacy opt-in controls, and the =/badges/users/:handle/telemetry.svg= endpoint contract.
+    - [X] Author =milestones/2026-10-22-Public-Telemetry-Badges.milestones.org= with testable milestones M0 through M5.
+
+*** Verification
+    - test_name: git status
+      description: The spec and milestones file exist and pass the milestone and markdown linters
+      status: passing
+
+** M1: Agent Harbor session Git, PR, and deep-research attribution in AHR and ah-analytics
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Extend =ah-rest-api-contract= and =ah-recorder= with =SessionGitCommitAttributed=, =SessionPullRequestAttributed=, =SessionRepoInventorySample=, and =SessionDeepResearchCompleted= events carrying privacy-preserving =repo_fingerprint= and =project_fingerprint= SHA-256 digests.
+    - [ ] Hook =session_git= (=crates/ah-rest-server/src/session_git.rs=) and =ah-command-trace-server= so commits, =+additions / -deletions= numstats, and =gh pr= / =glab mr= references created inside an Agent Harbor session are recorded in =events.ahr= and uploaded via =AhrUploader= (=crates/ah-server/src/uploader.rs=).
+    - [ ] Add =Metric::SessionCommits=, =Metric::SessionPullRequests=, =Metric::LinesAdded=, =Metric::LinesRemoved=, =Metric::DeepResearchBriefs=, and =Metric::WorkspaceInventory= plus =GitThroughputDerivation= and =DeepResearchDerivation= to =crates/ah-analytics=.
+
+*** Verification
+    - test_name: test_session_git_commit_and_pr_attribution_derivations
+      file: crates/ah-analytics/tests/badge_attribution.rs
+      description: Recorded SessionGitCommitAttributed, SessionPullRequestAttributed, and SessionDeepResearchCompleted events derive exact session-tier counters and ignore unattributed external commits
+      status: pending
+    - test_name: test_session_finalize_emits_attributed_git_commits_with_blinded_repo_fingerprint
+      file: crates/ah-rest-server/tests/badge_session_git_attribution.rs
+      description: Commits created inside an Agent Harbor session emit SessionGitCommitAttributed frames with SHA-256 repo_fingerprint and zero raw repository names or commit messages
+      status: pending
+
+*** Implementation Details
+    - Canonicalize repository remotes before hashing with domain prefix =ah-badge-repo-v1:= so SSH and HTTPS URLs for the same repository map to one =repo_fingerprint= without storing the URL or repository name.
+    - Only commits in the session's =start..end= range or observed via the session's command-trace process tree are attributed; pre-existing history in the repository is never counted.
+
+*** Key Source Files
+    - crates/ah-analytics/src/store.rs
+    - crates/ah-analytics/src/processor.rs
+    - crates/ah-rest-server/src/session_git.rs
+    - crates/ah-server/src/recorder.rs
+    - crates/ah-server/src/uploader.rs
+
+** M2: Per-user badge rollup store, cross-session deduplication, and opt-in privacy configuration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add database migration in =crates/ah-local-db= creating =user_telemetry_badge_configs=, =badge_attributed_commits=, =badge_attributed_prs=, and =badge_user_rollups=.
+    - [ ] Implement cross-session commit deduplication by =(user_id, repo_fingerprint, commit_sha)= and =(user_id, repo_fingerprint, patch_id_sha256)= so cherry-picked or rebased Agent Harbor commits never double-count commits or LOC deltas.
+    - [ ] Implement =UserBadgeRollup= in =crates/ah-analytics/src/user_rollup.rs= computing rolling =7d=, =30d=, and =90d= totals for LLM tokens (cached/input/output), agent families, autonomous sessions, prevented halts, deep research briefs, Git throughput, and latest per-repo tracked LOC/test inventory.
+    - [ ] Implement =TelemetryBadgeConfig= default-off gate and per-category visibility redaction (=expose_token_counts=, =expose_agent_families=, =expose_autonomous_sessions=, =expose_deep_research=, =expose_git_throughput=, =expose_codebase_totals=).
+
+*** Verification
+    - test_name: test_badge_commit_deduplication_across_sessions_and_rebases
+      file: crates/ah-analytics/tests/badge_attribution.rs
+      description: Replaying two sessions that touch the same commit SHA or rebase patch_id counts the commit and its +LOC/-LOC exactly once for the user
+      status: pending
+    - test_name: test_telemetry_badge_config_default_off_and_category_redaction
+      file: crates/ah-rest-server/tests/telemetry_badge_privacy.rs
+      description: Badge config defaults to enabled=false and disabling individual visibility flags masks only those categories in the rollup output
+      status: pending
+
+*** Implementation Details
+    - Materialize =badge_user_rollups= on a 5-minute bucket boundary and invalidate immediately on =PUT /api/v1/user/telemetry-badge-config=.
+
+*** Key Source Files
+    - crates/ah-analytics/src/user_rollup.rs
+    - crates/ah-local-db/src/lib.rs
+    - crates/ah-rest-server/src/handlers/analytics.rs
+
+** M3: Optional forge webhook PR merge confirmation for AH-attributed sessions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add webhook handler support in =crates/ah-rest-server= that matches incoming GitHub/GitLab PR merge events against existing rows in =badge_attributed_prs= and =badge_attributed_commits=.
+    - [ ] Enforce the strict Agent Harbor-only invariant: webhook events for commits or pull requests not present in =badge_attributed_prs= / =badge_attributed_commits= are ignored and never inserted.
+    - [ ] Support =require_forge_verified_commits= in =TelemetryBadgeConfig= so users can optionally restrict their badge's PR counter to forge-confirmed merged PRs originated by Agent Harbor sessions.
+
+*** Verification
+    - test_name: test_forge_webhook_confirms_ah_attributed_pr_and_drops_external_prs
+      file: crates/ah-rest-server/tests/badge_forge_webhook.rs
+      description: A merge webhook for an AH-recorded PR marks forge_verified=true, whereas a merge webhook for a non-AH GitHub PR is ignored and leaves badge counters unchanged
+      status: pending
+
+*** Implementation Details
+    - Verify webhook HMAC signatures before computing =repo_fingerprint= and looking up existing session attribution rows.
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/github_oauth.rs
+    - crates/ah-rest-server/src/handlers/gitlab_oauth.rs
+    - crates/ah-rest-server/src/server.rs
+
+** M4: Deterministic SVG badge renderer and GET /badges/users/:handle/telemetry.svg endpoint
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Implement a pure, zero-external-dependency SVG renderer producing the 880x232 2x4 card layout (and 880x128 =compact=true= layout) for =theme=dark|light= and =window=7d|30d|90d= matching =docs/assets/zah-telemetry.svg=.
+    - [ ] Mount =GET /badges/users/:handle/telemetry.svg=, =GET /api/v1/users/:handle/telemetry-badge.json=, and =GET/PUT /api/v1/user/telemetry-badge-config= in =crates/ah-rest-server=.
+    - [ ] Emit deterministic =ETag=, =Cache-Control: public, max-age=300, stale-while-revalidate=3600=, =Cross-Origin-Resource-Policy: cross-origin=, and =Content-Security-Policy= headers, returning =304 Not Modified= on matching =If-None-Match= and a constant-shape =404 Not Found= SVG when disabled.
+
+*** Verification
+    - test_name: test_public_telemetry_svg_endpoint_etag_and_themes
+      file: crates/ah-rest-server/tests/telemetry_badge_svg.rs
+      description: GET /badges/users/:handle/telemetry.svg renders valid 880x232 XML for dark and light themes, honors window=7d|30d|90d, and returns 304 on matching If-None-Match
+      status: pending
+    - test_name: test_public_telemetry_svg_never_leaks_private_names_or_disabled_handles
+      file: crates/ah-rest-server/tests/telemetry_badge_privacy.rs
+      description: Rendered SVG and JSON contain zero seeded repository names, commit SHAs, or prompts, and disabled handles return constant-shape 404 SVG
+      status: pending
+
+*** Implementation Details
+    - Escape all XML text nodes strictly (including =@handle=) and format large counters with deterministic SI suffixes (=k=, =M=, =B=).
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/mod.rs
+    - crates/ah-rest-server/src/server.rs
+    - docs/assets/zah-telemetry.svg
+
+** M5: CLI (ah profile badge) and WebUI badge settings and live preview
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add =ah profile badge= subcommand in =crates/ah-cli= supporting =--enable=, =--disable=, =--handle=, =--window=, =--theme=, per-category =--show-*= / =--hide-*= flags, =--snippet= (Markdown/HTML embed output), and =--export <path>=.
+    - [ ] Add Public Telemetry Badge configuration panel and live dark/light SVG preview in the WebUI user settings screen, with one-click copy for the GitHub README =<picture>= embed snippet.
+
+*** Verification
+    - test_name: test_cli_profile_badge_enable_snippet_and_export
+      file: crates/ah-cli/tests/profile_badge_cli.rs
+      description: ah profile badge enables the user badge, prints a valid GitHub README picture snippet, and exports the rendered SVG to disk
+      status: pending
+
+*** Implementation Details
+    - =ah profile badge --export <path>= fetches the user's own rendered SVG and writes it atomically so repositories can commit a static fallback alongside the live badge link.
+
+*** Key Source Files
+    - crates/ah-cli/src/main.rs
+    - crates/ah-rest-client/src/lib.rs
