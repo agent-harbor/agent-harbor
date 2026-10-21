@@ -64,6 +64,12 @@ pub struct LoginMailboxAuditDetails {
     /// The authenticated sender domain of a taken mail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sender_domain: Option<String>,
+    /// Why a pending login was opened (`login` or `probe`; Tier 2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    /// The channel state after an activation (Tier 2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_state: Option<String>,
 }
 
 /// Writes login-mailbox operation records to the audit log of a database.

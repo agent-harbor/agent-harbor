@@ -1,71 +1,19 @@
-# CLI Reference
+---
+title: CLI Reference
+description: Complete command-line reference for the ah binary, direct agent launchers, Copy-on-Write branches, sessions, AI workflows, and fleet management.
+---
 
-The `ah` command provides access to all Agent Harbor functionality.
+# CLI Reference (`ah`)
 
-```bash
-ah [OPTIONS] [COMMAND]
-```
+The `ah` command-line tool is the unified entry point for launching sandboxed coding agents, managing Copy-on-Write branches, inspecting live and recorded sessions, driving C-suite AI workflows, and operating your multi-host fleet.
 
-Running `ah` without arguments launches the TUI dashboard.
+## Command Groups
 
-## Commands
-
-### Core
-
-| Command                                                  | Description              |
-| -------------------------------------------------------- | ------------------------ |
-| [agent start](/cli/commands/agent-start)                 | Start an agent session   |
-| [agent record](/cli/commands/agent-record)               | Record a session         |
-| [agent replay](/cli/commands/agent-replay)               | Replay a recording       |
-| [agent models](/cli/commands/agent-models)               | List available models    |
-| [agent branch-points](/cli/commands/agent-branch-points) | Extract branch points    |
-| [tui](/cli/commands/tui)                                 | Launch TUI dashboard     |
-| [task create](/cli/commands/task-create)                 | Create a new task        |
-| [task get](/cli/commands/task-get)                       | Get current task         |
-| [config](/cli/commands/config)                           | Configuration management |
-| [health](/cli/commands/health)                           | System health checks     |
-| [credentials](/cli/commands/credentials)                 | Credential management    |
-
-### Research & Web
-
-| Command    | Description                                                         |
-| ---------- | ------------------------------------------------------------------- |
-| `ask`      | Ask AI a question (quick answer from chat services or local agents) |
-| `research` | Deep research using AI (produces research documents)                |
-
-### Agent Operations
-
-| Command                   | Description                                 |
-| ------------------------- | ------------------------------------------- |
-| `agent access-point`      | Run a local ACP access point daemon         |
-| `agent enroll`            | Enroll this host as a fleet follower        |
-| `agent followers`         | Fleet follower operations (run, list, sync) |
-| `agent status`            | Display session/fleet status                |
-| `agent ask-expert`        | Submit research brief to cloud AI service   |
-| `agent follow-cloud-task` | Follow and monitor a cloud coding task      |
-| `agent audit`             | Query sandbox filesystem access audit logs  |
-| `agent fs`                | AgentHarborFS filesystem operations         |
-| `agent workspace`         | Workspace management                        |
-| `agent sandbox`           | Run a command inside a sandbox              |
-
-### System
-
-| Command                                                      | Description                                 |
-| ------------------------------------------------------------ | ------------------------------------------- |
-| `acp`                                                        | Connect to an ACP access point              |
-| [desktop login-session](/cli/commands/desktop-login-session) | Interactive Linux browser login acquisition |
-| `repo`                                                       | Repository management                       |
-| `starting-points`                                            | Starting-point management                   |
-| `browser-profiles`                                           | Browser profile management                  |
-| `webui`                                                      | Start the Agent Harbor WebUI server         |
-| `onboard`                                                    | Launch the interactive onboarding wizard    |
-| `completions`                                                | Generate shell completions                  |
-| `gc`                                                         | Garbage collection                          |
-| `vm`                                                         | VM management                               |
-| `executor`                                                   | Executor management                         |
-
-For browser-backed services on Linux, `ah desktop login-session` is the documented entrypoint for the managed interactive login flow. It can be run directly, or reached automatically when `ah ask --allow-login`, `ah research --allow-login`, or `ah agent ask-expert` needs the user to reauthenticate a managed profile. The same path can also be enabled persistently with `ask.allow-login = true` or `research.allow-login = true` in config. It selects between the local desktop and WebUI remote-view surfaces automatically, but REST-backed or non-interactive invocations stay on the remote-view path even if a display is present. Gemini uses a real Chromium window for its Google-backed OAuth path. On macOS M8, the broader managed login-acquisition flow now includes browser survey plus best-effort session import, but the interactive `desktop login-session` surface is still not available there. That M8 behavior applies to the managed flow, not to the older `browser-profiles discover` / `browser-profiles import-cookies` helpers, which still use their legacy Chromium/Firefox-only path.
-
-## Global Flags
-
-See [Global Flags](/cli/global-flags) for flags available on all commands.
+| Command Group                  | Subcommands                                                                                                                                                             | Description                                                                                                 |
+| :----------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------- |
+| **Direct Agent Launchers**     | `ah claude`, `ah codex`, `ah gemini`, `ah grok`, `ah copilot`, `ah amp`, `ah cursor`, `ah opencode`, `ah qwen`, `ah goose`, `ah agy`, `ah cursor-gui`, `ah antigravity` | Launch any supported CLI or GUI coding agent inside an Agent Harbor sandbox and workspace.                  |
+| **Branches & Snapshots**       | `ah branch <create\|list\|exec\|enter\|diff\|file\|delete>`, `ah snapshot`                                                                                              | Create and manage instant Copy-on-Write filesystem branches and manual workspace snapshots.                 |
+| **Sessions & Time Travel**     | `ah session <list\|view\|attach\|prompt\|logs\|status\|timeline\|snapshots\|seek\|branch\|branches\|children\|tree>`                                                    | Monitor, attach to, steer, rewind, or fork local and remote agent sessions.                                 |
+| **Structured AI Workflows**    | `ah spec`, `ah plan`, `ah implement`, `ah review`, `ah research`, `ah ask`, `ah bundle`                                                                                 | Author specifications, decompose plans, run parallel implementations, and perform multi-agent code reviews. |
+| **Manager Agent & Interfaces** | `ah manager <start\|join\|status>`, `ah tui`, `ah desktop`, `ah voice`, `ah extensions`                                                                                 | Run the C-suite Manager Agent, connect chat bridges, open the TUI/Desktop HUD, or start voice control.      |
+| **Fleet, Auth & Self-Hosting** | `ah login`, `ah logout`, `ah enroll`, `ah executors`, `ah server start`, `ah servers`, `ah credentials`, `ah health`                                                    | Authenticate with hubs, enlist headless executors, manage vault secrets, or host your own hub.              |

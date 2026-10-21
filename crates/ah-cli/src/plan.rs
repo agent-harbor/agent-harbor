@@ -267,7 +267,8 @@ pub struct PlanNewArgs {
 
     /// Categories Agent Harbor may answer automatically (via the Manager)
     /// instead of asking a human. Comma-separated set of
-    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`),
+    /// plus `safety-prompts`, which `all` does not cover and so must be named.
     /// Precedence-participating (`Option<Vec<_>>`, no clap default). `ah plan`
     /// runs the orchestrated planning agent (execution engine `agent-harbor`),
     /// so the engine-derived default is `all`.
@@ -982,7 +983,8 @@ pub struct PlanRefineArgs {
 
     /// Manager consent boundary for the agentic campaign — the categories the
     /// Manager may auto-answer instead of escalating to a human
-    /// (`questions,permissions,feedback,product-decisions | all | none`).
+    /// (`questions,permissions,feedback,product-decisions | all | none`, plus
+    /// `safety-prompts`, which `all` does not cover and so must be named).
     /// Bridged to the supervisor via `AH_AUTO_ANSWER`. Precedence-participating
     /// (`Option<Vec<_>>`, no clap default); `ah plan refine` runs the
     /// orchestrated campaign (engine `agent-harbor`), so the engine-derived

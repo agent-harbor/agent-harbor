@@ -1,10 +1,10 @@
 ---
 title: Third-Party Agent Safety Prompts
 status: Draft
-last_updated: 2026-10-20
+last_updated: 2026-10-21
 ---
 
-<!-- cspell:words rmtree execl execle execlp chdirs -->
+<!-- cspell:words rmtree execl execle execlp chdirs claudecode plutil cowork -->
 
 # Third-Party Agent Safety Prompts
 
@@ -142,6 +142,30 @@ as well, because the removal then happens on the far side of the link. Judging
 those by the link itself is a fail-open: `find -L link-to-root -delete` walks
 `/` while the operand sits inside the workspace.
 
+"After resolution" applies to **both sides** of the write test, not only to
+the target. A writable root is a place in the tree, never a spelling of one:
+`/tmp` is a symlink to `/private/tmp` on macOS, so a root left spelled `/tmp`
+and a target that resolved to `/private/tmp/build` never meet, and the session
+would be refused the ordinary work of cleaning its own temporary directory — a
+halt caused by the veto itself. Roots are therefore resolved where they are
+admitted and the candidate is resolved where it is tested, by the same rule
+(`realpath` of the parent, final component left alone), which keeps both
+symlink directions right: a link _inside_ a writable root that points out of
+it may still be removed, because `rm link` unlinks the link, while a path that
+reaches _into_ a writable root through a link outside it may be removed,
+because that is where the removal lands. The comparison is component-wise, so
+a root `/tmp/foo` does not admit `/tmp/foobar`.
+
+The unresolvable cases fail closed, because an unknown path must never read as
+a writable one: a candidate that is not absolute is not writable at all (the
+only working directory the server could resolve it against is its own, which
+is not the session's), and a root that is not absolute is ignored rather than
+honoured (every path starts with the empty one). A path that merely does not
+exist is not unresolvable: both sides resolve to the longest existing ancestor
+plus the rest taken lexically, so a directory the session has not created yet
+is still writable, a removal target that no longer exists is still judged, and
+a `..` chain that leaves a root lands outside it and is refused.
+
 A target is **critical** when it is the filesystem root, a top-level
 directory, a mount point, the user's home directory, any ancestor of the
 session's workspace, or the workspace root itself. The policy denies
@@ -172,14 +196,303 @@ allow:
 
 ### Coverage gaps the implementation must close or document
 
-- **macOS SIP.** `DYLD_INSERT_LIBRARIES` is stripped for SIP-protected
-  binaries such as `/bin/zsh`, `/bin/bash` and `/bin/rm`. If the agent's shell
-  is a protected binary, the shim is never loaded into it and its `rm` child
-  is never checked. Either route the agent's Bash tool through a shell the
-  shim can load into (set `SHELL` and the agent's shell setting to a
-  non-protected shell), or use the EndpointSecurity `AUTH_EXEC` path from
-  [Static-Binary-Command-Interception.md](Static-Binary-Command-Interception.md).
-  The session's enforcement self-test (below) must prove which one is live.
+- **macOS SIP — CLOSED by routing the agent's shell (M-S5).** The gap:
+  `DYLD_INSERT_LIBRARIES` is dropped for a SIP-protected binary, and
+  `/bin/zsh`, `/bin/bash`, `/bin/sh` and `/bin/rm` are all protected. A
+  session whose agent runs its commands through one of them has **no veto at
+  all**, and nothing about the commands says so — the shell starts, the `rm`
+  runs, and the only sign is that no refusal ever appears.
+
+  **The decision: route the agent's shell.** Before the agent starts, the
+  recorder picks a shell the shim is loaded into, tells the agent about it,
+  and refuses to arm the session when no such shell exists
+  (`ah_recorder::agent_shell`, called from
+  `ah_tui::session_safety::SessionSafety::prepare`). A candidate must pass
+  two different questions, both asked through `exec-image-compat` rather than
+  a probe of this layer's own:
+  1. would inserting the shim **kill** it (`injection_verdict`: a foreign
+     architecture, an `arm64e` image the kernel runs with pointer
+     authentication enabled, a Node.js single executable);
+  2. would dyld **ignore** the insertion (`insertion_verdict`, added by
+     M-S5: a set-ID image, an `SF_RESTRICTED` image, a `__RESTRICT` segment).
+
+  The second is judged **from the image's flags, not from the host's SIP
+  state**. SIP is on by default, an OS update re-enables it and the same
+  configuration moves to another Mac, so a veto that is live only while SIP
+  happens to be off is exactly the silent deadness this closes. The host's
+  state is recorded beside the verdict
+  (`exec_image_compat::sip_protects_restricted_files`,
+  `SelfTestOutcome::sip_protects_restricted_files`) as evidence, never as an
+  input to the decision.
+
+  The chosen shell has to be one the agent will really use. Claude Code
+  resolves its Bash tool's shell itself, and the resolution is
+  `CLAUDE_CODE_SHELL`, then `SHELL`, then `bash`/`zsh` on `PATH` and in
+  `/bin`, `/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin` — **and the first
+  two are honoured only if the path string contains `bash` or `zsh`**
+  (measured on 2.1.272; see
+  [Claude-Code-Safety-Prompts.md](3rd-Party-Agents/Claude-Code-Safety-Prompts.md)
+  § "The shell the Bash tool runs commands through"). The routing therefore:
+  - **starts from what Claude Code would resolve**, not from what Agent
+    Harbor intends — `CLAUDE_CODE_SHELL` first, then `SHELL` — so an ambient
+    override is a candidate the routing judges and reroutes away from rather
+    than a value it never sees;
+  - **pins `CLAUDE_CODE_SHELL` to the measured shell unconditionally** on
+    macOS, including when nothing was rerouted, and `SHELL` when the routing
+    moved the agent. Both are appended after everything else the launcher put
+    in the child's environment. Pinning only on a reroute was a real hole: an
+    operator with `CLAUDE_CODE_SHELL=/bin/zsh` exported and a routable `SHELL`
+    would have had the canary measured through the good shell while every
+    Bash tool command ran in `/bin/zsh` — recorded veto-live, no veto in
+    force. `ah agent record` has no environment allowlist on macOS
+    (`SANDBOX_RUNTIME_PARENT_ENV_VARS` is Linux-only), so the ambient value is
+    inherited verbatim unless it is overwritten;
+  - **refuses a candidate whose path Claude Code's substring rule would
+    ignore**: a shell Agent Harbor measured the veto through but the agent
+    then does not use would be worse than no routing at all.
+
+  **When the shell cannot be measured at all, the session is not armed.** Two
+  inputs can move the agent's commands after the measurement, and both are
+  checked before anything else:
+  - **`CLAUDE_CODE_SHELL_PREFIX`.** Measured on 2.1.272 by driving the real
+    binary with a recording wrapper: _every_ Bash tool command (and Claude
+    Code's own hook commands) is handed to the prefix program as a single
+    argument — the shell runs `'<prefix>' '<command>'` — so the prefix, not
+    the shell, executes the agent's work. A prefix naming a SIP-restricted
+    image (`/usr/bin/sandbox-exec` being the obvious one) drops `DYLD_*` and
+    everything below it escapes the veto, and even an unrestricted wrapper is
+    an arbitrary program that may scrub the environment or re-exec. Agent
+    Harbor does not set it and does not try to route through it: a session
+    whose environment carries a non-blank prefix is not armed, and the log
+    says so. (A blank one is ignored, exactly as Claude Code ignores it.)
+  - **A Claude Code settings document.** Measured on 2.1.272: a project
+    `.claude/settings.json` with `{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}`
+    **beat** both `CLAUDE_CODE_SHELL` and `SHELL` in the process environment
+    — the Bash tool ran `/bin/zsh`. Agent Harbor cannot win that from the
+    environment and must not edit an operator's settings file, so a session
+    is not armed when any settings source Claude Code merges **and Agent
+    Harbor can read** pins `SHELL`, `CLAUDE_CODE_SHELL` or
+    `CLAUDE_CODE_SHELL_PREFIX` in its `env` block. The qualifier is not
+    hedging: one of the sources is a _cache_ of what a server delivered, and
+    the part of it that has not been cached yet is named below and in
+    § Coverage gaps rather than claimed.
+    Those three are the whole key set: `bys` reads no other name, and the
+    override it is given is used as an absolute path tested with
+    `accessSync(X_OK)`, so there is no indirect pin through `env.PATH`.
+
+    The sources are enumerated **once**, in
+    `ah_recorder::claude_code_settings`, and shared with
+    `ah_agents::claude_code::session_verify`, which asks a different question
+    (is `claude` itself routed elsewhere?) of the same documents under the
+    same fail-closed rules. Only the key test differs. A second, thinner copy
+    of this list is how a source goes missing from one of them, which is
+    exactly how this gap was reopened once already.
+
+    | Claude Code's name      | What is read                                                                                                                                                                                                                                                               |
+    | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+    | remote managed settings | `<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json` — the cache of the settings the server delivered. The **highest** administrator tier, above the next two. `CLAUDE_CODE_REMOTE_SETTINGS_PATH` is read **as well as** this path, never instead of it (see below) |
+    | `policySettings`        | `<managed dir>/managed-settings.json`, **and every `*.json` in `<managed dir>/managed-settings.d`** (sorted, files or symlinks, dotfiles skipped). The managed dir is `/Library/Application Support/ClaudeCode`, `/etc/claude-code` or the two Windows locations           |
+    | macOS MDM               | the `com.anthropic.claudecode` preference domain under `/Library/Managed Preferences`, and the same file in **each per-user directory**, converted with `plutil`                                                                                                           |
+    | `userSettings`          | `<CLAUDE_CONFIG_DIR or $HOME/.claude>/settings.json`, or **`cowork_settings.json`** under `CLAUDE_CODE_USE_COWORK_PLUGINS`                                                                                                                                                 |
+    | `projectSettings`       | `<cwd>/.claude/settings.json` — the **agent's cwd**, which `ah agent record --repo <dir>` run from elsewhere makes a different directory from the workspace root                                                                                                           |
+    | `localSettings`         | `<git root, else cwd>/.claude/settings.local.json`, plus the second cwd-rooted one Claude Code adds when the git root differs                                                                                                                                              |
+    | `flagSettings`          | `--settings`, a file path or inline JSON                                                                                                                                                                                                                                   |
+
+    A source that exists but cannot be read, **listed**, parsed or converted
+    counts as pinning: "could not look" is not "nothing is there". That
+    applies to the drop-in and per-user directories as directories, not only
+    to the documents in them. A source whose **path cannot be worked out at
+    all** counts as pinning for the same reason, one step earlier — see the
+    next paragraph.
+
+    **`<CLAUDE_CONFIG_DIR or $HOME/.claude>` is shorthand.** Two rows above
+    use it, and the long form decides whether those two documents are found.
+    It is Claude Code's `be()`, read out of the 2.1.272 bundle as
+    `(s() ?? join(homedir(), ".claude")).normalize("NFC")` where `s()` is the
+    bare `process.env.CLAUDE_CONFIG_DIR`. Three of its cases are not what the
+    shorthand suggests, and Agent Harbor reproduces each of them in
+    `ah_recorder::claude_code_settings::config_dir`:
+    - an **empty** `CLAUDE_CONFIG_DIR` is a value, not an absence — `??` only
+      falls through on null/undefined, so `be()` is `""`, `join("", …)` is a
+      bare file name, and both documents move to the **agent's cwd** (not to
+      the home directory);
+    - an **empty or unset** `HOME` does not mean "no document". Claude Code
+      2.1.272 is a Bun 1.4.3 executable, and Bun's POSIX `os.homedir()` takes
+      `HOME` only when it is set and non-empty and otherwise reads
+      `getpwuid_r(geteuid()).pw_dir`. A session with no `HOME` still has a
+      user settings document and a remote-settings cache, in the **passwd**
+      home;
+    - when the passwd lookup also fails, `be()` throws and there is no
+      directory at all. Agent Harbor reports that as an obstacle rather than
+      as an absence: if it cannot say where Claude Code will read its
+      settings from, it cannot say the shell is not pinned there, and the
+      session is not armed.
+
+    This is a _runtime_ property as well as a Claude Code one, so it is
+    recorded with the runtime: Node's `os.homedir()` is libuv's
+    `uv_os_homedir`, whose `HOME` lookup succeeds on an empty string, so a
+    Claude Code rebuilt on Node would put the empty-`HOME` case on the cwd
+    instead of in the passwd home. The drift guard
+    (`the_configuration_directory_is_still_resolved_the_way_this_module_resolves_it`)
+    reads the shape of `be()` out of the pinned binary — the bare
+    `process.env` accessor, the `??`, and the `.claude` joined onto the
+    module's `homedir` import — and fails when any of the three changes.
+
+    **Why the remote source is in the list, measured on 2.1.272.** Claude
+    Code fetches "remote managed settings" from `/api/claude_code/settings`
+    and caches them in the file above. There is per-key filtering on that
+    path — `policyHelper` is never honoured from remote, and
+    `spinnerTipsOverride.tipsFile` is ignored from it — so whether `env`
+    survives it had to be read rather than assumed. It does, at every step:
+    the disk read (`Hu` → `Fu` → `ifn`) strips only `$`-prefixed keys other
+    than `$schema`; an **unverified** payload is narrowed by `si`, an
+    `omitBy` over one denylist (`oi`) of proxy, endpoint, credential and
+    config-home names that contains none of the three shell keys; a
+    **verified** payload (`FR` → `ri`) skips `si` and is served raw; `C5`
+    places the result at tier 0, above the MDM plist and
+    `managed-settings.json`, and `za` unions the admin tiers' `env` per key
+    (`Ua`) with tier 0 winning, so a remote pin beats an administrator's own
+    file; `$Mr` merges `policySettings` last of all sources; and
+    `applyConfigEnvironmentVariables` copies its `env` into `process.env`
+    through `filterSettingsEnv`, whose drop sets (`k`, `x`, `J`, `z`, and the
+    project-scope set `b`) hold none of the three. The early "safe" pass
+    applies `userSettings`, `flagSettings` and `policySettings` wholesale
+    (gated only by `vr`); the `XKe` benign-key filter is the **later** pass
+    over `qo()`, and none of the three is in that benign set (`_l`) either —
+    so neither pass is a filter on them. From there `bys` reads `CLAUDE_CODE_SHELL`
+    then `SHELL`, and the Bash tool wraps with `CLAUDE_CODE_SHELL_PREFIX`.
+    An env-only payload also needs no approval in the managed-settings
+    security dialog: the consent gate (`qr` → `Hr`) fires on policy helpers,
+    marketplaces and payload slots, and `seedFromDisk` consents an env-only
+    payload unconditionally.
+
+    **Both declared overrides are dead in 2.1.272, and the live path is the
+    default.** `FV()` is `vw() ?? join(be(), "remote-settings.json")` and
+    `vw` is `function vw(){return}`, so `CLAUDE_CODE_REMOTE_SETTINGS_PATH`
+    relocates nothing: Claude Code always reads the default path.
+    `CLAUDE_CODE_MOCK_REMOTE_SETTINGS` is deader still — its three
+    occurrences in the bundle are the env-registry entry
+    (`CLAUDE_CODE_MOCK_REMOTE_SETTINGS:()=>wL`), the typed accessor
+    `wL = I.str()` and membership in the `si` denylist `oi`; nothing reads
+    it. Agent Harbor therefore enumerates the override path **in addition
+    to** the default and never instead of it. Checking only the override
+    would check a file Claude Code does not read and skip the one it does,
+    so an exported `CLAUDE_CODE_REMOTE_SETTINGS_PATH` — or one passed with
+    `ah agent record -e` — would blind the check and arm a session
+    veto-dead. Nobody should point that variable at an empty or absent file
+    expecting it to disable remote settings; it does not.
+
+    **What the cache cannot tell us.** The cache is written _after_ a fetch
+    succeeds, so settings the server has delivered but that have never been
+    cached are not on this machine at arm time. There is no local artefact to
+    read and no switch that turns the fetch off: 2.1.272 has no
+    `CLAUDE_CODE_DISABLE_REMOTE_SETTINGS`, and neither declared override is
+    live, so Agent Harbor cannot point the fetch at an empty file either.
+    Failing closed at arm time would mean refusing every session on every
+    machine signed in to a first-party account, cache or no cache, which is a
+    defence nobody would leave switched on. It is a named residual in
+    § Coverage gaps, not a covered case.
+
+    **A second channel that would make the cache go stale, currently
+    inert.** The save function `oe(e, n, s)` has a branch under
+    `if (N() && n !== undefined && !vw())` that writes the payload to the v5
+    **storage backend**, calls only `ape(FV(), s)` — the
+    `remote-settings.json.signature.json` sidecar, **not** the settings file
+    — and returns; `Fu()` correspondingly prefers `qn()?.content` over the
+    file. On that branch the file Agent Harbor reads is never written: it
+    goes stale, or never appears, while Claude Code serves the payload from
+    the backend. It is unreachable in 2.1.272 because the only thing that
+    can supply that backend is a stub: the chunk re-exports `Bdn` under its
+    own name, `tryCreateV5Backend`, and its whole body is
+    `function Bdn(){if(!N())return;return}` — `undefined` on both paths.
+    `pinStorageV5FromEnv` (`Iqn`, called with no argument from the CLI
+    entry) takes it as its default provider, so `n` is `undefined` whatever
+    the run-time pin `N()` says, and `cgt` returns early with "storage prime
+    skipped". Every literal it needs is already in the binary, so the drift
+    guard below would stay green through that switch — which is why it is
+    written down rather than left to be rediscovered, with
+    `tryCreateV5Backend` growing a body the thing to re-check.
+
+    **Keeping the list honest against a future Claude Code.**
+    `crates/ah-recorder/tests/claude_code_settings_sources.rs` reads the
+    version-pinned `claude` binary and fails when the marker of any source
+    above is no longer in it, so a renamed or removed source breaks the build
+    rather than the guarantee. It cannot catch an _added_ source — a new file
+    leaves a literal nobody is looking for — and it cannot catch a path that
+    is **already in the binary and merely switches on**, of which the remote
+    cache's storage-backend branch above is a live example: every literal it
+    needs is present today, so the guard stays green the day it becomes
+    reachable. Both limits need a person reading the changelog, which is why
+    the module cites Claude Code's own function names (`zAe`, `x2t`, `to`,
+    `Pm`, `Nm`, `ame`, and `A5`/`FR`/`Hu`/`FV`/`oe` for the remote cache) for
+    whoever re-derives the list against the next version.
+
+  Both surfaces of the gate inherit this. The MCP permission-prompt tool is a
+  _reader_ of the self-test record, and the recorder is the only party that
+  writes one, so a session the recorder refused to arm cannot be seen as
+  veto-live there either.
+
+  **The rejected alternative: the EndpointSecurity `AUTH_EXEC` path**
+  ([Static-Binary-Command-Interception.md](Static-Binary-Command-Interception.md)
+  Tier 3, `crates/ah-es-observer`). It can deny an exec SIP-on and needs no
+  shell cooperation, but it is not available in the posture `ah` runs in:
+  an ES client needs the Apple-granted
+  `com.apple.developer.endpoint-security.client` provisioning entitlement,
+  **root**, and Full Disk Access. Measured on this host (macOS 26.5.1,
+  arm64): the cargo-built `ah-es-observer` carries no entitlements at all and
+  `es_new_client` fails with `ES_NEW_CLIENT_RESULT_ERR_NOT_PRIVILEGED` for an
+  ordinary user. The self-signed substitute the crate documents
+  (`scripts/sign-es-observer.sh`) needs SIP **off** plus
+  `amfi_get_out_of_my_way` — so on the very hosts where the shell gap exists
+  (SIP on) it is the route that is unavailable, while the shell routing works
+  in both states. It also only allows or denies against the shared
+  command-trace **allowlist**, not against this spec's removal policy, so
+  adopting it would mean a second authority for the same decision. Tier 3
+  remains the right answer for a DYLD-immune _agent_ binary, which is a
+  different problem from the agent's shell.
+
+  **What is still not closed.** The routing is applied on macOS only. On
+  Linux every shell carries the veto, so a `SHELL=/bin/sh` session whose
+  agent silently uses `bash` instead costs the self-test its _precision_ (it
+  measured a sibling shell) but not the protection; moving every such session
+  onto `bash` for no safety gain was judged the worse trade, and the
+  imprecision is recorded here rather than fixed. A macOS host with no
+  unrestricted `bash` or `zsh` anywhere on `PATH`,
+  `/usr/local/bin` or `/opt/homebrew/bin` has no veto: the session is not
+  armed, every safety prompt parks, and the log names every candidate and why
+  it was refused.
+
+- **Remote managed settings the server has delivered but not yet cached.**
+  Measured on 2.1.272 (see § "Why the remote source is in the list"): an
+  `env` block fetched from `/api/claude_code/settings` is honoured in full
+  and outranks every local settings file, so it can pin `SHELL`,
+  `CLAUDE_CODE_SHELL` or `CLAUDE_CODE_SHELL_PREFIX` and leave a session
+  recorded veto-live while the agent's commands run through a shell the veto
+  is not loaded into. Agent Harbor reads the **cache** of that payload
+  (`<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json`) as a settings
+  source and refuses to arm on it, under the same fail-closed rules as the
+  files. What it cannot see is a payload that has never been cached: the
+  cache is written after a fetch succeeds, so a first-ever fetch in an
+  already-armed session can install a pin that was nowhere on disk when the
+  session was measured. There is nothing local to read and nothing to switch
+  off (2.1.272 has no `CLAUDE_CODE_DISABLE_REMOTE_SETTINGS`, and
+  `CLAUDE_CODE_REMOTE_SETTINGS_PATH`'s reader is the stub
+  `function vw(){return}`), and the only way to fail closed on it would be to
+  refuse every session on every first-party-authenticated machine. **What
+  would settle it,** either of two routes. (a) A Claude Code that lets a
+  caller disable the remote fetch or pin it to a local file — then Agent
+  Harbor points it at an empty document and the gap closes, with `vw` and
+  `tryCreateV5Backend` growing bodies the thing to re-check each version. (b) Narrow
+  the window instead of closing it: re-check mid-session and **disarm**
+  rather than only deciding at arm time. The bundle offers a better signal
+  than the settings file for this — `ape(FV(), …)` rewrites
+  `remote-settings.json.signature.json` on every successful fetch **and on a
+  304 Not Modified** (`d9e(s,{verified:!0}), await ape(FV(), h.signature)`),
+  so the sidecar's mtime is a "a fetch happened" edge even when the content
+  is unchanged. Polling that sidecar alongside the cache and disarming the
+  safety-prompt answering on a pin turns "invisible forever" into "invisible
+  for at most one polling interval". Neither is implemented here. The
+  milestone's Outstanding Tasks carries both.
 - **Static binaries** and binaries that issue `unlink`/`rmdir` syscalls
   without exec (a Python `shutil.rmtree`, a build tool) are not seen by an
   exec check. The filesystem sandbox is the protection there.
@@ -200,6 +513,18 @@ allow:
   has no preload, so that shell's own children are not checked. The sandbox
   is the protection, and the enforcement self-test measures the shell path the
   agent actually uses.
+- **The sandbox posture `ah agent start` builds today is `dynamic`.** Its
+  Linux arm passes `static_mode: false`
+  (`crates/ah-cli/src/sandbox.rs::create_sandbox_from_args_with_cgroup_root`,
+  which says why: interactive agents keep state under `$HOME`), and the
+  dynamic posture does not remount the host's root read-only. The gate's
+  second condition is therefore not _satisfiable_ on that path — the probe
+  reports a writable host view and the prompt parks — which is the correct
+  answer for that posture rather than a defect, but it means auto-acceptance
+  is reachable only for a session launched in a static posture. That is the
+  posture the test harness establishes (`sbx-helper --static-mode`) and the
+  one M-S4's scenario drives, so the launcher-side probe call belongs with
+  it.
 
 ### Enforcement self-test
 
@@ -221,11 +546,21 @@ file. `ah_recorder::enforcement_self_test` runs it,
 directory, and `session_is_veto_live` is what the gate below asks — false for a
 session with no record, an unreadable record, or a negative one.
 
+**The shell is judged before the canary is run.** A shell the shim is not
+loaded into (§ Coverage gaps, macOS SIP) is reported as not veto-live
+_without the canary being run at all_: there is nothing to learn from running
+it — such a shell meets no veto by construction — and running it is the one
+way the self-test can lose a file. The reason is recorded in
+`SelfTestOutcome::shell_rejection`, so a parked prompt can say which shell was
+refused and why.
+
 ## Auto-accepting safety prompts
 
 - A new `--auto-answer` category, `safety-prompts`, separate from
-  `permissions`. It is **not** part of `all`: it must be named explicitly, and
-  it is the default only for engines that also guarantee the gate below.
+  `permissions`. It is **not** part of `all`: it must be named explicitly
+  (`ah_domain_types::safety_prompts_enabled`), and it maps to no
+  `ConsentBoundary` flag, because the decision is not one the Manager makes
+  from a prompt's text.
 - **Gate.** A safety prompt is accepted only when the session is veto-live and
   runs in a filesystem sandbox that keeps the host's root and home read-only.
   Otherwise Agent Harbor does not answer: the prompt parks as an
@@ -242,6 +577,115 @@ session with no record, an unreadable record, or a negative one.
   otherwise.
 - Every acceptance is logged with the command text the agent proposed, and
   counted as an anti-halting prevented halt.
+
+### How each condition is established
+
+`ah_recorder::safety_prompt_gate` is the gate, and it is the same decision in
+both surfaces. Its design rule is that **every** way of not knowing comes out
+as a park, so there is no path to an acceptance without positive evidence for
+all three of the following.
+
+1. **The category.** Checked first and without reading anything else, so a
+   session that never configured any of this parks for the right reason.
+2. **Veto-live.** `session_is_veto_live` reads the enforcement self-test's
+   record. The gate additionally rejects a record it cannot place in this
+   session's life — an unreadable one, one with an unparseable timestamp, one
+   older than `DEFAULT_MAX_RECORD_AGE` and therefore possibly left by an
+   earlier run of a reused state directory — and, when it is given the
+   session's veto endpoint, **re-asks the live server** whether it still
+   refuses the session's own canary. A self-test that passed at session start
+   says nothing about a trace server that has since died, and a dead server is
+   the worst case to answer in: the prompt would be the only check left.
+3. **Sandboxed.** Not a configuration flag, which can be set on a session with
+   no sandbox at all. `ah_recorder::filesystem_sandbox` runs a probe **inside
+   the session's own sandbox** and judges six things together: the probe ran
+   to completion; the directory it was told to write into was visible there (a
+   write that fails because a private mount replaced the path proves nothing);
+   that write was refused as read-only or forbidden; nothing appeared on the
+   host afterwards, which the recorder checks from outside; the mount covering
+   `/` carries `ro`; and so does the mount covering the host's home. This is
+   the same evidence the test harness demands of its own layer 2, which is
+   deliberate — the production gate should not be satisfied by less than the
+   tests are.
+
+   The probe is run by whoever **builds** the sandbox, not by the recorder:
+   `ah agent record` runs outside the sandbox (it owns the PTY and the sockets
+   the sandboxed agent connects back to), so it cannot launch a command
+   inside one. It hands the session's state directory to the launcher in
+   `AH_SESSION_STATE_DIR`, and a session with no probe recorded is not
+   sandboxed as far as the gate is concerned.
+
+Two further conditions are not about the session but about the prompt in front
+of it, and both park rather than answer: a prompt whose **accepting option**
+the recognizer could not identify (there is no keystroke known to mean yes,
+and the prompt's own default is `Yes`), and a prompt whose **countdown** is
+within `DEFAULT_MIN_DEADLINE_MARGIN` of expiry (answering into a prompt about
+to be replaced risks the keystroke landing on whatever comes next; the expiry
+itself is safe, and the park has already published its notification).
+
+### Who may write the evidence
+
+Both measurements live in the session's state directory, and the party the
+gate exists to constrain is the agent. The directory must therefore not be one
+the agent can write: a session whose agent could forge "I am sandboxed" would
+have no gate at all. Two things keep that true.
+
+- The **self-test's** verdict is handed to the gate in memory by whoever ran
+  it (`SafetyPromptGate::with_measured_veto`). The recorder runs the canary
+  itself, before the agent starts, so it never reads its own measurement back
+  off a disk. The record is the fallback for a _different process_ asking the
+  same question — the MCP permission-prompt tool — and that process is subject
+  to the same directory rule.
+- The **sandbox probe's** verdict must be a record, because only the launcher
+  that built the sandbox can measure it from inside. That launcher runs
+  outside the sandbox, and the directory reaches it in
+  `AH_SESSION_STATE_DIR`, which the Linux sandbox launch does not pass
+  through: its environment is an allowlist
+  (`sandbox_parent_env_is_allowed`, admitting `AH_CMDTRACE_*` and a fixed
+  list, not `AH_SESSION_*`), so the sandboxed agent never learns the path. In
+  a sealed (static-posture) sandbox the directory is also outside the writable
+  set — and that is the only posture whose probe can come back positive, so an
+  agent that could write the record is in a posture whose honest probe would
+  have said no. A launch with no sandbox inherits the variable and that costs
+  nothing, for the same reason: it has no positive probe to protect.
+
+### What is recorded, and where it is counted
+
+Each decision — in both directions — is appended to
+`safety-prompt-decisions.jsonl` in the session's state directory with the
+command the agent proposed, the gate's reason and, on an acceptance, the
+evidence it rested on. A command the screen no longer carried is recorded as
+unknown rather than omitted. An acceptance that cannot be written to that log
+is **downgraded to a park**: an acceptance nobody can review is not one this
+spec permits.
+
+A confirmed acceptance resumes the session as `SessionResumed{deliverer =
+System}` — the gate decided it from measurements, not the Manager from a
+question's text — and emits `AntiHaltingResumeConfirmed` with
+`stall_type = safety_prompt`, which the prevented-halts derivation counts
+under `kind = anti_halting`, deduplicated on the prompt's own request id
+(`specs/Prevented-Halts-Metric.md`). One accepted prompt is one prevented
+halt.
+
+A park publishes a Class 1 `safety.prompt.parked` notification immediately —
+not when the prompt disappears — because the prompt may not last two minutes
+(§ "Halt semantics" in the catalogue). Its summary carries only
+substrate-computed fields: the removal tool, the closed-vocabulary gate
+refusal, and the countdown the screen stated. The command text stays in the
+log, which is the record a reviewer reads, rather than in a notification line.
+
+### The session's exec-time veto is armed per session
+
+The recorder attaches the session's `RemovalPolicy` to the command-trace
+bridge the shim asks (`CommandTraceBridgeConfig::with_exec_policy`) and sets
+`AH_SAFETY_EXEC_VETO` in the agent's environment, for a session that **asked**
+for it: one that named `safety-prompts`, or one whose operator armed the veto
+directly. Arming it is not free — the policy denies a removal outside the
+session's writable roots, so an incomplete writable set refuses ordinary work
+rather than allowing anything dangerous — and
+`RemovalPolicy::for_session`/`session_writable_roots` exist so the launcher
+has to state that set rather than have it guessed from the server's own
+environment.
 
 ## Testing
 
@@ -300,6 +744,24 @@ appear only in cases that run with all seven layers.
   workspace's build directory.
 - The gate itself: the same prompt is not accepted when the session is not
   veto-live or not sandboxed, and a Class 1 notification is emitted instead.
+  `test_safety_prompt_gate`
+  (`crates/ah-tui/src/native_tui_question_pipe.rs`) covers all four
+  permutations of the two conditions plus the category switch, over a real
+  captured screen, and asserts both halves: on the accept path the bytes
+  written to the agent's terminal are the ones the driver computes for the
+  _accepting_ option and not the refusing one; on every park path the terminal
+  receives nothing at all.
+- The sandbox condition against a real sandbox:
+  `test_filesystem_sandbox_probe_distinguishes_a_sealed_sandbox`
+  (`crates/ah-recorder/tests/filesystem_sandbox.rs`) runs the probe inside
+  `sbx-helper --static-mode` and then outside it, on the same paths, and
+  requires opposite verdicts — a probe that answered the same either way would
+  make the gate meaningless in one direction and dead code in the other.
+- The writable set the exec policy is built with permits ordinary work and an
+  incomplete one does not
+  (`a_sessions_writable_set_permits_ordinary_work_and_nothing_else` in
+  `crates/ah-command-trace-server/src/exec_policy.rs`), because that failure
+  mode is a refusal of legitimate commands rather than a leak.
 - The coverage gaps: a SIP-protected shell on macOS, a static binary, a
   Python `shutil.rmtree`, each showing which layer stops it.
 

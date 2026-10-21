@@ -2410,6 +2410,11 @@ pub struct AppState {
     /// Signer/verifier for task-scoped Manager SDK credentials.
     pub sdk_tokens: Arc<SdkTokenIssuer>,
 
+    /// The daemon's UI credentials (WebUI login codes and sessions, the
+    /// Electron GUI's token), minted only over the control socket and checked
+    /// by `crate::data_auth` on data endpoints (SDS5).
+    pub ui_auth: Arc<crate::data_auth::UiAuth>,
+
     /// Tenant-scoped in-memory editor window focus broker.
     pub editor_windows: Arc<EditorWindowRegistry>,
 

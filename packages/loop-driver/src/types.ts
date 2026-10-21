@@ -416,7 +416,8 @@ export const LoopConfigSchema = z.object({
    * Manager consent boundary — the `--auto-answer` categories the Manager may
    * answer automatically on the user's behalf instead of escalating to a human.
    * Mirrors the Rust `AutoAnswerCategory` set
-   * (`questions | permissions | feedback | product-decisions | all | none`).
+   * (`questions | permissions | feedback | product-decisions | all | none`),
+   * plus `safety-prompts`, which `all` does not cover and so must be named.
    * An empty array means "unspecified" (legacy permissive behaviour); a non-empty
    * set — including the single-element `['none']` — is enforced against the
    * Manager's chosen action (see `consentBoundaryFromCategories`).

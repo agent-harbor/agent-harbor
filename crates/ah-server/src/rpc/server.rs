@@ -12,9 +12,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
     ControlResponse, GetInitialTasksResponse, LaunchCommandsResponse, LaunchTaskResponse,
-    OpenSessionSocketTunnelResponse, PrepareSessionResponse, PrepareWorkspaceResponse,
-    ReconcileFleetResponse, RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
+    MintUiCredentialRequest, MintUiCredentialResponse, OpenSessionSocketTunnelResponse,
+    PrepareSessionResponse, PrepareWorkspaceResponse, ReconcileFleetResponse,
+    RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
     SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse, TaskEventPush,
+    UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -221,7 +223,15 @@ pub async fn serve_control_socket<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
     stream: impl IpcStream + 'static,
 ) -> Result<()> {
-    serve_control_socket_inner(task_manager, Box::new(stream), None, None, None).await
+    serve_control_socket_inner(
+        task_manager,
+        Box::new(stream),
+        None,
+        None,
+        None,
+        ControlPeer::anonymous(),
+    )
+    .await
 }
 
 pub async fn serve_control_socket_with_remote<TM: TaskManager + ?Sized + 'static>(
@@ -229,7 +239,15 @@ pub async fn serve_control_socket_with_remote<TM: TaskManager + ?Sized + 'static
     stream: impl IpcStream + 'static,
     remote_workspace: Option<RemoteWorkspaceProxy>,
 ) -> Result<()> {
-    serve_control_socket_inner(task_manager, Box::new(stream), None, remote_workspace, None).await
+    serve_control_socket_inner(
+        task_manager,
+        Box::new(stream),
+        None,
+        remote_workspace,
+        None,
+        ControlPeer::anonymous(),
+    )
+    .await
 }
 
 /// M13e2 (N6a): same as [`serve_control_socket`] but with an optional
@@ -257,6 +275,7 @@ pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static
         resolver.map(path_resolver_as_tunnel),
         None,
         None,
+        ControlPeer::anonymous(),
     )
     .await
 }
@@ -270,7 +289,15 @@ pub async fn serve_control_socket_with_tunnel_resolver<TM: TaskManager + ?Sized 
     stream: impl IpcStream + 'static,
     resolver: Option<SessionTunnelResolver>,
 ) -> Result<()> {
-    serve_control_socket_inner(task_manager, Box::new(stream), resolver, None, None).await
+    serve_control_socket_inner(
+        task_manager,
+        Box::new(stream),
+        resolver,
+        None,
+        None,
+        ControlPeer::anonymous(),
+    )
+    .await
 }
 
 /// Same as [`serve_control_socket_with_remote`] but additionally injects an
@@ -290,6 +317,7 @@ pub async fn serve_control_socket_with_remote_and_tunnel<TM: TaskManager + ?Size
         resolver.map(path_resolver_as_tunnel),
         remote_workspace,
         None,
+        ControlPeer::anonymous(),
     )
     .await
 }
@@ -311,6 +339,7 @@ pub async fn serve_control_socket_with_remote_and_tunnel_resolver<
         resolver,
         remote_workspace,
         None,
+        ControlPeer::anonymous(),
     )
     .await
 }
@@ -333,6 +362,153 @@ pub async fn serve_control_socket_with_remote_tunnel_and_fleet<
         resolver.map(path_resolver_as_tunnel),
         remote_workspace,
         fleet_reconciler,
+        ControlPeer::anonymous(),
+    )
+    .await
+}
+
+/// SDS5: mints a UI credential of the requested kind
+/// ([`ah_core::control_plane_wire::UI_CREDENTIAL_LOGIN_CODE`] or
+/// [`ah_core::control_plane_wire::UI_CREDENTIAL_GUI_TOKEN`]). Injected by the
+/// daemon, which owns the REST server's credential store; it is called only
+/// after [`authorize_ui_credential_peer`] accepted the peer.
+pub type UiCredentialMinter = Arc<dyn Fn(u8) -> Result<String, String> + Send + Sync + 'static>;
+
+/// Who is on the other end of a control-socket connection, and whether the
+/// daemon mints UI credentials on it. Connections served without it (the
+/// test and embedder entry points) answer every `MintUiCredential` with a
+/// refusal.
+pub struct ControlPeer {
+    peer: ah_ipc::PeerProcess,
+    ui_minter: Option<UiCredentialMinter>,
+}
+
+impl ControlPeer {
+    /// A connection whose peer is unknown and which mints nothing.
+    pub fn anonymous() -> Self {
+        Self {
+            peer: ah_ipc::PeerProcess::unknown(),
+            ui_minter: None,
+        }
+    }
+
+    /// A connection from `peer`, minting UI credentials with `ui_minter` for
+    /// a peer that [`authorize_ui_credential_peer`] accepts.
+    pub fn new(peer: ah_ipc::PeerProcess, ui_minter: Option<UiCredentialMinter>) -> Self {
+        Self { peer, ui_minter }
+    }
+}
+
+/// Whether `peer` may obtain a UI credential (`specs/Sensitive-Data-Sources.md`
+/// § "Daemon authentication as implemented (SDS5)").
+///
+/// The peer must attest unsandboxed: sandboxed agents can reach the control
+/// socket, and a UI credential would give them the user's view of every data
+/// source. On macOS it must also be signed like the daemon
+/// ([`ah_ipc::PeerProcess::code_signature_attestation`]). Windows cannot attest
+/// a named-pipe peer yet
+/// (`issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`);
+/// there the pipe's owner-only access is the boundary.
+pub fn authorize_ui_credential_peer(peer: &ah_ipc::PeerProcess) -> Result<(), String> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    match peer.sandbox_attestation() {
+        ah_ipc::SandboxAttestation::Unsandboxed => {}
+        ah_ipc::SandboxAttestation::Sandboxed(reason) => {
+            return Err(format!(
+                "a sandboxed process gets no UI credential: {reason}"
+            ));
+        }
+        ah_ipc::SandboxAttestation::Unknown(reason) => {
+            return Err(format!(
+                "the peer could not be attested as unsandboxed: {reason}"
+            ));
+        }
+    }
+    match peer.code_signature_attestation() {
+        ah_ipc::CodeSignatureAttestation::SameSigner
+        | ah_ipc::CodeSignatureAttestation::NotApplicable => Ok(()),
+        ah_ipc::CodeSignatureAttestation::Mismatch(reason) => Err(format!(
+            "the peer is not an Agent Harbor binary signed like the daemon: {reason}"
+        )),
+        ah_ipc::CodeSignatureAttestation::Unknown(reason) => Err(format!(
+            "the peer's code signature could not be checked: {reason}"
+        )),
+    }
+}
+
+fn mint_ui_credential(
+    request: &MintUiCredentialRequest,
+    control_peer: &ControlPeer,
+) -> MintUiCredentialResponse {
+    let refuse = |reason: String| {
+        warn!(
+            target: "ah_audit",
+            event = "ui_credential_refused",
+            kind = request.kind,
+            reason = %reason,
+            "refused a UI credential on the control socket"
+        );
+        MintUiCredentialResponse {
+            request_id: request.request_id,
+            ok: false,
+            secret: Vec::new(),
+            error: reason.into_bytes(),
+        }
+    };
+    if !matches!(
+        request.kind,
+        UI_CREDENTIAL_LOGIN_CODE | UI_CREDENTIAL_GUI_TOKEN
+    ) {
+        return refuse(format!("unknown UI credential kind {}", request.kind));
+    }
+    if let Err(reason) = authorize_ui_credential_peer(&control_peer.peer) {
+        return refuse(reason);
+    }
+    let Some(minter) = control_peer.ui_minter.as_ref() else {
+        return refuse(
+            "this daemon mints no UI credentials (its REST server is disabled)".to_string(),
+        );
+    };
+    match minter(request.kind) {
+        Ok(secret) => {
+            tracing::info!(
+                target: "ah_audit",
+                event = "ui_credential_minted",
+                kind = request.kind,
+                peer_pid = ?control_peer.peer.pid(),
+                "minted a UI credential on the control socket"
+            );
+            MintUiCredentialResponse {
+                request_id: request.request_id,
+                ok: true,
+                secret: secret.into_bytes(),
+                error: Vec::new(),
+            }
+        }
+        Err(reason) => refuse(reason),
+    }
+}
+
+/// The production daemon's control-socket surface: everything
+/// [`serve_control_socket_with_remote_tunnel_and_fleet`] serves, plus SDS5's
+/// `MintUiCredential` for the attested `control_peer`.
+pub async fn serve_daemon_control_socket<TM: TaskManager + ?Sized + 'static>(
+    task_manager: Arc<TM>,
+    stream: impl IpcStream + 'static,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
+    resolver: Option<SessionSocketResolver>,
+    fleet_reconciler: Option<FleetReconciler>,
+    control_peer: ControlPeer,
+) -> Result<()> {
+    serve_control_socket_inner(
+        task_manager,
+        Box::new(stream),
+        resolver.map(path_resolver_as_tunnel),
+        remote_workspace,
+        fleet_reconciler,
+        control_peer,
     )
     .await
 }
@@ -343,6 +519,7 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
     resolver: Option<SessionTunnelResolver>,
     remote_workspace: Option<RemoteWorkspaceProxy>,
     fleet_reconciler: Option<FleetReconciler>,
+    control_peer: ControlPeer,
 ) -> Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(Mutex::new(writer));
@@ -360,6 +537,14 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
                 return Ok(());
             }
         };
+
+        // SDS5: a UI credential is minted here, where the peer is known, and
+        // only for a peer `authorize_ui_credential_peer` accepts.
+        if let ControlRequest::MintUiCredential(r) = &req {
+            let response = mint_ui_credential(r, &control_peer);
+            send(&writer, ControlResponse::MintUiCredential(response)).await;
+            continue;
+        }
 
         // M13e2 (N6a): tunnel requests hijack the stream. After the response
         // is written, we reunite reader+writer and bridge raw bytes against
@@ -980,6 +1165,20 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
             )
             .await;
         }
+        ControlRequest::MintUiCredential(r) => {
+            // Answered by the connection loop, which knows the peer; a
+            // request that reaches the dispatcher is refused.
+            send(
+                &writer,
+                ControlResponse::MintUiCredential(MintUiCredentialResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    secret: Vec::new(),
+                    error: b"UI credentials are minted only by the connection loop".to_vec(),
+                }),
+            )
+            .await;
+        }
         ControlRequest::ReconcileFleet(r) => {
             // Fleet Connect M2 (Auto-Daemonization.md §_Automatic fleet
             // enrollment_ step 2). The reconciler itself lives in `ah-cli`;
@@ -1026,4 +1225,75 @@ async fn send(writer: &Arc<Mutex<ControlWriter>>, response: ControlResponse) {
 async fn try_send(writer: &Arc<Mutex<ControlWriter>>, response: ControlResponse) -> bool {
     let mut guard = writer.lock().await;
     response.write_to(&mut *guard).await.is_ok()
+}
+
+#[cfg(test)]
+mod ui_credential_tests {
+    //! SDS5: the control socket mints a UI credential only for an attested
+    //! peer, only with a minter, and only of a known kind. The minter here is
+    //! a closure returning a fixed invented string, because what is under
+    //! test is the gate in front of it; the real minter (`UiAuth`) is tested
+    //! in `ah_rest_server::data_auth`, and the real daemon's refusal of a
+    //! sandboxed peer in `crates/ah-cli/tests/daemon_rest.rs`.
+    use super::*;
+
+    fn minter() -> UiCredentialMinter {
+        Arc::new(|kind| Ok(format!("invented-credential-{kind}")))
+    }
+
+    fn request(kind: u8) -> MintUiCredentialRequest {
+        MintUiCredentialRequest {
+            request_id: 3,
+            kind,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn own_process_peer() -> (ah_ipc::PeerProcess, tokio::net::UnixStream) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        (ah_ipc::PeerProcess::of_unix_stream(&server), client)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_attested_peer_gets_a_credential_of_a_known_kind_only() {
+        let (peer, _client) = own_process_peer().await;
+        let control_peer = ControlPeer::new(peer, Some(minter()));
+        let minted = mint_ui_credential(&request(UI_CREDENTIAL_LOGIN_CODE), &control_peer);
+        assert!(minted.ok);
+        assert_eq!(minted.request_id, 3);
+        assert_eq!(minted.secret, b"invented-credential-1".to_vec());
+
+        let unknown_kind = mint_ui_credential(&request(99), &control_peer);
+        assert!(!unknown_kind.ok);
+        assert!(unknown_kind.secret.is_empty());
+
+        let (peer, _client) = own_process_peer().await;
+        let without_minter = mint_ui_credential(
+            &request(UI_CREDENTIAL_GUI_TOKEN),
+            &ControlPeer::new(peer, None),
+        );
+        assert!(!without_minter.ok);
+        assert!(without_minter.secret.is_empty());
+    }
+
+    /// A connection whose peer the kernel did not describe is refused even
+    /// with a minter (off Windows, where named pipes cannot be attested yet).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unattested_peer_gets_nothing() {
+        let control_peer = ControlPeer::new(ah_ipc::PeerProcess::unknown(), Some(minter()));
+        let refused = mint_ui_credential(&request(UI_CREDENTIAL_GUI_TOKEN), &control_peer);
+        assert!(!refused.ok);
+        assert!(refused.secret.is_empty());
+        let reason = String::from_utf8_lossy(&refused.error);
+        assert!(reason.contains("could not be attested"), "{reason}");
+        assert!(
+            !mint_ui_credential(&request(UI_CREDENTIAL_GUI_TOKEN), &ControlPeer::anonymous()).ok
+        );
+    }
 }

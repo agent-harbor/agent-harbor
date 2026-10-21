@@ -90,6 +90,12 @@ const EMBED_SIDE_FILES = [
   // a reader has to notice. Data only, and scanned for the same reason the
   // vectors are: a generated file is still a file this package ships.
   'generated/manifest-fold-table.ts',
+  // M27 unit 2: the derived character-screen tables — the admitted-character
+  // domains, the script property and the whole-domain sweep totals. Data only,
+  // and scanned for the reason the completeness guard above exists: this file
+  // was added to `src/generated/` and the guard named it before a human did,
+  // which is the one shape a hand-transcribed list cannot cover.
+  'generated/manifest-screen-tables.ts',
   'manifest-agreement.ts',
   // M21: the BYOS executor's command channel. It is subject to the ban for a
   // sharper reason than the rest of this package: the executor holds a

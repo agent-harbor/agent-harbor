@@ -2663,7 +2663,7 @@ pub(crate) fn query_chat_service(
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<ProviderResult> {
     let start = std::time::Instant::now();
-    let result = query_chat_service_once(
+    let mut result = query_chat_service_once(
         question,
         service,
         profile_path,
@@ -2676,6 +2676,37 @@ pub(crate) fn query_chat_service(
         incognito,
         display_session,
     );
+
+    // A temporary-chat (incognito) page can report the login status as
+    // `unknown` while the very same profile answers in ordinary chat mode: the
+    // provider's temporary-chat UI renders neither a logged-in nor a logged-out
+    // marker for a session that was re-imported from the user's browser. That
+    // is not a lost session, so before treating it as one (and reaching for a
+    // reacquisition that may need a local daemon the caller does not have), ask
+    // once more in ordinary chat mode. The caller asked for isolation from the
+    // chat history; losing it is reported, not hidden.
+    if let Err(error) = &result {
+        if should_retry_without_incognito(incognito, error) {
+            warn!(
+                service = %service,
+                error = %error,
+                "temporary-chat mode reported the session as not authenticated; retrying                  once in ordinary chat mode (chat history is NOT isolated for this answer)"
+            );
+            result = query_chat_service_once(
+                question,
+                service,
+                profile_path,
+                timeout_secs,
+                stream,
+                deep_research,
+                thinking_level,
+                continuation,
+                browser_engine,
+                false,
+                display_session,
+            );
+        }
+    }
 
     match result {
         Ok(response) => Ok(ProviderResult {
@@ -2896,6 +2927,13 @@ fn query_chat_service_once(
 /// The JSON-RPC code decides when the host answered with one
 /// ([`RPC_AUTHENTICATION_FAILED`]); the message text is consulted only for
 /// errors that carry no code (older paths that format their own messages).
+/// Whether a failed incognito (temporary-chat) query deserves one more attempt
+/// in ordinary chat mode before its error is treated as a lost session: only an
+/// authentication error, and only when the failed attempt WAS incognito.
+pub(crate) fn should_retry_without_incognito(incognito: bool, error: &anyhow::Error) -> bool {
+    incognito && is_authentication_error(error)
+}
+
 pub(crate) fn is_authentication_error(error: &anyhow::Error) -> bool {
     if let Some(rpc) = automation_rpc_error(error) {
         return rpc.code == RPC_AUTHENTICATION_FAILED;
@@ -8112,5 +8150,25 @@ mod performance_tests {
             growing_time.as_secs_f64() < prealloc_time.as_secs_f64() * 5.0,
             "Growing allocation should be within 5x of pre-allocated performance"
         );
+    }
+}
+
+#[cfg(test)]
+mod incognito_fallback_tests {
+    use super::should_retry_without_incognito;
+
+    /// A temporary-chat page that reports the session as not authenticated is
+    /// retried once in ordinary chat mode; any other failure, and any failure of
+    /// an ordinary-mode query, is not.
+    #[test]
+    fn only_an_incognito_authentication_failure_is_retried_in_ordinary_mode() {
+        let auth = anyhow::anyhow!(
+            "RPC error (code -32003): Not authenticated with chatgpt. Please login first. \
+             (url=https://chatgpt.com/?temporary-chat=true, status=unknown)"
+        );
+        let other = anyhow::anyhow!("RPC error (code -32001): Element not found: textarea");
+        assert!(should_retry_without_incognito(true, &auth));
+        assert!(!should_retry_without_incognito(false, &auth));
+        assert!(!should_retry_without_incognito(true, &other));
     }
 }

@@ -114,6 +114,55 @@ mod tests {
         assert!(!seen.insert((LogLevel::Info, "message".to_string())));
         assert!(seen.insert((LogLevel::Warn, "message".to_string())));
     }
+
+    /// `safety-prompts` round-trips on every string surface and is reachable
+    /// **only** by name: `all` does not grant it, and neither does any other
+    /// category or the whole rest of the set together.
+    /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
+    #[test]
+    fn safety_prompts_is_named_explicitly_and_excluded_from_all() {
+        use super::{AutoAnswerCategory as C, safety_prompts_enabled};
+        use std::str::FromStr as _;
+
+        assert_eq!(C::from_str("safety-prompts"), Ok(C::SafetyPrompts));
+        assert_eq!(C::from_str("safety_prompts"), Ok(C::SafetyPrompts));
+        assert_eq!(C::SafetyPrompts.to_string(), "safety-prompts");
+        assert_eq!(
+            serde_json::to_value(C::SafetyPrompts).expect("serialize"),
+            serde_json::json!("safety-prompts")
+        );
+        assert_eq!(
+            serde_json::from_value::<C>(serde_json::json!("safety-prompts")).expect("deserialize"),
+            C::SafetyPrompts
+        );
+
+        // Every set that does NOT name it leaves it off — `all` included.
+        for set in [
+            vec![],
+            vec![C::All],
+            vec![C::None],
+            vec![
+                C::Questions,
+                C::Permissions,
+                C::Feedback,
+                C::ProductDecisions,
+            ],
+            vec![C::All, C::None],
+        ] {
+            assert!(
+                !safety_prompts_enabled(&set),
+                "{set:?} must not enable safety-prompt acceptance"
+            );
+        }
+        // Named, alone or in a set, it is on.
+        for set in [
+            vec![C::SafetyPrompts],
+            vec![C::All, C::SafetyPrompts],
+            vec![C::Questions, C::SafetyPrompts],
+        ] {
+            assert!(safety_prompts_enabled(&set), "{set:?}");
+        }
+    }
 }
 
 impl std::fmt::Display for LogLevel {
@@ -715,7 +764,9 @@ impl TaskExecutorEngine {
 /// (`specs/Agent-Question-Automation.md` §"Answering Policy: the
 /// `--auto-answer` Knob"). The resolved set of categories is compiled into the
 /// Manager's `ConsentBoundary` and fed into `DecisionFramework::decide`. The
-/// two shortcuts `All` / `None` expand to the full / empty gated set.
+/// two shortcuts `All` / `None` expand to the full / empty gated set — with
+/// one deliberate exception, [`SafetyPrompts`](Self::SafetyPrompts), which
+/// `All` does **not** include ([`safety_prompts_enabled`]).
 ///
 /// Surfaces (standard precedence chain): CLI `--auto-answer <comma-set>`, env
 /// `AH_AUTO_ANSWER`, TOML `[manager] auto-answer`, and REST
@@ -735,7 +786,29 @@ pub enum AutoAnswerCategory {
     /// The Manager decides an open product question itself rather than waiting.
     #[cfg_attr(feature = "clap", clap(name = "product-decisions"))]
     ProductDecisions,
-    /// Shorthand for the full set (every category above enabled).
+    /// A third-party agent's **own safety confirmation** for a destructive
+    /// command — today Claude Code's critical-path `rm`/`rmdir` prompt, the
+    /// one that survives `--dangerously-skip-permissions`
+    /// (`specs/Agent-Safety-Prompts.md`).
+    ///
+    /// **Not part of [`All`](Self::All): it must be named explicitly.** The
+    /// prompt exists because the command can wipe a disk, so answering it
+    /// removes a check; Agent Harbor may do that only when it has put its own
+    /// check in its place, which is why acceptance is additionally gated on
+    /// the session being veto-live and sandboxed. A user who writes
+    /// `--auto-answer all` is asking for the Manager's ordinary autonomy, not
+    /// for that, so this category is reachable only through
+    /// `--auto-answer safety-prompts` (alone or in a set).
+    ///
+    /// It is also **not** a `ConsentBoundary` flag: the decision is not the
+    /// Manager's to make from a prompt's text. Ask
+    /// [`safety_prompts_enabled`] instead.
+    #[cfg_attr(feature = "clap", clap(name = "safety-prompts"))]
+    SafetyPrompts,
+    /// Shorthand for the full set of Manager-answerable categories above.
+    ///
+    /// Deliberately **excludes**
+    /// [`SafetyPrompts`](Self::SafetyPrompts) — see that variant.
     All,
     /// Shorthand for the empty set (no category auto-answered).
     None,
@@ -748,6 +821,7 @@ impl std::fmt::Display for AutoAnswerCategory {
             AutoAnswerCategory::Permissions => "permissions",
             AutoAnswerCategory::Feedback => "feedback",
             AutoAnswerCategory::ProductDecisions => "product-decisions",
+            AutoAnswerCategory::SafetyPrompts => "safety-prompts",
             AutoAnswerCategory::All => "all",
             AutoAnswerCategory::None => "none",
         };
@@ -764,14 +838,32 @@ impl std::str::FromStr for AutoAnswerCategory {
             "permissions" => Ok(AutoAnswerCategory::Permissions),
             "feedback" => Ok(AutoAnswerCategory::Feedback),
             "product-decisions" => Ok(AutoAnswerCategory::ProductDecisions),
+            "safety-prompts" => Ok(AutoAnswerCategory::SafetyPrompts),
             "all" => Ok(AutoAnswerCategory::All),
             "none" => Ok(AutoAnswerCategory::None),
             _ => Err(format!(
-                "Unknown auto-answer category: {}. Expected 'questions', 'permissions', 'feedback', 'product-decisions', 'all', or 'none'",
+                "Unknown auto-answer category: {}. Expected 'questions', 'permissions', 'feedback', 'product-decisions', 'safety-prompts', 'all', or 'none'",
                 s
             )),
         }
     }
+}
+
+/// Whether a resolved `--auto-answer` set permits Agent Harbor to answer a
+/// third-party agent's own **safety prompt** for a destructive command.
+///
+/// True only when [`AutoAnswerCategory::SafetyPrompts`] is named explicitly.
+/// [`AutoAnswerCategory::All`] does **not** grant it, which is the whole point
+/// of the category: `--auto-answer all` is the ordinary long-horizon posture,
+/// and answering a prompt that exists because a command can wipe a disk is not
+/// part of it (`specs/Agent-Safety-Prompts.md` § "Auto-accepting safety
+/// prompts": "It is **not** part of `all`: it must be named explicitly").
+///
+/// Enabling the category is *necessary*, never sufficient: acceptance is also
+/// gated on the session being veto-live and sandboxed
+/// (`ah_recorder::safety_prompt_gate`).
+pub fn safety_prompts_enabled(categories: &[AutoAnswerCategory]) -> bool {
+    categories.contains(&AutoAnswerCategory::SafetyPrompts)
 }
 
 /// The mechanism used to intercept tool-command `execve`s from a **static**

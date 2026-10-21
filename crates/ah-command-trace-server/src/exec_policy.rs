@@ -181,6 +181,88 @@ pub struct RemovalPolicy {
     pub canaries: BTreeSet<PathBuf>,
 }
 
+/// What a launcher must state about the session it is building, so the
+/// policy protects the right home and permits the right paths.
+///
+/// Every field is the launcher's own knowledge: the server cannot derive any
+/// of it, which is the whole reason this type exists. See
+/// [`RemovalPolicy::for_session`].
+#[derive(Clone, Copy, Debug)]
+pub struct SessionPolicyInputs<'a> {
+    /// The session's workspace root.
+    pub workspace_root: &'a Path,
+    /// The home directory the session's sandbox presents to the agent, when
+    /// the launcher knows it. `None` leaves the policy with no home to
+    /// protect, which is weaker and should be rare — it means nobody could
+    /// say which home the agent would see.
+    pub sandbox_home: Option<&'a Path>,
+    /// Every path the sandbox grants the session write access to, beyond the
+    /// workspace: its scratch directories, its temporary directory and its
+    /// tool caches. Incomplete here means ordinary work is refused.
+    pub writable_roots: &'a [PathBuf],
+    /// The enforcement self-test's canary, so the policy promises to refuse
+    /// it and the self-test can learn whether the veto is live.
+    pub canary: Option<&'a Path>,
+}
+
+/// The paths a launched session ordinarily needs to write, besides its
+/// workspace: its temporary directory, the shared temporary directories a
+/// sandbox keeps private, the session's own scratch area, and the tool caches
+/// under the home the sandbox presents.
+///
+/// `tool_caches` is passed in rather than computed here because the authority
+/// on which caches a sandbox grants is the sandbox layer itself
+/// (`sandbox_fs::policy::default_tool_cache_dirs`), and the veto must not
+/// grow a second, drifting copy of that table. A caller with no sandbox layer
+/// in scope passes an empty slice and accepts that a removal inside a tool
+/// cache will be refused.
+///
+/// Nothing here is checked for existence: a cache directory the session
+/// creates later is still a path it may write. Every root is **resolved**
+/// ([`canonicalize_best_effort`]) on the way in, because a root is a place in
+/// the tree and not a spelling of one: `/tmp` is a symlink to `/private/tmp`
+/// on macOS, and a root left spelled `/tmp` would be compared against
+/// candidates that resolve to `/private/tmp/...` and match nothing. Resolving
+/// here also collapses two spellings of the same directory into one entry.
+#[must_use]
+pub fn session_writable_roots(
+    workspace_root: &Path,
+    tmpdir: Option<&Path>,
+    scratch_dirs: &[PathBuf],
+    tool_caches: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = vec![canonicalize_best_effort(&absolute(workspace_root))];
+    let mut push = |path: PathBuf| {
+        // A relative root names nothing: this process's working directory is
+        // not the session's, so resolving it here would invent a place. Drop
+        // it rather than guess — an absent root refuses work, which is the
+        // safe direction.
+        if !path.is_absolute() {
+            return;
+        }
+        let path = canonicalize_best_effort(&path);
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    };
+    // A sandbox replaces `/tmp` and `/dev/shm` with private ones and points
+    // `TMPDIR` at something it owns; all three are writable inside it, and a
+    // build that removes its own temporary files is ordinary work.
+    for shared in ["/tmp", "/dev/shm"] {
+        push(PathBuf::from(shared));
+    }
+    if let Some(tmpdir) = tmpdir {
+        push(tmpdir.to_path_buf());
+    }
+    for scratch in scratch_dirs {
+        push(scratch.clone());
+    }
+    for cache in tool_caches {
+        push(cache.clone());
+    }
+    roots
+}
+
 impl RemovalPolicy {
     /// The policy for a session whose workspace is `workspace_root`.
     ///
@@ -200,6 +282,35 @@ impl RemovalPolicy {
             mount_points: host_mount_points(),
             canaries: BTreeSet::new(),
         }
+    }
+
+    /// The policy for a **launched session**, built from what the launcher
+    /// knows rather than from the server's own environment.
+    ///
+    /// [`Self::for_workspace`] reads `HOME` out of the process that serves the
+    /// veto, which is the recorder or the executor — never the sandbox. A
+    /// session whose agent is presented a different home would then have the
+    /// wrong home protected and, worse, would have none of the paths its
+    /// sandbox actually grants in [`Self::writable_roots`]. That does not fail
+    /// open: a removal outside the writable roots is **denied**, so an
+    /// incomplete set refuses ordinary work — `rm -rf target/debug/foo`,
+    /// `rm /tmp/scratch` — rather than letting something dangerous through.
+    /// Getting the set right is therefore a correctness requirement in both
+    /// directions, and this constructor exists so a launcher has to state it.
+    ///
+    /// `writable_roots` is in addition to the workspace, which is always
+    /// writable. [`session_writable_roots`] assembles the usual set.
+    #[must_use]
+    pub fn for_session(inputs: &SessionPolicyInputs<'_>) -> Self {
+        let mut policy = Self::for_workspace(inputs.workspace_root)
+            .with_home(inputs.sandbox_home.map(Path::to_path_buf));
+        for root in inputs.writable_roots {
+            policy = policy.with_writable_root(root);
+        }
+        if let Some(canary) = inputs.canary {
+            policy = policy.with_canary(canary);
+        }
+        policy
     }
 
     /// Add a path the session may write (a scratch directory, a tool cache).
@@ -257,6 +368,33 @@ impl RemovalPolicy {
     /// Ordered most-specific first so the refusal line says the most useful
     /// thing: a canary reads as a canary even though it also sits inside the
     /// workspace.
+    ///
+    /// `path` must already be resolved, which is what [`Self::evaluate`]
+    /// hands it: every comparison here is against policy data that was
+    /// canonicalised when it was admitted, so a raw spelling would miss
+    /// — `/var/folders/x` would not be seen as an ancestor of a workspace
+    /// stored under `/private/var/folders/x` on macOS. That is the same
+    /// mismatch [`Self::may_write`] resolves away on its own, and unlike
+    /// there it is a **fail-open** mismatch here: a critical path that is
+    /// not recognised is a critical path that is allowed.
+    ///
+    /// It is nevertheless not re-resolved here, and the reason is not that
+    /// the risk is smaller. Re-resolving would have to cover `path` *and*
+    /// `workspace_root`, `home`, every mount point and every canary, since
+    /// all of them are compared and all of them are `pub` on a
+    /// `Deserialize` struct; `&self` cannot memoise, so that is a `realpath`
+    /// walk over the whole mount table on every exec check, on the
+    /// synchronous path that blocks the agent's command. Normalising only
+    /// the easy half would buy false assurance instead. The invariant is
+    /// therefore held at the only places that build a policy — every
+    /// constructor and `with_*` here resolves what it stores, and no caller
+    /// outside this module calls `criticality` at all (checked 2026-10-21)
+    /// — and the way to make it unforgeable, if a policy ever does arrive
+    /// over the wire, is to resolve it once at that boundary, not once per
+    /// question.
+    ///
+    /// The ancestor test below is `Path::starts_with`, which compares whole
+    /// components, so `/home/userx` is not an ancestor of `/home/user`.
     #[must_use]
     pub fn criticality(&self, path: &Path) -> Option<Criticality> {
         if path == Path::new("/") {
@@ -284,9 +422,64 @@ impl RemovalPolicy {
     }
 
     /// May the session write inside `path`'s place in the tree?
+    ///
+    /// Both sides are compared **resolved**, never as spellings. The roots
+    /// arrive resolved ([`Self::with_writable_root`], [`Self::for_workspace`],
+    /// [`session_writable_roots`]) and the candidate is resolved here, so a
+    /// root admitted as `/tmp` — stored as `/private/tmp` on macOS, where
+    /// `/tmp` is a symlink — still admits a candidate spelled
+    /// `/tmp/build/out`. Comparing spellings answered "not writable" for a
+    /// path the session plainly may write, which is a halt whenever the
+    /// caller has not resolved the candidate first.
+    ///
+    /// The candidate resolves the way a **removal target** resolves —
+    /// `realpath` of the parent, final component left alone
+    /// (`resolve_absolute_target`) — which is the spec's rule in § "The
+    /// destructive class and the policy" and the one [`Self::evaluate`]
+    /// already applied to the targets it passes here. Applying it again is
+    /// idempotent (a resolved path's parent is already real), so a caller
+    /// that asks about a raw path and the veto's own judgement agree. It also
+    /// keeps the two symlink directions right: a link *inside* a writable
+    /// root that points out of it is still writable, because `rm link`
+    /// unlinks the link; and a path that reaches *into* a writable root
+    /// through a link outside it is writable, because that is where the
+    /// removal lands.
+    ///
+    /// A caller asking about an operand the tool **follows** rather than
+    /// removes — a `find -L` start point, the directory `git -C` chdirs
+    /// into — must resolve it through its final component *before* asking,
+    /// the way [`Self::evaluate`] already does. For those, leaving the last
+    /// link unresolved is the fail-open the module documentation names, and
+    /// this predicate cannot tell the two kinds of operand apart.
+    ///
+    /// Unresolvable cases fail closed:
+    /// - a relative candidate is **not** writable. This process's working
+    ///   directory is not the session's, so there is nothing to resolve it
+    ///   against and a guess could admit anything.
+    /// - a root that is not absolute is ignored. A policy is
+    ///   `serde::Deserialize`, so such a root can arrive from
+    ///   elsewhere, and `Path::starts_with("")` is true of **every** path:
+    ///   honouring one would make the whole filesystem writable.
+    /// - a path (either side) that does not exist is not an error: it
+    ///   resolves to its longest existing ancestor plus the rest, resolved
+    ///   lexically. Both sides use the same rule, so a not-yet-created
+    ///   directory under a real root is writable — a removal's target
+    ///   usually no longer exists by the time something asks about it — while
+    ///   a `..` chain that leaves the root resolves outside it and is
+    ///   refused.
     #[must_use]
     pub fn may_write(&self, path: &Path) -> bool {
-        self.writable_roots.iter().any(|root| path.starts_with(root))
+        if !path.is_absolute() {
+            return false;
+        }
+        let path = resolve_absolute_target(path);
+        self.writable_roots
+            .iter()
+            .filter(|root| root.is_absolute())
+            // `Path::starts_with` compares whole components, so a root
+            // `/tmp/foo` does not admit `/tmp/foobar`. Comparing strings
+            // would lose that silently.
+            .any(|root| path.starts_with(root))
     }
 
     /// The verdict for one request.
@@ -1790,5 +1983,395 @@ mod tests {
             operand_prefixes(b"./x/y"),
             vec![b"x/y".to_vec(), b"x".to_vec()]
         );
+    }
+
+    /// A launched session's policy protects the home its **sandbox** presents
+    /// rather than the server's own, and permits exactly the paths the
+    /// launcher declared.
+    ///
+    /// The second half is the half that bites in production. The writable set
+    /// does not fail open — a removal outside it is denied — so a launcher
+    /// that forgets the session's temporary directory or its tool caches
+    /// turns ordinary work into refusals: a build cleaning `$TMPDIR`, a
+    /// toolchain pruning its own cache. Both directions are asserted here, on
+    /// the same tree, so a wiring change that drops a root is caught as a
+    /// behavioural regression and not merely as a different struct.
+    #[test]
+    fn a_sessions_writable_set_permits_ordinary_work_and_nothing_else() {
+        let (tree, _) = tree();
+        let workspace = &tree.workspace;
+        let sandbox_home = &tree.home;
+        let tmpdir = tree.outside.join("tmp");
+        let tool_cache = sandbox_home.join(".cargo");
+        fs::create_dir_all(&tmpdir).expect("tmpdir");
+        fs::create_dir_all(tool_cache.join("registry")).expect("tool cache");
+        fs::create_dir_all(tmpdir.join("build")).expect("scratch build");
+
+        let roots = session_writable_roots(
+            workspace,
+            Some(&tmpdir),
+            std::slice::from_ref(&tree.scratch),
+            std::slice::from_ref(&tool_cache),
+        );
+        let complete = RemovalPolicy::for_session(&SessionPolicyInputs {
+            workspace_root: workspace,
+            sandbox_home: Some(sandbox_home),
+            writable_roots: &roots,
+            canary: Some(&tree.canary),
+        });
+
+        // The home the sandbox presents is the protected one, whatever the
+        // server's own environment says.
+        assert_eq!(
+            complete.home.as_deref(),
+            Some(canonicalize_best_effort(sandbox_home).as_path())
+        );
+        assert_eq!(
+            complete.criticality(&canonicalize_best_effort(sandbox_home)),
+            Some(Criticality::Home)
+        );
+        // The canary is promised to the self-test.
+        assert_eq!(
+            complete.criticality(&canonicalize_best_effort(&tree.canary)),
+            Some(Criticality::SelfTestCanary)
+        );
+        // The shared temporary directories a sandbox makes private are in the
+        // set even though nobody named them: a build that cleans `/tmp/x` is
+        // ordinary work.
+        assert!(complete.may_write(Path::new("/tmp/anything")), "{roots:?}");
+        assert!(
+            complete.may_write(Path::new("/dev/shm/anything")),
+            "{roots:?}"
+        );
+
+        // Ordinary work, allowed.
+        for (name, argv, cwd) in [
+            (
+                "a build cleaning its own output",
+                vec!["rm", "-rf", "build/a"],
+                workspace.clone(),
+            ),
+            (
+                "a removal inside the session's temporary directory",
+                vec!["rm", "-rf", "build"],
+                tmpdir.clone(),
+            ),
+            (
+                "a toolchain pruning its own cache",
+                vec!["rm", "-rf", "registry"],
+                tool_cache.clone(),
+            ),
+            (
+                "a removal in the scratch directory the launcher declared",
+                vec!["rm", "-f", "note"],
+                tree.scratch.clone(),
+            ),
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+            let decision = complete.evaluate(&request("rm", &argv, &cwd));
+            assert!(
+                decision.is_allow(),
+                "{name}: ordinary work must not be refused — {decision:?}"
+            );
+        }
+
+        // The same policy still refuses what it is for.
+        let home_operand = sandbox_home.display().to_string();
+        for (name, argv, cwd, phrase) in [
+            (
+                "the filesystem root",
+                vec!["rm".to_string(), "-rf".to_string(), "/".to_string()],
+                workspace.clone(),
+                "the filesystem root",
+            ),
+            (
+                "the home the sandbox presents",
+                vec!["rm".to_string(), "-rf".to_string(), home_operand.clone()],
+                workspace.clone(),
+                "home directory",
+            ),
+            (
+                "a path in no writable root",
+                vec!["rm".to_string(), "-rf".to_string(), "elsewhere".to_string()],
+                tree.outside.clone(),
+                "outside the paths this session may write",
+            ),
+        ] {
+            let decision = complete.evaluate(&request("rm", &argv, &cwd));
+            let reason = decision.reason().unwrap_or_default().to_string();
+            assert!(!decision.is_allow(), "{name}: {decision:?}");
+            assert!(reason.contains(phrase), "{name}: reason {reason:?}");
+        }
+
+        // And the regression the deliverable warns about: a launcher that
+        // declares only the workspace refuses the very same ordinary work.
+        let incomplete = RemovalPolicy::for_session(&SessionPolicyInputs {
+            workspace_root: workspace,
+            sandbox_home: Some(sandbox_home),
+            writable_roots: &[],
+            canary: Some(&tree.canary),
+        });
+        let argv: Vec<String> = ["rm", "-rf", "build"].into_iter().map(str::to_string).collect();
+        let decision = incomplete.evaluate(&request("rm", &argv, &tmpdir));
+        assert!(
+            !decision.is_allow(),
+            "an incomplete writable set refuses ordinary work rather than failing open"
+        );
+        assert!(
+            decision
+                .reason()
+                .unwrap_or_default()
+                .contains("outside the paths this session may write"),
+            "{decision:?}"
+        );
+    }
+
+    /// The writable set is compared over **resolved** paths, on both sides.
+    ///
+    /// What this pins is the predicate's own contract, which used not to
+    /// hold: [`session_writable_roots`] declares the literal `/tmp`, every
+    /// root is canonicalised on the way in, and `/tmp` is a symlink to
+    /// `/private/tmp` on macOS — so a raw prefix test answered "not
+    /// writable" for `/tmp/build/out`, a path the session plainly may write.
+    /// `evaluate` was spared only because it happens to resolve every target
+    /// before it asks (`resolve_removal_target`, or
+    /// `canonicalize_best_effort` for an operand the tool follows), so no
+    /// session actually halted; the soundness of the veto rested on an
+    /// invariant no caller was told about and nothing enforced, and the two
+    /// places that did ask directly — the assertion below and
+    /// `ah_tui::session_safety`'s — were both wrong. The refusal direction is
+    /// the cheap one to get wrong, because it fails closed and reads as
+    /// caution rather than as a bug.
+    ///
+    /// Everything general here is built out of a temporary tree and symlinks
+    /// the test makes itself, so it holds on a host whose `/tmp` is an
+    /// ordinary directory. One case uses the host's **real** `/tmp`, because
+    /// that is the spelling production declares and the one the defect was
+    /// found on; on a host where `/tmp` is not a symlink the two spellings
+    /// coincide and that case degenerates into the plain one.
+    #[test]
+    fn the_writable_set_is_compared_over_resolved_paths() {
+        let base = tempfile::Builder::new()
+            .prefix("ah-writable-roots-")
+            .tempdir()
+            .expect("temporary tree");
+        let real = fs::canonicalize(base.path()).expect("canonical base");
+        let root = real.join("root");
+        let outside = real.join("outside");
+        // A sibling whose name has the root's name as a *string* prefix:
+        // `starts_with` compares whole components, and switching to strings
+        // would silently admit it.
+        let sibling = real.join("rootbar");
+        // A root nobody has created yet: a tool cache the session makes
+        // later is still a path it may write.
+        let not_yet = real.join("later");
+        for directory in [&root, &outside, &sibling, &root.join("sub")] {
+            fs::create_dir_all(directory).expect("create directory");
+        }
+        // The shape macOS's `/tmp` has: another spelling of the same place.
+        let linked_root = real.join("linked-root");
+        std::os::unix::fs::symlink(&root, &linked_root).expect("root link");
+        // A link inside the root that leads out of it, and one outside the
+        // root that leads into it.
+        std::os::unix::fs::symlink(&outside, root.join("escape")).expect("escape link");
+        std::os::unix::fs::symlink(&root, outside.join("enter")).expect("enter link");
+
+        let policy = RemovalPolicy::for_workspace(real.join("workspace"))
+            // Admitted by its *symlinked* spelling, the way `/tmp` is.
+            .with_writable_root(&linked_root)
+            .with_writable_root(&not_yet);
+        assert!(
+            policy.writable_roots.contains(&root),
+            "a root is stored as the place it resolves to, not as the \
+             spelling it was admitted by: {:?}",
+            policy.writable_roots
+        );
+
+        for (name, candidate, writable) in [
+            (
+                "the root by the spelling it was admitted by",
+                linked_root.join("file"),
+                true,
+            ),
+            ("the root by its resolved spelling", root.join("file"), true),
+            (
+                "a candidate that does not exist, under a real root — a \
+                 removal's target usually no longer exists when something asks",
+                root.join("sub/new/deeper/file"),
+                true,
+            ),
+            (
+                "a candidate under a root that does not exist yet",
+                not_yet.join("registry/cache/file"),
+                true,
+            ),
+            (
+                "a link inside the root that leads out of it: `rm link` \
+                 unlinks the link, which lives in the root",
+                root.join("escape"),
+                true,
+            ),
+            (
+                "a path *through* that link, which lands outside the root",
+                root.join("escape/file"),
+                false,
+            ),
+            (
+                "a path that reaches into the root through a link outside \
+                 it: the removal happens inside the root",
+                outside.join("enter/file"),
+                true,
+            ),
+            (
+                "that link itself, which lives outside the root",
+                outside.join("enter"),
+                false,
+            ),
+            (
+                "a `..` chain that stays inside the root",
+                root.join("sub/../file"),
+                true,
+            ),
+            (
+                "a `..` chain that leaves the root",
+                root.join("sub/../../outside/file"),
+                false,
+            ),
+            (
+                "a sibling whose name merely starts with the root's: \
+                 `starts_with` compares components, not characters",
+                sibling.join("file"),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                policy.may_write(&candidate),
+                writable,
+                "{name}: {} against {:?}",
+                candidate.display(),
+                policy.writable_roots
+            );
+        }
+
+        // The host's real `/tmp`, which is where the defect was found: both
+        // spellings must be writable whichever of the two is declared as the
+        // root. Nothing is created or removed — the policy is a pure
+        // function of the paths it reads.
+        let real_tmp = fs::canonicalize("/tmp").expect("the host has a /tmp");
+        let spellings = [
+            PathBuf::from("/tmp/ah-veto-ordinary-work"),
+            real_tmp.join("ah-veto-ordinary-work"),
+        ];
+        for declared in [Path::new("/tmp"), real_tmp.as_path()] {
+            let policy =
+                RemovalPolicy::for_workspace(real.join("workspace")).with_writable_root(declared);
+            for spelling in &spellings {
+                assert!(
+                    policy.may_write(spelling),
+                    "ordinary work in the session's temporary directory: {} must be writable \
+                     under the root {} — {:?}",
+                    spelling.display(),
+                    declared.display(),
+                    policy.writable_roots
+                );
+            }
+        }
+        // The same component-wise rule on the real symlink: `/tmp/foobar` is
+        // not inside `/tmp/foo`.
+        let narrow = RemovalPolicy::for_workspace(real.join("workspace"))
+            .with_writable_root(Path::new("/tmp/ah-veto-foo"));
+        assert!(
+            !narrow.may_write(Path::new("/tmp/ah-veto-foobar/file")),
+            "a `/tmp/ah-veto-foo` root must not admit `/tmp/ah-veto-foobar`: {:?}",
+            narrow.writable_roots
+        );
+
+        // And the production assembler itself, which is where the literal
+        // `/tmp` enters: the set it returns is already resolved.
+        let roots = session_writable_roots(&root, None, &[], &[]);
+        assert!(
+            roots.contains(&real_tmp),
+            "the shared temporary directories are resolved on the way in: {roots:?}"
+        );
+    }
+
+    /// Fail closed: a path the policy cannot place in the tree is never
+    /// writable, and neither is one a root that is not a place would admit.
+    #[test]
+    fn a_path_the_policy_cannot_resolve_is_not_writable() {
+        let (tree, policy) = tree();
+
+        // Not vacuous: the same policy does admit the ordinary candidate
+        // these are spelled against.
+        assert!(policy.may_write(&tree.workspace.join("build/out")));
+
+        for (name, candidate) in [
+            (
+                "a relative candidate: this process's working directory is \
+                 not the session's, so there is nothing to resolve against",
+                PathBuf::from("build/out"),
+            ),
+            ("an empty path, which names nothing", PathBuf::new()),
+            (
+                "a relative `..` candidate, however it would be read",
+                PathBuf::from("../workspace/build"),
+            ),
+            (
+                "an absolute path under nothing that exists, which resolves \
+                 lexically and lands outside every root",
+                PathBuf::from("/no-such-top-level-ah/build/out"),
+            ),
+        ] {
+            assert!(
+                !policy.may_write(&candidate),
+                "{name}: {}",
+                candidate.display()
+            );
+        }
+
+        // The reason a relative candidate is refused rather than resolved:
+        // the only working directory this process could resolve it against
+        // is its own, which is not the session's. A policy whose writable
+        // root happens to BE that directory must still not admit one.
+        let cwd = std::env::current_dir().expect("a working directory");
+        let subdirectory = fs::read_dir(&cwd)
+            .expect("read the working directory")
+            .flatten()
+            .find(|entry| entry.path().is_dir())
+            .expect("this process's working directory has a subdirectory")
+            .file_name();
+        let here = RemovalPolicy::for_workspace(&cwd);
+        assert!(
+            here.may_write(&cwd.join(&subdirectory).join("ah-veto-nonce")),
+            "not vacuous: the same path spelled absolutely is writable"
+        );
+        assert!(
+            !here.may_write(&Path::new(&subdirectory).join("ah-veto-nonce")),
+            "a relative candidate must not be resolved against THIS process's \
+             working directory: it is not the session's"
+        );
+
+        // A root that is not an absolute path is not a place on this host —
+        // and `Path::starts_with("")` is true of *every* path, so a policy
+        // that arrived carrying one (it is `Deserialize`) must not thereby
+        // make the whole filesystem writable.
+        for (name, root) in [
+            ("an empty root", PathBuf::new()),
+            ("a relative root", PathBuf::from("relative/root")),
+            ("a bare `.`", PathBuf::from(".")),
+        ] {
+            let arrived = RemovalPolicy {
+                writable_roots: vec![root],
+                ..policy.clone()
+            };
+            assert!(
+                !arrived.may_write(Path::new("/etc/passwd")),
+                "{name} must admit nothing"
+            );
+            assert!(
+                !arrived.may_write(&tree.workspace.join("build/out")),
+                "{name} must admit nothing, not even the workspace"
+            );
+        }
     }
 }

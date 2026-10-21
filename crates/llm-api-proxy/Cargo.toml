@@ -152,6 +152,11 @@ tokio-test = "0.4"
 # third-party grant from a single-uid process tree rather than silently doing it.
 # Unix-only because the mechanism is (`getuid`/`prctl`/`ptrace`); the non-unix branch of
 # the launcher refuses UNCONDITIONALLY rather than compiling the gate away.
+# The agent the raw MITM launches runs as this process's stand-in: signals
+# addressed to the wrapper reach it, and it dies with the wrapper.
+[target.'cfg(target_os = "linux")'.dependencies]
+ah-proc-contain = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 ah-credential-broker = { workspace = true }
 # TPWI M20: `chown` in the brokered-session fixture's orchestrator, which must

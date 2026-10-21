@@ -91,7 +91,12 @@ fn insulate(command: &mut Command) {
         .env_remove("AH_BRANCH_EPHEMERAL_OWNER")
         .env_remove("AH_BRANCH_PRE_CREATE")
         .env_remove("AH_BRANCH_POST_CREATE")
-        .env_remove("AH_BRANCH_TRUST_REPO_HOOKS");
+        .env_remove("AH_BRANCH_TRUST_REPO_HOOKS")
+        // The suite runner turns on the hook library's debug log
+        // (`scripts/run-test-suite.sh`). Request capture is on by default, so
+        // the launched agent carries the capture shim, and that log would land
+        // in the fake agent's `$(… 2>&1)` observations.
+        .env_remove("STACKABLE_HOOKS_LOG");
 }
 
 fn run_ah(args: &[&str]) -> Output {

@@ -777,7 +777,7 @@ impl CodexSessionWatcher {
                                 }
                             }
                             Err(e) => {
-                                parse_failures.record("CodexSessionWatcher", None, &e);
+                                parse_failures.record("CodexSessionWatcher", e.offset(), &e);
                             }
                         }
                     }

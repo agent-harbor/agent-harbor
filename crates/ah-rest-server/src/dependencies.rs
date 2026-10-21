@@ -4294,6 +4294,13 @@ impl DefaultServerDependencies {
         } else {
             Arc::clone(&channel_store)
         };
+        // The deployment's SDK signing key when one is configured (a hosted
+        // deployment cannot boot without it), so every replica verifies the
+        // tokens every other replica mints, across restarts too. Created before
+        // the executor, which mints session capability tokens with it (SDS5).
+        let sdk_tokens = Arc::new(crate::sdk_auth::SdkTokenIssuer::for_deployment(
+            config.platform.sdk_token_key.as_ref(),
+        ));
         // One set of side-effect counters for the instance: the request
         // handlers (task creation, subscriptions) and the executor (clones,
         // process starts, credential release) both count into it.
@@ -4327,6 +4334,11 @@ impl DefaultServerDependencies {
             // `background_db` is the worker login, which holds no grant on
             // `execution_contracts`, `workspaces` or `team_members`.
             .with_admission_database(Arc::clone(&db))
+            // SDS5: every locally launched session gets its capability token.
+            .with_session_capabilities(crate::data_auth::SessionCapabilities::new(
+                Arc::clone(&sdk_tokens),
+                config.session_listener_addr,
+            ))
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
             #[cfg(feature = "test-support")]
@@ -4492,12 +4504,6 @@ impl DefaultServerDependencies {
             crate::grantee_resolver::DefaultGranteeResolver::new(db.clone()),
         );
 
-        // The deployment's SDK signing key when one is configured (a hosted
-        // deployment cannot boot without it), so every replica verifies the
-        // tokens every other replica mints, across restarts too.
-        let sdk_tokens = Arc::new(crate::sdk_auth::SdkTokenIssuer::for_deployment(
-            config.platform.sdk_token_key.as_ref(),
-        ));
         let chat_history_keys =
             crate::state::production_chat_history_keys(config.chat_history_key_storage);
         let state = AppState {
@@ -4540,6 +4546,7 @@ impl DefaultServerDependencies {
             pdf_renderer: None,
             onboarding: None,
             sdk_tokens,
+            ui_auth: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects,

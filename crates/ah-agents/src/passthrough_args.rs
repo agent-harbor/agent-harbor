@@ -163,6 +163,156 @@ pub fn selects_model(agent: AgentSoftware, args: &[String]) -> bool {
             .any(|value| value.split_once('=').is_some_and(|(key, _)| key.trim() == "model"))
 }
 
+pub const DANGEROUSLY_SKIP_PERMISSIONS: OptionSpelling = OptionSpelling {
+    long: "dangerously-skip-permissions",
+    short: None,
+};
+
+pub const PERMISSION_MODE: OptionSpelling = OptionSpelling {
+    long: "permission-mode",
+    short: None,
+};
+
+pub const DANGEROUSLY_BYPASS_APPROVALS_AND_SANDBOX: OptionSpelling = OptionSpelling {
+    long: "dangerously-bypass-approvals-and-sandbox",
+    short: None,
+};
+
+pub const YOLO_LONG_ONLY: OptionSpelling = OptionSpelling {
+    long: "yolo",
+    short: None,
+};
+
+pub const FULL_AUTO: OptionSpelling = OptionSpelling {
+    long: "full-auto",
+    short: None,
+};
+
+pub const SANDBOX_WITH_SHORT_S: OptionSpelling = OptionSpelling {
+    long: "sandbox",
+    short: Some('s'),
+};
+
+pub const SANDBOX_LONG_ONLY: OptionSpelling = OptionSpelling {
+    long: "sandbox",
+    short: None,
+};
+
+pub const NO_SANDBOX_FLAG: OptionSpelling = OptionSpelling {
+    long: "no-sandbox",
+    short: None,
+};
+
+pub const APPROVAL_MODE: OptionSpelling = OptionSpelling {
+    long: "approval-mode",
+    short: None,
+};
+
+pub const ALLOW_ALL_TOOLS: OptionSpelling = OptionSpelling {
+    long: "allow-all-tools",
+    short: None,
+};
+
+pub const ALLOW_ALL_PATHS: OptionSpelling = OptionSpelling {
+    long: "allow-all-paths",
+    short: None,
+};
+
+pub const ALLOW_ALL: OptionSpelling = OptionSpelling {
+    long: "allow-all",
+    short: None,
+};
+
+pub const DANGEROUSLY_ALLOW_ALL: OptionSpelling = OptionSpelling {
+    long: "dangerously-allow-all",
+    short: None,
+};
+
+pub const ALWAYS_APPROVE: OptionSpelling = OptionSpelling {
+    long: "always-approve",
+    short: None,
+};
+
+pub const FORCE_LONG_ONLY: OptionSpelling = OptionSpelling {
+    long: "force",
+    short: None,
+};
+
+/// Whether the operator's arguments explicitly disable the underlying agent's
+/// native sandbox or permission-prompt boundary (for example,
+/// `ah claude -- --dangerously-skip-permissions` or
+/// `ah codex -- --dangerously-bypass-approvals-and-sandbox`).
+///
+/// When the user explicitly disables the native sandbox on the `ah <agent>`
+/// command line, Agent Harbor disables its own sandbox (`--no-sandbox`) for
+/// that launch as well while still forwarding the bypass flag to the
+/// third-party agent.
+pub fn disables_native_sandbox(agent: AgentSoftware, args: &[String]) -> bool {
+    let region = option_region(args);
+    if region.is_empty() {
+        return false;
+    }
+
+    // Universal unambiguous bypass flags recognised across all launchers.
+    for universal in [
+        &DANGEROUSLY_SKIP_PERMISSIONS,
+        &DANGEROUSLY_BYPASS_APPROVALS_AND_SANDBOX,
+        &DANGEROUSLY_ALLOW_ALL,
+        &ALLOW_ALL_TOOLS,
+        &ALLOW_ALL_PATHS,
+        &ALLOW_ALL,
+        &ALWAYS_APPROVE,
+        &YOLO_LONG_ONLY,
+        &NO_SANDBOX_FLAG,
+    ] {
+        if contains_option(args, universal) {
+            return true;
+        }
+    }
+
+    match agent {
+        AgentSoftware::Claude | AgentSoftware::AntiGravity => {
+            option_values(args, &PERMISSION_MODE)
+                .into_iter()
+                .any(|mode| mode.trim() == "bypassPermissions")
+                || option_values(args, &SANDBOX_LONG_ONLY).into_iter().any(|val| {
+                    matches!(
+                        val.trim().to_ascii_lowercase().as_str(),
+                        "false" | "0" | "off" | "none" | "disabled"
+                    )
+                })
+        }
+        AgentSoftware::Codex | AgentSoftware::CloudCodex => {
+            contains_option(args, &FULL_AUTO)
+                || option_values(args, &SANDBOX_WITH_SHORT_S)
+                    .into_iter()
+                    .any(|mode| mode.trim() == "danger-full-access")
+                || option_values(args, &CODEX_CONFIG_OVERRIDE).into_iter().any(|kv| {
+                    kv.split_once('=').is_some_and(|(k, v)| {
+                        k.trim() == "sandbox_mode"
+                            && v.trim().trim_matches('"').trim_matches('\'') == "danger-full-access"
+                    })
+                })
+        }
+        AgentSoftware::Gemini | AgentSoftware::Qwen => {
+            region.iter().any(|arg| arg == "-y")
+                || option_values(args, &APPROVAL_MODE)
+                    .into_iter()
+                    .any(|mode| mode.trim().eq_ignore_ascii_case("yolo"))
+                || option_values(args, &SANDBOX_LONG_ONLY).into_iter().any(|val| {
+                    matches!(
+                        val.trim().to_ascii_lowercase().as_str(),
+                        "false" | "0" | "off" | "none" | "disabled"
+                    )
+                })
+        }
+        AgentSoftware::CursorCli | AgentSoftware::Cursor => {
+            contains_option(args, &FORCE_LONG_ONLY) || region.iter().any(|arg| arg == "-f")
+        }
+        _ => false,
+    }
+}
+
 /// Append the operator's passthrough arguments to `cmd`, verbatim and in
 /// order.
 ///
@@ -305,5 +455,74 @@ mod tests {
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert_eq!(argv[0], "--own-flag");
         assert_eq!(&argv[1..], list.as_slice());
+    }
+
+    #[test]
+    fn native_sandbox_bypass_is_recognised_per_agent() {
+        assert!(disables_native_sandbox(
+            AgentSoftware::Claude,
+            &args(&["--dangerously-skip-permissions"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Claude,
+            &args(&["--permission-mode", "bypassPermissions"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Claude,
+            &args(&["--permission-mode=bypassPermissions"])
+        ));
+        assert!(!disables_native_sandbox(
+            AgentSoftware::Claude,
+            &args(&["--permission-mode", "plan"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Codex,
+            &args(&["--dangerously-bypass-approvals-and-sandbox"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Codex,
+            &args(&["--sandbox", "danger-full-access"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Codex,
+            &args(&["-s", "danger-full-access"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Codex,
+            &args(&["-c", "sandbox_mode=danger-full-access"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Gemini,
+            &args(&["--yolo"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Gemini,
+            &args(&["-y"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Gemini,
+            &args(&["--approval-mode", "yolo"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Amp,
+            &args(&["--dangerously-allow-all"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Copilot,
+            &args(&["--allow-all-tools"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Grok,
+            &args(&["--always-approve"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::CursorCli,
+            &args(&["--force"])
+        ));
+        // Nothing after an inner `--` is treated as an option.
+        assert!(!disables_native_sandbox(
+            AgentSoftware::Claude,
+            &args(&["--", "--dangerously-skip-permissions"])
+        ));
     }
 }

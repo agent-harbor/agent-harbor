@@ -3818,25 +3818,27 @@ mod tests {
     }
 
     #[test]
-    fn cli_default_working_copy_is_auto() {
-        // Per FS-Snapshots-Overview.md §"Configuration" the `--working-copy`
-        // flag defaults to `auto`. We assert on the clap-level
-        // `default_value` attribute (the literal string the binary ships
-        // with) so this stays accurate even though the `auto` alias decodes
-        // to the legacy `Isolated` variant for backward compatibility.
+    fn cli_default_working_copy_is_in_place() {
+        // Direct agent launchers (`CommonAgentFlags`) default `--working-copy`
+        // to `in-place` for minimal impact when prepending `ah` to an existing
+        // agent command.
         assert_eq!(
             cli_default_value_for("working-copy"),
-            "auto",
-            "--working-copy must default to 'auto' per spec"
+            "in-place",
+            "--working-copy on CommonAgentFlags must default to 'in-place'"
         );
-        // And the default must round-trip through clap parsing — the alias
-        // must be accepted as a CLI value.
         let parsed = CommonAgentFlagsHarness::try_parse_from(["test-bin"])
-            .expect("default argv should parse with --working-copy default of 'auto'");
-        // The `auto` alias decodes to `Isolated` (the historical variant
-        // implementing the same "CoW-or-worktree, never in-place" semantics).
+            .expect("default argv should parse with --working-copy default of 'in-place'");
         assert_eq!(
             parsed.common.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::InPlace
+        );
+        // The `auto` alias is still accepted and decodes to `Isolated`.
+        let parsed_auto =
+            CommonAgentFlagsHarness::try_parse_from(["test-bin", "--working-copy", "auto"])
+                .expect("--working-copy auto should parse");
+        assert_eq!(
+            parsed_auto.common.working_copy,
             ah_fs_snapshots::WorkingCopyMode::Isolated
         );
     }

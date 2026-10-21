@@ -50,6 +50,7 @@
 
 pub mod decision;
 pub mod delivery;
+pub mod openai_chat;
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -500,6 +500,11 @@ impl DoActionArgs {
     }
 
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_action(&ga, &self).await;
+        }
         #[cfg(target_os = "macos")]
         {
             super::provider::perform_action(
@@ -715,6 +720,11 @@ impl FocusArgs {
     }
 
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_focus(&ga, &self).await;
+        }
         #[cfg(target_os = "macos")]
         {
             super::provider::focus_element(
@@ -834,6 +844,11 @@ impl TypeArgs {
     }
 
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_type(&ga, &self).await;
+        }
         #[cfg(target_os = "macos")]
         {
             super::provider::type_text(&self.text).await?;
@@ -946,6 +961,11 @@ impl KeyArgs {
     }
 
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_key(&ga, &self).await;
+        }
         #[cfg(target_os = "macos")]
         {
             super::provider::press_key(&self.key).await?;

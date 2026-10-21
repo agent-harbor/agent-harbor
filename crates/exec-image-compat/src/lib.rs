@@ -48,11 +48,26 @@
 //!   (`node_sea.cc`, "Assertion failed: (magic) == (kMagic)") when a library
 //!   is inserted ahead of it: [`Incompatibility::NodeSingleExecutable`].
 //!
+//! # The other question: would the insertion take effect at all?
+//!
 //! dyld ignores `DYLD_*` variables altogether in a **restricted** process —
-//! a set-user-ID or set-group-ID image, and, while System Integrity
-//! Protection is enabled, every Apple platform binary (the shells included).
-//! Injection into such an image is harmless but has no effect: the process
-//! runs untraced. That is the only difference SIP makes here.
+//! a set-user-ID or set-group-ID image, an image with a `__RESTRICT` segment,
+//! and, while System Integrity Protection is enabled, every Apple platform
+//! binary (`/bin/zsh`, `/bin/bash` and `/bin/sh` included). Injection into
+//! such an image is harmless but has no effect: the process runs untraced.
+//!
+//! For a caller that only has to avoid *killing* the process — the recorder,
+//! the propagation hooks — that is the end of it, and
+//! [`injection_verdict`] is the whole question. For a caller whose feature
+//! lives in the inserted library it is not: the exec-time veto of
+//! `specs/Agent-Safety-Prompts.md` is not merely untraced in a restricted
+//! process, it is **absent**, and nothing about the process says so.
+//! [`insertion_verdict`] answers that second question
+//! ([`runs_with_injected_libraries`] answers both at once), and it answers it
+//! from the image's own flags rather than from this host's SIP state, which
+//! [`sip_protects_restricted_files`] reports separately: a capability that
+//! holds only while SIP happens to be off is one reboot, one OS update or one
+//! machine away from being silently gone.
 //!
 //! An image that cannot be read, is not a regular file, or is not a Mach-O
 //! (and is not a script whose interpreter is one) is **not judged**
@@ -152,6 +167,174 @@ pub fn injection_verdict(path: &CStr) -> Verdict {
     {
         let _ = path;
         Verdict::NotJudged
+    }
+}
+
+/// Why dyld would ignore `DYLD_INSERT_LIBRARIES` for an image — so that
+/// injecting into it is harmless, and has no effect.
+///
+/// This is the *other* question from [`Incompatibility`], and the two must
+/// not be confused: an [`Incompatibility`] is an image injection would
+/// **kill**, an [`InsertionIgnored`] is an image injection would **not reach**.
+/// A caller that only has to avoid killing the process (the recorder, the
+/// propagation hooks) asks [`injection_verdict`]; a caller whose feature
+/// *depends* on the library arriving — the exec-time veto of
+/// `specs/Agent-Safety-Prompts.md`, which is dead code in a process the shim
+/// never loaded into — must also ask [`insertion_verdict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertionIgnored {
+    /// A set-user-ID or set-group-ID image. dyld ignores `DYLD_*` for it
+    /// whatever System Integrity Protection is set to, because the process
+    /// gains credentials its parent did not have.
+    SetIdImage,
+    /// An image carrying the `SF_RESTRICTED` ("rootless") flag: every Apple
+    /// platform binary, `/bin/zsh`, `/bin/bash` and `/bin/sh` among them.
+    ///
+    /// **While System Integrity Protection is enabled** — the default, and
+    /// the only state a shipped product may assume — dyld drops `DYLD_*` for
+    /// such an image. With SIP disabled AMFI grants them and the insertion
+    /// *does* take effect, so this verdict reports the flag on the file, not
+    /// the behaviour of the host it is read on: a configuration that works
+    /// only while SIP is off is one reboot, one machine or one OS update away
+    /// from being silently unprotected.
+    SystemIntegrityProtected,
+    /// An image with a `__RESTRICT` segment, which asks dyld for the same
+    /// treatment directly.
+    RestrictedSegment,
+}
+
+impl InsertionIgnored {
+    /// A sentence for logs and recorded verdicts.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::SetIdImage => {
+                "the image is set-user-ID or set-group-ID, so dyld ignores DYLD_INSERT_LIBRARIES \
+                 for it"
+            }
+            Self::SystemIntegrityProtected => {
+                "the image carries the SF_RESTRICTED flag System Integrity Protection marks a \
+                 protected binary with, so on a SIP-enabled host dyld drops DYLD_INSERT_LIBRARIES \
+                 and the library is never loaded"
+            }
+            Self::RestrictedSegment => {
+                "the image carries a __RESTRICT segment, so dyld drops DYLD_INSERT_LIBRARIES for it"
+            }
+        }
+    }
+}
+
+/// Whether dyld would act on `DYLD_INSERT_LIBRARIES` for an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertionVerdict {
+    /// The inserted libraries reach the process.
+    Honoured,
+    /// They do not: the process runs untraced, and anything that depends on
+    /// the library being there is silently absent.
+    Ignored(InsertionIgnored),
+    /// Nothing to decide: not a regular file, unreadable, or not an image.
+    NotJudged,
+}
+
+impl InsertionVerdict {
+    /// Whether an inserted library is known to reach the process.
+    ///
+    /// [`InsertionVerdict::NotJudged`] is **not** counted: a caller asking
+    /// this question needs the library to arrive, and "we could not tell" is
+    /// not that.
+    #[must_use]
+    pub fn is_honoured(self) -> bool {
+        matches!(self, Self::Honoured)
+    }
+
+    /// Why the insertion would be ignored, when it would be.
+    #[must_use]
+    pub fn ignored_because(self) -> Option<InsertionIgnored> {
+        match self {
+            Self::Ignored(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+/// Whether dyld would honour `DYLD_INSERT_LIBRARIES` for the executable at
+/// `path` (a script is judged by its `#!` interpreter, the image dyld runs).
+///
+/// Off macOS every image is [`InsertionVerdict::Honoured`]: `LD_PRELOAD` is
+/// dropped only for set-ID binaries, which the set-ID check below covers on
+/// every Unix, and there is no SIP.
+#[must_use]
+pub fn insertion_verdict(path: &CStr) -> InsertionVerdict {
+    #[cfg(target_os = "macos")]
+    {
+        match macho::insertion_restriction(path) {
+            macho::Restriction::Honoured => InsertionVerdict::Honoured,
+            macho::Restriction::Restricted(reason) => InsertionVerdict::Ignored(reason),
+            macho::Restriction::NotJudged => InsertionVerdict::NotJudged,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // SAFETY: `path` is a valid C string; `stat` is written by the call.
+        let stat = unsafe {
+            let mut stat: libc::stat = std::mem::zeroed();
+            if libc::stat(path.as_ptr(), &mut stat) != 0 {
+                return InsertionVerdict::NotJudged;
+            }
+            stat
+        };
+        if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return InsertionVerdict::NotJudged;
+        }
+        if (stat.st_mode & (libc::S_ISUID | libc::S_ISGID)) != 0 {
+            return InsertionVerdict::Ignored(InsertionIgnored::SetIdImage);
+        }
+        InsertionVerdict::Honoured
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        InsertionVerdict::NotJudged
+    }
+}
+
+/// Whether the executable at `path` both **takes** the injected libraries
+/// without dying ([`injection_verdict`]) and **receives** them
+/// ([`insertion_verdict`]).
+///
+/// The one call for a feature that only works when the library is loaded.
+#[must_use]
+pub fn runs_with_injected_libraries(path: &CStr) -> bool {
+    can_load_injected_libraries(path) && insertion_verdict(path).is_honoured()
+}
+
+/// Whether System Integrity Protection's filesystem protection is active on
+/// this host — the switch that decides whether an
+/// [`InsertionIgnored::SystemIntegrityProtected`] image *really* drops the
+/// insertion here and now.
+///
+/// `None` off macOS, and on a macOS that does not answer. This is
+/// **diagnostic only**: no decision in this crate depends on it, because a
+/// decision that did would hold only until the next reboot or the next
+/// machine.
+#[must_use]
+pub fn sip_protects_restricted_files() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        /// `CSR_ALLOW_UNRESTRICTED_FS` (`<sys/csr.h>`): the bit `csrutil
+        /// status` reports as "Filesystem Protections".
+        const CSR_ALLOW_UNRESTRICTED_FS: u32 = 1 << 1;
+        unsafe extern "C" {
+            /// `csr_check` (libSystem): 0 when the configuration *allows*
+            /// `mask`, non-zero when SIP still withholds it.
+            fn csr_check(mask: u32) -> libc::c_int;
+        }
+        // SAFETY: a libSystem call taking a scalar and returning one.
+        Some(unsafe { csr_check(CSR_ALLOW_UNRESTRICTED_FS) } != 0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 
@@ -657,6 +840,80 @@ mod tests {
             );
             assert_eq!(found("nothing"), None);
             assert_eq!(found("./tool").as_deref(), Some("./tool"));
+        }
+
+        /// Whether dyld would *act* on an insertion is a different question
+        /// from whether the image survives one, and on this system the two
+        /// disagree for every Apple shell: `/bin/zsh`, `/bin/bash` and
+        /// `/bin/sh` are `Compatible` (an `arm64` library loads into them)
+        /// and yet `Ignored(SystemIntegrityProtected)`, because they carry
+        /// the `SF_RESTRICTED` flag and a SIP-enabled kernel drops `DYLD_*`
+        /// for them. That pair is what the exec-time veto's shell routing
+        /// turns on (`ah_recorder::agent_shell`), so both halves are asserted
+        /// here rather than left to the caller to assume.
+        ///
+        /// The SIP **state** of the host running this test is deliberately
+        /// not asserted: it is recorded by
+        /// [`sip_protects_restricted_files`] and changes nothing above —
+        /// the flag is on the file either way, which is the whole point.
+        #[test]
+        fn test_restricted_images_are_reported_as_dropping_the_insertion() {
+            let insertion = |path: &str| insertion_verdict(&CString::new(path).expect("path"));
+            // Every Apple platform binary carries the flag. These five are
+            // the ones an agent session can end up executing: the three
+            // shells, the `/bin/dash` an unusual `SHELL` could name, and the
+            // `env` every npm-installed tool starts through.
+            for tool in [
+                "/bin/zsh",
+                "/bin/bash",
+                "/bin/sh",
+                "/bin/dash",
+                "/usr/bin/env",
+            ] {
+                assert_eq!(
+                    insertion(tool),
+                    InsertionVerdict::Ignored(InsertionIgnored::SystemIntegrityProtected),
+                    "{tool} is a SIP-protected platform binary"
+                );
+                assert!(!runs_with_injected_libraries(
+                    &CString::new(tool).expect("path")
+                ));
+            }
+            // A file that is not one, so the assertion above is about the
+            // flag and not about everything: this test binary itself, which
+            // Cargo built and nothing marked restricted.
+            let own = std::env::current_exe().expect("this test binary");
+            let own = CString::new(own.as_os_str().as_encoded_bytes()).expect("path");
+            assert_eq!(insertion_verdict(&own), InsertionVerdict::Honoured);
+            assert!(runs_with_injected_libraries(&own));
+
+            // Neither a missing file nor a directory is judged — "we could
+            // not tell" is not "honoured", and `runs_with_injected_libraries`
+            // says no to both.
+            for unjudgeable in ["/definitely/not/a/file", "/bin"] {
+                let path = CString::new(unjudgeable).expect("path");
+                assert_eq!(insertion_verdict(&path), InsertionVerdict::NotJudged);
+                assert!(!runs_with_injected_libraries(&path));
+            }
+
+            // A set-user-ID image is refused for the other reason, and that
+            // one holds whatever SIP is set to. `/usr/bin/sudo` is the
+            // canonical one; a host without it is reported rather than
+            // silently skipped.
+            let sudo = CString::new("/usr/bin/sudo").expect("path");
+            assert!(
+                matches!(
+                    insertion_verdict(&sudo),
+                    InsertionVerdict::Ignored(
+                        InsertionIgnored::SetIdImage | InsertionIgnored::SystemIntegrityProtected
+                    ) | InsertionVerdict::NotJudged
+                ),
+                "/usr/bin/sudo must be reported as an image dyld ignores insertions for"
+            );
+
+            // And the host's own SIP state is answerable, because the
+            // recorded verdict of a session carries it as evidence.
+            assert!(sip_protects_restricted_files().is_some());
         }
 
         /// On the real system, whether a library is injected into Apple's

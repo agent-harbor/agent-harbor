@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.14"
+    "version": "0.6.15"
   },
   "servers": [
     {
@@ -1502,12 +1502,13 @@
       },
       "AutoAnswerCategory": {
         "type": "string",
-        "description": "A category of interaction that Agent Harbor may **answer automatically**\n(via the Manager) instead of asking a human.\n\nThis is the value type of the single `--auto-answer` knob\n(`specs/Agent-Question-Automation.md` §\"Answering Policy: the\n`--auto-answer` Knob\"). The resolved set of categories is compiled into the\nManager's `ConsentBoundary` and fed into `DecisionFramework::decide`. The\ntwo shortcuts `All` / `None` expand to the full / empty gated set.\n\nSurfaces (standard precedence chain): CLI `--auto-answer <comma-set>`, env\n`AH_AUTO_ANSWER`, TOML `[manager] auto-answer`, and REST\n`manager.autoAnswer` on `CreateTaskRequest`.",
+        "description": "A category of interaction that Agent Harbor may **answer automatically**\n(via the Manager) instead of asking a human.\n\nThis is the value type of the single `--auto-answer` knob\n(`specs/Agent-Question-Automation.md` §\"Answering Policy: the\n`--auto-answer` Knob\"). The resolved set of categories is compiled into the\nManager's `ConsentBoundary` and fed into `DecisionFramework::decide`. The\ntwo shortcuts `All` / `None` expand to the full / empty gated set — with\none deliberate exception, [`SafetyPrompts`](Self::SafetyPrompts), which\n`All` does **not** include ([`safety_prompts_enabled`]).\n\nSurfaces (standard precedence chain): CLI `--auto-answer <comma-set>`, env\n`AH_AUTO_ANSWER`, TOML `[manager] auto-answer`, and REST\n`manager.autoAnswer` on `CreateTaskRequest`.",
         "enum": [
           "questions",
           "permissions",
           "feedback",
           "product-decisions",
+          "safety-prompts",
           "all",
           "none"
         ]

@@ -49,6 +49,10 @@ enum Inner {
     Unix {
         uid: u32,
         pid: Option<i32>,
+        /// The peer's audit token (`LOCAL_PEERTOKEN`), for the code-signature
+        /// check ([`PeerProcess::code_signature_attestation`]).
+        #[cfg(target_os = "macos")]
+        audit_token: Option<[u32; 8]>,
         #[cfg(target_os = "linux")]
         pidfd: Option<std::os::fd::OwnedFd>,
     },
@@ -63,6 +67,22 @@ pub enum SandboxAttestation {
     Sandboxed(String),
     /// This platform, kernel or connection cannot tell. Carries why.
     Unknown(String),
+}
+
+/// Whether a peer is signed like this process. See
+/// [`PeerProcess::code_signature_attestation`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeSignatureAttestation {
+    /// macOS: the peer is signed by this process's team, or, when this process
+    /// is an unsigned developer build, the peer is this very executable.
+    SameSigner,
+    /// macOS: the peer is signed differently, not at all, or invalidly.
+    /// Carries why.
+    Mismatch(String),
+    /// macOS: the check could not be made. Carries why.
+    Unknown(String),
+    /// This platform has no code signature to check (Linux, Windows).
+    NotApplicable,
 }
 
 impl std::fmt::Debug for PeerProcess {
@@ -96,15 +116,42 @@ impl PeerProcess {
         };
         #[cfg(target_os = "linux")]
         let pidfd = linux::peer_pidfd(stream.as_raw_fd(), cred.pid());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let audit_token = crate::codesign::macos::peer_audit_token(stream.as_raw_fd());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = stream.as_raw_fd();
         Self {
             inner: Inner::Unix {
                 uid: cred.uid(),
                 pid: cred.pid(),
+                #[cfg(target_os = "macos")]
+                audit_token,
                 #[cfg(target_os = "linux")]
                 pidfd,
             },
+        }
+    }
+
+    /// Whether the peer is signed like this process (SDS5). On macOS this is
+    /// the audit-token code-signature check of [`crate::codesign`]; Linux and
+    /// Windows have no code signature to check and answer
+    /// [`CodeSignatureAttestation::NotApplicable`], leaving the sandbox
+    /// attestation as the check that applies there.
+    pub fn code_signature_attestation(&self) -> CodeSignatureAttestation {
+        match &self.inner {
+            Inner::Unknown => {
+                if cfg!(target_os = "macos") {
+                    CodeSignatureAttestation::Unknown(
+                        "the connection carries no kernel peer credentials".to_string(),
+                    )
+                } else {
+                    CodeSignatureAttestation::NotApplicable
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Inner::Unix { audit_token, .. } => crate::codesign::macos::attest(audit_token.as_ref()),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Inner::Unix { .. } => CodeSignatureAttestation::NotApplicable,
         }
     }
 
@@ -176,7 +223,7 @@ impl PeerProcess {
             #[cfg(target_os = "linux")]
             Inner::Unix { uid, pid, pidfd } => linux::attest(*uid, *pid, pidfd.as_ref()),
             #[cfg(target_os = "macos")]
-            Inner::Unix { uid, pid } => macos::attest(*uid, *pid),
+            Inner::Unix { uid, pid, .. } => macos::attest(*uid, *pid),
             #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
             Inner::Unix { .. } => SandboxAttestation::Unknown(
                 "peer sandbox attestation is not implemented on this platform".to_string(),
@@ -702,5 +749,77 @@ mod tests {
             .expect("join")
             .expect("read the squatter's capture");
         assert!(received.is_empty(), "nothing reaches the squatter");
+    }
+}
+
+/// SDS5: the code-signature attestation the control socket applies before it
+/// mints a UI credential. These run on macOS CI.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_code_signature_tests {
+    use super::*;
+
+    /// This test binary is an unsigned (linker ad-hoc signed) developer build,
+    /// so a peer is accepted only when it is this very executable: a
+    /// connection from this process is, `/usr/bin/nc` (Apple-signed, another
+    /// executable) is not. The second half is the control that the check can
+    /// refuse at all.
+    #[tokio::test]
+    async fn only_a_peer_signed_like_this_process_is_the_same_signer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+
+        let _client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        assert_eq!(
+            PeerProcess::of_unix_stream(&server).code_signature_attestation(),
+            CodeSignatureAttestation::SameSigner
+        );
+
+        let mut nc = std::process::Command::new("/usr/bin/nc")
+            .arg("-U")
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn /usr/bin/nc");
+        let (server, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                .await
+                .expect("nc connects within 10s")
+                .expect("accept nc");
+        let attestation = PeerProcess::of_unix_stream(&server).code_signature_attestation();
+        let _ = nc.kill();
+        let _ = nc.wait();
+        assert!(
+            matches!(attestation, CodeSignatureAttestation::Mismatch(_)),
+            "another executable must not attest as the same signer: {attestation:?}"
+        );
+
+        assert!(matches!(
+            PeerProcess::unknown().code_signature_attestation(),
+            CodeSignatureAttestation::Unknown(_)
+        ));
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos"), unix))]
+mod code_signature_not_applicable_tests {
+    use super::*;
+
+    /// Linux has no code signature to check: the attestation says so rather
+    /// than claiming a match, and the sandbox attestation stays the check.
+    #[tokio::test]
+    async fn a_unix_peer_has_no_code_signature_attestation_off_macos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let _client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        assert_eq!(
+            PeerProcess::of_unix_stream(&server).code_signature_attestation(),
+            CodeSignatureAttestation::NotApplicable
+        );
     }
 }

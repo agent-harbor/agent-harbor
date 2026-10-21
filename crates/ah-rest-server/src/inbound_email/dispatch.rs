@@ -92,6 +92,19 @@ pub struct HandlerError(pub String);
 pub trait PurposeHandler: Send + Sync {
     /// Process `delivery`.
     async fn handle(&self, delivery: &MailboxDelivery<'_>) -> Result<HandlerOutcome, HandlerError>;
+
+    /// A message for `mailbox` was dropped before any handler because it did
+    /// not authenticate (`reason`). The login handler records it in the
+    /// mailbox's arrival record by its `From:` domain
+    /// (`specs/Email-Login-Link-Forwarding.md` § 5, "Arrival record"); the
+    /// default does nothing.
+    async fn unauthenticated(
+        &self,
+        _mailbox: &ParsedInboundAddress,
+        _from_domain: &str,
+        _reason: &'static str,
+    ) {
+    }
 }
 
 /// The final outcome of one recipient.
@@ -276,12 +289,16 @@ impl InboundMailDispatcher {
         record.purpose = Some(mailbox.purpose_name().to_string());
 
         let Some(authenticated_domain) = message.authenticated_domain() else {
-            record.outcome =
-                DispatchOutcome::Dropped(if message.authentication.body_length_limited() {
-                    "body_length_limited"
-                } else {
-                    "unauthenticated"
-                });
+            let reason = if message.authentication.body_length_limited() {
+                "body_length_limited"
+            } else {
+                "unauthenticated"
+            };
+            record.outcome = DispatchOutcome::Dropped(reason);
+            if mailbox.token().is_some() {
+                let from = message.authentication.from_domain.as_deref().unwrap_or_default();
+                self.login.unauthenticated(mailbox, from, reason).await;
+            }
             return record;
         };
 

@@ -288,24 +288,81 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 ** SDS5: Daemon authentication for data endpoints and session capability tokens
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS1
 :complexity: large
+:requires: os.linux os.macos
 :END:
 
 *** Deliverables
 
-- [ ] Data endpoints (=/api/v1/chat-history/*= and future source endpoints) never take the unauthenticated tenant-zero path.
-- [ ] Session capability token for every spawned session (generalizing =AH_SDK_TOKEN=), listing the session's granted sources.
-- [ ] Electron GUI token over IPC. WebUI one-time login URL from =ah webui --open=, exchanged for an =HttpOnly=, =SameSite=Strict= cookie.
-- [ ] macOS: the daemon's Unix socket checks the peer's code signature (audit token → designated requirement, same team as the daemon) for CLI and TUI clients.
-- [ ] Sandboxes reach the daemon port only with a token: Linux per-port exception; macOS Seatbelt loopback-port carve-out.
+- [x] Data endpoints (=/api/v1/chat-history/*= and future source endpoints) never take the unauthenticated tenant-zero path. — =crates/ah-rest-server/src/data_auth.rs= (=data_endpoint_auth_middleware=, ahead of the tenant middleware): a single-user daemon admits a data endpoint only with a session capability token that lists every source the endpoint serves (=llm-chat-history= and =session-history= for the unified endpoint), a UI credential, or an =ApiKey=/=Bearer= credential when REST authentication is configured; otherwise =401 data-auth-required= (=403 data-source-not-granted= for a token missing a source). Future source endpoints register in =data_endpoint_sources=. The request log records the path only, never the query. Linux 2026-10-20.
+- [x] Session capability token for every spawned session (generalizing =AH_SDK_TOKEN=), listing the session's granted sources. — HS256, the SDK issuer's key, scope =session=, claims =sid=, =sources=, =exp=; refused once the session record is missing or terminal. The REST executor injects =AH_SESSION_TOKEN= and =AH_DAEMON_SESSION_URL= into every local launch and relaunch (=TaskExecutor::with_session_capabilities=). =sources= is empty until SDS7 adds the =data-sources= grant. Linux 2026-10-20.
+- [x] Electron GUI token over IPC. WebUI one-time login URL from =ah webui --open=, exchanged for an =HttpOnly=, =SameSite=Strict= cookie. — UI credentials are minted only by the control socket's new =MintUiCredential= request, for a peer that attests unsandboxed (and, on macOS, signed like the daemon); the daemon keeps SHA-256 digests in memory. =ah webui --open= opens =/api/v1/auth/ui-login?code=…= through an owner-only redirect file (never on a command line); =--login-url= prints it; the hidden =--gui-token= feeds =electron-app/src/main/daemon-ui-token.ts=, which adds =Authorization: AhUiToken …= to the window's data-endpoint requests in the main process. Linux 2026-10-20.
+- [-] macOS: the daemon's Unix socket checks the peer's code signature (audit token → designated requirement, same team as the daemon) for CLI and TUI clients. — =crates/ah-ipc/src/codesign.rs= (=LOCAL_PEERTOKEN=, =SecCodeCopyGuestWithAttributes=, requirement =anchor apple generic and certificate leaf[subject.OU] = "<team>"=; an unsigned developer daemon accepts only its own executable), applied by =authorize_ui_credential_peer= to credential minting. Type-checked for =aarch64-apple-darwin= on Linux (=-Zbuild-std=, 2026-10-20); macOS run pending CI.
+- [-] Sandboxes reach the daemon port only with a token: Linux per-port exception; macOS Seatbelt loopback-port carve-out. — The daemon serves a token-only session listener (=BoundServer::with_session_listener=, =session_listener_gate=). Linux: the slirp per-port exception names only that port, and =AH_DAEMON_SESSION_URL= is rewritten to the slirp host (=sandbox_daemon_session_access=, 2026-10-20). macOS: network-enabled approach-2 profiles deny the daemon's main REST port after =(allow network*)= (=SbplBuilder::deny_loopback_tcp_ports=); pending CI. Approach 1 (=AH_MACOS_SANDBOX_APPROACH=1=) does not carry the rule yet (recorded in the spec).
 
 *** Verification
 
 - test_name: e2e_unauthenticated_loopback_transcript_request_is_refused
+  file: crates/ah-rest-server/tests/data_endpoint_auth.rs
   description: A plain HTTP client on loopback gets 401 for a transcript. The same request with a GUI token returns it.
-  status: pending
+  status: passing on Linux 2026-10-20 (just test-rust-package-focused ah-rest-server; also every history route, ApiKey/Bearer without REST auth, and an unminted token get 401 without the sentinel)
+  falsifying_mutation: Making the middleware treat no path as a data endpoint. (Applied 2026-10-20: all four data_endpoint_auth tests failed; reverted.)
+- test_name: webui_login_code_is_exchanged_once_for_an_httponly_samesite_strict_cookie
+  file: crates/ah-rest-server/tests/data_endpoint_auth.rs
+  description: A login code is not itself a credential; redeeming it sets an HttpOnly, SameSite=Strict, Path=/ cookie that reads the transcript (also with Sec-Fetch-Site same-origin or none) but not with Sec-Fetch-Site same-site or cross-site, and not on POST; the code then fails, and a forged cookie gets nothing.
+  status: passing on Linux 2026-10-20
+  falsifying_mutation: Keeping a login code after its first use (=secrets.get= instead of =secrets.remove=) failed this test and =data_auth::tests::a_login_code_is_single_use_and_is_not_a_session=; ignoring =Sec-Fetch-Site= failed this test. (Applied 2026-10-20; reverted.)
+- test_name: session_capability_tokens_read_data_only_when_granted_and_live
+  file: crates/ah-rest-server/tests/data_endpoint_auth.rs
+  description: A session token reads a transcript only when it lists both history sources and its session is live; a token with no or one source gets 403, a foreign-key token or an unknown session 401, an SDK token 403, and a session token on a non-data route 403.
+  status: passing on Linux 2026-10-20
+  falsifying_mutation: Dropping the granted-sources check, and separately dropping the ended-session check; the test failed each time. (Applied 2026-10-20; reverted.)
+- test_name: the_session_listener_admits_only_capability_and_sdk_tokens
+  file: crates/ah-rest-server/tests/data_endpoint_auth.rs
+  description: The session listener refuses requests without a token (including routes the main port serves unauthenticated), a GUI token, a session token off data endpoints, a bare AhSdkToken or AhSessionToken scheme, a non-JWT SDK token and foreign-key tokens; it admits a granted session token on a data endpoint and passes a valid SDK token on to the SDK middleware.
+  status: passing on Linux 2026-10-20
+  falsifying_mutation: Letting every request through the gate failed it; restoring the scheme-only gate (no signature check, a bare scheme classified as that scheme), which admitted a bare =AhSdkToken= to the tenant-zero routes, failed it. (Applied 2026-10-20; reverted.)
+- test_name: webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none
+  file: crates/ah-cli/tests/daemon_rest.rs
+  description: Against a real daemon: plain request 401; ah webui --login-url link exchanged once for the cookie; ah webui --gui-token token passes; a peer in a nested user and PID namespace gets no UI credential from the control socket.
+  status: passing on Linux 2026-10-20
+  falsifying_mutation: Skipping =authorize_ui_credential_peer= in =mint_ui_credential= failed this test and =ui_credential_tests::an_unattested_peer_gets_nothing= (ah-server). (Applied 2026-10-20; reverted.)
+- test_name: sandboxed_sessions_reach_only_the_session_listener_with_their_token
+  file: crates/ah-cli/src/agent/start_tests.rs
+  description: A sandboxed session keeps its capability token; the session listener becomes a per-port exception at the slirp host address only with a slirp uplink, and a non-loopback or non-HTTP listener URL is never opened.
+  status: passing on Linux 2026-10-20
+  falsifying_mutation: Passing the session listener without a slirp uplink failed it. (Applied 2026-10-20; reverted.)
+- test_name: history_sidebar_asks_to_sign_in_when_the_daemon_refuses
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
+  description: When the history endpoints answer 401 data-auth-required, the sidebar shows a sign-in notice naming ah webui --open instead of an empty list (the signed-in control shows no notice); the classifier is unit-tested in webui/app/src/lib/chat-history-access.test.ts.
+  status: passing on Linux 2026-10-21 (just webui-test tests/history-sidebar-filters.spec.ts, 8/8)
+  falsifying_mutation: Never setting the sign-in flag failed it. (Applied 2026-10-21; reverted.)
+- test_name: only_a_peer_signed_like_this_process_is_the_same_signer, loopback_port_denies_follow_the_network_allow, the_denied_loopback_port_is_unreachable_and_another_is_not
+  file: crates/ah-ipc/src/peer.rs, crates/ah-sandbox-macos/src/lib.rs
+  description: macOS: an unsigned test build accepts only its own executable as a peer, not /usr/bin/nc; the daemon port deny follows (allow network*); under sandbox-exec the denied loopback port is unreachable and another is reachable.
+  status: pending macOS CI (compiled for aarch64-apple-darwin on Linux 2026-10-20; not run)
+- Unit tests, Linux 2026-10-20: =data_auth::tests= (6), =the_launch_environment_carries_the_sessions_own_capability_token= (executor), =mint_ui_credential_round_trips_and_debug_redacts_the_secret= (ah-core), =ui_credential_tests= (ah-server, 2), =a_unix_peer_has_no_code_signature_attestation_off_macos= and =the_requirement_names_exactly_a_well_formed_team= (ah-ipc), =each_denied_loopback_port_gets_exactly_one_rule= (ah-sandbox-macos), =webui::tests= (2), =webui/app/src/lib/chat-history-access.test.ts= (3), and the Electron unit test =src/main/__tests__/daemon-ui-token.test.ts= (6, with the 42 existing =ah-webui-subprocess= tests; dropping the web-contents check failed the new one).
+
+*** Implementation Details
+
+- Design decisions are in specs/Sensitive-Data-Sources.md § "Daemon authentication as implemented (SDS5)"; =ah webui= flags in specs/CLI/webui.md.
+- Not covered by SDS5: a same-user process can run =ah webui --login-url= itself (SDS6 budgets, step-up and audit bound it). Windows cannot attest a named-pipe peer, so the control socket mints there without attestation (issue =2026-10-13-windows-cannot-attest-a-recorder-control-peer=). Browsers do not isolate cookies by port, so a server on another loopback port that the user's browser visits receives =ah_ui_session= (recorded in the spec; the daemon refuses the cookie on =same-site= and =cross-site= fetches).
+- Review fixes (2026-10-20): the session listener's gate admitted a bare =Authorization: AhSdkToken= (no token), which no SDK or tenant layer recognises, so it reached the main port's tenant-zero routes; it now verifies every token's signature, expiry and scope itself, and a scheme without a credential is malformed. The WebUI cookie is refused when =Sec-Fetch-Site= is =same-site= or =cross-site=. The Electron GUI token is added only to requests from the GUI window's web contents (the automation windows can share its session). A WebUI that has not signed in shows a sign-in notice naming =ah webui --open= instead of an empty history list.
+- Linux verification, 2026-10-21: =just lint-rust= clean; prek over every changed file clean; package suites (=just test-rust-package=): ah-ipc 12/12, ah-core 805/807, ah-server 97/97, ah-sandbox 72/72, ah-sandbox-macos 2/2 (Linux part; ah-macos-launcher has no Linux tests), ah-rest-server 2595/2601, ah-cli 4355/4417. Every failure but one also fails on the base commit f80e5ebaae with the change stashed (2 ah-core grok catalog tests; 6 ah-rest-server: 4 unrouted-VM diff/files routing, the redaction-honesty diff test, the live devcontainer launch; 61 ah-cli: the AgentHarborFS interpose, ZFS and external-git-dir sandbox tests, anti-halting live records, remote agent matrix, sub-session notifications without Claude credentials, and others). The remaining one, =test_cli_renews_oss_session_with_refresh_token=, passed 2 of 3 reruns on the same tree (flaky; it does not reach a data endpoint). Electron type check: the 2 errors (=chat-history-gemini.test.ts=, untouched) are identical on origin/agents b0c9ce2333; WebUI type check clean.
+- Remaining before SDS5 is completed: the macOS CI run of the code-signature and Seatbelt tests (and the macOS package suites of ah-ipc and ah-sandbox-macos).
+
+*** Key Source Files
+
+- crates/ah-rest-server/src/data_auth.rs - data-endpoint middleware, UI credentials, session listener gate, login exchange, launch environment
+- crates/ah-rest-server/src/sdk_auth.rs - session capability token mint and validation
+- crates/ah-server/src/rpc/server.rs - =MintUiCredential= and =authorize_ui_credential_peer=
+- crates/ah-ipc/src/codesign.rs - macOS audit-token code-signature check
+- crates/ah-cli/src/webui.rs - =--open=, =--login-url=, =--gui-token=
+- crates/ah-cli/src/agent/start.rs - Linux per-port exception for the session listener
+- crates/ah-sandbox-macos/src/lib.rs, crates/ah-cli/src/sandbox.rs - macOS Seatbelt carve-out
+- electron-app/src/main/daemon-ui-token.ts - Electron GUI token
 
 ** SDS6: Step-up, read budgets, masking and audit
 :PROPERTIES:

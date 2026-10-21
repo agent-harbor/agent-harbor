@@ -50,6 +50,11 @@ pub struct WindowsArgs {
 
 impl WindowsArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_windows(&ga, &self).await;
+        }
         #[cfg(target_os = "macos")]
         {
             // Computer-Use M3.c. The routing lives in `provider.rs`, not here:

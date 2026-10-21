@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: GA1: wait for the macOS campaign to fold (or decline) contract change requests C1–C17 into GuiAssert's Desktop-Substrate.md before GuiAssert GS2 freezes contract 1.0, then reconcile specs/Computer-Use/GuiAssert-Substrate.md with the frozen contract and close GA1. GA2 and GA3 start when GuiAssert GS2 publishes the guiassert and guiassert-fixture flake packages.
-:last_updated: 2026-10-20
-:current_milestone: GA1
-:executive_summary: Agent Harbor's consumer spec for GuiAssert as its desktop substrate is written and its contract review (C1–C17) is recorded in GuiAssert's ledger; the binding waits for GuiAssert GS2.
+:next_steps: Route the GA3 Outstanding Tasks (session lifecycle, record-start/record-stop, capture-pass, run-script, human cadence), run just test-guiassert-binding itself once this worktree's snapshot daemon can be started, and start GA4 (GuiAssert GS4 has landed). GA1 keeps its open lint-milestone-files task.
+:last_updated: 2026-10-21
+:current_milestone: GA3
+:executive_summary: GuiAssert Nix packaging verified complete; the binding and its fixture contract tests are reviewed and green, with session, recording-start/stop, capture-pass and script routing still open; native stays default.
 :END:
 
 * Introduction
@@ -62,9 +62,11 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
   =crates/ah-cli/src/display_session.rs=, =crates/ah-vm-computer-use/=,
   =tests/computer-use/= and the computer-use specs, recorded as change
   requests C1–C17 under GuiAssert GS0's Outstanding Tasks.
-- [ ] The frozen contract 1.0 reconciled with the spec: every request folded
+- [x] The frozen contract 1.0 reconciled with the spec: every request folded
   in or declined, and the spec's mapping table and change-request table
-  updated to the frozen text.
+  updated to the frozen text. GuiAssert GS2.1 accepted all of C1–C17; the
+  spec was reconciled on 2026-10-21 (typed text and set-value values on stdin
+  over both transports, the change-request section, packaging and the gate).
 
 *** Verification
 
@@ -90,8 +92,8 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
 
 *** Outstanding Tasks
 
-- [ ] Reconcile with the frozen contract once GuiAssert GS2 lands (the last
-  deliverable above).
+- [x] Reconcile with the frozen contract once GuiAssert GS2 lands (the last
+  deliverable above); done 2026-10-21, awaiting verification.
 - [ ] =just lint-milestone-files= is red repository-wide on 2026-10-20
   (1084 errors in other milestone files; this file reports none). It needs the
   =platform= submodule initialised to build =ah-cli=. This file is verified with
@@ -100,7 +102,8 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
 
 ** GA2: Nix packaging of guiassert and guiassert-fixture
 :PROPERTIES:
-:status: planned
+:status: completed
+:status_note: Implemented 2026-10-21 on x86_64-linux (NixOS) with GuiAssert pinned at agents 85b2dc3 (contract guiassert-desktop/1.0 frozen; inputs.nixpkgs.follows = nixpkgs). Independently verified 2026-10-21 on the same host: a fresh nix develop puts both binaries on PATH and both Verification entries pass; nix eval of packages.x86_64-linux.agent-harbor lists guiassert-0.1.0 among passthru.runtimeDependencies, so the ah wrapper PATH carries it. The full agent-harbor package (Electron and the rest) was not built in the review; macOS is evaluated by the same expressions but not built (GA3 Outstanding Tasks). On Linux the pinned production guiassert at 85b2dc3 answers exit 4 / not-implemented for capture, tree and input (its live Linux backends are later GuiAssert milestones), so only OCR, media and the fixture build do real work there today.
 :depends_on: GA1
 :external_prereqs: GuiAssert/GS2
 :complexity: small
@@ -108,33 +111,42 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
 
 *** Deliverables
 
-- [ ] A =guiassert= flake input in =flake.nix= pinning a GuiAssert revision
-  (=github:metacraft-labs/GuiAssert/<rev>=, =inputs.nixpkgs.follows=), with a
-  comment naming the consumer spec and the lowest supported revision, as the
-  =vm-harness= input has.
-- [ ] =nix/devshell.nix=: =guiassert= and =guiassert-fixture= on the dev shell
+- [x] A =guiassert= flake input in =flake.nix= (=github:metacraft-labs/GuiAssert/agents=,
+  locked in =flake.lock= by =nix flake lock --update-input guiassert= to
+  85b2dc3; =inputs.nixpkgs.follows = "nixpkgs"=), with a comment naming the
+  consumer spec and the lowest supported revision, as the =vm-harness= input
+  has.
+- [x] =nix/devshell.nix=: =guiassert= and =guiassert-fixture= on the dev shell
   =PATH=.
-- [ ] =nix/packages.nix=: =guiassert= among the =agent-harbor= package's
-  runtime dependencies, so the =ah= wrapper's =PATH= resolves the bare
-  =guiassert= name.
+- [x] =nix/packages.nix=: =guiassert= among the =agent-harbor= package's
+  runtime dependencies (=guiassertHardDeps=, not Linux-gated), so the =ah=
+  wrapper's =PATH= resolves the bare =guiassert= name.
 
 *** Verification
 
 - test_name: nix develop --command guiassert-fixture --contract 1 version
   description: The pinned fixture binary is on the dev shell PATH and reports contract guiassert-desktop major 1.
-  status: pending
+  status: passing 2026-10-21 (x86_64-linux, fresh nix develop: guiassert-fixture 0.1.0, contract guiassert-desktop 1.0, compiled backends fixture only, exit 0)
 - test_name: nix develop --command guiassert --contract 1 capabilities
   description: The pinned production binary is on the dev shell PATH and answers one envelope with exit 0.
-  status: pending
+  status: passing 2026-10-21 (x86_64-linux, fresh nix develop: one ok envelope, exit 0; guiassert --contract 1 version reports contract 1.0 with the tesseract OCR and ffmpeg media backends)
 
 *** Modules to Study & Entry Points
 
 - =flake.nix= (the =vm-harness= input and its comment block) — the pattern to copy.
 - =nix/devshell.nix= (=inputs'.vm-harness.packages.default=) and =nix/packages.nix= (=vmSessionHardDeps=) — where gosti is put on the dev-shell and runtime =PATH=.
 
+*** Key Source Files
+
+- flake.nix - the =guiassert= input and its comment
+- flake.lock - the pinned GuiAssert revision
+- nix/devshell.nix - =guiassert= and =guiassert-fixture= on the dev shell =PATH=
+- nix/packages.nix - =guiassertHardDeps= on the =ah= runtime =PATH=
+
 ** GA3: Binding crate, opt-in selection and contract tests
 :PROPERTIES:
-:status: planned
+:status: in_progress
+:status_note: Implemented 2026-10-21 on x86_64-linux (NixOS, inside nix develop) against the pinned guiassert-fixture (GuiAssert agents 85b2dc3): the binding crate, the opt-in routing of the verbs listed in the spec's "Routed in GA3", the contract tests and the recipe and CI step. Reviewed 2026-10-21: the review bounded the CLI transport (64 MiB stdout cap, stderr tail only, a client deadline that kills and reaps the child as state unknown, children reaped on every error path, no wedge when a launched app inherits stdout), bounded serve's message lines and its cancel and non-draining shutdown answers, and added four regression tests; 42 binding tests and the ah-cli selection test passed twice, 360 ah-cli desktop unit tests passed, clippy -D warnings, fmt and prek are clean, and five mutations (missing fixture under AH_REQUIRE_GUIASSERT_FIXTURE=1, exit 6 mis-mapped, typed text in argv, CLI deadline ignored, drain grace ignored) each turned the suite red. All tests ran as plain cargo nextest with AH_TEST_RESOURCE_GUARD=1: just test-guiassert-binding goes through scripts/run-test-suite.sh, and this worktree's snapshot daemon cannot be started (sudo is unavailable to the agent). Still in progress: session lifecycle, record-start/record-stop, capture-pass, run-script and human cadence are refused under the GuiAssert substrate rather than routed (Outstanding Tasks).
 :depends_on: GA2
 :external_prereqs: GuiAssert/GS2
 :complexity: large
@@ -142,54 +154,71 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
 
 *** Deliverables
 
-- [ ] =crates/ah-desktop-guiassert=: the thin binding (CLI and serve
+- [x] =crates/ah-desktop-guiassert=: the thin binding (CLI and serve
   transports, envelope and NDJSON parsing, exit-code and reason mapping to
   =DesktopError=, contract-version check, per-session input serialization,
   typed text kept off =argv=, OCR box to desktop coordinate mapping); no
   capture, OCR, tree, input or session logic of its own.
-- [ ] Opt-in selection: =ah desktop --substrate native|guiassert= and
+- [x] Opt-in selection: =ah desktop --substrate native|guiassert= and
   =AH_DESKTOP_SUBSTRATE=, with =native= the default on every platform; the
   =AH_GUIASSERT_BIN=, =AH_GUIASSERT_TRANSPORT=, =AH_GUIASSERT_SOCKET=,
   =AH_GUIASSERT_STATE_DIR= and =AH_GUIASSERT_TIMEOUT_MS= variables.
 - [ ] =provider.rs=, =capture.rs=, =ocr.rs=, =doctor.rs=, =convenience.rs= and
   =session.rs= call the binding when the GuiAssert substrate is selected; the
-  MCP server and =run-script= use the serve transport.
-- [ ] Justfile recipe =test-guiassert-binding= (mirrors
+  MCP server and =run-script= use the serve transport. Done for =provider.rs=
+  (=fetch_tree=, =perform_action=), the input, window, application, capture
+  (=screenshot=, =record=), =ocr= and =doctor= verbs and the MCP server (serve
+  by default); =session.rs= (the session lifecycle), =record-start= /
+  =record-stop=, =capture-pass= and =run-script= are refused under the
+  GuiAssert substrate instead (Outstanding Tasks).
+- [x] Justfile recipe =test-guiassert-binding= (mirrors
   =test-gosti-binding=; sets ~AH_REQUIRE_GUIASSERT_FIXTURE=1~; needs no
   ephemeral Postgres) and a CI step running it on the required Linux and macOS
-  legs.
+  legs (shard 1 of each).
 
 *** Verification
 
 - test_name: e2e_ah_drives_guiassert_fixture_over_cli
+  file: crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs
   description: Every verb Agent Harbor uses, through the binding, against the real pinned guiassert-fixture binary, each verb a separate process; state composes across processes (typing into the fixture field and clicking Submit make the status label appear in both tree and ocr).
-  status: pending
-  negative_control: Without the click, neither the tree nor the OCR words contain the status label.
+  status: passing 2026-10-21 (x86_64-linux, twice; reverified twice in review; version, capabilities, permissions, session-start/list/info/stop, app-launch with its launch record, windows, window-focus, tree, find, element, element-action, type, key, move, scroll, drag --path, click, screenshot, ocr, wait, record, record-start/stop, recordings; plus concurrent clones queueing per session)
+  negative_control: Without the click, neither the tree nor the OCR words contain the status label, and wait --element expires as condition-not-met.
   allowed_mocks: guiassert-fixture is GuiAssert's own sanctioned fixture backend, below the CLI, serve and contract under test.
 - test_name: e2e_ah_drives_guiassert_fixture_over_serve
+  file: crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs
   description: The same scenario over guiassert-fixture serve --stdio, plus hello, cancellation of a delayed verb (exit 8), per-session ordering of input, and an owner-lifetime session stopped when the daemon's stdin closes.
-  status: pending
+  status: passing 2026-10-21 (x86_64-linux, twice; also CLI/serve parity of the parsed tree, shutdown reporting one owner session stopped, and a serve --listen unix: socket connection)
   allowed_mocks: guiassert-fixture is GuiAssert's own sanctioned fixture backend.
 - test_name: test_ah_maps_every_guiassert_exit_code
+  file: crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs
   description: Exit codes 1–8 injected with GUIASSERT_FIXTURE_FAIL map to the DesktopError of the spec's table, over both transports; the binding never parses message text.
-  status: pending
-  falsifying_mutation: Replacing the fixture's message with unrelated text must not change any mapped error; mapping on message text would turn the test red.
+  status: passing 2026-10-21 (x86_64-linux, twice; thirteen injected code/reason pairs and seven natural fixture failures per transport, plus a missing binary on both transports)
+  falsifying_mutation: Mapping exit 6 to an operation failure turned it red; so did classifying any message containing "injected" as internal (tried 2026-10-21).
 - test_name: test_ah_rejects_unsupported_guiassert_contract_major
+  file: crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs
   description: A binary answering contract-unsupported on --contract 1, or a serve hello with accepted false, is reported as a contract mismatch and no verb runs.
-  status: pending
+  status: passing 2026-10-21 (x86_64-linux, twice; CLI, a serve daemon refusing to start, and a hello answered accepted false)
+  falsifying_mutation: Treating contract-unsupported as a plain bad-args turned it red; so did ignoring a rejected hello (tried 2026-10-21).
 - test_name: test_ah_never_puts_typed_text_in_guiassert_argv
+  file: crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs
   description: On the CLI transport the spawned argv never contains the typed text, and the envelope and Agent Harbor's output report only its length.
-  status: pending
+  status: passing 2026-10-21 (x86_64-linux, twice; argv recorded by a shim and the live fixture process's /proc/<pid>/cmdline read)
   vacuity_guard: The fixture's text field holds the typed value afterwards, so the text was delivered.
+  falsifying_mutation: Passing the text as type's positional argument turned it red (tried 2026-10-21).
 - test_name: test_ah_maps_ocr_boxes_to_desktop_coordinates
+  file: crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs
   description: An OCR word from a fixture capture with a non-zero origin and a scale other than 1 maps to the fixture element's desktop bounds.
-  status: pending
+  status: passing 2026-10-21 (x86_64-linux, twice; origin [200, 120], scale 2, and a click at the mapped point presses the button)
+  negative_control: The same word mapped with scale 1 lands outside the button.
+  falsifying_mutation: Dropping the division by scale turned it red (tried 2026-10-21).
 - test_name: test_ah_desktop_substrate_defaults_to_native
+  file: crates/ah-cli/tests/desktop_substrate_selection.rs
   description: With neither --substrate nor AH_DESKTOP_SUBSTRATE set, no guiassert process is spawned on any platform; an unknown value is a usage error; guiassert selected with the binary missing is a capability error, not a native fallback.
-  status: pending
+  status: passing 2026-10-21 (x86_64-linux, twice; also --substrate native winning over the variable, a verb not routed yet refused, and a positive control in which the selected substrate reaches guiassert)
+  falsifying_mutation: Defaulting to guiassert turned it red; so did answering a missing absolute AH_GUIASSERT_BIN with the native path (tried 2026-10-21).
 - test_name: just test-guiassert-binding
   description: The binding's gate, with AH_REQUIRE_GUIASSERT_FIXTURE=1 so a missing guiassert-fixture fails instead of recording a skip.
-  status: pending
+  status: pending (the recipe's two nextest selections passed 2026-10-21 with AH_TEST_RESOURCE_GUARD=1, and again twice in review with 42 binding tests; the recipe itself goes through scripts/run-test-suite.sh, which this host's worktree cannot run until its snapshot daemon is started with operator sudo; a missing fixture under AH_REQUIRE_GUIASSERT_FIXTURE=1 failed all six contract tests, and without the variable recorded six skips)
 
 *** Modules to Study & Entry Points
 
@@ -198,6 +227,34 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
 - =Justfile= recipe =test-gosti-binding= — the recipe to mirror.
 - =crates/ah-domain-types/src/desktop_protocol.rs= (=DesktopError=, =DesktopResult=, =AccessibilityNode=) — the Agent Harbor shapes the binding maps into.
 - =crates/ah-cli/src/use_cmd/desktop/session.rs= (=resolve_or_create_target_session=, =InternalSessionHostArgs::run=) and =lifecycle.rs= (=DesktopSessionLifecycle::new_agent_owned=) — where GuiAssert sessions replace the native bootstrap.
+
+*** Key Source Files
+
+- crates/ah-desktop-guiassert/src/client.rs - =GuiAssert=: global flags, transport choice, input serialization, busy retry, typed verbs
+- crates/ah-desktop-guiassert/src/cli.rs - the CLI transport (one child per verb, stdin for secrets)
+- crates/ah-desktop-guiassert/src/serve.rs - the serve transport (ready, hello, run, events, cancel, shutdown)
+- crates/ah-desktop-guiassert/src/error.rs - the exit-code and reason mapping
+- crates/ah-desktop-guiassert/src/contract.rs - the typed contract objects
+- crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs - the contract tests
+- crates/ah-cli/src/use_cmd/desktop/substrate.rs - selection and the thin routing
+- crates/ah-cli/tests/desktop_substrate_selection.rs - the selection test
+
+*** Outstanding Tasks
+
+- [ ] Route =ah desktop session new/list/info/kill= (and =with_desktop_*=)
+  through =session-start --name <sessionId>= / =session-list= /
+  =session-info= / =session-stop=, keeping Agent Harbor's registry entry and
+  lifecycle host for policy; until then they are refused under the GuiAssert
+  substrate and verbs target =--session=, =AH_DESKTOP_SESSION= or =host=.
+- [ ] Route =record-start= / =record-stop= (recording ids), =capture-pass= and
+  =run-script= (serve transport), and the human-cadence options (per-step
+  serve requests and =drag --path=); they are refused under the GuiAssert
+  substrate today.
+- [ ] Run =just test-guiassert-binding= itself once this worktree's snapshot
+  daemon is running (=just clean-restart-ah-fs-snapshots-daemon= needs operator
+  sudo on the companion host); its test selection is green.
+- [ ] macOS: build the packages and run the gate on the macOS CI leg (first
+  pull request into =dev=); only x86_64-linux was exercised here.
 
 ** GA4: Agent Harbor use of the vision verbs
 :PROPERTIES:

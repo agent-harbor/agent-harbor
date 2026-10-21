@@ -30,6 +30,73 @@ export interface ApiError {
   errors?: Record<string, string[]>;
 }
 
+/** How much of a non-JSON body is quoted back in the error detail. */
+const BODY_SNIPPET_LIMIT = 120;
+
+/** Reads a response's content type defensively (test doubles may omit headers). */
+function readContentType(response: Response): string {
+  try {
+    return response.headers?.get('content-type') ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Whether a response body looks like markup (HTML/XML) rather than JSON.
+ *
+ * Both the declared content type and the body itself are consulted: a CDN or
+ * proxy fallback page frequently ships HTML with a generic or missing type.
+ */
+function looksLikeMarkup(contentType: string, bodyText: string): boolean {
+  const type = contentType.toLowerCase();
+  if (type.includes('html') || type.includes('xml')) {
+    return true;
+  }
+  return bodyText.trimStart().startsWith('<');
+}
+
+/** Collapses a body to a single-line, length-bounded snippet for error text. */
+function bodySnippet(bodyText: string): string {
+  const flattened = bodyText.replace(/\s+/g, ' ').trim();
+  if (flattened.length === 0) {
+    return '';
+  }
+  return flattened.length > BODY_SNIPPET_LIMIT
+    ? `${flattened.slice(0, BODY_SNIPPET_LIMIT)}…`
+    : flattened;
+}
+
+/**
+ * Builds an actionable detail string for a non-JSON API response.
+ *
+ * The wording names the deployment fault this almost always is, because the
+ * raw symptom (a JSON parse failure, or a bare "Network Error") is opaque: the
+ * request reached *something*, and that something was not the API.
+ */
+function describeNonJsonBody(response: Response, contentType: string, bodyText: string): string {
+  const described = contentType || 'an unknown content type';
+  const snippet = bodySnippet(bodyText);
+  const where = response.url ? ` from ${response.url}` : '';
+  return (
+    `Expected a JSON API response${where} but received ${described} ` +
+    `(HTTP ${response.status}). This usually means the request was answered by ` +
+    `something in front of the API — an SPA fallback route, a CDN or proxy error ` +
+    `page, or a sign-in redirect — rather than by the API itself.` +
+    (snippet ? ` Body started with: ${snippet}` : '')
+  );
+}
+
+/**
+ * Whether an error reports that the API answered with a non-JSON body.
+ *
+ * Callers use this to distinguish "the deployment is serving the wrong thing at
+ * this URL" from a genuine API-reported failure.
+ */
+export function isNonJsonResponseError(error: unknown): boolean {
+  return error instanceof ApiClientError && error.apiError?.type === 'non-json-response';
+}
+
 /**
  * Custom error class for API errors.
  *
@@ -80,22 +147,53 @@ export class ApiClientError extends Error {
    *
    * Attempts to parse the response body as JSON to extract error details.
    *
+   * When the body is NOT JSON the error says so explicitly, naming the
+   * content type and quoting the start of the body. A plain "Network Error"
+   * for an HTML body hides the single most common deployment fault: something
+   * in front of the API (an SPA fallback route, a CDN error page, a sign-in
+   * redirect) answered instead of the API, so the caller was never talking to
+   * the API at all. See {@link describeNonJsonBody}.
+   *
    * @param response - The failed fetch Response object
    * @returns ApiClientError instance
    */
   static async fromResponse(response: Response): Promise<ApiClientError> {
     let apiError: ApiError | undefined;
 
+    const contentType = readContentType(response);
+    let bodyText = '';
     try {
-      apiError = (await response.json()) as ApiError;
+      bodyText = await response.text();
     } catch {
-      // Response body is not JSON, create a generic error
-      apiError = {
-        type: 'unknown',
-        title: 'Network Error',
-        status: response.status,
-        detail: response.statusText,
-      };
+      bodyText = '';
+    }
+
+    try {
+      apiError = JSON.parse(bodyText) as ApiError;
+    } catch {
+      apiError = undefined;
+    }
+
+    if (apiError === null || typeof apiError !== 'object') {
+      apiError = undefined;
+    }
+
+    if (!apiError) {
+      // Response body is not JSON. Say what the server actually sent instead
+      // of collapsing every non-JSON failure into "Network Error".
+      apiError = looksLikeMarkup(contentType, bodyText)
+        ? {
+            type: 'non-json-response',
+            title: 'Unexpected non-JSON response',
+            status: response.status,
+            detail: describeNonJsonBody(response, contentType, bodyText),
+          }
+        : {
+            type: 'unknown',
+            title: 'Network Error',
+            status: response.status,
+            detail: response.statusText,
+          };
     }
 
     const message = apiError.detail
@@ -103,6 +201,24 @@ export class ApiClientError extends Error {
       : (apiError.title ?? `HTTP ${response.status}`);
 
     return new ApiClientError(message, response.status, apiError);
+  }
+
+  /**
+   * Creates an error for an otherwise-successful response whose body is not the
+   * JSON the endpoint is contracted to return.
+   *
+   * Without this the failure surfaces as a bare `SyntaxError: Unexpected token
+   * '<'` from `JSON.parse`, which says nothing about the request that produced
+   * it. {@link isNonJsonResponseError} identifies the resulting error.
+   */
+  static fromNonJsonBody(response: Response, bodyText: string): ApiClientError {
+    const apiError: ApiError = {
+      type: 'non-json-response',
+      title: 'Unexpected non-JSON response',
+      status: response.status,
+      detail: describeNonJsonBody(response, readContentType(response), bodyText),
+    };
+    return new ApiClientError(`${apiError.title}: ${apiError.detail}`, response.status, apiError);
   }
 
   /**

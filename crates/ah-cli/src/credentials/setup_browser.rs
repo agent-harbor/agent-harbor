@@ -51,8 +51,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_credentials::forwarding_setup::{
-    BrowserError, ElementInfo, Locator, MailProvider, PageSnapshot, PlaybookError, PlaybookTarget,
-    SetupBrowser, VisibilityEvidence, WindowBounds, WindowMode, WindowPlacement,
+    BrowserError, ElementInfo, ElementRef, FoundText, Locator, MailProvider, Outline, PageSnapshot,
+    PlaybookError, PlaybookTarget, RefAction, SetupBrowser, VisibilityEvidence, WindowBounds,
+    WindowMode, WindowPlacement,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -101,6 +102,31 @@ pub struct SetupBrowserOptions {
     pub profile: SetupProfile,
     /// The display.
     pub display: SetupDisplay,
+}
+
+/// What [`ElectronSetupBrowser::open_for_origins`] opens (Tier 2).
+#[derive(Debug, Clone)]
+pub struct AgentSetupBrowserOptions {
+    /// The operator-confirmed origins the window may load and act on.
+    pub settings_origins: Vec<String>,
+    /// Production, or a hermetic mock (the display rule).
+    pub target: PlaybookTarget,
+    /// The first URL (on one of the origins).
+    pub start_url: String,
+    /// The user-data directory.
+    pub profile: SetupProfile,
+    /// The display.
+    pub display: SetupDisplay,
+}
+
+/// The window either open opens.
+struct SetupWindow {
+    settings_origins: Vec<String>,
+    dialog_origins: Vec<String>,
+    target: PlaybookTarget,
+    start_url: String,
+    profile: SetupProfile,
+    display: SetupDisplay,
 }
 
 /// What closing the window reports.
@@ -342,8 +368,9 @@ pub(crate) fn compositor_placement_possible(
         && session_socket.or(inherited).is_some_and(|socket| !socket.trim().is_empty())
 }
 
-/// The `setupBrowserOpen` request. It has no headless, offscreen or
-/// browser-argument field: the host's window is always headed.
+/// The `setupBrowserOpen` request of a Tier-1 provider (the unit test's view
+/// of [`open_request_for`]).
+#[cfg(test)]
 pub(crate) fn open_request(
     provider: MailProvider,
     target: &PlaybookTarget,
@@ -351,11 +378,30 @@ pub(crate) fn open_request(
     executable: &Path,
     user_data_dir: &Path,
 ) -> Value {
+    open_request_for(
+        &target.settings_origins(provider),
+        &target.dialog_origins(provider),
+        start_url,
+        executable,
+        user_data_dir,
+    )
+}
+
+/// The `setupBrowserOpen` request for `settings_origins` (a provider's, or
+/// for Tier 2 the operator-confirmed web-mail origins). It has no headless,
+/// offscreen or browser-argument field: the host's window is always headed.
+pub(crate) fn open_request_for(
+    settings_origins: &[String],
+    dialog_origins: &[String],
+    start_url: &str,
+    executable: &Path,
+    user_data_dir: &Path,
+) -> Value {
     json!({
         "executablePath": executable.to_string_lossy(),
         "userDataDir": user_data_dir.to_string_lossy(),
-        "settingsOrigins": target.settings_origins(provider),
-        "dialogOrigins": target.dialog_origins(provider),
+        "settingsOrigins": settings_origins,
+        "dialogOrigins": dialog_origins,
         "startUrl": start_url,
         "timeoutMs": OPEN_TIMEOUT.as_millis() as u64,
     })
@@ -380,6 +426,7 @@ fn browser_error(error: &anyhow::Error, locator: Option<&Locator>) -> BrowserErr
         "wrong-element" => BrowserError::WrongElement(what),
         "refused" => BrowserError::Refused(what, rpc.message.clone()),
         "too-many" => BrowserError::TooMany(what),
+        "stale-reference" => BrowserError::StaleReference(what),
         "window-closed" | "session-not-found" => BrowserError::WindowClosed,
         _ => BrowserError::Navigation(rpc.message.clone()),
     }
@@ -415,12 +462,37 @@ impl ElectronSetupBrowser {
     /// open the window on `options.start_url`, and prove it is visible. Every
     /// failure happens here, before the caller creates anything.
     pub async fn open(options: SetupBrowserOptions) -> Result<Self> {
-        tokio::task::spawn_blocking(move || Self::open_blocking(options))
+        let window = SetupWindow {
+            settings_origins: options.target.settings_origins(options.provider),
+            dialog_origins: options.target.dialog_origins(options.provider),
+            target: options.target,
+            start_url: options.start_url,
+            profile: options.profile,
+            display: options.display,
+        };
+        tokio::task::spawn_blocking(move || Self::open_blocking(window))
             .await
             .context("the setup window task failed")?
     }
 
-    fn open_blocking(options: SetupBrowserOptions) -> Result<Self> {
+    /// Tier 2: open the window on operator-confirmed `settings_origins` (a
+    /// web-mail with no playbook), with the same preflight and visibility
+    /// proof as [`Self::open`]. The first origin's page is `start_url`.
+    pub async fn open_for_origins(options: AgentSetupBrowserOptions) -> Result<Self> {
+        let window = SetupWindow {
+            settings_origins: options.settings_origins,
+            dialog_origins: Vec::new(),
+            target: options.target,
+            start_url: options.start_url,
+            profile: options.profile,
+            display: options.display,
+        };
+        tokio::task::spawn_blocking(move || Self::open_blocking(window))
+            .await
+            .context("the setup window task failed")?
+    }
+
+    fn open_blocking(options: SetupWindow) -> Result<Self> {
         let display = setup_display(&options.target, options.display, &|name| {
             std::env::var(name).ok()
         })?;
@@ -442,9 +514,9 @@ impl ElectronSetupBrowser {
                 .unwrap_or(120),
         );
         client.wait_for_ready(ready)?;
-        let request = open_request(
-            options.provider,
-            &options.target,
+        let request = open_request_for(
+            &options.settings_origins,
+            &options.dialog_origins,
             &options.start_url,
             &executable,
             &profile.browser_dir(),
@@ -759,6 +831,71 @@ impl SetupBrowser for ElectronSetupBrowser {
     async fn verify_visible(&self) -> Result<VisibilityEvidence, BrowserError> {
         let value = self.act("verifyVisible", json!({}), ACTION_TIMEOUT, None).await?;
         Self::parse(value, "visibility evidence")
+    }
+
+    async fn outline(&self) -> Result<Outline, BrowserError> {
+        let value = self.act("outline", json!({}), ACTION_TIMEOUT, None).await?;
+        Self::parse(value, "outline")
+    }
+
+    async fn read_text(&self, reference: &ElementRef) -> Result<(String, bool), BrowserError> {
+        let value = self
+            .act(
+                "readText",
+                json!({ "ref": reference }),
+                ACTION_TIMEOUT,
+                None,
+            )
+            .await
+            .map_err(|e| with_reference(e, reference))?;
+        let text = value.get("text").and_then(Value::as_str).ok_or_else(|| {
+            BrowserError::Navigation("the automation host sent a malformed text".to_string())
+        })?;
+        let truncated = value.get("truncated").and_then(Value::as_bool).unwrap_or(true);
+        Ok((text.to_string(), truncated))
+    }
+
+    async fn act_on(
+        &self,
+        reference: &ElementRef,
+        action: &RefAction,
+    ) -> Result<PageSnapshot, BrowserError> {
+        // The value (a slot's value or the confirmation code) travels in the
+        // request only; nothing here logs it.
+        let mut fields = json!({ "ref": reference, "refAction": action.name() });
+        match action {
+            RefAction::Fill(value) | RefAction::Select(value) => fields["value"] = json!(value),
+            RefAction::Click | RefAction::PressEnter | RefAction::Check(_) => {}
+        }
+        let value = self
+            .act("refAct", fields, ACTION_TIMEOUT, None)
+            .await
+            .map_err(|e| with_reference(e, reference))?;
+        Self::parse(value, "page snapshot")
+    }
+
+    async fn find_text(&self, needle: &str) -> Result<Vec<FoundText>, BrowserError> {
+        let value = self
+            .act(
+                "findText",
+                json!({ "needle": needle }),
+                ACTION_TIMEOUT,
+                None,
+            )
+            .await?;
+        Self::parse(
+            value.get("found").cloned().unwrap_or(Value::Null),
+            "text search result",
+        )
+    }
+}
+
+/// `error` naming `reference` instead of "the page" (a stale reference).
+fn with_reference(error: BrowserError, reference: &ElementRef) -> BrowserError {
+    match error {
+        BrowserError::StaleReference(_) => BrowserError::StaleReference(reference.to_string()),
+        BrowserError::WrongElement(_) => BrowserError::WrongElement(reference.to_string()),
+        other => other,
     }
 }
 

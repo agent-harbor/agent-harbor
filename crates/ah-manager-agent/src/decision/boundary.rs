@@ -33,6 +33,13 @@ use crate::decision::action::{ManagerAction, ManagerActionKind};
 ///
 /// The shortcuts compose with explicit categories: any `all` in the set turns
 /// every flag on; `none` contributes nothing (it is the empty-set shorthand).
+///
+/// `safety-prompts` is deliberately absent from the mapping. It does not
+/// describe a decision the Manager makes from a question's text — it permits
+/// answering a third-party agent's own confirmation for a destructive
+/// command — so it has no boundary flag and is read instead with
+/// [`ah_domain_types::safety_prompts_enabled`]
+/// (`specs/Agent-Safety-Prompts.md` §"Auto-accepting safety prompts").
 pub fn consent_boundary_from_categories(categories: &[AutoAnswerCategory]) -> ConsentBoundary {
     let mut boundary = ConsentBoundary {
         allow_continue: true,
@@ -56,6 +63,9 @@ pub fn consent_boundary_from_categories(categories: &[AutoAnswerCategory]) -> Co
             // whatever the rest of the set implies; on its own it leaves only
             // `allow_continue`).
             AutoAnswerCategory::None => {}
+            // Not a boundary flag: see the mapping note above. Named here only
+            // because the match is exhaustive.
+            AutoAnswerCategory::SafetyPrompts => {}
         }
     }
     boundary

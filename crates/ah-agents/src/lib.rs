@@ -172,7 +172,13 @@ pub mod pending_request;
 pub mod process_pool;
 pub mod prompt_stdin;
 pub mod pty_running_agent;
+pub mod request_capture;
 pub mod resumed_session;
+// The headless half of the safety-prompt gate: the MCP permission-prompt tool
+// Claude Code consults in `-p`, where there is no confirmation screen for a
+// keystroke driver to read (`specs/Agent-Safety-Prompts.md` § "Auto-accepting
+// safety prompts", the Headless sessions bullet).
+pub mod safety_permission_prompt;
 pub mod session;
 pub mod session_entry;
 pub mod shared_process;
@@ -212,6 +218,10 @@ pub mod session_identity;
 // Live scheduled and background work of migrated sessions
 // (specs/Native-Session-Migration.md R6, R7)
 pub mod session_live_state;
+
+// Agent Harbor's own test sessions in real native stores
+// (specs/Fleet-Session-Archive.md §6, §7)
+pub mod session_pollution;
 
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]

@@ -36,6 +36,7 @@
  */
 
 import { answerOwnedQuestion } from '../../../lib/answer-owned-question';
+import { SIGN_IN_COMMAND, isSignInRequired } from '../../../lib/chat-history-access';
 import { formatLastActivity, sortByLastActivity } from '../../../lib/chat-history-time';
 import {
   Show,
@@ -549,21 +550,29 @@ export interface ChatHistorySessionDetailDto {
  * `GET /api/v1/chat-history/sessions` (§7.1 of
  * `specs/Encrypted-Chat-History-Database.md`), as `historyQueryToRestParams`
  * maps them from the search box's query; no `kind` means both kinds.
+ *
+ * `signInRequired` is set when the daemon refused the request because this
+ * WebUI has not signed in (SDS5), so the sidebar can say so instead of
+ * showing an empty history.
  */
 async function fetchChatHistorySessions(
   params: Record<string, string>,
-): Promise<ChatHistorySessionItemDto[]> {
+): Promise<{ items: ChatHistorySessionItemDto[]; signInRequired: boolean }> {
+  const none = { items: [], signInRequired: false };
   if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
-    return [];
+    return none;
   }
   try {
     const search = new URLSearchParams(params);
     const response = await window.fetch(`/api/v1/chat-history/sessions?${search.toString()}`);
-    if (!response || !response.ok) return [];
+    if (!response) return none;
+    if (!response.ok) {
+      return { items: [], signInRequired: await isSignInRequired(response) };
+    }
     const data = (await response.json()) as ChatHistorySessionsResponseDto;
-    return Array.isArray(data?.items) ? data.items : [];
+    return { items: Array.isArray(data?.items) ? data.items : [], signInRequired: false };
   } catch {
-    return [];
+    return none;
   }
 }
 
@@ -1255,6 +1264,8 @@ function TaskDetailsPageInner() {
   const [unifiedSidebarSessions, setUnifiedSidebarSessions] = createSignal<
     ChatHistorySessionItemDto[]
   >([]);
+  // SDS5: the daemon refused the history because this WebUI has not signed in.
+  const [historySignInRequired, setHistorySignInRequired] = createSignal(false);
   const [selectedChatSessionId, setSelectedChatSessionId] = createSignal<string | null>(null);
   const [activeChatSession, setActiveChatSession] =
     createSignal<ChatHistorySessionDetailDto | null>(null);
@@ -1281,9 +1292,10 @@ function TaskDetailsPageInner() {
     if (!clientMounted()) return;
     const params = historyQueryToRestParams(parsedSidebarQuery(), { limit: 100 });
     let cancelled = false;
-    void fetchChatHistorySessions(params).then(items => {
+    void fetchChatHistorySessions(params).then(({ items, signInRequired }) => {
       if (!cancelled) {
         setUnifiedSidebarSessions(items);
+        setHistorySignInRequired(signInRequired);
       }
     });
     onCleanup(() => {
@@ -2656,6 +2668,20 @@ function TaskDetailsPageInner() {
                 />
               </div>
               <div class="flex-1 space-y-0.5 overflow-y-auto p-2">
+                <Show when={historySignInRequired()}>
+                  <div
+                    role="status"
+                    data-testid="history-sign-in-required"
+                    class="mb-2 rounded-lg border border-bdr bg-surface-card px-3 py-2 text-xs text-secondary"
+                  >
+                    <p class="font-medium text-primary">Sign in to see your history</p>
+                    <p class="mt-1">
+                      This window is not signed in to the Agent Harbor daemon, so it cannot show
+                      past sessions and chats. Run <code class="font-mono">{SIGN_IN_COMMAND}</code>{' '}
+                      in a terminal to open a signed-in window.
+                    </p>
+                  </div>
+                </Show>
                 <For each={filteredCodingTaskHistoryItems()}>
                   {item => <TaskListItem {...item} />}
                 </For>

@@ -313,6 +313,49 @@ pub struct ReconcileFleetResponse {
     pub result_json: Vec<u8>,
 }
 
+/// [`MintUiCredentialRequest::kind`]: a single-use WebUI login code.
+pub const UI_CREDENTIAL_LOGIN_CODE: u8 = 1;
+/// [`MintUiCredentialRequest::kind`]: the Electron GUI's bearer token.
+pub const UI_CREDENTIAL_GUI_TOKEN: u8 = 2;
+
+/// SDS5: ask the daemon for a UI credential (`specs/Sensitive-Data-Sources.md`
+/// § "Daemon authentication as implemented"). Loopback HTTP has no route that
+/// mints one; only this request does, and the daemon answers it only for a
+/// peer it attests as unsandboxed (and, on macOS, signed like the daemon).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MintUiCredentialRequest {
+    pub request_id: u64,
+    /// [`UI_CREDENTIAL_LOGIN_CODE`] or [`UI_CREDENTIAL_GUI_TOKEN`].
+    pub kind: u8,
+}
+
+/// Reply to [`MintUiCredentialRequest`]: the secret when `ok`, the refusal
+/// reason in `error` otherwise.
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MintUiCredentialResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    /// The credential. Never rendered by `Debug`.
+    pub secret: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+// Manual `Debug`: `ControlResponse` derives it and replies are logged on
+// unexpected-reply paths, so the secret must not be part of the rendering.
+impl std::fmt::Debug for MintUiCredentialResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintUiCredentialResponse")
+            .field("request_id", &self.request_id)
+            .field("ok", &self.ok)
+            .field(
+                "secret",
+                &format_args!("[REDACTED; {} bytes]", self.secret.len()),
+            )
+            .field("error", &String::from_utf8_lossy(&self.error))
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct SubscribeAckResponse {
     pub request_id: u64,
@@ -358,6 +401,7 @@ pub enum ControlRequest {
     OpenSessionSocketTunnel(OpenSessionSocketTunnelRequest),
     SendPrompt(SendPromptRequest),
     ReconcileFleet(ReconcileFleetRequest),
+    MintUiCredential(MintUiCredentialRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -386,6 +430,7 @@ pub enum ControlResponse {
     OpenSessionSocketTunnel(OpenSessionSocketTunnelResponse),
     SendPrompt(SendPromptResponse),
     ReconcileFleet(ReconcileFleetResponse),
+    MintUiCredential(MintUiCredentialResponse),
 }
 
 impl ControlRequest {
@@ -408,6 +453,7 @@ impl ControlRequest {
             ControlRequest::OpenSessionSocketTunnel(r) => r.request_id,
             ControlRequest::SendPrompt(r) => r.request_id,
             ControlRequest::ReconcileFleet(r) => r.request_id,
+            ControlRequest::MintUiCredential(r) => r.request_id,
         }
     }
 
@@ -523,6 +569,27 @@ mod tests {
         resp.write_to(&mut a).await.expect("write");
         let decoded = ControlResponse::read_from(&mut b).await.expect("read");
         assert_eq!(decoded, resp);
+    }
+
+    /// SDS5: the UI-credential exchange round-trips, and a reply's `Debug`
+    /// rendering (used on unexpected-reply paths) never carries the secret.
+    #[tokio::test]
+    async fn mint_ui_credential_round_trips_and_debug_redacts_the_secret() {
+        round_trip_request(ControlRequest::MintUiCredential(MintUiCredentialRequest {
+            request_id: 9,
+            kind: UI_CREDENTIAL_GUI_TOKEN,
+        }))
+        .await;
+        let reply = MintUiCredentialResponse {
+            request_id: 9,
+            ok: true,
+            secret: b"invented-ui-secret".to_vec(),
+            error: Vec::new(),
+        };
+        round_trip_response(ControlResponse::MintUiCredential(reply.clone())).await;
+        let rendered = format!("{:?}", ControlResponse::MintUiCredential(reply));
+        assert!(!rendered.contains("invented-ui-secret"), "{rendered}");
+        assert!(rendered.contains("REDACTED"), "{rendered}");
     }
 
     #[tokio::test]

@@ -117,6 +117,8 @@ use utoipa::OpenApi;
         crate::handlers::login_mailboxes::open_pending_login,
         crate::handlers::login_mailboxes::take_pending_login,
         crate::handlers::login_mailboxes::close_pending_login,
+        crate::handlers::login_mailboxes::list_login_mailbox_arrivals,
+        crate::handlers::login_mailboxes::activate_login_mailbox,
     ),
     components(
         schemas(
@@ -211,6 +213,10 @@ use utoipa::OpenApi;
             ah_rest_api_contract::OpenPendingLoginRequest,
             ah_rest_api_contract::OpenPendingLoginResponse,
             ah_rest_api_contract::TakePendingLoginResponse,
+            ah_rest_api_contract::LoginMailboxArrival,
+            ah_rest_api_contract::ActivateLoginMailboxRequest,
+            ah_rest_api_contract::PositiveProbeRecord,
+            ah_rest_api_contract::NegativeProbeRecord,
             ah_rest_api_contract::ProblemDetails,
             ErrorResponse,
             UnauthorizedError,

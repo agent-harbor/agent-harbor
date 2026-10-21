@@ -364,8 +364,32 @@ pub enum SessionWatcherError {
     Timeout,
 }
 
+impl SessionWatcherError {
+    /// The byte offset of the entry that failed to parse, for a parse error.
+    pub fn offset(&self) -> Option<u64> {
+        match self {
+            Self::JsonParse { offset, .. } => Some(*offset),
+            _ => None,
+        }
+    }
+}
+
 /// Result type for session watcher operations.
 pub type SessionWatcherResult<T> = Result<T, SessionWatcherError>;
+
+/// One session of a SQLite store that holds many (OpenCode `opencode.db`,
+/// Goose `sessions.db`), as a reader that covers the whole store lists it
+/// (`ah session-file audit`, `specs/Fleet-Session-Archive.md` §6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteStoreSession {
+    /// The session's id, to pin a watcher to.
+    pub id: String,
+    /// The working directory its row records, when it records one.
+    pub cwd: Option<String>,
+    /// How many messages the store holds for it. A session with none has
+    /// nothing to convert.
+    pub message_count: u64,
+}
 
 /// Counts the entries a line-oriented watcher could not parse.
 ///
@@ -375,10 +399,17 @@ pub type SessionWatcherResult<T> = Result<T, SessionWatcherError>;
 /// reports the count once in its summary: a file that is mostly unparseable
 /// would otherwise flood the terminal with one warning per line
 /// (`specs/Native-Session-Migration.md` R2).
+///
+/// It also remembers the byte offsets of the failed entries (up to
+/// [`EntryParseFailures::MAX_RECORDED_OFFSETS`]), so that a reader that
+/// accounts for every record of a file, such as `ah session-file audit`
+/// (`specs/Fleet-Session-Archive.md` §6), can tell which records the watcher
+/// rejected without seeing the error text, which may quote the record.
 #[derive(Debug, Default)]
 pub struct EntryParseFailures {
     count: std::sync::atomic::AtomicU64,
     quiet: std::sync::atomic::AtomicBool,
+    offsets: std::sync::Mutex<Vec<u64>>,
 }
 
 impl EntryParseFailures {
@@ -392,9 +423,21 @@ impl EntryParseFailures {
         self.quiet.store(quiet, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// How many failed-entry offsets are remembered. A file with more
+    /// failures than this is still counted in full by [`Self::count`].
+    pub const MAX_RECORDED_OFFSETS: usize = 100_000;
+
     /// Count one failure, and log it unless quiet.
     pub fn record(&self, watcher: &str, offset: Option<u64>, error: &dyn std::fmt::Display) {
         self.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(offset) = offset {
+            // A poisoned lock only means another recorder panicked mid-push;
+            // the vector is still a valid list of offsets.
+            let mut offsets = self.offsets.lock().unwrap_or_else(|poison| poison.into_inner());
+            if offsets.len() < Self::MAX_RECORDED_OFFSETS {
+                offsets.push(offset);
+            }
+        }
         let offset = offset.map(|offset| format!(" at offset {offset}")).unwrap_or_default();
         if self.quiet.load(std::sync::atomic::Ordering::Relaxed) {
             tracing::trace!("{watcher}: Error parsing entry{offset}: {error}");
@@ -406,6 +449,12 @@ impl EntryParseFailures {
     /// Failures recorded so far.
     pub fn count(&self) -> u64 {
         self.count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The byte offsets of the failed entries that carried one, in the order
+    /// they failed (at most [`Self::MAX_RECORDED_OFFSETS`]).
+    pub fn offsets(&self) -> Vec<u64> {
+        self.offsets.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
     }
 }
 
@@ -1184,6 +1233,8 @@ mod tests {
         failures.set_quiet(true);
         failures.record("Test", None, &"bad line");
         assert_eq!(failures.count(), 2);
+        // Only the failure that carried an offset is located.
+        assert_eq!(failures.offsets(), vec![3]);
     }
 
     #[test]

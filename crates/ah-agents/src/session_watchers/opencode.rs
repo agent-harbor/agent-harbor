@@ -104,7 +104,7 @@ use uuid::Uuid;
 
 use super::{
     DEFAULT_POLL_INTERVAL, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult,
+    SessionWatcherError, SessionWatcherResult, SqliteStoreSession,
 };
 
 // ============================================================================
@@ -1198,6 +1198,69 @@ impl OpenCodeSessionWatcher {
     pub fn select_sqlite_session(
         db_path: &Path,
     ) -> SessionWatcherResult<Option<OpenCodeSqliteSession>> {
+        Ok(Self::query_sqlite_sessions(db_path, None)?.into_iter().next())
+    }
+
+    /// The `session` row of `session_id` in the SQLite store `db_path`, for
+    /// a reader that reads one named session of a store holding many (`ah
+    /// session-file audit`, `specs/Fleet-Session-Archive.md` §6). `None`
+    /// when the store has no such session.
+    pub fn sqlite_session_by_id(
+        db_path: &Path,
+        session_id: &str,
+    ) -> SessionWatcherResult<Option<OpenCodeSqliteSession>> {
+        Ok(Self::query_sqlite_sessions(db_path, Some(session_id))?.into_iter().next())
+    }
+
+    /// Every session of the SQLite store `db_path`, most recently updated
+    /// first, with its working directory and how many messages it holds.
+    ///
+    /// A reader that covers the whole store, such as `ah session-file audit`
+    /// (`specs/Fleet-Session-Archive.md` §6), reads each one through a watcher
+    /// pinned to its id ([`Self::new_pinned`]).
+    pub fn list_sqlite_sessions(db_path: &Path) -> SessionWatcherResult<Vec<SqliteStoreSession>> {
+        let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
+        // OpenCode's store is a foreign file; a one-shot read gets the full
+        // untrusted-database hardening, `quick_check` included.
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        let directory_column = Self::sqlite_directory_column(&conn)?;
+        let query = format!(
+            "SELECT id, {directory_column}, \
+             (SELECT COUNT(*) FROM message WHERE message.session_id = session.id) \
+             FROM session {SQLITE_SESSION_RECENCY_ORDER}"
+        );
+        let mut stmt = conn.prepare(&query).map_err(sqlite_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(SqliteStoreSession {
+                    id: row.get(0)?,
+                    cwd: row
+                        .get::<_, Option<String>>(1)?
+                        .filter(|directory| !directory.trim().is_empty()),
+                    message_count: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
+                })
+            })
+            .map_err(sqlite_error)?;
+        rows.map(|row| row.map_err(sqlite_error)).collect()
+    }
+
+    /// `directory` when the store's `session` table has that column, else
+    /// `NULL` (older stores).
+    fn sqlite_directory_column(conn: &rusqlite::Connection) -> SessionWatcherResult<&'static str> {
+        let has_directory = conn
+            .prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = 'directory'")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        Ok(if has_directory { "directory" } else { "NULL" })
+    }
+
+    /// The `session` rows of `db_path` in recency order: the most recent
+    /// one, or the one named `session_id`.
+    fn query_sqlite_sessions(
+        db_path: &Path,
+        session_id: Option<&str>,
+    ) -> SessionWatcherResult<Vec<OpenCodeSqliteSession>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // OpenCode's store is a foreign file; a one-shot read gets the full
         // untrusted-database hardening, `quick_check` included.
@@ -1206,27 +1269,31 @@ impl OpenCodeSessionWatcher {
         let session_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
             .map_err(sqlite_error)?;
-        let has_directory = conn
-            .prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = 'directory'")
-            .and_then(|mut stmt| stmt.exists([]))
-            .map_err(sqlite_error)?;
-        let query = if has_directory {
-            format!("SELECT id, directory FROM session {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1")
-        } else {
-            format!("SELECT id, NULL FROM session {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1")
-        };
-        let row = conn.query_row(&query, [], |row| {
+        let session_count = usize::try_from(session_count).unwrap_or(usize::MAX);
+        let directory_column = Self::sqlite_directory_column(&conn)?;
+        let select = format!("SELECT id, {directory_column} FROM session");
+        let mut stmt = match session_id {
+            Some(_) => conn.prepare(&format!("{select} WHERE id = ?1")),
+            None => conn.prepare(&format!("{select} {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1")),
+        }
+        .map_err(sqlite_error)?;
+        let row = |row: &rusqlite::Row<'_>| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        });
-        match row {
-            Ok((id, directory)) => Ok(Some(OpenCodeSqliteSession {
+        };
+        let rows = match session_id {
+            Some(id) => stmt.query_map([id], row),
+            None => stmt.query_map([], row),
+        }
+        .map_err(sqlite_error)?;
+        rows.map(|row| {
+            let (id, directory) = row.map_err(sqlite_error)?;
+            Ok(OpenCodeSqliteSession {
                 id,
                 directory: directory.filter(|directory| !directory.trim().is_empty()),
-                session_count: usize::try_from(session_count).unwrap_or(usize::MAX),
-            })),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(sqlite_error(e)),
-        }
+                session_count,
+            })
+        })
+        .collect()
     }
 
     fn read_latest_sqlite_events(
@@ -3175,6 +3242,63 @@ mod tests {
             .expect("create empty schema");
         assert_eq!(
             OpenCodeSessionWatcher::select_sqlite_session(&empty).expect("select"),
+            None
+        );
+    }
+
+    /// A store-wide reader lists every session, most recent first, with its
+    /// directory and message count (an empty session has nothing to
+    /// convert), and looks one up by id; an unknown id is `None`.
+    #[test]
+    fn test_list_sqlite_sessions_and_lookup_by_id() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        conn.execute_batch("ALTER TABLE session ADD COLUMN directory TEXT")
+            .expect("add directory column");
+        conn.execute(
+            "INSERT INTO session (id, time_created, time_updated, directory) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["ses_empty", 5_i64, 50_i64, "/work/empty"],
+        )
+        .expect("insert empty session");
+        drop(conn);
+        let messages_of_first = {
+            let conn = Connection::open(&db_path).expect("open sqlite db");
+            conn.query_row(
+                "SELECT COUNT(*) FROM message WHERE session_id = 'ses_sqlite'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("count messages")
+        };
+        assert!(messages_of_first > 0, "the fixture session has messages");
+
+        let sessions = OpenCodeSessionWatcher::list_sqlite_sessions(&db_path).expect("list");
+        assert_eq!(
+            sessions,
+            vec![
+                SqliteStoreSession {
+                    id: "ses_empty".to_string(),
+                    cwd: Some("/work/empty".to_string()),
+                    message_count: 0,
+                },
+                SqliteStoreSession {
+                    id: "ses_sqlite".to_string(),
+                    cwd: None,
+                    message_count: messages_of_first as u64,
+                },
+            ]
+        );
+        assert_eq!(
+            OpenCodeSessionWatcher::sqlite_session_by_id(&db_path, "ses_sqlite").expect("lookup"),
+            Some(OpenCodeSqliteSession {
+                id: "ses_sqlite".to_string(),
+                directory: None,
+                session_count: 2,
+            })
+        );
+        assert_eq!(
+            OpenCodeSessionWatcher::sqlite_session_by_id(&db_path, "ses_missing").expect("lookup"),
             None
         );
     }

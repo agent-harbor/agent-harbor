@@ -20,6 +20,7 @@ use ah_bot_manager::adapters::email::DkimResult;
 use ah_bot_manager::adapters::email::mime::ParsedEmail;
 use ah_bot_manager::{ChatOrgInstallStore, ChatWebhookDeliveryStore, EMAIL_CHANNEL_TYPE};
 use ah_credentials::email_imap_source::parse_inbound_email;
+use ah_credentials::inbound_address::ParsedInboundAddress;
 use ah_credentials::login_mailboxes::{LoginDeliveryError, LoginMailboxes};
 use ah_local_db::{Database, DatabaseBackend, LoginMailKey};
 
@@ -129,6 +130,23 @@ impl PurposeHandler for LoginLinkHandler {
             // handler failing (audited as handler_failed), not a drop reason.
             Err(LoginDeliveryError::Store(error)) => Err(HandlerError(error.to_string())),
             Err(refusal) => Ok(HandlerOutcome::Dropped(refusal.as_str())),
+        }
+    }
+
+    async fn unauthenticated(
+        &self,
+        mailbox: &ParsedInboundAddress,
+        from_domain: &str,
+        reason: &'static str,
+    ) {
+        // The arrival record of a registered mailbox only; nothing else of
+        // the message is kept.
+        if let Err(error) = self
+            .mailboxes
+            .record_unauthenticated(mailbox, from_domain, reason, Utc::now())
+            .await
+        {
+            tracing::warn!(%error, "inbound email: could not record an unauthenticated arrival");
         }
     }
 }

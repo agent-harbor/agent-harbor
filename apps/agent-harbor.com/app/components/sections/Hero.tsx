@@ -35,17 +35,30 @@ export default function Hero() {
     <section className="pt-24 pb-0 px-8 max-w-7xl mx-auto flex flex-col items-center text-center">
       <div className="inline-block px-4 py-1.5 mb-6 border border-outline-variant/40 rounded-full bg-surface-container-low">
         <span className="font-label text-xs tracking-widest uppercase text-on-surface-variant">
-          Long horizon agent orchestration layer
+          The Control Plane for Agentic Organisations
         </span>
       </div>
 
-      <h1 className="font-headline text-5xl md:text-7xl font-bold tracking-tight mb-8 text-on-surface max-w-4xl">
+      <h1 className="font-headline text-5xl md:text-7xl font-bold tracking-tight mb-6 text-on-surface max-w-4xl">
         Deploy Fleets of <span className="text-primary">Agents</span>
       </h1>
 
-      <p className="font-body text-xl text-on-surface-variant max-w-2xl mb-8" data-no-matrix-hover>
-        Deploy, observe, and debug complex engineering workflows in sandboxed environments 10x more
-        performant than git worktrees.
+      <p
+        className="font-body text-xl md:text-2xl text-on-surface-variant max-w-3xl mb-6 leading-relaxed"
+        data-no-matrix-hover
+      >
+        Efficiently manage hundreds of concurrent agents on tasks across development, marketing,
+        finance and legal. A one stop solution for building fully agentic companies.
+      </p>
+
+      <p
+        className="font-body text-sm md:text-base text-on-surface-variant/80 max-w-2xl mb-8"
+        data-no-matrix-hover
+      >
+        Brief an executive Manager Agent or prefix any CLI agent with{' '}
+        <code className="font-mono text-primary">ah</code> — backed by copy-on-write filesystem
+        sandboxes, self-healing anti-halting supervision, and fleet orchestration across macOS,
+        Linux, Windows, and your cloud.
       </p>
 
       <div className="flex w-full flex-col items-center gap-5 mb-12">

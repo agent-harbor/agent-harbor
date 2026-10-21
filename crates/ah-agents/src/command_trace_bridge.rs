@@ -75,6 +75,7 @@ pub mod relay_takeover;
 
 use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart, FileWrite, Request};
 use ah_command_trace_server::CommandTraceServer;
+use ah_command_trace_server::exec_policy::RemovalPolicy;
 use ah_core::task_manager::SessionEvent;
 use chrono::{DateTime, TimeZone, Utc};
 use std::path::{Path, PathBuf};
@@ -106,6 +107,13 @@ pub struct CommandTraceBridgeConfig {
     /// Another bridge's endpoint every trace notification this bridge receives
     /// is also relayed to ([`Self::with_upstream`]).
     pub upstream: Option<PathBuf>,
+    /// The session's removal policy, making this bridge the authority the
+    /// shim asks before it execs a destructive-class command
+    /// ([`Self::with_exec_policy`]). `None` leaves the exec-time veto
+    /// unserved, and an `ExecCheck` that reaches an unserved bridge is
+    /// **denied**, because a shim that asked has such a command in hand.
+    /// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+    pub exec_policy: Option<RemovalPolicy>,
 }
 
 impl CommandTraceBridgeConfig {
@@ -116,6 +124,7 @@ impl CommandTraceBridgeConfig {
             socket_path: socket_path.into(),
             anti_halting: None,
             upstream: None,
+            exec_policy: None,
         }
     }
 
@@ -138,6 +147,21 @@ impl CommandTraceBridgeConfig {
     #[must_use]
     pub fn with_anti_halting(mut self, setup: LiveAntiHaltingSetup) -> Self {
         self.anti_halting = Some(setup);
+        self
+    }
+
+    /// Serve this session's exec-time veto from `policy`.
+    ///
+    /// The bridge already receives every `CommandStart` the shim reports;
+    /// this makes it answer the shim's synchronous `ExecCheck` as well, which
+    /// is the only point at which a destructive command can still be stopped
+    /// with the expanded `argv` in view. The policy belongs to the session,
+    /// so it is the launcher that states it — see
+    /// `ah_command_trace_server::exec_policy::RemovalPolicy::for_session`,
+    /// whose documentation explains why the server cannot derive it.
+    #[must_use]
+    pub fn with_exec_policy(mut self, policy: RemovalPolicy) -> Self {
+        self.exec_policy = Some(policy);
         self
     }
 }
@@ -208,6 +232,7 @@ impl CommandTraceBridge {
             .upstream
             .filter(|upstream| *upstream != socket_path)
             .map(UpstreamRelay::start);
+        let exec_policy = config.exec_policy;
 
         // Spawn the server task
         let task_handle = tokio::spawn(async move {
@@ -216,6 +241,7 @@ impl CommandTraceBridge {
                 event_tx,
                 monitor_input,
                 relay,
+                exec_policy,
                 shutdown_rx,
             )
             .await
@@ -297,9 +323,16 @@ impl CommandTraceBridge {
         event_tx: broadcast::Sender<SessionEvent>,
         monitor_input: Option<LiveAntiHaltingInput>,
         relay: Option<UpstreamRelay>,
+        exec_policy: Option<RemovalPolicy>,
         shutdown_rx: oneshot::Receiver<()>,
     ) -> anyhow::Result<()> {
         let mut server = CommandTraceServer::new(&socket_path);
+        // The veto is answered by the server itself, ahead of the handler
+        // below, so a handler that said yes could never win the race for a
+        // destructive command's verdict.
+        if let Some(policy) = exec_policy {
+            server = server.with_exec_policy(policy);
+        }
 
         // Create the event handler that converts protocol requests to SessionEvents
         let event_tx = Arc::new(event_tx);

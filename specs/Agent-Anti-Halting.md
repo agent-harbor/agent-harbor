@@ -241,6 +241,42 @@ fn spawn_in_cgroup_shim(cgroup_path: &Path, argv: &[CString]) -> Result<Pid> {
 }
 ```
 
+**Adopting an already-running tree (`ah_proc_contain::linux::cgroup::adopt`):**
+
+The approaches above all place a process in its cgroup at **spawn** time. A taken-over
+command (§ "Interactive Background Management") is the other case: the agent started it and
+Agent Harbor adopts it after the fact, so there is no `fork` left to place it at. cgroup
+membership is inherited at `fork` and never applied retroactively, so adoption has to move
+**every process of the tree that exists now**, one `write` of its pid to `cgroup.procs` each.
+From then on the spawned container's guarantee holds again: anything those processes fork is
+born inside the cgroup — `setsid()` and a double fork included — and `cgroup.kill` ends all of
+them atomically.
+
+- **Where the cgroup goes**: into the caller's **own** cgroup, read from `/proc/self/cgroup`'s
+  unified (`0::`) line. That is the only directory an unprivileged Agent Harbor is guaranteed
+  to be able to create a child of (under systemd, the session's delegated scope); the
+  `/sys/fs/cgroup/ah` root of `[anti_halting.process_grouping]` needs root. Moving a process
+  between cgroups also needs write access to the **common ancestor**'s `cgroup.procs`, which
+  holds because the target is a descendant of this process and so already inside that scope.
+- **The gap adoption cannot close**: a descendant that forked and was already gone from the
+  walk's view when the tree was listed is never moved. The adoption therefore re-lists and
+  re-admits until a pass finds nothing new, and the identity-pinned PPID walk
+  (§ "macOS: Process-Tree Snapshot Termination", which Linux runs too) stays as the backstop
+  for the rest. This tier **adds** a cgroup to the walk rather than replacing it: the cgroup
+  reaches what reparented away from the walk, the walk reaches what was outside the cgroup
+  when it was made.
+- **Best effort**: a host with no cgroup v2, no delegation of the session's own cgroup, or a
+  read-only `/sys/fs/cgroup` gets no cgroup tier and is contained by the walk alone. That is
+  reported at `DEBUG`, never silently treated as containment.
+- **A name that is already taken by a cgroup holding processes is refused**, because
+  everything the handle does afterwards (`cgroup.kill`, `rmdir`) would reach them.
+- **Exit paths**: an owner that terminates the tree removes the directory once it is empty; an
+  owner that reserved a tree and then did **not** take it over releases it instead — the tree
+  is moved back to the parent cgroup **alive** and the directory removed, because that command
+  is still the agent's. A handle dropped while the cgroup still holds processes leaves the
+  directory for whoever terminates them, and after a crash that is the recovery sweep, which
+  finds it through the lease's `cgroup_paths`.
+
 **Tier B Implementation (cgroup v2 without freeze/kill):**
 
 ```rust
@@ -555,10 +591,30 @@ stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatfo
 - **Early stop**: escalation stops at the first level whose merged classification reaches 0.9
   (`EngineConfig::early_stop_confidence`) or at the configured `level`. Levels merge: an
   agreeing level keeps the higher confidence and both levels' evidence; a disagreeing one wins
-  only with higher confidence, and the losing reading stays in the evidence.
+  only with higher confidence, and the losing reading stays in the evidence. Two exceptions,
+  both about asking a question before answering it:
+  - **`Unknown` is not a finding.** "I am certain it is none of these" neither supersedes a
+    reading that named something nor stops the ladder, however high its confidence — it is
+    precisely the state the next level exists to resolve. A level can reach it honestly with a
+    high number: Linux's L1 aggregates its per-thread readings by how far they agree, and a
+    single-threaded process in no syscall at all (what a busy loop _is_) gives `Unknown` at
+    100%. So L1 caps an unnamed reading and keeps L0's where L0 had one, the merge records a
+    later `Unknown` as evidence only, and the early stop ignores confidence about `Unknown`.
+  - **A progress-aware diagnosis never stops at L0**, whatever L0's confidence. Progress is a
+    rate and L0 takes only the first of the two samples one needs, so a ladder that ended
+    there would conclude a command stalled without ever having asked whether it was working
+    (`sleep 600`'s `wchan` alone reads as a confident `WaitingForEvent` on Linux, and so does
+    any command between two pieces of work). L1 is where the second sample is taken — the
+    level the table above calls the one "a progressing command ends at".
 - **Progress**: the engine samples the **whole tree's** CPU time, system calls and file I/O
   (accumulated per pid, so an exiting child is not negative progress) plus the command's
-  output byte counter, and feeds them to the EWMA scorer (§ "Progress-Aware Timeouts"). When
+  output byte counter, and feeds them to the EWMA scorer (§ "Progress-Aware Timeouts"). Those
+  are the signals, and nothing else is: the scorer accumulates the **rise** of each between
+  two samples and reads it as work done, so only a monotonic counter of work may be fed to it.
+  Neither platform has a per-process counter of network bytes transferred, so `network_bytes`
+  is 0 on both; a socket queue's occupancy is a _level_ rather than a counter — and, for a
+  receive queue, the inverse of progress, since those are bytes the process has not read — and
+  must never be reported in its place. When
   the request is progress-aware and the scorer says the command is progressing — or L1/L2 see
   it executing (CPU with system calls; varying stacks at high CPU) — the verdict is
   `Verdict::Progressing` and the monitor extends the deadline instead of concluding.
@@ -3695,12 +3751,12 @@ A backgrounded process:
 
 3. **Crash-resilient orphan reaping (persistent lease journal + OS-level process association)**:
    Even if Agent Harbor (the recorder, supervisor, or daemon) crashes or is killed with `SIGKILL`, taken-over and session-spawned processes MUST still be recognized and reaped — either immediately by the kernel or by a restarted Agent Harbor instance:
-   - **Immediate kernel backstop (Windows & Linux cgroup)**: On Windows, Job Objects configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminate all contained processes immediately when the crashed owner's handle closes. On Linux with cgroup v2, all descendants remain trapped inside `/sys/fs/cgroup/.../agent-harbor/session-<session_id>/` even after the owner dies.
+   - **Immediate kernel backstop (Windows & Linux cgroup)**: On Windows, Job Objects configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminate all contained processes immediately when the crashed owner's handle closes. On Linux with cgroup v2, all descendants remain trapped inside the cgroup the takeover adopted the tree into — a child of the Agent Harbor process's **own** cgroup, named in the lease — even after the owner dies.
    - **Persistent lease record (`<state base>/run/leases/<session_id>.json`)**: Whenever a session starts or `BackgroundProcessManager` takes over a process (and whenever `ProcessTreeContainedProcess` / `walk::Walker` observes new descendant members), Agent Harbor atomically persists a lease record containing:
      - `session_id: Uuid`
      - `owner: ProcessIdentity` — `(pid, start_time)` of the owning Agent Harbor process
      - `boot_id: Option<String>` — the boot the lease was written in, so a `(pid, start_time)` pair cannot be read across a reboot (see below)
-     - `cgroup_paths: Vec<PathBuf>` — Linux cgroup v2 directories created for the session/processes, recorded from the containment handle at the moment a tree is taken over (`TreeContainment::cgroup_dir`). Only a cgroup containment tier creates one, and that tier is Agent Notification Channel M13, so the field is empty on every platform until then — the lease side is wired and tested, and M13 fills it.
+     - `cgroup_paths: Vec<PathBuf>` — Linux cgroup v2 directories created for the session/processes, recorded from the containment handle at the moment a tree is taken over (`TreeContainment::cgroup_dir`). Only a cgroup containment tier creates one: the Linux tier does (see "Adopting an already-running tree" above), on a host that delegates the session's own cgroup; macOS has none, so the field is empty there.
      - `tracked_members: Vec<ProcessIdentity>` — `(pid, start_time)` of every taken-over root and remembered descendant member
        The lease file, and the `<session_id>.lock` beside it, are deleted only after `BackgroundProcessManager::terminate_all()` confirms the tree is dead (or a sweep proves it).
 

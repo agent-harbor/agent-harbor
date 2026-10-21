@@ -48,6 +48,14 @@ pub mod kind {
     /// Session continued by the Manager (`SessionResumed{deliverer=Manager}`).
     pub const MANAGER_RESUME: &str = "manager_resume";
     /// Anti-halting intervention resumed forward progress (resume-confirmed).
+    ///
+    /// Also the home of a safety prompt Agent Harbor accepted behind its gate:
+    /// the same `AntiHaltingResumeConfirmed` event, with
+    /// `stall_type = safety_prompt` naming the halt instead of a diagnosed
+    /// stall category (`specs/Agent-Safety-Prompts.md`,
+    /// `specs/Prevented-Halts-Metric.md` § "Counted Events"). It needs no
+    /// `kind` of its own: the halt prevented is the same kind of halt, and the
+    /// breakdown a reader wants is already carried on the event.
     pub const ANTI_HALTING: &str = "anti_halting";
 }
 

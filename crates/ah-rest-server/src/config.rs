@@ -400,6 +400,11 @@ pub struct ServerConfig {
     /// Address to bind the server to
     pub bind_addr: SocketAddr,
 
+    /// SDS5: the address of the daemon's token-only session listener, when
+    /// the embedding daemon binds one (`BoundServer::with_session_listener`).
+    /// Launched sessions are told it as `AH_DAEMON_SESSION_URL`.
+    pub session_listener_addr: Option<SocketAddr>,
+
     /// Path to SQLite database
     pub database_path: String,
 
@@ -1063,6 +1068,7 @@ impl Default for ServerConfig {
             DeploymentMode::from_database_url(&format!("sqlite:{}", database_path));
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
+            session_listener_addr: None,
             database_path,
             enable_cors: false,
             jwt_secret: None,
