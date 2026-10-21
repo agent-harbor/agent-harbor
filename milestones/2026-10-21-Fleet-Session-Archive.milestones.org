@@ -1222,7 +1222,60 @@ Left open:
   assistant record's text when the record also holds a =tool_use=, and
   every =tool_result= of a user record after the first; both OpenCode
   readers give a failed call (=status=error=) an empty result, because the
-  failure message is in =state.error=, not =state.output=.
+  failure message is in =state.error=, not =state.output=. The Claude Code
+  reader also converts only the first =tool_use= of an assistant record.
+  The recorder's =split_native_tool_result_id= (=recorder_ingest.rs=)
+  splits a result ID with no correlated call at its first =:=, so an
+  AntiGravity ID (=agy:<step>:<ordinal>=) would name the tool =agy=.
+  These go to a separate follow-up round.
+
+*Review (adversarial pass).* Each new or changed test was rerun with the
+old behaviour restored in place: the OpenCode result ID (=<tool>:<callID>=
+in both readers), the 1.1.x seen-once rule and no recovered call, no
+waiting for a later call, and dropping an unpaired result. All failed as
+the notes above say; the three changed old tests now assert the shared ID
+or the kept result, so they are stronger. Two defects were fixed:
+- A result with an empty ID waited for a later call with an empty ID. A
+  reader gives a call and its result =""= when the source names neither
+  (Gemini, Qwen), so a later call took an unrelated early result and lost
+  its own. Empty IDs now never wait
+  (=session_file_cmd::tests::results_without_an_id_never_wait=, failed
+  first with the two outputs swapped). Native-Session-Migration.md R2 says
+  so.
+- The audit said =call=unread-block= for a duplicate result whose call
+  converted and took the first result. It now says =call=already-paired=
+  (=orphan_tool_results_say_where_their_call_is= gained the case and
+  failed first). Fleet-Session-Archive.md §6 and the Claude research doc
+  list the marker.
+The Claude research doc no longer names the host. Both class 8 fixtures,
+converted with =session-file convert= to Claude Code, Codex, OpenCode,
+Goose, Gemini, Qwen, Grok and AntiGravity and back to Claude Code, keep
+one call and its result: the kept result as a call named =unknown=
+(Goose: =developer__unknown=) with its output, the early result paired
+with =Bash=. Copilot is read-only.
+
+Integration: before this commit =origin/agents= had one OpenCode change
+from another driver, =1719d17a9= (FSA2m M2/M3: audit each OpenCode
+session once across the JSON storage and channel stores, and count
+message-less JSON sessions as empty). It does not touch tool parts, so
+nothing of round C duplicates it or was dropped; the merge conflicted only
+in the OpenCode research doc, where both new sections are kept.
+
+Runs on the merged tree (after formatting, =MemoryMax=31G=):
+- =ah-agents= (mock-agent built first): 1594 of 1602 pass; the 8 failures
+  are the known ones (6 =live_anti_halting=, 2 sandbox network).
+- =ah-core=: 806 of 808 pass. The 2 failures are =agent_catalog_tests=
+  (=test_agent_catalog_lists_grok=, =test_default_catalog_per_model_entries=:
+  the Grok default model name), in files this round does not touch.
+- =ah-cli= =--test session_migration_cli --test session_file_audit --test
+  fm1_recorder_fusion_e2e --test sc8_in_vm_recording --test
+  direct_session_activity=: 62 of 62 pass.
+- =ah-cli= lib, =session_=, =native_session=, =ahr= and =tool_result=
+  (the AHR reader's REST =tool_result= mapping): 445 of 446 pass; the 1
+  failure is the known =an_account_that_can_read_the_daemons_secrets_is_refused=.
+- =ah-tui= =record::=: 130 of 130 pass.
+- clippy (=ah-core=, =ah-agents=, =ah-cli=, =ah-tui=, all targets, =-D
+  warnings=) and =prek= on the changed files are clean.
 
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
