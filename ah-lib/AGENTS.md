@@ -53,6 +53,7 @@ These assets are consumed directly by AI agents working on software implementati
     - `Spec-Driven-Development.md`: Spec vs milestone separation, Karpathy wiki layout, glossary files, repository layout docs, and greppable milestone IDs.
     - `AI-Development-Guide.md`: Core testing principles, over-investing in test harnesses, and the `ah` CLI command interface.
     - `Authoring-Prose-For-Agents.md`: Token efficiency, associative density, and unambiguous vocabulary.
+    - `Content-Authoring-Guide.md`: User-facing documentation, READMEs, marketing copy, CLI `--help`, `/llms.txt`, British English, anti-slop blocklist, and Claim–Mechanism–Evidence rules.
     - `Testing-Architecture.md`: Integration test architecture and mock policies.
     - `Recording-Issues.md`: Where a defect found while doing other work goes — search before filing, ground the expectation in a spec, do not duplicate a plan, and closing an issue is deleting its file.
     - `Configuring-Issue-Filing.md`: Making a workspace's issue-filing process persistent — the supported backends, inferring a proposal from workspace evidence, and writing a house guide pointed at by path. Cited by `ah agent issue new`'s unconfigured error.

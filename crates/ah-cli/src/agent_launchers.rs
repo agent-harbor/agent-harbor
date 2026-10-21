@@ -2045,6 +2045,14 @@ pub struct AgentLaunch {
 impl AgentLaunch {
     pub async fn run(mut self, json: bool) -> anyhow::Result<()> {
         let agent = self.agent;
+        // If the user explicitly disabled the native sandbox on the `ah <agent>`
+        // command line (e.g. `ah claude --dangerously-skip-permissions ...` or
+        // `ah claude ... -- --dangerously-skip-permissions`), disable Agent
+        // Harbor's own sandbox as well while still forwarding the flag to the
+        // third-party agent.
+        if self.common.disables_native_sandbox(agent, &self.extra_args) {
+            self.common.no_sandbox = true;
+        }
         // The empty start is validated BEFORE anything else, and refused
         // with its own reason rather than with the generic "a prompt is
         // required". A combination that cannot wait for a prompt is not an

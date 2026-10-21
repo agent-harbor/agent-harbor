@@ -392,14 +392,14 @@ pub struct CommonAgentFlags {
 
     /// Working copy mode for filesystem isolation.
     ///
-    /// Defaults to `auto`, which per
-    /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` §"Configuration"
-    /// means "guarantee source isolation via CoW overlay when available, fall
-    /// back to a worktree with a diagnostic otherwise" (i.e. never `in-place`).
-    /// Accepted values: `auto|cow-overlay|worktree|in-place`. The legacy alias
+    /// Defaults to `in-place` for direct agent launchers (`ah <agent>`, `ah code`,
+    /// `ah session new`) so prepending `ah` to an existing command runs directly in
+    /// the current working copy with minimal impact. Pass `--working-copy auto`
+    /// (or `cow-overlay` / `worktree`) to provision an isolated working copy.
+    /// Accepted values: `in-place|auto|cow-overlay|worktree`. The legacy alias
     /// `isolated` is still accepted for backward compatibility and decodes to
     /// `auto`.
-    #[arg(long, value_enum, default_value = "auto")]
+    #[arg(long, value_enum, default_value = "in-place")]
     pub working_copy: ah_fs_snapshots::WorkingCopyMode,
 
     /// Filesystem snapshot provider.
@@ -545,6 +545,57 @@ pub struct CommonAgentFlags {
     /// MCP convenience flags (--puppeteer, --github, --context7, etc.)
     #[command(flatten)]
     pub mcp: McpConvenienceFlags,
+
+    // Native agent sandbox/permission-bypass flags accepted directly on
+    // `ah <agent>` so prepending `ah` to an existing command (e.g.
+    // `ah claude --dangerously-skip-permissions ...`) works without `--` and
+    // automatically disables Agent Harbor's sandbox (`--no-sandbox`).
+    #[command(flatten)]
+    pub native_bypass: NativeSandboxBypassFlags,
+}
+
+// Note: Intentionally uses `//` rather than `///` on the struct so Clap does
+// not inherit this docstring as `long_about` on commands that flatten
+// `CommonAgentFlags`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct NativeSandboxBypassFlags {
+    #[arg(long = "dangerously-skip-permissions", hide = true)]
+    pub dangerously_skip_permissions: bool,
+
+    #[arg(long = "dangerously-bypass-approvals-and-sandbox", hide = true)]
+    pub dangerously_bypass_approvals_and_sandbox: bool,
+
+    #[arg(long = "dangerously-allow-all", hide = true)]
+    pub dangerously_allow_all: bool,
+
+    #[arg(long = "allow-all-tools", hide = true)]
+    pub allow_all_tools: bool,
+
+    #[arg(long = "allow-all-paths", hide = true)]
+    pub allow_all_paths: bool,
+
+    #[arg(long = "allow-all", hide = true)]
+    pub allow_all: bool,
+
+    #[arg(long = "always-approve", hide = true)]
+    pub always_approve: bool,
+
+    #[arg(long = "yolo", hide = true)]
+    pub yolo: bool,
+}
+
+impl NativeSandboxBypassFlags {
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.dangerously_skip_permissions
+            || self.dangerously_bypass_approvals_and_sandbox
+            || self.dangerously_allow_all
+            || self.allow_all_tools
+            || self.allow_all_paths
+            || self.allow_all
+            || self.always_approve
+            || self.yolo
+    }
 }
 
 /// Whether this process has a terminal the session viewer could draw on.
@@ -704,6 +755,17 @@ impl CommonAgentFlags {
         }
     }
 
+    /// Whether the caller disabled the third-party agent's native sandbox /
+    /// permission prompts on the `ah <agent>` command line (either as a
+    /// top-level flag like `ah claude --dangerously-skip-permissions` or after
+    /// `--` in `extra_args`). When true, Agent Harbor disables its own sandbox
+    /// (`--no-sandbox`) for this invocation as well.
+    #[must_use]
+    pub fn disables_native_sandbox(&self, agent: AgentSoftware, extra_args: &[String]) -> bool {
+        self.native_bypass.any()
+            || ah_agents::passthrough_args::disables_native_sandbox(agent, extra_args)
+    }
+
     pub fn into_agent_start_args(self, agent: AgentSoftware) -> anyhow::Result<AgentStartArgs> {
         // 1. Resolve --cloud first: map to cloud variant of the agent
         let agent_after_cloud = if self.cloud {
@@ -741,8 +803,21 @@ impl CommonAgentFlags {
         // Collect MCP servers from convenience flags
         let mcp_servers = self.mcp.to_mcp_servers();
 
-        // Sandbox is ON by default for launcher commands
-        let sandbox_enabled = !self.no_sandbox;
+        // Sandbox is ON by default for launcher commands, unless --no-sandbox
+        // or a native sandbox-bypass flag (e.g. --dangerously-skip-permissions)
+        // was passed on the command line.
+        let sandbox_enabled = !self.no_sandbox && !self.native_bypass.any();
+
+        // Direct launchers default to in-place working copy for minimal impact,
+        // except when restoring from a snapshot / starting point (which requires
+        // an isolated workspace to materialize into).
+        let working_copy = if self.working_copy == ah_fs_snapshots::WorkingCopyMode::InPlace
+            && (self.from_snapshot.is_some() || self.starting_point.is_some())
+        {
+            ah_fs_snapshots::WorkingCopyMode::Isolated
+        } else {
+            self.working_copy
+        };
 
         Ok(AgentStartArgs {
             agent: effective_agent,
@@ -763,7 +838,7 @@ impl CommonAgentFlags {
             llm_api_key: self.llm_api_key,
             llm_api_proxy_url: self.llm_api_proxy_url,
             wait_out_session_limit_up_to: self.wait_out_session_limit_up_to,
-            working_copy: self.working_copy,
+            working_copy,
             fs_snapshots: self.fs_snapshots,
             home_isolation: self.home_isolation,
             cwd: self.cwd,
@@ -2206,7 +2281,7 @@ mod tests {
             vm_name: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
-            working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
             fs_snapshots: FsSnapshotsType::Auto,
             home_isolation: HomeIsolationMode::Isolated,
             from_snapshot: None,
@@ -2230,6 +2305,7 @@ mod tests {
             no_sudo_daemon: false,
             allow_dynamic_domains: false,
             mcp: McpConvenienceFlags::default(),
+            native_bypass: NativeSandboxBypassFlags::default(),
         }
     }
 
@@ -2547,6 +2623,67 @@ mod tests {
         assert!(
             !args.sandbox,
             "Sandbox should be disabled when --no-sandbox is set"
+        );
+    }
+
+    #[test]
+    fn sandbox_disabled_when_native_sandbox_bypass_flag_is_passed() {
+        use clap::Parser;
+
+        #[derive(Parser, Debug)]
+        struct Wrapper {
+            #[command(flatten)]
+            common: CommonAgentFlags,
+            #[arg(last = true)]
+            extra_args: Vec<String>,
+        }
+
+        // 1. Direct top-level native flag (e.g. `ah claude --dangerously-skip-permissions`)
+        let parsed = Wrapper::parse_from(["ah-claude", "--dangerously-skip-permissions"]);
+        assert!(parsed.common.disables_native_sandbox(AgentSoftware::Claude, &parsed.extra_args));
+        let args = parsed.common.into_agent_start_args(AgentSoftware::Claude).unwrap();
+        assert!(
+            !args.sandbox,
+            "Agent Harbor sandbox must be disabled when --dangerously-skip-permissions is passed"
+        );
+
+        // 2. Native flag after `--` (e.g. `ah claude -- --dangerously-skip-permissions`)
+        let parsed_after_dash =
+            Wrapper::parse_from(["ah-claude", "--", "--dangerously-skip-permissions"]);
+        assert!(
+            parsed_after_dash
+                .common
+                .disables_native_sandbox(AgentSoftware::Claude, &parsed_after_dash.extra_args),
+            "disables_native_sandbox should detect native bypass flags after `--`"
+        );
+
+        // 3. Codex `--yolo` after `--`
+        let parsed_codex = Wrapper::parse_from(["ah-codex", "--", "--yolo"]);
+        assert!(
+            parsed_codex
+                .common
+                .disables_native_sandbox(AgentSoftware::Codex, &parsed_codex.extra_args),
+            "disables_native_sandbox should detect --yolo for Codex"
+        );
+    }
+
+    #[test]
+    fn working_copy_defaults_to_in_place_and_upgrades_on_from_snapshot() {
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Claude).unwrap();
+        assert_eq!(
+            args.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            "direct launchers should default to in-place working copy for minimal impact"
+        );
+
+        let mut snap_flags = default_flags();
+        snap_flags.from_snapshot = Some("snap-123".to_string());
+        let snap_args = snap_flags.into_agent_start_args(AgentSoftware::Claude).unwrap();
+        assert_eq!(
+            snap_args.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::Isolated,
+            "--from-snapshot should automatically upgrade InPlace working copy to Isolated"
         );
     }
 

@@ -1,0 +1,118 @@
+---
+title: C-Suite Manager Agent, Roles & Extensions
+description: Coordinate cross-functional autonomous workflows across engineering, marketing, finance, and legal using the Manager Agent, roles, and portable extensions.
+---
+
+import { Callout } from 'nextra/components';
+
+# C-Suite Manager Agent, Roles & Extensions
+
+As autonomous tasks grow beyond single-file edits into multi-repository engineering campaigns and cross-department operations, manually prompting individual agents becomes a bottleneck.
+
+Agent Harbor includes a persistent **Manager Agent** alongside declarative **Roles (`--role`)**, **Portable Extensions (`--with`)**, and **Structured AI Workflows (`ah spec`, `ah plan`, `ah implement`, `ah review`)**.
+
+---
+
+## Your Autonomous C-Suite
+
+The Manager Agent operates as a coordinated C-suite of specialist executives that share organizational memory, decompose high-level objectives, dispatch specialist worker agents across your fleet, and verify deliverables:
+
+| Executive Persona                 | Domain Scope                                                                                          | Example Delegated Workflows                                                                                                                                                                             |
+| :-------------------------------- | :---------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **VP of Engineering**             | Software architecture, implementation, QA, CI/CD, security reviews, and release management            | Writing technical specifications (`ah spec`), dispatching parallel coding agents in CoW branches (`ah implement`), running cross-OS test suites, and conducting multi-model code reviews (`ah review`). |
+| **Chief Marketing Officer (CMO)** | Product launches, technical documentation, competitive research, SEO, and release communications      | Synchronising documentation sites with newly merged features, drafting release notes from commit histories, and running market research (`ah research`).                                                |
+| **Chief Financial Officer (CFO)** | Cloud infrastructure spend, AI token/subscription budgets, billing reconciliation, and unit economics | Auditing token consumption and cloud VM costs across campaigns, reconciling vendor invoices, and enforcing quota policies.                                                                              |
+| **General Counsel (Legal)**       | Open-source licence compliance, privacy/GDPR audits, vendor DPAs, and security policy enforcement     | Auditing dependency trees for licence compatibility, reviewing terms of service, and verifying Secret Shield and Egress Broker compliance.                                                              |
+
+### Persistent Semantic Memory & Project Index
+
+The Manager Agent continuously indexes your repositories, architectural specifications (`specs/`), active issues, pull requests, and historical `.ahr` session outcomes. When you ask a question or launch a workflow, it injects the relevant architectural context automatically so worker agents do not waste tokens rediscovering how your codebase is structured.
+
+---
+
+## Structured AI Workflows (`ah spec`, `ah plan`, `ah implement`, `ah review`)
+
+Instead of ad-hoc prompting, Agent Harbor provides structured workflow commands that coordinate specification authoring, planning, parallel implementation, and multi-agent review:
+
+```bash
+# 1. Research an architectural question or external ecosystem
+ah research "Compare QUIC multipath implementations in Rust for fleet roaming"
+
+# 2. Author or update a technical specification grounded in your codebase
+ah spec "Add WebAuthn passkey support to the hub authentication service" --out specs/WebAuthn-Passkeys.md
+
+# 3. Decompose a specification into an dependency-ordered execution plan
+ah plan specs/WebAuthn-Passkeys.md --out plans/webauthn-plan.json
+
+# 4. Execute the plan across one or more worker agents in isolated CoW branches
+ah implement plans/webauthn-plan.json --parallel 3
+
+# 5. Run a multi-agent code, security, and spec-compliance review on the resulting branch or PR
+ah review --branch feat/webauthn-passkeys --against-spec specs/WebAuthn-Passkeys.md
+
+# 6. Ask a quick codebase-aware question without starting a full editing session
+ah ask "Where are mTLS client certificates validated in the hub ingest pipeline?"
+```
+
+---
+
+## Roles (`--role`) and Portable Extensions (`--with`)
+
+Every agent session can be specialised at launch with a **Role** and one or more **Extensions**—regardless of whether the underlying agent is Claude Code, Codex, Gemini, Grok, or OpenCode.
+
+### Assigning a Role (`--role`)
+
+A role configures the agent's system instructions, tool permissions, verification checklists, and domain persona:
+
+```bash
+ah claude --role vp-engineering "Review the milestone plan for v2.4 and identify critical-path bottlenecks"
+ah gemini --role cmo "Draft the announcement guide and migration docs for Minimal-Impact Mode"
+ah codex --role general-counsel "Audit all Cargo.lock dependencies added in the last 30 days for copyleft licences"
+```
+
+### Attaching Extensions (`--with`)
+
+Agent Harbor's extension engine translates skills, prompt libraries, and MCP servers into the native configuration format of whichever agent you run (`CLAUDE.md`, `.codex/`, `.gemini/`, MCP JSON configs) inside an isolated temporary overlay:
+
+```bash
+# Attach extensions from GitHub, npm, PyPI, or a local directory
+ah claude \
+  --with gh:metacraft-labs/rust-architecture-skills \
+  --with npm:@modelcontextprotocol/server-github \
+  --with ./team-extensions/security-checklist \
+  "Implement the webhook signature verifier"
+
+# Manage installed extensions
+ah extensions list
+ah extensions install gh:metacraft-labs/rust-architecture-skills
+ah extensions search postgres
+```
+
+---
+
+## Omnichannel Control: Chat Bridges, Desktop & Voice
+
+You can converse with the Manager Agent and steer worker sessions from wherever you work:
+
+### Chat Bridges (`ah manager join`)
+
+Connect the Manager Agent to your team's messaging channels so you can assign tasks, receive completion summaries, and click **Approve / Deny** on Egress and Sudo Broker requests directly in chat:
+
+```bash
+ah manager start
+ah manager join slack --channel "#agent-fleet"
+ah manager join discord --guild "Engineering"
+ah manager join telegram
+ah manager join teams
+ah manager join email --address agents@yourdomain.com
+```
+
+### Desktop App (`ah desktop`) & Voice Mode (`ah voice`)
+
+```bash
+# Open the native Agent Harbor Desktop App (macOS, Linux, Windows) with system tray HUD
+ah desktop
+
+# Start a hands-free bidirectional voice session with the Manager Agent
+ah voice
+```
