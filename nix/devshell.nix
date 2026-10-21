@@ -189,6 +189,15 @@
           # runs against. Pinned by the `vm-harness` flake input.
           inputs'.vm-harness.packages.default
 
+          # GuiAssert — the desktop substrate the Rust binding
+          # `crates/ah-desktop-guiassert` drives (opt-in via
+          # `ah desktop --substrate guiassert`). `guiassert` is the
+          # production CLI; `guiassert-fixture` is the same CLI on GuiAssert's
+          # deterministic fixture backend, which `just test-guiassert-binding`
+          # runs against. Pinned by the `guiassert` flake input.
+          inputs'.guiassert.packages.guiassert
+          inputs'.guiassert.packages.guiassert-fixture
+
           # Server management utilities for test orchestration
           pkgs.netcat # For port checking (nc command)
           pkgs.procps # For process management (pgrep, kill, etc.)
