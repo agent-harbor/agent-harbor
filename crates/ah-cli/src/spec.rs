@@ -2291,13 +2291,55 @@ impl SpecRefineArgs {
                 // into structured findings; the accept/reject judgment is the
                 // primed evaluator's job, not this unprimed pass's.
                 let triage_prompt = render_unprimed_triage_prompt(bundle_content, &review.content);
-                let triage_results = query(
-                    &triage_prompt,
-                    std::slice::from_ref(&reviewer.provider),
-                    &triage_config,
-                )
-                .await;
-                let triage = first_successful_result(&triage_results)?;
+                // The triage is a cheap instant query over a review that cost a
+                // deep-think answer; a browser hiccup on it (a missing composer, an
+                // echoed prompt) must not throw that review away. Ask again, up to
+                // the attempt budget, and only then give up.
+                let mut triage = None;
+                let mut last_triage_error = None;
+                for attempt in 1..=TRIAGE_ATTEMPTS {
+                    let triage_results = query(
+                        &triage_prompt,
+                        std::slice::from_ref(&reviewer.provider),
+                        &triage_config,
+                    )
+                    .await;
+                    match first_successful_result(&triage_results) {
+                        Ok(result)
+                            if answer_echoes_prompt(&result.content, &triage_prompt)
+                                && attempt < TRIAGE_ATTEMPTS =>
+                        {
+                            warn!(
+                                reviewer = %reviewer.distinct_perspective_key,
+                                attempt,
+                                "the triage answer echoed the triage prompt; asking again"
+                            );
+                        }
+                        Ok(result) => {
+                            triage = Some(result.clone());
+                            break;
+                        }
+                        Err(error) => {
+                            warn!(
+                                reviewer = %reviewer.distinct_perspective_key,
+                                attempt,
+                                error = %error,
+                                "triage query failed; asking again"
+                            );
+                            last_triage_error = Some(error);
+                        }
+                    }
+                }
+                let triage = match triage {
+                    Some(triage) => triage,
+                    None => {
+                        return Err(last_triage_error.unwrap_or_else(|| {
+                            anyhow::anyhow!(
+                                "triage produced no answer in {TRIAGE_ATTEMPTS} attempts"
+                            )
+                        }));
+                    }
+                };
                 // The triage answer is the only record of how a review became
                 // findings — or failed to. An unreadable triage with no artifact
                 // left the operator a one-line reason and nothing to read.
@@ -4055,14 +4097,30 @@ where
     let mut review_query_config = query_config.clone();
     review_query_config.incognito = true;
     let mut stub_reason = None;
-    for attempt in 1..=2 {
+    let mut last_error = None;
+    for attempt in 1..=REVIEW_ATTEMPTS {
         let review_results = query(
             &review_prompt,
             std::slice::from_ref(&reviewer.provider),
             &review_query_config,
         )
         .await;
-        let review = first_successful_result(&review_results)?;
+        // A transport failure (the composer never appeared, the page lost its
+        // session check) is not this reviewer's verdict: ask again within the
+        // attempt budget before giving up on the round.
+        let review = match first_successful_result(&review_results) {
+            Ok(review) => review,
+            Err(error) => {
+                warn!(
+                    reviewer = %reviewer.distinct_perspective_key,
+                    attempt,
+                    error = %error,
+                    "review query failed; asking again"
+                );
+                last_error = Some(error);
+                continue;
+            }
+        };
         let review_path = if attempt == 1 {
             review_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug))
         } else {
@@ -4091,8 +4149,14 @@ where
     if let Some(reason) = stub_reason {
         return Ok(ReviewOutcome::Unsubstantial { reason });
     }
+    if let Some(error) = last_error {
+        return Err(error.context(format!(
+            "reviewer {} could not be asked in {REVIEW_ATTEMPTS} attempts",
+            reviewer.distinct_perspective_key
+        )));
+    }
     anyhow::bail!(
-        "reviewer {} produced off-topic output for bundle {} twice",
+        "reviewer {} produced off-topic output for bundle {} {REVIEW_ATTEMPTS} times",
         reviewer.distinct_perspective_key,
         bundle_name
     )
@@ -4106,6 +4170,14 @@ where
 /// chip), `ZITADEL` (one inline code span) and a single truncated line; each of
 /// those, sent on to triage, reads as "no findings".
 const MIN_REVIEW_CHARS: usize = 400;
+
+/// How many times a reviewer is asked before its answer is declared unusable,
+/// and how many times its triage is asked. Chat automation fails in bursts
+/// (a missing composer, a prompt echoed back, a stale login check): one retry
+/// was not enough to ride out a burst, and every abandoned attempt after a
+/// deep-think answer landed threw that answer away.
+const REVIEW_ATTEMPTS: usize = 3;
+const TRIAGE_ATTEMPTS: usize = 3;
 
 /// How much of the prompt an answer must reproduce, ignoring whitespace, to be
 /// the prompt echoed back rather than an answer to it.
@@ -10172,6 +10244,89 @@ write-off transition.\n";
              SUMMARY: s\n  INSTRUCTION: i\n",
             &prompt
         ));
+    }
+
+    /// A triage query that fails on a browser hiccup is asked again within the
+    /// attempt budget instead of ending the round and discarding the deep-think
+    /// review it was about to structure.
+    ///
+    /// DISCRIMINATING: with a single triage attempt, the first (failing) answer
+    /// ends the round with an error and no findings document is written.
+    #[tokio::test]
+    async fn a_failed_triage_query_is_retried_within_its_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security"]);
+        args.review_only = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let triage_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&triage_calls);
+        let query = move |prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let prompt = prompt.to_string();
+            let calls = std::sync::Arc::clone(&calls);
+            async move {
+                if prompt.starts_with("# Frame Challenge") {
+                    return vec![mock_result(FRAME_CHALLENGE_CLEAN.to_string())];
+                }
+                if prompt.contains("# External Design Review") {
+                    return vec![mock_result(padded_review(
+                        "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\n\
+                             Problem: Architecture.md omits bounded retries.\n",
+                    ))];
+                }
+                // The triage: the browser loses its composer on the first
+                // ask and answers on the second.
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    return vec![ProviderResult {
+                            provider: "mock".to_string(),
+                            content: String::new(),
+                            model: None,
+                            duration_ms: None,
+                            error: Some(
+                                "RPC error (code -32001): Element not found: Main prompt input textarea"
+                                    .to_string(),
+                            ),
+                            conversation_id: None,
+                        }];
+                }
+                vec![mock_result(
+                    "STATUS: ACCEPTSEVERITY: highLOCATION: Architecture.md\
+                         SECTION: ReliabilitySUMMARY: Define retry budgets.\
+                         INSTRUCTION: Specify bounded retries."
+                        .to_string(),
+                )]
+            }
+        };
+
+        args.run_review_only_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &test_reviewers(&["mock:security"]),
+            &test_query_config(),
+            &query,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            triage_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the triage was asked a second time after the transport failure"
+        );
+        let findings = std::fs::read_to_string(
+            ledger_root.join("findings").join("full-spec.round-1.findings.org"),
+        )
+        .unwrap();
+        assert!(findings.contains("Define retry budgets."), "{findings}");
     }
 
     /// A round that died after the reviewer's RETRY answered left a stub in the
