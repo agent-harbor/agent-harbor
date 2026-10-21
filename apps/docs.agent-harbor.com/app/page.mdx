@@ -99,7 +99,7 @@ See [Direct Agent Launchers & Minimal-Impact Mode](/features/minimal-impact-mode
 
 ### 3. Self-Host the Agent Harbor Server
 
-Deploy your own control-plane hub on AWS, GCP, Azure, Hetzner, DigitalOcean, OCI, Kubernetes, NixOS, or any Linux host:
+The hosted service at [agent-harbor.com](https://agent-harbor.com) employs **Trusted Execution Environments (TEEs)** to provide hardware-level guarantees that customer data is not accessible to our team, and includes all typical enterprise features. We also provide ready-to-use cloud images for the **self-hosted Agent Harbor OSS edition**, which is well suited for a single organization — on AWS, GCP, Azure, Hetzner, DigitalOcean, OCI, Kubernetes, NixOS, or any Linux host:
 
 ```bash
 ah server start --listen 0.0.0.0:8787

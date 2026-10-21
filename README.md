@@ -201,7 +201,9 @@ Prepending `ah` has minimal impact on how you work while upgrading the agent und
 
 ### Way 3: Self-Host the Agent Harbor Server via Prepared Cloud Images
 
-For teams that want dedicated infrastructure or strict data residency, you can self-host the Agent Harbor server using:
+The hosted service at [agent-harbor.com](https://agent-harbor.com) employs **Trusted Execution Environments (TEEs)** to provide hardware-level guarantees that customer data is not accessible to our team, and includes all standard enterprise features out of the box.
+
+If you prefer to run your own infrastructure, we also provide ready-to-use cloud images for the **self-hosted Agent Harbor OSS edition**, which is well suited for a single organization:
 
 - **Prepared Cloud Images** on **AWS (AMI)**, **Google Cloud (GCP)**, **Microsoft Azure**, **Hetzner Cloud**, **DigitalOcean**, and **Oracle Cloud Infrastructure (OCI)**.
 - **Docker Compose, Kubernetes, or NixOS / ReproOS modules**.
