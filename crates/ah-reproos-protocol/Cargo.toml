@@ -12,3 +12,7 @@ authors = ["Schelling Point Labs Inc."]
 [dependencies]
 blake3 = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+ci-skip-tracker = { workspace = true }
+tracing = { workspace = true }

@@ -74,6 +74,16 @@ byte for byte. A protocol change therefore reaches Agent Harbor as a
 regenerated corpus, and a mismatch is a failing test, not a silent
 divergence.
 
+The protocol also defines a behavioral conformance scenario, `agent-v1`: the
+ReproOS harness runs a real host with a fixture backend, starts the provider
+as a separate process, plays the user at the consent surface, and judges the
+run only from the host's records. Agent Harbor's side is the
+`ah-reproos-conformance-provider` binary in the same crate, built from the
+crate's public client and encoders only.
+`test_reproos_conformance_harness_passes_agent_v1` runs the harness against
+it when `AH_REPROOS_CONFORMANCE_HARNESS` names the harness binary; otherwise
+the test records a tracked skip.
+
 ## Not yet covered
 
 - Desktop pane and context handoff: waits on the ReproOS user interface
