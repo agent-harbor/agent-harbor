@@ -572,6 +572,10 @@ fn display_paths(paths: &[PathBuf]) -> String {
 /// Resolve the session ID and working directory a converted session gets
 /// (R3, R4); see the module docs for the precedence. `target` names the
 /// target in messages.
+// `IdentityError::StemMismatch` carries a `PathBuf` and four `String`s. That
+// stays under clippy's 128-byte `result_large_err` limit on Unix, but a
+// Windows `PathBuf` is wider and tips it over, failing `-D warnings` there only.
+#[cfg_attr(windows, allow(clippy::result_large_err))]
 pub fn resolve_identity(
     source: &SourceIdentity,
     overrides: &IdentityOverrides,
@@ -713,6 +717,10 @@ pub fn output_file_name(session_id: &str, extension: &str) -> String {
 
 /// Refuse an explicit output file a stem-keyed target would never find (R3):
 /// its name must be [`output_file_name`] of the session ID.
+// `IdentityError::StemMismatch` carries a `PathBuf` and four `String`s. That
+// stays under clippy's 128-byte `result_large_err` limit on Unix, but a
+// Windows `PathBuf` is wider and tips it over, failing `-D warnings` there only.
+#[cfg_attr(windows, allow(clippy::result_large_err))]
 pub fn check_output_file_name(
     output: &Path,
     session_id: &str,

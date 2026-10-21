@@ -2040,6 +2040,9 @@ struct RemoteRelayCliArgs {
 /// Proxy milestones). Every refusal happens before the relay binds or the
 /// agent starts.
 #[allow(clippy::too_many_arguments)]
+// Off Unix the credential hand-off refuses the launch before the relay is
+// built, so everything after it is unreachable there.
+#[cfg_attr(not(unix), allow(unreachable_code, unused_variables))]
 async fn run_remote_relay_launch(
     args: RemoteRelayCliArgs,
     host: String,

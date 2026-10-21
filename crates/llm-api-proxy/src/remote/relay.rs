@@ -198,6 +198,7 @@ pub const CREDENTIAL_FIFO_DIR_PREFIX: &str = ".relay-credential-";
 pub const CREDENTIAL_FIFO_NAME: &str = "credential";
 
 /// How long the relay waits for the credential to arrive in the FIFO.
+#[cfg(unix)]
 const CREDENTIAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The launcher's half of the credential hand-off: a named pipe (FIFO),

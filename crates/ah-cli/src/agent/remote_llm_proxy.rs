@@ -526,6 +526,9 @@ pub async fn prepare_agent_command(
 }
 
 /// Build the relay command around the prepared agent command.
+// Off Unix the credential hand-off refuses the launch before the relay is
+// built, so everything after it is unreachable there.
+#[cfg_attr(not(unix), allow(unreachable_code, unused_variables))]
 fn wrap_in_relay(
     prepared: &tokio::process::Command,
     agent: AgentSoftware,

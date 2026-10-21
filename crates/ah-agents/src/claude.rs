@@ -76,6 +76,10 @@ pub fn claude_project_key(repo_dir: &Path) -> String {
 ///
 /// Checks that the JSON contains a `claudeAiOauth.accessToken` string field with
 /// a non-empty value — the minimum signature for a valid OAuth credential file.
+///
+/// Every caller is macOS- or Linux-only; ungated, `-D warnings` failed the
+/// Windows build on it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json_str)
         .ok()

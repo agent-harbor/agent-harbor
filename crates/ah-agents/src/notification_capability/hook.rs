@@ -919,12 +919,17 @@ mod tests {
     /// Session ids and database paths an attacker (or an unlucky operator)
     /// could hand the launcher: shell metacharacters, both quote kinds, a
     /// command substitution, a newline, TOML's forbidden DEL, a leading dash.
+    ///
+    /// Unix-only, like the one test that uses it (it runs the hook through
+    /// `/bin/sh`): ungated, `-D warnings` failed the Windows test build on it.
+    #[cfg(unix)]
     const HOSTILE_SESSION_IDS: [&str; 4] = [
         "ses_01JD8Z",
         "-ses'; touch /tmp/pwned; echo '",
         "ses $(id) `id` \"q\" \\",
         "ses=a&b|c>d<e",
     ];
+    #[cfg(unix)]
     const HOSTILE_DATABASES: [&str; 4] = [
         "/var/lib/ah home/daemon.sqlite",
         "/tmp/it's \"quoted\"/$HOME/daemon.sqlite",
@@ -938,6 +943,7 @@ mod tests {
     }
 
     /// The arguments `ah` receives when the hook command runs.
+    #[cfg(unix)]
     fn expected_argv(format: HookFormat, session: &str, database: &str) -> Vec<String> {
         vec![
             "agent".to_string(),

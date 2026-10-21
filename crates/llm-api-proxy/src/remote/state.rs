@@ -523,6 +523,8 @@ pub(crate) enum OwnerOnlyReadError {
         source: io::Error,
     },
     /// The file is owned by another user or has a group or other bit set.
+    /// Only the Unix `read_owner_only` constructs it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Permissions {
         /// Its permission bits.
         mode: u32,

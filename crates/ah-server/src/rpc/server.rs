@@ -1313,7 +1313,7 @@ async fn try_send(writer: &Arc<Mutex<ControlWriter>>, response: ControlResponse)
     response.write_to(&mut *guard).await.is_ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod ui_credential_tests {
     //! SDS5: the control socket mints a UI credential only for an attested
     //! peer, only with a minter, and only of a known kind, and revokes a
