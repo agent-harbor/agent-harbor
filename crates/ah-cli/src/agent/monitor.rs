@@ -2104,6 +2104,25 @@ mod tests {
         );
     }
 
+    /// A process environment holding exactly `pairs`, as the `variable`
+    /// lookup the endpoint resolution reads.
+    fn environment(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        move |name| pairs.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
+    }
+
+    /// The monitor endpoint a launch hands down, absolute on the platform the
+    /// tests run on ([`ah_test_paths::platform_absolute`]): an endpoint is
+    /// taken only when absolute
+    /// ([`crate::notification_drain::inherited_endpoint_for`]), and on
+    /// Windows a rooted path without a drive is not.
+    fn monitor_socket() -> String {
+        ah_test_paths::platform_absolute("/run/ah/mon-x/drain.sock")
+    }
+
     /// The session's own monitor records through the monitor endpoint its
     /// launch handed the agent for exactly its session, and through the
     /// database otherwise; a monitor watching another session records nothing.
@@ -2131,31 +2150,24 @@ mod tests {
             status: "running".to_string(),
             lifecycle: SessionLifecycle::Live,
         };
-        let environment = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| {
-                pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
-            }
-        };
+        let socket = monitor_socket();
         let handed = own_reader_presence(
             &target,
             pool.clone(),
             environment(&[
                 (ENV_SESSION_ID, "ses_own"),
-                (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                (ENV_NOTIFICATION_MONITOR_SOCKET, socket.as_str()),
                 (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_own"),
             ]),
         )
         .expect("the session's own monitor records its presence");
-        assert_eq!(
-            handed.endpoint,
-            Some(PathBuf::from("/run/ah/mon-x/drain.sock"))
-        );
+        assert_eq!(handed.endpoint, Some(PathBuf::from(&socket)));
         let elsewhere = own_reader_presence(
             &target,
             pool.clone(),
             environment(&[
                 (ENV_SESSION_ID, "ses_own"),
-                (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                (ENV_NOTIFICATION_MONITOR_SOCKET, socket.as_str()),
                 (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_other"),
             ]),
         )
@@ -2170,7 +2182,7 @@ mod tests {
                 pool,
                 environment(&[
                     (ENV_SESSION_ID, "ses_supervisor"),
-                    (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, socket.as_str()),
                     (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_own"),
                 ]),
             )
@@ -2197,29 +2209,24 @@ mod tests {
         use crate::notification_drain::{
             ENV_NOTIFICATION_DRAIN_SESSION_ID, ENV_NOTIFICATION_MONITOR_SOCKET,
         };
-        let environment = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| {
-                pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
-            }
-        };
-        let socket = "/run/ah/mon-x/drain.sock";
+        let socket = monitor_socket();
         assert_eq!(
             own_monitor_read_endpoint(
                 "ses_own",
                 environment(&[
                     (ENV_SESSION_ID, "ses_own"),
-                    (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, socket.as_str()),
                     (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_own"),
                 ]),
             ),
-            Some(PathBuf::from(socket))
+            Some(PathBuf::from(&socket))
         );
         assert_eq!(
             own_monitor_read_endpoint(
                 "ses_own",
                 environment(&[
                     (ENV_SESSION_ID, "ses_own"),
-                    (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, socket.as_str()),
                     (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_other"),
                 ]),
             ),
@@ -2231,7 +2238,7 @@ mod tests {
                 "ses_child",
                 environment(&[
                     (ENV_SESSION_ID, "ses_own"),
-                    (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, socket.as_str()),
                     (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_own"),
                 ]),
             ),
@@ -2242,6 +2249,21 @@ mod tests {
             own_monitor_read_endpoint("ses_own", environment(&[(ENV_SESSION_ID, "ses_own")])),
             None,
             "no endpoint, the database"
+        );
+        // A rooted path without a drive is relative on Windows, so it names
+        // no endpoint there.
+        #[cfg(windows)]
+        assert_eq!(
+            own_monitor_read_endpoint(
+                "ses_own",
+                environment(&[
+                    (ENV_SESSION_ID, "ses_own"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                    (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_own"),
+                ]),
+            ),
+            None,
+            "a drive-relative endpoint is not taken"
         );
     }
 

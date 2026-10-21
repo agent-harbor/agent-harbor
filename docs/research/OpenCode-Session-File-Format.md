@@ -204,6 +204,73 @@ trip through Agent Harbor's own OpenCode writer reproduced it. The 1.1.x
 watcher also remembered a part as seen once its call was emitted, so a live
 watcher never delivered the result of a call it had seen running.
 
+## Storage Migration: JSON Storage and SQLite Stores
+
+Since 1.1 OpenCode keeps its data under `~/.local/share/opencode`
+(`$XDG_DATA_HOME/opencode`) in two generations of storage, and a data
+directory often holds both.
+
+**Legacy JSON storage (before 1.2).** `storage/session/<projectID>/<id>.json`
+(session metadata), `storage/message/<sessionID>/<messageID>.json` and
+`storage/part/<messageID>/<partID>.json`, plus `project/`, `todo/`,
+`permission/`, `session_share/` and `session_diff/`. A session whose
+`storage/message/<id>/` directory is missing or holds no file has no messages:
+it is empty, the same as a store row with no `message` rows.
+
+**SQLite stores (1.2 and later).** One store per release channel:
+`opencode.db` for the `latest`, `beta` and `prod` channels (in current
+sources also `dev` and `next`), and whenever `OPENCODE_DISABLE_CHANNEL_DB` is
+set, and
+`opencode-<channel>.db` otherwise, the channel sanitized to `[A-Za-z0-9._-]`
+(`opencode-stable.db`, `opencode-local.db`, …); `OPENCODE_DB` overrides the
+name ([`Database.path()`, v1.17.9](https://github.com/sst/opencode/blob/v1.17.9/packages/core/src/database/database.ts),
+[`databasePath()`, current](https://github.com/sst/opencode/blob/dev/packages/cli/src/database-path.ts)).
+Current sources also stage a v2 schema in `opencode-next.db`
+(`packages/core/src/database/v1-migration.bun.ts`). The `session` table
+carries the JSON fields as columns (`directory`, `version`, `time_updated`, …);
+`message` and `part` rows hold the JSON documents in `data`.
+
+**The migration.** 1.2.0 ran
+[`JsonMigration.run`](https://github.com/sst/opencode/blob/v1.2.0/packages/opencode/src/storage/json-migration.ts)
+once, when the store did not exist yet
+([`index.ts`](https://github.com/sst/opencode/blob/v1.2.0/packages/opencode/src/index.ts)).
+It copies every project, session, message and part of the JSON storage into
+the store with `INSERT … ON CONFLICT DO NOTHING`, skips a session whose
+project file is missing ("orphaned sessions"), and **leaves the JSON storage
+in place**. From then on OpenCode reads and writes only the store; the JSON
+copy is a snapshot. A build older than 1.2 started again afterwards still
+writes JSON, and its additions never reach the store. A machine that ran
+builds of two channels has two stores, each migrated from the same JSON
+storage.
+
+**One session, several copies: which is authoritative.** Agent Harbor keys
+OpenCode sessions by their id across every store and JSON session file of a
+data directory and reads one copy per session
+(`OpenCodeSessionIndex` in
+`crates/ah-agents/src/session_watchers/opencode_index.rs`, used by
+`ah session-file audit`, `ah session-file list`/`convert`, and, from FSA3, the import).
+The copy kept is, in order: one whose metadata could be read; the later
+`time_updated` (the migration copies it verbatim, so only a copy written to
+afterwards is newer; a message count cannot decide this, because a revert,
+[`SessionRevert.cleanup`](https://github.com/sst/opencode/blob/v1.2.0/packages/opencode/src/session/revert.ts),
+deletes store messages and bumps `time_updated`); for copies updated at the
+same time, the one with more messages (the migration skips a message file it
+cannot parse); a store row over a JSON file (the copy OpenCode uses after the
+migration, with columns the JSON storage never had); the lower path. A session only the JSON storage holds (an orphaned
+project, or no build since 1.2) and a session only a store holds are both
+kept. The other copies are counted (the audit's `duplicate-copy`), never read
+a second time.
+
+**Observed (October 2026, FSA2m audit, structure only).** m4: 8717 JSON
+sessions, all 8717 also in `opencode-stable.db`, which holds 64 more; m1: 296
+JSON sessions, all also in its `opencode-stable.db` (9 more); m3: no JSON
+storage, `opencode-stable.db` (66) and `opencode.db` (1) with no session in
+common. On m4 and m1 every shared session had the same message count, part
+count and `time_updated` in both copies, and the 616 (m4) and 13 (m1) JSON
+sessions without messages were store rows without messages too. Session
+`version` values in the JSON storage range from 0.15 to 1.1.x; for every
+shared session the store's `version` column holds the same value.
+
 ## Agent Harbor Integration
 
 ### Mapping Observed Events to OpenCode Session Format

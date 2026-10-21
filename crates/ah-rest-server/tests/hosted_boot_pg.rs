@@ -11643,6 +11643,27 @@ async fn hosted_byo_acp_session_methods_answer_another_orgs_session_as_not_found
             .expect("count the session's events")
         }
     };
+    // The task's session is placed and dispatched in the background (since
+    // Batch E2 behind its task-state copy-in step); its own start (`running`,
+    // and that status's event) must land before the baseline is taken, or it
+    // is mistaken for a change org B made.
+    let settled = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if cell.session_status(&a_task_session).await == "running"
+                && event_count(a_task_session.clone()).await >= 2
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        settled.is_ok(),
+        "org A's task session never started: status {}, {} events",
+        cell.session_status(&a_task_session).await,
+        event_count(a_task_session.clone()).await
+    );
     let mut before = Vec::new();
     for session_id in [&a_acp_session, &a_task_session] {
         before.push((

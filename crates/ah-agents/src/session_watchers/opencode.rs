@@ -540,6 +540,24 @@ pub struct OpenCodeSqliteSession {
     pub session_count: usize,
 }
 
+/// One `session` row of an OpenCode SQLite store, as a reader covering
+/// every session of the store lists it
+/// ([`OpenCodeSessionWatcher::list_sqlite_session_rows`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCodeSqliteSessionRow {
+    /// The session's `id` (`ses_…`).
+    pub id: String,
+    /// The `directory` column, when the store has it and it is not blank.
+    pub cwd: Option<String>,
+    /// The `version` column (the OpenCode version that created the session),
+    /// when the store has it and it is not blank.
+    pub version: Option<String>,
+    /// The `time_updated` column (milliseconds since the Unix epoch).
+    pub time_updated: Option<i64>,
+    /// How many `message` rows the store holds for the session.
+    pub message_count: u64,
+}
+
 impl OpenCodeSessionWatcher {
     /// Create a new OpenCode session watcher.
     ///
@@ -1221,42 +1239,76 @@ impl OpenCodeSessionWatcher {
     ///
     /// A reader that covers the whole store, such as `ah session-file audit`
     /// (`specs/Fleet-Session-Archive.md` §6), reads each one through a watcher
-    /// pinned to its id ([`Self::new_pinned`]).
+    /// pinned to its id ([`Self::new_pinned`]). A reader that covers a whole
+    /// OpenCode data directory reads it through
+    /// [`OpenCodeSessionIndex`](super::opencode_index::OpenCodeSessionIndex)
+    /// instead, which also drops the copies of a session that OpenCode's
+    /// JSON-to-SQLite migration left in the legacy JSON storage.
     pub fn list_sqlite_sessions(db_path: &Path) -> SessionWatcherResult<Vec<SqliteStoreSession>> {
+        Ok(Self::list_sqlite_session_rows(db_path)?
+            .into_iter()
+            .map(|row| SqliteStoreSession {
+                id: row.id,
+                cwd: row.cwd,
+                message_count: row.message_count,
+            })
+            .collect())
+    }
+
+    /// Every `session` row of the SQLite store `db_path`, most recently
+    /// updated first, with what a reader needs to choose between copies of
+    /// one session held by several stores: its message count, its update
+    /// time and the OpenCode version that wrote it. A column older stores
+    /// lack (`directory`, `version`) reads as `None`.
+    pub fn list_sqlite_session_rows(
+        db_path: &Path,
+    ) -> SessionWatcherResult<Vec<OpenCodeSqliteSessionRow>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // OpenCode's store is a foreign file; a one-shot read gets the full
         // untrusted-database hardening, `quick_check` included.
         let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let directory_column = Self::sqlite_directory_column(&conn)?;
+        let version_column = Self::sqlite_session_column_or_null(&conn, "version")?;
         let query = format!(
-            "SELECT id, {directory_column}, \
+            "SELECT id, {directory_column}, {version_column}, time_updated, \
              (SELECT COUNT(*) FROM message WHERE message.session_id = session.id) \
              FROM session {SQLITE_SESSION_RECENCY_ORDER}"
         );
         let mut stmt = conn.prepare(&query).map_err(sqlite_error)?;
+        let non_blank = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
         let rows = stmt
             .query_map([], |row| {
-                Ok(SqliteStoreSession {
+                Ok(OpenCodeSqliteSessionRow {
                     id: row.get(0)?,
-                    cwd: row
-                        .get::<_, Option<String>>(1)?
-                        .filter(|directory| !directory.trim().is_empty()),
-                    message_count: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
+                    cwd: non_blank(row.get::<_, Option<String>>(1)?),
+                    version: non_blank(row.get::<_, Option<String>>(2)?),
+                    time_updated: row.get::<_, Option<i64>>(3)?,
+                    message_count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
                 })
             })
             .map_err(sqlite_error)?;
         rows.map(|row| row.map_err(sqlite_error)).collect()
     }
 
+    /// `column` when the store's `session` table has it, else `NULL`, so a
+    /// query reads stores written by OpenCode versions without that column.
+    /// `column` is one of this module's literals, never input.
+    fn sqlite_session_column_or_null(
+        conn: &rusqlite::Connection,
+        column: &'static str,
+    ) -> SessionWatcherResult<&'static str> {
+        let present = conn
+            .prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = ?1")
+            .and_then(|mut stmt| stmt.exists([column]))
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        Ok(if present { column } else { "NULL" })
+    }
+
     /// `directory` when the store's `session` table has that column, else
     /// `NULL` (older stores).
     fn sqlite_directory_column(conn: &rusqlite::Connection) -> SessionWatcherResult<&'static str> {
-        let has_directory = conn
-            .prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = 'directory'")
-            .and_then(|mut stmt| stmt.exists([]))
-            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
-        Ok(if has_directory { "directory" } else { "NULL" })
+        Self::sqlite_session_column_or_null(conn, "directory")
     }
 
     /// The `session` rows of `db_path` in recency order: the most recent

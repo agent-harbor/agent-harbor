@@ -386,19 +386,47 @@ fails closed, with a diagnostic naming the user and the path. The full
 rules, the `agent-session-user` key and its scoping are in
 [Configuration.md §Agent session identity](Configuration.md#agent-session-identity).
 
+On Unix, the built-in `agent` account, which the executor images and the NixOS
+module provision, is what configuration names when no layer sets
+`agent-session-user`. A daemon running as root or `ah-enroll` on a host without
+it goes on to the lower sources (the workspace owner, for the remote requests
+an executor receives), and when they name nothing it may run as, the session
+fails closed with `session_identity_refused` and a diagnostic naming the
+daemon's account, the missing `agent` account and both remedies: it never runs
+the agent, or the session's hosted workspace operations, as itself. The daemon
+knows it is the service by how it runs, not by a name alone: uid 0 under any
+name, the `ah-enroll` account, or the account its unit declares in
+`AH_ENROLLMENT_SERVICE_USER` (the NixOS module sets it to its `user`, so a
+`user =` override stays a service;
+`session_identity::classify_unix_daemon_account`). A user's own daemon (§2.4),
+any other account, is not a service account: it runs its sessions as its
+user, who asked for them and owns what it serves, and refuses a configured
+account, which it cannot switch to.
+
 `agent-session-user` is settable from a repository's own
 `.agents/config.toml`, so no value of it may make the daemon's account, or one
 equivalent to it, the session identity: an agent running as the daemon (or as
 an account that can read its secrets) can read the SVID private key by absolute
-path from any workspace, whatever §6.9's root policy refuses. A configured
-account is therefore refused, before an agent or a hosted workspace operation
-runs, when it is the daemon's own account (by uid on Unix, by SID on Windows),
-the superuser or a machine service account or group (the deny-list), or an
-account that can read an enrollment's identity key or bootstrap handoff or the
-enrollment registry, or connect to the control socket (asked of the operating
-system: mode bits on Unix, an impersonated open on Windows;
-`session_identity::refuse_daemon_equivalent_account`). The refusal is
-`session_identity_refused`, terminal at the gateway.
+path from any workspace, whatever §6.9's root policy refuses. A session
+account is therefore refused, whichever source named it, before an agent or a
+hosted workspace operation runs, when it is the daemon's own account (by uid
+on Unix, by SID on Windows), the superuser or a machine service account or
+group (the deny-list), or an account that can read an enrollment's identity
+key or bootstrap handoff or the enrollment registry, or connect to the control
+socket (asked of the operating system: mode bits on Unix, an impersonated open
+on Windows; `session_identity::refuse_daemon_equivalent_account`). The refusal
+is `session_identity_refused`, terminal at the gateway.
+
+**This isolation is not complete.** Privilege the account can gain is not
+consulted, and the executor images grant the `agent` session account
+passwordless `sudo` on purpose (development VMs and recipes need it): an agent
+there can read the identity key as root, whatever this check finds. The owner
+decided on 2026-10-21 to keep that grant and to move the executor's identity
+key out of root's reach instead (a TPM- or KMS-backed key, or a key held on a
+separate VM or host), in an infrastructure batch after Batch E2. Until then an
+executor whose session account can become root must be treated as one whose
+agents can act with its identity
+(`issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org`).
 
 ### 2.4 Automatic enrollment — the default path for a user's own machine
 
@@ -2076,20 +2104,22 @@ prepared or spawned in it.
   `services.agent-harbor.enrollment-daemon.workspaceRoots` sets for the unit
   (and binds each directory into it). Unset, the default is narrow: the home of
   the session identity itself (Unix: the `drop-privs-exec` target's home,
-  `/home/agent`; the daemon's own home when sessions run as the daemon), never
-  the directory that holds every user's home — on a multi-user executor that
-  would let one session's operations reach another user's home. A Windows
-  service resolves each session's identity per session, so it serves nothing
-  by default but its default agent workspace: its operator names the
-  directories. The daemon's default agent workspace (`pick_in_vm_default_cwd`)
-  is always served.
+  `/home/agent`; a user's own daemon (§2.4), whose sessions run as that user:
+  the user's home), never the directory that holds every user's home — on a
+  multi-user executor that would let one session's operations reach another
+  user's home. A service daemon that resolves each session's identity per
+  session (a Windows service; a Unix one with neither `agent-session-user` nor
+  the `agent` account, §2.3.3) serves nothing by default but its default agent
+  workspace: its operator names the directories. The daemon's default agent
+  workspace (`pick_in_vm_default_cwd`) is always served.
 - _The daemon's own directories_: the enrollment state directory (where the
   host's configuration puts it and where the default does), the directory of
   the control socket, each enrollment's identity directory (certificate and
   SVID private key) and bootstrap handoff, the durable database's directory
   (with the daemon's snapshot store beside it), the recordings directories,
   the configuration files, every snapshot store an operation uses, and the
-  daemon's own home when sessions do not run as the daemon.
+  daemon's own home unless it is a user's own daemon (whose sessions run as
+  that user, in that home).
 
 An executor that declares no policy (no hosted workspace service) refuses
 every root.
@@ -2097,23 +2127,24 @@ every root.
 **Identity (on the executor).** A workspace operation never runs with more
 privilege than the session's own agent: it runs as the identity the executor
 runs that session's agent as, decided exactly as `ExecuteAgent` decides it
-(`agent-session-user` at the workspace's configuration scope, then the
-request origin; `in_vm_local_services::as_session_identity`):
+(§2.3.3; `in_vm_local_services::as_session_identity`):
 
-| Platform | Agent runs as another identity                                                                                                   | Agent runs as the daemon                  |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| Unix     | the hidden `ah server workspace-op` helper, through `ah server drop-privs-exec` (directly, or the `sudo` bridge for `ah-enroll`) | in the daemon, with the agent's privilege |
-| Windows  | the same helper, through `ah server run-as-user` (a service-hosted daemon)                                                       | in the daemon, with the agent's privilege |
+| Daemon                                         | Where the operation runs                                                                                                         |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Unix, root or `ah-enroll`                      | the hidden `ah server workspace-op` helper, through `ah server drop-privs-exec` (directly, or the `sudo` bridge for `ah-enroll`) |
+| Windows service                                | the same helper, through `ah server run-as-user`                                                                                 |
+| A user's own daemon (§2.4), nothing configured | in the daemon: its sessions run as its user, so this is the agent's privilege                                                    |
 
 The helper reads one request on standard input (the operation, the root and
 the daemon's policy) and answers on standard output; it re-checks the root,
 canonically, as the session identity, and keeps its snapshots in that
 identity's own store. The daemon still serializes what must be atomic: the
 per-file write lock behind a compare-and-set, the milestone file, and every
-snapshot operation. An identity that cannot be resolved, or a configured
-account that does not exist, is a refusal; nothing runs as the daemon in its
-place. Nor does a configured account equivalent to the daemon (§2.3.3): that is
-`session_identity_refused`.
+snapshot operation. A service daemon's own account is never the session
+identity, so an identity that cannot be resolved, an account that does not
+exist, and an account equivalent to the daemon (§2.3.3) are refusals,
+`session_identity_refused`: nothing runs as the daemon in the session
+identity's place.
 
 <!-- cspell:words fsmonitor textconv -->
 
@@ -2162,14 +2193,31 @@ same way on every platform (only the null device differs, `/dev/null` or
 | `snapshot_manifest { snapshot_id, query_json }`        | one of the session's snapshots          | the manifest                                                                             | no                 |
 | `snapshot_blob { snapshot_id, algorithm, hash }`       | one of the session's snapshots          | the blob, only if the snapshot contains it                                               | no                 |
 | `snapshot_materialize { snapshot_id, purpose }`        | `seek` or `fork { child_session_id }`   | `{"mountPath", "snapshot", "branch"?}`                                                   | yes                |
+| `list_hashed { scope, path, max_depth, max_entries }`  | as `list`                               | as `list`, each regular file with its BLAKE3 (none over 4 MiB)                           | no                 |
+| `remove { path, expect }`                              | `task_state` only                       | `missing`; a regular file only, never a link or through one                              | yes                |
+| `session_conversation {}`                              | the executor's recording of the session | `{"turns", "events", "truncated"}`: the user turns it recorded (newest 1 MiB)            | no                 |
+| `snapshot_diff { snapshot_id, against }`               | two of the session's snapshots          | the `SnapshotDiffResponse`                                                               | no                 |
+| `snapshot_delete { snapshot_id }`                      | one of the session's snapshots          | the `DeleteSnapshotResponse`                                                             | yes                |
+| `fork_discard { child_session_id }`                    | the fork a `fork` materialized          | `{"discarded"}`: its AgentHarborFS branch, then its directory; already gone is no error  | yes                |
 
-A `write`'s `expect` (`absent`, or `blake3 { hash }`) is checked and applied
-under the executor's per-file lock: the compare-and-set behind `If-Match`. A
-write, a milestone append, a snapshot and a materialization are not
-idempotent (`PullRpcRequest::is_idempotent`), so the server enqueues them as
+A `write`'s or a `remove`'s `expect` (`absent`, or `blake3 { hash }`) is
+checked and applied under the executor's per-file lock: the compare-and-set
+behind `If-Match`. A write, a removal, a milestone append, a snapshot, a
+materialization, a snapshot deletion and a fork discard are not idempotent
+(`PullRpcRequest::is_idempotent`), so the server enqueues them as
 non-idempotent commands and the executor runs them behind its command journal
 (§6.5; [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)):
 a redelivered append does not append twice.
+
+`list_hashed`, `remove` and the reads and writes are what the server moves a
+hosted task's state between two executors with
+([Hosted-Tenant-Isolation.md §Task state on more than one executor](Hosted-Tenant-Isolation.md#task-state-on-more-than-one-executor)).
+`session_conversation` is answered by the daemon itself, never the helper: the
+recording is the daemon's own (below its protected recordings directory),
+located by the session id alone, as a safe path component, never by a path
+the request names; a session this executor recorded nothing for has no turns.
+A hosted branch's child is launched with them
+([Hosted-Tenant-Isolation.md §Branches](Hosted-Tenant-Isolation.md#branches)).
 
 **Confinement (below the root).** Every `path` is relative to `root`:
 `/`-separated, non-empty, no `.` or `..` component, no absolute or drive
@@ -2200,7 +2248,12 @@ handle (a link or a junction in its place is refused), a fork's directory must
 not exist yet (`precondition_failed`), a seek view in its place is removed as
 what it is (a link as the link), and the content is copied through handles
 with every entry created new: nothing is ever written through a pre-existing
-link. The server keeps only the registry entry.
+link. The server keeps only the registry entry. A `fork_discard` opens the
+same directories the same way, deletes the fork's AgentHarborFS branch, and
+removes the fork's directory as what it is (a link in its place as the link;
+`remove_dir_all` removes a link inside the fork as the link); a `snapshot_diff`
+or `snapshot_delete` names only the session's own snapshots, as the manifest
+does.
 
 **Availability.** The server checks the executor's gateway lease for the
 organization before it enqueues anything: an executor that is not connected

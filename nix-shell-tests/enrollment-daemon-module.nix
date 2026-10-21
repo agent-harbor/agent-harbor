@@ -20,6 +20,9 @@
 #      never all of /home); `workspaceRoots` reaches the daemon as
 #      AH_EXECUTOR_WORKSPACE_ROOTS and each root is writable, and bound in
 #      when ProtectHome hides it.
+#   7. Executor-Enrollment.md §2.3.3: the module provisions the `agent`
+#      session account, and the unit declares the account it runs the daemon
+#      as (AH_ENROLLMENT_SERVICE_USER), also under a `user =` override.
 #
 # Run with:
 #
@@ -143,10 +146,30 @@ let
     ];
   };
 
+  # A `user =` override: the daemon must still know it is the service
+  # (Executor-Enrollment.md §2.3.3), so the unit declares the account.
+  userEvalConfig = import (pkgsPath + "/nixos/lib/eval-config.nix") {
+    system = builtins.currentSystem;
+    modules = [
+      ../nix/nixos-modules/ah-enrollment-daemon.nix
+      (
+        { ... }:
+        {
+          system.stateVersion = "24.11";
+          services.agent-harbor.enrollment-daemon = {
+            package = stubAh;
+            user = "svc-ah";
+          };
+        }
+      )
+    ];
+  };
+
   unit = evalConfig.config.systemd.services.ah-enrollment-daemon;
   rootsUnit = rootsEvalConfig.config.systemd.services.ah-enrollment-daemon;
   vmUnit = vmEvalConfig.config.systemd.services.ah-enrollment-daemon;
   customUnit = customEvalConfig.config.systemd.services.ah-enrollment-daemon;
+  userUnit = userEvalConfig.config.systemd.services.ah-enrollment-daemon;
   users = evalConfig.config.users.users;
   groups = evalConfig.config.users.groups;
 
@@ -282,6 +305,35 @@ let
     else
       throw "M12 assertion failed: module must declare the ah-enroll system user with group ah-enroll";
 
+  # Executor-Enrollment.md §2.3.3: the daemon's own account is never the
+  # identity an agent session runs as, so the module provisions the one
+  # sessions do run as.
+  assertSessionUserDeclared =
+    if
+      builtins.hasAttr "agent" users
+      && users.agent.isSystemUser == true
+      && users.agent.group == "agent"
+      && users.agent.home == "/home/agent"
+      && builtins.hasAttr "agent" groups
+      && builtins.elem "ah-enroll-client" users.agent.extraGroups
+    then
+      true
+    else
+      throw "E2 assertion failed: module must declare the agent session user (group agent, home /home/agent, in ah-enroll-client)";
+
+  # The daemon recognises its service account by the account its unit
+  # declares, not by the name `ah-enroll` alone, so a `user =` override never
+  # makes it a user's own daemon that runs agent sessions as itself.
+  assertServiceAccountDeclared =
+    if
+      unit.environment.AH_ENROLLMENT_SERVICE_USER == "ah-enroll"
+      && userUnit.environment.AH_ENROLLMENT_SERVICE_USER == "svc-ah"
+      && userUnit.serviceConfig.User == "svc-ah"
+    then
+      true
+    else
+      throw "E2 assertion failed: the unit must declare the account it runs the daemon as in AH_ENROLLMENT_SERVICE_USER; got ${builtins.toJSON (unit.environment.AH_ENROLLMENT_SERVICE_USER or null)} and, with user = svc-ah, ${builtins.toJSON (userUnit.environment.AH_ENROLLMENT_SERVICE_USER or null)}";
+
   allChecks = [
     assertWantedByEmpty
     assertExecStartContainsSuffix
@@ -294,6 +346,8 @@ let
     assertWorkspaceRoots
     assertGroupsDeclared
     assertServiceUserDeclared
+    assertSessionUserDeclared
+    assertServiceAccountDeclared
   ];
 
 in

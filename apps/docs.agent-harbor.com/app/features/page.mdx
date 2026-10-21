@@ -1,20 +1,99 @@
----
-title: Core Features
-description: Direct agent launchers, OS-native sandboxing, outbound secret shielding, Copy-on-Write branches, C-suite Manager Agent, and multi-host fleet orchestration.
----
-
 # Core Features
 
-Agent Harbor equips autonomous AI agents with filesystem isolation, credential protection, time-travel branching, and multi-host orchestration. You can adopt each layer incrementally—starting by prepending `ah` to your existing CLI commands.
+Agent Harbor provides several key capabilities that differentiate it from running AI coding agents directly.
 
-## Feature Modules
+## Sandboxed Execution
 
-| Feature                                                                           | What It Provides                                                                                                                                                                                          | Primary Commands & Flags                                                                                      |
-| :-------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------ |
-| **[Direct Agent Launchers & Minimal-Impact Mode](/features/minimal-impact-mode)** | Prepend `ah` to any supported coding agent (`ah claude`, `ah codex`, `ah gemini`, etc.) to keep its native TUI while adding OS sandboxing, live anti-halting supervision, and remote control.             | `ah claude`, `ah codex`, `ah gemini`, `ah cursor-gui`, `ah antigravity`, `--detach`, `--non-interactive`      |
-| **[Sandboxing & Egress/Sudo Brokers](/features/sandboxing)**                      | Isolate agent execution with OS-native sandboxes (Seatbelt, Landlock/Bubblewrap, Windows Job Objects), DevContainers, or microVMs, with runtime approval brokers for network domains and `sudo` commands. | `--sandbox-type`, `--allow-dynamic-domains`, `--allowed-sudo-commands`, `--allow-dynamic-sudo`                |
-| **[Secret Shielding](/features/secret-shielding)**                                | Tokenise credentials (`<AH_SECRET:NAME>`) before agent processes read them, and re-hydrate real secrets strictly inside the TLS-terminating Egress Proxy on approved destination hosts.                   | `--secret-shield`, `--shield-secret`, `--shield-from`, `ah credentials`                                       |
-| **[CoW Branches & Time Travel](/features/time-travel)**                           | Clone entire repositories and build caches in milliseconds using APFS, Btrfs, ZFS, ReFS, or AgentHarborFS FUSE/WinFsp, and rewind or fork sessions from any conversational checkpoint.                    | `ah branch`, `ah snapshot`, `ah session timeline`, `ah session seek`, `ah session branch`                     |
-| **[Session Recording (`.ahr`) & Live Attach](/features/session-recording)**       | Record terminal frames, structured JSON-RPC events, token telemetry, and filesystem diffs into portable `.ahr` archives, or attach live from any terminal or browser.                                     | `ah session view`, `ah session attach`, `ah session logs`, `ah agent record`, `ah agent replay`               |
-| **[C-Suite Manager Agent, Roles & Extensions](/features/manager-agent)**          | Coordinate engineering, marketing, finance, and legal campaigns with a persistent C-suite Manager Agent, semantic project memory, portable `--with` skill extensions, and chat/voice surfaces.            | `ah spec`, `ah plan`, `ah implement`, `ah review`, `--role`, `--with`, `ah manager`, `ah voice`, `ah desktop` |
-| **[Multi-Host Fleet, Cloud VMs & Self-Hosting](/features/fleet-and-cloud)**       | Enlist laptops, workstations, headless servers, and auto-scaled cloud VMs into a single mTLS QUIC fleet connected to `agent-harbor.com` or your own self-hosted hub.                                      | `ah login`, `ah enroll`, `--executor`, `--requires`, `ah server start`, `ah servers`                          |
+Agents run in isolated environments where they cannot:
+
+- Access sensitive files (SSH keys, credentials)
+- Modify your host filesystem directly
+- Conflict with other running agents
+- Access the network without explicit permission
+
+Every change is captured in a copy-on-write overlay and can be reviewed before applying.
+
+[Learn more about Sandboxing →](/features/sandboxing)
+
+## Time Travel & Forking
+
+Rewind to any point in an agent's session and branch off:
+
+- Filesystem snapshots at logical boundaries
+- Visual replay of terminal output
+- Create new branches with modified instructions
+- Compare different execution paths
+
+Works with native CoW filesystems (ZFS, Btrfs) or the cross-platform AgentHarborFS.
+
+[Learn more about Time Travel →](/features/time-travel)
+
+## Recording & Replay
+
+Every session is captured for later analysis:
+
+- Full PTY stream with exact timing
+- Snapshot markers for navigation
+- Brotli compression for efficient storage
+- Extract branch points for intervention
+
+[Learn more about Recording →](/features/session-recording)
+
+## Secret Shielding
+
+Keep your local secrets out of LLM provider traffic without breaking the agent:
+
+- Real secrets (`.env`, cloud creds, private keys) are swapped for placeholders before reaching the model
+- The model only ever sees neutral placeholders — never your keys
+- Placeholders are restored to real values on the response, so the agent keeps working
+- Declared known values plus an optional detector for undeclared secret-shaped strings
+
+[Learn more about Secret Shielding →](/features/secret-shielding)
+
+## Parallel Agent Execution
+
+Launch multiple agents on the same task:
+
+- Each agent gets its own filesystem branch
+- No conflicts between concurrent sessions
+- Compare results and cherry-pick the best solution
+- Scale horizontally for complex tasks
+
+## Filesystem Snapshot Providers
+
+| Provider      | Platform | Best For                          |
+| ------------- | -------- | --------------------------------- |
+| ZFS           | Linux    | Production servers with ZFS pools |
+| Btrfs         | Linux    | Development machines with Btrfs   |
+| AgentHarborFS | All      | Cross-platform consistency        |
+| Git           | All      | Universal fallback                |
+
+## Terminal Integration
+
+Works with your existing terminal setup:
+
+**Multiplexers:** tmux (stable), zellij (beta), GNU Screen (beta)
+
+**Terminal emulators:** kitty, iTerm2, WezTerm, Tilix, Ghostty, Windows Terminal
+
+**Editor terminals:** Vim, Neovim, Emacs
+
+No special terminal required — Agent Harbor auto-detects your environment and integrates with what you already use.
+
+## Direct Agent Launchers & Minimal-Impact Mode
+
+Prepend `ah` to any supported agent (`ah claude`, `ah codex`, `ah grok`, `ah copilot`, `ah amp`, `ah cursor`, `ah opencode`, `ah qwen`, `ah agy`) to keep its native TUI while gaining local OS sandboxing, anti-halting supervision, in-place working copy execution, and live `.ahr` session streaming.
+
+[Learn more about Direct Agent Launchers →](/features/minimal-impact-mode)
+
+## C-Suite Manager Agent & Extensions
+
+Coordinate multi-department workflows across development, marketing, finance, and legal using specialized roles (`--role`), composable extension bundles (`--with`), persistent oracle agents (`@coordinator`, `@spec-index`), and declarative Workspace Templates (`ah workspace init --template`).
+
+[Learn more about the C-Suite Manager Agent →](/features/manager-agent)
+
+## Multi-Host Fleet, Cloud Executors & Self-Hosting
+
+Connect personal workstations (`ah login`), shared servers (`ah enroll`), and auto-scaled cloud VMs over mutually authenticated mTLS QUIC, or self-host the Agent Harbor control-plane hub (`ah server start`).
+
+[Learn more about Multi-Host Fleet & Self-Hosting →](/features/fleet-and-cloud)

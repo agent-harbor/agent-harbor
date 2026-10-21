@@ -85,6 +85,7 @@ pub mod one_shot;
 #[cfg(test)]
 mod one_shot_tests;
 pub mod opencode;
+pub mod opencode_index;
 pub mod qwen;
 pub mod recorder_ingest;
 
@@ -110,7 +111,10 @@ pub use gemini::GeminiSessionWatcher;
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
 pub use one_shot::{holds_recognized_records, read_complete_session_file};
-pub use opencode::{OpenCodeSessionWatcher, OpenCodeSqliteSession};
+pub use opencode::{OpenCodeSessionWatcher, OpenCodeSqliteSession, OpenCodeSqliteSessionRow};
+pub use opencode_index::{
+    OpenCodeIndexedSession, OpenCodeSessionCopy, OpenCodeSessionIndex, OpenCodeStoreFailure,
+};
 pub use qwen::QwenSessionWatcher;
 
 /// Maximum time to wait for file events before timing out.
@@ -1031,14 +1035,15 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Goose;
     }
 
-    // OpenCode SQLite stores:
-    //   - current local wrapper: ~/.local/share/opencode/opencode.db
-    //   - older/stable channel builds: ~/.local/share/opencode/opencode-stable.db
+    // OpenCode SQLite stores: ~/.local/share/opencode/opencode.db, or
+    // opencode-<channel>.db for a build of another release channel
+    // (opencode-stable.db, opencode-local.db, …); see
+    // `opencode_index::is_opencode_sqlite_store_name`.
     if path_str.contains(".local/share/opencode/")
         && path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| matches!(name, "opencode.db" | "opencode-stable.db"))
+            .is_some_and(opencode_index::is_opencode_sqlite_store_name)
     {
         return AgentType::OpenCode;
     }
@@ -1305,6 +1310,9 @@ mod tests {
             "/home/user/.local/share/opencode/opencode-stable.db",
             "/Users/dev/.local/share/opencode/opencode.db",
             "/Users/dev/.local/share/opencode/opencode-stable.db",
+            // Other release channels' stores (FSA2m class M2).
+            "/home/user/.local/share/opencode/opencode-local.db",
+            "/home/user/.local/share/opencode/opencode-next.db",
             "/home/user/.local/share/opencode/storage/session/global/ses_123.json",
             "/home/user/.local/share/opencode/sessions/session-123.json",
             "/Users/dev/.local/share/opencode/sessions/abc-def.json",
