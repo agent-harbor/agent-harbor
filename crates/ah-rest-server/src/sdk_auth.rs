@@ -259,6 +259,107 @@ impl SdkTokenIssuer {
     }
 }
 
+/// The JWT scope of a session capability token. Distinct from [`SDK_SCOPE`],
+/// so an SDK token is never accepted as a session token or the reverse
+/// (`specs/Sensitive-Data-Sources.md` § "Daemon authentication as implemented").
+pub const SESSION_CAPABILITY_SCOPE: &str = "session";
+
+/// Claims of a session capability token: the credential the daemon gives every
+/// session it launches (SDS-AREQ5), naming the session and the data sources
+/// granted to it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SessionCapabilityClaims {
+    pub sub: String,
+    pub exp: usize,
+    pub scope: String,
+    /// The session the token was minted for.
+    pub sid: String,
+    /// The data sources the session's launch grants (`llm-chat-history`,
+    /// `session-history`, …). Empty until SDS7 adds the `data-sources` grant.
+    pub sources: Vec<String>,
+}
+
+// Manual `Debug`: the claims carry nothing secret, but keeping the shape
+// explicit documents that a token string is never part of them.
+impl std::fmt::Debug for SessionCapabilityClaims {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCapabilityClaims")
+            .field("sid", &self.sid)
+            .field("sources", &self.sources)
+            .field("exp", &self.exp)
+            .finish()
+    }
+}
+
+impl SdkTokenIssuer {
+    /// Mint the session capability token for `session_id`, listing `sources`.
+    ///
+    /// Signed with the same key as SDK tokens (one deployment key, verified by
+    /// every replica) under [`SESSION_CAPABILITY_SCOPE`]. Its `exp` is the
+    /// issuer's TTL; the data-endpoint check also refuses it once the session
+    /// has ended, which is what "expires with the session" means.
+    pub fn mint_session_capability_token(
+        &self,
+        session_id: &str,
+        sources: &[String],
+    ) -> Result<String, ServerError> {
+        if session_id.trim().is_empty() {
+            return Err(ServerError::Internal(
+                "a session capability token needs a session id".to_string(),
+            ));
+        }
+        let exp = chrono::Utc::now().timestamp() + self.ttl_secs;
+        let claims = SessionCapabilityClaims {
+            sub: format!("session:{session_id}"),
+            exp: exp as usize,
+            scope: SESSION_CAPABILITY_SCOPE.to_string(),
+            sid: session_id.to_string(),
+            sources: sources.to_vec(),
+        };
+        encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(&self.secret),
+        )
+        .map_err(|err| {
+            ServerError::Internal(format!("failed to mint session capability token: {err}"))
+        })
+    }
+
+    /// Validate a session capability token's signature, expiry and scope.
+    /// Whether its session is still live is checked by the caller, which holds
+    /// the session store (`crate::data_auth`).
+    pub fn validate_session_capability(
+        &self,
+        token: &str,
+    ) -> Result<SessionCapabilityClaims, ServerError> {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.validate_exp = true;
+        validation.validate_aud = false;
+        validation.leeway = 60;
+        validation.set_required_spec_claims(&["exp"]);
+        let claims = decode::<SessionCapabilityClaims>(
+            token,
+            &DecodingKey::from_secret(&self.secret),
+            &validation,
+        )
+        // The decoder's message names the failing check, never the token.
+        .map_err(|err| ServerError::Auth(format!("invalid session capability token: {err}")))?
+        .claims;
+        if claims.scope != SESSION_CAPABILITY_SCOPE {
+            return Err(ServerError::Auth(
+                "the token is not a session capability token".to_string(),
+            ));
+        }
+        if claims.sid.trim().is_empty() {
+            return Err(ServerError::Auth(
+                "the session capability token names no session".to_string(),
+            ));
+        }
+        Ok(claims)
+    }
+}
+
 /// Build the only credential environment variables a manager launch needs.
 pub fn manager_sdk_environment(
     issuer: &SdkTokenIssuer,

@@ -1,0 +1,61 @@
+#+TITLE: ChatGPT backfill reports an unanswered =/api/auth/session= as "no session token", so a throttled account ends as =error= or =not-authenticated= with no retry window
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ 428470974 (HBR5 run on the executor host, real accounts)
+  :area: electron-app/src/main/browser-automation/chat-history/page-fetch.ts (=pageFetchTexts=, the =chatgptAuth= token read), electron-app/src/main/browser-automation/chat-history/backfill.ts (=listChatGptConversations=, =settleEndpointListing=), crates/ah-cli/src/chat_history_cmd.rs (sweep outcome and =BackfillSweepState=)
+  :END:
+
+* Observed
+
+  On two ChatGPT accounts with several hundred conversations (P1 and P3 in the
+  HBR5 record), sweeps ran until ChatGPT answered 429 and stopped as =throttled=
+  with a =retryNotBefore= about a minute out. The sweeps started after that
+  window alternated for hours between two results:
+
+  - =error=: "Listing chatgpt conversations failed: no session token could be
+    read from /api/auth/session; the page's sidebar listed nothing either
+    (login status=authenticated)";
+  - =not-authenticated=, with the staleness verdict =current= and no newer copy.
+
+  When the endpoint gave no token, the host fell back to the page sidebar
+  (=listingSource= =page=, 20–25 conversations, all already captured) and the
+  sweep ended =partial=. On P1 the endpoint answered again twice, once about 20
+  minutes and once about 3.5 hours after the previous failure. The second time
+  the sweep read five chunks (220 conversations) and then a chunk's listing got
+  no token again. That sweep ended =partial= with =skippedExistingCount= 759,
+  =deferredCount= 0 and no =retryNotBefore=, although none of the 759 had been
+  captured: the remaining conversations were reported as already captured, not
+  as deferred. P3 did not recover within the run. None of these results records
+  a throttle window. The CLI therefore lets the next run open the account
+  straight away, which is what =specs/Encrypted-Chat-History-Database.md=
+  §6.6 forbids for a throttled account.
+
+  The cause in the code: =pageFetchTexts= reads the bearer token with
+  =fetch('/api/auth/session')= and keeps it only when the response is JSON. The
+  status is discarded. A 429, a 403 challenge page or any other non-JSON answer
+  becomes "no session token" and is indistinguishable from a signed-out session.
+  =listChatGptConversations= then reports the listing as failed, and the outcome
+  depends on what the login re-check happens to see.
+
+* Expected
+
+  A session-endpoint answer that is a throttle (429, or 403 after a 429 in the
+  same sweep) ends the sweep as =throttled=, with the =Retry-After= of that
+  answer or the default window, exactly as a throttled listing or detail read
+  does. Only a JSON answer without =accessToken= counts as "no session token",
+  and only that, confirmed by the login check, ends as =not-authenticated=.
+  Either way the report names the status the endpoint returned. A conversation
+  that an earlier chunk listed and no chunk read is reported as deferred, never
+  as skipped-existing.
+
+* Suggested direction
+
+  - Return the status (and =Retry-After=) of the =/api/auth/session= read from the
+    in-page function, and feed it through the same throttle classification as
+    the other requests.
+  - Add a test with the local chatgpt.com server answering =/api/auth/session=
+    with 429 and with an HTML 403, and assert the sweep is =throttled= with a
+    recorded window.

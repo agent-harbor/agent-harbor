@@ -2313,59 +2313,163 @@ fn proxy_alternate_compatibility_preserves_subscription_billing_mode() {
     ));
 }
 
-#[test]
-#[serial_test::serial(env)]
-fn agent_start_request_capture_wraps_only_when_explicitly_requested() {
-    let _log = create_test_log("agent-start-explicit-request-capture");
+/// `AgentStartArgs` as `ah agent start --agent <agent> ... [extra]` parses it.
+fn capture_test_args(agent: &str, extra: &[&str]) -> AgentStartArgs {
     #[derive(Parser)]
     struct Wrapper {
         #[command(flatten)]
         args: AgentStartArgs,
     }
+    let mut argv = vec![
+        "cmd",
+        "--agent",
+        agent,
+        "--prompt",
+        "say hi",
+        "--non-interactive",
+    ];
+    argv.extend_from_slice(extra);
+    Wrapper::parse_from(argv).args
+}
 
+/// The `--agent` spelling of `agent`.
+fn agent_cli_name(agent: AgentSoftware) -> String {
+    clap::ValueEnum::to_possible_value(&agent)
+        .unwrap_or_else(|| panic!("{agent:?} has no --agent spelling"))
+        .get_name()
+        .to_string()
+}
+
+/// Clear every variable the capture decision reads, so the launch sees the
+/// default: no `AH_REQUEST_CAPTURE`, no nesting marker, and no agent's
+/// base-URL variable.
+fn clear_request_capture_env() -> Vec<EnvVarGuard> {
+    let mut guards = vec![
+        EnvVarGuard::remove("AH_REQUEST_CAPTURE"),
+        EnvVarGuard::remove("AH_REQUEST_CAPTURE_ACTIVE"),
+    ];
+    let mut base_url_vars: Vec<&'static str> = AgentSoftware::all()
+        .iter()
+        .flat_map(|agent| ah_agents::request_capture::provider_endpoint_env_vars(*agent))
+        .copied()
+        .collect();
+    base_url_vars.sort_unstable();
+    base_url_vars.dedup();
+    guards.extend(base_url_vars.into_iter().map(EnvVarGuard::remove));
+    guards
+}
+
+/// HL4 (G1): with `AH_REQUEST_CAPTURE` unset and monitoring on, every agent
+/// is wrapped with transparent request capture. Before HL4 the gate wrapped
+/// only when the variable was set to an enabling value.
+#[test]
+#[serial_test::serial(env)]
+fn request_capture_enabled_by_default_without_env() {
+    let _log = create_test_log("request-capture-enabled-by-default");
+    let _env = clear_request_capture_env();
+    // A notification socket is what a recorded launch has; it does not
+    // change the decision either way.
     let _socket = EnvVarGuard::set("AH_NOTIFICATION_SOCKET", "/tmp/ah-monitoring.sock");
-    let _capture = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
-    let wrapper = Wrapper::parse_from([
-        "cmd",
-        "--agent",
-        "codex",
-        "--prompt",
-        "say hi",
-        "--non-interactive",
-    ]);
 
+    for agent in AgentSoftware::all() {
+        let args = capture_test_args(&agent_cli_name(*agent), &[]);
+        assert!(
+            args.request_capture_should_wrap_agent(*agent),
+            "{agent:?}: request capture must be on by default for a monitored launch"
+        );
+    }
+
+    // `required` keeps wrapping, as before HL4.
+    let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
     assert!(
-        wrapper.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
-        "ah agent start should enable transparent request capture when the recorder explicitly requests it"
+        capture_test_args("codex", &[]).request_capture_should_wrap_agent(AgentSoftware::Codex)
+    );
+}
+
+/// HL4 (G1): the two existing opt-outs each turn the default off:
+/// `AH_REQUEST_CAPTURE` set to 0/false/off (or no, in any case) and
+/// `--no-monitoring`. Neither is overridden by the other switches, and a
+/// launch inside a captured session is never wrapped again.
+#[test]
+#[serial_test::serial(env)]
+fn request_capture_env_zero_disables_default_capture() {
+    let _log = create_test_log("request-capture-env-zero-disables-default");
+    let _env = clear_request_capture_env();
+
+    // Control: the same launch is wrapped while nothing opts out.
+    assert!(
+        capture_test_args("claude", &[]).request_capture_should_wrap_agent(AgentSoftware::Claude)
     );
 
-    let disabled = Wrapper::parse_from([
-        "cmd",
-        "--agent",
-        "codex",
-        "--prompt",
-        "say hi",
-        "--non-interactive",
-        "--no-monitoring",
-    ]);
+    for value in ["0", "false", "off", "no", " OFF ", "False"] {
+        let _off = EnvVarGuard::set("AH_REQUEST_CAPTURE", value);
+        for agent in AgentSoftware::all() {
+            assert!(
+                !capture_test_args(&agent_cli_name(*agent), &[])
+                    .request_capture_should_wrap_agent(*agent),
+                "{agent:?}: AH_REQUEST_CAPTURE={value:?} must disable the default"
+            );
+        }
+    }
+
+    // `--no-monitoring` with the variable unset, and even with capture
+    // required, or with AntiGravity's capture-routed `--llm-api` backend.
+    for agent in AgentSoftware::all() {
+        assert!(
+            !capture_test_args(&agent_cli_name(*agent), &["--no-monitoring"])
+                .request_capture_should_wrap_agent(*agent),
+            "{agent:?}: --no-monitoring must disable the default"
+        );
+    }
+    {
+        let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
+        assert!(
+            !capture_test_args("claude", &["--no-monitoring"])
+                .request_capture_should_wrap_agent(AgentSoftware::Claude)
+        );
+    }
     assert!(
-        !disabled.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
-        "--no-monitoring should disable transparent request capture"
+        !capture_test_args(
+            "anti-gravity",
+            &["--no-monitoring", "--llm-api", "http://127.0.0.1:18081/v1"]
+        )
+        .request_capture_should_wrap_agent(AgentSoftware::AntiGravity)
     );
 
-    let _capture = EnvVarGuard::remove("AH_REQUEST_CAPTURE");
-    let socket_only = Wrapper::parse_from([
-        "cmd",
-        "--agent",
-        "codex",
-        "--prompt",
-        "say hi",
-        "--non-interactive",
-    ]);
+    // Inside a captured session (the wrapper's marker), nothing nests.
+    let _nested = EnvVarGuard::set("AH_REQUEST_CAPTURE_ACTIVE", "1");
     assert!(
-        !socket_only.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
-        "a notification socket alone is also used by config-override monitoring and must not imply transparent request capture"
+        !capture_test_args("claude", &[]).request_capture_should_wrap_agent(AgentSoftware::Claude)
     );
+}
+
+/// A launch that points the agent at an endpoint of its own keeps it: the
+/// default does not wrap it, because capture routes only production hosts
+/// and Claude's wrapper would replace `ANTHROPIC_BASE_URL`. Requiring
+/// capture still wraps it, which hermetic tests rely on.
+#[test]
+#[serial_test::serial(env)]
+fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
+    let _log = create_test_log("request-capture-default-own-endpoint");
+    let _env = clear_request_capture_env();
+
+    let llm_api = capture_test_args("claude", &["--llm-api", "http://127.0.0.1:18081"]);
+    let proxy_url = capture_test_args("claude", &["--llm-api-proxy-url", "http://127.0.0.1:18082"]);
+    let plain = capture_test_args("claude", &[]);
+    assert!(!llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(!proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    {
+        let _base = EnvVarGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:18083");
+        assert!(!plain.request_capture_should_wrap_agent(AgentSoftware::Claude));
+        // Another agent's base-URL variable is not this agent's endpoint.
+        assert!(
+            capture_test_args("codex", &[]).request_capture_should_wrap_agent(AgentSoftware::Codex)
+        );
+    }
+
+    let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "1");
+    assert!(llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
 }
 
 #[test]
@@ -13844,5 +13948,61 @@ async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socke
     assert!(
         !send_tui_inject_decision(&decision, None).await,
         "with no recorder nothing is sent"
+    );
+}
+
+/// SDS5: a sandboxed session keeps its capability token, and reaches the
+/// daemon's token-only session listener only through a slirp uplink, as a
+/// per-port exception at the slirp host address. A non-loopback or
+/// non-HTTP listener URL is never opened, and without a token nothing is
+/// passed.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandboxed_sessions_reach_only_the_session_listener_with_their_token() {
+    use ah_rest_server::data_auth::{SESSION_TOKEN_ENV, SESSION_URL_ENV};
+    let token = "invented-session-token";
+    let listener = "http://127.0.0.1:41733/api/v1";
+
+    let with_uplink = sandbox_daemon_session_access(Some(token), Some(listener), true);
+    assert_eq!(with_uplink.host_loopback_port, Some(41733));
+    assert_eq!(
+        with_uplink.env,
+        vec![
+            (SESSION_TOKEN_ENV.to_string(), token.to_string()),
+            (
+                SESSION_URL_ENV.to_string(),
+                format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR)
+            ),
+        ]
+    );
+
+    let without_uplink = sandbox_daemon_session_access(Some(token), Some(listener), false);
+    assert_eq!(without_uplink.host_loopback_port, None);
+    assert_eq!(
+        without_uplink.env,
+        vec![(SESSION_TOKEN_ENV.to_string(), token.to_string())]
+    );
+
+    for not_opened in [
+        "http://192.0.2.10:41733/api/v1",
+        "https://127.0.0.1:41733/api/v1",
+        "http://127.0.0.1/api/v1",
+        "not a url",
+    ] {
+        let access = sandbox_daemon_session_access(Some(token), Some(not_opened), true);
+        assert_eq!(access.host_loopback_port, None, "{not_opened}");
+        assert!(
+            access.env.iter().all(|(key, _)| key != SESSION_URL_ENV),
+            "{not_opened}"
+        );
+    }
+
+    assert_eq!(
+        sandbox_daemon_session_access(None, Some(listener), true),
+        SandboxDaemonSessionAccess::default()
+    );
+    assert_eq!(
+        sandbox_daemon_session_access(Some("  "), Some(listener), true),
+        SandboxDaemonSessionAccess::default()
     );
 }

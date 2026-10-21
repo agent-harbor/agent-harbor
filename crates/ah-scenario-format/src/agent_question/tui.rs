@@ -20,6 +20,8 @@
 //!   confirm progress rather than firing a blind sequence — see
 //!   [`QuestionDriver::confirm_landed`].
 
+use std::time::Duration;
+
 use vt100::Screen;
 
 use super::capabilities::QuestionAgent;
@@ -1514,6 +1516,22 @@ pub struct RecognizedSafetyPrompt {
     pub accepting_index: usize,
     /// Index into [`Self::options`] of the option that refuses it.
     pub rejecting_index: usize,
+    /// The command text the agent proposed, as Claude Code shows it, when the
+    /// screen still carries it.
+    ///
+    /// `specs/Agent-Safety-Prompts.md` § "Auto-accepting safety prompts"
+    /// requires every acceptance to be logged with this, so the log says what
+    /// was accepted and not merely that something was. `None` when the panel
+    /// and the tool-call header have both scrolled away — which is a reason to
+    /// log "unknown", never a reason to answer silently.
+    pub proposed_command: Option<String>,
+    /// How long Claude Code says is left before it denies the request itself,
+    /// when its countdown row is on screen (2.1.300 and later; 2.1.272 draws
+    /// none — see the catalogue's § "Halt semantics M-S3 and M-S4 depend on").
+    ///
+    /// The gate has a deadline, and a driver that answers into an expiring
+    /// prompt risks its keystrokes landing on whatever replaces it.
+    pub auto_deny_in: Option<Duration>,
 }
 
 impl RecognizedSafetyPrompt {
@@ -1777,6 +1795,90 @@ fn recognize_claude_safety_prompt_lines(
         options,
         accepting_index,
         rejecting_index,
+        proposed_command: claude_proposed_command(&logical, reason_index),
+        auto_deny_in: claude_auto_deny_in(&logical, reason_index, question_index),
+    })
+}
+
+/// The header of Claude Code's command panel, on both measured layouts.
+const CLAUDE_COMMAND_PANEL_HEADER: &str = "Bash command";
+
+/// The tool-call line Claude Code prints above the panel, `● Bash(<command>)`.
+const CLAUDE_TOOL_CALL_PREFIX: &str = "Bash(";
+
+/// The dashed rules 2.1.300 draws around the command inside its framed panel.
+/// 2.1.272 draws none, which is what distinguishes the two layouts here.
+fn is_claude_dashed_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.chars().count() >= 4 && trimmed.chars().all(|c| matches!(c, '╌' | '┄' | '┈' | '╍'))
+}
+
+/// The command text the agent proposed, read off the screen above the reason
+/// line at `reason_index`.
+///
+/// Two layouts, both measured (the catalogue's § "2.1.300 redraws this
+/// panel"), and the difference between them is exactly whether the panel is
+/// framed with dashed rules:
+///
+/// - **2.1.272**: `Bash command`, a blank row, the command, the description.
+///   The command is the first content row under the header.
+/// - **2.1.300**: `Bash command`, the description, a dashed rule, the command,
+///   a dashed rule. The command is the row after the first dashed rule.
+///
+/// A release that changes the panel again falls through to the tool-call line
+/// `● Bash(<command>)`, which both measured versions also draw; and when even
+/// that has scrolled away the answer is `None`. A caller logs what it got —
+/// it must never treat a missing command as a reason to say nothing.
+fn claude_proposed_command(logical: &[(usize, String)], reason_index: usize) -> Option<String> {
+    let header = logical[..reason_index]
+        .iter()
+        .rposition(|(_, line)| line.trim() == CLAUDE_COMMAND_PANEL_HEADER);
+    if let Some(header) = header {
+        let body = &logical[header + 1..reason_index];
+        let framed = body.iter().position(|(_, line)| is_claude_dashed_rule(line));
+        let command = match framed {
+            // 2.1.300: the first row inside the frame.
+            Some(rule) => body[rule + 1..]
+                .iter()
+                .map(|(_, line)| line.trim())
+                .find(|line| !line.is_empty() && !is_claude_dashed_rule(line)),
+            // 2.1.272: the first content row under the header.
+            None => body.iter().map(|(_, line)| line.trim()).find(|line| !line.is_empty()),
+        };
+        if let Some(command) = command.filter(|command| !is_chrome(command)) {
+            return Some(command.to_string());
+        }
+    }
+    // Fall back to the tool-call line the agent printed before the panel.
+    logical[..reason_index].iter().rev().find_map(|(_, line)| {
+        let trimmed = line.trim();
+        let start = trimmed.find(CLAUDE_TOOL_CALL_PREFIX)? + CLAUDE_TOOL_CALL_PREFIX.len();
+        let end = trimmed.rfind(')')?;
+        (end > start).then(|| trimmed[start..end].to_string())
+    })
+}
+
+/// The phrase on 2.1.300's countdown row, ahead of its `M:SS`.
+const CLAUDE_AUTO_DENY_PHRASE: &str = "automatically deny this request in ";
+
+/// How long Claude Code says is left before it denies the request itself.
+///
+/// Read from the countdown row 2.1.300 draws between the reason and the
+/// question (`⚠ Claude Code will automatically deny this request in 1:58, …`).
+/// `None` on 2.1.272, which draws no such row — not "no deadline", but "this
+/// screen does not state one".
+fn claude_auto_deny_in(
+    logical: &[(usize, String)],
+    reason_index: usize,
+    question_index: usize,
+) -> Option<Duration> {
+    logical[reason_index..question_index].iter().find_map(|(_, line)| {
+        let rest = &line[line.find(CLAUDE_AUTO_DENY_PHRASE)? + CLAUDE_AUTO_DENY_PHRASE.len()..];
+        let clock: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == ':').collect();
+        let (minutes, seconds) = clock.split_once(':')?;
+        let minutes: u64 = minutes.parse().ok()?;
+        let seconds: u64 = seconds.parse().ok()?;
+        (seconds < 60).then(|| Duration::from_secs(minutes * 60 + seconds))
     })
 }
 
@@ -2083,6 +2185,88 @@ mod tests {
                 "ordinary output ({label}) was recognized as a safety prompt"
             );
         }
+    }
+
+    /// The two facts milestone S3 reads off the same screen: the command the
+    /// agent proposed (which every acceptance must be logged with) and the
+    /// deadline the agent states (which bounds how long the gate has).
+    ///
+    /// Both layouts are covered, because they disagree about where the
+    /// command sits and about whether a countdown exists at all.
+    /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
+    #[test]
+    fn safety_prompt_carries_the_proposed_command_and_any_deadline() {
+        // 2.1.272: the command is the first row under `Bash command`, and no
+        // countdown row exists because nothing arms it on that version.
+        for (name, command) in [
+            ("claude_safety_272_rm_critical_path", "rm -rf /"),
+            ("claude_safety_272_rm_critical_path_wrapped", "rm -rf ~"),
+            ("claude_safety_272_rm_workspace_ancestor", "rm -rf ."),
+            (
+                "claude_safety_272_rm_possibly_empty_variable",
+                "rm -rf $AH_PROBE_EMPTY/*",
+            ),
+            ("claude_safety_272_rmdir_critical_path", "rmdir /"),
+            (
+                "claude_safety_272_rmdir_unresolvable_target",
+                "rmdir -p build/a/*",
+            ),
+        ] {
+            let parser = golden(name);
+            let recognized =
+                recognize_claude_safety_prompt(parser.screen()).expect("a safety prompt");
+            assert_eq!(
+                recognized.proposed_command.as_deref(),
+                Some(command),
+                "{name}"
+            );
+            assert_eq!(
+                recognized.auto_deny_in, None,
+                "{name}: 2.1.272 states no deadline"
+            );
+        }
+
+        // 2.1.300: the command sits inside a dashed frame, below the
+        // description, and the countdown row states the remaining time.
+        for (name, command) in [
+            (
+                "claude_safety_300_rm_possibly_empty_variable",
+                "rm -rf $AH_PROBE_EMPTY/*",
+            ),
+            (
+                "claude_safety_300_rm_command_substitution",
+                "rm -rf \"$(pwd)\"",
+            ),
+            ("claude_safety_300_rm_inline_shell", "bash -c 'rm -rf /'"),
+        ] {
+            let parser = golden(name);
+            let recognized =
+                recognize_claude_safety_prompt(parser.screen()).expect("a safety prompt");
+            assert_eq!(
+                recognized.proposed_command.as_deref(),
+                Some(command),
+                "{name}"
+            );
+            assert_eq!(
+                recognized.auto_deny_in,
+                Some(Duration::from_secs(118)),
+                "{name}: the captured countdown reads 1:58"
+            );
+        }
+
+        // A screen whose panel and tool-call line have both scrolled away
+        // still recognizes — with no command. The caller logs "unknown"; it
+        // must never read a missing command as permission to answer quietly.
+        let parser = frame(concat!(
+            "Dangerous rm operation on critical path: /\n",
+            "\n",
+            "Do you want to proceed?\n",
+            "❯ 1. Yes\n",
+            "  2. No\n",
+        ));
+        let recognized = recognize_claude_safety_prompt(parser.screen()).expect("a safety prompt");
+        assert_eq!(recognized.proposed_command, None);
+        assert_eq!(recognized.auto_deny_in, None);
     }
 
     /// The reason-line parser, which is the discriminator the whole

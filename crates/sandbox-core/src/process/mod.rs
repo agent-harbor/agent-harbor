@@ -56,7 +56,7 @@ use crate::namespaces::NamespaceConfig;
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
 pub mod dns_filter;
 /// Termination signals sent to a launcher reach the command it waits for.
-mod forward_signals;
+use ah_proc_contain::forward_signals;
 mod fs_policy;
 /// Hosts-only name resolution for offline sandboxes: a synthesized
 /// `/etc/hosts` is the only name source the guest has.
@@ -1462,7 +1462,7 @@ impl ProcessManager {
         };
         let launched = self.launch(&ChildStdio::default())?;
         if let Some(forwarding) = &forwarding {
-            forwarding.target(launched.child);
+            forwarding.target(launched.child.as_raw());
         }
         started(launched.child.as_raw() as u32);
         let status = self.reap(launched);

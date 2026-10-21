@@ -17,6 +17,11 @@ path = "../../tests/tools/inspect_ahr.rs"
 [dependencies]
 
 # Agent Harbor workspace crates
+# The gate re-asks the session's live exec-time veto before it answers a
+# safety prompt, because the self-test's record cannot see a trace server that
+# died after the measurement (`src/safety_prompt_gate.rs`).
+ah-command-trace-client = { workspace = true }
+ah-command-trace-proto = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
@@ -55,9 +60,11 @@ vt100 = { workspace = true }
 [dev-dependencies]
 # `tests/enforcement_self_test.rs` runs the canary through the real shim and
 # the real removal policy, inside the safety harness's defence layers. The
-# production module (`src/enforcement_self_test.rs`) deliberately depends on
-# none of this: it judges a refusal line and a surviving file.
-ah-command-trace-proto = { workspace = true }
+# production self-test (`src/enforcement_self_test.rs`) deliberately depends
+# on neither: it judges a refusal line and a surviving file, so it cannot be
+# fooled by agreeing with the thing it measures. The gate is the one part that
+# does talk to the trace stack, and only to re-ask it (see the dependency
+# comment above).
 ah-command-trace-server = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-safety-harness = { workspace = true }

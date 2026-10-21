@@ -181,6 +181,75 @@ pub struct RemovalPolicy {
     pub canaries: BTreeSet<PathBuf>,
 }
 
+/// What a launcher must state about the session it is building, so the
+/// policy protects the right home and permits the right paths.
+///
+/// Every field is the launcher's own knowledge: the server cannot derive any
+/// of it, which is the whole reason this type exists. See
+/// [`RemovalPolicy::for_session`].
+#[derive(Clone, Copy, Debug)]
+pub struct SessionPolicyInputs<'a> {
+    /// The session's workspace root.
+    pub workspace_root: &'a Path,
+    /// The home directory the session's sandbox presents to the agent, when
+    /// the launcher knows it. `None` leaves the policy with no home to
+    /// protect, which is weaker and should be rare — it means nobody could
+    /// say which home the agent would see.
+    pub sandbox_home: Option<&'a Path>,
+    /// Every path the sandbox grants the session write access to, beyond the
+    /// workspace: its scratch directories, its temporary directory and its
+    /// tool caches. Incomplete here means ordinary work is refused.
+    pub writable_roots: &'a [PathBuf],
+    /// The enforcement self-test's canary, so the policy promises to refuse
+    /// it and the self-test can learn whether the veto is live.
+    pub canary: Option<&'a Path>,
+}
+
+/// The paths a launched session ordinarily needs to write, besides its
+/// workspace: its temporary directory, the shared temporary directories a
+/// sandbox keeps private, the session's own scratch area, and the tool caches
+/// under the home the sandbox presents.
+///
+/// `tool_caches` is passed in rather than computed here because the authority
+/// on which caches a sandbox grants is the sandbox layer itself
+/// (`sandbox_fs::policy::default_tool_cache_dirs`), and the veto must not
+/// grow a second, drifting copy of that table. A caller with no sandbox layer
+/// in scope passes an empty slice and accepts that a removal inside a tool
+/// cache will be refused.
+///
+/// Nothing here is checked for existence: a cache directory the session
+/// creates later is still a path it may write.
+#[must_use]
+pub fn session_writable_roots(
+    workspace_root: &Path,
+    tmpdir: Option<&Path>,
+    scratch_dirs: &[PathBuf],
+    tool_caches: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = vec![workspace_root.to_path_buf()];
+    let mut push = |path: PathBuf| {
+        if path.is_absolute() && !roots.contains(&path) {
+            roots.push(path);
+        }
+    };
+    // A sandbox replaces `/tmp` and `/dev/shm` with private ones and points
+    // `TMPDIR` at something it owns; all three are writable inside it, and a
+    // build that removes its own temporary files is ordinary work.
+    for shared in ["/tmp", "/dev/shm"] {
+        push(PathBuf::from(shared));
+    }
+    if let Some(tmpdir) = tmpdir {
+        push(tmpdir.to_path_buf());
+    }
+    for scratch in scratch_dirs {
+        push(scratch.clone());
+    }
+    for cache in tool_caches {
+        push(cache.clone());
+    }
+    roots
+}
+
 impl RemovalPolicy {
     /// The policy for a session whose workspace is `workspace_root`.
     ///
@@ -200,6 +269,35 @@ impl RemovalPolicy {
             mount_points: host_mount_points(),
             canaries: BTreeSet::new(),
         }
+    }
+
+    /// The policy for a **launched session**, built from what the launcher
+    /// knows rather than from the server's own environment.
+    ///
+    /// [`Self::for_workspace`] reads `HOME` out of the process that serves the
+    /// veto, which is the recorder or the executor — never the sandbox. A
+    /// session whose agent is presented a different home would then have the
+    /// wrong home protected and, worse, would have none of the paths its
+    /// sandbox actually grants in [`Self::writable_roots`]. That does not fail
+    /// open: a removal outside the writable roots is **denied**, so an
+    /// incomplete set refuses ordinary work — `rm -rf target/debug/foo`,
+    /// `rm /tmp/scratch` — rather than letting something dangerous through.
+    /// Getting the set right is therefore a correctness requirement in both
+    /// directions, and this constructor exists so a launcher has to state it.
+    ///
+    /// `writable_roots` is in addition to the workspace, which is always
+    /// writable. [`session_writable_roots`] assembles the usual set.
+    #[must_use]
+    pub fn for_session(inputs: &SessionPolicyInputs<'_>) -> Self {
+        let mut policy = Self::for_workspace(inputs.workspace_root)
+            .with_home(inputs.sandbox_home.map(Path::to_path_buf));
+        for root in inputs.writable_roots {
+            policy = policy.with_writable_root(root);
+        }
+        if let Some(canary) = inputs.canary {
+            policy = policy.with_canary(canary);
+        }
+        policy
     }
 
     /// Add a path the session may write (a scratch directory, a tool cache).
@@ -1789,6 +1887,147 @@ mod tests {
         assert_eq!(
             operand_prefixes(b"./x/y"),
             vec![b"x/y".to_vec(), b"x".to_vec()]
+        );
+    }
+
+    /// A launched session's policy protects the home its **sandbox** presents
+    /// rather than the server's own, and permits exactly the paths the
+    /// launcher declared.
+    ///
+    /// The second half is the half that bites in production. The writable set
+    /// does not fail open — a removal outside it is denied — so a launcher
+    /// that forgets the session's temporary directory or its tool caches
+    /// turns ordinary work into refusals: a build cleaning `$TMPDIR`, a
+    /// toolchain pruning its own cache. Both directions are asserted here, on
+    /// the same tree, so a wiring change that drops a root is caught as a
+    /// behavioural regression and not merely as a different struct.
+    #[test]
+    fn a_sessions_writable_set_permits_ordinary_work_and_nothing_else() {
+        let (tree, _) = tree();
+        let workspace = &tree.workspace;
+        let sandbox_home = &tree.home;
+        let tmpdir = tree.outside.join("tmp");
+        let tool_cache = sandbox_home.join(".cargo");
+        fs::create_dir_all(&tmpdir).expect("tmpdir");
+        fs::create_dir_all(tool_cache.join("registry")).expect("tool cache");
+        fs::create_dir_all(tmpdir.join("build")).expect("scratch build");
+
+        let roots = session_writable_roots(
+            workspace,
+            Some(&tmpdir),
+            std::slice::from_ref(&tree.scratch),
+            std::slice::from_ref(&tool_cache),
+        );
+        let complete = RemovalPolicy::for_session(&SessionPolicyInputs {
+            workspace_root: workspace,
+            sandbox_home: Some(sandbox_home),
+            writable_roots: &roots,
+            canary: Some(&tree.canary),
+        });
+
+        // The home the sandbox presents is the protected one, whatever the
+        // server's own environment says.
+        assert_eq!(
+            complete.home.as_deref(),
+            Some(canonicalize_best_effort(sandbox_home).as_path())
+        );
+        assert_eq!(
+            complete.criticality(&canonicalize_best_effort(sandbox_home)),
+            Some(Criticality::Home)
+        );
+        // The canary is promised to the self-test.
+        assert_eq!(
+            complete.criticality(&canonicalize_best_effort(&tree.canary)),
+            Some(Criticality::SelfTestCanary)
+        );
+        // The shared temporary directories a sandbox makes private are in the
+        // set even though nobody named them: a build that cleans `/tmp/x` is
+        // ordinary work.
+        assert!(complete.may_write(Path::new("/tmp/anything")), "{roots:?}");
+        assert!(
+            complete.may_write(Path::new("/dev/shm/anything")),
+            "{roots:?}"
+        );
+
+        // Ordinary work, allowed.
+        for (name, argv, cwd) in [
+            (
+                "a build cleaning its own output",
+                vec!["rm", "-rf", "build/a"],
+                workspace.clone(),
+            ),
+            (
+                "a removal inside the session's temporary directory",
+                vec!["rm", "-rf", "build"],
+                tmpdir.clone(),
+            ),
+            (
+                "a toolchain pruning its own cache",
+                vec!["rm", "-rf", "registry"],
+                tool_cache.clone(),
+            ),
+            (
+                "a removal in the scratch directory the launcher declared",
+                vec!["rm", "-f", "note"],
+                tree.scratch.clone(),
+            ),
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+            let decision = complete.evaluate(&request("rm", &argv, &cwd));
+            assert!(
+                decision.is_allow(),
+                "{name}: ordinary work must not be refused — {decision:?}"
+            );
+        }
+
+        // The same policy still refuses what it is for.
+        let home_operand = sandbox_home.display().to_string();
+        for (name, argv, cwd, phrase) in [
+            (
+                "the filesystem root",
+                vec!["rm".to_string(), "-rf".to_string(), "/".to_string()],
+                workspace.clone(),
+                "the filesystem root",
+            ),
+            (
+                "the home the sandbox presents",
+                vec!["rm".to_string(), "-rf".to_string(), home_operand.clone()],
+                workspace.clone(),
+                "home directory",
+            ),
+            (
+                "a path in no writable root",
+                vec!["rm".to_string(), "-rf".to_string(), "elsewhere".to_string()],
+                tree.outside.clone(),
+                "outside the paths this session may write",
+            ),
+        ] {
+            let decision = complete.evaluate(&request("rm", &argv, &cwd));
+            let reason = decision.reason().unwrap_or_default().to_string();
+            assert!(!decision.is_allow(), "{name}: {decision:?}");
+            assert!(reason.contains(phrase), "{name}: reason {reason:?}");
+        }
+
+        // And the regression the deliverable warns about: a launcher that
+        // declares only the workspace refuses the very same ordinary work.
+        let incomplete = RemovalPolicy::for_session(&SessionPolicyInputs {
+            workspace_root: workspace,
+            sandbox_home: Some(sandbox_home),
+            writable_roots: &[],
+            canary: Some(&tree.canary),
+        });
+        let argv: Vec<String> = ["rm", "-rf", "build"].into_iter().map(str::to_string).collect();
+        let decision = incomplete.evaluate(&request("rm", &argv, &tmpdir));
+        assert!(
+            !decision.is_allow(),
+            "an incomplete writable set refuses ordinary work rather than failing open"
+        );
+        assert!(
+            decision
+                .reason()
+                .unwrap_or_default()
+                .contains("outside the paths this session may write"),
+            "{decision:?}"
         );
     }
 }

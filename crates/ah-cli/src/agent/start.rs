@@ -2273,6 +2273,63 @@ fn llm_endpoint_host_loopback_ports(
     ports
 }
 
+/// How a sandboxed session reaches the daemon with its capability token
+/// (SDS5, `specs/Sensitive-Data-Sources.md` § "Daemon authentication as
+/// implemented").
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct SandboxDaemonSessionAccess {
+    /// Entries to set in the sandboxed process's environment.
+    env: Vec<(String, String)>,
+    /// The session listener's host port, to name as a per-port exception.
+    host_loopback_port: Option<u16>,
+}
+
+/// The daemon access a sandboxed session gets: its capability token
+/// (`AH_SESSION_TOKEN`) always, and the daemon's token-only session listener
+/// (`AH_DAEMON_SESSION_URL`) only when the sandbox has a slirp uplink. Then
+/// the listener's port becomes the launch's per-port exception and the URL is
+/// rewritten to the slirp host address. Only a loopback listener URL is ever
+/// opened this way; anything else is not passed. Without an uplink the
+/// session reaches the daemon only through its Unix sockets.
+#[cfg(target_os = "linux")]
+fn sandbox_daemon_session_access(
+    session_token: Option<&str>,
+    session_url: Option<&str>,
+    slirp_uplink: bool,
+) -> SandboxDaemonSessionAccess {
+    use ah_rest_server::data_auth::{SESSION_TOKEN_ENV, SESSION_URL_ENV};
+    let mut access = SandboxDaemonSessionAccess::default();
+    let Some(token) = session_token.map(str::trim).filter(|token| !token.is_empty()) else {
+        return access;
+    };
+    access.env.push((SESSION_TOKEN_ENV.to_string(), token.to_string()));
+    if !slirp_uplink {
+        return access;
+    }
+    let Some(mut url) = session_url.and_then(|url| url::Url::parse(url.trim()).ok()) else {
+        return access;
+    };
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        None => false,
+    };
+    let Some(port) = url.port() else {
+        return access;
+    };
+    if !loopback || url.scheme() != "http" {
+        return access;
+    }
+    if url.set_host(Some(&sandbox_core::SLIRP_HOST_ADDR.to_string())).is_err() {
+        return access;
+    }
+    access.env.push((SESSION_URL_ENV.to_string(), url.to_string()));
+    access.host_loopback_port = Some(port);
+    access
+}
+
 /// The agent whose provider endpoint a launch's egress allowlist must admit.
 ///
 /// For `--agent acp` (and every native agent driven through its ACP adapter,
@@ -2929,7 +2986,8 @@ pub struct AgentStartArgs {
 
     /// Categories Agent Harbor may answer automatically (via the Manager)
     /// instead of asking a human. Comma-separated set of
-    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`),
+    /// plus `safety-prompts`, which `all` does not cover and so must be named.
     /// Precedence-participating (`Option<Vec<_>>`, no clap default); the default
     /// is engine-derived and applied after config merge — `native` → `none`,
     /// `agent-harbor`/`manager-harness` → `all`.
@@ -3708,23 +3766,31 @@ impl AgentStartArgs {
             .filter(|backend| !backend.is_empty())
     }
 
+    /// Whether this launch wraps the agent with transparent request capture.
+    ///
+    /// Capture is on by default; the decision, its opt-outs and the launches
+    /// that keep an endpoint of their own are the shared predicate's
+    /// ([`ah_agents::request_capture::transparent_request_capture_enabled`],
+    /// `specs/LLM-Request-Capture.md` § "When capture runs"). This only
+    /// supplies the launch's own facts. AntiGravity's `--llm-api` backend is
+    /// reached through the wrapper, so for it the flag is the capture route
+    /// rather than an endpoint of its own.
     fn request_capture_should_wrap_agent(&self, agent_software: AgentSoftware) -> bool {
-        if self.no_monitoring {
-            return false;
-        }
-        if std::env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() == Some("1") {
-            return false;
-        }
-        let explicitly_requested = std::env::var("AH_REQUEST_CAPTURE")
-            .ok()
-            .map(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on" | "required"
-                )
-            })
-            .unwrap_or(false);
-        explicitly_requested || self.custom_llm_api_capture_backend(agent_software).is_some()
+        use ah_agents::request_capture::{
+            CaptureLaunch, process_env, provider_endpoint_overridden_in_env,
+            transparent_request_capture_enabled_in_process_env,
+        };
+        let capture_is_the_route = self.custom_llm_api_capture_backend(agent_software).is_some();
+        let flag_is_set =
+            |value: &Option<String>| value.as_deref().is_some_and(|value| !value.trim().is_empty());
+        let endpoint_overridden = (!capture_is_the_route && flag_is_set(&self.llm_api))
+            || flag_is_set(&self.llm_api_proxy_url)
+            || provider_endpoint_overridden_in_env(agent_software, process_env);
+        transparent_request_capture_enabled_in_process_env(CaptureLaunch {
+            monitoring_enabled: !self.no_monitoring,
+            capture_is_the_route,
+            endpoint_overridden,
+        })
     }
 
     /// How a captured Codex launch built from `config` authenticates.
@@ -3820,7 +3886,31 @@ impl AgentStartArgs {
         ) {
             cmd.stdin(Stdio::inherit());
         }
-        let status = cmd.status().await.with_context(|| format!("Failed to execute {context}"))?;
+        // This process is the launcher its callers know: a session stop, a
+        // closed terminal or a killed launcher addresses its PID. On Linux the
+        // command runs as its stand-in, so those signals reach the command
+        // (the request-capture wrapper, which passes them on to the agent),
+        // the command dies with this process, and the exit code is the
+        // command's, as it would have been had the agent replaced this
+        // process. See `ah_proc_contain::forward_signals`.
+        #[cfg(target_os = "linux")]
+        let code = {
+            let mut std_cmd = cmd.into_std();
+            let status = tokio::task::spawn_blocking(move || {
+                ah_proc_contain::forward_signals::run_as_stand_in(&mut std_cmd)
+            })
+            .await
+            .context("the launch thread panicked")?
+            .with_context(|| format!("Failed to execute {context}"))?;
+            ah_proc_contain::forward_signals::stand_in_exit_code(status)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let code = cmd
+            .status()
+            .await
+            .with_context(|| format!("Failed to execute {context}"))?
+            .code()
+            .unwrap_or(1);
         if let Some((agent, home_dir)) = agent_home_cleanup {
             Self::prune_agent_home_session_artifacts(agent, &home_dir).await;
         }
@@ -3831,7 +3921,7 @@ impl AgentStartArgs {
         if let Some(guard) = extras_teardown_guard.as_mut() {
             guard.teardown_now();
         }
-        std::process::exit(status.code().unwrap_or(1));
+        std::process::exit(code);
     }
 
     /// Prepare the final agent command, wrapping it with transparent request
@@ -8278,7 +8368,7 @@ impl AgentStartArgs {
                          determined; the sandboxed agent may be unable to reach its model"
                     );
                 }
-                let host_loopback_ports = match remote_route {
+                let mut host_loopback_ports = match remote_route {
                     Some(route) => route.host_loopback_ports,
                     None => {
                         llm_endpoint_host_loopback_ports(config.api_server.as_deref(), &env_vars)
@@ -8298,6 +8388,26 @@ impl AgentStartArgs {
                         allowlist_ips = ?egress_plan.allowlist_ips,
                         "EG3: base egress allowlist seeded with the agent's LLM endpoint"
                     );
+                }
+                // SDS5: the session's capability token crosses the env
+                // allowlist explicitly, as `AH_SESSION_ID` does; the daemon's
+                // token-only session listener is reachable only through the
+                // slirp uplink, as a per-port exception. The main REST port
+                // never is (its other routes take the tenant-zero path).
+                let daemon_access = sandbox_daemon_session_access(
+                    std::env::var(ah_rest_server::data_auth::SESSION_TOKEN_ENV).ok().as_deref(),
+                    std::env::var(ah_rest_server::data_auth::SESSION_URL_ENV).ok().as_deref(),
+                    egress_plan.allow_internet,
+                );
+                env_vars.retain(|(key, _)| {
+                    key != ah_rest_server::data_auth::SESSION_TOKEN_ENV
+                        && key != ah_rest_server::data_auth::SESSION_URL_ENV
+                });
+                env_vars.extend(daemon_access.env);
+                if let Some(port) = daemon_access.host_loopback_port {
+                    if !host_loopback_ports.contains(&port) {
+                        host_loopback_ports.push(port);
+                    }
                 }
                 // Taken now, while the plan is whole: its allowlists are moved
                 // into the process config below.

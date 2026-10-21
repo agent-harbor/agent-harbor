@@ -18,6 +18,7 @@
 | Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                            |
 | Page-level database encryption, lockable history key           | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                 |
 | History sidebar filter language                                | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                            |
+| Per-conversation sync state (envelopes, body states, early-stop listing) | ☐      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) (HBR6) |
 
 ## Known Defects
 
@@ -942,6 +943,10 @@ already captured.
   read again and its turns and source capture are replaced. It is still
   paced. It never stores a page-scraped copy over a captured row (§3.4), and
   it does not override the throttle window.
+- **Planned replacement.** [Chat-History-Sync-State.md](./Chat-History-Sync-State.md)
+  (HBR6) replaces these resume rules with a per-conversation sync state:
+  each run lists once, stops at the first unchanged page, and re-reads
+  only conversations whose update time changed.
 - **Known limitations.** A conversation the user continued after it was
   captured stays skipped, with its old turns, until `--force`; comparing the
   listing's update time with the stored one would re-read only those, and

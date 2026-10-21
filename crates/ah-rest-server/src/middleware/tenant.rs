@@ -475,6 +475,9 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // a refresh token in the body), so they bypass the tenant resolver the
         // same way the hosted auth-start routes do.
         || path == "/api/v1/auth/api-key/session"
+        // SDS5: the WebUI's one-time login exchange authenticates the caller
+        // by the single-use code it redeems (`crate::data_auth::ui_login`).
+        || path == crate::data_auth::UI_LOGIN_PATH
         || path == "/api/v1/auth/token"
         || path == "/api/v1/auth/oauth/github"
         || path == "/api/v1/auth/oauth/github/callback"

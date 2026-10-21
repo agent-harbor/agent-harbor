@@ -2671,6 +2671,23 @@ impl SandboxRunArgs {
                 launcher_config = launcher_config.deny_read("/private/var/db/dslocal");
                 launcher_config = launcher_config.deny_read("/etc/sudoers");
                 launcher_config = launcher_config.deny_read("/etc/sudoers.d");
+                // SDS5: with the network allowed, Seatbelt would let the
+                // sandbox reach every loopback port, including the daemon's
+                // main REST port, whose routes other than the data endpoints
+                // are unauthenticated. Deny that port; the token-only session
+                // listener stays reachable (`specs/Sensitive-Data-Sources.md`
+                // § "Daemon authentication as implemented").
+                if allow_network {
+                    match running_daemon_rest_port() {
+                        Some(port) => {
+                            tracing::info!(port, "denying the daemon's main REST port");
+                            launcher_config = launcher_config.deny_loopback_tcp_port(port);
+                        }
+                        None => tracing::debug!(
+                            "no running daemon advertises a REST port; nothing to deny"
+                        ),
+                    }
+                }
             }
 
             // Fallback configuration must not attempt a chroot when the CLI is
@@ -5078,6 +5095,16 @@ pub fn create_sandbox_from_args(
         mount_rw,
         working_dir,
     })
+}
+
+/// SDS5: the main REST port of this user's running daemon, from its PID file,
+/// for the macOS Seatbelt carve-out that keeps a network-enabled sandbox off
+/// it. `None` when no daemon advertises a REST endpoint.
+#[cfg(target_os = "macos")]
+fn running_daemon_rest_port() -> Option<u16> {
+    let pid_file = crate::daemon::resolve_active_pid_file_path();
+    let pid = ah_server::pidfile::read_pid_file(&pid_file).ok()?;
+    pid.rest.map(|rest| rest.port).filter(|port| *port != 0)
 }
 
 /// Configure a macOS launcher with standard sandbox rules.

@@ -1941,6 +1941,10 @@ pub struct TaskExecutor {
     /// Workspace provisioning and the launched recorder/agent process receive
     /// the same task-scoped overrides.
     agent_env_overrides: Vec<(String, String)>,
+    /// SDS5: mints the session capability token (and names the daemon's
+    /// session listener) for every session this executor launches locally.
+    /// `None` for executors built without a token issuer (tests, embedders).
+    session_capabilities: Option<crate::data_auth::SessionCapabilities>,
     /// Whether the proxy -> AHR tool-event bridge is enabled
     /// (Agent-Test-Matrix-Completion M4).
     ///
@@ -2089,6 +2093,38 @@ impl TaskExecutor {
         executor
     }
 
+    /// SDS5: give every session this executor launches locally its session
+    /// capability token (`AH_SESSION_TOKEN`) and the daemon's session listener
+    /// (`AH_DAEMON_SESSION_URL`). See `crate::data_auth::SessionCapabilities`.
+    pub fn with_session_capabilities(
+        mut self,
+        capabilities: crate::data_auth::SessionCapabilities,
+    ) -> Self {
+        self.session_capabilities = Some(capabilities);
+        self
+    }
+
+    /// The session capability environment for `session_id`, appended after
+    /// the operator's overrides so an override can never substitute another
+    /// session's token.
+    fn push_session_capability_env(
+        &self,
+        env_vars: &mut Vec<(String, String)>,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
+        let Some(capabilities) = self.session_capabilities.as_ref() else {
+            return Ok(());
+        };
+        let entries = capabilities
+            .environment(session_id)
+            .map_err(|error| anyhow::anyhow!("mint the session capability token: {error}"))?;
+        env_vars.retain(|(key, _)| {
+            key != crate::data_auth::SESSION_TOKEN_ENV && key != crate::data_auth::SESSION_URL_ENV
+        });
+        env_vars.extend(entries);
+        Ok(())
+    }
+
     /// Create a new task executor with command tracing option.
     ///
     /// When `enable_command_tracing` is true, each spawned agent will have a
@@ -2177,6 +2213,7 @@ impl TaskExecutor {
             filtered_snapshot_policies: Arc::new(Mutex::new(HashMap::new())),
             expected_events_socket_path,
             agent_env_overrides: Vec::new(),
+            session_capabilities: None,
             enable_proxy_ahr_tool_bridge: false,
             proxy_tool_event_buffers: Arc::new(Mutex::new(HashMap::new())),
             // Fail-closed default: an empty in-memory source refuses every paid
@@ -2567,6 +2604,7 @@ impl TaskExecutor {
             filtered_snapshot_policies: Arc::clone(&self.filtered_snapshot_policies),
             expected_events_socket_path: self.expected_events_socket_path.clone(),
             agent_env_overrides: self.agent_env_overrides.clone(),
+            session_capabilities: self.session_capabilities.clone(),
             enable_proxy_ahr_tool_bridge: self.enable_proxy_ahr_tool_bridge,
             proxy_tool_event_buffers: Arc::clone(&self.proxy_tool_event_buffers),
             entitlement_source: Arc::clone(&self.entitlement_source),
@@ -3519,6 +3557,8 @@ impl TaskExecutor {
 
         let envelope = envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
         let mut extra_cli_args = envelope.args;
+        // SDS5: a relaunched session gets a fresh capability token.
+        self.push_session_capability_env(&mut env_vars, session_id)?;
         // The relaunch runs in the session's own output mode: a session first
         // launched `--non-interactive` takes the pending turn and exits, as its
         // first launch did. A relaunch with no turn to deliver has nothing to
@@ -4977,6 +5017,9 @@ impl TaskExecutor {
             &mut env_vars,
         );
         extra_cli_args.extend(envelope.args.iter().cloned());
+        // SDS5: the session's capability token, after the envelope so no
+        // plan or override can replace it.
+        self.push_session_capability_env(&mut env_vars, session_id)?;
         // Reporting is a resolved launch fact, even when this SDK session's
         // ledger lives on a different host from its launcher. Scope the
         // snapshot to this id so a nested launch cannot inherit it as its own.
@@ -5109,12 +5152,13 @@ impl TaskExecutor {
         // mock and cursor-agent fails its native auth / hosted validation (exit 1)
         // — see specs/3rd-Party-Agents/Cursor-Recording-Notes.md and
         // crates/ah-cli/tests/remote_agent_matrix.rs.
+        // Only a task that *requires* capture keeps cursor off the override:
+        // by default a launch with its own endpoint is not wrapped
+        // (specs/LLM-Request-Capture.md § "When capture runs").
         let request_capture_active = env_vars.iter().any(|(key, value)| {
-            key == "AH_REQUEST_CAPTURE"
-                && matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on" | "required"
-                )
+            key == ah_agents::request_capture::REQUEST_CAPTURE_ENV
+                && ah_agents::request_capture::RequestCaptureSetting::from_value(Some(value))
+                    == ah_agents::request_capture::RequestCaptureSetting::Required
         });
         let skip_llm_api_base_url_override = request_capture_active
             && internal_session.session.agent.agent.software == AgentSoftware::CursorCli;
@@ -11225,6 +11269,52 @@ mod tests {
         assert_eq!(holder(&executor, "/wt/explorer").await, vec!["retry"]);
 
         assert!(!executor.transfer_provisioned_workspace("in-place", "next").await?);
+        Ok(())
+    }
+
+    /// SDS5: a launched session's environment carries its own capability
+    /// token and the session listener, appended after the operator's
+    /// overrides so an override naming the same variables cannot substitute
+    /// another token; an executor built without capabilities adds nothing.
+    #[tokio::test]
+    async fn the_launch_environment_carries_the_sessions_own_capability_token() -> anyhow::Result<()>
+    {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let issuer = Arc::new(crate::sdk_auth::SdkTokenIssuer::with_secret(
+            b"k".repeat(32),
+        ));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None)
+            .with_session_capabilities(crate::data_auth::SessionCapabilities::new(
+                Arc::clone(&issuer),
+                Some("127.0.0.1:41733".parse()?),
+            ));
+        let mut env = vec![
+            (
+                crate::data_auth::SESSION_TOKEN_ENV.to_string(),
+                "invented-override".to_string(),
+            ),
+            ("OTHER".to_string(), "kept".to_string()),
+        ];
+        executor.push_session_capability_env(&mut env, "ses-launch-1")?;
+        let tokens: Vec<&str> = env
+            .iter()
+            .filter(|(key, _)| key == crate::data_auth::SESSION_TOKEN_ENV)
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(tokens.len(), 1, "exactly one token");
+        let claims = issuer.validate_session_capability(tokens[0])?;
+        assert_eq!(claims.sid, "ses-launch-1");
+        assert!(env.contains(&(
+            crate::data_auth::SESSION_URL_ENV.to_string(),
+            "http://127.0.0.1:41733/api/v1".to_string()
+        )));
+        assert!(env.contains(&("OTHER".to_string(), "kept".to_string())));
+
+        let bare = TaskExecutor::new(db, store, None);
+        let mut env = Vec::new();
+        bare.push_session_capability_env(&mut env, "ses-launch-1")?;
+        assert!(env.is_empty());
         Ok(())
     }
 

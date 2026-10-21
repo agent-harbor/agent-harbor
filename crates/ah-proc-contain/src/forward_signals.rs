@@ -3,9 +3,12 @@
 
 //! Termination signals sent to a launcher reach the command it waits for.
 //!
-//! [`ProcessManager::exec_as_pid1_status`](super::ProcessManager::exec_as_pid1_status)
-//! is how a *transparent* launcher runs its command: `ah branch exec`, and an
-//! agent launcher that re-runs itself inside a branch view. Callers know only
+//! `sandbox_core::process::ProcessManager::exec_as_pid1_status` is how a
+//! *transparent* launcher runs its command: `ah branch exec`, and an agent
+//! launcher that re-runs itself inside a branch view. [`run_as_stand_in`] is
+//! the same for a launcher that waits for a plain child: `ah agent start`
+//! waiting for its request-capture wrapper, and the wrapper waiting for the
+//! agent. Callers know only
 //! the launcher's PID. A `SIGTERM` from a daemon stopping the session, or a
 //! `SIGHUP` from a closed terminal, used to kill the launcher with the default
 //! action and leave the command running, orphaned; and whatever the launcher
@@ -35,7 +38,7 @@
 //!   kernel pairs it with; the command did not receive it;
 //! - a signal marked as one of a stop sent to **every process of a tree**
 //!   individually (`si_code == SI_QUEUE` with the value
-//!   [`ah_proc_contain::walk::TREE_SIGNAL`]: the command supervisor's, or a
+//!   [`crate::walk::TREE_SIGNAL`]: the command supervisor's, or a
 //!   launcher's stop of what a session left behind) reached the command from
 //!   its sender as well.
 //!
@@ -53,6 +56,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use nix::libc;
+use std::os::unix::process::ExitStatusExt as _;
 
 /// The signals a launcher passes on.
 const FORWARDED: [libc::c_int; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
@@ -127,9 +131,7 @@ fn command_received(
         libc::SI_KERNEL if is_terminal_hangup(signal, info) && session_leader => false,
         libc::SI_KERNEL => command_group == own_group,
         // SAFETY: a queued signal's `si_value` is set by its sender.
-        libc::SI_QUEUE => {
-            unsafe { info.si_value() }.sival_ptr as usize == ah_proc_contain::walk::TREE_SIGNAL
-        }
+        libc::SI_QUEUE => unsafe { info.si_value() }.sival_ptr as usize == crate::walk::TREE_SIGNAL,
         _ => false,
     }
 }
@@ -141,7 +143,7 @@ fn is_terminal_hangup(signal: libc::c_int, info: &libc::siginfo_t) -> bool {
 
 /// Re-sends [`FORWARDED`] signals to the command while alive; restores the
 /// previous dispositions when dropped.
-pub(crate) struct Forwarding {
+pub struct Forwarding {
     previous: Vec<(libc::c_int, libc::sigaction)>,
 }
 
@@ -149,7 +151,7 @@ impl Forwarding {
     /// Install the handlers. Done **before** the command is forked, so no
     /// signal between the fork and [`Self::target`] is lost: it is held and
     /// delivered once the command's PID is known.
-    pub(crate) fn install() -> std::io::Result<Self> {
+    pub fn install() -> std::io::Result<Self> {
         TARGET.store(0, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
         LAUNCHER.store(std::process::id() as i32, Ordering::SeqCst);
@@ -191,14 +193,60 @@ impl Forwarding {
 
     /// The command is `pid`: forward to it from now on, starting with any
     /// signal that arrived while it was being launched.
-    pub(crate) fn target(&self, pid: nix::unistd::Pid) {
-        TARGET.store(pid.as_raw(), Ordering::SeqCst);
+    pub fn target(&self, pid: libc::pid_t) {
+        TARGET.store(pid, Ordering::SeqCst);
         let pending = PENDING.swap(0, Ordering::SeqCst);
         if pending != 0 {
             // SAFETY: plain syscall on our own child.
-            unsafe { libc::kill(pid.as_raw(), pending) };
+            unsafe { libc::kill(pid, pending) };
         }
     }
+}
+
+/// Run `command` as this process's stand-in and wait for it: termination
+/// signals sent to this process reach it ([`Forwarding`]), and it is killed
+/// if this process dies (`PR_SET_PDEATHSIG(SIGKILL)`), so a launcher stopped
+/// or killed by PID never leaves its command running on its own. The command
+/// keeps this process's session, process group and terminal.
+///
+/// Blocking. The parent-death signal belongs to the forking **thread**
+/// (`prctl(2)`), so call this on a thread that lives until it returns (for
+/// Tokio, `spawn_blocking`), never hand the child to another thread.
+/// See <https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html>.
+pub fn run_as_stand_in(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::ExitStatus> {
+    use std::os::unix::process::CommandExt;
+
+    let forwarding = Forwarding::install()?;
+    // SAFETY: getpid has no preconditions.
+    let launcher = unsafe { libc::getpid() };
+    // SAFETY: the hook makes only async-signal-safe syscalls, in the child
+    // between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The launcher died before the signal was armed: it will never
+            // come, so go the way it would have sent us.
+            if libc::getppid() != launcher {
+                libc::_exit(137);
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    forwarding.target(child.id() as libc::pid_t);
+    let status = child.wait();
+    drop(forwarding);
+    status
+}
+
+/// The exit code a launcher reports for its command's `status`, as a shell
+/// would: the command's own code, or `128 + N` when signal `N` ended it.
+pub fn stand_in_exit_code(status: std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
 impl Drop for Forwarding {
@@ -215,7 +263,8 @@ impl Drop for Forwarding {
     }
 }
 
-#[cfg(all(test, target_pointer_width = "64"))]
+#[cfg(test)]
+#[cfg(target_pointer_width = "64")]
 mod tests {
     //! The handler is exercised for real: this test process installs the
     //! forwarding (nextest runs each test in a process of its own) and queues
@@ -326,7 +375,7 @@ mod tests {
         let in_group = counter(&same, false);
         let elsewhere = counter(&other, true);
         let forwarding = Forwarding::install().expect("install");
-        forwarding.target(nix::unistd::Pid::from_raw(in_group.0.id() as i32));
+        forwarding.target(in_group.0.id() as libc::pid_t);
 
         // kill(2): addressed to this launcher, as far as anybody can tell.
         // SAFETY: plain syscall to this process; the handler is installed.
@@ -344,11 +393,7 @@ mod tests {
         );
 
         // A tree-wide stop sent it the command as well.
-        queue_to_self(
-            libc::SIGTERM,
-            libc::SI_QUEUE,
-            ah_proc_contain::walk::TREE_SIGNAL,
-        );
+        queue_to_self(libc::SIGTERM, libc::SI_QUEUE, crate::walk::TREE_SIGNAL);
         settle();
         assert_eq!(
             received(&same),
@@ -362,7 +407,7 @@ mod tests {
         assert_eq!(received(&same), 2, "an unmarked queued signal is forwarded");
 
         // A command outside this group did not receive the terminal's.
-        forwarding.target(nix::unistd::Pid::from_raw(elsewhere.0.id() as i32));
+        forwarding.target(elsewhere.0.id() as libc::pid_t);
         queue_to_self(libc::SIGTERM, libc::SI_KERNEL, 0);
         settle();
         assert_eq!(
@@ -408,7 +453,7 @@ mod tests {
         // This test process does not lead a session; the handler reads the
         // flag install() decided, so the session-leader case is set directly.
         SESSION_LEADER.store(true, Ordering::SeqCst);
-        forwarding.target(nix::unistd::Pid::from_raw(child.0.id() as i32));
+        forwarding.target(child.0.id() as libc::pid_t);
         queue_to_self(libc::SIGHUP, libc::SI_KERNEL, 0);
         settle();
         let seen = std::fs::read_to_string(&log).unwrap_or_default();
@@ -494,5 +539,40 @@ mod tests {
         assert_eq!(disposition(libc::SIGTERM), libc::SIG_DFL);
         // SAFETY: as above.
         unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+    }
+
+    /// A stand-in launcher stopped by PID (`kill(2)`, as a session stop sends
+    /// it) passes the stop on to its command, waits for it, and reports the
+    /// command's own exit code; a command ended by a signal reports
+    /// `128 + N`. This is what lets `ah agent start` wait for its
+    /// request-capture wrapper in the agent's place.
+    #[test]
+    fn a_stand_in_passes_a_stop_on_and_reports_the_commands_code() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ready = dir.path().join("ready");
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            &format!(
+                "trap 'exit 7' TERM; touch {ready}; while :; do sleep 0.02; done",
+                ready = ready.display()
+            ),
+        ]);
+        let waiter = std::thread::spawn(move || run_as_stand_in(&mut command));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "the command did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: a plain signal to this test's own process.
+        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+        let status = waiter.join().expect("the waiting thread").expect("run the command");
+        assert_eq!(stand_in_exit_code(status), 7, "{status:?}");
+
+        let killed = std::process::Command::new("sh")
+            .args(["-c", "kill -KILL $$"])
+            .status()
+            .expect("run a command that kills itself");
+        assert_eq!(stand_in_exit_code(killed), 128 + libc::SIGKILL);
     }
 }

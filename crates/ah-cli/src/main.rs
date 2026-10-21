@@ -537,6 +537,8 @@ async fn run() -> Result<()> {
                     host: "127.0.0.1".parse().expect("valid loopback address"),
                     port: None,
                     open: true,
+                    login_url: false,
+                    gui_token: false,
                 };
                 args.run().await
             }

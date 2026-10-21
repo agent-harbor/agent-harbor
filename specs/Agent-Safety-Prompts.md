@@ -200,6 +200,18 @@ allow:
   has no preload, so that shell's own children are not checked. The sandbox
   is the protection, and the enforcement self-test measures the shell path the
   agent actually uses.
+- **The sandbox posture `ah agent start` builds today is `dynamic`.** Its
+  Linux arm passes `static_mode: false`
+  (`crates/ah-cli/src/sandbox.rs::create_sandbox_from_args_with_cgroup_root`,
+  which says why: interactive agents keep state under `$HOME`), and the
+  dynamic posture does not remount the host's root read-only. The gate's
+  second condition is therefore not _satisfiable_ on that path — the probe
+  reports a writable host view and the prompt parks — which is the correct
+  answer for that posture rather than a defect, but it means auto-acceptance
+  is reachable only for a session launched in a static posture. That is the
+  posture the test harness establishes (`sbx-helper --static-mode`) and the
+  one M-S4's scenario drives, so the launcher-side probe call belongs with
+  it.
 
 ### Enforcement self-test
 
@@ -224,8 +236,10 @@ session with no record, an unreadable record, or a negative one.
 ## Auto-accepting safety prompts
 
 - A new `--auto-answer` category, `safety-prompts`, separate from
-  `permissions`. It is **not** part of `all`: it must be named explicitly, and
-  it is the default only for engines that also guarantee the gate below.
+  `permissions`. It is **not** part of `all`: it must be named explicitly
+  (`ah_domain_types::safety_prompts_enabled`), and it maps to no
+  `ConsentBoundary` flag, because the decision is not one the Manager makes
+  from a prompt's text.
 - **Gate.** A safety prompt is accepted only when the session is veto-live and
   runs in a filesystem sandbox that keeps the host's root and home read-only.
   Otherwise Agent Harbor does not answer: the prompt parks as an
@@ -242,6 +256,115 @@ session with no record, an unreadable record, or a negative one.
   otherwise.
 - Every acceptance is logged with the command text the agent proposed, and
   counted as an anti-halting prevented halt.
+
+### How each condition is established
+
+`ah_recorder::safety_prompt_gate` is the gate, and it is the same decision in
+both surfaces. Its design rule is that **every** way of not knowing comes out
+as a park, so there is no path to an acceptance without positive evidence for
+all three of the following.
+
+1. **The category.** Checked first and without reading anything else, so a
+   session that never configured any of this parks for the right reason.
+2. **Veto-live.** `session_is_veto_live` reads the enforcement self-test's
+   record. The gate additionally rejects a record it cannot place in this
+   session's life — an unreadable one, one with an unparseable timestamp, one
+   older than `DEFAULT_MAX_RECORD_AGE` and therefore possibly left by an
+   earlier run of a reused state directory — and, when it is given the
+   session's veto endpoint, **re-asks the live server** whether it still
+   refuses the session's own canary. A self-test that passed at session start
+   says nothing about a trace server that has since died, and a dead server is
+   the worst case to answer in: the prompt would be the only check left.
+3. **Sandboxed.** Not a configuration flag, which can be set on a session with
+   no sandbox at all. `ah_recorder::filesystem_sandbox` runs a probe **inside
+   the session's own sandbox** and judges six things together: the probe ran
+   to completion; the directory it was told to write into was visible there (a
+   write that fails because a private mount replaced the path proves nothing);
+   that write was refused as read-only or forbidden; nothing appeared on the
+   host afterwards, which the recorder checks from outside; the mount covering
+   `/` carries `ro`; and so does the mount covering the host's home. This is
+   the same evidence the test harness demands of its own layer 2, which is
+   deliberate — the production gate should not be satisfied by less than the
+   tests are.
+
+   The probe is run by whoever **builds** the sandbox, not by the recorder:
+   `ah agent record` runs outside the sandbox (it owns the PTY and the sockets
+   the sandboxed agent connects back to), so it cannot launch a command
+   inside one. It hands the session's state directory to the launcher in
+   `AH_SESSION_STATE_DIR`, and a session with no probe recorded is not
+   sandboxed as far as the gate is concerned.
+
+Two further conditions are not about the session but about the prompt in front
+of it, and both park rather than answer: a prompt whose **accepting option**
+the recognizer could not identify (there is no keystroke known to mean yes,
+and the prompt's own default is `Yes`), and a prompt whose **countdown** is
+within `DEFAULT_MIN_DEADLINE_MARGIN` of expiry (answering into a prompt about
+to be replaced risks the keystroke landing on whatever comes next; the expiry
+itself is safe, and the park has already published its notification).
+
+### Who may write the evidence
+
+Both measurements live in the session's state directory, and the party the
+gate exists to constrain is the agent. The directory must therefore not be one
+the agent can write: a session whose agent could forge "I am sandboxed" would
+have no gate at all. Two things keep that true.
+
+- The **self-test's** verdict is handed to the gate in memory by whoever ran
+  it (`SafetyPromptGate::with_measured_veto`). The recorder runs the canary
+  itself, before the agent starts, so it never reads its own measurement back
+  off a disk. The record is the fallback for a _different process_ asking the
+  same question — the MCP permission-prompt tool — and that process is subject
+  to the same directory rule.
+- The **sandbox probe's** verdict must be a record, because only the launcher
+  that built the sandbox can measure it from inside. That launcher runs
+  outside the sandbox, and the directory reaches it in
+  `AH_SESSION_STATE_DIR`, which the Linux sandbox launch does not pass
+  through: its environment is an allowlist
+  (`sandbox_parent_env_is_allowed`, admitting `AH_CMDTRACE_*` and a fixed
+  list, not `AH_SESSION_*`), so the sandboxed agent never learns the path. In
+  a sealed (static-posture) sandbox the directory is also outside the writable
+  set — and that is the only posture whose probe can come back positive, so an
+  agent that could write the record is in a posture whose honest probe would
+  have said no. A launch with no sandbox inherits the variable and that costs
+  nothing, for the same reason: it has no positive probe to protect.
+
+### What is recorded, and where it is counted
+
+Each decision — in both directions — is appended to
+`safety-prompt-decisions.jsonl` in the session's state directory with the
+command the agent proposed, the gate's reason and, on an acceptance, the
+evidence it rested on. A command the screen no longer carried is recorded as
+unknown rather than omitted. An acceptance that cannot be written to that log
+is **downgraded to a park**: an acceptance nobody can review is not one this
+spec permits.
+
+A confirmed acceptance resumes the session as `SessionResumed{deliverer =
+System}` — the gate decided it from measurements, not the Manager from a
+question's text — and emits `AntiHaltingResumeConfirmed` with
+`stall_type = safety_prompt`, which the prevented-halts derivation counts
+under `kind = anti_halting`, deduplicated on the prompt's own request id
+(`specs/Prevented-Halts-Metric.md`). One accepted prompt is one prevented
+halt.
+
+A park publishes a Class 1 `safety.prompt.parked` notification immediately —
+not when the prompt disappears — because the prompt may not last two minutes
+(§ "Halt semantics" in the catalogue). Its summary carries only
+substrate-computed fields: the removal tool, the closed-vocabulary gate
+refusal, and the countdown the screen stated. The command text stays in the
+log, which is the record a reviewer reads, rather than in a notification line.
+
+### The session's exec-time veto is armed per session
+
+The recorder attaches the session's `RemovalPolicy` to the command-trace
+bridge the shim asks (`CommandTraceBridgeConfig::with_exec_policy`) and sets
+`AH_SAFETY_EXEC_VETO` in the agent's environment, for a session that **asked**
+for it: one that named `safety-prompts`, or one whose operator armed the veto
+directly. Arming it is not free — the policy denies a removal outside the
+session's writable roots, so an incomplete writable set refuses ordinary work
+rather than allowing anything dangerous — and
+`RemovalPolicy::for_session`/`session_writable_roots` exist so the launcher
+has to state that set rather than have it guessed from the server's own
+environment.
 
 ## Testing
 
@@ -300,6 +423,24 @@ appear only in cases that run with all seven layers.
   workspace's build directory.
 - The gate itself: the same prompt is not accepted when the session is not
   veto-live or not sandboxed, and a Class 1 notification is emitted instead.
+  `test_safety_prompt_gate`
+  (`crates/ah-tui/src/native_tui_question_pipe.rs`) covers all four
+  permutations of the two conditions plus the category switch, over a real
+  captured screen, and asserts both halves: on the accept path the bytes
+  written to the agent's terminal are the ones the driver computes for the
+  _accepting_ option and not the refusing one; on every park path the terminal
+  receives nothing at all.
+- The sandbox condition against a real sandbox:
+  `test_filesystem_sandbox_probe_distinguishes_a_sealed_sandbox`
+  (`crates/ah-recorder/tests/filesystem_sandbox.rs`) runs the probe inside
+  `sbx-helper --static-mode` and then outside it, on the same paths, and
+  requires opposite verdicts — a probe that answered the same either way would
+  make the gate meaningless in one direction and dead code in the other.
+- The writable set the exec policy is built with permits ordinary work and an
+  incomplete one does not
+  (`a_sessions_writable_set_permits_ordinary_work_and_nothing_else` in
+  `crates/ah-command-trace-server/src/exec_policy.rs`), because that failure
+  mode is a refusal of legitimate commands rather than a leak.
 - The coverage gaps: a SIP-protected shell on macOS, a static binary, a
   Python `shutil.rmtree`, each showing which layer stops it.
 

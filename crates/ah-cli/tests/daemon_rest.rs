@@ -9,6 +9,9 @@
 //! - E1 — `daemon_serves_health_endpoint`
 //! - E2 — `pid_file_carries_rest_endpoint_and_webui_shim`
 //! - E3 — `webui_thin_client_prints_url_without_respawning`
+//! - SDS5 — `webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none`
+//!   (the WebUI login link, the GUI token, and the control socket's refusal
+//!   of a peer in a nested PID namespace)
 
 #![cfg(unix)]
 
@@ -646,6 +649,8 @@ async fn webui_thin_client_prints_url_without_respawning() {
         host: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port: None,
         open: false,
+        login_url: false,
+        gui_token: false,
     };
     let mut buf: Vec<u8> = Vec::new();
     let result = run_thin(webui, &mut buf).await;
@@ -1912,4 +1917,204 @@ async fn agent_record_terminal_reaches_daemon_pty_stream_live_and_after_restart(
          for live output that can never come"
     );
     Ok(())
+}
+
+/// Whether a data-endpoint response shows the request passed authentication:
+/// the history handler answered, with the status (`200`) or, when this host
+/// keeps no history key the daemon can load, `503 history-unavailable`.
+/// Either way it is not the `401 data-auth-required` of a refused caller.
+fn passed_data_auth(status: reqwest::StatusCode, body: &str) -> bool {
+    let problem = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|json| json["type"].as_str().map(str::to_string));
+    status == reqwest::StatusCode::OK
+        || (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && problem.as_deref() == Some("https://docs.example.com/errors/history-unavailable"))
+}
+
+/// SDS5 (`specs/Sensitive-Data-Sources.md` § "Daemon authentication as
+/// implemented"): against a real daemon, a plain loopback request to a data
+/// endpoint is refused; `ah webui --login-url` yields a one-time link that is
+/// exchanged for an `HttpOnly`, `SameSite=Strict` cookie that passes; `ah
+/// webui --gui-token` yields a token that passes; and a process in a nested
+/// user + PID namespace (the shape of every Linux sandbox) that asks the
+/// control socket for a UI credential is refused, with no secret on the wire.
+///
+/// The history key is kept away from this host's real stores: the session bus
+/// and runtime directory are pointed at an empty temporary directory and the
+/// key file at a temporary path, so the daemon's loader finds no Secret
+/// Service and the response is `200` (file key) or `503 history-unavailable`;
+/// both mean the request passed authentication. No token or code is printed.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none() {
+    use ah_core::control_plane_wire::{
+        ControlRequest, ControlResponse, MintUiCredentialRequest, UI_CREDENTIAL_LOGIN_CODE,
+    };
+
+    let env = TestEnv::new();
+    let isolated = tempfile::tempdir().expect("isolated key dir");
+    let _key_file = EnvVarGuard::set(
+        "AH_CHAT_HISTORY_KEY_FILE",
+        &isolated.path().join("chat-history.master.key").to_string_lossy(),
+    );
+    let _bus = EnvVarGuard::remove("DBUS_SESSION_BUS_ADDRESS");
+    let _runtime = EnvVarGuard::set("XDG_RUNTIME_DIR", &isolated.path().to_string_lossy());
+
+    let spawn_args = env.serve_args_with_rest(60);
+    let payload_version = ah_cli::daemon::payload_version_for_executable(
+        &std::env::current_exe().expect("locate current test executable"),
+    );
+    let _payload = EnvVarGuard::set("AH_DAEMON_PAYLOAD_VERSION", &payload_version);
+    let daemon = tokio::spawn(async move {
+        let _ = spawn_args.run().await;
+    });
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .expect("daemon should advertise REST endpoint");
+    let rest = pid.rest.clone().expect("rest endpoint");
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
+    while Instant::now() < deadline && !env.control_sock.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        env.control_sock.exists(),
+        "control socket should have appeared"
+    );
+    let _pid_env = EnvVarGuard::set("AH_DAEMON_PID_FILE", &env.pid_file.to_string_lossy());
+    let _sock_env = EnvVarGuard::set(
+        "AH_DAEMON_CONTROL_SOCK",
+        &env.control_sock.to_string_lossy(),
+    );
+
+    let base = format!("http://{}:{}", rest.host, rest.port);
+    let status_url = format!("{base}/api/v1/chat-history/status");
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+
+    // 1. A plain loopback caller is refused.
+    let response = http.get(&status_url).send().await.expect("plain request");
+    let status = response.status();
+    let body = response.text().await.expect("body");
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{body}");
+    assert!(body.contains("data-auth-required"), "{body}");
+
+    // 2. `ah webui --login-url`: the link is exchanged once for the cookie.
+    let mut out: Vec<u8> = Vec::new();
+    run_thin(
+        WebuiArgs {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: None,
+            open: false,
+            login_url: true,
+            gui_token: false,
+        },
+        &mut out,
+    )
+    .await
+    .expect("ah webui --login-url");
+    let login_url = String::from_utf8(out).expect("utf-8").trim().to_string();
+    assert!(
+        login_url.starts_with(&format!("{base}/api/v1/auth/ui-login?code=")),
+        "the printed URL is the daemon's login exchange (not shown: it holds a code)"
+    );
+    let login = http.get(&login_url).send().await.expect("login");
+    assert_eq!(login.status(), reqwest::StatusCode::SEE_OTHER);
+    let set_cookie = login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .expect("the exchange sets a cookie")
+        .to_string();
+    let attributes: Vec<&str> = set_cookie.split(';').map(str::trim).collect();
+    assert!(attributes.contains(&"HttpOnly") && attributes.contains(&"SameSite=Strict"));
+    let response = http
+        .get(&status_url)
+        .header(reqwest::header::COOKIE, attributes[0])
+        .send()
+        .await
+        .expect("cookie request");
+    let status = response.status();
+    let body = response.text().await.expect("body");
+    assert!(passed_data_auth(status, &body), "cookie: {status} {body}");
+    assert_eq!(
+        http.get(&login_url).send().await.expect("reuse").status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "the login link works once"
+    );
+
+    // 3. `ah webui --gui-token`: the Electron GUI's token passes.
+    let mut out: Vec<u8> = Vec::new();
+    run_thin(
+        WebuiArgs {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: None,
+            open: false,
+            login_url: false,
+            gui_token: true,
+        },
+        &mut out,
+    )
+    .await
+    .expect("ah webui --gui-token");
+    let printed: Value = serde_json::from_slice(&out).expect("the GUI token is one JSON line");
+    assert_eq!(printed["url"].as_str(), Some(format!("{base}/").as_str()));
+    let token = printed["token"].as_str().expect("token").to_string();
+    let response = http
+        .get(&status_url)
+        .header(reqwest::header::AUTHORIZATION, format!("AhUiToken {token}"))
+        .send()
+        .await
+        .expect("GUI token request");
+    let status = response.status();
+    let body = response.text().await.expect("body");
+    assert!(
+        passed_data_auth(status, &body),
+        "GUI token: {status} {body}"
+    );
+
+    // 4. A peer in a nested user + PID namespace asks the same control socket
+    //    for a login code. The trailing frame is malformed on purpose: the
+    //    daemon closes the connection after answering the first request, so
+    //    the peer's capture ends.
+    let mut opener = ControlRequest::MintUiCredential(MintUiCredentialRequest {
+        request_id: 7,
+        kind: UI_CREDENTIAL_LOGIN_CODE,
+    })
+    .to_length_prefixed_bytes();
+    opener.extend_from_slice(&[1, 0, 0, 0, 0xFF]);
+    let control_sock = env.control_sock.clone();
+    let captured = tokio::task::spawn_blocking(move || {
+        let mut peer = ah_ipc::peer::nested_namespace_peer::spawn(&control_sock, &opener)
+            .expect("fork the nested-namespace peer");
+        let captured = peer.read_until_closed().expect("read the peer's capture");
+        let code = peer.wait().expect("wait for the peer");
+        (captured, code)
+    })
+    .await
+    .expect("join");
+    let (captured, code) = captured;
+    assert_eq!(code, 0, "the nested peer must have connected and written");
+    let response = ControlResponse::read_from(&mut captured.as_slice())
+        .await
+        .expect("the daemon answered the nested peer");
+    match response {
+        ControlResponse::MintUiCredential(reply) => {
+            assert_eq!(reply.request_id, 7);
+            assert!(!reply.ok, "a sandboxed peer must get no UI credential");
+            assert!(reply.secret.is_empty(), "no secret on the wire");
+            let reason = String::from_utf8_lossy(&reply.error);
+            assert!(reason.contains("sandboxed"), "{reason}");
+        }
+        other => panic!("unexpected reply to the nested peer: {other:?}"),
+    }
+
+    daemon.abort();
+    let _ = daemon.await;
+    let _ = std::fs::remove_file(&env.pid_file);
+    let _ = std::fs::remove_file(&env.control_sock);
+    let _ = std::fs::remove_file(&env.webui_pid_file);
 }

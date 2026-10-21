@@ -514,7 +514,8 @@ pub struct TaskCreateArgs {
     /// Categories Agent Harbor may answer automatically (via the Manager)
     /// instead of asking a human. Comma-separated set of
     /// `questions,permissions,feedback,product-decisions` (or the shortcuts
-    /// `all` / `none`). Precedence-participating: declared as
+    /// `all` / `none`), plus `safety-prompts`, which `all` does not cover and
+    /// so must be named. Precedence-participating: declared as
     /// `Option<Vec<_>>` with no clap default; the default is engine-derived and
     /// applied after config merge. See
     /// `specs/Agent-Question-Automation.md`.

@@ -1407,6 +1407,7 @@ check-cross-tree-generated-artifacts:
       "js-libs/embed-protocol/src/generated/redteam-catalog.ts"
       "js-libs/embed-protocol/src/generated/manifest-vectors.ts"
       "js-libs/embed-protocol/src/generated/manifest-fold-table.ts"
+      "js-libs/embed-protocol/src/generated/manifest-screen-tables.ts"
     )
     for copy in "${copies[@]}"; do
       if [ ! -f "$copy" ]; then
@@ -1433,7 +1434,8 @@ check-cross-tree-generated-artifacts:
     if ! prettier_out="$(yarn prettier --write \
       js-libs/embed-protocol/src/generated/redteam-catalog.ts \
       js-libs/embed-protocol/src/generated/manifest-vectors.ts \
-      js-libs/embed-protocol/src/generated/manifest-fold-table.ts 2>&1)"; then
+      js-libs/embed-protocol/src/generated/manifest-fold-table.ts \
+      js-libs/embed-protocol/src/generated/manifest-screen-tables.ts 2>&1)"; then
       echo "$prettier_out" >&2
       echo "ERROR: prettier could not normalize the re-rendered .ts copies (run \`yarn install\` first)." >&2
       exit 1

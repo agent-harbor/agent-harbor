@@ -1,0 +1,176 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The Electron GUI's credential for the daemon's data endpoints (SDS5,
+ * `specs/Sensitive-Data-Sources.md` § "Daemon authentication as implemented").
+ *
+ * The daemon's data endpoints (`/api/v1/chat-history/*`) refuse callers that
+ * present no credential, even on loopback. The GUI obtains a token over IPC:
+ * the main process runs `ah webui --gui-token`, whose control-socket request
+ * the daemon answers only for an attested, unsandboxed Agent Harbor process,
+ * and reads `{"url": …, "token": …}` from the child's stdout pipe. The token is
+ * then added as `Authorization: AhUiToken …` to the window's requests to the
+ * daemon's data endpoints (`session.webRequest.onBeforeSendHeaders`), so it
+ * never enters the renderer, where page script could read it.
+ *
+ * This module has no `electron` import, so it is unit-tested directly
+ * (`__tests__/daemon-ui-token.test.ts`). The token is never logged.
+ */
+
+import { execFile } from 'child_process';
+
+/** The credential the daemon handed the GUI. */
+export interface GuiCredential {
+  /** The daemon's base URL, ending with `/`. */
+  url: string;
+  /** The `AhUiToken` secret. Never log it. */
+  token: string;
+}
+
+/**
+ * Path prefixes of the daemon's data endpoints, mirroring
+ * `ah_rest_server::data_auth::data_endpoint_sources`. The token is attached to
+ * these requests only.
+ */
+export const DATA_ENDPOINT_PATH_PREFIXES = ['/api/v1/chat-history'];
+
+/** The `Authorization` scheme of the GUI token. */
+export const UI_TOKEN_SCHEME = 'AhUiToken';
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+}
+
+/**
+ * Parse the output of `ah webui --gui-token`: one JSON line with a loopback
+ * `http` URL and a non-empty token. Throws (without echoing the output, which
+ * holds the token) when it is anything else.
+ */
+export function parseGuiTokenOutput(stdout: string): GuiCredential {
+  const line = stdout
+    .split(/\r?\n/)
+    .map(entry => entry.trim())
+    .filter(entry => entry.startsWith('{'))
+    .pop();
+  if (!line) {
+    throw new Error('`ah webui --gui-token` printed no credential');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    throw new Error('`ah webui --gui-token` printed malformed JSON');
+  }
+  const record = parsed as { url?: unknown; token?: unknown };
+  if (typeof record.url !== 'string' || typeof record.token !== 'string' || !record.token) {
+    throw new Error('`ah webui --gui-token` printed no url or token');
+  }
+  let url: URL;
+  try {
+    url = new URL(record.url);
+  } catch {
+    throw new Error('`ah webui --gui-token` printed an invalid url');
+  }
+  if (url.protocol !== 'http:' || !isLoopbackHost(url.hostname)) {
+    throw new Error('the daemon URL for the GUI token is not a loopback http URL');
+  }
+  return { url: url.href.endsWith('/') ? url.href : `${url.href}/`, token: record.token };
+}
+
+/** Runs a command and resolves with its stdout. Injectable for tests. */
+export type CommandRunner = (program: string, args: string[]) => Promise<string>;
+
+const defaultRunner: CommandRunner = (program, args) =>
+  new Promise((resolve, reject) => {
+    execFile(
+      program,
+      args,
+      { encoding: 'utf8', maxBuffer: 64 * 1024, timeout: 120_000, windowsHide: true },
+      (error, stdout) => {
+        if (error) {
+          // The error carries the command and exit status, not the output.
+          reject(new Error(`\`ah webui --gui-token\` failed: ${error.message}`));
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+  });
+
+/** Obtain the GUI's daemon credential through `ah webui --gui-token`. */
+export async function obtainGuiCredential(
+  ahBinary: string,
+  run: CommandRunner = defaultRunner,
+): Promise<GuiCredential> {
+  const stdout = await run(ahBinary, ['webui', '--host', '127.0.0.1', '--gui-token']);
+  return parseGuiTokenOutput(stdout);
+}
+
+/** The subset of Electron's `WebRequest` this module uses. */
+export interface HeaderHook {
+  onBeforeSendHeaders(
+    filter: { urls: string[] },
+    listener: (
+      details: { url: string; requestHeaders: Record<string, string>; webContentsId?: number },
+      callback: (response: { requestHeaders: Record<string, string> }) => void,
+    ) => void,
+  ): void;
+}
+
+/** The URL patterns of the daemon's data endpoints under `credential.url`. */
+export function dataEndpointPatterns(credential: GuiCredential): string[] {
+  const origin = new URL(credential.url).origin;
+  return DATA_ENDPOINT_PATH_PREFIXES.map(prefix => `${origin}${prefix}*`);
+}
+
+/** Whether `requestUrl` is one of the daemon's data endpoints. */
+export function isDataEndpointRequest(credential: GuiCredential, requestUrl: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(requestUrl);
+  } catch {
+    return false;
+  }
+  if (url.origin !== new URL(credential.url).origin) {
+    return false;
+  }
+  return DATA_ENDPOINT_PATH_PREFIXES.some(
+    prefix => url.pathname === prefix || url.pathname.startsWith(`${prefix}/`),
+  );
+}
+
+/**
+ * Attach the GUI token to the requests that the GUI's window (the web contents
+ * whose id is `webContentsId`) sends to the daemon's data endpoints. A request
+ * that already carries `Authorization` keeps it.
+ *
+ * The listener belongs to the whole Electron session, which other web contents
+ * can share: the browser-automation windows, which load third-party sites, run
+ * in the default session when their profile is the app's own. So the token is
+ * added only for the GUI's window, and a page elsewhere in the session that
+ * requests a data endpoint is not signed in by it. Installing again replaces
+ * the previous listener (Electron keeps one per session), which is how a
+ * restarted daemon's new token takes over.
+ */
+export function installDaemonAuthorization(
+  hook: HeaderHook,
+  credential: GuiCredential,
+  webContentsId: number,
+): void {
+  hook.onBeforeSendHeaders({ urls: dataEndpointPatterns(credential) }, (details, callback) => {
+    const requestHeaders = { ...details.requestHeaders };
+    const hasAuthorization = Object.keys(requestHeaders).some(
+      name => name.toLowerCase() === 'authorization',
+    );
+    if (
+      !hasAuthorization &&
+      details.webContentsId === webContentsId &&
+      isDataEndpointRequest(credential, details.url)
+    ) {
+      requestHeaders.Authorization = `${UI_TOKEN_SCHEME} ${credential.token}`;
+    }
+    callback({ requestHeaders });
+  });
+}

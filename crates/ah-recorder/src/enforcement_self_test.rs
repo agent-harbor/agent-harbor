@@ -358,7 +358,7 @@ pub fn session_is_veto_live(session_state_dir: impl AsRef<Path>) -> bool {
 /// Quote `value` for a POSIX shell, refusing the bytes a canary path never
 /// needs to carry. A quoting failure is an error, never a best effort: the
 /// script this builds runs a removal.
-fn shell_single_quote(value: &std::ffi::OsStr) -> Result<String, String> {
+pub(crate) fn shell_single_quote(value: &std::ffi::OsStr) -> Result<String, String> {
     let bytes = os_bytes(value);
     if bytes.is_empty() {
         return Err("the canary command has an empty word".to_string());

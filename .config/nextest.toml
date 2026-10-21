@@ -110,8 +110,13 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 [[profile.default.scripts]]
 # Also the two exec-time-veto tests (Agent-Safety-Prompts M-S2), which drive a
 # destructive-shaped command and therefore launch every case through the same
-# `sbx-helper --static-mode` sandbox the harness proves.
-filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test)'
+# `sbx-helper --static-mode` sandbox the harness proves — and M-S3's
+# `filesystem_sandbox`, which asks the opposite question of the same sandbox:
+# does the gate's own probe tell a sealed host view from an open one? It runs
+# no destructive command at all (one `printf x >` into a directory it
+# created), but it needs the real helper because the thing it measures IS the
+# helper's mount plan.
+filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox)'
 setup = 'build-sbx-helper'
 
 # ── command-trace shim cdylib (exec-time veto tests) ─────────────────────

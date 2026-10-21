@@ -3023,6 +3023,7 @@ dependencies = [
 name = "ah-recorder"
 version = "0.6.14"
 dependencies = [
+ "ah-command-trace-client",
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-core",
@@ -3863,6 +3864,7 @@ dependencies = [
  "ah-analytics",
  "ah-client-api",
  "ah-command-trace-proto",
+ "ah-command-trace-server",
  "ah-core",
  "ah-domain-types",
  "ah-egress-broker",
@@ -3918,6 +3920,7 @@ dependencies = [
  "ratatui-image",
  "regex",
  "reqwest 0.12.28",
+ "sandbox-fs",
  "serde",
  "serde_json",
  "shell-words",
@@ -11845,6 +11848,7 @@ dependencies = [
  "ah-llm-cost",
  "ah-local-db",
  "ah-notification-routing",
+ "ah-proc-contain",
  "ah-rest-api-contract",
  "ah-rest-server",
  "ah-scenario-format",

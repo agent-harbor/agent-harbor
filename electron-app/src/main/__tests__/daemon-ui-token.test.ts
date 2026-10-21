@@ -1,0 +1,173 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Tests for the Electron GUI's daemon credential (`daemon-ui-token.ts`, SDS5).
+ *
+ * Mock justification: `WebRequest` is replaced by a one-method fake that
+ * captures the installed listener, because the header logic does not depend on
+ * Electron and these tests run under plain Node; the command runner is
+ * replaced by a recorder so the test checks the exact `ah` invocation without
+ * starting a daemon. The real `ah webui --gui-token` against a real daemon,
+ * and the daemon's acceptance of the token, are tested end to end in
+ * `crates/ah-cli/tests/daemon_rest.rs` (`webui_credentials_*`) and
+ * `crates/ah-rest-server/tests/data_endpoint_auth.rs`. All tokens here are
+ * invented fixtures.
+ */
+
+import { test, expect } from '@playwright/test';
+import {
+  type GuiCredential,
+  type HeaderHook,
+  dataEndpointPatterns,
+  installDaemonAuthorization,
+  isDataEndpointRequest,
+  obtainGuiCredential,
+  parseGuiTokenOutput,
+} from '../daemon-ui-token';
+
+const CREDENTIAL: GuiCredential = {
+  url: 'http://127.0.0.1:3001/',
+  token: 'invented-gui-token',
+};
+
+/** The web contents id of the GUI's window in these tests (invented). */
+const GUI_WEB_CONTENTS_ID = 7;
+
+/** A fake `WebRequest` that records the filter and the listener. */
+function fakeHook(): {
+  hook: HeaderHook;
+  filter: () => { urls: string[] } | null;
+  /** Sends a request from `from` (by default the GUI's window). */
+  send: (
+    url: string,
+    headers?: Record<string, string>,
+    from?: { webContentsId?: number },
+  ) => Record<string, string>;
+} {
+  let filter: { urls: string[] } | null = null;
+  let listener: Parameters<HeaderHook['onBeforeSendHeaders']>[1] | null = null;
+  return {
+    hook: {
+      onBeforeSendHeaders(f, l) {
+        filter = f;
+        listener = l;
+      },
+    },
+    filter: () => filter,
+    send(url, headers = {}, from = { webContentsId: GUI_WEB_CONTENTS_ID }) {
+      let result: Record<string, string> | null = null;
+      if (!listener) throw new Error('no listener installed');
+      listener({ url, requestHeaders: headers, ...from }, response => {
+        result = response.requestHeaders;
+      });
+      if (!result) throw new Error('the listener did not call back');
+      return result;
+    },
+  };
+}
+
+test.describe('parseGuiTokenOutput', () => {
+  test('reads the JSON line `ah webui --gui-token` prints', () => {
+    expect(
+      parseGuiTokenOutput(
+        'log noise\n{"url":"http://127.0.0.1:3001/","token":"invented-gui-token"}\n',
+      ),
+    ).toEqual(CREDENTIAL);
+    expect(parseGuiTokenOutput('{"url":"http://localhost:4000","token":"t"}').url).toBe(
+      'http://localhost:4000/',
+    );
+  });
+
+  test('refuses output that is not a loopback credential, without echoing it', () => {
+    for (const output of [
+      '',
+      'no json here',
+      '{"url":"http://127.0.0.1:3001/"}',
+      '{"url":"http://127.0.0.1:3001/","token":""}',
+      '{"url":"http://192.0.2.7:3001/","token":"invented-secret"}',
+      '{"url":"https://127.0.0.1:3001/","token":"invented-secret"}',
+      '{"url":"not a url","token":"invented-secret"}',
+      '{not json',
+    ]) {
+      let message = '';
+      try {
+        parseGuiTokenOutput(output);
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message, output).not.toBe('');
+      expect(message, output).not.toContain('invented-secret');
+    }
+  });
+});
+
+test.describe('obtainGuiCredential', () => {
+  test('asks the bundled ah for a GUI token on loopback', async () => {
+    const calls: Array<{ program: string; args: string[] }> = [];
+    const credential = await obtainGuiCredential('/opt/ah/bin/ah', async (program, args) => {
+      calls.push({ program, args });
+      return '{"url":"http://127.0.0.1:3001/","token":"invented-gui-token"}\n';
+    });
+    expect(credential).toEqual(CREDENTIAL);
+    expect(calls).toEqual([
+      { program: '/opt/ah/bin/ah', args: ['webui', '--host', '127.0.0.1', '--gui-token'] },
+    ]);
+  });
+});
+
+test.describe('installDaemonAuthorization', () => {
+  test('targets only the daemon data endpoints', () => {
+    expect(dataEndpointPatterns(CREDENTIAL)).toEqual([
+      'http://127.0.0.1:3001/api/v1/chat-history*',
+    ]);
+    expect(isDataEndpointRequest(CREDENTIAL, 'http://127.0.0.1:3001/api/v1/chat-history')).toBe(
+      true,
+    );
+    expect(
+      isDataEndpointRequest(CREDENTIAL, 'http://127.0.0.1:3001/api/v1/chat-history/sessions?q=x'),
+    ).toBe(true);
+    for (const url of [
+      'http://127.0.0.1:3001/api/v1/chat-historyx',
+      'http://127.0.0.1:3001/api/v1/sessions',
+      'http://127.0.0.1:3002/api/v1/chat-history/sessions',
+      'http://example.test/api/v1/chat-history/sessions',
+      'not a url',
+    ]) {
+      expect(isDataEndpointRequest(CREDENTIAL, url), url).toBe(false);
+    }
+  });
+
+  test('adds the token to data-endpoint requests and nowhere else', () => {
+    const fake = fakeHook();
+    installDaemonAuthorization(fake.hook, CREDENTIAL, GUI_WEB_CONTENTS_ID);
+    expect(fake.filter()).toEqual({ urls: ['http://127.0.0.1:3001/api/v1/chat-history*'] });
+
+    expect(
+      fake.send('http://127.0.0.1:3001/api/v1/chat-history/sessions/s1', { Accept: 'x' }),
+    ).toEqual({ Accept: 'x', Authorization: 'AhUiToken invented-gui-token' });
+
+    // A pattern match that is not a data endpoint (a longer path segment)
+    // gets nothing.
+    expect(fake.send('http://127.0.0.1:3001/api/v1/chat-historyx')).toEqual({});
+
+    // A request that already authenticates keeps its own credential.
+    expect(
+      fake.send('http://127.0.0.1:3001/api/v1/chat-history/status', {
+        authorization: 'AhSessionToken other',
+      }),
+    ).toEqual({ authorization: 'AhSessionToken other' });
+  });
+
+  test('signs in only the GUI window, not other web contents in the session', () => {
+    const fake = fakeHook();
+    installDaemonAuthorization(fake.hook, CREDENTIAL, GUI_WEB_CONTENTS_ID);
+    const url = 'http://127.0.0.1:3001/api/v1/chat-history/sessions/s1';
+    // Control: the same request from the GUI's window is signed in.
+    expect(fake.send(url)).toEqual({ Authorization: 'AhUiToken invented-gui-token' });
+    // A browser-automation window sharing the session, and a request Electron
+    // attributes to no web contents, get nothing.
+    expect(fake.send(url, {}, { webContentsId: GUI_WEB_CONTENTS_ID + 1 })).toEqual({});
+    expect(fake.send(url, {}, {})).toEqual({});
+  });
+});
