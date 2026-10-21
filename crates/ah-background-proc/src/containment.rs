@@ -15,10 +15,17 @@
 //!   "macOS: Process-Tree Snapshot Termination"). `setsid()` does not break a
 //!   PPID link, so the walk reaches a reparented grandchild that `killpg`
 //!   would miss.
-//! * **Linux**: the identity-pinned [`ah_proc_contain::walk`] tree termination
-//!   (cgroup v2 containment is Agent Notification Channel M13; this path
-//!   terminates by `(pid, start_time)`-checked PPID walk, which already reaches
-//!   `setsid()` grandchildren).
+//! * **Linux**: a cgroup v2 directory of the tree's own
+//!   ([`ah_proc_contain::linux::AdoptedCgroup`]) **and** the identity-pinned
+//!   [`ah_proc_contain::walk`] tree termination. The cgroup is created under
+//!   this process's own cgroup and every process of the tree is moved into
+//!   it, so everything they fork afterwards is born inside it and
+//!   `cgroup.kill` ends all of them atomically; the walk terminates by
+//!   `(pid, start_time)`-checked PPID walk, which already reaches `setsid()`
+//!   grandchildren and needs nothing of the host. The cgroup tier is best
+//!   effort — a host without cgroup v2, without delegation of the session's
+//!   own cgroup, or with a read-only `/sys/fs/cgroup` has only the walk —
+//!   and the two cover each other's gaps where both exist.
 //! * **Other platforms**: unsupported; [`TreeContainment::attach`] reports it
 //!   rather than silently pretending to contain anything.
 //!
@@ -57,6 +64,17 @@ pub enum ContainmentError {
     Unsupported,
 }
 
+/// How much of the platform's containment a handle takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    /// The identity-pinned walk alone: the tree is observed and signalled
+    /// where it stands ([`TreeContainment::attach`]).
+    WalkOnly,
+    /// The walk plus the platform's kernel-side container, which the tree is
+    /// moved into ([`TreeContainment::contain`]).
+    KernelContainer,
+}
+
 /// A containment handle over one taken-over process **tree**, rooted at the
 /// command's initial pid.
 ///
@@ -69,14 +87,35 @@ pub struct TreeContainment {
 }
 
 impl TreeContainment {
-    /// Adopt the process tree rooted at `root_pid`.
+    /// Adopt the process tree rooted at `root_pid` **and** move it into the
+    /// platform's kernel-side container where there is one: the Linux cgroup
+    /// v2 directory of [`Self::cgroup_dir`].
+    ///
+    /// This is what a takeover uses. It changes the tree — every process of
+    /// it is migrated into a new cgroup — so exactly one handle per tree may
+    /// be made this way, by its owner. Use [`Self::attach`] to look at a
+    /// tree without taking it over.
     ///
     /// # Errors
     ///
     /// [`ContainmentError::Attach`] if the pid is not a live, legal container
     /// root; [`ContainmentError::Unsupported`] on a platform with no primitive.
+    pub fn contain(root_pid: u32) -> Result<Self, ContainmentError> {
+        imp::attach(root_pid, Tier::KernelContainer).map(|inner| Self { inner })
+    }
+
+    /// Adopt the process tree rooted at `root_pid` for observation and
+    /// signalling, without moving it anywhere.
+    ///
+    /// The identity-pinned walk is all of it: nothing about the tree's
+    /// placement in the system changes, so a second handle on a tree
+    /// someone else owns is harmless and [`Self::cgroup_dir`] is `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::contain`].
     pub fn attach(root_pid: u32) -> Result<Self, ContainmentError> {
-        imp::attach(root_pid).map(|inner| Self { inner })
+        imp::attach(root_pid, Tier::WalkOnly).map(|inner| Self { inner })
     }
 
     /// The pid the tree was rooted at.
@@ -85,8 +124,8 @@ impl TreeContainment {
         self.inner.root_pid()
     }
 
-    /// The pids currently alive in the tree (re-walked each call). May be
-    /// empty once the tree has exited.
+    /// The pids currently alive in the tree (re-walked each call), the root
+    /// first. May be empty once the tree has exited.
     #[must_use]
     pub fn members(&self) -> Vec<u32> {
         self.inner.members()
@@ -114,32 +153,49 @@ impl TreeContainment {
     /// This is what a crash-recovery lease records
     /// ([`LeaseJournal::track_cgroup`](crate::LeaseJournal::track_cgroup)), so
     /// that an `ah` started after the owner was `SIGKILL`ed can `cgroup.kill`
-    /// the whole cgroup instead of chasing pids. **No tier in this build
-    /// returns one**: macOS has no cgroups and the Linux tier here is the
-    /// identity-pinned PPID walk, with the cgroup v2 tier left to Agent
-    /// Notification Channel M13. The lease side is wired and tested, so M13
-    /// fills this in and the recording follows.
+    /// the whole cgroup instead of chasing pids. On Linux this is the
+    /// directory the tree was adopted into, or `None` where the host allows
+    /// no such directory (no cgroup v2, no delegation, a read-only
+    /// `/sys/fs/cgroup`); macOS has no cgroups, so it is always `None`
+    /// there.
     #[must_use]
     pub fn cgroup_dir(&self) -> Option<std::path::PathBuf> {
-        #[cfg(test)]
+        #[cfg(all(test, not(target_os = "linux")))]
         if let Some(injected) = test_cgroup_dir() {
             return Some(injected);
         }
         self.inner.cgroup_dir()
+    }
+
+    /// Give the tree back: undo whatever [`Self::contain`] did to it and
+    /// terminate **nothing**.
+    ///
+    /// The one caller is an owner that reserved a tree and then did not take
+    /// it over after all
+    /// ([`PreparedTakeover::release`](crate::PreparedTakeover::release)): the
+    /// command is still the agent's, so it must not be killed — and it must
+    /// not be left in a cgroup Agent Harbor created, owns and then walks away
+    /// from either, because nothing would ever remove that directory and no
+    /// lease names it for the crash sweep to find. On Linux the tree is moved
+    /// back into the cgroup it came from and the directory removed; every
+    /// other tier has nothing to undo.
+    pub fn release(self) {
+        self.inner.release();
     }
 }
 
 /// A containment tier that reports a kernel-side container directory, for
 /// the tests of everything downstream of [`TreeContainment::cgroup_dir`].
 ///
-/// No tier in this build creates one — macOS has no cgroups and the Linux
-/// tier here is the identity-pinned PPID walk — so without this seam every
-/// assertion about what the lease records a cgroup directory *as* would
-/// compare an empty list with an empty list, and deleting the wiring that
-/// records it would pass. The value is thread-local, so a test that sets it
-/// cannot affect another running beside it, and it is set only for the span
-/// of a takeover.
-#[cfg(test)]
+/// macOS has no cgroups, so without this seam every assertion there about
+/// what the lease records a cgroup directory *as* would compare an empty
+/// list with an empty list, and deleting the wiring that records it would
+/// pass. Linux has no such problem — its tier creates a real cgroup, and the
+/// tests there assert against that — so the seam does not exist on Linux at
+/// all and cannot stand in for the real tier's answer. The value is
+/// thread-local, so a test that sets it cannot affect another running beside
+/// it, and it is set only for the span of a takeover.
+#[cfg(all(test, not(target_os = "linux")))]
 mod test_tier {
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -173,9 +229,9 @@ mod test_tier {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "linux")))]
 use test_tier::get as test_cgroup_dir;
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "linux")))]
 pub(crate) use test_tier::pretend_cgroup_dir;
 
 #[cfg(target_os = "macos")]
@@ -189,7 +245,9 @@ mod imp {
     #[derive(Debug)]
     pub(super) struct Inner(ProcessTreeContainedProcess);
 
-    pub(super) fn attach(pid: u32) -> Result<Inner, ContainmentError> {
+    /// macOS has no kernel-side container, so both tiers are the PPID-walk
+    /// snapshot and the tier makes no difference here.
+    pub(super) fn attach(pid: u32, _tier: super::Tier) -> Result<Inner, ContainmentError> {
         ProcessTreeContainedProcess::attach(pid).map(Inner).map_err(|error| {
             ContainmentError::Attach {
                 pid,
@@ -217,6 +275,11 @@ mod imp {
             None
         }
 
+        /// Nothing to undo: the macOS tier only observes and signals, so a
+        /// reservation that is released leaves the tree exactly as it found
+        /// it.
+        pub(super) fn release(&self) {}
+
         pub(super) fn terminate(&self, graceful: Duration, force: Duration) -> Vec<u32> {
             // Freeze first so a stuck tree cannot spawn a child that the
             // SIGTERM/SIGKILL snapshot then misses, then run the normative
@@ -234,14 +297,34 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::ContainmentError;
+    use ah_proc_contain::linux::AdoptedCgroup;
     use ah_proc_contain::walk::{self, Guard, Walker};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    /// Linux adopts the tree through the identity-pinned PPID walk. cgroup v2
-    /// containment is Agent Notification Channel M13; this path already reaches
-    /// `setsid()` grandchildren because the walk follows parent links and
-    /// re-checks `(pid, start_time)` before every signal.
+    /// Linux contains the tree in **two** tiers, both rooted at the
+    /// taken-over pid:
+    ///
+    /// * a cgroup v2 directory of its own, created under this process's own
+    ///   cgroup and holding every process of the tree
+    ///   ([`AdoptedCgroup`]). Everything those processes fork from then on is
+    ///   born inside it — `setsid()` and a double fork included — and
+    ///   `cgroup.kill` ends all of them atomically, so nothing can fork out
+    ///   from under the kill. This is also the directory a crash-recovery
+    ///   lease records, which is what lets an `ah` started after the owner
+    ///   was `SIGKILL`ed reap the session with one write instead of chasing
+    ///   pids;
+    /// * the identity-pinned PPID walk, which needs nothing of the host and
+    ///   already reaches `setsid()` grandchildren because it follows parent
+    ///   links and re-checks `(pid, start_time)` before every signal.
+    ///
+    /// The cgroup tier is best effort: a host with no cgroup v2, no
+    /// delegation of the session's own cgroup, or a read-only
+    /// `/sys/fs/cgroup` has none, and the walk alone contains the tree there
+    /// exactly as it did before. Where both exist the walk still runs — the
+    /// cgroup cannot hold a descendant that was already gone from the walk's
+    /// view when the tree was adopted, and the walk cannot reach one that
+    /// reparented away, so each covers the other's gap.
     ///
     /// The guard signals the tree **below** its anchor, so the root itself —
     /// the taken-over command — is signalled here, by the same identity
@@ -249,6 +332,8 @@ mod imp {
     pub(super) struct Inner {
         root_pid: u32,
         root_start: u64,
+        /// The kernel-side container, where the host allows one.
+        cgroup: Option<AdoptedCgroup>,
         state: Mutex<State>,
     }
 
@@ -266,7 +351,7 @@ mod imp {
         walker: Walker,
     }
 
-    pub(super) fn attach(pid: u32) -> Result<Inner, ContainmentError> {
+    pub(super) fn attach(pid: u32, tier: super::Tier) -> Result<Inner, ContainmentError> {
         let signed = i32::try_from(pid).map_err(|_| ContainmentError::Attach {
             pid,
             reason: "pid out of range".to_string(),
@@ -292,14 +377,80 @@ mod imp {
             pid,
             reason: "pid is not a legal container root".to_string(),
         })?;
+        let mut state = State {
+            guard,
+            walker: Walker::with_capacity(64),
+        };
+        let cgroup = match tier {
+            super::Tier::KernelContainer => adopt_into_cgroup(pid, &mut state),
+            super::Tier::WalkOnly => None,
+        };
         Ok(Inner {
             root_pid: pid,
             root_start: start,
-            state: Mutex::new(State {
-                guard,
-                walker: Walker::with_capacity(64),
-            }),
+            cgroup,
+            state: Mutex::new(state),
         })
+    }
+
+    /// Move the tree rooted at `root` into a cgroup v2 directory of its own,
+    /// where the host allows it.
+    ///
+    /// Failure is not an error: it is the ordinary state of a host with no
+    /// cgroup v2 (a container with the hierarchy hidden), no delegation of
+    /// the session's own cgroup, or a `/sys/fs/cgroup` this user may not
+    /// write. The caller is contained by the PPID walk either way, so this
+    /// records what happened and returns `None`.
+    fn adopt_into_cgroup(root: u32, state: &mut State) -> Option<AdoptedCgroup> {
+        // Unique per adoption, not merely per (owner, root): a pid is a
+        // reused number on both counts — this `ah`'s own and the tree's —
+        // so a name built from the two alone can collide with a cgroup a
+        // crashed run left behind, or with a second live tree. `adopt`
+        // refuses an occupied directory rather than adopting strangers, so
+        // a collision would cost this tree its cgroup tier; the stamp means
+        // there is nothing to collide with in the first place.
+        let name = format!(
+            "ah-takeover-{}-{root}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos())
+        );
+        let mut tree = || {
+            state.walker.remember(&mut state.guard);
+            state
+                .guard
+                .survivors()
+                .into_iter()
+                .filter_map(|pid| u32::try_from(pid).ok())
+                .collect()
+        };
+        match AdoptedCgroup::adopt(root, &name, &mut tree) {
+            Ok((cgroup, refused)) => {
+                if !refused.is_empty() {
+                    tracing::debug!(
+                        component = "ah-background-proc",
+                        operation = "take_over",
+                        root,
+                        cgroup = %cgroup.path().display(),
+                        ?refused,
+                        "some members of the taken-over tree could not be moved into its \
+                         cgroup; the identity-pinned walk is what reaches those"
+                    );
+                }
+                Some(cgroup)
+            }
+            Err(error) => {
+                tracing::debug!(
+                    component = "ah-background-proc",
+                    operation = "take_over",
+                    root,
+                    "no cgroup v2 containment for the taken-over tree ({error}); it is \
+                     contained by the identity-pinned PPID walk alone"
+                );
+                None
+            }
+        }
     }
 
     impl Inner {
@@ -324,6 +475,36 @@ mod imp {
             }
         }
 
+        /// The processes in the adopted cgroup that are still **running**.
+        ///
+        /// `cgroup_exit()` takes an ordinary exiting task off its cgroup's
+        /// list before it becomes a zombie, so a pure zombie is not listed
+        /// in `cgroup.procs` (measured on 6.18). A **dying group leader
+        /// whose threads are still alive** is, though — that is what
+        /// `css_task_iter` was changed to include in kernel commit
+        /// c03cd7738a83 ("cgroup: Include dying leaders with live threads in
+        /// PROCS iterations",
+        /// <https://git.kernel.org/torvalds/c/c03cd7738a83>) — and it is
+        /// also what the taken-over tree's root looks like for the moment
+        /// between its own exit and its last thread's. Counting one as a
+        /// survivor would mean a tree that is on its way out is reported as
+        /// alive and its cgroup never removed, so the liveness question is
+        /// put to `/proc` rather than to the cgroup.
+        fn live_cgroup_pids(&self) -> Vec<u32> {
+            let Some(cgroup) = self.cgroup.as_ref() else {
+                return Vec::new();
+            };
+            cgroup
+                .pids()
+                .into_iter()
+                .filter(|pid| {
+                    i32::try_from(*pid).is_ok_and(
+                        |pid| matches!(walk::probe(pid), walk::Probe::Live(stat) if !stat.zombie),
+                    )
+                })
+                .collect()
+        }
+
         /// Signal the root, identity-checked immediately before the signal.
         fn signal_root(&self, signal: libc::c_int) {
             if let Some(pid) = self.live_root() {
@@ -338,15 +519,32 @@ mod imp {
         pub(super) fn members(&self) -> Vec<u32> {
             self.with_state(|state| {
                 state.walker.remember(&mut state.guard);
-                // The guard remembers every member it ever proved below the
-                // root; only the ones not proven exited (identity-checked) are
-                // the tree now. The root is a member while it still names the
-                // adopted process, as on macOS and as `terminate` reports it.
-                self.live_root()
+                // The guard is armed *at* the root and deliberately refuses
+                // to admit its own anchor (`walk::Refusal::Anchor`), so
+                // `survivors()` is the tree **below** the root. The tree is
+                // the root and everything below it — what the macOS tier's
+                // `list_pids()` reports — so the live root leads the list
+                // here too. Without it a caller asking "what is in this
+                // tree" is told one process less than there is on Linux and
+                // one less than the same call answers on macOS.
+                let mut members: Vec<u32> = self
+                    .live_root()
                     .into_iter()
+                    // The guard remembers every member it ever proved; only
+                    // the ones not proven exited (identity-checked) are the
+                    // tree now.
                     .chain(state.guard.survivors())
                     .filter_map(|pid| u32::try_from(pid).ok())
-                    .collect()
+                    .collect();
+                // Whatever the cgroup holds is in the tree by construction,
+                // including a process forked after the adoption and one that
+                // reparented out of the walk's reach.
+                for pid in self.live_cgroup_pids() {
+                    if !members.contains(&pid) {
+                        members.push(pid);
+                    }
+                }
+                members
             })
         }
 
@@ -358,11 +556,29 @@ mod imp {
             });
         }
 
-        /// The cgroup v2 tier that would create one is Agent Notification
-        /// Channel M13; this tier contains the tree by identity-pinned PPID
-        /// walk and creates no directory.
+        /// The cgroup v2 directory this tree was adopted into, where the
+        /// host allowed one to be created. `None` means the tree is
+        /// contained by the identity-pinned PPID walk alone.
         pub(super) fn cgroup_dir(&self) -> Option<std::path::PathBuf> {
-            None
+            self.cgroup.as_ref().map(|cgroup| cgroup.path().to_path_buf())
+        }
+
+        /// Move the tree back out of its cgroup and remove the directory,
+        /// killing nothing. The walk tier has nothing to undo — it never
+        /// moved anything — so this is the whole of it.
+        pub(super) fn release(&self) {
+            if let Some(cgroup) = self.cgroup.as_ref() {
+                if !cgroup.release() {
+                    tracing::debug!(
+                        component = "ah-background-proc",
+                        operation = "take_over",
+                        root = self.root_pid,
+                        cgroup = %cgroup.path().display(),
+                        "a reserved tree's cgroup could not be released; it is kept rather \
+                         than orphaned"
+                    );
+                }
+            }
         }
 
         pub(super) fn terminate(&self, graceful: Duration, force: Duration) -> Vec<u32> {
@@ -382,22 +598,54 @@ mod imp {
                     state.guard.survivors().is_empty() && self.live_root().is_none()
                 });
                 state.walker.kill_tree(&mut state.guard);
-                // `kill_tree` reaches what still descends from the root. A
-                // member whose parent exited during the grace period (a
-                // `setsid()` grandchild orphaned when its parent took the
-                // SIGTERM) no longer does, and was left stopped by the freeze;
-                // it is still a remembered member, identity-checked here.
+                // `kill_tree` re-lists the process table and marks what still
+                // descends from the root. A member whose parent exited during
+                // the grace period — the `setsid()` grandchild orphaned when
+                // its parent took the `SIGTERM`, reparented to pid 1 — no
+                // longer does, so the walk cannot mark it and it was left
+                // frozen by the `SIGSTOP` above and reported as a survivor:
+                // exactly the process containment exists for. The remembered
+                // set still reaches it, by the `(pid, start_time)` the guard
+                // proved while it was still attached, identity-checked again
+                // immediately before this signal.
                 let _ = state.guard.signal_members(libc::SIGKILL);
                 self.signal_root(libc::SIGKILL);
+                // The kernel-side kill goes last, after every pid-addressed
+                // one: it is the atomic backstop for whatever the two
+                // pid-addressed paths could not name — a descendant forked
+                // since the walk's last listing, one that reparented out of
+                // the tree — and it cannot be raced, because a process
+                // forked during it is born inside the cgroup and killed too.
+                if let Some(cgroup) = self.cgroup.as_ref() {
+                    cgroup.kill();
+                }
                 sleep_until(force, || {
                     state.walker.remember(&mut state.guard);
-                    state.guard.survivors().is_empty() && self.live_root().is_none()
+                    state.guard.survivors().is_empty()
+                        && self.live_root().is_none()
+                        && self.live_cgroup_pids().is_empty()
                 });
-                self.live_root()
+                let mut survivors: Vec<u32> = self
+                    .live_root()
                     .into_iter()
                     .chain(state.guard.survivors())
                     .filter_map(|pid| u32::try_from(pid).ok())
-                    .collect()
+                    .collect();
+                for pid in self.live_cgroup_pids() {
+                    if !survivors.contains(&pid) {
+                        survivors.push(pid);
+                    }
+                }
+                // An emptied cgroup is litter: remove it now rather than
+                // leaving it for the next crash-recovery sweep. One that
+                // still holds a live process refuses `rmdir`, which is the
+                // right outcome — it is still containing something.
+                if survivors.is_empty() {
+                    if let Some(cgroup) = self.cgroup.as_ref() {
+                        cgroup.remove();
+                    }
+                }
+                survivors
             })
         }
     }
@@ -421,7 +669,7 @@ mod imp {
     #[derive(Debug)]
     pub(super) struct Inner;
 
-    pub(super) fn attach(_pid: u32) -> Result<Inner, ContainmentError> {
+    pub(super) fn attach(_pid: u32, _tier: super::Tier) -> Result<Inner, ContainmentError> {
         Err(ContainmentError::Unsupported)
     }
 
@@ -436,6 +684,7 @@ mod imp {
         pub(super) fn cgroup_dir(&self) -> Option<std::path::PathBuf> {
             None
         }
+        pub(super) fn release(&self) {}
         pub(super) fn terminate(&self, _graceful: Duration, _force: Duration) -> Vec<u32> {
             Vec::new()
         }

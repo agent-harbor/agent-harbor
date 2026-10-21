@@ -107,21 +107,21 @@ impl StuckScenario {
 /// macOS cannot be required to tell a FIFO read or a condition-variable
 /// wait from an interactive read.
 ///
-/// Measured on this host, with the ladder run to L3: `stuck_fifo` is
-/// classified `Interactive` at 0.70, and `stuck_resource` was
-/// `DeadlockOrContention` at 0.60 in one run and `Interactive` at 0.70 in
-/// the next — so there is not even a stable wrong answer to pin. The
-/// evidence that separates them is the descriptor's kind and the futex the
-/// thread is parked on, which is what the Linux `/proc` and `sock_diag`
-/// backend reads; macOS's Mach thread state says only that a thread is
-/// waiting (`specs/Agent-Anti-Halting.md` § "macOS: confidence by level"
-/// gives the Mach-thread path confidence for the interactive, contention and
-/// busy-loop cases, and these are neither).
+/// Measured on `m4`, with the ladder run to L3: `stuck_fifo` is classified
+/// `Interactive` at 0.70, and `stuck_resource` was `DeadlockOrContention` at
+/// 0.60 in one run and `Interactive` at 0.70 in the next — so there is not
+/// even a stable wrong answer to pin. The evidence that separates them is
+/// the descriptor's kind and the futex the thread is parked on, which is
+/// what the Linux `/proc` backend reads; macOS's Mach thread state says only
+/// that a thread is waiting (`specs/Agent-Anti-Halting.md` § "macOS:
+/// confidence by level" gives the Mach-thread path confidence for the
+/// interactive, contention and busy-loop cases, and these are neither).
 ///
 /// It is a **gate, not a skip**: the scenario still runs end to end, the
 /// conclusion and its evidence bundle are still asserted, and the category
-/// reached is logged. Agent Notification Channel M13 runs these same
-/// scenarios on Linux and asserts it there.
+/// reached is logged. Agent Notification Channel M13 ran these same
+/// scenarios on Linux: `FileIO` is asserted there (see
+/// [`RESOURCE_WAIT_GATE`] for the one that is not).
 ///
 /// The other six categories are asserted here, `Network` included — a
 /// `connect(2)` to a non-routable address is classified `Network` at 0.90 on
@@ -131,11 +131,41 @@ const MACOS_CLASSIFICATION_GATE: Option<&'static str> = if cfg!(target_os = "mac
         "on macOS a FIFO read and a condition-variable wait are not distinguishable from an \
          interactive read (measured: Interactive at 0.70, and not even stably so); the \
          conclusion and its bundle are still asserted here and Agent Notification Channel M13 \
-         asserts the category on Linux, whose procfs evidence separates them",
+         asserts FileIO on Linux, whose procfs evidence separates it",
     )
 } else {
     None
 };
+
+/// `ResourceWait` is gated on **every** host, for different reasons.
+///
+/// `stuck_resource` simulates a resource that never becomes available with a
+/// condition variable that is never signalled, and a condition-variable wait
+/// is a futex wait. Linux reports exactly that — `/proc/<pid>/wchan`
+/// `futex_wait`, `/proc/<pid>/syscall` 202 — and a futex says *contention*,
+/// never which resource was being waited for: measured
+/// `DeadlockOrContention` on `gpu-server-001`, which is the true reading of
+/// what this program does, not a failure to read it. macOS cannot tell it
+/// from an interactive read at all.
+///
+/// So Agent Notification Channel M13's Linux run closed one of the two
+/// macOS-gated categories (`FileIO`, through the `wait_for_partner` wchan a
+/// blocked FIFO open shows) and recorded this one as gated on evidence
+/// rather than on platform: a fixture that parks on a futex cannot be
+/// required to classify as anything but contention. Requiring
+/// `ResourceWait` needs a fixture that waits on something the kernel names
+/// as a resource — a System V semaphore (`do_semtimedop`, which the wchan
+/// map already classifies) or a file lock — which is a change to M33's
+/// scenario, not to the diagnostic engine.
+///
+/// It stays a gate, not a skip: the scenario runs end to end, its conclusion
+/// and evidence bundle are asserted, and the category reached is logged.
+const RESOURCE_WAIT_GATE: Option<&'static str> = Some(
+    "a condition-variable wait is a futex wait, and a futex says contention, never which \
+     resource was waited for (measured DeadlockOrContention on Linux, Interactive at 0.70 on \
+     macOS); the conclusion and its bundle are still asserted, and requiring ResourceWait \
+     needs a fixture that parks on something the kernel names as a resource",
+);
 
 /// Every stuck-command scenario, with the program it runs and what the live
 /// monitor must make of it.
@@ -202,7 +232,7 @@ pub const STUCK_SCENARIOS: &[StuckScenario] = &[
         reads_stdin: false,
         kind: StuckKind::Hangs,
         category: "ResourceWait",
-        classification_gate: MACOS_CLASSIFICATION_GATE,
+        classification_gate: RESOURCE_WAIT_GATE,
     },
     StuckScenario {
         file: "output_flood.yaml",

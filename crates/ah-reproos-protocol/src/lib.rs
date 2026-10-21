@@ -26,6 +26,7 @@
 
 pub mod cbor;
 pub mod client;
+pub mod conformance;
 pub mod error;
 pub mod grant;
 pub mod hex;

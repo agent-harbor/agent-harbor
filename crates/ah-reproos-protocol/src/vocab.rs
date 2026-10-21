@@ -94,6 +94,7 @@ wire_enum! {
     OperationKind {
         OwnershipResolve => "ownership.resolve",
         CheckoutCreate => "checkout.create",
+        CheckoutReapply => "checkout.reapply",
         SourceRead => "source.read",
         SourceWrite => "source.write",
         SourceList => "source.list",
@@ -127,7 +128,7 @@ impl OperationKind {
         use OperationKind::*;
         match self {
             OwnershipResolve => Family::Ownership,
-            CheckoutCreate => Family::Checkout,
+            CheckoutCreate | CheckoutReapply => Family::Checkout,
             SourceRead | SourceWrite | SourceList | SourceDiff => Family::Source,
             BuildRun => Family::Build,
             TestRun => Family::Test,

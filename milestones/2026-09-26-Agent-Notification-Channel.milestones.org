@@ -5,8 +5,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3, M4, M5, M6, M7, M8, M9, and M10 are completed; M11 phase 1 is done: `[anti_halting.process_timeouts]` is honoured (validated, file → `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` → `ah agent record --process-timeouts-mode`), each live command's delivery is resolved per command (`ProcessTimeouts::resolve` against the capability record of the agent and version the command reports, and the agent's own background reports, `AgentBackgroundLaunches`) and recorded on its conclusion, and `monitor` delivery's backoff reminders are published as `process.timeout`, each replacing the standing entry (`AgentEventQueue::supersede`) and saying so to every reader — `supersession: replacement` on the stream, "replaces event N: the same condition still holds" in the hook's and proxy note's header — so a reminder never reads as a retraction. M11 phase 2 is done. Phase 2a: `ah-background-proc` attaches an `ah-proc-contain` `TreeContainment` to every taken-over command and terminates the whole tree — `setsid()` grandchildren included — on `cleanup_expired()`, `terminate_all()`, `remove()`/`kill_taken_over()` and `Drop`; it provides a `TerminalSession` (snapshot, send-keys) and renders the `[AH-ANTI-HALT]` block with synthetic exit 130; `[anti_halting.interactive_background]` is honoured; `LiveCommands::deliver_in_band` asks the manager first, drives a `CommandTakeover` transport, adopts the surviving tree and terminates it at session end. **Phase 2b is the transport, `crates/ah-command-relay`:** because a running process's descriptors cannot be moved from outside it and an exec'd process cannot change session, the takeover is prepared at spawn time — the command-trace shim rewrites every command the agent spawns (the live monitor's own selection, now shared as `ah_command_trace_proto::command_selection`) into `ah-command-relay --exec <program> -- <argv…>`, whose **keeper** runs the command in a session of its own on descriptors of its own (a PTY for a PTY, a pipe for a pipe, a socket pair for a socket, one object kept one object, a regular file becoming a pipe) and relays them to the agent's, so that at a takeover it can hand them to the recorder over `SCM_RIGHTS` while the **relay** — the agent's direct child — writes the block and exits normally with 130. Everything else is unchanged: exit codes and signal deaths are mirrored, signals forwarded, the inherited signal mask and ignored dispositions restored (captured in a global constructor, before the Rust runtime sets `SIGPIPE` to `SIG_IGN`, so `… | head` and every other pipeline behaves as it does without the relay), the harness kill paths (Codex's post-call group `SIGKILL`, opencode's `SIGTERM` on a non-zero exit, Goose's `SIGKILL` of the relay alone) still reach the command, a command the agent backgrounded or a Claude Code `Monitor`-tool command is never interposed on, ownership is reserved before the agent's call is released so nothing is ever detached and unowned, and any failure leaves the command relayed and degrades the conclusion to the queue. Cost ≈3–5 ms per command (Apple M4; release — what `ah` ships — and debug indistinguishable), with interposition on by default for the five verified harnesses. Verified end to end through the real recorder against stand-in harnesses replicating Claude Code's Bash tool, Codex's unified exec, Gemini CLI's child_process path and opencode's shell tool. **M11 phase 3 completes M11:** crash-recovery process leases (`<state base>/run/leases/<session_id>.json`, under the state root `ah_state_base_dir` resolves — `~/Library/Application Support/agent-harbor` on macOS: the owning `(pid, start_time)`, the `boot_id` it was recorded in, the Linux `cgroup_paths` and every taken-over root and remembered member, written atomically from session start and released only once `terminate_all()` proves the trees dead) and `reap_orphaned_leases()`, run at `ah` startup (250 ms) and at session initialization (5 s), which for a lease whose owner is **provably** gone kills and removes its cgroups, terminates each identity-pinned seed's tree (frozen and remembered before anything is asked to exit, so the stopped `setsid()` grandchild a dead parent orphaned is still reached) and sweeps processes reparented to pid 1 whose **kernel** environment carries this session's `AH_SESSION_ID` (`KERN_PROCARGS2` on macOS, `/proc/<pid>/environ` on Linux, one named variable only) — never a recycled pid, never another session's or user's process, never a process the sweep itself descends from (the agent an orphaned `ah` runs under is a tagged pid-1 child of the crashed session), never on an unreadable probe (every liveness decision fails closed, so a transient read failure cannot make a live session's owner read as dead), never a lease from a previous boot (deleted unread, because a boot-relative Linux `start_time` would otherwise match a recycled pid), and never two `ah` processes on the same lease (`flock`). The budget is a real wall-clock bound — every wait inside the sweep is clamped to what is left of it while the signal sequence still runs through to `SIGKILL` — so an `ah` invocation after a crash costs 169 ms measured against an asserted ceiling of 250 ms + 750 ms, where phase 3 as reviewed cost ~1.0–1.1 s. Plus `ah agent pty-snapshot|send-keys|kill|list-background`, which reach the recorder that owns the process over a per-session control socket under `<state base>/run/background/`, take the id the `[AH-ANTI-HALT]` block prints (the manager now adopts a taken-over tree under it) or a unique prefix of it, and are named by the block and by the `follow_up` of a taken-over command's reminders. **M12 completes this host's queue.** The two **behavioural** detectors are now fed by live sessions and publish onto the session's queue: a loop and a thinking stall are properties of the agent across commands, and M10's monitors watch one command each, so `LiveCommands` keeps one further `AntiHaltingMonitor` for the session, used for nothing but `LoopDetector` and `StallDetector` and never started on a process. Its inputs are the two honest sources and nothing is inferred — the command-trace shim reports every command the agent spawns (and, for a command whose words name a test runner, its exit code as the test's outcome; a test run again after it **passed** is a check, not a loop), and the agent's own native session file gives the tool calls, the files its successful read-tool calls returned and the human's turns (`AgentActivityReader`, the nine agents with a recorder session watcher, ACP sessions among them; for any other agent the detectors see commands only, which the spec states rather than leaving to be discovered). All four loop patterns are counted over the actions **since the agent last changed a file**, so the ordinary rhythm of working — read, edit, build, read the failure, edit, build again — is not a loop; a write is itself an action, thresholds are inclusive and `oscillation_cycles` joins the configured three. The thinking-stall baseline moves on a file written, output produced or a **new** command run, and on nothing else: deliberation changes no counter, which is what lets the timeout run out. The conclusions travel M7's contract extended rather than bent — `ah_hang_diag::BehaviourEvent` beside `LadderEvent`, `AntiHaltingEvent::behaviour_event` beside `ladder_event`, `BehaviourEventForwarder` and `AntiHaltingChannel::run_behaviour` — as two new class-1 kinds, `loop.detected` and `thinking.stall`, each published **once** while its pattern stands (the exactly-once rule enforced in the monitor, not in each consumer), retracted when it stops, correlated by detector and session, and summarised from substrate-computed fields only: the closed-vocabulary pattern and the count or elapsed time, never the repeated command, the path read or the test name. Delivery is always `monitor` (there is no command to detach between tool calls) and a `complete_stall` is detected and never published, because no activity at all cannot be told from a session idling between human turns. `[anti_halting.loop_detector]` is honoured key by key and `[anti_halting.thinking_stall]` for the five keys the live monitor observes a signal for, its other four reported with the reason. `ah_recorder::non_interactive` is wired where the recorder builds its launch, so every command the agent runs inherits the prompt-suppressing environment — gated on the **launch** (`--non-interactive`, or a CI variable), never on the stdin TTY a daemon-started recorder never has; never over an operator's own value; and appending only the strict subset of `get_command_auto_flags` whose whole effect is to stop a command asking a question (`git clean -f` and `helm --wait` are never appended). Both stuck-command suites now **run**: each of the ten M33 scenarios' own program goes through a real `ah agent record` session with the real shim and the session's live monitor (six of the eight classifications asserted on macOS, measured; `FileIO` and `ResourceWait` gated with the reason, for M13's Linux run), `agent_loop` is this milestone's loop detector and `output_flood` the output guard's progressing command, and the agent-matrix suite asserts the `[AH-ANTI-HALT]` block a stand-in Claude Code Bash tool and Codex unified exec would have shown their model. The live-recorder harness moved into `tests/anti-halting-recorded-harness` so the three suites share one definition of a recorded session. M11 phase 3's three review leftovers are closed with it: the tag sweep's double count, the version 1 lease that was refused and kept for ever (now read and acted on, and on a host with a boot id reaped by the boot-independent means only and then removed), and the `cgroup_paths` wiring, which now has a test-only containment tier reporting a directory so deleting the wiring fails here instead of in M13. Nothing is left on `m4`. M6 (next-turn TUI injection for Claude Code and, through installed turn-boundary hooks, Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; Codex steers; Amp recorded unqualified) is completed on Linux host `gpu-server-001`, which runs **M13**, the last milestone of this document (M13 runs the engine's `LinuxBackend`, the M10 bridge and recorder tests on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
-  :last_updated: 2026-10-20
+  :next_steps: Every milestone of this document is completed. M1, M2, M3, M4, M5, M6, M7, M8, M9, and M10 are completed; M11 phase 1 is done: `[anti_halting.process_timeouts]` is honoured (validated, file → `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` → `ah agent record --process-timeouts-mode`), each live command's delivery is resolved per command (`ProcessTimeouts::resolve` against the capability record of the agent and version the command reports, and the agent's own background reports, `AgentBackgroundLaunches`) and recorded on its conclusion, and `monitor` delivery's backoff reminders are published as `process.timeout`, each replacing the standing entry (`AgentEventQueue::supersede`) and saying so to every reader — `supersession: replacement` on the stream, "replaces event N: the same condition still holds" in the hook's and proxy note's header — so a reminder never reads as a retraction. M11 phase 2 is done. Phase 2a: `ah-background-proc` attaches an `ah-proc-contain` `TreeContainment` to every taken-over command and terminates the whole tree — `setsid()` grandchildren included — on `cleanup_expired()`, `terminate_all()`, `remove()`/`kill_taken_over()` and `Drop`; it provides a `TerminalSession` (snapshot, send-keys) and renders the `[AH-ANTI-HALT]` block with synthetic exit 130; `[anti_halting.interactive_background]` is honoured; `LiveCommands::deliver_in_band` asks the manager first, drives a `CommandTakeover` transport, adopts the surviving tree and terminates it at session end. **Phase 2b is the transport, `crates/ah-command-relay`:** because a running process's descriptors cannot be moved from outside it and an exec'd process cannot change session, the takeover is prepared at spawn time — the command-trace shim rewrites every command the agent spawns (the live monitor's own selection, now shared as `ah_command_trace_proto::command_selection`) into `ah-command-relay --exec <program> -- <argv…>`, whose **keeper** runs the command in a session of its own on descriptors of its own (a PTY for a PTY, a pipe for a pipe, a socket pair for a socket, one object kept one object, a regular file becoming a pipe) and relays them to the agent's, so that at a takeover it can hand them to the recorder over `SCM_RIGHTS` while the **relay** — the agent's direct child — writes the block and exits normally with 130. Everything else is unchanged: exit codes and signal deaths are mirrored, signals forwarded, the inherited signal mask and ignored dispositions restored (captured in a global constructor, before the Rust runtime sets `SIGPIPE` to `SIG_IGN`, so `… | head` and every other pipeline behaves as it does without the relay), the harness kill paths (Codex's post-call group `SIGKILL`, opencode's `SIGTERM` on a non-zero exit, Goose's `SIGKILL` of the relay alone) still reach the command, a command the agent backgrounded or a Claude Code `Monitor`-tool command is never interposed on, ownership is reserved before the agent's call is released so nothing is ever detached and unowned, and any failure leaves the command relayed and degrades the conclusion to the queue. Cost ≈3–5 ms per command (Apple M4; release — what `ah` ships — and debug indistinguishable), with interposition on by default for the five verified harnesses. Verified end to end through the real recorder against stand-in harnesses replicating Claude Code's Bash tool, Codex's unified exec, Gemini CLI's child_process path and opencode's shell tool. **M11 phase 3 completes M11:** crash-recovery process leases (`<state base>/run/leases/<session_id>.json`, under the state root `ah_state_base_dir` resolves — `~/Library/Application Support/agent-harbor` on macOS: the owning `(pid, start_time)`, the `boot_id` it was recorded in, the Linux `cgroup_paths` and every taken-over root and remembered member, written atomically from session start and released only once `terminate_all()` proves the trees dead) and `reap_orphaned_leases()`, run at `ah` startup (250 ms) and at session initialization (5 s), which for a lease whose owner is **provably** gone kills and removes its cgroups, terminates each identity-pinned seed's tree (frozen and remembered before anything is asked to exit, so the stopped `setsid()` grandchild a dead parent orphaned is still reached) and sweeps processes reparented to pid 1 whose **kernel** environment carries this session's `AH_SESSION_ID` (`KERN_PROCARGS2` on macOS, `/proc/<pid>/environ` on Linux, one named variable only) — never a recycled pid, never another session's or user's process, never a process the sweep itself descends from (the agent an orphaned `ah` runs under is a tagged pid-1 child of the crashed session), never on an unreadable probe (every liveness decision fails closed, so a transient read failure cannot make a live session's owner read as dead), never a lease from a previous boot (deleted unread, because a boot-relative Linux `start_time` would otherwise match a recycled pid), and never two `ah` processes on the same lease (`flock`). The budget is a real wall-clock bound — every wait inside the sweep is clamped to what is left of it while the signal sequence still runs through to `SIGKILL` — so an `ah` invocation after a crash costs 169 ms measured against an asserted ceiling of 250 ms + 750 ms, where phase 3 as reviewed cost ~1.0–1.1 s. Plus `ah agent pty-snapshot|send-keys|kill|list-background`, which reach the recorder that owns the process over a per-session control socket under `<state base>/run/background/`, take the id the `[AH-ANTI-HALT]` block prints (the manager now adopts a taken-over tree under it) or a unique prefix of it, and are named by the block and by the `follow_up` of a taken-over command's reminders. **M12 completes this host's queue.** The two **behavioural** detectors are now fed by live sessions and publish onto the session's queue: a loop and a thinking stall are properties of the agent across commands, and M10's monitors watch one command each, so `LiveCommands` keeps one further `AntiHaltingMonitor` for the session, used for nothing but `LoopDetector` and `StallDetector` and never started on a process. Its inputs are the two honest sources and nothing is inferred — the command-trace shim reports every command the agent spawns (and, for a command whose words name a test runner, its exit code as the test's outcome; a test run again after it **passed** is a check, not a loop), and the agent's own native session file gives the tool calls, the files its successful read-tool calls returned and the human's turns (`AgentActivityReader`, the nine agents with a recorder session watcher, ACP sessions among them; for any other agent the detectors see commands only, which the spec states rather than leaving to be discovered). All four loop patterns are counted over the actions **since the agent last changed a file**, so the ordinary rhythm of working — read, edit, build, read the failure, edit, build again — is not a loop; a write is itself an action, thresholds are inclusive and `oscillation_cycles` joins the configured three. The thinking-stall baseline moves on a file written, output produced or a **new** command run, and on nothing else: deliberation changes no counter, which is what lets the timeout run out. The conclusions travel M7's contract extended rather than bent — `ah_hang_diag::BehaviourEvent` beside `LadderEvent`, `AntiHaltingEvent::behaviour_event` beside `ladder_event`, `BehaviourEventForwarder` and `AntiHaltingChannel::run_behaviour` — as two new class-1 kinds, `loop.detected` and `thinking.stall`, each published **once** while its pattern stands (the exactly-once rule enforced in the monitor, not in each consumer), retracted when it stops, correlated by detector and session, and summarised from substrate-computed fields only: the closed-vocabulary pattern and the count or elapsed time, never the repeated command, the path read or the test name. Delivery is always `monitor` (there is no command to detach between tool calls) and a `complete_stall` is detected and never published, because no activity at all cannot be told from a session idling between human turns. `[anti_halting.loop_detector]` is honoured key by key and `[anti_halting.thinking_stall]` for the five keys the live monitor observes a signal for, its other four reported with the reason. `ah_recorder::non_interactive` is wired where the recorder builds its launch, so every command the agent runs inherits the prompt-suppressing environment — gated on the **launch** (`--non-interactive`, or a CI variable), never on the stdin TTY a daemon-started recorder never has; never over an operator's own value; and appending only the strict subset of `get_command_auto_flags` whose whole effect is to stop a command asking a question (`git clean -f` and `helm --wait` are never appended). Both stuck-command suites now **run**: each of the ten M33 scenarios' own program goes through a real `ah agent record` session with the real shim and the session's live monitor (six of the eight classifications asserted on macOS, measured; `FileIO` and `ResourceWait` gated with the reason, for M13's Linux run), `agent_loop` is this milestone's loop detector and `output_flood` the output guard's progressing command, and the agent-matrix suite asserts the `[AH-ANTI-HALT]` block a stand-in Claude Code Bash tool and Codex unified exec would have shown their model. The live-recorder harness moved into `tests/anti-halting-recorded-harness` so the three suites share one definition of a recorded session. M11 phase 3's three review leftovers are closed with it: the tag sweep's double count, the version 1 lease that was refused and kept for ever (now read and acted on, and on a host with a boot id reaped by the boot-independent means only and then removed), and the `cgroup_paths` wiring, which now has a test-only containment tier reporting a directory so deleting the wiring fails here instead of in M13. Nothing is left on `m4`. M6 (next-turn TUI injection for Claude Code and, through installed turn-boundary hooks, Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; Codex steers; Amp recorded unqualified) is completed on Linux host `gpu-server-001`. **M13 completes this document.** Every platform-specific path of M9-M12 has now run for real on `gpu-server-001` (NixOS x86_64, kernel 6.18, cgroup v2, a systemd-delegated session scope), where `m4` could only compile-check them, and it found six production defects and one that made the host's own tests unfalsifiable. Three of the six — the Linux `members()` root, the missing `SIGKILL` through the guard's remembered set and L1's confident `Unknown` — and the harness defect landed separately on `agents` while this work was in flight (`652b2e05c`, `51c3fbfa7`), whose versions this change is rebased onto and keeps. The containment side: `TreeContainment::members()` left the tree's **root** out on Linux (the `walk::Guard` refuses its own anchor) where macOS's `list_pids()` includes it; the Linux termination sequence never `SIGKILL`ed through the guard's remembered set, so the `setsid()` grandchild whose parent had just died to the `SIGTERM` — reparented to pid 1 and no longer markable by a re-listing walk, which is the exact process containment exists for — was left frozen in `T` and reported as a survivor; and **cgroup v2 containment landed**, which M11 had deferred here with `cgroup_dir()` hardcoded to `None`. `ah_proc_contain::linux::cgroup::adopt` reads this process's own cgroup from `/proc/self/cgroup`, creates a child of it and moves an already-running tree in pass by pass (membership is inherited at `fork`, never retroactively), so everything the tree forks afterwards is born inside it and `cgroup.kill` ends all of them atomically; `TreeContainment::contain` (a takeover) adopts, `TreeContainment::attach` (an observer) does not; the lease records the directory and the crash sweep's `cgroup.kill` backstop now runs against a real cgroup — proven by a second taken-over tree in the crash-recovery test none of whose pids is a lease seed and none of whose processes carries the session tag, so nothing but `cgroup.kill` can reach it. The harness defect was `/bin/ps`, which a NixOS host does not have: a failure to spawn is indistinguishable from "the process is gone" in an `Option`, so every liveness assertion here was a tautology and 14 of the 18 `taken_over_tests` failed; `ps` and `sleep` are resolved from `PATH` now and a missing one panics. The diagnostic side: `can_read_stack` asked whether `/proc/<pid>/stack` *exists* rather than whether it can be **read** — the kernel creates it for every process of this user and refuses the read without `CAP_SYS_ADMIN`, and `sample_all_threads` skips a thread it may not read rather than failing, so L2 passed its own availability gate, sampled nothing and told no one; a **confident `Unknown`** ended the ladder, because Linux's L1 aggregates per-thread readings by agreement and a process in no syscall at all (a busy loop) gives `Unknown` at 100%, which superseded L0's real reading and tripped the early stop so L2's stacks and L3's `sock_diag` could never run behind it; a **progress-aware** diagnosis could conclude at L0, which takes only the first of the two samples a rate needs, so a command that was working was concluded stalled on one momentary wait reading (`sleep 600`'s `wchan` is a confident `WaitingForEvent` here, which is how `test_no_event_while_the_ladder_is_escalating` failed on this host); and the wchan map did not know `wait_for_partner`, the `fs/pipe.c` function a blocked named-pipe `open(2)` parks in. With those fixed, seven of the eight stuck-command classifications are asserted on Linux against six on `m4` — `Interactive` 0.95/0.99/1.00, `DeadlockOrContention` 0.95, `BusyLoop` 0.50, `Network` 0.90 (L3's `sock_diag`) and `FileIO` 0.95, the last being one of the two `m4` gated — and two gates remain, each measured rather than assumed: L2's kernel stacks need `CAP_SYS_ADMIN`, so a category only the stack-plus-CPU verdict can raise carries L0's confidence (`BusyLoop` 0.50, with the bundle required to record *why*), and `ResourceWait`'s gate moved from "macOS cannot tell" to a reason that holds everywhere, since a condition-variable wait is a futex wait and a futex says contention and never which resource. The notification suites' two known failures were both real and both fixed: the ladder one was the L0 progress defect above, and `test_a_response_reaches_the_queue_only_when_nothing_else_tells_the_agent` responded to the awaited notification while the publish was still walking its state machine and before the awaiter existed, which is neither the case it asserts nor a window the API promises to serve. M13's review closed five more. Three are edges of the new cgroup tier: a takeover **reserved and then not completed** left the agent's own command inside a cgroup nothing owned and nothing would remove (there is a `release` now, which moves the tree back and kills nothing); an **existing** directory was adopted rather than refused, which would have let `cgroup.kill` reach processes Agent Harbor never put there; and the cgroup tier **masked** the walk tier, so deleting the walk's own `SIGKILL` escalation passed all 19 `taken_over_tests` — `the_walk_tier_alone_terminates_a_reparented_setsid_grandchild` pins it now. Two are in the engine: the `Unknown` guard was one-directional, so a *prior* confident `Unknown` still beat every later level and the ladder concluded `Unknown` having named the category three times; and the Linux progress sampler fed a socket **queue level** into `network_bytes`, a transferred-bytes counter, so an idle process scored past the threshold at which a diagnosis extends the deadline — which is why `test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process` failed 6 of 6 runs on `origin/agents` here and 2 in 3 after the ladder fixes, and passes 10 of 10 now. M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`.
+  :last_updated: 2026-10-21
   :current_milestone: M13
   :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling, and wiring the Anti-Halting Monitor, proxy first-response `ah agent monitor` bootstrap, `[anti_halting.process_timeouts]`, and crash-resilient process reaping across macOS and Linux.
   :END:
@@ -3540,7 +3540,7 @@
 
 ** M13: Linux multi-platform verification of anti-halting runtime integration and cgroup/procfs crash-recovery reaping
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M11, M12
    :requires: linux
    :complexity: medium
@@ -3556,22 +3556,301 @@
     suites on Linux.
 
 *** Deliverables
-    - [ ] Verify and fix any Linux-specific paths in `BackgroundProcessManager`
+    - [X] Verify and fix any Linux-specific paths in `BackgroundProcessManager`
       crash-recovery reaping (`cgroup_paths` cleanup + `/proc/<pid>/environ`
       `AH_SESSION_ID` orphan sweep + `walk::Guard` pidfd-pinned termination)
-    - [ ] Verify and fix any Linux-specific paths in `AntiHaltingMonitor`'s
+
+      Run for real on `gpu-server-001` (NixOS x86_64, kernel 6.18, cgroup v2,
+      systemd-delegated session scope), where `m4` had only compile-checked
+      them. Four defects, three of them in production code. **Defects 1, 2
+      and 4 landed separately on `agents` while this work was in flight**
+      (`652b2e05c`, "kill orphaned setsid members and report the Linux
+      root"); this change is rebased onto that commit and keeps its version
+      of each, including its `/proc/<pid>/stat` test helpers, which are
+      better than the `ps`-from-`PATH` ones written here. They are described
+      below because they are what this Linux run found, and because the
+      mutations recorded under *Verification* are mutations of that code.
+
+      1. **`TreeContainment::members()` left the tree's root out on Linux.**
+         The `walk::Guard` is armed *at* the root and refuses to admit its own
+         anchor (`Refusal::Anchor`), so `survivors()` is the tree *below* the
+         root, while macOS's `ProcessTreeContainedProcess::list_pids()` includes
+         it. The same call therefore answered one process short on one platform
+         and not the other. The live root now leads the list.
+      2. **The Linux termination sequence never `SIGKILL`ed through the
+         guard's remembered set.** It escalated with `walker.kill_tree`, which
+         re-lists the process table and marks the anchor's *current*
+         descendants — and the `setsid()` grandchild whose parent has just died
+         to the `SIGTERM` has been reparented to pid 1, so the walk can no
+         longer mark it. It was left frozen in state `T` and reported as a
+         survivor: exactly the process the containment exists for.
+         `lease.rs`'s own sweep already called `guard.signal_members(SIGKILL)`
+         first for this reason; the containment handle now does too.
+      3. **cgroup v2 containment landed** (it was explicitly deferred to this
+         milestone, with `cgroup_dir()` hardcoded to `None`). New
+         `ah_proc_contain::linux::cgroup::adopt` — `own_cgroup_dir()`, which
+         reads this process's own cgroup from `/proc/self/cgroup`, and
+         `AdoptedCgroup`, which creates a child of it and moves an
+         **already running** tree into it pass by pass until a pass moves
+         nothing new. (`CgroupContainer` contains a process it *spawns*; a
+         taken-over command is adopted after the fact, and cgroup membership
+         is inherited at `fork`, never applied retroactively.) The containment
+         splits into `TreeContainment::contain` — what a takeover uses, which
+         adopts into the cgroup — and `TreeContainment::attach`, which observes
+         a tree without moving it. `cgroup_dir()` now reports the real
+         directory, so `LeaseJournal::track_cgroup` records it and the crash
+         sweep's `cgroup.kill` backstop runs against a real cgroup. The tier is
+         best effort: a host with no cgroup v2, no delegation of the session's
+         own cgroup or a read-only `/sys/fs/cgroup` keeps the walk alone, and
+         says so in a `DEBUG` line rather than pretending.
+      4. **The test harness read the process table through `/bin/ps`**, which
+         a NixOS host does not have (`/bin` holds `sh` and nothing else). The
+         failure to spawn is indistinguishable from "the process is gone" in
+         `ps_stat`'s `Option`, so every liveness assertion on this host was a
+         tautology: `terminated()` answered `true` for a running process and
+         `ps_field()` answered `None` for every pid. Both `ps` and `sleep` are
+         now resolved from `PATH` (`ah_background_proc::test_tools`), and a
+         missing one panics rather than passing quietly. This is what the
+         `manager::taken_over_tests::*` failures reported on this host during
+         the M6 review were: 14 of 18 failed, 11 of them on this and 3 on
+         defects 1 and 2.
+
+      Closed in review, all three about the new cgroup tier's edges rather
+      than its happy path:
+
+      - **A reserved takeover that was never completed left the agent's own
+        command inside an orphaned cgroup.** `prepare_take_over` migrates the
+        tree *before* anything reaches the agent, so that nothing is ever
+        half-detached; when the transport then fails, the command is still the
+        agent's and the reservation was simply dropped. With a cgroup tier
+        that now means a directory nothing owns, no lease names (nothing was
+        recorded, because the takeover was never adopted) and nothing will
+        ever remove. `AdoptedCgroup::release` / `TreeContainment::release` /
+        `PreparedTakeover::release` move the tree back to the cgroup it came
+        from and remove the directory, killing nothing, and the live monitor's
+        failure path calls it.
+      - **An existing directory was adopted rather than refused.** `mkdir`
+        answering `EEXIST` was treated as "reuse it", and from that point
+        every process inside is the tree as far as the handle is concerned —
+        so `cgroup.kill` and `rmdir`, which a takeover reaches on every exit
+        path, would have ended processes Agent Harbor never put there. An
+        occupied directory is now an `AdoptError::Occupied` and is left
+        untouched; an empty one is litter and is still reused. The takeover's
+        name additionally carries a nanosecond stamp.
+      - **The cgroup tier masked the walk tier.** Every termination test here
+        goes through `TreeContainment::contain`, whose `cgroup.kill` is an
+        atomic backstop, so on this host — which delegates a cgroup — deleting
+        the walk's own `SIGKILL` escalation (defect 2 above) passed the whole
+        suite. The claimed mutation against
+        `test_crash_recovery_reaps_orphaned_taken_over_processes` does not in
+        fact fail it, because that test reaps through `lease.rs`'s sweep,
+        which signals the remembered set itself.
+        `the_walk_tier_alone_terminates_a_reparented_setsid_grandchild` pins
+        the walk alone, and is what fails under that mutation.
+
+      What ran for real: `reap_orphaned_leases_in` against a `SIGKILL`ed
+      recorder's lease — the identity-seeded tree with its `SIGTERM`-ignoring
+      `setsid()` grandchild, the double-forked orphan of pid 1 found only
+      through `/proc/<pid>/environ`'s `AH_SESSION_ID`, a cgroup-contained tree
+      none of whose pids is a seed (only `cgroup.kill` can reach it), the
+      recycled-pid survivor and another session's tagged orphan left alone,
+      the lock file removed with the lease; `boot_id` from
+      `/proc/sys/kernel/random/boot_id` and the version 1 lease; the
+      concurrent-sweep `flock`; and the wall-clock budget.
+    - [X] Verify and fix any Linux-specific paths in `AntiHaltingMonitor`'s
       `HangDiagnosticEngine` integration (`/proc/<pid>/wchan`, `/proc/<pid>/syscall`,
       Netlink `sock_diag`, and `ah-hang-diag-fixtures` on Linux)
-    - [ ] Update `milestones/Agent-Anti-Halting.status.md` M32 to Completed once
+
+      Three defects, all in production code, two of them not Linux-specific at
+      all — they were simply unreachable until a Linux backend produced the
+      input that triggers them:
+
+      1. **`can_read_stack` asked whether the file exists, not whether it can
+         be read.** The kernel creates `/proc/<pid>/stack` for every process of
+         this user — mode `0400`, owned by them — and refuses the *read* with
+         `EPERM` unless the reader holds `CAP_SYS_ADMIN`. A `stat`-based gate
+         therefore answers "yes" on every ordinary unprivileged Linux host, L2
+         passes its own availability gate, and `sample_all_threads` (which
+         *skips* a thread it may not read rather than failing) returns an empty
+         list — so nothing downstream ever learns that L2 is unavailable. It is
+         a read now, `LinuxSession::level2` reports `L2 unavailable` when no
+         thread yielded a stack, and `test_can_sample` pins the gate to the
+         sampling call instead of asserting a constant.
+      2. **A confident `Unknown` ended the ladder.** The L1 half of this also
+         landed separately on `agents` (`51c3fbfa7`, "an Unknown thread does
+         not outvote L0 on Linux"), which this change is rebased onto and
+         whose version it keeps: an `Unknown` thread dilutes the agreement
+         ratio instead of being counted as a category, which is better than
+         the capped variant written here. The engine halves — the merge and
+         the early stop — are this change's, and they are what the mutation
+         below removes. Linux's L1 aggregates its
+         per-thread readings by how far they agree, and a single-threaded
+         process in no syscall at all — which is what a busy loop *is* — gives
+         `Unknown` at 100%. That superseded L0's real reading in
+         `merge_classifications` and tripped the engine's early stop, so L2's
+         stacks and L3's `sock_diag` could never run behind it: the ladder
+         concluded `Unknown` at L1 having been certain about nothing. Fixed at
+         both ends — L1 never returns a confident `Unknown` (`Unknown` keeps
+         L0's reading when L0 had one, and is capped otherwise), and the engine
+         never lets an `Unknown` supersede a named reading or stop the ladder.
+      3. **A progress-aware diagnosis could conclude at L0**, which takes only
+         the *first* of the two progress samples a rate needs. So a command
+         that was working was concluded stalled on the strength of one
+         momentary wait reading, with the progress check it is entitled to
+         never run. On Linux `sleep 600` reads as a confident `WaitingForEvent`
+         from its `wchan` alone, which is precisely how
+         `test_no_event_while_the_ladder_is_escalating` failed on this host.
+         A progress-aware ladder now always reaches L1, the level the engine's
+         own table calls the one "a progressing command ends at".
+
+      Measured on this host, through the real `AntiHaltingMonitor` and the real
+      engine against `ah-hang-diag-fixtures`: `hang_stdin_block` `Interactive`
+      0.99 (L0, `/proc/<pid>/syscall` + `wchan` + the descriptor's kind),
+      `hang_deadlock` `DeadlockOrContention` 0.95 (L0), `hang_busyloop_cpu`
+      `BusyLoop` 0.50 (L0; L2 degraded). Through the recorded stuck-command
+      scenarios: `Interactive` 0.95/0.99/1.00, `DeadlockOrContention` 0.95,
+      `BusyLoop` 0.50, `Network` 0.90 (L3's `sock_diag` evidence) and `FileIO`
+      0.95 — **seven** of the eight categories asserted here against six on
+      `m4`.
+
+      Two gates remain, each with its reason measured rather than assumed.
+      **L2 kernel stacks** need `CAP_SYS_ADMIN`, which an unprivileged test run
+      does not have, so a category only the stack-plus-CPU verdict can raise
+      carries L0's confidence instead (`BusyLoop` at 0.50 rather than 0.90);
+      the required test keys to `LinuxStackSampler::can_sample` — the same
+      predicate the engine keys its behaviour to — and additionally requires
+      the persisted bundle to record *why*, so a silently broken L2 is not
+      mistaken for a restricted host. **`ResourceWait`** is now gated on every
+      platform rather than on macOS: `stuck_resource` simulates an unavailable
+      resource with a condition variable that is never signalled, a
+      condition-variable wait is a futex wait, and a futex says contention and
+      never which resource — Linux reads it as `DeadlockOrContention` 0.95,
+      which is the true reading of what that program does. Requiring
+      `ResourceWait` needs a fixture that parks on something the kernel names
+      as a resource (a System V semaphore's `do_semtimedop`, which the wchan
+      map already classifies, or a file lock), which is a change to M33's
+      scenario rather than to the engine.
+
+      Closed in review:
+
+      - **The `Unknown` merge guard was one-directional**, so defect 2 was
+        only half fixed: a later `Unknown` could no longer supersede a named
+        reading, but a *prior* confident `Unknown` still beat every later
+        level on confidence. With the early stop no longer tripping on
+        `Unknown`, the ladder would climb all the way, L1, L2 and L3 would
+        each name the category, and the conclusion would still read `Unknown`
+        with all three demoted to evidence lines. A named reading now wins
+        over an `Unknown` whichever way round they arrive.
+      - **A socket queue filling up was scored as forward progress.**
+        `ProgressSample::network_bytes` is a transferred-bytes counter whose
+        rise the scorer reads as work done (weight 0.20); the Linux sampler
+        fed it `total_queue_bytes`, which is a *level*, and for a receive
+        queue the inverse of progress. A few bytes in any socket of the tree
+        scored ~0.09, past the `stuck_threshold` at which a diagnosis extends
+        the deadline instead of concluding. This is why
+        `test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process` was
+        failing **6 runs out of 6 on `origin/agents`** on this host
+        (`ExtendDeadline(100ms)` where the test requires `Kill`), and still
+        2 in 3 after the ladder fixes above — the reading was unaffected by
+        them, since nothing in it is a ladder level. Linux has no per-process
+        counter of bytes transferred, so it now reports none, which is the
+        answer macOS already gave. 10 consecutive runs pass.
+      - **`should_stop_on`'s `Unknown` clause and the progress-aware L0
+        argument had no falsifying test of their own**; both have one now.
+
+      `FileIO`, the other category `m4` gated, is asserted here: a blocked
+      named-pipe `open(2)` parks in `wait_for_partner` (`fs/pipe.c`), which the
+      Linux wchan map did not know — it anticipated only the older `fifo_open`
+      spelling, and classified even that as `WaitingForEvent`. A FIFO open with
+      no writer is file I/O on a path the command named, and is classified as
+      such.
+    - [X] Update `milestones/Agent-Anti-Halting.status.md` M32 to Completed once
       both macOS (`m4`) and Linux (`gpu-server-001`) verification suites pass
+
+      Done, with what each host verified and the two residual gates named with
+      their reasons.
 
 *** Verification
     - test_name: test_crash_recovery_reaps_orphaned_taken_over_processes
-      description: On Linux (`gpu-server-001`), `reap_orphaned_leases()` reaps both cgroup-contained processes and `setsid()` reparented orphans identified via `/proc/<pid>/environ` `AH_SESSION_ID` and `(pid, start_time)` lease seeds
-      status: pending
+      description: On Linux (`gpu-server-001`), `reap_orphaned_leases()` reaps both cgroup-contained processes and `setsid()` reparented orphans identified via `/proc/<pid>/environ` `AH_SESSION_ID` and `(pid, start_time)` lease seeds. The scene is what a `SIGKILL`ed recorder leaves: a lease whose owner is provably gone, a taken-over tree whose `setsid()` leaf ignores `SIGTERM`, a descendant that double-forked out to pid 1 carrying the session tag, and — new on Linux — a **second** taken-over tree reachable only through the cgroup the containment tier put it in, none of whose pids is a lease seed and none of whose processes carries the tag, so if `cgroup.kill` does not happen nothing else in the sweep can end it. Untouched: a live process whose pid a dead member recorded with a different start time, and another session's tagged orphan. The cgroup half is asserted only where the host actually delegates a cgroup of its own, probed the way the tier itself finds out (a directory created and removed under `/proc/self/cgroup`'s own); where it does not, the reason is logged and the other two recoveries still are. Beside it the rest of `taken_over_tests` ran for real here for the first time — all 18, where 14 had been failing
+      status: passing
+      falsifying_mutation: Disabling the cgroup backstop (`reap_cgroups`'s `std::fs::write(&kill, b"1")` replaced by an `Ok(())`): "the lease is reaped", left 0 right 1 — `incomplete: 1`, the cgroup-only tree still running and its directory still there. Separately, disabling the environment tag sweep (`reap_by_session_tag`'s `Ok(Some(value)) => value == session_id` → `false`): "the reparented process tagged with the crashed session must be reaped (pid …, stat=Some(\"S\"))". Separately, dropping the live root from `TreeContainment::members()` on Linux: "the perl tree did not reach three processes: [root's two descendants]", in this test and nine others. The fourth production defect this milestone found — the missing `guard.signal_members(libc::SIGKILL)` in the Linux `terminate()` — is **not** falsifiable here and is pinned by `the_walk_tier_alone_terminates_a_reparented_setsid_grandchild` instead: this test reaps through `lease.rs`'s own sweep, which has always signalled the remembered set itself, and every other termination test goes through `TreeContainment::contain`, whose `cgroup.kill` is an atomic backstop that hides a broken walk on a host that delegates a cgroup
       file: crates/ah-background-proc/src/manager.rs
 
     - test_name: test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process
-      description: On Linux (`gpu-server-001`), `AntiHaltingMonitor` runs `HangDiagnosticEngine` L0-L3 (`/proc/<pid>/wchan`, `syscall`, `sock_diag`) against `ah-hang-diag-fixtures` and persists a redacted `HangEvidenceBundle`
-      status: pending
+      description: On Linux (`gpu-server-001`), `AntiHaltingMonitor` runs `HangDiagnosticEngine` L0-L3 (`/proc/<pid>/wchan`, `syscall`, `sock_diag`) against `ah-hang-diag-fixtures` and persists a redacted `HangEvidenceBundle`. Each fixture's category is required on this host — `Interactive` 0.99, `DeadlockOrContention` 0.95, `BusyLoop` 0.50 — with the confidence a category reaches keyed to `LinuxStackSampler::can_sample`, the same predicate the engine keys L2's availability to, and the bundle required to record `L2 unavailable` where that predicate is false, so a broken L2 cannot hide behind a restricted host. The bundle is still the engine's and still redacted: no argv token, environment secret or output key survives into it. **Measured, not assumed:** 41 runs of this test on `gpu-server-001` during the review — 10 isolated, 25 isolated under all 24 cores saturated, 6 whole-package — of which 40 pass. The one failure concluded `Unknown` at 0% for `hang_busyloop_cpu` with L0's evidence reading only "No syscall or wchan information available": L0 read neither the process's state, its syscall, its wchan nor its stdin type, although L1 read three descriptors of the same pid a moment later and the other two fixtures in the same run were classified normally. That is a read of `/proc` failing where it should not, not a classification being wrong, and it is **not understood**; it did not reproduce in the 40 runs after it, including 25 with the machine fully loaded and 5 whole-package runs with the L0 evidence instrumented. For scale: the same test fails **6 runs of 6** on `origin/agents` on this host
+      status: passing
+      falsifying_mutation: Restoring the `stat`-based availability gate (`can_read_stack`'s `fs::read(&path).is_ok()` → `fs::metadata(&path).is_ok()`): "hang_busyloop_cpu: confidence 0.5 is below the documented 0.9" — L2 claims to be available, samples nothing and says nothing about it. Separately, restoring the confident `Unknown` (the `dominant_category == Unknown` branch of `aggregate_thread_classifications` **and** both engine guards — `merge_classifications`'s `Unknown` clause and `should_stop_on`'s category check — removed together, because either one alone masks the other): "hang_busyloop_cpu", left `Unknown` right `BusyLoop`, the ladder having stopped at L1. Each guard is pinned on its own too: `an_agreed_unknown_never_overrides_what_l0_read` (ah-hang-diag) for the L1 half, `a_confident_unknown_does_not_supersede_a_real_reading` and `a_named_reading_supersedes_an_earlier_unknown_however_confident` for the two directions of the merge, and `test_a_confident_unknown_does_not_stop_the_ladder` for the `should_stop_on` category check, which the review added because it had no mutation of its own
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: the_stuck_command_scenarios_run_live
+      description: M12's recorded stuck-command suite, run on Linux (`cargo test -p acp-client-runs-scenario --test stuck_command_scenarios`): all 14 pass, and **seven** of the eight classifications are asserted here against six on `m4` — `Interactive` 0.95/0.99/1.00, `DeadlockOrContention` 0.95, `BusyLoop` 0.50, `Network` 0.90 and `FileIO` 0.95, the last of which was one of the two `m4` gated. `ResourceWait` is the one that is not, and its gate moved from "macOS cannot tell" to a reason that holds everywhere (`RESOURCE_WAIT_GATE`): a condition-variable wait is a futex wait and a futex says contention, measured `DeadlockOrContention` 0.95 here
+      status: passing
+      falsifying_mutation: Reverting the wchan map's named-pipe-open branch (`is_fifo_open_wait` removed, so `wait_for_partner` falls through to the generic pipe branch): "stuck_fifo: the live ladder classifies it as the scenario says", left `"Unknown"` right `"FileIO"`. The unit half is `a_fifo_open_with_no_partner_is_file_io`
+      file: tests/anti-halting-recorded-harness/src/stuck_commands.rs
+
+    - test_name: test_no_event_while_the_ladder_is_escalating
+      description: The first of the two `ah-notification-routing` failures this milestone was asked to triage, and a real defect rather than a flake: the monitored `sleep 600` was **concluded stalled at L0**, so the queue got a `stall.concluded` where the test requires an escalation and a deadline extension. A progress-aware diagnosis had no progress check before L1 — L0 takes the first of the two samples a rate needs — and on Linux `sleep`'s `wchan` is a confident `WaitingForEvent`, so the ladder stopped there having never asked whether the command was working. (On `m4` L0 is not confident enough about the same process, which is why the defect was invisible there.) A progress-aware ladder now always reaches L1
+      status: passing
+      falsifying_mutation: Letting L0's confidence stop a progress-aware ladder again (`should_stop_on(…, !request.progress_aware)` after L0 → `should_stop(…)`): "extension 1: [Published(NotificationEvent { … kind: EventKind(\"stall.concluded\") … \"command pid N in session ses_agent is stalled: waiting for event (poll/epoll/select), concluded at L0 (quick) after 0s\" … })]"
+      file: crates/ah-notification-routing/tests/agent_session_anti_halting.rs
+
+    - test_name: test_a_response_reaches_the_queue_only_when_nothing_else_tells_the_agent
+      description: The second, and a genuine race in the **test**: it responded to the awaited notification as soon as `find_live_by_correlation` could see the row, which is while the publish is still walking the state machine (`Routing`, `Delivering`) and before `publish_and_await` has registered the awaiter. That window is the one `publish_and_await` documents as "the response handler will return 409 (no awaiter) until publish finishes", and in practice it answered 404 about one run in four on this host. It is also not the case under test: the assertion is about what happens when an awaiter *consumed* the response, so the test waits for `AwaitingResponse` — the state that means there is one — rather than for the row to appear. 10 consecutive runs pass where 2 of 3 failed before
+      status: passing
+      falsifying_mutation: Restoring the "first sighting wins" loop (`Some(found) if found.state == NotificationState::AwaitingResponse` → `Some(found)`): `assertion left == right failed, left: 404, right: 200`, in 2 of 3 runs and 4 of 4 after a rebuild
+      file: crates/ah-notification-routing/tests/agent_session_inbound.rs
+
+    - test_name: the_walk_tier_alone_terminates_a_reparented_setsid_grandchild
+      description: The identity-pinned walk **on its own** terminates the whole tree, including the `setsid()` grandchild its parent's death reparents to pid 1. Added by this milestone's review: every other termination test here goes through `TreeContainment::contain`, and on a host that delegates a cgroup — the host this milestone was verified on — that tier's `cgroup.kill` is an atomic backstop that masks a broken walk, so the walk tier (the only one a host with no cgroup v2, no delegation or a read-only `/sys/fs/cgroup` gets) had no falsifying test at all. `attach` is the walk-only tier by construction, which the test asserts by requiring `cgroup_dir()` to be `None` rather than assuming it
+      status: passing
+      falsifying_mutation: Dropping `guard.signal_members(libc::SIGKILL)` from the Linux `terminate()` — the second production defect this milestone found, the escalation `walker.kill_tree` cannot replace because a re-listing walk can no longer attribute a grandchild that reparented to pid 1: "the walk alone left survivors [N]". With the same mutation in place the other 19 `taken_over_tests` all pass
+      file: crates/ah-background-proc/src/manager.rs
+
+    - test_name: a_released_reservation_gives_the_command_back_and_leaves_no_cgroup
+      description: A takeover that is **reserved and then not completed** — what the live monitor does when the transport fails to detach the command — gives the agent's command back alive and leaves nothing on the host. Added by this milestone's review: `prepare_take_over` now migrates the whole tree into a cgroup of Agent Harbor's making before anything reaches the agent, and the failure path simply dropped the reservation, so the agent's own command was left inside a directory nothing owns, no lease names (the takeover was never adopted, so nothing was recorded) and nothing will ever remove. `PreparedTakeover::release` moves the tree back to the cgroup it came from and removes the directory, killing nothing; the test asserts the cgroup really held the tree first, so the release is undoing something
+      status: passing
+      falsifying_mutation: Dropping the reservation instead of releasing it (`TakenOver::release`'s `self.containment.release()` removed, which is what the code did before the review): "a released reservation removes its cgroup (…/ah-takeover-N-M-…)" — the directory is still there with the agent's command inside it
+      file: crates/ah-background-proc/src/manager.rs
+
+    - test_name: a_cgroup_that_already_holds_somebody_elses_processes_is_never_adopted
+      description: Added by this milestone's review. `AdoptedCgroup::adopt_under` treated an `EEXIST` from `mkdir` as "reuse it", and from that point every process in the directory is the tree as far as the handle is concerned — `pids()` reports them as members, and `kill()` and `remove()`, which a takeover reaches on every exit path, end them. The adoption now refuses an occupied directory and leaves it exactly as it found it (the test asserts both, against a real squatter process in a real cgroup), while an **empty** leftover directory is litter and is still reused. The takeover's own name additionally carries a nanosecond stamp, so there is normally nothing to collide with
+      status: passing
+      falsifying_mutation: Restoring the unconditional reuse (the occupancy check's `read_procs(&path)` replaced by an empty vector): "a cgroup holding a stranger is not ours to adopt: (AdoptedCgroup { path: \"…/ah-adopt-occupied-N\", kill_available: true }, [])" — the adoption succeeded and now owns a stranger's process
+      file: crates/ah-proc-contain/src/linux/cgroup/adopt.rs
+
+    - test_name: a_released_cgroup_gives_its_processes_back_instead_of_killing_them
+      description: The tier half of the release path, against the real kernel: `AdoptedCgroup::release` writes every pid still inside back to the parent cgroup, removes the directory and kills nothing, which the test checks by reading the released process's own `/proc/<pid>/cgroup` back and comparing it with the parent
+      status: passing
+      falsifying_mutation: Making `release` a no-op that reports success: "…/ah-adopt-release-N is gone"
+      file: crates/ah-proc-contain/src/linux/cgroup/adopt.rs
+
+    - test_name: a_filling_socket_queue_is_not_reported_as_progress
+      description: Added by this milestone's review, and the cause of the **only** failure the required `test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process` had left on this host. `ProgressSample::network_bytes` is a transferred-bytes counter whose rise between two samples the scorer reads as work done (weight 0.20, the third heaviest signal there is); the Linux sampler fed it `NetworkBytesSample::total_queue_bytes`, which is a **level** — and for a receive queue the inverse of progress, since those are bytes the process has not read. A few bytes landing in any socket of the tree scored ~0.09, past the `stuck_threshold` (`progress_threshold * 0.5` = 0.05) at which a diagnosis extends the deadline instead of concluding, with an evidence line reading "forward progress … 0 ms CPU, 0 system calls, 0 bytes of file I/O, 0 bytes of output" because none of the four metrics `describe()` prints was what scored. Linux has no per-process counter of bytes transferred, which is the same answer macOS gives (`progress::macos` documents `network_bytes` as "not available; always 0"), so it reports none either. The test holds a connection with unread bytes in it and asserts through the network sampler itself that the queue is provably not empty, so it cannot pass by there being nothing to see
+      status: passing
+      falsifying_mutation: Restoring `builder.network_bytes(network_sample.total_queue_bytes)`: "4341 bytes queued in our sockets must not be reported as network progress". The integration consequence is the measurement below
+      file: crates/ah-hang-diag/src/progress/linux/mod.rs
+
+    - test_name: test_a_confident_unknown_does_not_stop_the_ladder
+      description: Added by this milestone's review, which found `should_stop_on`'s `Unknown` clause had no falsifying test of its own. The level that produces the `Unknown` here is L0, so neither of the other two guards can stand in for it — `merge_classifications`'s clause only fires for an `Unknown` arriving over a named reading, and L1's `aggregate_thread_classifications` is a Linux backend detail the scripted `MockBackend` does not go through. The request is deliberately not progress-aware, because a progress-aware one would not stop at L0 for the entirely different reason below, which would mask this
+      status: passing
+      falsifying_mutation: Removing the category check from the early stop (`report.classification.category != BlockedCategory::Unknown`): "a 99% `Unknown` at L0 must not end the ladder: [(4100, L0)]"
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_a_progress_aware_ladder_always_reaches_l1
+      description: Added by this milestone's review: the progress-aware L0 fix was pinned only by an integration test in another crate (`test_no_event_while_the_ladder_is_escalating`), so the engine's own suite could not tell whether its ladder still took the second progress sample. The companion `test_engine_stops_early_at_sufficient_confidence` pins that a request that is **not** progress-aware still stops as soon as it is sure, so the two together say the change is a carve-out and not a removal of the early stop
+      status: passing
+      falsifying_mutation: Letting L0's confidence stop a progress-aware ladder again (`should_stop_on(…, !request.progress_aware)` → `true`): left `[(4100, L0)]`, right `[(4100, L0), (4100, L1)]`
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: a_named_reading_supersedes_an_earlier_unknown_however_confident
+      description: Added by this milestone's review, which found the `Unknown` merge guard was **one-directional** and the defect therefore only half fixed. A later `Unknown` could no longer supersede a named reading, but a *prior* confident `Unknown` still beat every later level on confidence — so with the early stop no longer tripping on `Unknown`, L1, L2 and L3 would each run, each name the category, and the conclusion would still read `Unknown` with all three demoted to evidence lines. A named reading now wins over an `Unknown` whatever the two confidences are, and the superseded reading's evidence is kept
+      status: passing
+      falsifying_mutation: Removing the new `prior.category == BlockedCategory::Unknown` branch of `merge_classifications`: left `Unknown`, right `Network`. It was found by `test_a_confident_unknown_does_not_stop_the_ladder`, which failed on its conclusion assertion before this was fixed
+      file: crates/ah-hang-diag/src/engine/mod.rs
+
+    - test_name: a_running_tree_is_adopted_killed_and_removed
+      description: The cgroup v2 tier itself, against the real kernel: a running two-process tree is moved into a cgroup created under this session's own, a process the tree forks **after** the adoption is born inside it (the property a PPID walk cannot give), `cgroup.kill` ends all of them and the directory is removed. A pid may be refused only because it is gone — anything else refused would be a process left outside its container — which is asserted rather than assumed. Where the host delegates no cgroup of its own there is nothing to adopt and the skip is recorded with its reason (`ci_skip_tracker`) rather than passing silently; on `gpu-server-001` it runs
+      status: passing
+      falsifying_mutation: Adopting only the root (the re-listing admit loop in `AdoptedCgroup::adopt_under` reduced to the root's own `admit`): "the child that existed before the adoption is inside: 1979729 [1979727]" — the cgroup holds the root and nothing else.
+      file: crates/ah-proc-contain/src/linux/cgroup/adopt.rs
