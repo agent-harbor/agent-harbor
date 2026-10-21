@@ -3158,6 +3158,84 @@ mod tests {
         assert!(agents.contains(&SessionFileAgent::AntiGravity));
     }
 
+    /// A pre-0.32 Codex rollout (no `session_meta`; FSA2m class M1) is read,
+    /// not refused with `no-events`: the untyped header names the session,
+    /// and its bare items become messages and paired tool executions.
+    #[tokio::test]
+    async fn legacy_codex_rollout_without_session_meta_is_read() -> Result<()> {
+        let log = SessionFileTestLog::new("codex-legacy-pre-session-meta")?;
+        let temp = TempDir::new().context("create legacy Codex fixture")?;
+        let session_id = "0b0e2f8e-1111-4111-8111-00000000c0de";
+        let path = temp
+            .path()
+            .join(".codex/sessions/2025/07/01")
+            .join(format!("rollout-2025-07-01T10-00-00-{session_id}.jsonl"));
+        std::fs::create_dir_all(path.parent().context("fixture parent")?)?;
+        let records = [
+            serde_json::json!({"id": session_id, "timestamp": "2025-07-01T10:00:00.000Z",
+                "instructions": null, "git": {"branch": "main"}}),
+            serde_json::json!({"record_type": "state"}),
+            serde_json::json!({"type": "message", "id": null, "role": "user",
+                "content": [{"type": "input_text", "text": "Show a.txt."}]}),
+            serde_json::json!({"type": "reasoning", "id": "rs_1", "content": null,
+                "summary": [{"type": "summary_text", "text": "Reading it."}],
+                "encrypted_content": "ZW5j"}),
+            serde_json::json!({"type": "function_call", "id": "fc_1", "name": "shell",
+                "arguments": "{\"command\":[\"cat\",\"a.txt\"]}", "call_id": "call_1"}),
+            serde_json::json!({"type": "function_call_output", "call_id": "call_1",
+                "output": "hello"}),
+            serde_json::json!({"type": "message", "id": "msg_1", "role": "assistant",
+                "content": [{"type": "output_text", "text": "It says hello."}]}),
+        ];
+        let content: String = records.iter().map(|record| format!("{record}\n")).collect();
+        std::fs::write(&path, content)?;
+
+        let session = read_native_session(
+            &path,
+            NativeReadOptions {
+                source_agent: Some(SessionFileAgent::Codex),
+                ..NativeReadOptions::default()
+            },
+        )
+        .await;
+        match &session {
+            Ok(session) => log.append(format!("{:#?}", session.events))?,
+            Err(error) => log.append(format!("refused: {error:#}"))?,
+        }
+        let session = session.with_context(|| format!("legacy rollout refused; {}", log.hint()))?;
+
+        assert_eq!(session.skipped_lines, 0, "{}", log.hint());
+        assert_eq!(
+            session.identity.metadata_session_id.as_deref(),
+            Some(session_id),
+            "the header names the session; {}",
+            log.hint()
+        );
+        assert!(session.orphan_tool_results.is_empty(), "{}", log.hint());
+        let kinds: Vec<_> = session.timeline.events.iter().map(|event| &event.kind).collect();
+        assert!(
+            matches!(
+                kinds.as_slice(),
+                [
+                    ObservedEventKind::SessionInfo { .. },
+                    ObservedEventKind::UserMessage { .. },
+                    ObservedEventKind::AgentMessage {
+                        is_thinking: true,
+                        ..
+                    },
+                    ObservedEventKind::ToolExecution { tool_name, result, .. },
+                    ObservedEventKind::AgentMessage {
+                        is_thinking: false,
+                        ..
+                    },
+                ] if tool_name == "shell" && result.content == "hello"
+            ),
+            "timeline {kinds:?}; {}",
+            log.hint()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn copilot_events_jsonl_is_discoverable_readable_and_explicitly_read_only() -> Result<()>
     {
