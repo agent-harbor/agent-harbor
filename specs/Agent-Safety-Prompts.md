@@ -142,6 +142,30 @@ as well, because the removal then happens on the far side of the link. Judging
 those by the link itself is a fail-open: `find -L link-to-root -delete` walks
 `/` while the operand sits inside the workspace.
 
+"After resolution" applies to **both sides** of the write test, not only to
+the target. A writable root is a place in the tree, never a spelling of one:
+`/tmp` is a symlink to `/private/tmp` on macOS, so a root left spelled `/tmp`
+and a target that resolved to `/private/tmp/build` never meet, and the session
+would be refused the ordinary work of cleaning its own temporary directory — a
+halt caused by the veto itself. Roots are therefore resolved where they are
+admitted and the candidate is resolved where it is tested, by the same rule
+(`realpath` of the parent, final component left alone), which keeps both
+symlink directions right: a link _inside_ a writable root that points out of
+it may still be removed, because `rm link` unlinks the link, while a path that
+reaches _into_ a writable root through a link outside it may be removed,
+because that is where the removal lands. The comparison is component-wise, so
+a root `/tmp/foo` does not admit `/tmp/foobar`.
+
+The unresolvable cases fail closed, because an unknown path must never read as
+a writable one: a candidate that is not absolute is not writable at all (the
+only working directory the server could resolve it against is its own, which
+is not the session's), and a root that is not absolute is ignored rather than
+honoured (every path starts with the empty one). A path that merely does not
+exist is not unresolvable: both sides resolve to the longest existing ancestor
+plus the rest taken lexically, so a directory the session has not created yet
+is still writable, a removal target that no longer exists is still judged, and
+a `..` chain that leaves a root lands outside it and is refused.
+
 A target is **critical** when it is the filesystem root, a top-level
 directory, a mount point, the user's home directory, any ancestor of the
 session's workspace, or the workspace root itself. The policy denies
