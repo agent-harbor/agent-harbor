@@ -193,6 +193,10 @@ let
   # AH_SANDBOX_TOOLS_DIR default that would override the bundle's own
   # sandbox-tools) built together with the binaries electron-builder.yml puts
   # beside it. One cargo invocation, as `just build-cli-darwin-arm64` does.
+  # It inherits the LC_RPATH to the Nix ONNX Runtime that `ah-binary-unwrapped`
+  # links with (onnxruntimeDarwinRpathEnv in nix/packages.nix); `cliPortable`
+  # resolves `@rpath/libonnxruntime.<ver>.dylib` through it and then replaces
+  # that store rpath with the bundle's own `@loader_path/lib`.
   cliBinaries = ah-binary-unwrapped.overrideAttrs (old: {
     pname = "agent-harbor-macos-app-cli";
     cargoBuildFlags = old.cargoBuildFlags ++ [
@@ -323,6 +327,7 @@ let
         inherit
           electronAppDist
           electronZip
+          cliBinaries
           cliPortable
           sourceRevision
           ;
@@ -336,6 +341,11 @@ let
   );
 in
 {
-  inherit electronAppDist cliPortable electronZip;
+  inherit
+    electronAppDist
+    cliBinaries
+    cliPortable
+    electronZip
+    ;
   agent-harbor-macos-app = mkMacosApp { };
 }

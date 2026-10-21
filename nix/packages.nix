@@ -91,6 +91,38 @@
         inherit (pkgs.buildPackages) perl;
       };
 
+      # LC_RPATH to the Nix ONNX Runtime for every darwin binary that links it.
+      #
+      # With ORT_PREFER_DYNAMIC_LINK=1 the `ort` crate links against
+      # `@rpath/libonnxruntime.<ver>.dylib` (that is the dylib's install name)
+      # but emits no rpath, so on macOS `@rpath` resolves to nothing and the
+      # binary aborts at load with `Library not loaded: @rpath/...`. Linux is
+      # unaffected: the ELF NEEDED entry is a bare soname and nixpkgs' fixup
+      # (patchelf --shrink-rpath) keeps the onnxruntime lib dir in RUNPATH.
+      #
+      # The flag goes to the linker through rustc, in
+      # `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` rather than `RUSTFLAGS`. Cargo uses
+      # the first of `RUSTFLAGS`, `[target.<triple>].rustflags`,
+      # `[build].rustflags` (https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags),
+      # and nixpkgs' cargoSetupHook already writes a
+      # `[target.<host triple>].rustflags` (`-Cforce-frame-pointers=yes`) into
+      # the build's .cargo/config.toml. `RUSTFLAGS` would silently drop it;
+      # the environment variable is appended to that config list instead.
+      # buildRustPackage passes `--target`, so the flag reaches only target
+      # artifacts (the final binaries), not build scripts or proc macros.
+      # nix/devshell.nix bakes the same rpath into dev builds.
+      #
+      # An attribute set merged into a `buildRustPackage` derivation's `env`;
+      # empty off darwin so the Linux derivations are unchanged. Consumers:
+      # `ah-binary`, `ah-binary-unwrapped` (and through it the macOS app's CLI
+      # payload, nix/macos-app.nix). The other onnxruntime-linking packages are
+      # Linux-only. The `macos-app-darwin-eval` check asserts the wiring.
+      onnxruntimeLibDir = "${pkgs.onnxruntime}/lib";
+      onnxruntimeDarwinRpathEnv = lib.optionalAttrs isDarwin {
+        "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" =
+          "-C link-arg=-Wl,-rpath,${onnxruntimeLibDir}";
+      };
+
       workspaceStaticRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs.pkgsStatic) rustPlatform;
@@ -543,7 +575,8 @@
         env = {
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
           ORT_PREFER_DYNAMIC_LINK = "1";
-        };
+        }
+        // onnxruntimeDarwinRpathEnv;
         cargoBuildFlags = [
           # `--bin` alone resolves only within the workspace's default members
           # (`default-members = ["crates/ah-cli"]`), so each binary names its
@@ -629,7 +662,8 @@
           AH_SANDBOX_TOOLS_DIR_DEFAULT = "${sandbox-tools}";
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
           ORT_PREFER_DYNAMIC_LINK = "1";
-        };
+        }
+        // onnxruntimeDarwinRpathEnv;
         # Wrap for sandbox-tool discovery, and bundle the portable static-musl
         # remote-session daemon into a discoverable libexec location so
         # `ah ssh <user@host>` can provision a daemon that actually execs on a
@@ -2450,9 +2484,49 @@
               python3 -I -m unittest discover -s scripts -p test_assemble_macos_app.py
               touch "$out"
             '';
-        macos-app-darwin-eval = pkgs.writeText "agent-harbor-macos-app-darwin-drv-path" (
-          builtins.unsafeDiscardStringContext inputs.self.packages.aarch64-darwin.agent-harbor-macos-app.drvPath
-        );
+        #
+        # The eval check also asserts, without building anything, that the
+        # darwin `ah` and the app's CLI payload link with an LC_RPATH to the
+        # ONNX Runtime the `ort` crate links against (ORT_LIB_LOCATION). Without
+        # it `@rpath/libonnxruntime.<ver>.dylib` is unresolvable: the standalone
+        # `ah` aborts at load and the bundle's dylib-closure step fails.
+        macos-app-darwin-eval =
+          let
+            darwinPackages = inputs.self.packages.aarch64-darwin;
+            darwinApp = darwinPackages.agent-harbor-macos-app;
+            onnxruntimeRpathMissing =
+              builtins.filter
+                (
+                  drv:
+                  let
+                    attrs = drv.drvAttrs;
+                    # builtins.match (under lib.hasInfix) rejects strings that
+                    # carry store-path context; only the text is compared here.
+                    text = builtins.unsafeDiscardStringContext;
+                  in
+                  # A `RUSTFLAGS` would make cargo ignore the target flags.
+                  attrs ? RUSTFLAGS
+                  || !(lib.hasInfix "link-arg=-Wl,-rpath,${
+                    text (attrs.ORT_LIB_LOCATION or "<no ORT_LIB_LOCATION>")
+                  }" (text (attrs."CARGO_TARGET_${drv.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" or "")))
+                )
+                [
+                  darwinPackages.ah
+                  darwinApp.cliBinaries
+                ];
+          in
+          assert lib.assertMsg (onnxruntimeRpathMissing == [ ])
+            "aarch64-darwin ${
+              lib.concatMapStringsSep ", " (drv: drv.name) onnxruntimeRpathMissing
+            } link ONNX Runtime without an LC_RPATH to ORT_LIB_LOCATION, or set a RUSTFLAGS that cargo would use instead (see onnxruntimeDarwinRpathEnv in nix/packages.nix)";
+          pkgs.writeText "agent-harbor-macos-app-darwin-drv-path" (
+            builtins.unsafeDiscardStringContext (
+              lib.concatMapStringsSep "\n" (drv: drv.drvPath) [
+                darwinApp
+                darwinPackages.ah
+              ]
+            )
+          );
       };
 
       packages = {

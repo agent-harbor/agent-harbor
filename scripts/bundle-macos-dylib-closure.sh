@@ -18,8 +18,11 @@
 #      from <cli-dir>, `@loader_path/<n>` between the bundled dylibs, and the
 #      system `/usr/lib/libiconv.2.dylib` for Nix's libiconv (the convention of
 #      scripts/lib/macos-binary-utils.sh `rewrite_nix_refs_to_system`);
-#   3. gives every dylib a loader-relative install name and deletes /nix/store
-#      LC_RPATH entries;
+#   3. gives every dylib a loader-relative install name, deletes /nix/store
+#      LC_RPATH entries and, where the file loaded anything through `@rpath`,
+#      adds the bundle's own rpath (`@loader_path/lib` from <cli-dir>,
+#      `@loader_path` inside lib/), so `@rpath` keeps resolving inside the
+#      bundle without the store;
 #   4. verifies that no /nix/store reference or unresolvable @rpath dependency
 #      remains (`verify_no_nix_refs`, `verify_rpath_resolvable`).
 #
@@ -38,6 +41,15 @@
 #
 # Usage:
 #   ./scripts/bundle-macos-dylib-closure.sh <cli-dir>
+#
+# An `@rpath/<name>` dependency is found through the file's own LC_RPATH entries
+# (`@loader_path` and `@executable_path` expanded to its directory), which is
+# where dyld looks for it. The flake links ONNX Runtime that way
+# (`@rpath/libonnxruntime.<ver>.dylib`) and gives the darwin `ah` an LC_RPATH to
+# the Nix onnxruntime lib dir for it (onnxruntimeDarwinRpathEnv in
+# nix/packages.nix). A binary with no LC_RPATH leading to the library would not
+# load outside the bundle either, so that is a hard error, not a search of
+# other directories.
 
 set -euo pipefail
 
@@ -133,6 +145,7 @@ while [[ $index -lt ${#queue[@]} ]]; do
   index=$((index + 1))
   prefix="$(loader_prefix_for "$file")"
   own_id="$(dylib_id "$file")"
+  uses_rpath=""
 
   while IFS= read -r dep; do
     [[ -n "$dep" && "$dep" != "$own_id" ]] || continue
@@ -146,6 +159,7 @@ while [[ $index -lt ${#queue[@]} ]]; do
       ;;
     esac
 
+    [[ "$dep" == @rpath/* ]] && uses_rpath=1
     name="$(basename "$dep")"
     real="$(resolve_dep "$file" "$dep")"
     if [[ -z "$real" ]]; then
@@ -153,6 +167,12 @@ while [[ $index -lt ${#queue[@]} ]]; do
         real="$LIB_DIR/$name"
       else
         echo "ERROR: $file depends on $dep, which cannot be resolved" >&2
+        if [[ "$dep" == @rpath/* ]]; then
+          rpaths="$(list_macho_rpaths "$file" | paste -sd ' ' -)"
+          echo "  LC_RPATH entries searched: ${rpaths:-<none>}" >&2
+          echo "  Link the binary with an LC_RPATH to the directory that holds $name" >&2
+          echo "  (for ONNX Runtime: onnxruntimeDarwinRpathEnv in nix/packages.nix)." >&2
+        fi
         exit 1
       fi
     fi
@@ -182,6 +202,18 @@ while [[ $index -lt ${#queue[@]} ]]; do
     [[ -n "$rp" ]] || continue
     "$INSTALL_NAME_TOOL" -delete_rpath "$rp" "$file"
   done < <(list_nix_store_rpaths "$file")
+  # References are rewritten to `$prefix/<name>` above, so this rpath is not
+  # needed to load them; it keeps `@rpath` lookups the code makes at run time
+  # (dlopen) inside the bundle. Added after the store rpaths are deleted,
+  # which frees the load-command space a new entry needs.
+  # (The rpath list is captured first: `grep -q` exiting early in a pipeline
+  # can fail the producer under pipefail and add a duplicate entry.)
+  if [[ -n "$uses_rpath" ]]; then
+    current_rpaths="$(list_macho_rpaths "$file")"
+    if ! grep -qxF -- "$prefix" <<<"$current_rpaths"; then
+      "$INSTALL_NAME_TOOL" -add_rpath "$prefix" "$file"
+    fi
+  fi
 done
 
 status=0

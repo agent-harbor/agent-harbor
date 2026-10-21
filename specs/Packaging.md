@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words accesspointd espeak followerd GGML ggml HKLM Intune Kokoro lessac libclang onnxruntime phonemize postupgrade preremove preun preupgrade -->
+<!-- cspell:words accesspointd espeak followerd GGML ggml HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade soname -->
 
 ## Overview
 
@@ -838,6 +838,39 @@ The alternatives were rejected for these reasons:
   exists, which is a revision behind the flake that references it. It remains
   the right tool for _notarized_ distribution (below), not for pinning.
 
+**ONNX Runtime and `@rpath`.** `ah` links ONNX Runtime dynamically through the
+`ort` crate (`ORT_PREFER_DYNAMIC_LINK=1`, `ORT_LIB_LOCATION` set to the Nix
+`onnxruntime` lib dir). On macOS the dependency is recorded as
+`@rpath/libonnxruntime.<ver>.dylib`, the library's install name, and the crate
+emits no `LC_RPATH`. A darwin `ah` linked that way loads only when the dynamic
+loader is pointed at the library through `DYLD_*` variables, which SIP strips
+from processes started through protected binaries. It also stopped the app
+build: the dylib-closure step resolves `@rpath` the way dyld does, through the
+binary's own `LC_RPATH` entries, and found none.
+
+The fix is made where the binary is linked. On darwin, `ah-binary` and
+`ah-binary-unwrapped` (and therefore the app's CLI payload) are built with
+`CARGO_TARGET_<TRIPLE>_RUSTFLAGS` set to
+`-C link-arg=-Wl,-rpath,<onnxruntime>/lib` (`onnxruntimeDarwinRpathEnv` in
+[`nix/packages.nix`](../nix/packages.nix)). Cargo appends that variable to the
+`[target.<triple>].rustflags` nixpkgs' cargo setup hook writes, where
+`RUSTFLAGS` would replace them. The darwin `ah` package therefore loads with
+no environment variable, as the dev shell's binaries already did
+([`nix/devshell.nix`](../nix/devshell.nix) bakes the same rpath into them).
+The attribute is empty on Linux, where the ELF dependency is a plain soname
+found through `RUNPATH`, so the Linux derivations are unchanged. The other
+packages that link ONNX Runtime are Linux-only.
+
+In the bundle, `bundle-macos-dylib-closure.sh` resolves each `@rpath/<name>`
+through the binary's `LC_RPATH` entries (`@loader_path` and `@executable_path`
+expanded), copies the library into `cli/lib/`, and rewrites the reference to
+`@loader_path/lib/<name>`. It deletes every `/nix/store` rpath and gives each
+file that loaded through `@rpath` the bundle's own rpath (`@loader_path/lib`
+from `cli/`, `@loader_path` inside `cli/lib/`). An `@rpath` dependency that no
+`LC_RPATH` entry resolves is a hard error that lists the entries searched. The
+script does not look for the library elsewhere, because such a binary would
+not load outside the bundle either.
+
 `electron-builder.yml` stays the source of truth for the bundle identity. Nix
 cannot parse YAML, so `nix/macos-app.nix` restates each value it uses and
 evaluation fails when the YAML no longer contains that value verbatim.
@@ -951,8 +984,13 @@ cover two things. The assembly and dylib-closure scripts are unit-tested
 against a synthetic Electron.app and stub Mach-O tools
 ([`scripts/test_assemble_macos_app.py`](../scripts/test_assemble_macos_app.py)).
 The `aarch64-darwin` derivation is also checked to evaluate, which catches a
-missing Electron hash or drift from `electron-builder.yml`. A Mac
-build must still confirm the remaining parts:
+missing Electron hash or drift from `electron-builder.yml`. The same check
+asserts, at evaluation time and without import-from-derivation, that the
+darwin `ah` and the app's CLI derivation pass an rpath to their
+`ORT_LIB_LOCATION` to the linker. The script tests cover both an
+`@rpath/libonnxruntime.<ver>.dylib` dependency resolved through `LC_RPATH` and
+one that no `LC_RPATH` resolves. A Mac build must still confirm the remaining
+parts:
 
 - `nix build .#agent-harbor-macos-app` succeeds, which includes building the
   `ah`, `llm-api-proxy` and `ah-fs-snapshots-daemon` binaries and the dylib
@@ -960,6 +998,9 @@ build must still confirm the remaining parts:
 - `codesign --verify --deep --strict` accepts the bundle;
 - `otool -L` on every Mach-O file under `Contents/Resources/cli/` shows no
   `/nix/store` path;
+- `otool -l result/bin/.ah-wrapped` on the darwin `ah` package lists an
+  `LC_RPATH` to the Nix `onnxruntime` lib dir, and that `ah` runs with no
+  `DYLD_*` variable set;
 - the copied app launches from `/Applications` and starts `ah webui` from
   `Contents/Resources/cli/ah`.
 
