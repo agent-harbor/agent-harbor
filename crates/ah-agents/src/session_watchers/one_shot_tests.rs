@@ -627,3 +627,143 @@ async fn complete_read_of_an_unscannable_sqlite_store_fails_as_stopped() {
         );
     }
 }
+
+// --- Ending a live watch: `stop_and_drain` (FSA2 round A2) -----------------
+
+/// Sources that put a live watcher in each of its steady states: waiting for
+/// the source to appear, tailing one it has read, and retrying a source it
+/// cannot parse. The returned directory owns them.
+fn live_watcher_sources() -> (TempDir, [std::path::PathBuf; 3]) {
+    let dir = TempDir::new().expect("temp dir");
+    let missing = dir.path().join("missing.jsonl");
+    let present = dir.path().join("present.jsonl");
+    let garbage = dir.path().join("garbage.db");
+    write_jsonl(&present, &[claude_user("u1", None, "hello")]);
+    std::fs::write(&garbage, "neither JSONL nor SQLite\n").expect("write");
+    (dir, [missing, present, garbage])
+}
+
+/// Every watcher a live consumer runs (the recorder's `make_watcher`, the
+/// in-VM replay's `native_session_watcher`), on `path`.
+fn every_live_watcher(path: &Path) -> Vec<Box<dyn SessionFileWatcher>> {
+    let path = path.to_path_buf();
+    vec![
+        Box::new(ClaudeCodeSessionWatcher::new(path.clone())),
+        Box::new(CodexSessionWatcher::new(path.clone())),
+        Box::new(CopilotSessionWatcher::new(path.clone())),
+        Box::new(super::GeminiSessionWatcher::new(path.clone())),
+        Box::new(super::QwenSessionWatcher::new(path.clone())),
+        Box::new(super::GrokSessionWatcher::new(path.clone())),
+        Box::new(super::AntiGravitySessionWatcher::new(path.clone())),
+        Box::new(super::GooseSessionWatcher::new(path.clone())),
+        Box::new(super::GooseSessionWatcher::new_pinned(
+            path.clone(),
+            "20261001_1".to_string(),
+        )),
+        Box::new(super::OpenCodeSessionWatcher::new_pinned(
+            path,
+            "ses_synthetic".to_string(),
+        )),
+    ]
+}
+
+/// How long a watcher is left running before a test ends the watch, so that
+/// it has reached its steady state for the source.
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// Every watcher a live consumer runs closes its channel when stopped, so a
+/// consumer that drains the channel until it closes after `stop` always
+/// returns, in every steady state.
+#[tokio::test]
+async fn stop_and_drain_returns_for_every_watcher_in_every_state() {
+    let (_dir, sources) = live_watcher_sources();
+    for path in &sources {
+        for mut watcher in every_live_watcher(path) {
+            let agent = watcher.agent_type();
+            let Ok(mut rx) = watcher.start(false).await else {
+                // A watcher that refuses to start has no channel to drain.
+                continue;
+            };
+            tokio::time::sleep(SETTLE).await;
+            tokio::time::timeout(HANG_GUARD, super::stop_and_drain(watcher.as_mut(), &mut rx))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{agent:?} on {}: the channel did not close after stop",
+                        path.display()
+                    )
+                })
+                .unwrap_or_else(|error| panic!("{agent:?} on {}: {error}", path.display()));
+        }
+    }
+}
+
+/// Dropping a running watcher without stopping it ends its watch task, in
+/// every steady state: the task's end is observed as its channel closing.
+///
+/// Before this, the task outlived the handle and kept polling its source
+/// until it next failed to send an event, which for a source that no longer
+/// grows is never. Callers drop watchers this way: the PTY adapter aborts its
+/// forwarding task (`pty_running_agent`), and the in-VM `--follow` child ends
+/// a file's forwarding task when its output fails.
+#[tokio::test]
+async fn dropping_a_running_watcher_ends_its_task_in_every_state() {
+    let (_dir, sources) = live_watcher_sources();
+    for path in &sources {
+        for mut watcher in every_live_watcher(path) {
+            let agent = watcher.agent_type();
+            let Ok(mut rx) = watcher.start(false).await else {
+                continue;
+            };
+            tokio::time::sleep(SETTLE).await;
+            drop(watcher);
+            tokio::time::timeout(HANG_GUARD, async { while rx.recv().await.is_some() {} })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{agent:?} on {}: the watch task outlived its dropped watcher",
+                        path.display()
+                    )
+                });
+        }
+    }
+}
+
+/// A live Claude Code watch ended right after a record whose parent is in
+/// another file delivers that record: the live gate holds it for
+/// `CAUSAL_HOLD_LIMIT`, and `stop_and_drain` releases it at once, after its
+/// predecessor in the file.
+#[tokio::test]
+async fn stop_and_drain_delivers_what_the_live_causal_gate_holds() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("live.jsonl");
+    write_jsonl(
+        &path,
+        &[
+            claude_user("u1", None, "first"),
+            claude_user("u2", Some("parent-in-another-file"), "held"),
+        ],
+    );
+    let mut watcher = ClaudeCodeSessionWatcher::new(path.clone());
+    let mut rx = watcher.start(false).await.expect("start");
+    let read_to_end = tokio::time::timeout(HANG_GUARD, async {
+        while !watcher.has_read_to_end() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    read_to_end.await.expect("the live watcher reads the file");
+    // The gate now holds "held" (`is_caught_up` is false) until its wall-clock
+    // limit; the consumer stops the watcher here rather than wait for it.
+
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    events.extend(
+        tokio::time::timeout(HANG_GUARD, super::stop_and_drain(&mut watcher, &mut rx))
+            .await
+            .expect("stop_and_drain returns")
+            .expect("stop"),
+    );
+    assert_eq!(conversation(&events), ["user:first", "user:held"]);
+}

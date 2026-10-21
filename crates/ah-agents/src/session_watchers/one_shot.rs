@@ -21,10 +21,10 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
+use super::{
+    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult, stop_and_drain,
+};
 use ah_core::observed_events::AgentType;
-use tokio::sync::mpsc;
-
-use super::{SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult};
 
 /// How often the read checks whether the watcher has reached the end of the
 /// input, while no event arrives. It bounds only how soon the read notices,
@@ -81,8 +81,7 @@ pub async fn read_complete_session_file(
     // Watchers send an event before they advance their progress marker, so
     // every event of the source is in the channel by now, or still held by
     // the watcher, which `stop` releases into it before the channel closes.
-    watcher.stop().await?;
-    drain_until_closed(&mut rx, &mut events).await;
+    events.extend(stop_and_drain(watcher, &mut rx).await?);
 
     if reached_end {
         Ok(events)
@@ -105,16 +104,6 @@ fn ensure_readable(path: &Path) -> std::io::Result<()> {
     let mut byte = [0_u8; 1];
     let _ = file.read(&mut byte)?;
     Ok(())
-}
-
-/// Collect events until every sender of `rx` is gone.
-async fn drain_until_closed(
-    rx: &mut mpsc::Receiver<SessionFileEvent>,
-    events: &mut Vec<SessionFileEvent>,
-) {
-    while let Some(event) = rx.recv().await {
-        events.push(event);
-    }
 }
 
 /// Whether `events`, read from a file as `agent`'s session, are all records

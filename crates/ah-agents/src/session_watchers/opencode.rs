@@ -401,12 +401,17 @@ struct WatchProgress {
     /// the source has been consumed, and claiming otherwise would let a caller
     /// stop the watcher before it had read anything.
     caught_up: Arc<AtomicBool>,
-    /// Whether a completed scan pass has found nothing new to emit, records
-    /// it deferred aside. Backs [`SessionFileWatcher::has_read_to_end`]: in a
-    /// complete store a deferred record (a part OpenCode never finished
-    /// writing) will never complete, so a one-shot read stops here instead of
-    /// waiting for `caught_up`. Once set it stays set; the store is not
-    /// expected to grow under a one-shot read.
+    /// Whether the most recently completed scan pass found nothing new to
+    /// emit, records it deferred aside. Backs
+    /// [`SessionFileWatcher::has_read_to_end`]: a deferred record (a part
+    /// OpenCode never finished writing) never completes once the session has
+    /// ended, so a consumer ending the watch stops here instead of waiting for
+    /// `caught_up`.
+    ///
+    /// It describes the LATEST pass, like `caught_up`, and is not sticky: live
+    /// consumers (the recorder, the in-VM replay) end a watch on it while the
+    /// store may still have grown since an earlier empty pass, and a pass that
+    /// emitted rows has not shown that nothing follows them.
     reached_end: Arc<AtomicBool>,
 }
 
@@ -438,9 +443,7 @@ impl WatchProgress {
     /// assistant message it is waiting for is still mid-stream.
     fn scan_completed(&self, emitted: usize, deferred: usize) {
         self.caught_up.store(emitted == 0 && deferred == 0, Ordering::Relaxed);
-        if emitted == 0 {
-            self.reached_end.store(true, Ordering::Relaxed);
-        }
+        self.reached_end.store(emitted == 0, Ordering::Relaxed);
     }
 
     fn has_reached_end(&self) -> bool {
@@ -1887,6 +1890,14 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
+/// Dropping a running watcher ends its watch task; see
+/// [`super::signal_watch_task_stop`].
+impl Drop for OpenCodeSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
+    }
+}
+
 #[async_trait]
 impl SessionFileWatcher for OpenCodeSessionWatcher {
     fn agent_type(&self) -> AgentType {
@@ -2033,8 +2044,9 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         self.complete_read = true;
     }
 
-    /// A completed scan found nothing new, even if it deferred a part that is
-    /// still streaming: in a complete store that part will never finish.
+    /// The latest completed scan found nothing new, even if it deferred a part
+    /// that is still streaming: once the session has ended (a complete store,
+    /// or a live one whose agent has exited) that part will never finish.
     fn has_read_to_end(&self) -> bool {
         self.progress.has_reached_end()
     }
@@ -2047,6 +2059,32 @@ mod tests {
     use tempfile::TempDir;
     use tokio::fs;
     use tokio::time::{Duration, timeout};
+
+    /// `has_read_to_end` reports the latest completed pass, not any earlier
+    /// one. A live consumer ends the watch on it once the session is over
+    /// (FSA2 round A2): if an empty pass early in the session left it set for
+    /// good, a watcher starved after the agent's last write would be stopped
+    /// before any pass had read those rows, and they would be lost.
+    #[test]
+    fn reached_end_describes_the_latest_scan_pass() {
+        let progress = WatchProgress::default();
+        assert!(!progress.has_reached_end(), "no pass has completed yet");
+
+        progress.scan_completed(0, 0);
+        assert!(progress.has_reached_end(), "an empty pass reached the end");
+
+        progress.scan_completed(3, 0);
+        assert!(
+            !progress.has_reached_end(),
+            "a pass that emitted rows has not shown that nothing follows them"
+        );
+
+        progress.scan_completed(0, 1);
+        assert!(
+            progress.has_reached_end() && !progress.is_caught_up(),
+            "a pass that only deferred a streaming part reached the end, but is not caught up"
+        );
+    }
 
     // ========================================================================
     // Test Helpers for 1.1.x Format

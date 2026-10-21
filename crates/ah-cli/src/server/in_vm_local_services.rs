@@ -2987,7 +2987,14 @@ async fn run_native_session_event_uploader(worker: NativeSessionUploadWorker) {
                         Err(_) => {}
                     }
                 }
-                drop(watcher);
+                // Stopping ends the watcher's polling task (dropping it would
+                // too, see `signal_watch_task_stop`). What the watcher still
+                // holds is not uploaded from here, because this pass may not
+                // have read the file to its end yet; the final replay below
+                // reads each file to its end, stops its watcher and uploads
+                // everything this pass missed, held records included, in file
+                // order.
+                let _ = watcher.stop().await;
             }));
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -4141,15 +4148,13 @@ async fn collect_unseen_native_session_events_from_watcher(
             }
         }
 
-        if watcher.is_caught_up() {
-            // Watchers publish events before advancing their progress marker.
-            // Once caught up, a final non-blocking drain therefore captures
-            // every event queued by the completed scan.
-            while let Ok(event) = rx.try_recv() {
-                if mark_native_session_event_seen(path, seen_events.as_ref(), &event).await {
-                    events.push(event);
-                }
-            }
+        // The end of the input, not `is_caught_up`: records Claude Code's
+        // causal gate still holds wait for a wall-clock limit that may outlast
+        // the deadline below. Stopping the watcher releases them, and the
+        // drain after the loop collects them (`stop_and_drain`). A record the
+        // agent never completed (a last line without its newline, an
+        // unfinished OpenCode part) will not complete at the end of a session.
+        if watcher.has_read_to_end() {
             break Ok(());
         }
 
@@ -4178,12 +4183,21 @@ async fn collect_unseen_native_session_events_from_watcher(
             Err(_) => {}
         }
     };
-    let stop_result = watcher
-        .stop()
+    if let Err(error) = drain_result {
+        let _ = watcher.stop().await;
+        return Err(error);
+    }
+    // Watchers publish events before advancing their progress marker, so the
+    // scan's events are queued by now, and stopping releases everything the
+    // watcher holds into the channel before it closes.
+    let released = ah_agents::session_watchers::stop_and_drain(watcher, &mut rx)
         .await
-        .map_err(|err| format!("stop native session replay watcher: {err}"));
-    drain_result?;
-    stop_result?;
+        .map_err(|err| format!("stop native session replay watcher: {err}"))?;
+    for event in released {
+        if mark_native_session_event_seen(path, seen_events.as_ref(), &event).await {
+            events.push(event);
+        }
+    }
     Ok(events)
 }
 
@@ -8927,6 +8941,91 @@ mod tests {
                 log_path.display()
             ),
         }
+    }
+
+    /// FSA2 round A2: the final replay delivers a record that Claude Code's
+    /// causal gate still holds when the replay stops the watcher.
+    ///
+    /// The transcript's last record names a `parentUuid` the file does not
+    /// hold (the root of a resumed, forked or compacted chain, or a sub-agent
+    /// transcript's first record), so the live gate holds it for
+    /// `CAUSAL_HOLD_LIMIT` of wall-clock time and only `stop` releases it
+    /// sooner. Tokio's clock is paused: the replay's drain deadline (tokio
+    /// time) passes as soon as the runtime is idle, while the gate's hold (the
+    /// system clock) does not expire during the test. That is the slow host,
+    /// made deterministic. A replay that waits for the hold to expire fails
+    /// every time; one that stops the watcher at the end of its input and
+    /// drains the channel until it closes keeps the record.
+    #[tokio::test(start_paused = true)]
+    async fn native_session_final_replay_delivers_records_released_at_stop() {
+        use ah_agents::session_watchers::SessionEntryType;
+
+        let log_path = create_test_log("native_session_final_replay_delivers_released_records");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let session_path = workspace.path().join("session.jsonl");
+        let record = |uuid: &str, parent: Option<&str>, content: &str| {
+            serde_json::json!({
+                "parentUuid": parent,
+                "isSidechain": false,
+                "userType": "external",
+                "cwd": "/home/agent/agent-harbor",
+                "sessionId": "00000000-0000-4000-8000-000000000001",
+                "version": "test",
+                "type": "user",
+                "message": { "role": "user", "content": content },
+                "uuid": uuid,
+                "timestamp": "2026-10-21T00:00:00.000Z",
+            })
+            .to_string()
+                + "\n"
+        };
+        std::fs::write(
+            &session_path,
+            format!(
+                "{}{}",
+                record("00000000-0000-4000-8000-0000000000a1", None, "REPLAY_ROOT"),
+                // The parent is in another file: the gate holds this record.
+                record(
+                    "00000000-0000-4000-8000-0000000000a2",
+                    Some("00000000-0000-4000-8000-0000000000ff"),
+                    "REPLAY_UNDER_MISSING_PARENT"
+                ),
+            ),
+        )
+        .expect("write held-record Claude transcript");
+
+        let events = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            collect_unseen_native_session_file_events(
+                AgentSoftware::Claude,
+                &session_path,
+                None,
+                Arc::new(AsyncMutex::new(HashSet::new())),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("final replay hung; log={}", log_path.display()))
+        .unwrap_or_else(|err| {
+            panic!(
+                "final replay failed on a record held at stop; log={}: {err}",
+                log_path.display()
+            )
+        });
+        std::fs::write(&log_path, format!("events={events:?}\n")).expect("write replay log");
+
+        let contents = events
+            .iter()
+            .filter_map(|event| match &event.entry_type {
+                SessionEntryType::UserMessage { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            contents,
+            ["REPLAY_ROOT", "REPLAY_UNDER_MISSING_PARENT"],
+            "final replay lost or reordered the record released at stop; log={}",
+            log_path.display()
+        );
     }
 
     #[cfg(unix)]

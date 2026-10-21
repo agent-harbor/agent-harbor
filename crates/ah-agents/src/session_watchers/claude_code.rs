@@ -675,6 +675,14 @@ impl ClaudeCodeSessionWatcher {
     }
 }
 
+/// Dropping a running watcher ends its watch task; see
+/// [`super::signal_watch_task_stop`].
+impl Drop for ClaudeCodeSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
+    }
+}
+
 #[async_trait]
 impl SessionFileWatcher for ClaudeCodeSessionWatcher {
     fn agent_type(&self) -> AgentType {
@@ -747,9 +755,10 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
     }
 
     /// Bytes consumed is not enough for this watcher: a record whose parent
-    /// has not arrived is read but not yet forwarded. Reporting "caught up"
-    /// while the causal gate still holds something would let the recorder's
-    /// drain loop stop the watcher with events still inside it.
+    /// has not arrived is read but not yet forwarded, so the watcher is not
+    /// caught up while the causal gate holds something. A consumer ending the
+    /// watch waits on [`SessionFileWatcher::has_read_to_end`] instead and
+    /// drains what `stop` releases ([`super::stop_and_drain`]).
     fn is_caught_up(&self) -> bool {
         if self.held_records.load(Ordering::Relaxed) > 0 {
             return false;

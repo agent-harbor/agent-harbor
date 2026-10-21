@@ -781,6 +781,150 @@ This host had none of classes 2–5 to begin with. The rerun shows no
 regression; the 2.1.280 rows are identical. The classes' effect is measured
 by the remote reruns at the end of FSA2.
 
+**** Round A2 (2026-10-21): live consumers drain at stop, classes 3–4
+
+*Defect.* Round A fixed one-shot reads. The live consumers lost records
+the same way:
+
+- the recorder's per-file forwarder (=recorder_ingest::forward_events=),
+  which feeds =ah agent record= (=ah-tui= =record.rs=);
+- the in-VM recording's final replay
+  (=collect_unseen_native_session_events_from_watcher= in
+  =in_vm_local_services.rs=), in process and through the dropped-privilege
+  snapshot child.
+
+After the session ended, each waited for =is_caught_up= under a 10 s
+deadline. That signal stays false while Claude Code's causal gate holds a
+record: one whose =parentUuid= is in another file (a sub-agent transcript's
+first record, the root of a resumed, forked or compacted chain). Such a
+record is released either by the gate's 5 s wall clock or by =stop=. The
+forwarder stopped reading when it stopped the watcher, so whatever =stop=
+released went into a channel nobody read. The final replay failed
+outright on its deadline, losing the file's whole replay. Delivery
+depended on the gate's clock running out before the consumer's deadline.
+That usually happened, but a starved watcher on a loaded host loses the
+race. The in-VM live pass also dropped its watchers without stopping them,
+which left their tasks polling. It never needed their held records, since
+the final replay rereads every file.
+
+*Fix.* Ending a watch is the same for every consumer
+(=session_watchers::stop_and_drain=, factored out of round A's one-shot
+read, which now uses it):
+
+1. Wait until the watcher has read its source to the end
+   (=has_read_to_end=, not =is_caught_up=), or until the consumer's
+   deadline passes.
+2. Stop the watcher.
+3. Read the channel until it closes.
+
+The recorder forwards what the drain returns after the ownership check,
+and the final replay uploads it. Live tailing keeps the gate's
+time-bounded holds and its own deadlines; it gains no clock-free gate.
+Every watcher closes its channel when stopped, so the drain ends. The
+in-VM live pass stops its watchers instead of dropping them.
+
+*Tests.* All fixtures are synthetic. Each consumer's test writes a Claude
+Code transcript whose last record names a parent the file does not hold,
+just before the session ends. Each runs on a paused tokio clock: the
+consumer's deadline (tokio time) passes as soon as the runtime idles, and
+the gate's hold (the system clock) does not expire. That is the slow host,
+made deterministic, so the old code loses the record on every run:
+
+- =recorder_ingest::tests::stop_delivers_records_the_causal_gate_still_holds=
+  (=ah-agents=): before the fix the recording held the root and not the
+  released record (=root=Some(0), held=None=);
+- =in_vm_local_services::tests::native_session_final_replay_delivers_records_released_at_stop=
+  (=ah-cli=): before the fix the replay failed with "native session replay
+  watcher did not catch up within 10s".
+
+In =one_shot_tests.rs=:
+
+- =stop_and_drain_returns_for_every_watcher_in_every_state= shows that no
+  consumer can hang in the drain. Every watcher a live consumer runs is
+  covered (Claude Code, Codex, Copilot, Gemini, Qwen, Grok, AntiGravity,
+  Goose JSONL and SQLite, OpenCode SQLite). It stops each one while it
+  waits for a missing source, after it has read one, and while it retries a
+  source it cannot parse.
+- =stop_and_drain_delivers_what_the_live_causal_gate_holds= covers the
+  helper on a live Claude Code watcher.
+
+The =ah-tui= =record.rs= consumers already read the recorder's stream until
+it closes. They needed no change.
+
+Runs on this host:
+- =just test-rust-package-focused ah-agents= (mock-agent built first):
+  1569 of 1577 pass. The 8 failures are the known baseline ones (6
+  =live_anti_halting=, 2 sandbox network).
+- The =ah-cli= lib tests for =session_=, =native_session_= and
+  =in_vm_local_services=: 502 of 503 pass. The 1 failure is the known
+  =an_account_that_can_read_the_daemons_secrets_is_refused=.
+- =--test session_migration_cli= and =--test session_file_audit=: 51 of 51
+  pass.
+- =--test fm1_recorder_fusion_e2e=, =--test sc8_in_vm_recording= and
+  =--test direct_session_activity=: 7 of 9 pass. The two
+  =*claude_stop_hook_projects_awaiting_input_into_session_show= tests fail
+  before any watcher runs: the launcher finds no Claude credentials on this
+  host. (Fixed in review, below.)
+- =ah-tui= =record::=: 130 of 130 pass.
+- clippy (=ah-agents=, =ah-cli=, all targets, =-D warnings=) and prek are
+  clean.
+
+Specs amended: AHR-Event-Fusion.md ("Ending a watch: stop, then drain until
+the channel closes", which replaces "a drain must not stop it"), and
+Native-Session-Migration.md R2 with its source list.
+
+*Review (2026-10-21).* Each consumer test failed on the pre-A2 consumers
+for the stated reason; the paused clock is honest, because tokio 1.52
+does not auto-advance while blocking-pool file reads are in flight, and
+the gate reads =std::time::Instant=. A =stop_and_drain= that only
+=try_recv=s after =stop= fails both the helper test and the recorder
+test. The review added:
+
+- *Dropped watchers end their task.* A watcher dropped without =stop=
+  left its task polling the source until a send failed, which for a
+  source that no longer grows is never. That happened whenever the PTY
+  adapter (=pty_running_agent=) aborted its forwarder, on stop, drop or a
+  re-attach, and when an in-VM =--follow= file task ended. Every watcher
+  now has a =Drop= (=session_watchers::signal_watch_task_stop=) that sets
+  =running= and signals shutdown. It is fixed in the watchers, so no
+  caller can leak a task. Tests, each failing without the fix:
+  =one_shot_tests::dropping_a_running_watcher_ends_its_task_in_every_state=
+  (all ten live watchers, all three steady states, observed as the
+  channel closing), and
+  =pty_running_agent::tests::stopping_the_adapter_ends_the_attached_watchers_task=
+  (observed through the runtime's live-task count).
+- *OpenCode's =has_read_to_end= describes the latest pass.* Round A made
+  it sticky, for complete stores. Live consumers now end a watch on it.
+  A flag set by an empty pass early in the session would let a watcher
+  that was starved after the agent's last write be stopped before any
+  pass read those rows. The old =is_caught_up= wait did not lose them.
+  =opencode::tests::reached_end_describes_the_latest_scan_pass= fails on
+  the sticky flag.
+- *Docs corrected.* No watcher forwards an incomplete record (a last line
+  without its newline, an unfinished OpenCode part) at =stop=. The
+  comments and both spec amendments now say so, instead of claiming that
+  stop releases it. AHR-Event-Fusion.md also states that the final replay
+  fails a file at its deadline, where the recorder drains, and that a
+  dropped watcher ends its task but delivers nothing.
+- *=direct_session_activity= stop-hook cells.* They fail identically on a
+  clean =origin/agents= (=10c5687de=): =ah claude --non-interactive=
+  refuses with "No Claude authentication found", because the fixture
+  supplies no credential. It is the cause =b0b0bbf11= fixed for
+  =session_forks_itself=, and gets the same fix: a fake
+  =ANTHROPIC_API_KEY=, ambient Claude credential variables removed, and
+  the launcher log printed when the agent exits early.
+
+Review runs (after merging =origin/agents=, =10c5687de=):
+- =ah-agents=: 1572 of 1580 pass. The 8 failures are the known baseline
+  ones.
+- =ah-cli= lib =session_= / =native_session= / =in_vm=: 503 of 504 pass.
+  The 1 failure is the known =secrets_is_refused=.
+- =session_migration_cli=, =session_file_audit=, =fm1_recorder_fusion_e2e=,
+  =sc8_in_vm_recording= and =direct_session_activity=: 60 of 60 pass.
+- =ah-tui= =record::=: 130 of 130 pass.
+- The new tests: 10 repeated runs, all passing.
+- clippy (=ah-agents=, =ah-cli=, all targets, =-D warnings=) is clean.
+
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
 :status: in_progress

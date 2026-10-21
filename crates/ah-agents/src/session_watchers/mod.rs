@@ -492,7 +492,9 @@ pub trait SessionFileWatcher: Send + Sync {
     /// Stop watching the session file.
     ///
     /// This method should be called to clean up resources when monitoring
-    /// is no longer needed.
+    /// is no longer needed. Dropping a running watcher also ends its task
+    /// ([`signal_watch_task_stop`]), but only `stop` followed by a drain of
+    /// the channel ([`stop_and_drain`]) delivers what the watcher still holds.
     async fn stop(&mut self) -> SessionWatcherResult<()>;
 
     /// Check if the watcher is currently running.
@@ -510,11 +512,11 @@ pub trait SessionFileWatcher: Send + Sync {
     /// Whether the watcher has consumed everything the watched source
     /// currently holds.
     ///
-    /// This is the signal a caller waits on when the agent process has exited
-    /// and it needs to know that the tail of the session file has been
-    /// forwarded before it stops the watcher. Waiting on it is event-driven:
-    /// poll it at a short interval under a generous deadline, and the wait
-    /// ends as soon as the watcher actually catches up.
+    /// It includes the records the watcher holds back: a watcher whose causal
+    /// gate holds a record is not caught up. A consumer that is about to stop
+    /// the watcher waits on [`Self::has_read_to_end`] instead, and then drains
+    /// the channel until it closes ([`stop_and_drain`]); waiting here would
+    /// wait for the hold's wall clock.
     ///
     /// The default implementation is correct for every watcher whose
     /// [`Self::current_offset`] is a **byte** offset into a single append-only
@@ -550,20 +552,85 @@ pub trait SessionFileWatcher: Send + Sync {
     /// row) the source held has gone through the parser, although records the
     /// watcher deliberately holds back may not have been forwarded yet.
     ///
-    /// This, not [`Self::is_caught_up`], is what a one-shot read of a
-    /// complete file waits for before it stops the watcher. `is_caught_up`
-    /// also waits for held records to be released, which in a complete file
-    /// means waiting for input that will never arrive: a Claude Code record
-    /// whose parent lives in another file, an OpenCode message that was never
-    /// finished, a last line without a newline. Stopping at the end of input
-    /// instead, and reading the channel until the watcher closes it, is what
-    /// gets those records out ([`read_complete_session_file`]).
+    /// This, not [`Self::is_caught_up`], is what a consumer waits for before
+    /// it stops the watcher: a one-shot read of a complete file, and a live
+    /// consumer whose session has ended (the recorder, the in-VM replay).
+    /// `is_caught_up` also waits for held records to be released, which at
+    /// the end of a session means waiting for input that will never arrive,
+    /// or for a wall-clock limit: a Claude Code record whose parent lives in
+    /// another file, an OpenCode message that was never finished, a last line
+    /// without a newline. Stopping at the end of input instead, and reading
+    /// the channel until the watcher closes it ([`stop_and_drain`]), gets the
+    /// held records out and stops waiting for the incomplete ones.
     ///
     /// The default is [`Self::is_caught_up`], which is the same thing for a
     /// watcher that holds nothing back. A watcher that holds records back
     /// must override this.
     fn has_read_to_end(&self) -> bool {
         self.is_caught_up()
+    }
+}
+
+/// Stop `watcher` and collect, in order, every event it still yields on `rx`
+/// (the receiver its [`SessionFileWatcher::start`] returned) until the watcher
+/// closes the channel.
+///
+/// This is how every consumer ends a watch, one-shot or live. Stopping is what
+/// releases the records a watcher holds back: Claude Code's causal gate
+/// ([`ParentChainGate`]) drains whatever still waits for a parent (a sub-agent
+/// transcript's first record, the root of a resumed, forked or compacted
+/// session). Those records reach the channel only after `stop`, so a consumer
+/// that stops reading at `stop` loses them. The channel closes once the
+/// watcher's task has sent them and exited; every watcher's `stop` ends that
+/// task, so the drain ends. A record the source never completed (a last line
+/// without its newline, an OpenCode part still streaming) is not forwarded:
+/// the consumer stops waiting for it rather than receiving it.
+///
+/// A live consumer stops a watcher once it has read its source to the end
+/// ([`SessionFileWatcher::has_read_to_end`]) or its own deadline has passed.
+/// It does not wait for time-bounded holds such as
+/// [`CAUSAL_HOLD_LIMIT`] to expire: this drain is what delivers what they
+/// hold, in order and without a race against their clock.
+///
+/// # Errors
+///
+/// The watcher's stop error. The channel is not drained then: a watcher that
+/// failed to stop may never close it.
+pub async fn stop_and_drain(
+    watcher: &mut dyn SessionFileWatcher,
+    rx: &mut mpsc::Receiver<SessionFileEvent>,
+) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+    watcher.stop().await?;
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        events.push(event);
+    }
+    Ok(events)
+}
+
+/// End a running watcher's background task when its handle is dropped.
+///
+/// Every watcher's `Drop` calls this with its `running` flag and the shutdown
+/// sender that `start` stored. A watch task otherwise outlives a dropped
+/// handle: it polls its source until it next fails to send an event, which
+/// for a source that stops growing is never. Callers that drop watchers
+/// without stopping them (an aborted forwarding task, a consumer that stops
+/// reading) would leak one polling task per watcher.
+///
+/// Only the handle `start` was called on holds the sender, so the internal
+/// handles a watch loop builds for itself, and a handle already stopped, do
+/// nothing here. Setting `running` is what every watch loop checks on each
+/// pass; the shutdown signal is sent too where the channel has room, for the
+/// loops that look only at it. `Drop` cannot await, so unlike
+/// [`SessionFileWatcher::stop`] this does not wait for the signal to be
+/// accepted.
+pub(crate) fn signal_watch_task_stop(
+    running: &std::sync::atomic::AtomicBool,
+    shutdown_tx: &mut Option<mpsc::Sender<()>>,
+) {
+    if let Some(tx) = shutdown_tx.take() {
+        running.store(false, std::sync::atomic::Ordering::Relaxed);
+        let _ = tx.try_send(());
     }
 }
 
@@ -586,10 +653,12 @@ pub(crate) fn byte_offset_reached_end(path: &Path, offset: u64) -> bool {
 /// gives up and releases it in file order.
 ///
 /// Five seconds matches the recorder's fusion correlation timeout
-/// (`ah-tui` `record.rs`, `EventFusionConfig::correlation_timeout`) and stays
-/// under [`recorder_ingest`]'s 10 s watcher drain budget, so a held record is
-/// always released while both the fusion buffer and the drain loop can still
-/// act on it.
+/// (`ah-tui` `record.rs`, `EventFusionConfig::correlation_timeout`), so a
+/// record released mid-session can still be correlated. The limit only
+/// matters while the session runs: when a consumer ends the watch it stops
+/// the watcher, which releases whatever is still held at once, and drains the
+/// channel until it closes ([`stop_and_drain`]). No consumer relies on this
+/// clock expiring before its own deadline.
 pub const CAUSAL_HOLD_LIMIT: Duration = Duration::from_secs(5);
 
 /// Restores the CAUSAL order of a `parentUuid`-threaded session file.

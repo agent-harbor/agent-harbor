@@ -170,7 +170,13 @@ A source that cannot be opened and read (missing, a directory, or not
 readable by the user) fails the read at once: a live watcher waits for such
 a source to become readable, and a complete one never will.
 Live tailing of a file an agent is still writing keeps its time-bounded
-holds.
+holds. Ending a live watch follows the same stop contract as a one-shot
+read, without the clock-free gate. The consumer is the recorder or the in-VM
+recording's final replay. It stops the watcher once the watcher has read its
+source to the end (the recorder also once its own deadline passes), and reads
+the channel until it closes. So the records the causal gate still holds at
+stop reach the recording, in file order
+([AHR-Event-Fusion.md](AHR-Event-Fusion.md), "Ending a watch").
 
 ### R3 — Session identity comes from the source (T4)
 
@@ -388,7 +394,11 @@ All in this repository:
 - One-shot reads of a complete file (R2):
   [session_watchers/one_shot.rs](../crates/ah-agents/src/session_watchers/one_shot.rs)
   (`read_complete_session_file`, `holds_recognized_records`), with the
-  watchers' `prepare_complete_read` / `has_read_to_end`. Its tests are in
+  watchers' `prepare_complete_read` / `has_read_to_end`, and
+  `stop_and_drain` in
+  [session_watchers/mod.rs](../crates/ah-agents/src/session_watchers/mod.rs),
+  which one-shot reads and live consumers share to end a watch. Its tests
+  are in
   [one_shot_tests.rs](../crates/ah-agents/src/session_watchers/one_shot_tests.rs).
 - CLI: [session_file_cmd.rs](../crates/ah-cli/src/session_file_cmd.rs)
   (`ah session-file`: resolution, sniffing, conversion) and
