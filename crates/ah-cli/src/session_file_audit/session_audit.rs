@@ -39,7 +39,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
-use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent, SessionWatcherError};
+use ah_agents::session_watchers::{
+    CodexNoEventReason, SessionEntryType, SessionFileEvent, SessionWatcherError,
+};
 use ah_core::ObservedEventKind;
 use ah_recorder::AhrEvent;
 use serde::{Deserialize, Serialize};
@@ -446,16 +448,25 @@ pub(crate) fn account_records(
     match structure {
         Some(structure) => {
             let mut by_line: HashMap<u64, RecordKind> = HashMap::new();
+            // Lines that produced a user prompt, to check that each Codex
+            // `event_msg/user_message` follows the response item that
+            // converted its prompt.
+            let mut prompt_lines = std::collections::HashSet::new();
             for (index, event) in session.events.iter().enumerate() {
                 let Some(raw) = event.raw_json.as_deref() else {
                     continue;
                 };
                 let kind = event_kind(event, orphans.contains(&index));
+                let hash = structure::line_hash(raw);
+                if matches!(event.entry_type, SessionEntryType::UserMessage { .. }) {
+                    prompt_lines.insert(hash);
+                }
                 by_line
-                    .entry(structure::line_hash(raw))
+                    .entry(hash)
                     .and_modify(|known| *known = better(*known, kind))
                     .or_insert(kind);
             }
+            let mut prompt_since_prompt_event = false;
             let rejected: std::collections::HashSet<u64> =
                 session.rejected_offsets.iter().copied().collect();
             let broken = broken_threads(structure);
@@ -473,21 +484,40 @@ pub(crate) fn account_records(
                             None => RecordKind::NoEvent,
                         };
                         let info = &structure.signatures[signature];
+                        if prompt_lines.contains(&line.hash) {
+                            prompt_since_prompt_event = true;
+                        }
                         // The structural context FSA2 needs to reproduce a
                         // lost record: its `parentUuid` chain leads to a
                         // record the file does not hold, and/or it lies in
-                        // the tail after the last record that was read.
-                        let chain = kind == RecordKind::NoEvent && broken[index];
-                        let tail = kind == RecordKind::NoEvent
-                            && last_read.is_some_and(|last| index > last);
-                        if chain || tail {
+                        // the tail after the last record that was read. And
+                        // the converter's reason when it skips the record by
+                        // design: for a prompt's UI copy, also whether the
+                        // prompt it copies converted before it.
+                        let mut context = String::new();
+                        if kind == RecordKind::NoEvent {
+                            if broken[index] {
+                                context.push_str(" parentUuid-chain=broken");
+                            }
+                            if last_read.is_some_and(|last| index > last) {
+                                context.push_str(" position=after-last-read");
+                            }
+                            if let Some(reason) = line.no_event_reason {
+                                context.push_str(" reason=");
+                                context.push_str(reason);
+                                if reason == CodexNoEventReason::UserMessageEvent.as_str() {
+                                    context.push_str(if prompt_since_prompt_event {
+                                        " paired=yes"
+                                    } else {
+                                        " paired=no"
+                                    });
+                                    prompt_since_prompt_event = false;
+                                }
+                            }
+                        }
+                        if !context.is_empty() {
                             let mut info = info.clone();
-                            if chain {
-                                info.signature.push_str(" parentUuid-chain=broken");
-                            }
-                            if tail {
-                                info.signature.push_str(" position=after-last-read");
-                            }
+                            info.signature.push_str(&context);
                             tally.add(kind, Some(&info));
                             continue;
                         }
@@ -911,6 +941,62 @@ mod tests {
             "type=assistant position=after-last-read"
         );
         assert_eq!(classes[0].records, 2);
+    }
+
+    /// FSA2 classes 1, 6 and 7: a Codex record the converter skips by design
+    /// is reported with the converter's reason, and a prompt's UI copy
+    /// (`event_msg/user_message`) says whether the response item before it
+    /// converted the prompt. `paired=no` would be a lost prompt.
+    #[test]
+    fn codex_records_skipped_by_design_carry_the_converters_reason() {
+        let prompt = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"a"}]}}"#;
+        let copied = r#"{"type":"event_msg","payload":{"type":"user_message","message":"a"}}"#;
+        let uncopied = r#"{"type":"event_msg","payload":{"type":"user_message","message":"b"}}"#;
+        let metadata =
+            r#"{"type":"inter_agent_communication_metadata","payload":{"trigger_turn":true}}"#;
+        let context = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context><cwd>/w</cwd></environment_context>"}]}}"#;
+        let answer = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"c"}]}}"#;
+        let input: String = [prompt, copied, uncopied, metadata, context, answer]
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let structure =
+            scan_jsonl(SessionFileAgent::Codex, input.as_bytes()).expect("scan synthetic input");
+        let session = session(
+            vec![
+                event(
+                    SessionEntryType::UserMessage {
+                        content: "a".into(),
+                    },
+                    prompt,
+                ),
+                event(
+                    SessionEntryType::AgentMessage {
+                        content: "c".into(),
+                        is_thinking: false,
+                    },
+                    answer,
+                ),
+            ],
+            vec![],
+            vec![],
+        );
+        let (counts, classes) = account_records(Some(&structure), &session);
+        assert_eq!(counts.get(&RecordKind::Converted), Some(&2));
+        assert_eq!(counts.get(&RecordKind::NoEvent), Some(&4));
+        let mut signatures: Vec<&str> =
+            classes.iter().map(|class| class.signature.as_str()).collect();
+        signatures.sort_unstable();
+        assert_eq!(
+            signatures,
+            vec![
+                "payload.content[].type=input_text payload.role=user payload.type=message \
+                 type=response_item reason=environment-context",
+                "payload.type=user_message type=event_msg reason=user-message-event paired=no",
+                "payload.type=user_message type=event_msg reason=user-message-event paired=yes",
+                "type=inter_agent_communication_metadata reason=inter-agent-metadata",
+            ]
+        );
     }
 
     #[test]

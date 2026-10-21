@@ -497,7 +497,13 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     record's signature also says `parentUuid-chain=broken` when its
     `parentUuid` chain reaches a record the file does not hold, and
     `position=after-last-read` when it lies after the last record the
-    converter read. A failure class is an error class (`read:<refusal>`,
+    converter read. A `no-event` record that the converter skips by design
+    says `reason=<name>`, the converter's fixed name for the decision
+    (Codex: `CodexNoEventReason`, documented in the Codex research doc
+    under "Records that convert to no event"). A Codex prompt's UI copy
+    (`reason=user-message-event`) also says `paired=yes` when a converted
+    user prompt came after the previous one, and `paired=no` otherwise,
+    which would be a lost prompt. A failure class is an error class (`read:<refusal>`,
     `io:<kind>`, `watcher:<variant>`) or a panic's source location, never a
     message. An agent version is kept only when it is version-shaped: a
     numeric dotted core, then at most a suffix of numbers, short hex hashes

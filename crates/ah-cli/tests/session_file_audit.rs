@@ -917,3 +917,145 @@ fn planted_faults_are_counted_per_file_and_never_leak_content() {
         .collect();
     assert!(leftovers.is_empty(), "the audit left {leftovers:?} behind");
 }
+
+/// FSA2 classes 1, 6 and 7 (Fleet-Session-Archive milestones, FSA1's
+/// "Failure classes"), through the real audit: a Codex rollout with
+/// `inter_agent_communication_metadata` (the fleet's only record-level parse
+/// failure), prompts persisted both as `response_item` user messages and as
+/// `event_msg/user_message`, an `<environment_context>` message, an empty
+/// user message, a record type no Codex release writes yet, and a prompt's
+/// UI copy whose `response_item` is missing (a lost prompt). Nothing
+/// is rejected; every record the converter skips by design is reported with
+/// its reason; each prompt's UI copy that follows its converted prompt says
+/// `paired=yes`, and the orphan says `paired=no`; the unknown type is
+/// reported as `unknown`, not as a failure.
+#[test]
+fn codex_record_shapes_from_the_fleet_read_without_parse_failures() {
+    let mut log = FailureLog::new("session_file_audit", "codex_fleet_shapes");
+    let mut fixture = Fixture::new();
+    let id = "0b0e2f8e-2222-4222-8222-000000000044";
+    let user = |text: String| {
+        json!({"timestamp": "2026-10-01T00:00:01Z", "type": "response_item",
+               "payload": {"type": "message", "role": "user",
+                           "content": [{"type": "input_text", "text": text}]}})
+    };
+    let prompt_event = |text: String| {
+        json!({"timestamp": "2026-10-01T00:00:01Z", "type": "event_msg",
+               "payload": {"type": "user_message", "message": text, "images": [],
+                           "local_images": [], "text_elements": []}})
+    };
+    fixture.write(
+        "codex",
+        &format!(".codex/sessions/2026/10/01/rollout-2026-10-01T00-00-00-{id}.jsonl"),
+        &jsonl(&[
+            json!({"timestamp": "2026-10-01T00:00:00Z", "type": "session_meta",
+                   "payload": {"id": id, "cwd": "/work/proj", "originator": "codex_cli_rs",
+                               "cli_version": CODEX_VERSION, "timestamp": "2026-10-01T00:00:00Z"}}),
+            user("<environment_context><cwd>/work/proj</cwd></environment_context>".to_string()),
+            user(String::new()),
+            user(format!("first {SECRET}")),
+            prompt_event(format!("first {SECRET}")),
+            json!({"timestamp": "2026-10-01T00:00:02Z", "ordinal": 5,
+                   "type": "inter_agent_communication_metadata",
+                   "payload": {"trigger_turn": true}}),
+            json!({"timestamp": "2026-10-01T00:00:02Z", "ordinal": 6,
+                   "type": "a_record_type_from_a_future_codex", "payload": {"x": SECRET}}),
+            user(format!("second {SECRET}")),
+            prompt_event(format!("second {SECRET}")),
+            // No `response_item` since the previous prompt event: the prompt
+            // this copies is lost. (Before the answer, so that the signature
+            // is not also `position=after-last-read`.)
+            prompt_event(format!("lost {SECRET}")),
+            json!({"timestamp": "2026-10-01T00:00:03Z", "type": "response_item",
+                   "payload": {"type": "message", "role": "assistant",
+                               "content": [{"type": "output_text", "text": format!("done {SECRET}")}]}}),
+        ]),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(&output, "audit --json of Codex fleet shapes", &fixture.root);
+    let codex = agent_counts(&report, "codex");
+    assert_eq!(codex["sessions"], 1);
+    assert_eq!(codex["records"], 11);
+    assert_eq!(
+        codex["record_parse_failures"], 0,
+        "no Codex record is rejected"
+    );
+    assert_eq!(report["failures"], 0, "the rollout reports no failure");
+    // The header, both prompts and the answer.
+    assert_eq!(codex["converted_records"], 4);
+    assert_eq!(codex["unknown_records"], 1);
+    assert_eq!(codex["no_event_records"], 6);
+
+    let classes = report["classes"].as_array().expect("classes");
+    let mut signatures: Vec<(String, String, bool)> = classes
+        .iter()
+        .filter(|class| class["agent"] == "codex")
+        .map(|class| {
+            (
+                class["kind"].as_str().unwrap_or_default().to_string(),
+                class["signature"].as_str().unwrap_or_default().to_string(),
+                class["failure"].as_bool().unwrap_or(true),
+            )
+        })
+        .collect();
+    signatures.sort();
+    let user_message = "payload.content[].type=input_text payload.role=user \
+                        payload.type=message type=response_item";
+    assert_eq!(
+        signatures,
+        vec![
+            (
+                "no-event".to_string(),
+                format!("{user_message} reason=empty-content"),
+                false
+            ),
+            (
+                "no-event".to_string(),
+                format!("{user_message} reason=environment-context"),
+                false
+            ),
+            (
+                "no-event".to_string(),
+                "payload.type=user_message type=event_msg reason=user-message-event paired=no"
+                    .to_string(),
+                false
+            ),
+            (
+                "no-event".to_string(),
+                "payload.type=user_message type=event_msg reason=user-message-event paired=yes"
+                    .to_string(),
+                false
+            ),
+            (
+                "no-event".to_string(),
+                "type=inter_agent_communication_metadata reason=inter-agent-metadata".to_string(),
+                false
+            ),
+            (
+                "unknown".to_string(),
+                "type=a_record_type_from_a_future_codex".to_string(),
+                false
+            ),
+        ]
+    );
+    let paired = classes
+        .iter()
+        .find(|class| {
+            class["signature"]
+                .as_str()
+                .is_some_and(|signature| signature.ends_with("paired=yes"))
+        })
+        .expect("the paired prompt-event class");
+    assert_eq!(paired["records"], 2, "both prompt events are paired");
+    let unpaired = classes
+        .iter()
+        .find(|class| {
+            class["signature"]
+                .as_str()
+                .is_some_and(|signature| signature.ends_with("paired=no"))
+        })
+        .expect("the orphan prompt-event class");
+    assert_eq!(unpaired["records"], 1, "only the orphan is unpaired");
+}

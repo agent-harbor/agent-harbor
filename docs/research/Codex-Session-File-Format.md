@@ -243,6 +243,117 @@ preview it lists a thread by.
 }
 ```
 
+### Records that convert to no event
+
+Agent Harbor's reader (`crates/ah-agents/src/session_watchers/codex.rs`)
+converts every record that carries conversation. The records below carry
+none, and project to no event on purpose. Each has a reason name
+(`CodexNoEventReason`), which the import audit (`ah session-file audit`)
+appends to the record's signature as `reason=<name>`. So a skip by design
+is never mistaken for a lost record.
+
+| Record                                                                                      | Reason                 | Why it converts to nothing                                                                                               |
+| ------------------------------------------------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `turn_context`, `compacted`, `world_state`, `token_usage_record`                            | `runtime-state`        | Model and runtime state, not a turn.                                                                                     |
+| `inter_agent_communication_metadata`                                                        | `inter-agent-metadata` | One boolean about the next record; see below.                                                                            |
+| `event_msg/user_message` with text                                                          | `user-message-event`   | The UI copy of a prompt that converts from its `response_item`; see below.                                               |
+| `event_msg/user_message` without text, a message without text                               | `empty-content`        | An image- or audio-only prompt, or an empty message: no text to convert.                                                 |
+| any other `event_msg` (except `task_complete`)                                              | `ui-event`             | UI events that mirror response items. `task_complete` is kept as an `Unknown` event, which ends a turn for the recorder. |
+| `response_item` user message that is exactly `<environment_context>…</environment_context>` | `environment-context`  | Terminal metadata (cwd, shell, sandbox) that Codex injects, not user input.                                              |
+| `response_item` message of role `developer` or `system`                                     | `instructions`         | The model's instructions.                                                                                                |
+| `response_item` message of another role                                                     | `other-role`           | No such role is known to be written.                                                                                     |
+| `reasoning` with only `encrypted_content`                                                   | `unreadable-reasoning` | Opaque, server-encrypted.                                                                                                |
+| legacy `{"record_type": "state"}`                                                           | `state-snapshot`       | See "Legacy rollouts".                                                                                                   |
+| `session_meta` without an id, `response_item` without a payload                             | `incomplete`           | Not enough to convert.                                                                                                   |
+
+**`inter_agent_communication_metadata`** (fleet: Codex 0.144.1 to 0.162.1).
+The shape is
+`{"timestamp", "ordinal"?, "type": "inter_agent_communication_metadata",
+"payload": {"trigger_turn": bool}}`. `ordinal` is present from 0.156.
+Codex's multi-agent mode writes it just before the record that carries a
+message between two agents, in the same write
+(`Session::record_inter_agent_communication`,
+`codex-rs/core/src/session/mod.rs`, persisting
+`RolloutItem::InterAgentCommunicationMetadata` and then the item;
+`codex-rs/history/src/rollout_payload.rs` has the wire shape).
+`trigger_turn` says whether that message started a turn for its recipient
+(`NEW_TASK` rather than `MESSAGE`). The message itself is the next record, a
+`response_item` with `payload.type=agent_message`: `author`, `recipient` and
+`content[]`, which is an `input_text` header plus an `encrypted_content`
+body in multi-agent v2 and plain `input_text` otherwise. The metadata
+record holds no conversation and no AHR event represents a turn trigger, so
+it is deliberately not converted. Codex's own readers skip it too (for
+example `rollout_reconstruction.rs`). The `agent_message` item is projected
+today as an `Unknown` event that carries its raw record. Converting it is
+the work on unknown record types (FSA2 class 10, and FSA3's raw carriage).
+Before FSA2 round B (2026-10-21) this record failed to parse. It was the fleet's
+only record-level parse failure: about 640 sessions and 55,000 records on
+six hosts.
+
+**`event_msg/user_message`** (fleet: Codex 0.128.0 to 0.153.3). Every
+release from 0.128.0 to 0.162.1 persists a prompt twice, in this order
+(checked at the `rust-v0.128.0`, `0.137.0`, `0.144.1`, `0.153.3` and
+`0.162.1` tags):
+
+1. `Session::record_user_prompt_and_emit_turn_item` records the prompt as a
+   `response_item` user message (`record_conversation_items`). This is the
+   model history that Codex replays on resume.
+2. It then emits the `UserMessage` turn item, which is persisted as its
+   legacy `event_msg/user_message` (`UserMessageItem::as_legacy_event`).
+
+Prompts injected by hooks (`hook_runtime.rs`) take the same path. The event's
+fields are `message` (the prompt's text items, joined), `images`,
+`local_images` and `text_elements`. 0.153.3 adds `local_audio`. Optional fields such as `client_id`,
+`image_details` and `audio` are written only when set. The prompt converts
+from the response item, so converting the event as well would record every
+prompt twice. The event is the duplicate. The audit checks the pairing: it
+appends `paired=yes` when a converted user prompt came after the previous
+`user_message` event, and `paired=no` otherwise, which would be a lost
+prompt. Fixtures, one per version shape: `crates/ah-agents/tests/fixtures/codex/user-prompt-0.137.jsonl`
+(0.128.0–0.137.0), `user-prompt-0.144.jsonl` (0.142.3–0.144.1, which adds
+`internal_chat_message_metadata_passthrough` to the response item) and
+`user-prompt-0.153.jsonl` (0.153.3, which adds `id` to the response item and
+`local_audio` to the event).
+
+**`response_item` user messages without an event.** The reader returns no
+event for a user message in two cases only: its text items, joined, are
+exactly one `<environment_context>` block (`environment-context`), or there
+is no text (`empty-content`). A prompt with text always converts. The FSA1
+audit found about 9,700 such sessions. Most were Codex `0.0.0` rollouts (a
+build from source) of exactly three records: the header, one converted user
+message and an unconverted one last. This is the shape of a session that
+recorded its initial context but never received a prompt. The unconverted
+record is the environment-context block; the audit's `reason=` confirms it.
+
+_Open: other context that Codex injects converts as a prompt._ Codex treats
+a user message as context, not input, when **any** of its items is a
+context fragment (`is_contextual_user_message_content` in
+`codex-rs/core/src/event_mapping.rs`). Fragments include
+`<user_instructions>`, `# AGENTS.md instructions … </INSTRUCTIONS>`,
+`<environment_context>`, `<turn_aborted>`, `<subagent_notification>`, skill
+injections and a user shell command's record. Agent Harbor drops only a
+message that is wholly one environment-context block. Current releases
+write the initial context as one user message with two items, AGENTS.md
+instructions followed by the environment context, and it converts as the
+session's first prompt. That is not a lost record. It is a spurious prompt,
+recorded in `issues/2026-10-21-codex-reader-converts-injected-context-as-a-user-prompt.org`.
+
+### Record types the reader does not know
+
+Codex adds rollout record types often: `world_state` in 0.143,
+`inter_agent_communication_metadata` in 0.144 and `token_usage_record` in
+0.153. A record with the Codex envelope (a string `type` and a `payload`)
+whose type the reader does not know is not a parse failure. It is handed on
+as one `Unknown` event that keeps its raw line. The audit counts it as
+`unknown`, under its `type`, and an import can carry it. A line without the
+envelope is not a Codex record: it is still refused, as is a record of a
+known type that does not deserialize (Native-Session-Migration.md R2). The
+types the reader deserializes whole are the older `message`,
+`local_shell_call`, `function_call` and `function_call_output` lines.
+`response_item` and `event_msg` payloads are read field by field, and the
+types in "Records that convert to no event" are not read at all, so neither
+was ever refused for a malformed payload.
+
 ### Legacy rollouts (before Codex 0.32)
 
 The `RolloutLine` envelope above (`timestamp` + `type` + `payload`) was
@@ -475,7 +586,9 @@ struct SessionLogger {
 
 - Files are forward-compatible within major versions
 - New event types can be added without breaking old parsers
-- Unknown event types are safely ignored
+- Unknown event types are safely ignored by Codex. Agent Harbor's reader
+  hands a record of an unknown type on as an `Unknown` event; see
+  "Record types the reader does not know".
 
 ### Migration Strategy
 

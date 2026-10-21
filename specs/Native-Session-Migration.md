@@ -136,6 +136,18 @@ A parse is a hard error when it yields zero events, or when more than half of
 the non-empty lines fail to parse. Per-line parse failures are counted and
 reported once in the summary, not logged one per line.
 
+A record in the format's envelope whose type the parser does not know is
+not a parse failure. The agent added the type after the parser was written.
+The parser hands the record on as an unknown entry that keeps its raw line,
+for the audit to report and an import to carry. Such a record is not a
+conversation event either, so a file of only such records is still refused.
+A line outside the envelope still fails to parse. So does a record of a known
+type that does not deserialize. Today this is pinned for Codex: its envelope
+is a string `type` with a `payload`, and its records are listed in
+[docs/research/Codex-Session-File-Format.md](../docs/research/Codex-Session-File-Format.md)
+under "Record types the reader does not know" and "Records that convert to
+no event".
+
 Zero events means no record the source agent is known to write. A file whose
 records are all the agent's own non-conversational ones has nothing to
 convert, which is not an error: it reads as an empty session, with its

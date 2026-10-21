@@ -925,6 +925,163 @@ Review runs (after merging =origin/agents=, =10c5687de=):
 - The new tests: 10 repeated runs, all passing.
 - clippy (=ah-agents=, =ah-cli=, all targets, =-D warnings=) is clean.
 
+**** Round B (2026-10-21): Codex record shapes, classes 1, 6 and 7
+
+The decisions are documented in docs/research/Codex-Session-File-Format.md,
+"Records that convert to no event" and "Record types the reader does not
+know". The meaning of each record and Codex's write order come from Codex's
+source at the =rust-v0.128.0= to =rust-v0.162.1= tags (=third-party/codex=,
+read-only).
+
+*Class 1: =inter_agent_communication_metadata=.*
+- Root cause: =project_entry= sent every top-level =type= it did not list
+  to =CodexRolloutLine=, which has no such variant, so the record was
+  =rejected=.
+- What the record is: ={"payload": {"trigger_turn": bool}}=, with
+  =ordinal= from 0.156. Codex's multi-agent mode writes it just before the
+  =response_item/agent_message= that carries a message between two agents.
+  It says whether that message started a turn.
+- Decision: deliberately not converted. It carries no conversation, and no
+  AHR event represents a turn trigger. Reason =inter-agent-metadata=. The
+  following =agent_message= item is already handed on as =Unknown= with its
+  raw record. Converting it is class 10 and FSA3 work.
+- General rule: a record with the Codex envelope (a string =type= and a
+  =payload=) of a type the reader does not know is no longer a parse
+  failure. It is handed on as one =Unknown= event with its raw line, so the
+  audit reports it as =unknown= and FSA3 can carry it. A line without the
+  envelope is still refused, as is a known type that does not deserialize.
+  This replaces the earlier "fail closed" pin in
+  =test_token_usage_record_is_nonsemantic_without_weakening_unknown_types=,
+  now =…_and_unknown_types_are_handed_on=.
+
+*Class 6: =event_msg/user_message=.* Every release from 0.128.0 to 0.162.1
+persists a prompt as a =response_item= user message first and then emits
+its =event_msg/user_message= copy (=record_user_prompt_and_emit_turn_item=).
+The prompt converts from the response item, so the skip is correct
+deduplication, and nothing is lost. Reason =user-message-event=. An
+image-only prompt's event has no text and is =empty-content=.
+
+*Class 7: =response_item= user messages without an event.* The reader
+skips a user message in only two cases: it is wholly one
+=<environment_context>= block (=environment-context=), or it has no text
+(=empty-content=). A prompt with text always converts. The 0.0.0 rollouts
+have three records each: the header, one converted user message and the
+unconverted one, last. They are sessions that recorded their initial
+context and never got a prompt. Nothing to fix. Found along the way:
+Codex's other injected context (AGENTS.md instructions, =<user_instructions>=
+and the like) converts as a spurious first prompt. It is recorded as
+=issues/2026-10-21-codex-reader-converts-injected-context-as-a-user-prompt.org=
+and not fixed here.
+
+*Audit.* No-event records the converter skips by design now carry its
+reason in their signature: =reason=<name>=, from
+=CodexSessionWatcher::no_event_reason=, computed by the same projection the
+reader runs. A prompt's UI copy also carries =paired=yes|no=, which says
+whether a converted prompt came before it. On the remote reruns this
+settles classes 6 and 7 for every session, not just for the fixtures. A
+=paired=no= would be a lost prompt. Fleet-Session-Archive.md §6 is amended
+to describe both.
+
+*Fixtures and tests.* All fixtures are synthetic, in
+=crates/ah-agents/tests/fixtures/codex/=:
+- =inter-agent-communication.jsonl= (the 0.144–0.153 and 0.156–0.162 shapes,
+  each before an =agent_message=);
+- =user-prompt-0.137.jsonl=, =user-prompt-0.144.jsonl= and
+  =user-prompt-0.153.jsonl= (one per version shape of class 6);
+- =user-message-context-and-empty.jsonl= (class 7, in the 0.0.0 and 0.159.2
+  shapes).
+
+Tests in =session_watchers::codex::tests=:
+- =class1_inter_agent_communication_metadata_is_read=
+- =class6_each_prompt_converts_once_in_every_version_shape=
+- =class7_only_context_and_empty_user_messages_yield_no_event=
+- =test_a_line_without_the_codex_envelope_is_still_refused=
+- =test_token_usage_record_is_nonsemantic_and_unknown_types_are_handed_on=
+
+Elsewhere:
+- =session_audit::tests::codex_records_skipped_by_design_carry_the_converters_reason=;
+- =codex_record_shapes_from_the_fleet_read_without_parse_failures= in
+  =crates/ah-cli/tests/session_file_audit.rs=, through the real =ah= binary.
+
+Failing first: on the unchanged converter, the class 1 test failed with
+"line 3 was refused: … unknown variant =inter_agent_communication_metadata=",
+and the audit test with =record_parse_failures= 2, not 0 (the metadata and
+an unknown future type). The class 6 and 7 tests passed on the unchanged
+converter. They pin the decisions; they are not fixes.
+
+*This host (nixos-ci-bare-002).* The baseline is the parent commit's =ah=,
+and Round B's =ah= ran back to back after it, both with =--jobs 2= under
+=nice=/=ionice=. This host holds one real Codex session (0.162.1) and none
+of the three classes.
+
+| run | sessions | records | rec-fail | unknown | no-event | codex 0.162.1 (records / converted / unknown / no-event) |
+|-+-+-+-+-+-+-|
+| FSA1 report | 369 | 189375 | 0 | 107375 | 7 | 11 / 3 / 1 / 7 |
+| baseline (parent commit) | 412 | 218740 | 0 | 125397 | 7 | 11 / 3 / 1 / 7 |
+| Round B | 414 | 220252 | 0 | 126399 | 7 | 11 / 3 / 1 / 7 |
+
+The Codex classes are identical apart from their new reasons: =instructions=
+(3 developer messages), =runtime-state= (=turn_context=, =world_state=) and
+=ui-event= (=task_started=, =item_completed=). The 26 excluded mock-agent
+rollouts no longer count as sessions with failures (26 before, 0 after).
+Their top-level =agent_message= and =reasoning= records, which have a
+payload, are now handed on as unknown instead of being rejected.
+
+Runs on this host:
+- =just test-rust-package-focused ah-agents= (mock-agent built first):
+  1577 of 1585 pass. The 8 failures are the known baseline ones (6
+  =live_anti_halting=, 2 sandbox network).
+- =ah-cli= =--test session_migration_cli --test session_file_audit=: 52 of 52
+  pass.
+- =ah-cli= lib tests for =session_= and =native_session=: 424 of 425 pass. The
+  1 failure is the known =an_account_that_can_read_the_daemons_secrets_is_refused=.
+- clippy (=ah-agents=, =ah-cli=, all targets, =-D warnings=) is clean.
+
+*Review (2026-10-21).* An adversarial review checked the round before it
+landed.
+- Class 6 premise, re-read at the =rust-v0.128.0=, =0.137.0=, =0.144.1=,
+  =0.153.3= and =0.162.1= tags. =event_msg/user_message= is only ever the
+  legacy form of a completed =TurnItem::UserMessage=. Core builds that item
+  in two places, and both record the =response_item= first:
+  =record_user_prompt_and_emit_turn_item= (turn input, and queued or
+  pending input through =hook_runtime.rs=) and, from 0.162, the realtime
+  =transcript_tail::record=. =record_response_item_and_emit_turn_item= also
+  records before it emits. The rollout policy persists every user
+  =Message= in both history modes. Paginated mode keeps =item_completed=
+  instead of the legacy event, still after the response item. Fork
+  truncation cuts before a user =response_item=, so the event goes with
+  it. Resume appends. The 0.162 paginated rollout migration (behind
+  =BackgroundPaginatedRolloutMigration=) rewrites a legacy rollout, but it
+  keeps every user =response_item= and turns the event into
+  =item_completed=. An interrupted turn that never
+  recorded its prompt writes neither record. No path writes the event
+  alone.
+- =paired=no= is now pinned through the real binary as well:
+  =codex_record_shapes_from_the_fleet_read_without_parse_failures= adds an
+  orphan prompt event and expects exactly one =paired=no= record. Limit:
+  the pairing is by position, not by text, so a prompt the converter
+  should not have converted (the injected context in the open issue) can
+  pair an orphan that follows it.
+- The new R2 sentence is tested from both sides:
+  =test_r2_codex_file_of_only_unknown_record_types_is_refused=
+  (=session_migration_cli=) refuses a Codex file of only unknown types with
+  "parsed no events", and reads the same records beside a prompt with no
+  parse failure. The research doc now names which Codex types are
+  deserialized whole and can still fail (=message=, =local_shell_call=,
+  =function_call=, =function_call_output=). =response_item= and
+  =event_msg= payloads are read field by field and never were refused.
+- Live consumers of the new =Unknown= events: the TUI recorder's fusion
+  feed, the in-VM REST and AHR projection and live anti-halting all drop
+  =Unknown=. The TUI's awaiting-input detector reacts only to an =Unknown=
+  whose payload type is =task_complete=; any other =Unknown= leaves it
+  unchanged. The API dedup keys only on Codex =UserMessage= content.
+  Nothing renders, double-counts or resets on them.
+- Failing first, re-checked: with the inter-agent arm and the envelope
+  fallback disabled, =class1_…= fails with "line 3 was refused: … unknown
+  variant =inter_agent_communication_metadata=", and
+  =test_token_usage_record_…_are_handed_on= fails with "an unknown record
+  type was not handed on".
+
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
 :status: in_progress

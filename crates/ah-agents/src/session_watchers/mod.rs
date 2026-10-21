@@ -104,7 +104,7 @@ use tracing::warn;
 // Re-exports for convenience
 pub use agy::AntiGravitySessionWatcher;
 pub use claude_code::ClaudeCodeSessionWatcher;
-pub use codex::CodexSessionWatcher;
+pub use codex::{CodexNoEventReason, CodexSessionWatcher};
 pub use copilot::CopilotSessionWatcher;
 pub use gemini::GeminiSessionWatcher;
 pub use goose::GooseSessionWatcher;
