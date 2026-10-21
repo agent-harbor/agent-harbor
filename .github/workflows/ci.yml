@@ -466,10 +466,10 @@ jobs:
       # Keep the shared Cargo target root above the floor the per-suite
       # resource guard enforces (AH_TEST_MIN_FREE_DISK_GB=20). That guard is
       # what refused this leg on gpu-server-002 with "free=13GiB
-      # required=20GiB", and the step above cannot catch it: it ends in
-      # `|| true`, while the floor is checked again inside every suite by
-      # nextest's `resource-guard` setup script, where a refusal surfaces as
-      # an opaque exit 78.
+      # required=20GiB", and the step above cannot catch it: it checks
+      # capabilities, not free disk space, while the floor is checked again
+      # inside every suite by nextest's `resource-guard` setup script, where a
+      # refusal surfaces as an opaque exit 78.
       #
       # `--free-floor-gb` rather than `--max-age-hours=0 --orphans`, which
       # four other workflows use: the script's own notes say `--orphans` "can

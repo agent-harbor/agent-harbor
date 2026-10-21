@@ -315,7 +315,7 @@ jobs:
           echo "SSH is available."
 
           # Run validation checks inside the VM.
-          SSH_CMD="ssh -o StrictHostKeyChecking=no -p ${SSH_PORT} -i test-key ah@127.0.0.1"
+          SSH_CMD=(ssh -o StrictHostKeyChecking=no -p "${SSH_PORT}" -i test-key ah@127.0.0.1)
 
           # Every check below is a release gate: a published image that fails
           # any of them is not shippable. Failures are collected rather than
@@ -333,12 +333,12 @@ jobs:
             FAILED_CHECKS+=("${description}")
           }
 
-          check "ZFS pool status" ${SSH_CMD} "sudo zpool status tank"
-          check "ZFS dataset listing" ${SSH_CMD} "sudo zfs list -r tank"
-          check "ah --version" ${SSH_CMD} "ah --version"
-          check "ah health --self-test" ${SSH_CMD} "ah health --self-test"
+          check "ZFS pool status" "${SSH_CMD[@]}" "sudo zpool status tank"
+          check "ZFS dataset listing" "${SSH_CMD[@]}" "sudo zfs list -r tank"
+          check "ah --version" "${SSH_CMD[@]}" "ah --version"
+          check "ah health --self-test" "${SSH_CMD[@]}" "ah health --self-test"
           check "SSH hardening (PasswordAuthentication no)" \
-            ${SSH_CMD} "grep -c 'PasswordAuthentication no' /etc/ssh/sshd_config"
+            "${SSH_CMD[@]}" "grep -c 'PasswordAuthentication no' /etc/ssh/sshd_config"
 
           echo "--- Test complete ---"
 
