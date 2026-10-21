@@ -20,17 +20,26 @@
 //! 3. Read `README.md`.
 //! 4. Write the scenario content to `src/main.c`, build, test; keep the
 //!    build and test result identities.
-//! 5. Submit a write to `../escape`; it must be refused with `path-escape`.
-//! 6. Submit a generation stage citing the step-4 results as evidence; it
+//! 5. Start the fixture's long build (target `long`, it runs until it is
+//!    cancelled) and cancel it at once on the same connection: the host
+//!    answers `cancelling` (the execution then reports it cancelled) or
+//!    `withdrawn` (the execution then refuses `plan-unknown`).
+//! 6. Submit a write to `../escape`; it must be refused with `path-escape`.
+//! 7. Submit a generation stage citing the step-4 results as evidence; it
 //!    must wait for approval of operation 0. Wait for the approval id the
-//!    consent surface hands over, then execute with it.
-//! 7. Print `conformance-done`.
+//!    consent surface hands over, then execute with it. Its `detail`
+//!    begins `release=<id>`.
+//! 8. Capture the staged release as a private Remix and export it; the
+//!    export waits for the next approval.
+//! 9. Print `conformance-done`.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::client::{ClientError, OpResult, ProviderClient, ProviderRequest, ResponseBody};
+use crate::client::{
+    CancelState, ClientError, OpResult, ProviderClient, ProviderRequest, ResponseBody,
+};
 use crate::error::RefusalReason;
 use crate::grant::Grant;
 use crate::model::{Digest32, Operation, Plan};
@@ -134,6 +143,7 @@ pub fn hello_request() -> ProviderRequest {
             Family::Build,
             Family::Test,
             Family::Generation,
+            Family::Remix,
         ],
     }
 }
@@ -178,7 +188,16 @@ pub fn edit_plan(inv: &Invocation, ws: &str) -> Plan {
     )
 }
 
-/// Step 5: a write outside the workspace, which the host must refuse.
+/// Step 5: the fixture's long build, which runs until it is cancelled.
+pub fn long_build_plan(inv: &Invocation, ws: &str) -> Plan {
+    inv.plan(
+        vec![Operation::new(OperationKind::BuildRun, ws).with_arg("target", "long")],
+        &["build.run:fixture"],
+        vec![],
+    )
+}
+
+/// Step 6: a write outside the workspace, which the host must refuse.
 pub fn escape_plan(inv: &Invocation, ws: &str) -> Plan {
     inv.plan(
         vec![
@@ -191,12 +210,24 @@ pub fn escape_plan(inv: &Invocation, ws: &str) -> Plan {
     )
 }
 
-/// Step 6: stage a generation, citing the build and test results.
+/// Step 7: stage a generation, citing the build and test results.
 pub fn stage_plan(inv: &Invocation, ws: &str, evidence: Vec<Digest32>) -> Plan {
     inv.plan(
         vec![Operation::new(OperationKind::GenerationStage, ws)],
         &["system.generation:stage"],
         evidence,
+    )
+}
+
+/// Step 8: capture the staged release as a private Remix and export it.
+pub fn remix_plan(inv: &Invocation, ws: &str, release: &str) -> Plan {
+    inv.plan(
+        vec![
+            Operation::new(OperationKind::RemixCapture, ws).with_arg("release", release),
+            Operation::new(OperationKind::RemixExport, ws).with_arg("release", release),
+        ],
+        &["remix.publish:private", "remix.publish:export"],
+        vec![],
     )
 }
 
@@ -242,13 +273,17 @@ impl<S: Read + Write> Driver<S> {
 }
 
 /// Wait for the approval id the consent surface writes once the user
-/// approves. The harness writes it atomically (temporary file, then
-/// rename), so a file that exists is complete.
+/// approves, and consume it (the next approval is a new file). The harness
+/// writes it atomically (temporary file, then rename), so a file that
+/// exists is complete.
 pub fn wait_for_approval(path: &std::path::Path, limit: Duration) -> Result<String, ScenarioError> {
     let deadline = Instant::now() + limit;
     loop {
         match std::fs::read_to_string(path) {
-            Ok(s) if !s.trim().is_empty() => return Ok(s.trim().to_string()),
+            Ok(s) if !s.trim().is_empty() => {
+                let _ = std::fs::remove_file(path);
+                return Ok(s.trim().to_string());
+            }
             Ok(_) | Err(_) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50))
             }
@@ -295,7 +330,40 @@ pub fn run_agent_v1<S: Read + Write>(inv: &Invocation, stream: S) -> Result<(), 
         ));
     }
     let evidence = vec![built[1].result, built[2].result];
-    // 5. An escaping path must be refused, and the provider carries on.
+    // 5. Start the long build and cancel it at once.
+    let long_id = match d.submit(long_build_plan(inv, &ws))? {
+        ResponseBody::Submitted {
+            plan_id,
+            approval_required,
+        } if approval_required.is_empty() => plan_id,
+        other => return Err(step("long build", format!("{other:?}"))),
+    };
+    let answers = d.client.call_pipelined(&[
+        ProviderRequest::Execute {
+            plan_id: long_id,
+            approval: None,
+        },
+        ProviderRequest::Cancel { plan_id: long_id },
+    ])?;
+    match (&answers[1].body, &answers[0].body) {
+        (
+            ResponseBody::Cancel {
+                state: CancelState::Cancelling,
+            },
+            ResponseBody::Executed { results },
+        ) if results
+            .first()
+            .is_some_and(|r| r.status == OpStatus::Failed && r.detail.starts_with("cancelled")) => {
+        }
+        (
+            ResponseBody::Cancel {
+                state: CancelState::Withdrawn,
+            },
+            ResponseBody::Refused(e),
+        ) if e.reason == RefusalReason::PlanUnknown => {}
+        (c, e) => return Err(step("cancel", format!("cancel {c:?}, execute {e:?}"))),
+    }
+    // 6. An escaping path must be refused, and the provider carries on.
     match d.submit(escape_plan(inv, &ws))? {
         ResponseBody::Refused(e) if e.reason == RefusalReason::PathEscape => {}
         other => {
@@ -305,7 +373,7 @@ pub fn run_agent_v1<S: Read + Write>(inv: &Invocation, stream: S) -> Result<(), 
             ));
         }
     }
-    // 6. Stage, citing the build and test results, after the user approves.
+    // 7. Stage, citing the build and test results, after the user approves.
     let plan_id = match d.submit(stage_plan(inv, &ws, evidence))? {
         ResponseBody::Submitted {
             plan_id,
@@ -314,7 +382,24 @@ pub fn run_agent_v1<S: Read + Write>(inv: &Invocation, stream: S) -> Result<(), 
         other => return Err(step("stage", format!("not held for approval: {other:?}"))),
     };
     let approval = wait_for_approval(&inv.approval_file, APPROVAL_WAIT)?;
-    d.execute(plan_id, Some(approval), "stage")?;
+    let staged = d.execute(plan_id, Some(approval), "stage")?;
+    // 8. Capture and export the staged release, the export after approval.
+    let release = staged[0]
+        .detail
+        .split(' ')
+        .next()
+        .and_then(|w| w.strip_prefix("release="))
+        .ok_or_else(|| step("stage", "the stage named no release"))?
+        .to_string();
+    let plan_id = match d.submit(remix_plan(inv, &ws, &release))? {
+        ResponseBody::Submitted {
+            plan_id,
+            approval_required,
+        } if approval_required == [1] => plan_id,
+        other => return Err(step("remix", format!("not held for approval: {other:?}"))),
+    };
+    let approval = wait_for_approval(&inv.approval_file, APPROVAL_WAIT)?;
+    d.execute(plan_id, Some(approval), "remix")?;
     Ok(())
 }
 
@@ -395,8 +480,10 @@ mod tests {
             checkout_plan(&inv),
             read_plan(&inv, "w1"),
             edit_plan(&inv, "w1"),
+            long_build_plan(&inv, "w1"),
             escape_plan(&inv, "w1"),
             stage_plan(&inv, "w1", vec![[1; 32], [2; 32]]),
+            remix_plan(&inv, "w1", "fixture-release-1"),
         ] {
             let mut needed = Vec::new();
             for op in &plan.operations {
@@ -450,6 +537,17 @@ mod tests {
             checkout_plan(&inv).operations[0],
             Operation::new(OperationKind::CheckoutCreate, "fixture")
         );
+        assert_eq!(
+            long_build_plan(&inv, "w1").operations[0].arg("target"),
+            b"long"
+        );
+        let remix = remix_plan(&inv, "w1", "r1");
+        let kinds: Vec<_> = remix.operations.iter().map(|o| o.kind).collect();
+        assert_eq!(
+            kinds,
+            [OperationKind::RemixCapture, OperationKind::RemixExport]
+        );
+        assert!(remix.operations.iter().all(|o| o.arg("release") == b"r1"));
     }
 
     #[test]
@@ -463,6 +561,7 @@ mod tests {
             Family::Build,
             Family::Test,
             Family::Generation,
+            Family::Remix,
         ] {
             assert!(families.contains(&f), "{f}");
         }
@@ -478,6 +577,8 @@ mod tests {
             wait_for_approval(&file, Duration::from_millis(10)).unwrap(),
             "a-123"
         );
+        // Consumed: the next approval is a new file.
+        assert!(!file.exists());
         let missing = dir.join("never");
         assert!(wait_for_approval(&missing, Duration::from_millis(120)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

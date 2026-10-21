@@ -2929,6 +2929,7 @@ dependencies = [
  "ah-hosted-catalog",
  "ah-local-db",
  "ah-mcp-egress",
+ "ah-platform-api",
  "ah-transparency-log",
  "ah-vault-sync",
  "async-trait",
