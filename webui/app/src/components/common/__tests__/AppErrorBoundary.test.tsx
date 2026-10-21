@@ -15,7 +15,11 @@ import type { JSX } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AppErrorBoundary } from '../AppErrorBoundary';
-import { LOGIN_ROUTE, resetLoginRedirectLatch } from '~/lib/auth-redirect';
+import {
+  LOGIN_ROUTE,
+  resetLoginRedirectLatch,
+  setHostedLoginRedirectEnabled,
+} from '~/lib/auth-redirect';
 
 /** Throws during render, the way a rejected resource read does. */
 function Boom(props: { error: unknown }): JSX.Element {
@@ -36,6 +40,9 @@ let consoleErrorSpy: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
   resetLoginRedirectLatch();
+  // A hosted deployment, unless a case says otherwise: the only kind with a
+  // sign-in page to redirect to.
+  setHostedLoginRedirectEnabled(true);
   replaceSpy = vi.fn();
   reloadSpy = vi.fn();
   Object.defineProperty(window, 'location', {
@@ -66,6 +73,24 @@ describe('AppErrorBoundary', () => {
     // The interim state still offers a manual way in, because navigation can be
     // blocked (an embedded webview, a stubbed location).
     expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(LOGIN_ROUTE);
+  });
+
+  it('reports a 401 as a failure, without redirecting, when there is no hosted sign-in', () => {
+    // Local mode and the Electron app have no sign-in page to go to.
+    resetLoginRedirectLatch();
+    setHostedLoginRedirectEnabled(false);
+
+    render(() => (
+      <AppErrorBoundary>
+        <Boom error={unauthorizedError()} />
+      </AppErrorBoundary>
+    ));
+
+    expect(replaceSpy).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('app-error-unauthenticated')).toBeNull();
+    expect(screen.getByTestId('app-error-message').textContent).toContain(
+      'Unauthorized: Authentication required',
+    );
   });
 
   it('offers a reload when the loaded shell references assets that no longer exist', () => {

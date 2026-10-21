@@ -14,6 +14,7 @@
 
 import { createContext, createSignal, onMount, useContext, type JSX } from 'solid-js';
 import { apiClient } from '~/lib/api';
+import { setHostedLoginRedirectEnabled } from '~/lib/auth-redirect';
 
 const ACTIVE_TEAM_STORAGE_KEY = 'ah.active-team';
 
@@ -422,6 +423,9 @@ export function PlatformProvider(props: { children: JSX.Element }) {
 
     try {
       const nextCapabilities = await fetchCapabilities();
+      // Before publishing capabilities, so a gate reacting to them can already
+      // navigate: only hosted auth has a sign-in page to send a 401 to.
+      setHostedLoginRedirectEnabled(isHostedAuthEnabled(nextCapabilities));
       setCapabilities(nextCapabilities);
 
       if (isHostedAuthEnabled(nextCapabilities)) {

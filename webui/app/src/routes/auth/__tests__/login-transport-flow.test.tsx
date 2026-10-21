@@ -22,7 +22,7 @@ import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import type { JSX } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { resetLoginRedirectLatch } from '~/lib/auth-redirect';
+import { resetLoginRedirectLatch, setHostedLoginRedirectEnabled } from '~/lib/auth-redirect';
 
 const harness = vi.hoisted(() => ({
   navigateSpy: vi.fn(),
@@ -120,6 +120,8 @@ beforeEach(() => {
   harness.navigateSpy.mockReset();
   harness.searchParamsStore.current = {};
   resetLoginRedirectLatch();
+  // The mocked platform is hosted; the real provider would report that.
+  setHostedLoginRedirectEnabled(true);
   replaceSpy = vi.fn();
   Object.defineProperty(window, 'location', {
     configurable: true,

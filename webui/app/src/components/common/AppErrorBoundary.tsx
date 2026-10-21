@@ -26,7 +26,7 @@
 import { ErrorBoundary, Show, type JSX } from 'solid-js';
 
 import { classifyAppError, describeAppError } from '~/lib/app-error-kinds';
-import { LOGIN_ROUTE, redirectToLogin } from '~/lib/auth-redirect';
+import { LOGIN_ROUTE, getLoginRedirectPolicy, redirectToLogin } from '~/lib/auth-redirect';
 
 const PANEL_CLASS =
   'w-full max-w-md rounded-lg border border-bdr bg-surface-card p-6 text-center shadow-sm';
@@ -102,7 +102,14 @@ function UnknownErrorState(props: { error: unknown; reset: () => void }) {
 
 /** Renders the interim state for an escaped error instead of a crash page. */
 function AppErrorFallback(props: { error: unknown; reset: () => void }) {
-  const kind = () => classifyAppError(props.error);
+  // A 401 means "go and sign in" only where there is a sign-in page. Without
+  // hosted auth (local mode, Electron) it is reported like any other failure.
+  const kind = () => {
+    const classified = classifyAppError(props.error);
+    return classified === 'unauthenticated' && getLoginRedirectPolicy() === 'disabled'
+      ? 'unknown'
+      : classified;
+  };
 
   // Every escaped error is logged, whatever its kind: the boundary changes what
   // the viewer sees, not what the developer can see.

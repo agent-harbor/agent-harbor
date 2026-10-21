@@ -10,11 +10,12 @@
  * `next` parameter can only ever name a same-document path.
  */
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   LOGIN_ROUTE,
   createAuthAwareFetch,
+  getLoginRedirectPolicy,
   isSafeRedirectPath,
   isTopLevelBrowsingContext,
   isUnauthorizedError,
@@ -22,6 +23,7 @@ import {
   redirectToLogin,
   resetLoginRedirectLatch,
   resolvePostLoginTarget,
+  setHostedLoginRedirectEnabled,
   shouldRedirectToLogin,
 } from '../auth-redirect';
 
@@ -56,6 +58,12 @@ const originalSelf = window.self;
 function stubEmbeddedInFrame(): void {
   Object.defineProperty(window, 'self', { configurable: true, value: { name: 'inner-frame' } });
 }
+
+// Unless a case says otherwise it models a hosted deployment: the only one with a
+// sign-in page to redirect to (see `LoginRedirectPolicy`).
+beforeEach(() => {
+  setHostedLoginRedirectEnabled(true);
+});
 
 afterEach(() => {
   Object.defineProperty(window, 'location', { configurable: true, value: originalLocation });
@@ -292,6 +300,59 @@ describe('createAuthAwareFetch', () => {
 
     expect(stub).toHaveBeenCalledTimes(1);
     expect(replace).toHaveBeenCalledWith(LOGIN_ROUTE);
+  });
+});
+
+describe('login redirect policy', () => {
+  // Local mode (`ah webui` in a browser, and the Electron app that loads it) has
+  // no hosted sign-in: `/auth/login` renders only the upgrade panel there, and a
+  // 401 means something else. Sending a local viewer there would strand them.
+
+  it('never navigates when the deployment has no hosted sign-in', async () => {
+    resetLoginRedirectLatch();
+    setHostedLoginRedirectEnabled(false);
+    const replace = stubLocation('/tasks/abc');
+    const authAwareFetch = createAuthAwareFetch(async () =>
+      jsonResponse(401, { title: 'Unauthorized' }),
+    );
+
+    const response = await authAwareFetch('/api/v1/sessions');
+
+    expect(redirectToLogin()).toBe(false);
+    expect(replace).not.toHaveBeenCalled();
+    // The 401 still reaches the caller unchanged.
+    expect(response.status).toBe(401);
+  });
+
+  it('defers a 401 seen before capabilities resolve, then redirects in hosted mode', async () => {
+    resetLoginRedirectLatch();
+    expect(getLoginRedirectPolicy()).toBe('unknown');
+    const replace = stubLocation('/');
+    const authAwareFetch = createAuthAwareFetch(async () => jsonResponse(401, {}));
+
+    await authAwareFetch('/api/v1/sessions');
+    await authAwareFetch('/api/v1/drafts');
+    expect(replace).not.toHaveBeenCalled();
+
+    setHostedLoginRedirectEnabled(true);
+
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(replace).toHaveBeenCalledWith(LOGIN_ROUTE);
+  });
+
+  it('drops a deferred 401 once capabilities report local mode', async () => {
+    resetLoginRedirectLatch();
+    const replace = stubLocation('/');
+    const authAwareFetch = createAuthAwareFetch(async () => jsonResponse(401, {}));
+
+    await authAwareFetch('/api/v1/sessions');
+    setHostedLoginRedirectEnabled(false);
+    expect(replace).not.toHaveBeenCalled();
+
+    // A later switch to hosted (not a real transition, but the pending request
+    // must not survive it) navigates only on a fresh 401.
+    setHostedLoginRedirectEnabled(true);
+    expect(replace).not.toHaveBeenCalled();
   });
 });
 

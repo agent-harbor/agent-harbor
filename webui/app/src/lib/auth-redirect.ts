@@ -43,13 +43,57 @@ const PUBLIC_AUTH_PREFIX = '/auth/';
 let loginRedirectStarted = false;
 
 /**
- * Clears the once-per-document redirect latch.
+ * Whether this deployment has a sign-in page to send a viewer to.
+ *
+ * Only hosted auth does (`isHostedAuthEnabled` in `PlatformContext`). Local
+ * mode — `ah webui` in a browser, and the Electron app, which loads that same
+ * server — has no hosted sign-in: `/auth/login` is wrapped in
+ * `PlatformOnly feature="auth"` and renders the upgrade panel there, and a 401
+ * means something else (single-user REST auth configured, a data endpoint
+ * missing its UI credential). Navigating a local viewer there on a 401 would
+ * replace the page they were on with a dead end.
+ *
+ * - `unknown`: capabilities have not resolved yet. A redirect requested now is
+ *   deferred and performed once the provider reports hosted auth.
+ * - `enabled`: hosted auth; a 401 redirects to sign-in.
+ * - `disabled`: no hosted sign-in; a 401 never navigates.
+ */
+export type LoginRedirectPolicy = 'unknown' | 'enabled' | 'disabled';
+
+let loginRedirectPolicy: LoginRedirectPolicy = 'unknown';
+
+/** Whether a redirect was requested while the policy was still `unknown`. */
+let loginRedirectPending = false;
+
+/** The current {@link LoginRedirectPolicy}. */
+export function getLoginRedirectPolicy(): LoginRedirectPolicy {
+  return loginRedirectPolicy;
+}
+
+/**
+ * Records whether this deployment uses hosted sign-in. `PlatformProvider` calls
+ * it once capabilities resolve. Enabling it performs a redirect that a 401
+ * requested while the answer was still unknown; disabling drops it.
+ */
+export function setHostedLoginRedirectEnabled(enabled: boolean): void {
+  loginRedirectPolicy = enabled ? 'enabled' : 'disabled';
+  const pending = loginRedirectPending;
+  loginRedirectPending = false;
+  if (enabled && pending) {
+    redirectToLogin();
+  }
+}
+
+/**
+ * Clears the once-per-document redirect latch and forgets the redirect policy.
  *
  * Exists for tests, which exercise many independent "first load" scenarios in
  * one jsdom document. Production code has no reason to call it.
  */
 export function resetLoginRedirectLatch(): void {
   loginRedirectStarted = false;
+  loginRedirectPolicy = 'unknown';
+  loginRedirectPending = false;
 }
 
 /**
@@ -200,15 +244,25 @@ function currentLocation(): RedirectLocation | undefined {
  * `replace` rather than `assign` so the signed-out page does not become a
  * history entry the back button returns to.
  *
- * Declines in three cases, each leaving the latch unspent so a later eligible
- * 401 can still navigate: there is no navigable browser, the document is already
- * on a page reachable while signed out, or the document is embedded in a frame
- * (see {@link isTopLevelBrowsingContext}).
+ * Declines in these cases, each leaving the latch unspent so a later eligible
+ * 401 can still navigate: the deployment has no hosted sign-in (see
+ * {@link LoginRedirectPolicy}; while that is still unknown the request is
+ * deferred until it resolves), there is no navigable browser, the document is
+ * already on a page reachable while signed out, or the document is embedded in
+ * a frame (see {@link isTopLevelBrowsingContext}).
  *
  * @returns whether this call started the navigation.
  */
 export function redirectToLogin(): boolean {
   if (loginRedirectStarted) {
+    return false;
+  }
+
+  if (loginRedirectPolicy === 'disabled') {
+    return false;
+  }
+  if (loginRedirectPolicy === 'unknown') {
+    loginRedirectPending = true;
     return false;
   }
 

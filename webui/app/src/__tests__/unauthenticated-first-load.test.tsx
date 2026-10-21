@@ -196,6 +196,31 @@ describe('unauthenticated first load', () => {
     expect(dashboardRouteRan()).toBe(false);
   });
 
+  it('never sends a local-mode viewer to sign-in, whatever answers 401', async () => {
+    // Local mode (`ah webui`, and the Electron app that loads it) has no hosted
+    // sign-in: `/auth/login` renders only the upgrade panel there. A 401 there
+    // (single-user REST auth, a data endpoint without its UI credential) must
+    // not replace the viewer's page with that dead end.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        requestedUrls.push(url);
+        if (url.includes('/platform/capabilities')) {
+          return jsonResponse(200, { mode: 'local', auth: false });
+        }
+        return jsonResponse(401, UNAUTHORIZED_BODY);
+      }) as unknown as typeof fetch,
+    );
+
+    renderDashboardAtRoot();
+
+    // The dashboard mounts (no hosted gate in local mode) and its reads fail.
+    await vi.waitFor(() => expect(dashboardRouteRan()).toBe(true));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(replaceSpy).not.toHaveBeenCalled();
+  });
+
   it('navigates once even though the whole first paint is unauthorized', async () => {
     vi.stubGlobal('fetch', signedOutFetch(200));
 
