@@ -109,6 +109,7 @@ wire_enum! {
         RemixCapture => "remix.capture",
         RemixExport => "remix.export",
         RemixSubmit => "remix.submit",
+        RemixCompose => "remix.compose",
     }
 }
 
@@ -134,7 +135,7 @@ impl OperationKind {
             TestRun => Family::Test,
             PreviewStart | PreviewStop => Family::Preview,
             GenerationStage | GenerationActivate | GenerationRollback => Family::Generation,
-            RemixCapture | RemixExport | RemixSubmit => Family::Remix,
+            RemixCapture | RemixExport | RemixSubmit | RemixCompose => Family::Remix,
         }
     }
 }
