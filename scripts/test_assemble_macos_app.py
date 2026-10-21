@@ -512,8 +512,13 @@ class BundleDylibClosureTests(TestCase):
             ah["deps"],
             ["@loader_path/lib/libssl.3.dylib", "@loader_path/lib/libonnxruntime.1.24.4.dylib", system],
         )
-        self.assertEqual(ah["rpaths"], [])
-        self.assertEqual(self.load(self.cli / "llm-api-proxy")["deps"][0], "@loader_path/lib/libssl.3.dylib")
+        # The two store rpaths are gone; `ah` loaded through `@rpath`, so it
+        # gets the bundle's own rpath instead.
+        self.assertEqual(ah["rpaths"], ["@loader_path/lib"])
+        proxy = self.load(self.cli / "llm-api-proxy")
+        self.assertEqual(proxy["deps"][0], "@loader_path/lib/libssl.3.dylib")
+        # Nothing loaded through `@rpath`, so no rpath is added.
+        self.assertEqual(proxy["rpaths"], [])
         self.assertEqual(
             self.load(self.cli / "libah_command_trace_shim.dylib")["id"],
             "@loader_path/libah_command_trace_shim.dylib",
@@ -533,6 +538,84 @@ class BundleDylibClosureTests(TestCase):
         result = self.run_closure()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cannot be resolved", result.stderr)
+
+    def onnxruntime_in_store(self) -> Path:
+        """The Nix onnxruntime: install name `@rpath/...`, as the `ort` crate sees it."""
+        self.store_lib(
+            "cc-onnxruntime",
+            "libonnxruntime.1.24.4.dylib",
+            id="@rpath/libonnxruntime.1.24.4.dylib",
+            deps=["/usr/lib/libc++.1.dylib"],
+        )
+        return self.store / "cc-onnxruntime" / "lib"
+
+    def test_onnxruntime_rpath_dependency_resolved_through_lc_rpath(self) -> None:
+        # The darwin `ah` as the flake now links it: ONNX Runtime by
+        # `@rpath/<name>` and an LC_RPATH to the Nix onnxruntime lib dir,
+        # after a non-store rpath that does not hold the library.
+        ort_dir = self.onnxruntime_in_store()
+        dep = "@rpath/libonnxruntime.1.24.4.dylib"
+        self.macho(
+            self.cli / "ah",
+            deps=[dep, "/usr/lib/libSystem.B.dylib"],
+            rpaths=["@loader_path/../elsewhere", str(ort_dir)],
+        )
+
+        result = self.run_closure()
+        self.assertEqual(result.returncode, 0, f"log: {self.log_path}")
+
+        bundled = self.cli / "lib" / "libonnxruntime.1.24.4.dylib"
+        self.assertTrue(bundled.is_file())
+        self.assertEqual(self.load(bundled)["id"], "@loader_path/libonnxruntime.1.24.4.dylib")
+        ah = self.load(self.cli / "ah")
+        self.assertEqual(
+            ah["deps"], ["@loader_path/lib/libonnxruntime.1.24.4.dylib", "/usr/lib/libSystem.B.dylib"]
+        )
+        # The store rpath is replaced by the bundle's; the loader-relative one
+        # is not a store reference and is left alone.
+        self.assertEqual(ah["rpaths"], ["@loader_path/../elsewhere", "@loader_path/lib"])
+        self.assertNotIn(str(self.store), (self.cli / "ah").read_text())
+
+    def test_rpath_dependency_resolved_through_loader_relative_lc_rpath(self) -> None:
+        vendor = self.cli / "vendor"
+        self.macho(vendor / "libvendored.dylib", id="@rpath/libvendored.dylib")
+        self.macho(
+            self.cli / "ah",
+            deps=["@rpath/libvendored.dylib"],
+            rpaths=["@executable_path/vendor", "@loader_path/lib"],
+        )
+
+        result = self.run_closure()
+        self.assertEqual(result.returncode, 0, f"log: {self.log_path}")
+
+        self.assertTrue((self.cli / "lib" / "libvendored.dylib").is_file())
+        ah = self.load(self.cli / "ah")
+        self.assertEqual(ah["deps"], ["@loader_path/lib/libvendored.dylib"])
+        # Already present: not added a second time.
+        self.assertEqual(ah["rpaths"], ["@executable_path/vendor", "@loader_path/lib"])
+
+    def test_onnxruntime_without_lc_rpath_fails_loudly(self) -> None:
+        # The darwin `ah` as it was linked before the flake added the rpath:
+        # the library exists in the store, but nothing in the binary leads
+        # dyld to it. Guessing a directory would hide a binary that cannot
+        # load outside the bundle, so the script must refuse.
+        ort_dir = self.onnxruntime_in_store()
+        dep = "@rpath/libonnxruntime.1.24.4.dylib"
+        for case, rpaths in (("none", []), ("wrong-dir", [str(ort_dir.parent)])):
+            with self.subTest(case=case):
+                shutil.rmtree(self.cli)
+                self.macho(self.cli / "ah", deps=[dep], rpaths=rpaths)
+
+                result = self.run_closure()
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{self.cli / 'ah'} depends on {dep}, which cannot be resolved", result.stderr)
+                self.assertIn(
+                    f"LC_RPATH entries searched: {' '.join(rpaths) or '<none>'}", result.stderr
+                )
+                self.assertFalse((self.cli / "lib" / "libonnxruntime.1.24.4.dylib").exists())
+                # Failed before touching the binary.
+                self.assertEqual(self.load(self.cli / "ah")["deps"], [dep])
 
     def test_conflicting_library_names_fail(self) -> None:
         first = self.store_lib("ee-one", "libfoo.dylib", deps=["/usr/lib/libSystem.B.dylib"])

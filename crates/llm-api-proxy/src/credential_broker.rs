@@ -1181,11 +1181,16 @@ mod tests {
         assert!(!forward_to_provider("host"));
     }
 
+    // Only the `cfg(target_os = "linux")` sweeps below call these, so on every
+    // other target they are dead code and the workspace's `-D warnings` clippy
+    // hook refuses the build. The gate matches their callers'.
+    #[cfg(target_os = "linux")]
     fn trusted() -> ah_config_types::session_trust::SessionTrustClass {
         ah_config_types::session_trust::SessionTrustClass::for_session(
             ah_config_types::session_trust::ThirdPartyGrantPresence::Absent,
         )
     }
+    #[cfg(target_os = "linux")]
     fn third_party() -> ah_config_types::session_trust::SessionTrustClass {
         ah_config_types::session_trust::SessionTrustClass::for_session(
             ah_config_types::session_trust::ThirdPartyGrantPresence::Present,

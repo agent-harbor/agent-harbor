@@ -131,7 +131,7 @@ const NO_PROXY_HOSTS: &str = "127.0.0.1,localhost";
 /// (code.claude.com/docs/en/settings, "Settings files"): a
 /// `managed-settings.json` file and a `managed-settings.d/` directory of
 /// JSON drop-ins. On macOS, MDM-delivered preferences are also read
-/// ([`MANAGED_PREFERENCES_FILE`] under `/Library/Managed Preferences`).
+/// ([`ah_recorder::claude_code_settings::MANAGED_PREFERENCES_FILE`] under `/Library/Managed Preferences`).
 #[cfg(target_os = "macos")]
 const MANAGED_SETTINGS_DIRS: &[&str] = &["/Library/Application Support/ClaudeCode"];
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -700,91 +700,26 @@ fn is_routing_env_key(key: &str) -> bool {
 /// elsewhere, if it could: routing keys in its `env`, or a document that is
 /// not a JSON object (unknown content is treated as routing, failing safe).
 pub fn managed_settings_routing(text: &str) -> Option<String> {
-    let Ok(Value::Object(settings)) = serde_json::from_str::<Value>(text) else {
-        return Some("cannot be read as a JSON object".to_string());
-    };
-    let mut keys: Vec<&str> = settings
-        .get("env")
-        .and_then(Value::as_object)
-        .map(|env| env.keys().map(String::as_str).filter(|key| is_routing_env_key(key)).collect())
-        .unwrap_or_default();
-    if keys.is_empty() {
-        return None;
-    }
-    keys.sort_unstable();
-    Some(format!("set {} in env", keys.join(", ")))
+    ah_recorder::claude_code_settings::document_env_keys(text, &is_routing_env_key)
 }
 
-/// The managed settings files under `dirs` (`managed-settings.json` and the
-/// `managed-settings.d/*.json` drop-ins), and on macOS the MDM preferences
-/// under `managed_preferences` (the domain plist at the top and in each
-/// per-user directory, converted with `plutil`): the first that could route
+/// The managed settings documents under `dirs` and, on macOS, the MDM
+/// preferences under `managed_preferences`: the first that could route
 /// `claude` elsewhere, with why.
+///
+/// The enumeration and the fail-closed reading rules are
+/// [`ah_recorder::claude_code_settings`]'s, shared with the shell-pinning
+/// question `ah_recorder::agent_shell` asks of the same documents. Only the
+/// key test below is this module's. Keeping a second copy of the list is how
+/// a source goes missing from one of them.
 pub fn find_routing_managed_settings(
     dirs: &[PathBuf],
     managed_preferences: Option<&Path>,
 ) -> Option<(PathBuf, String)> {
-    let mut files = Vec::new();
-    for dir in dirs {
-        files.push(dir.join("managed-settings.json"));
-        let drop_ins = dir.join("managed-settings.d");
-        if let Ok(entries) = std::fs::read_dir(&drop_ins) {
-            let mut found: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-                .collect();
-            found.sort();
-            files.extend(found);
-        } else if drop_ins.exists() {
-            return Some((drop_ins, "cannot be listed".to_string()));
-        }
-    }
-    for file in files {
-        if !file.exists() {
-            continue;
-        }
-        let reason = match std::fs::read_to_string(&file) {
-            Ok(text) => managed_settings_routing(&text),
-            Err(err) => Some(format!("cannot be read ({err})")),
-        };
-        if let Some(reason) = reason {
-            return Some((file, reason));
-        }
-    }
-    let preferences = managed_preferences?;
-    let mut plists = vec![preferences.join(MANAGED_PREFERENCES_FILE)];
-    if let Ok(entries) = std::fs::read_dir(preferences) {
-        let mut per_user: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path().join(MANAGED_PREFERENCES_FILE))
-            .collect();
-        per_user.sort();
-        plists.extend(per_user);
-    }
-    for plist in plists.into_iter().filter(|plist| plist.is_file()) {
-        let converted = std::process::Command::new("plutil")
-            .args(["-convert", "json", "-o", "-"])
-            .arg(&plist)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-        let reason = match converted {
-            Ok(output) if output.status.success() => {
-                managed_settings_routing(&String::from_utf8_lossy(&output.stdout))
-            }
-            _ => Some("cannot be converted with plutil to be checked".to_string()),
-        };
-        if let Some(reason) = reason {
-            return Some((plist, reason));
-        }
-    }
-    None
+    let sources = ah_recorder::claude_code_settings::managed_sources(dirs, managed_preferences);
+    ah_recorder::claude_code_settings::find_env_key(&sources, &is_routing_env_key)
+        .map(|found| (found.source, found.reason))
 }
-
-/// The MDM preference domain of Claude Code, as a plist file name (only
-/// macOS has a managed-preferences directory to look in).
-const MANAGED_PREFERENCES_FILE: &str = "com.anthropic.claudecode.plist";
 
 /// [`find_routing_managed_settings`] on this machine's locations.
 fn routing_managed_settings_on_this_machine() -> Option<(PathBuf, String)> {
@@ -1714,7 +1649,9 @@ mod tests {
                 find_routing_managed_settings(&dirs, Some(&preferences)),
                 None
             );
-            let plist = preferences.join("someone").join(MANAGED_PREFERENCES_FILE);
+            let plist = preferences
+                .join("someone")
+                .join(ah_recorder::claude_code_settings::MANAGED_PREFERENCES_FILE);
             std::fs::write(
                 &plist,
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>env</key><dict>\
