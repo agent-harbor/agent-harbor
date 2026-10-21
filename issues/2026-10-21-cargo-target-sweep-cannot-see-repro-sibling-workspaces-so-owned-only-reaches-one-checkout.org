@@ -1,0 +1,133 @@
+#+TITLE: The cargo-target sweep finds owners only through =git worktree list=, so on a repro-managed host =--owned-only= reaches one checkout and reports every live sibling workspace as ownerless
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ 428470974 (=scripts/sweep-cargo-target.sh= last changed in 6fc76ab96c), run from the =history-backfill= workspace on a Linux dev host whose workspaces were created by =repro=
+  :area: scripts/sweep-cargo-target.sh (the "Enumerate the checkouts that own a target dir" block that builds =live_ids=, and the =--owned-only= skip in the main loop); docs/contributors/Cargo-Target-Disk-Policy.md § 2
+  :END:
+
+* Observed
+
+  Report-only run (=--dry-run=, nothing deleted) from
+  =/home/zahary/ah/history-backfill/agent-harbor=, outside the dev shell, so the
+  root is the default =~/.cache/ah/cargo-target=:
+
+  #+begin_example
+  $ scripts/sweep-cargo-target.sh --owned-only --dry-run --free-floor-gb=100
+  sweep-cargo-target: 215GiB free >= 100GiB floor — no escalation
+  sweep-cargo-target: root=/home/zahary/.cache/ah/cargo-target
+  sweep-cargo-target: incremental sessions older than 24h will be pruned
+  sweep-cargo-target: only target dirs with a reachable owning checkout will be touched
+  sweep-cargo-target: DRY RUN — nothing will be deleted
+  236f6f26d3e02234: no reachable owning checkout — skipped (--owned-only)
+  ...                                   (14 more lines like it)
+  7c0dbec79d126c9d: no reachable owning checkout — skipped (--owned-only)
+  a125215f8ccf3c91: pruning incremental sessions
+  db35ec736291645c: no reachable owning checkout — skipped (--owned-only)
+  e6e5947820568767: no reachable owning checkout — skipped (--owned-only)
+  ...
+  sweep-cargo-target: 0 path(s), 0GiB (0MiB) reclaimable
+  #+end_example
+
+  Of the 16 hash directories under the root, 15 are skipped as having "no
+  reachable owning checkout". Only =a125215f8ccf3c91=, the checkout the script
+  runs from, is swept. At least four of the skipped ones belong to live
+  checkouts on this host. Their ids were computed with the dev shell's formula
+  (first 16 hex of the sha256 of =pwd -P=), and the mtime of each one's
+  =debug/deps= is shown:
+
+  | id                 | checkout                                       | =debug/deps= written |
+  |--------------------+------------------------------------------------+----------------------|
+  | =7c0dbec79d126c9d= | =/home/zahary/ah/sensitive-data-sources/agent-harbor= | 2026-10-21 00:49     |
+  | =e6e5947820568767= | =/home/zahary/ah/credential-automation/agent-harbor=  | 2026-10-21 01:32     |
+  | =db35ec736291645c= | =/home/zahary/ah/guiassert-linux/agent-harbor=        | 2026-10-20 16:10     |
+  | =959fa8e115d0dd28= | =/home/zahary/ah/agent-harbor=                        | 2026-10-18 11:53     |
+
+  The swept directory reclaimed nothing for an unrelated reason: every
+  incremental session in it was younger than 24 h, and 215 GiB free is above the
+  100 GiB floor, so the age gate did not drop.
+
+* Why
+
+  The ownership set =live_ids= is built from one source only:
+  =git -C "$repo_root" worktree list --porcelain= of the repository the script
+  runs in, each path canonicalized and hashed. That finds every *worktree* of
+  this repository and nothing else.
+
+  On this host every workspace is a separate clone. =repro branch= and
+  =repro ws enable= give each repo a real =.git= whose
+  =objects/info/alternates= points into reprobuild's clones cache
+  (=~/.cache/reprobuild/clones/github.com/agent-harbor/agent-harbor.git/objects=);
+  they do not run =git worktree add=. So =git worktree list= in
+  =history-backfill/agent-harbor= prints only that checkout, and in
+  =sensitive-data-sources/agent-harbor= it prints that checkout plus two
+  test-harness worktrees under =~/.cache/ah/git-worktrees/=. No workspace can
+  see another's target directory, whichever one the sweep is run from.
+
+  The script header and the disk policy describe separate clones as the
+  exception: "a checkout that is not a worktree of THIS repository is
+  invisible to the ownership test" (=--orphans= help). The policy's measured
+  layout was "worktrees sharing the root (=git worktree list=): 50" with two
+  hash directories. Since the workspaces moved to the =repro= layout, a
+  separate clone is the normal case, and the ownership test can see one
+  checkout out of all of them. The script also reports such a directory as
+  "no reachable owning checkout". That is not true: its owner exists, and the
+  script did not look for it.
+
+  Consequences:
+
+  - =--owned-only=, which the script header calls "the flag to use on a host
+    that carries sibling clones", can only ever sweep the directory of the checkout it runs from. To
+    sweep all of them, someone has to run it once from inside every workspace.
+  - =--orphans= classifies every live sibling workspace's directory as an
+    orphan. Only the 14-day idle test keeps it from deleting them. A workspace
+    left unbuilt for two weeks (=959fa8e115d0dd28= above is three days idle)
+    would lose its whole target directory.
+
+* Expected
+
+  =docs/contributors/Cargo-Target-Disk-Policy.md= § 1: "The root is bounded by
+  free space", with a sweep below 100 GiB free, run as
+  =just sweep-cargo-target --free-floor-gb=100=. The heading of § 3 is
+  "Unbounded growth is NOT accepted, and hand-sweeping is NOT the plan". The script's =--owned-only=
+  help promises to sweep "ONLY target dirs with a reachable owning checkout". On
+  a host where every live checkout is a separate clone, both depend on the
+  ownership test finding those clones. Nothing specifies how the test should
+  find checkouts that are not worktrees. Proposed:
+
+  1. A target directory whose owner is a live checkout on the host is found as
+     owned, whether that checkout is a worktree or a separate clone.
+  2. A directory whose owner was not looked for is not reported as "no reachable
+     owning checkout". The message says which test failed (for example "owner
+     not among the worktrees of <repo>").
+
+* Suggested direction
+
+  - *Record the owner in the directory.* The dev-shell hook in
+    =nix/devshell.nix= that sets =CARGO_TARGET_DIR= writes the canonical checkout
+    path to =<id>/.ah-owner= on each entry. The sweep treats a directory as owned
+    when that path exists and still hashes to =<id>=, whatever repository the
+    sweep runs from. This is the same proposal as item 2 of the suggested
+    direction in =2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org=,
+    which needs it for deleted scratchpad clones. It also fixes this case.
+    Trade-off: directories created before the change have no marker until their
+    checkout enters the dev shell again.
+  - *Enumerate the repro workspace layout as well.* From the workspace root,
+    hash every =<workspace>/agent-harbor= that holds
+    =scripts/rustc-workspace-wrapper.sh=. This needs no migration, but it ties
+    the script to one workspace layout and still misses clones elsewhere.
+  - Either way, add a case to =tests/sweep-cargo-target-test= with two separate
+    clones (not worktrees) sharing one =--root=, and assert that =--owned-only=
+    run from one of them sweeps both.
+
+* Related
+
+  - =2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org=,
+    item 2 of Expected: the same =git worktree list= limit, for scratchpad
+    clones that no longer exist, under =--orphans=.
+  - =2026-10-20-neither-cargo-target-sweep-reclaims-the-space-the-fleet-loses.org=:
+    the age-based eviction reclaims little even for directories the sweep can
+    reach. Fixing ownership lets the sweep reach every directory. It does not
+    by itself make the sweep reclaim more from them.
