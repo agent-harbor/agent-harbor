@@ -969,9 +969,10 @@ have three records each: the header, one converted user message and the
 unconverted one, last. They are sessions that recorded their initial
 context and never got a prompt. Nothing to fix. Found along the way:
 Codex's other injected context (AGENTS.md instructions, =<user_instructions>=
-and the like) converts as a spurious first prompt. It is recorded as
-=issues/2026-10-21-codex-reader-converts-injected-context-as-a-user-prompt.org=
-and not fixed here.
+and the like) converted as a spurious first prompt. It was recorded as an
+issue and closed when FSA2m's 3d894c80e, which classifies injected
+fragments per text item, reached =agents=; the review merged the two
+designs (=reason=injected-context=).
 
 *Audit.* No-event records the converter skips by design now carry its
 reason in their signature: =reason=<name>=, from
