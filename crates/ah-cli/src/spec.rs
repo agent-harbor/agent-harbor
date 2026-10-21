@@ -4026,10 +4026,10 @@ fn reusable_frame_challenge(
 ///
 /// Reuse is held to exactly the checks a fresh answer must pass — substance and
 /// on-topic — so a stub or an off-topic answer left behind by a failed round is
-/// dispatched anew rather than recorded. The retry's `.attempt-2` file is
-/// considered before the first attempt's: a round that died AFTER the retry
-/// answered (a failed triage, a crash) left its substantive review in that
-/// file, and dispatching the reviewer a third time is a deep-think answer paid
+/// dispatched anew rather than recorded. The retries' `.attempt-N` files are
+/// considered before the first attempt's, latest first: a round that died AFTER
+/// a retry answered (a failed triage, a crash) left its substantive review in
+/// that file, and dispatching the reviewer again is a deep-think answer paid
 /// for nothing. Rejected copies (`.attempt-N.rejected.md`) are never reused.
 fn reusable_review(
     bundle_name: &str,
@@ -4041,13 +4041,18 @@ fn reusable_review(
     guidance: Option<&str>,
 ) -> Option<AcceptedReview> {
     let review_prompt = render_review_prompt(bundle_content, reviewer, domain, guidance);
-    let candidates = [
-        review_dir.join(format!(
-            "{bundle_name}--{}.attempt-2.md",
-            reviewer.artifact_slug
-        )),
-        review_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug)),
-    ];
+    // Latest attempt first: the round died after the attempt that answered.
+    let candidates = (2..=REVIEW_ATTEMPTS)
+        .rev()
+        .map(|attempt| {
+            review_dir.join(format!(
+                "{bundle_name}--{}.attempt-{attempt}.md",
+                reviewer.artifact_slug
+            ))
+        })
+        .chain(std::iter::once(
+            review_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug)),
+        ));
     for path in candidates {
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
@@ -10380,6 +10385,26 @@ write-off transition.\n";
         )
         .expect("the retry's substantive answer is reused");
         assert_eq!(reused.content, retry);
+        // A later attempt wins over an earlier one.
+        let third = padded_review(
+            "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: none.\n",
+        );
+        std::fs::write(
+            tmp.path().join("full-spec--mock-security.attempt-3.md"),
+            &third,
+        )
+        .unwrap();
+        let reused = reusable_review(
+            "full-spec",
+            bundle_content,
+            &topic,
+            &reviewer,
+            tmp.path(),
+            RefinementDomain::Spec,
+            None,
+        )
+        .expect("the latest attempt is reused");
+        assert_eq!(reused.content, third);
     }
 
     /// `--reuse-reviews` resumes a round from the raw answers already on disk:
