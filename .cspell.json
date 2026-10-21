@@ -2009,6 +2009,7 @@
     "PATHEXT",
     "pathing",
     "pathlib",
+    "pathspec",
     "pathspecs",
     "Pava",
     "Pavel",
