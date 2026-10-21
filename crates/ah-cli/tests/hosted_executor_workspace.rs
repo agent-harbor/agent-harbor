@@ -3266,3 +3266,207 @@ async fn the_single_task_routes_read_the_loop_state_from_the_tasks_executor() {
     cell.assert_server_disk_untouched(&[&workspace], "e2-secret");
     cell.finish().await;
 }
+
+/// Batch E2: the generic snapshot routes serve a hosted session's
+/// executor-held snapshots through their registry entries: the list and the
+/// snapshot from the registry, the diff from the executor, and a deletion or a
+/// reclaim on the executor and then in the registry (the newest snapshot is
+/// pinned as the active one, as locally). Another organization sees none of
+/// it; a blob read without its snapshot names the form that works; an
+/// executor that is not connected is `503` and keeps the entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_generic_snapshot_routes_serve_executor_held_snapshots() {
+    let cell = Cell::new("generic-snapshots").await;
+    let (a, b) = (&cell.a, &cell.b);
+    let workspace = shared_workspace_path("generic");
+    let a_workspace = a.on_disk(&workspace);
+    put_file(&a_workspace.join("state.txt"), "e2-secret first\n");
+    let (_task, session) = cell.create_task(a, &workspace, json!({})).await;
+    let mut ids = Vec::new();
+    for (label, content) in [
+        ("one", "e2-secret first\n"),
+        ("two", "e2-secret second\n"),
+        ("three", "e2-secret third\n"),
+    ] {
+        put_file(&a_workspace.join("state.txt"), content);
+        let snapshot = cell
+            .post(
+                &format!("/api/v1/sessions/{session}/fs-snapshots"),
+                Auth::Member(a),
+                json!({"label": label}),
+            )
+            .await;
+        assert_eq!(snapshot.status, StatusCode::CREATED, "{}", snapshot.text);
+        ids.push(snapshot.body["id"].as_str().unwrap().to_string());
+    }
+    let listed = |response: &Response| -> Vec<String> {
+        response.body["snapshots"]
+            .as_array()
+            .map(|snapshots| {
+                snapshots.iter().filter_map(|s| s["id"].as_str().map(str::to_string)).collect()
+            })
+            .unwrap_or_default()
+    };
+    let list = cell.get("/api/v1/snapshots", Auth::Member(a)).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text);
+    assert_eq!(listed(&list), ids, "{}", list.text);
+    let list = cell
+        .get(
+            &format!("/api/v1/snapshots?sessionId={session}"),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(listed(&list), ids, "{}", list.text);
+    let one = cell.get(&format!("/api/v1/snapshots/{}", ids[0]), Auth::Member(a)).await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.text);
+    assert_eq!(one.body["id"], ids[0].as_str(), "{}", one.text);
+    let diff = cell
+        .get(
+            &format!("/api/v1/snapshots/{}/diff?against={}", ids[1], ids[0]),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(diff.status, StatusCode::OK, "{}", diff.text);
+    assert!(diff.text.contains("state.txt"), "{}", diff.text);
+
+    // Another organization: nothing listed, a snapshot answered as missing.
+    let b_list = cell.get("/api/v1/snapshots", Auth::Member(b)).await;
+    assert!(listed(&b_list).is_empty(), "{}", b_list.text);
+    let cross = cell.get(&format!("/api/v1/snapshots/{}", ids[0]), Auth::Member(b)).await;
+    let missing = cell.get(&format!("/api/v1/snapshots/{}x", ids[0]), Auth::Member(b)).await;
+    assert_eq!(
+        cross.status, missing.status,
+        "{} | {}",
+        cross.text, missing.text
+    );
+    assert_eq!(
+        cross.text.replace(&ids[0], "<id>"),
+        missing.text.replace(&format!("{}x", ids[0]), "<id>")
+    );
+    let cross_delete = cell
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/snapshots/{}", ids[1]),
+            Auth::Member(b),
+            None,
+            &[],
+        )
+        .await;
+    assert_ne!(cross_delete.status, StatusCode::OK, "{}", cross_delete.text);
+    let cross_reclaim = cell
+        .post(
+            &format!("/api/v1/sessions/{session}/fs-snapshots/reclaim"),
+            Auth::Member(b),
+            json!({"snapshotIds": [ids[0]]}),
+        )
+        .await;
+    assert_eq!(
+        cross_reclaim.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        cross_reclaim.text
+    );
+
+    // A blob of an executor-held snapshot is read with its snapshot.
+    let manifest = cell
+        .get(
+            &format!("/api/v1/agentharborfs/snapshots/{}/manifest", ids[0]),
+            Auth::Member(a),
+        )
+        .await;
+    let hash = manifest.body["entries"]
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["path"] == "state.txt"))
+        .and_then(|entry| entry["hash"].as_str())
+        .unwrap_or_else(|| panic!("state.txt in the manifest: {}", manifest.text))
+        .to_string();
+    let bare_blob = cell
+        .get(
+            &format!("/api/v1/agentharborfs/blobs/b3/{hash}"),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(
+        bare_blob.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        bare_blob.text
+    );
+    assert!(bare_blob.text.contains("?snapshot="), "{}", bare_blob.text);
+
+    // Delete the middle snapshot, reclaim the first; the newest is pinned.
+    let deleted = cell
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/snapshots/{}", ids[1]),
+            Auth::Member(a),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text);
+    let gone = cell
+        .get(
+            &format!("/api/v1/agentharborfs/snapshots/{}/manifest", ids[1]),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.text);
+    let reclaimed = cell
+        .post(
+            &format!("/api/v1/sessions/{session}/fs-snapshots/reclaim"),
+            Auth::Member(a),
+            json!({"snapshotIds": [ids[0], ids[2]]}),
+        )
+        .await;
+    assert_eq!(reclaimed.status, StatusCode::OK, "{}", reclaimed.text);
+    assert_eq!(
+        reclaimed.body["deleted"],
+        json!([ids[0]]),
+        "{}",
+        reclaimed.text
+    );
+    assert_eq!(
+        reclaimed.body["rejected"][0]["id"],
+        ids[2].as_str(),
+        "the active snapshot is pinned: {}",
+        reclaimed.text
+    );
+    let registry: Vec<String> =
+        sqlx::query_scalar("SELECT ref FROM public.fs_snapshots WHERE session_id = $1 ORDER BY id")
+            .bind(&session)
+            .fetch_all(&cell.admin)
+            .await
+            .unwrap();
+    assert_eq!(
+        registry,
+        vec![ids[2].clone()],
+        "only the kept snapshot's entry remains"
+    );
+    let list = cell.get("/api/v1/snapshots", Auth::Member(a)).await;
+    assert_eq!(listed(&list), vec![ids[2].clone()], "{}", list.text);
+
+    cell.disconnect(a).await;
+    let offline = cell
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/snapshots/{}", ids[2]),
+            Auth::Member(a),
+            None,
+            &[],
+        )
+        .await;
+    assert_executor_unavailable(&offline, "delete");
+    let registry: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM public.fs_snapshots WHERE session_id = $1")
+            .bind(&session)
+            .fetch_one(&cell.admin)
+            .await
+            .unwrap();
+    assert_eq!(
+        registry, 1,
+        "an unreachable executor's snapshot keeps its entry"
+    );
+    cell.assert_server_disk_untouched(&[&workspace], "e2-secret");
+    cell.finish().await;
+}

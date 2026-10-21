@@ -904,6 +904,142 @@ pub(crate) async fn locate_executor_snapshot(
     Ok(Some(LocatedExecutorSnapshot { workspace }))
 }
 
+/// The executor-held snapshot `snapshot_id` of `tenant_ctx`'s organization,
+/// from its registry entry, with the session it was taken for; `None` when
+/// the organization has no such entry. The session is authorized like every
+/// session route, so a session the caller may not address is refused as it
+/// would be there. Nothing is asked of the executor.
+pub(crate) async fn executor_held_snapshot(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    snapshot_id: &str,
+) -> ServerResult<Option<(String, SnapshotMetadata)>> {
+    let record = FsSnapshotStore::new(state.db.as_ref(), tenant_ctx)
+        .find_by_ref(EXECUTOR_SNAPSHOT_PROVIDER, snapshot_id)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to look up a snapshot: {err}")))?;
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    require_tenant_session(state, tenant_ctx, &record.session_id).await?;
+    Ok(parse_timeline_metadata(&record)
+        .executor
+        .map(|held| (record.session_id, held.snapshot)))
+}
+
+/// Every executor-held snapshot of `tenant_ctx`'s organization the caller may
+/// address, from the registry (`GET /api/v1/snapshots` in a hosted
+/// deployment), filtered by session and branch as the server's own are.
+pub(crate) async fn list_executor_held_snapshots(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: Option<&str>,
+    branch_id: Option<&str>,
+) -> ServerResult<Vec<SnapshotMetadata>> {
+    let records = FsSnapshotStore::new(state.db.as_ref(), tenant_ctx)
+        .list_by_provider(EXECUTOR_SNAPSHOT_PROVIDER)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to list snapshots: {err}")))?;
+    let mut addressable: HashMap<String, bool> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut snapshots = Vec::new();
+    for record in records {
+        if session_id.is_some_and(|session_id| session_id != record.session_id) {
+            continue;
+        }
+        let Some(held) = parse_timeline_metadata(&record).executor else {
+            continue;
+        };
+        if branch_id.is_some_and(|branch_id| held.snapshot.branch_id.as_deref() != Some(branch_id))
+            || !seen.insert(held.snapshot.id.clone())
+        {
+            continue;
+        }
+        let may_address = match addressable.get(&record.session_id) {
+            Some(may_address) => *may_address,
+            None => {
+                let may_address =
+                    match require_tenant_session(state, tenant_ctx, &record.session_id).await {
+                        Ok(_) => true,
+                        Err(ServerError::SessionNotFound(_) | ServerError::NotFound(_)) => false,
+                        Err(err) => return Err(err),
+                    };
+                addressable.insert(record.session_id.clone(), may_address);
+                may_address
+            }
+        };
+        if may_address {
+            snapshots.push(held.snapshot);
+        }
+    }
+    Ok(snapshots)
+}
+
+/// `GET /api/v1/snapshots/{id}/diff` of two executor-held snapshots, computed
+/// by their executor; `None` when `snapshot_id` is not executor-held. Both must
+/// be the same session's: that executor holds both.
+pub(crate) async fn diff_executor_held_snapshots(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    snapshot_id: &str,
+    against: &str,
+) -> ServerResult<Option<SnapshotDiffResponse>> {
+    let Some((session_id, _)) = executor_held_snapshot(state, tenant_ctx, snapshot_id).await?
+    else {
+        return Ok(None);
+    };
+    match executor_held_snapshot(state, tenant_ctx, against).await? {
+        Some((against_session, _)) if against_session == session_id => {}
+        _ => {
+            return Err(ServerError::BadRequest(format!(
+                "snapshot '{against}' is not a snapshot of session '{session_id}', whose \
+                 executor holds snapshot '{snapshot_id}': a hosted diff compares two snapshots \
+                 of one session"
+            )));
+        }
+    }
+    let Some(located) = locate_executor_snapshot(state, tenant_ctx, snapshot_id).await? else {
+        return Ok(None);
+    };
+    located
+        .workspace
+        .call_json(ah_executor_control_proto::WorkspaceOp::SnapshotDiff {
+            snapshot_id: snapshot_id.to_string(),
+            against: against.to_string(),
+        })
+        .await
+        .map(Some)
+}
+
+/// Delete the executor-held snapshot `snapshot_id` on its executor, then its
+/// registry entry; `None` when it is not executor-held. An executor that is
+/// not connected is `503`, and the entry is kept.
+pub(crate) async fn delete_executor_held_snapshot(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    snapshot_id: &str,
+) -> ServerResult<Option<DeleteSnapshotResponse>> {
+    let Some(located) = locate_executor_snapshot(state, tenant_ctx, snapshot_id).await? else {
+        return Ok(None);
+    };
+    let deleted: DeleteSnapshotResponse = located
+        .workspace
+        .call_json(ah_executor_control_proto::WorkspaceOp::SnapshotDelete {
+            snapshot_id: snapshot_id.to_string(),
+        })
+        .await?;
+    FsSnapshotStore::new(state.db.as_ref(), tenant_ctx)
+        .delete_by_ref(EXECUTOR_SNAPSHOT_PROVIDER, snapshot_id)
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!(
+                "snapshot '{snapshot_id}' was deleted on its executor but its registry entry \
+                 could not be removed: {err}"
+            ))
+        })?;
+    Ok(Some(deleted))
+}
+
 /// Take a timeline snapshot of `internal_session`'s workspace: on this
 /// server's snapshot service, or, in a hosted deployment, on the session's
 /// executor (whose id is returned with it).
@@ -5492,8 +5628,20 @@ pub async fn reclaim_session_fs_snapshots(
         // Guard passed — perform the physical delete through the AgentHarborFS
         // snapshot service (the wired reclaim backend for session
         // timeline snapshots; ZFS/btrfs route through the provider's
-        // trait-level delete verb).
-        state.agentharborfs_snapshots.delete_snapshot(id)?;
+        // trait-level delete verb). A hosted session's snapshots are held by
+        // its executor, which deletes it; then its registry entry goes.
+        if crate::hosted_workspace::served_by_executors(&state) {
+            if delete_executor_held_snapshot(&state, &tenant_ctx, id).await?.is_none() {
+                rejected.push(ReclaimSnapshotRejection {
+                    id: id.clone(),
+                    reason: "notFound".to_string(),
+                    message: "snapshot is not held by this session's executor".to_string(),
+                });
+                continue;
+            }
+        } else {
+            state.agentharborfs_snapshots.delete_snapshot(id)?;
+        }
         deleted.push(id.clone());
     }
 
