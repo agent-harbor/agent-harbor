@@ -111,7 +111,15 @@ jobs:
   # --------------------------------------------------------------------------
   build-linux:
     name: Build Linux packages
-    runs-on: [self-hosted, linux, x64]
+    # The GPU servers' bare-metal runners, not any x64 runner: the central-GARM
+    # guests that also match [self-hosted, linux, x64] start with an empty Nix
+    # store of their own (metacraft-pm issues/2026-10-17-central-garm-linux-
+    # runners-lost-the-shared-host-build-stores.md), are capped at 6 CPUs, and
+    # in v0.6.14 could not resolve cache.nixos.org: that release's rerun of
+    # this job landed on one and failed after 5.5 h, building fpm from source
+    # (run 39236373898, attempt 2). The job's heaviest derivation builds in
+    # 22 minutes on gpu-server-001.
+    runs-on: [self-hosted, linux, x64, bare-metal, gpu]
     # After a version bump nothing is cached and the job builds every package
     # format plus the Electron app: the 0.6.2 dry run (37703648951) ran out of
     # its 240 minutes on the last Nix-bundled .deb, every earlier step green.
@@ -496,7 +504,10 @@ jobs:
   # --------------------------------------------------------------------------
   build-electron-linux-x64:
     name: Build Electron Linux (x64)
-    runs-on: [self-hosted, linux, x64]
+    # Pinned to the GPU servers for the same reason as build-linux. v0.6.12's
+    # attempt 1 timed out here on a GARM guest after 480 minutes; the rerun on
+    # gpu-server-001-agent-harbor-002 passed in 1h12m.
+    runs-on: [self-hosted, linux, x64, bare-metal, gpu]
     # Same reasoning as build-linux: this job compiles the CLI twice (the glibc
     # build, then the static-musl `.#ah-portable` it bundles instead), and after
     # a version bump neither is in any cache. The 0.6.2 dry run spent 35 min on
