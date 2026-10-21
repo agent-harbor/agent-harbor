@@ -89,6 +89,10 @@ pub struct GooseSessionWatcher {
     caught_up: Arc<AtomicBool>,
     /// Entries that failed to parse; see [`EntryParseFailures`].
     parse_failures: Arc<EntryParseFailures>,
+    /// Whether the source is read once as a complete source
+    /// ([`SessionFileWatcher::prepare_complete_read`]): a SQLite scan that
+    /// fails then ends the read instead of being retried on the next poll.
+    complete_read: bool,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -98,6 +102,7 @@ struct GooseSqliteWatchState {
     running: Arc<AtomicBool>,
     events_seen: Arc<AtomicU64>,
     caught_up: Arc<AtomicBool>,
+    complete_read: bool,
 }
 
 /// Result envelope used by Goose's serialized tool request/response blocks.
@@ -225,6 +230,7 @@ impl GooseSessionWatcher {
             offset: Arc::new(AtomicU64::new(0)),
             caught_up: Arc::new(AtomicBool::new(false)),
             parse_failures: EntryParseFailures::new(),
+            complete_read: false,
             shutdown_tx: None,
         }
     }
@@ -691,6 +697,16 @@ impl GooseSessionWatcher {
                 return;
             }
             if !db_path.exists() {
+                if state.complete_read {
+                    // A complete store that is gone cannot be read to its
+                    // end; closing the channel tells the reader so.
+                    warn!(
+                        "GooseSessionWatcher: SQLite store vanished during a complete read: {}",
+                        db_path.display()
+                    );
+                    state.running.store(false, Ordering::Relaxed);
+                    return;
+                }
                 tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
                 continue;
             }
@@ -715,6 +731,18 @@ impl GooseSessionWatcher {
                         state.events_seen.store(event_index, Ordering::Relaxed);
                     }
                     state.caught_up.store(emitted == 0, Ordering::Relaxed);
+                }
+                Err(e) if state.complete_read => {
+                    // Nobody writes a complete store, so a failed scan will
+                    // fail again: end the read, which the reader reports as
+                    // incomplete, rather than retry it forever.
+                    warn!(
+                        "GooseSessionWatcher: SQLite read failed during a complete read of {}: {}",
+                        db_path.display(),
+                        e
+                    );
+                    state.running.store(false, Ordering::Relaxed);
+                    return;
                 }
                 Err(e) => {
                     trace!(
@@ -746,6 +774,7 @@ impl GooseSessionWatcher {
             offset: offset.clone(),
             caught_up: Arc::new(AtomicBool::new(false)),
             parse_failures: Arc::clone(&parse_failures),
+            complete_read: false,
             shutdown_tx: None,
         };
 
@@ -909,6 +938,7 @@ impl SessionFileWatcher for GooseSessionWatcher {
         let offset = self.offset.clone();
         let parse_failures = self.parse_failures.clone();
         let caught_up = self.caught_up.clone();
+        let complete_read = self.complete_read;
 
         // Current Goose persists a SQLite `sessions.db`; older releases used
         // per-session JSONL files. Dispatch on the extension so both formats are
@@ -925,6 +955,7 @@ impl SessionFileWatcher for GooseSessionWatcher {
                         running,
                         events_seen: offset,
                         caught_up,
+                        complete_read,
                     },
                     event_tx,
                     shutdown_rx,
@@ -980,6 +1011,10 @@ impl SessionFileWatcher for GooseSessionWatcher {
 
     fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
         Some(Arc::clone(&self.parse_failures))
+    }
+
+    fn prepare_complete_read(&mut self) {
+        self.complete_read = true;
     }
 
     fn is_caught_up(&self) -> bool {

@@ -794,6 +794,24 @@ enum Commands {
         #[arg(long = "cache-affinity-ledger")]
         cache_affinity_ledger: bool,
 
+        /// Record the limit headers of every inference response, attributed to
+        /// the credential that served it (the active `--account-credential`
+        /// profile, else `--credential-account`), in the Agent Harbor daemon
+        /// database at this path (Account Limits Dashboard AL2). Requires
+        /// `--account-limits-device-id` and `--account-limits-agent`. A write that
+        /// fails is logged at debug level and never affects the request.
+        #[arg(long = "account-limits-database", value_name = "PATH")]
+        account_limits_database: Option<PathBuf>,
+
+        /// This device's id, stamped on the recorded limit observations.
+        #[arg(long = "account-limits-device-id", value_name = "ID")]
+        account_limits_device_id: Option<String>,
+
+        /// The agent whose accounts the recorded limit observations name
+        /// (`claude`, `codex`, …).
+        #[arg(long = "account-limits-agent", value_name = "AGENT")]
+        account_limits_agent: Option<String>,
+
         /// The session's first-response `ah agent monitor` bootstrap (Agent
         /// Notification Channel M9), as the JSON of a
         /// `MonitorBootstrapSpec` the launcher resolved from the agent's
@@ -834,6 +852,7 @@ enum Commands {
                 "shield_env", "agent", "agent_version", "request_log", "plaintext_artifacts",
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
+                "account_limits_database", "account_limits_device_id", "account_limits_agent",
                 "monitor_bootstrap", "proxy_note",
             ]
         )]
@@ -1121,6 +1140,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             active_account,
             active_account_file,
             cache_affinity_ledger,
+            account_limits_database,
+            account_limits_device_id,
+            account_limits_agent,
             monitor_bootstrap,
             proxy_note,
             remote_proxy,
@@ -1199,6 +1221,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     active_account,
                     active_account_file,
                     cache_affinity_ledger,
+                    account_limits_database,
+                    account_limits_device_id,
+                    account_limits_agent,
                 },
                 monitor_bootstrap,
                 proxy_note,
@@ -1647,6 +1672,12 @@ struct AccountCacheCliArgs {
     active_account_file: Option<PathBuf>,
     /// `--cache-affinity-ledger`.
     cache_affinity_ledger: bool,
+    /// `--account-limits-database`.
+    account_limits_database: Option<PathBuf>,
+    /// `--account-limits-device-id`.
+    account_limits_device_id: Option<String>,
+    /// `--account-limits-agent`.
+    account_limits_agent: Option<String>,
 }
 
 /// Where the ledger and its summary live under `--out-dir`.
@@ -1698,7 +1729,55 @@ fn build_account_cache_capture(
     } else {
         None
     };
-    Ok(llm_api_proxy::mitm::AccountCacheCapture { rewriter, ledger })
+    let limits = build_account_limit_recorder(args)?;
+    Ok(llm_api_proxy::mitm::AccountCacheCapture {
+        rewriter,
+        ledger,
+        limits,
+    })
+}
+
+/// The MITM's limit-header recorder (Account Limits Dashboard AL2), writing
+/// to the daemon database `--account-limits-database` names. The three
+/// `--account-limits-*` flags go together; none of them records nothing.
+fn build_account_limit_recorder(
+    args: &AccountCacheCliArgs,
+) -> Result<
+    Option<std::sync::Arc<llm_api_proxy::account_limits::AccountLimitRecorder>>,
+    Box<dyn std::error::Error>,
+> {
+    use llm_api_proxy::account_limits::{AccountLimitRecorder, DaemonDatabaseSink};
+    let invalid = |message: String| -> Box<dyn std::error::Error> {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into()
+    };
+    match (
+        &args.account_limits_database,
+        &args.account_limits_device_id,
+        &args.account_limits_agent,
+    ) {
+        (None, None, None) => Ok(None),
+        (Some(database), Some(device_id), Some(agent)) => {
+            let agent: ah_domain_types::AgentSoftware = agent
+                .parse()
+                .map_err(|_| invalid(format!("unknown --account-limits-agent '{agent}'")))?;
+            if device_id.trim().is_empty() {
+                return Err(invalid("--account-limits-device-id is empty".to_string()));
+            }
+            Ok(Some(std::sync::Arc::new(AccountLimitRecorder::new(
+                std::sync::Arc::new(DaemonDatabaseSink::new(
+                    database.clone(),
+                    ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                )),
+                agent,
+                device_id.trim().to_string(),
+            ))))
+        }
+        _ => Err(invalid(
+            "--account-limits-database, --account-limits-device-id and --account-limits-agent \
+             must be given together"
+                .to_string(),
+        )),
+    }
 }
 
 /// Run the credential broker process (TPWI **M20**).
@@ -10072,6 +10151,7 @@ timeline:
                 active_account: Some("a".to_string()),
                 active_account_file: None,
                 cache_affinity_ledger: true,
+                ..AccountCacheCliArgs::default()
             },
             dir.path(),
         )
@@ -10107,6 +10187,81 @@ timeline:
             assert!(
                 build_account_cache_capture(&args, dir.path()).is_err(),
                 "{args:?}"
+            );
+        }
+    }
+
+    /// Account Limits Dashboard AL2: the three `--account-limits-*` flags
+    /// parse, build the MITM's limit-header recorder together, and are
+    /// refused alone or with an unknown agent.
+    #[test]
+    fn raw_mitm_launch_account_limits_flags_build_the_recorder() {
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--account-limits-database",
+            "/tmp/daemon.sqlite",
+            "--account-limits-device-id",
+            "device-a",
+            "--account-limits-agent",
+            "claude",
+            "--",
+            "true",
+        ])
+        .expect("raw-tls-mitm-launch should accept the account limits flags");
+        let Commands::RawTlsMitmLaunch {
+            account_limits_database,
+            account_limits_device_id,
+            account_limits_agent,
+            ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        let args = AccountCacheCliArgs {
+            account_limits_database,
+            account_limits_device_id,
+            account_limits_agent,
+            ..AccountCacheCliArgs::default()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let capture = build_account_cache_capture(&args, dir.path()).expect("capture");
+        let recorder = capture.limits.expect("a limit-header recorder");
+        let observations = recorder.observations(
+            "work-a",
+            None,
+            [("anthropic-ratelimit-unified-5h-utilization", "0.5")],
+            1_000,
+        );
+        assert_eq!(observations[0].values.account_id, "claude:work-a");
+        assert_eq!(observations[0].values.device_id, "device-a");
+        assert!(
+            build_account_cache_capture(&AccountCacheCliArgs::default(), dir.path())
+                .expect("no flags")
+                .limits
+                .is_none()
+        );
+        for partial in [
+            AccountCacheCliArgs {
+                account_limits_device_id: None,
+                ..args.clone()
+            },
+            AccountCacheCliArgs {
+                account_limits_database: None,
+                ..args.clone()
+            },
+            AccountCacheCliArgs {
+                account_limits_agent: Some("not-an-agent".to_string()),
+                ..args.clone()
+            },
+        ] {
+            assert!(
+                build_account_cache_capture(&partial, dir.path()).is_err(),
+                "{partial:?}"
             );
         }
     }

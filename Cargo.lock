@@ -750,6 +750,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-account-limits"
+version = "0.6.15"
+dependencies = [
+ "ah-domain-types",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "uuid",
+]
+
+[[package]]
 name = "ah-acp-bridge"
 version = "0.6.15"
 dependencies = [
@@ -1197,6 +1210,7 @@ dependencies = [
  "agentharborfs-core",
  "agentharborfs-proto",
  "ah-access-pointd",
+ "ah-account-limits",
  "ah-acp-bridge",
  "ah-activation-store",
  "ah-agents",
@@ -1808,6 +1822,7 @@ name = "ah-credentials"
 version = "0.6.15"
 dependencies = [
  "aes-gcm",
+ "ah-account-limits",
  "ah-authenticator",
  "ah-config-types",
  "ah-cred-test-server",
@@ -2511,6 +2526,7 @@ dependencies = [
 name = "ah-local-db"
 version = "0.6.15"
 dependencies = [
+ "ah-account-limits",
  "ah-activation-store",
  "ah-connectivity",
  "ah-credentials",
@@ -3308,6 +3324,7 @@ dependencies = [
  "agentharborfs-cas",
  "agentharborfs-core",
  "ah-access-pointd",
+ "ah-account-limits",
  "ah-acp-bridge",
  "ah-agents",
  "ah-ampa-manifest",
@@ -11861,12 +11878,14 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 name = "llm-api-proxy"
 version = "0.6.15"
 dependencies = [
+ "ah-account-limits",
  "ah-agents",
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-config-types",
  "ah-core",
+ "ah-cred-test-server",
  "ah-credential-broker",
  "ah-credentials",
  "ah-domain-types",

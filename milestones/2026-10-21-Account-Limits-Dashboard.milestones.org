@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: AL0 done (spec and plan), revised after the manager's AL0 review: the milestones are reordered so a read-only dashboard (AL1-AL5) lands before the collectors. The developer should confirm the goals AL-AREQ1..AL-AREQ8 (proposed) and the Open Questions in specs/Account-Limits-Dashboard.md (the WebUI refresh POST auth, setup-token use of /api/oauth/usage, the refresh-enabled default, which device daemons run the scheduler, duplicate accounts). Then start AL1 (limit store). The stash AL1-partial-before-AL0-revision predates this renumbering and the move of the model into the ah-account-limits crate; reconcile it with the revised AL1 before reusing it.
+  :next_steps: AL1 is partially completed: crate ah-account-limits, the store, migration 20261021000100_account_limits, the legacy import at daemon start, and the live-limited merge rule (a newer limited reading is never hidden by an older one) are implemented, and every SQLite and pure test passes. The PostgreSQL legs passed on 2026-10-21 against a throwaway PostgreSQL started by scripts/with-ephemeral-postgres.sh directly (no snapshot daemon, no run-test-suite.sh): ah-local-db account_limits_store, account_limit_changes (with a new PostgreSQL watcher test) and migration_policy 15 passed, ah-migrate 7 passed, ah-rest-server dependencies 16 passed. The platform lock landed as platform agents 657a62b and the pin here moved to it. Only the just-recipe legs (run-test-suite.sh needs the snapshot daemon) remain for AL1. The review (2026-10-21) found the merge rule sound, added a property test that pins its bounded cost, and confirmed that the four failing ah-credentials tests fail identically on origin/agents. AL2 (passive proxy header recording) is partially completed: the shared header table, the proxy recorder (sink a) on the base-URL and MITM paths, the inference fixture and every verification test pass under cargo nextest; the two just-recipe legs are pending on the same snapshot daemon, and its NEEDS-LIVE step (one ah claude and one ah codex prompt, then read account_limit_windows) is the operator's. A pre-existing proxy defect found while testing is recorded in issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. The AL2 review (2026-10-21) kept a spent lower-priority allowance (-slow-budget-*) from lengthening a 5-hour wait-out, kept an explicit rejected status through an out-of-range utilization, removed a panic on huge Go durations, pinned the classifier fixtures by hand, and recorded the pre-existing overage semantics question in issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (the NEEDS-LIVE step reports the live overage row). AL3 (read-only REST list, one account and SSE) is partially completed: the three routes under /api/v1/account-limits as an SDS5 data endpoint of the account-limits source, cross-process change detection (an in-process broadcast plus a PRAGMA data_version watcher, ah_local_db::account_limit_changes), the TypeScript client and the API documentation are done, and every AL3 test passes under cargo nextest; the just-recipe leg and the PostgreSQL watcher wait on the same snapshot daemon. The AL3 review (2026-10-21) replaced the PostgreSQL watcher's fingerprint (row counts and newest updated_at_ms, which missed an update stamped no later than the maximum) with a digest of every row's xmin, made the watcher-stop test observe the stop, and added the unreadable-registry 503 leg and a real-daemon test of the registry wiring. AL2 gained the missing automated test of ah agent start filling SessionAccountBinding.device_id. AL4 (read-only ah credentials status: table, --json, --watch, offline fallback) is partially completed: every AL4 test passes under cargo nextest against a daemon the command itself starts; the just-recipe leg waits on the same snapshot daemon. The AL4 review (2026-10-21) fixed the 12-hour GUI token every run left behind (a polling script would have exhausted the daemon's 4096 UI secrets and locked the WebUI and GUI out) with a connection-bound GUI token the daemon revokes when the minting control connection closes, made a credits window print its balance (unit, unlimited) and never a percentage, and made an offline database without the account limits store a clear error. AL5 (the read-only WebUI dashboard, /portal/account-limits, and the Electron token for /api/v1/account-limits) is partially completed: every deliverable is done and every automated verification passes, including the Playwright e2e against the mock server through just webui-test (the mock server gained /__mock__/account-limits seeding through the real store and a WebUI sign-in through the real ui-login exchange); only its NEEDS-LIVE step remains. The AL5 review (2026-10-21) added a real-server test that the /__mock__ account-limits and login-code routes answer 404 outside the mock server, made the page update its cards in place rather than recreating them every second (which closed expanded sections and dropped focus), and made the polling fallback reopen a stream the browser gave up on. Next: AL6. The developer should still confirm the goals AL-AREQ1..AL-AREQ8 and the Open Questions. The stash AL1-partial-before-AL0-revision is superseded by this implementation and can be dropped once AL1 lands.
   :last_updated: 2026-10-21
-  :current_milestone: AL1
-  :executive_summary: Planned. Spec drafted (AL0) and revised after review. AL1-AL5 deliver a read-only dashboard fed by passive proxy headers (store, proxy recording, REST, CLI, WebUI). AL6-AL9 add data with no scheduler, AL10-AL14 active collection, AL15-AL17 multi-device sync, AL18-AL21 deferrable work. Nothing implemented yet.
+  :current_milestone: AL5
+  :executive_summary: AL1-AL5 partially completed: store, proxy recording, REST/SSE, CLI, WebUI done; Postgres legs pass; just-recipe legs need sudo; live checks pending.
   :END:
 
 * Introduction
@@ -218,7 +218,7 @@
 
 ** AL1: Limit-window store, pure model crate, merge key and legacy import
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on:
    :complexity: medium
    :END:
@@ -231,83 +231,166 @@
     - the migration applies and rolls back on SQLite and Postgres;
     - the store round-trips windows, history and credential facts;
     - the merge key passes its property and counterexample tests;
+    - a newer limited observation is never hidden by an older non-limited
+      one of the same window, even without a reset time (added after the
+      AL0 review: a 429 with no reset headers lost to an older =ok= row);
     - an existing =accounts.toml= snapshot is imported once, and only once;
     - the dependency closure of =ah-account-limits= excludes =ah-credentials=;
     - no existing writer or reader of =telemetry.rate_limits= changes. That
       happens in AL9.
 
 *** Deliverables
-    - [ ] New crate =crates/ah-account-limits= (workspace member and workspace dependency). It depends on neither =ah-credentials= nor =ah-local-db=. Modules =model.rs=, =merge.rs=, =freshness.rs=, containing:
+    - [x] New crate =crates/ah-account-limits= (workspace member and workspace dependency). It depends on neither =ah-credentials= nor =ah-local-db=. Modules =model.rs=, =merge.rs=, =freshness.rs=, containing:
       - =WindowKind=, =LimitProvider=, =LimitSource=, =CredentialShape=, =WindowObservation=, =CredentialFacts=;
       - =limit_provider_for(agent, shape)=; =ah-credentials= computes the =CredentialShape= from =credential_info_from_stored=;
       - =merge::merge_key(row)= exactly as the spec's merge rule (instance bucket by kind, corrected observed_at, source rank, device_id, observation_id), with =future_skew= rows excluded;
       - =classify_freshness= (held, rolled over, fresh, stale) with the budget rule of spec § Staleness;
       - =availability()= returning ={state, available_at_ms, reason, stale}=, and the four-group availability sort.
-    - [ ] Migration =<ts>_account_limits.{up,down}.sql= in =crates/ah-local-db/migrations/= and =migrations/postgres/=. =<ts>= is a version after the migration head on =agents= at the moment it lands (=20261021000001= today), and it is never renumbered afterwards (issues/2026-10-20-renumbered-wa5-migration-locks-out-databases-migrated-before-it-landed.org; =docs/Database-Migrations.md= § Rules). If =agents= gains a later migration before this lands, take a newer version before landing, never after. It creates, with the columns, CHECKs and indexes of spec § Data model:
+    - [x] Migration =<ts>_account_limits.{up,down}.sql= in =crates/ah-local-db/migrations/= and =migrations/postgres/=. =<ts>= is a version after the migration head on =agents= at the moment it lands (=20261021000001= today), and it is never renumbered afterwards (issues/2026-10-20-renumbered-wa5-migration-locks-out-databases-migrated-before-it-landed.org; =docs/Database-Migrations.md= § Rules). If =agents= gains a later migration before this lands, take a newer version before landing, never after. It creates, with the columns, CHECKs and indexes of spec § Data model:
       - =account_limit_windows=
       - =account_limit_observations= (with =future_skew=)
       - =account_credential_facts=
       - =account_limit_collector_state=
       - =account_limit_sync_cursors= (device side) and =account_limit_sync_devices= (server side)
-    - [ ] Store =crates/ah-local-db/src/account_limits.rs= (=AccountLimitStore=), in the =LlmProxyStore= pattern, providing:
+    - [x] Store =crates/ah-local-db/src/account_limits.rs= (=AccountLimitStore=), in the =LlmProxyStore= pattern, providing:
       - =record_observation=, which appends history under the dedup rule and replaces the latest row when the incoming =merge_key= is greater;
       - =latest_windows= (all accounts, or one) and =history= (a plain bounded read; no pruning until AL18);
       - =upsert_credential_facts=;
       - collector-state accessors;
       - =next_local_seq=.
-    - [ ] One-time, idempotent import of =HealthTelemetry::rate_limits= and =plan_tier= from =accounts.toml= (=source = legacy_accounts_toml=), run at daemon start. The function that reads the registry and produces observations lives in =ah-credentials=; the daemon runtime records them.
-    - [ ] A test that runs =cargo metadata --format-version 1= and fails when the dependency closure of =ah-account-limits= contains =ah-credentials= or any crate that depends on it.
+    - [x] One-time, idempotent import of =HealthTelemetry::rate_limits= and =plan_tier= from =accounts.toml= (=source = legacy_accounts_toml=), run at daemon start. The function that reads the registry and produces observations lives in =ah-credentials=; the daemon runtime records them.
+    - [x] A test that runs =cargo metadata --format-version 1= and fails when the dependency closure of =ah-account-limits= contains =ah-credentials= or any crate that depends on it.
+    - [x] The merge key's live-limited rule (spec merge rule, component 1, "A newer limited reading is never hidden by an older one"), with named tests.
 
 *** Verification
     - test_name: test_account_limits_migrations_apply_and_roll_back_on_both_backends
       file: crates/ah-local-db/tests/account_limits_store.rs
       description: Applies and reverts the migration on SQLite and on ephemeral Postgres; the tables, CHECKs and unique keys exist after up and are gone after down.
-      status: pending
+      status: passing (2026-10-21, both legs: DATABASE_URL from scripts/with-ephemeral-postgres.sh, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-local-db --test account_limits_store --test account_limit_changes --test migration_policy: 15 passed; again after merging origin/agents 145a88fa3f: 15 passed)
       vacuity_guard: Asserts a row insert succeeds after up and that a CHECK-violating window_kind is rejected.
       negative_control: The same schema assertions run against a database migrated only to the previous head, which lacks every account_limit table.
+    - test_name: test_store_round_trips_windows_history_and_facts_on_both_backends
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: Windows, history, replay, a server-numbered local_seq, per-device credential facts and collector state round-trip on SQLite and PostgreSQL.
+      status: passing (2026-10-21, both legs, same run as above)
     - test_name: test_merge_key_prefers_newer_window_instance_over_later_observation
       file: crates/ah-account-limits/src/merge.rs
       description: A delayed observation of the previous window instance (a reset one period earlier) never replaces the current instance, even with a later observed_at. Within one instance the later observed_at wins; equal times fall to source rank, then the smaller device_id, then the smaller observation_id.
-      status: pending
+      status: passing
       falsifying_mutation: Ordering the key by observed_at before the instance bucket makes the delayed-batch case red.
     - test_name: test_merge_key_resolves_the_al0_non_transitive_counterexample
       file: crates/ah-account-limits/src/merge.rs
       description: Rows A, B and C of one rolling_5h window with resets at 0 s, 100 s and 200 s, observed in the order C, B, A, yield the same latest row for all six arrival orders.
-      status: pending
-      falsifying_mutation: Re-introducing the AL0 rule (compare reset_at only when the two differ by more than 120 s) makes at least one order disagree.
+      status: passing
+      falsifying_mutation: Re-introducing the AL0 rule (compare reset_at only when the two differ by more than 120 s) makes at least one order disagree; the test asserts this of the AL0 rule itself.
     - test_name: test_merge_key_is_order_independent
       file: crates/ah-account-limits/src/merge.rs
       description: Property test (proptest). For generated observation sets that include rows without reset_at, equal observed_at values and future_skew rows, every permutation yields the same latest row per window.
-      status: pending
+      status: passing
+    - test_name: test_merge_key_newer_limited_without_reset_replaces_older_ok_with_reset
+      file: crates/ah-account-limits/src/merge.rs
+      description: A 429-style limited reading with no reset time replaces an older ok reading with a reset time, in both arrival orders and for every periodic window kind, whichever bucket the older reset falls in.
+      status: passing
+      falsifying_mutation: Giving a limited row without reset_at the no-instance value (the pre-fix rule) makes it red.
+    - test_name: test_merge_key_newer_limited_is_not_hidden_by_older_rows_of_a_later_reset_bucket
+      file: crates/ah-account-limits/src/merge.rs
+      description: When two readings of one instance straddle a bucket boundary, a newer limited reading with the earlier reset still replaces an older ok reading with the later reset.
+      status: passing
+    - test_name: test_merge_key_live_limited_row_yields_to_the_next_instance_and_later_buckets
+      file: crates/ah-account-limits/src/merge.rs
+      description: The bounded cost of the rule. A live limited row is replaced by a later reading whose reset is past the end of its observation bucket, by every reading observed at or after that end, and by a newer limited reading; it outranks only a later reading that rolls over before that end. A limited row whose reset had passed when observed is not live.
+      status: passing
+    - test_name: test_merge_key_newer_live_limited_row_is_never_hidden
+      file: crates/ah-account-limits/src/merge.rs
+      description: Property test (proptest). In generated windows, no live limited row is observed after the row the merge key selects.
+      status: passing
+    - test_name: test_merge_key_live_limited_cost_is_exactly_bounded
+      file: crates/ah-account-limits/src/merge.rs
+      description: Property test (proptest), added in review. Against every later reading, a live limited row loses exactly when that reading is live limited or resets at or after the end E of the limited row's observation bucket, and wins otherwise (a reset before E, or none). This pins the bounded cost the spec states.
+      status: passing
+    - test_name: test_store_newer_limited_observation_without_reset_replaces_older_ok_row
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: Through the real store on a SQLite file, in both arrival orders, a newer limited weekly reading without reset becomes the latest row over an older ok reading, and availability reads unknown (limited_reset_unknown), not available.
+      status: passing
+    - test_name: test_store_latest_row_is_order_independent
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: Four observations (two devices at one time, an older reading, a delayed previous-instance reading) recorded in four orders leave the same latest row.
+      status: passing
+    - test_name: test_store_future_skew_rows_stay_in_history_only
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: An observation more than 60 s in the database's future is kept in history with future_skew = 1 and never becomes the latest row.
+      status: passing
     - test_name: test_freshness_held_rolled_over_fresh_and_stale
       file: crates/ah-account-limits/src/freshness.rs
       description: A limited window with a future reset_at observed 3 days ago is held, not stale. A window whose reset passed after its observation is rolled over, with presumed 0 % and status unknown. An ok window observed 20 minutes ago is stale with no scheduler and fresh when the account's computed interval is 2 h.
-      status: pending
+      status: passing
       falsifying_mutation: Classifying by age before checking held makes the 3-day-old limited window stale and the test red.
     - test_name: test_availability_sort_orders_fresh_now_stale_now_soonest_then_unknown
       file: crates/ah-account-limits/src/freshness.rs
       description: The sort puts fresh available accounts first (lowest peak usage first), then stale available accounts, then held accounts by earliest reset, then unknown and signed-out accounts.
-      status: pending
+      status: passing
     - test_name: test_store_dedups_identical_observations_within_ten_minutes
       file: crates/ah-local-db/tests/account_limits_store.rs
       description: 1 000 identical proxy observations within 10 minutes produce one history row and advance the latest row's observed_at; one more after 10 minutes appends a second row.
-      status: pending
+      status: passing
       vacuity_guard: Asserts that a value change inside the dedup period does append a row.
     - test_name: test_legacy_accounts_toml_rate_limits_import_once
       file: crates/ah-local-db/tests/account_limits_store.rs
       description: A fixture accounts.toml with window_seconds 18000, 604800 and none imports as rolling_5h, weekly and other. A second daemon start imports nothing. plan_tier lands in account_credential_facts. accounts.toml is byte-identical afterwards.
-      status: pending
+      status: passing
     - test_name: test_ah_account_limits_dependency_closure_excludes_login_capable_crates
       file: crates/ah-account-limits/tests/dependency_closure.rs
       description: Reads cargo metadata and fails when ah-account-limits depends, directly or transitively, on ah-credentials or a crate that depends on it.
-      status: pending
+      status: passing
       falsifying_mutation: Adding ah-credentials to crates/ah-account-limits/Cargo.toml turns the test red.
     - test_name: just test-rust-package-focused ah-account-limits
       description: The pure model and dependency tests.
-      status: pending
+      status: pending (the recipe starts ephemeral Postgres, which the snapshot rule forbids here; the same tests ran with AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-account-limits, all passing)
     - test_name: just test-rust-package-focused ah-local-db account_limits
       description: The store and migration tests (ephemeral Postgres: apply the snapshot and disk rule).
-      status: pending
+      status: pending (the recipe runs through run-test-suite.sh, which needs the snapshot daemon; the same tests, PostgreSQL legs included, pass under cargo nextest against scripts/with-ephemeral-postgres.sh, above)
+
+*** Implementation Details
+    - The merge key is per-row and lexicographic, so it is a strict total
+      order and the store only compares the incoming row with the current
+      one. The live-limited rule changes component 1 only: every row's
+      instance is capped at its observation ceiling
+      =floor(observed_at / bucket) + 1=, and a live limited row (status
+      limited, reset absent or after observed_at) takes the ceiling. Proof
+      sketch and the bounded cost are in the spec and in =merge.rs=.
+    - The latest row is always replaced whole by the winning observation,
+      including a deduplicated one, so it is exactly one observation's
+      values. Deduplication only decides whether history gets a row.
+    - Availability gains =limited_reset_unknown= (state unknown) for a window
+      whose latest row is limited with no reset time; otherwise such an
+      account would read as available.
+    - =account_id= uses =AgentSoftware::cli_arg= (=claude:work-a=), not the
+      registry's serde spelling (=Claude=); the spec's Terminology now says so.
+    - Legacy import: observation ids are =ObservationId::derived= from
+      =(account_id, observed_at)=, so the store's replay check makes re-runs
+      no-ops without a marker table. The limit provider of an imported
+      account comes from =credential_kind= (a static key is an API key), since
+      the import never decrypts a credential. Facts rows are written only for
+      accounts with a =plan_tier=.
+    - The new tables are added to =UNSERVED_TENANT_TABLES= (=ah-migrate=) and
+      =REAL_HOSTED_UNSERVED_TENANT_TABLES= (=ah-rest-server=), as
+      =llm_proxy_*= were: no hosted path serves them.
+
+*** Key Source Files
+    - =crates/ah-account-limits/src/{model,merge,freshness}.rs=: the model, the merge key, freshness and availability.
+    - =crates/ah-account-limits/tests/dependency_closure.rs=: the structural "never logs in" check.
+    - =crates/ah-local-db/migrations/{,postgres/}20261021000100_account_limits.{up,down}.sql=: the schema.
+    - =crates/ah-local-db/src/account_limits.rs=: =AccountLimitStore=.
+    - =crates/ah-local-db/tests/account_limits_store.rs=: migration, store, merge-through-store and import tests.
+    - =crates/ah-credentials/src/account_limits.rs=: =credential_shape_from_stored= and =legacy_import=.
+    - =crates/ah-cli/src/daemon/account_limits_import.rs=: the daemon-start import (spawned from =runtime.rs=).
+
+*** Outstanding Tasks
+    - [x] Run the PostgreSQL legs. Done 2026-10-21 without the snapshot daemon (the campaign manager's decision for this review): a throwaway cluster from =scripts/with-ephemeral-postgres.sh= run directly, the tests by =cargo nextest= inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1=. =ah-local-db= =account_limits_store=, =account_limit_changes=, =migration_policy=: 15 passed; =ah-migrate=: 7 passed; =ah-rest-server --lib dependencies=: 16 passed. The =just test-rust-package-focused ah-local-db account_limits= recipe itself (through =run-test-suite.sh=) still waits on the snapshot daemon.
+    - [x] Done 2026-10-21: platform =agents= had moved to =3df7326=, so =origin/agents= was merged into =5cea5c3= (=cargo metadata --locked= still passes, and =origin/agents= still lacks the entry) and pushed as platform =agents= =657a62bf1076a418ebd7cdbebd821d4de64d34b9=; the pin bump here is =f50ac36d9f=. Was: push the platform lock commit =5cea5c3= ("build(deps): lock ah-account-limits for ah-local-db", parent =4d8413f=, the pinned platform commit; committed in the =platform= submodule on its local branch =account-limits=) to the platform repository's =agents= (a fast-forward while platform =agents= is still =4d8413f=; otherwise merge platform =agents= into it). Then bump the pin here in one commit, as =dacd050ad8= did: the gitlink and its five followers (=flake.lock= =nodes.platform.locked=, =tests/devops_modules_ci_contract.py=, the two =PLATFORM_IDENTITY_ORACLES=, and OT8's identity sentences in =milestones/Org-Team.milestones.org=), with the =narHash= and =lastModified= that =nix flake prefetch github:agent-harbor/platform/<rev> --json= reports; the =platform-pin-agreement= hook refuses anything less, and the prefetch needs the pushed commit, so the bump is not in the AL1 commit. It is needed: =ah-local-db= is a cross-workspace path dependency of the platform workspace, and without the entry =cargo metadata --locked= on =platform/Cargo.toml= fails with "cannot update the lock file" (checked 2026-10-21). Same pattern as =ah-foreign-sqlite= (platform =5b7fc13=).
+    - [x] Before landing, confirm no later migration landed on =agents=; renumber =20261021000100= only before landing, never after. Checked at review (2026-10-21, =agents= @ =1990a91d29=): the head there is still =20261021000001=. Rechecked when landing (2026-10-21, =agents= @ =145a88fa3f=): still the newest.
+    - Known failures not caused by AL1 (identical on a clean =origin/agents= @ =1990a91d29= checkout, 2026-10-21 review): =ah-credentials= =types::tests::test_usage_record_schema_round_trip= and =config_precedence_integration= =test_credentials_config_extraction_from_merged_config=, =test_config_precedence_user_over_system=, =test_config_precedence_repo_over_user=.
+    - Landing reruns (2026-10-21, after merging =origin/agents= =145a88fa3f= as =957e83bc23=; cargo nextest inside =scripts/nix-env.sh=, =AH_TEST_RESOURCE_GUARD=1=, PostgreSQL from =scripts/with-ephemeral-postgres.sh=): =ah-account-limits= 33 passed; =ah-local-db= =account_limits_store= + =account_limit_changes= + =migration_policy= 15 passed (both backends); =ah-migrate= 7 passed; =ah-rest-server --lib= dependencies, mock_account_limits, account_limits, data_auth, ui_login 27 passed; =llm-api-proxy --test account_limits_recording= 4 passed; =ah-rest-server --test account_limits_api --test data_endpoint_auth= 9 passed; =ah-cli --test credentials_status --test daemon_rest= 24 passed; =ah-cli --lib proxy_session_binding_carries_this_devices_id= 1 passed; =ah-server --lib= connection-bound token tests 2 passed; =ah-credentials= 337 passed, 3 failed (the three known =config_precedence_integration= failures above; =test_usage_record_schema_round_trip= passed this run); WebUI vitest (account-limits view model, page, dashboard component, nav registry, chat-history access) 53 passed; =js-libs/rest-client= =client.test.ts= 31 passed; Electron =daemon-ui-token.test.ts= (unit project) 7 passed.
 
 *** Modules to Study & Entry Points
     - =crates/ah-local-db/src/llm_proxy.rs= =LlmProxyStore= and =migrations/20261018000001_llm_proxy_tokens.up.sql=: the store and migration pattern; =src/migrations.rs= =SQLITE_MIGRATOR= / =POSTGRES_MIGRATOR=; =docs/Database-Migrations.md=.
@@ -318,7 +401,7 @@
 
 ** AL2: Passive recording of proxy limit headers
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL1
    :complexity: medium
    :END:
@@ -332,64 +415,117 @@
     request's status, body and outcome do not change when the sink fails.
 
 *** Deliverables
-    - [ ] =ah_account_limits::headers::parse_limit_headers(provider, headers)= covering:
+    - [x] =ah_account_limits::headers::parse_limit_headers(provider, headers, now_ms)= covering:
       - the Anthropic unified families =5h=, =7d=, =7d_oi= and =overage= (=-utilization= as a 0-1 fraction, =-reset= in Unix seconds, =-status=, =-surpassed-threshold=), rejecting a utilization outside =[0, 1.5]=;
       - the Anthropic API counters;
       - Codex =x-<limit_id>-{primary,secondary}-{used-percent,window-minutes,reset-at}= (with =-reset-after-seconds= accepted) and the credits headers;
       - =x-ratelimit-*=.
 
       Refactor =classify_upstream_fault= (=ah-credentials=) to use the same header table from =ah-account-limits=.
-    - [ ] =AccountLimitSink= trait with sink (a), a direct daemon-DB write when the session binding names the database. Sinks (b) and (c) are AL15 and AL17. Observations name =ProviderCredentialState.active_account_name= at request time.
-    - [ ] Hooks after =capture_response_headers= (=proxy.rs=) and at the =response.headers()= reads in =mitm.rs= =handle_http11_request= / =handle_h2_request=. The sink write is spawned off the response path; failures log at debug level.
-    - [ ] =ah-cred-test-server= inference fixture returning the unified and Codex header families on 200 responses.
+    - [x] =AccountLimitSink= trait with sink (a), a direct daemon-DB write when the session binding names the database. Sinks (b) and (c) are AL15 and AL17. Observations name =ProviderCredentialState.active_account_name= at request time.
+    - [x] Hooks after =capture_response_headers= (=proxy.rs=) and at the =response.headers()= reads in =mitm.rs= =handle_http11_request= / =handle_h2_request=. The sink write is spawned off the response path; failures log at debug level.
+    - [x] =ah-cred-test-server= inference fixture returning the unified and Codex header families on 200 responses.
 
 *** Verification
     - test_name: test_parse_limit_headers_anthropic_unified_windows
       file: crates/ah-account-limits/src/headers.rs
       description: The unified 5h, 7d, 7d_oi and overage headers map to rolling_5h, weekly, weekly/overage_included and overage. A utilization of 0.72 becomes used_percent 72, the reset seconds become reset_at_ms, and the status maps.
-      status: pending
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-account-limits: 30 passed; after the review, 32 passed)
       negative_control: A response with only API-key counters produces per_minute windows and no rolling_5h; a utilization of 72 (out of range) produces no window.
     - test_name: test_parse_limit_headers_codex_window_minutes_select_kind
       file: crates/ah-account-limits/src/headers.rs
       description: Primary at 300 minutes maps to rolling_5h, secondary at 10080 to weekly, and other lengths to other with window_seconds. A non-default limit id becomes the scope. The credits headers become a credits window.
-      status: pending
+      status: passing (2026-10-21)
     - test_name: test_fault_classifier_and_recorder_share_header_table
       file: crates/ah-credentials/src/limit_reset.rs
-      description: For every header fixture, classify_upstream_fault's exhausted windows equal the parse_limit_headers windows whose status is limited.
-      status: pending
+      description: For every header fixture, classify_upstream_fault's exhausted windows equal the parse_limit_headers windows whose status is limited (and that carry a reset time, since an exhausted window is a reset to wait for), and both equal a hand-written expectation per fixture (review, 2026-10-21), so the test pins what the table reads and not only that the two readers agree. The fixtures include a spent lower-priority allowance (=-slow-budget-*=) beside a rejected =5h=, which must wait for the 5-hour reset only, and a rejected =5h= with an out-of-range utilization, which must still count.
+      status: passing (2026-10-21, cargo nextest run -p ah-credentials: 333 passed, 4 failed, the four known pre-existing failures; after the review, ah-account-limits and ah-credentials together 365 passed, the same 4 failed)
+      vacuity_guard: Asserts that 12 of the 15 fixtures report exhausted windows, so the equality is not two empty lists.
     - test_name: e2e_proxy_records_limit_headers_on_successful_responses
       file: crates/llm-api-proxy/tests/account_limits_recording.rs
-      description: The real llm-api-proxy process, with a session binding to a temp daemon DB and the ah-cred-test-server inference fixture returning 200 with unified or Codex headers, records the expected latest windows after one request per family.
-      status: pending
+      description: The real llm-api-proxy process, with a session binding to a temp daemon DB and the ah-cred-test-server inference fixture returning 200 with unified or Codex headers, records the expected latest windows after one request per family. A second identical response advances observed_at_ms and appends no history row.
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p llm-api-proxy --test account_limits_recording: 4 passed)
       vacuity_guard: Asserts the window rows exist and carry source proxy_header and the bound account_id.
-      falsifying_mutation: Recording only on non-2xx statuses turns the test red.
+      falsifying_mutation: Recording only on non-2xx statuses turns the test red (checked 2026-10-21: this test and the failover test time out with no rows).
       allowed_mocks: ah-cred-test-server stands in for the provider (no real accounts, deterministic headers).
     - test_name: e2e_proxy_records_failover_account_not_launch_account
       file: crates/llm-api-proxy/tests/account_limits_recording.rs
       description: A session bound to work-a fails over to work-b on a 429; the next 200's headers are recorded under work-b, and work-a keeps its limited window.
-      status: pending
+      status: passing (2026-10-21)
     - test_name: e2e_proxy_request_unaffected_when_limit_sink_fails
       file: crates/llm-api-proxy/tests/account_limits_recording.rs
-      description: With an unwritable database path, the proxied response's status and body are byte-identical to the no-sink run.
-      status: pending
+      description: With an unwritable database path, the proxied response's status and body are byte-identical to the no-sink run, for a 200 and for an upstream 429.
+      status: passing (2026-10-21)
+      vacuity_guard: Waits for the proxy's debug log of the failed write, so the sink was attempted and failed.
+    - test_name: mitm_records_limit_headers_for_the_attributed_account
+      file: crates/llm-api-proxy/tests/account_limits_recording.rs
+      description: Added. The raw TLS MITM listener, over real TLS, records the limit headers of an HTTP/1.1 and an HTTP/2 inference response under the launcher's credentials account; a changed value appends history.
+      status: passing (2026-10-21)
+    - test_name: raw_mitm_launch_account_limits_flags_build_the_recorder
+      file: crates/llm-api-proxy/src/main.rs
+      description: Added. The three raw-tls-mitm-launch --account-limits-* flags parse and build the recorder together, and are refused alone or with an unknown agent.
+      status: passing (2026-10-21)
+    - test_name: inference_fixture_scripts_limit_headers_per_credential
+      file: crates/ah-cred-test-server/tests/mock_server.rs
+      description: Added. The inference fixture answers each presented credential with its scripted status and headers in both provider shapes, counts calls per scripted account, and never echoes a credential.
+      status: passing (2026-10-21, cargo nextest run -p ah-cred-test-server: 23 passed)
+    - test_name: proxy_session_binding_carries_this_devices_id_for_limit_recording
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: Added after the AL2 review (2026-10-21). The real argument parser, a real stored account (invented key) and the real binding builder: a launch the daemon registry tracks sends =/prepare-session= a =session_account_binding= whose =device_id= is this host's id, derived independently with =ah_device_id= from the enrollment state directory, in its wire form as the proxy decodes it, and the same on a second launch. Without the registry row the binding carries no device id and no database.
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --lib proxy_session_binding_carries_this_devices_id: 1 passed)
+      falsifying_mutation: A binding built with =device_id: None= (=proxy_session_account_binding=) fails the equality with this host's id (checked 2026-10-21 by the AL3 review: red at the =binding.device_id= assertion, left None).
     - test_name: just test-rust-package llm-api-proxy account_limits
       description: Proxy recording tests (they spawn helper binaries).
-      status: pending
+      status: pending (the recipe runs through run-test-suite.sh, which the snapshot rule forbids here; the same tests passed under cargo nextest, see above. After the review, llm-api-proxy, ah-cred-test-server and ah-account-limits under cargo nextest, with the helper binaries built by hand (cargo build -p ah-credential-broker --bins and -p ah-command-trace-shim): 925 passed, 1 failed, the temp-directory flake below, which passes alone)
     - test_name: just test-rust-package-focused ah-account-limits headers
       description: The header parser tests.
-      status: pending
+      status: pending (blocked by the snapshot rule; the same tests passed under cargo nextest)
+
+*** Implementation Details
+    - =parse_limit_headers= takes =now_ms= besides the provider and headers, to anchor relative resets (=x-ratelimit-reset-*=, Codex =-reset-after-seconds=). The provider selects the families a response is read for (=HeaderFamily::for_provider=); =LimitProvider::Unknown= reads all, which the fault classifier uses.
+    - Statuses: the Anthropic =-status= decides when present (=allowed= past =-surpassed-threshold= or at 80 % reads =warning=); otherwise =used_percent= decides (=limited= at 100 %, =warning= at 80 %). An exhausted counter (=remaining= 0) is =limited=. A Codex window without =-window-minutes= takes its slot's conventional kind (primary =rolling_5h=, secondary =weekly=), as =limit_reset= always assumed. Codex =other= windows are scoped by slot (=primary=, =codex_other/primary=) so that two unusual windows stay two windows. An unknown unified label becomes an =other= window scoped by the label, whose status only an explicit =-status= sets: Claude Code 2.1.300 also receives =-slow-budget-utilization= (its lower-priority allowance) and =-grace-5h-utilization=, and a full one of those refuses no request. =-status= values other than =allowed=, =allowed_warning= and =rejected= (=-slow-status: active=) are ignored. An out-of-range =-utilization= drops its window, except that an explicit =rejected= keeps the window without a share, so the fault classifier never loses a refusal. The aggregate =anthropic-ratelimit-unified-status= stands in for its =representative-claim= window only when that window has no headers of its own.
+    - A credits balance is stored in =limit_value= with status =ok=: running out of credits does not refuse requests (the plan windows say when that happens). AL4/AL5 render it as a balance.
+    - RFC 3339 and Go-duration parsing moved into =ah_account_limits::headers= (=parse_reset_time_ms=, =parse_go_duration=). The RFC 3339 parser is hand-written, so =ah-account-limits= gains no dependency and the platform lock (5cea5c3) needs no change.
+    - =classify_upstream_fault= now derives its window-header exhausted windows from the table. Behavior changes only at the edges the old code skipped, and each can only add an exhausted window whose reset the account really waits for: an aggregate unified status names its claimed window even when another window is rejected (the claim is the provider's own statement about that window); one of the four Claude Code windows with no =-status= at 100 % or more counts as exhausted (as a Codex window at 100 % always did); a Codex window of a non-default limit id at 100 % counts (as Anthropic's model-specific windows always did); and a Codex window's kind follows =-window-minutes= when present. The RAR wait-out reads the latest reset among the exhausted windows, as before. The review (2026-10-21) found and closed one more edge: the AL2 table first read a full =-slow-budget-utilization= as a limited =other= window, which would have made a spent lower-priority allowance lengthen a 5-hour wait to its weekly reset.
+    - The rejected =overage= window was already counted as exhausted before AL2; that overage is an alternative to the plan windows rather than another window to wait for is recorded, not fixed here: issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org.
+    - Attribution in the credential-switching loop uses the account the loop installed in the request's headers (=active_account=), not a fresh read of the session state, so a switch made meanwhile by another request of the same session cannot move it.
+    - Attribution: =SessionManager::serving_account= reads =ProviderCredentialState.active_account_name=, else the binding's =associated_account=, before the request is sent, and never the ="primary"= placeholder. The account label becomes =account_id(agent, account_label(name))=. The agent comes from =rate_limit_wait_out.agent=, the device id from a new =SessionAccountBinding.device_id= that =ah agent start= fills with =servers_proxy::this_device_id= (best effort: without it the session records nothing). The limit provider comes from the agent and the provider's =auth_mode= and API format.
+    - Sink (a), =DaemonDatabaseSink=, opens (and migrates) the database lazily on the first write and retries a failed open on the next response; it never fails =/prepare-session=. The recorder lives per session API key beside the session ledger.
+    - MITM: the recorder is =AccountCacheCapture.limits=, configured by =raw-tls-mitm-launch --account-limits-database/--account-limits-device-id/--account-limits-agent=, and attributes to the active =--account-credential= profile, else =--credential-account=. Hooks are at the HTTP/1.1, HTTP/2 and WebSocket-upgrade response reads, for inference endpoints only. =ah agent start= does not pass these flags yet, because its MITM launches carry no credentials account today (=AH_CREDENTIAL_ACCOUNT= is never set by the launcher); the base-URL proxy is the path =ah claude= and =ah codex= take with a stored account.
+
+*** Key Source Files
+    - =crates/ah-account-limits/src/headers.rs=: the header table, =HeaderWindow::into_observation=, the reset-time parsers.
+    - =crates/ah-credentials/src/limit_reset.rs=: =classify_upstream_fault= over the table; =test_fault_classifier_and_recorder_share_header_table=.
+    - =crates/llm-api-proxy/src/account_limits.rs=: =AccountLimitSink=, =DaemonDatabaseSink=, =AccountLimitRecorder=.
+    - =crates/llm-api-proxy/src/proxy.rs=: =send_provider_request_recorded=, =SessionManager::serving_account=, =provider_credential_shape=.
+    - =crates/llm-api-proxy/src/mitm.rs=: =record_account_limit_headers= and its three call sites.
+    - =crates/llm-api-proxy/src/main.rs=: the =--account-limits-*= flags (=build_account_limit_recorder=).
+    - =crates/llm-api-proxy/src/rate_limit_wait.rs=: =SessionAccountBinding.device_id=; =crates/ah-cli/src/agent/start.rs=: =proxy_limit_device_id=.
+    - =crates/ah-cred-test-server/src/inference.rs=: the inference fixture.
+    - =crates/llm-api-proxy/tests/account_limits_recording.rs=: the end-to-end tests.
+
+*** Outstanding Tasks
+    - [ ] Run =just test-rust-package llm-api-proxy account_limits= and =just test-rust-package-focused ah-account-limits headers= once this worktree's ah-fs-snapshots daemon runs (2026-10-21: not running, and =sudo= unusable, "AL2 BLOCKED: snapshot daemon needs operator sudo").
+    - [ ] The NEEDS-LIVE step below.
+    - Settled by the review (2026-10-21), none caused by AL2 (=git diff origin/agents HEAD= is empty for =crates/llm-api-proxy= and =crates/ah-domain-types=, and AL2 does not touch these paths): =t_a_granted_session_runs_the_broker_under_its_own_account= and =t_third_party_sentinel_sweep= pass once their helper binaries exist (=ah-credential-broker-isolation-probe=; the =ah-command-trace-shim= cdylib, which =cargo build --bins= does not produce); =test_openai_responses_api_format= asserted a stale literal model (the scenario player answers with =model_defaults::OPENAI= since 2026-10-12) and now asserts the default; =t_binding_without_a_resolved_directory_creates_nothing= snapshots the shared temporary directory, so other tests' =.tmpXXXX= directories appearing during a parallel run fail it, while it passes alone (a pre-existing test-design flake).
+    - Found while testing, recorded, not fixed here: issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. Two non-switching sessions of one provider base URL share the first session's credential and the last session's binding, so the recorder can attribute one account's headers to the other in that state.
+    - Recorded by the review, not fixed here: issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (a rejected =overage= window is waited for as if it were a plan window; predates AL2 in the classifier, and AL2 records it).
+    - Resolved after the review (2026-10-21): =proxy_session_binding_carries_this_devices_id_for_limit_recording= (=crates/ah-cli/src/agent/start_tests.rs=) covers =ah agent start= adding =device_id= to the binding (=proxy_limit_device_id=); the NEEDS-LIVE step still covers the live path end to end.
 
 *** Manual steps required
     NEEDS-LIVE (the operator, on their workstation, with their own accounts; this is the passive header collector, so it is checked live like every other collector):
 
     1. Run one short prompt each through =ah claude= (a Claude subscription account) and =ah codex= (a ChatGPT account).
     2. Read the recorded windows from the daemon database (see "The daemon database" in the Introduction; =ah credentials status= arrives in AL4):
-       =sqlite3 -readonly <daemon.sqlite> "SELECT account_id, window_kind, scope, used_percent, status, datetime(reset_at_ms/1000,'unixepoch'), source FROM account_limit_windows ORDER BY account_id"=
+       =sqlite3 -readonly <daemon.sqlite> "SELECT account_id, window_kind, scope, used_percent, status, datetime(reset_at_ms/1000,'unixepoch'), observed_at_ms, source FROM account_limit_windows ORDER BY account_id"=
     3. Success looks like this:
        - each account used in step 1 has =rolling_5h= and =weekly= rows with =source= =proxy_header=;
        - =used_percent= and the reset times match Claude Code's =/usage= and Codex's =/status= within one percentage point and one minute. This confirms the 0-1 scale of the Anthropic =-utilization= headers; if it does not match, the operator reports the percentage =/usage= showed and the stored =used_percent=, with no other part of the response;
-       - =observed_at_ms= advances on a second prompt while the history table gains no row (deduplication).
-    4. Run =sqlite3 -readonly <daemon.sqlite> .dump | grep -iE 'account_limit|account_credential' | grep -Ei 'bearer|sk-ant|ya29|eyJ'=. It must print nothing.
+       - =observed_at_ms= advances on a second prompt while =account_limit_observations= gains no row (deduplication): =sqlite3 -readonly <daemon.sqlite> "SELECT count(*) FROM account_limit_observations"= prints the same number before and after the second prompt.
+       - Also report, for the Claude account, whether an =overage= row exists, its =status= and its reset date, and whether that account has extra usage turned on. This settles issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org; it is information, not a pass/fail condition.
+    4. Check that no credential reached the limit tables. This prints a count only, never a matching line:
+       =sqlite3 -readonly <daemon.sqlite> .dump | grep -E '^INSERT INTO "?account_(limit|credential)' | grep -cE 'Bearer |sk-ant-|ya29\.|eyJ[A-Za-z0-9_-]{10,}|sess-[A-Za-z0-9]{10,}'=
+       It must print =0=. If it prints anything else, do not open the dump; report the number only.
 
 *** Modules to Study & Entry Points
     - =crates/llm-api-proxy/src/proxy.rs= =capture_response_headers=, =cached_rate_limits=, =ProviderCredentialState::active_account_name=, the failover that sets it; =src/rate_limit_wait.rs= =SessionAccountBinding=, =SessionAccountLedger=.
@@ -400,7 +536,7 @@
 
 ** AL3: Read-only REST API and SSE
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL2
    :complexity: medium
    :END:
@@ -415,34 +551,78 @@
     exists yet.
 
 *** Deliverables
-    - [ ] Contract types =crates/ah-rest-api-contract/src/account_limits.rs= (the list shape of spec § REST API, with =availability.stale=), utoipa registration, and handlers =handlers/account_limits.rs= in =account_limits_routes()=.
-    - [ ] Every account in the registry is listed, including those with no window (=no_limit_source= or no observation yet); credentials come from =account_credential_facts= rows (seeded in tests; filled by AL6).
-    - [ ] Register the =account-limits= source in =data_endpoint_sources= (=data_auth.rs=).
-    - [ ] The SSE stream with =snapshot=, =window_updated= and =credentials_updated= and a 15 s keep-alive. Change detection combines an in-process broadcast with the =PRAGMA data_version= watcher of spec § REST API, because the proxy writes from another process.
-    - [ ] TS types and the client methods =listAccountLimits= and =subscribeAccountLimits= in =js-libs/rest-client=; =specs/REST-Service/API.md= updated.
+    - [x] Contract types =crates/ah-rest-api-contract/src/account_limits.rs= (the list shape of spec § REST API, with =availability.stale=), utoipa registration, and handlers =handlers/account_limits.rs= in =account_limits_routes()=.
+    - [x] Every account in the registry is listed, including those with no window (=no_limit_source= or no observation yet); credentials come from =account_credential_facts= rows (seeded in tests; filled by AL6).
+    - [x] Register the =account-limits= source in =data_endpoint_sources= (=data_auth.rs=).
+    - [x] The SSE stream with =snapshot=, =window_updated= and =credentials_updated= and a 15 s keep-alive. Change detection combines an in-process broadcast with the =PRAGMA data_version= watcher of spec § REST API, because the proxy writes from another process.
+    - [x] TS types and the client methods =listAccountLimits= and =subscribeAccountLimits= in =js-libs/rest-client=; =specs/REST-Service/API.md= updated.
 
 *** Verification
     - test_name: e2e_account_limits_list_and_account_over_rest
       file: crates/ah-rest-server/tests/account_limits_api.rs
-      description: Against RestHarness with a fixture registry and seeded windows, the list and one account return the spec shape, availability included; a registry account with no windows appears with no_limit_source or an empty window list.
-      status: pending
+      description: Against a real server (=Server::with_state= over =DefaultServerDependencies=, real SQLite, a real =accounts.toml= registry with credential files in a temporary directory) with seeded windows, facts and a collector row, the list and one account return the spec shape, availability included; a registry account with no windows appears with an empty window list and availability unknown/no_source, a Gemini API key with no_limit_source, and an account only the store knows is listed too. The four-group availability sort, the provider sort, the provider and agent filters and changed_since select as documented; an unknown sort is 400 and an unknown account 404.
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --test account_limits_api: 4 passed)
+      allowed_mocks: none; the RestHarness of the plan is replaced by the same real-server setup =data_endpoint_auth.rs= uses, because the test needs the session listener's token issuer and the registry configuration.
     - test_name: e2e_account_limits_sse_sees_writes_from_another_process
       file: crates/ah-rest-server/tests/account_limits_api.rs
-      description: The first frame is the snapshot. A window recorded through a second, independent database connection (standing in for the proxy process) produces window_updated within 3 s. A keep-alive arrives on an idle stream.
-      status: pending
-      falsifying_mutation: Removing the data_version watcher (broadcast only) makes the cross-connection assertion red.
+      description: The first frame is the snapshot. A window recorded through a second, independently opened database on the same file (standing in for the proxy process) produces window_updated within 3 s, so does a new account's first window, and facts written the same way produce credentials_updated with the account's new availability. A keep-alive arrives on an idle stream.
+      status: passing (2026-10-21)
+      falsifying_mutation: Removing the data_version watcher (broadcast only) makes the cross-connection assertion red (checked 2026-10-21: with the watcher never started, the test fails waiting for window_updated).
     - test_name: e2e_account_limits_endpoints_refuse_tenant_zero_and_session_tokens_without_grant
       file: crates/ah-rest-server/tests/account_limits_api.rs
-      description: No credential gives 401 data-auth-required. A session token without the account-limits grant gives 403. An AhUiToken, the ah_ui_session cookie (GET) and a validated API key succeed.
-      status: pending
+      description: No credential gives 401 data-auth-required on all three routes, as does an ApiKey on a daemon without REST authentication. A session token without the account-limits grant (none, or only the history sources) gives 403 data-source-not-granted. A granted session token, an AhUiToken, the ah_ui_session cookie (GET, same-origin; refused from another loopback origin) and, on a daemon with REST authentication, its API key succeed; a wrong API key is 401.
+      status: passing (2026-10-21)
     - test_name: e2e_account_limits_responses_contain_no_secret_bytes
       file: crates/ah-rest-server/tests/account_limits_api.rs
-      description: With registry credentials seeded with marker secrets, every route body and the first 50 SSE frames are scanned; no marker appears.
-      status: pending
+      description: With registry credentials seeded with marker secrets, every route body and the first 50 SSE frames (the snapshot and 49 window updates, every fifth written by the proxy's connection and the rest by the server's own notifying store) are scanned; no marker, and no fragment of one, appears. Then, with =accounts.toml= corrupted around a marker, all three routes answer 503 with the fixed message and no marker (added by the AL3 review: a TOML diagnostic quotes the offending line).
+      status: passing (2026-10-21)
       vacuity_guard: Asserts the scanned bodies contain the seeded account names and window values.
+    - test_name: in_process_writes_are_broadcast_and_other_connections_are_watched
+      file: crates/ah-local-db/tests/account_limit_changes.rs
+      description: Added. A notifying store announces its own writes at once with organization and account; the broadcast alone does not hear another connection's write, the watcher does (windows and facts), and it sees the pool's own commits too. With it are writes_that_change_nothing_are_not_announced (a replay or facts that lose the merge) and the_watcher_stops_without_subscribers_and_restarts (the review made it observe the stop through =AccountLimitChanges::is_watching=: the watcher survives while one of two subscribers remains, stops within 3 s of the last, and a later subscriber starts a new one).
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-local-db --test account_limit_changes: 3 passed)
+    - test_name: the_account_limits_tree_is_a_data_endpoint_of_its_own_source
+      file: crates/ah-rest-server/src/data_auth.rs
+      description: Added. =/api/v1/account-limits= and everything under it is a data endpoint of the =account-limits= source only; look-alike prefixes are not.
+      status: passing (2026-10-21)
+    - test_name: the_postgres_watcher_sees_other_connections_writes
+      file: crates/ah-local-db/tests/account_limit_changes.rs
+      description: Added at landing. On a fresh database of its own in the ephemeral PostgreSQL, a second pool's window and facts writes and an UPDATE that leaves every updated_at_ms unchanged are each announced by the watcher, and an idle database announces nothing.
+      status: passing (2026-10-21, DATABASE_URL from scripts/with-ephemeral-postgres.sh, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-local-db --test account_limit_changes: 4 passed)
+      falsifying_mutation: Digesting updated_at_ms instead of xmin for account_limit_windows in POSTGRES_FINGERPRINT turns it red (the unstamped UPDATE is never announced).
+    - test_name: daemon_lists_its_credential_registry_on_the_account_limits_endpoint
+      file: crates/ah-cli/tests/daemon_rest.rs
+      description: Added by the AL3 review for the =runtime.rs= wiring. A real daemon with =AH_HOME= in a temporary directory holding two invented accounts lists both, with no window and availability unknown, before any observation; a plain loopback request is 401 data-auth-required; the GUI token from =ah webui --gui-token= passes; no credential marker is in the list or the one-account body. It needs no snapshot daemon, AgentHarborFS or PostgreSQL.
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --test daemon_rest daemon_lists_its_credential_registry webui_credentials_reach_data_endpoints: 2 passed)
+      falsifying_mutation: =run_unified_server= leaving =credential_registry= unset makes the list empty and the test red (checked 2026-10-21).
+    - test_name: subscribes to the three account limits events and parses their data
+      file: js-libs/rest-client/src/client.test.ts
+      description: Added, with "lists account limits with the REST query names and encodes an account id". The client's query serialization, the percent-encoded account id, the event-stream URL and the three named-event listeners.
+      status: passing (2026-10-21, yarn vitest run src/client.test.ts in js-libs/rest-client: 31 passed; tsc --noEmit clean)
     - test_name: just test-rust-package ah-rest-server account_limits_api
       description: The REST tests.
-      status: pending
+      status: pending (the recipe runs through run-test-suite.sh, which the snapshot rule forbids here: this worktree's ah-fs-snapshots daemon is not running and sudo is unusable, "AL3 BLOCKED: snapshot daemon needs operator sudo". The same tests pass under cargo nextest, above)
+
+*** Implementation Details
+    - Accounts: the registry named by the new =ServerConfig::credential_registry= (only names, agents and =credential_kind= are read, never a stored credential; the daemon sets it from its configuration through =account_limits_import::daemon_credentials_config=), joined with every account that has a window, facts or collector row. =None= (a server with no registry) lists the stored accounts only. An unreadable registry is 503 with a fixed message, never the TOML diagnostic, which can quote a secret.
+    - The list is ={now_ms, accounts}= rather than a bare array, so clients know the clock freshness and availability were computed at. Window =used_percent= and =status= are served as surfaces show them (a rolled-over window reads 0 % and unknown), freshness and availability come from =ah_account_limits=, and =limit_provider= is the newest window's, else the registry's (=registry_shape=, now public), else the agent's default. =no_limit_source= is =LimitProvider::has_limit_source= (new): false only for a Gemini API key and =unknown=, per spec § Provider sources.
+    - =AccountLimitsQuery= ignores unknown fields instead of refusing them: the TypeScript client appends the selected-team routing parameter to every URL, the EventSource URL included.
+    - Change detection: =ah_local_db::account_limit_changes=. =Database= owns an =AccountLimitChanges= (broadcast); =AccountLimitStore::for_database= announces each write that changed something; =Database::watch_account_limit_changes= subscribes and starts one watcher per database (a detached SQLite connection reading =PRAGMA data_version= once a second; on PostgreSQL an MD5 digest of every row's =xmin= in the windows, facts and collector tables), which stops with its last subscriber. Each SSE subscriber re-reads its organization on a notification and diffs against what it sent, rather than reading rows with a newer =updated_at_ms= (a write stamped before a scan and committed after it would be lost); the spec's paragraph is updated to say so.
+    - Review (2026-10-21): the PostgreSQL fingerprint was the row counts and newest =updated_at_ms=, which misses an =UPDATE= stamped no later than the current maximum, because =updated_at_ms= is the writer's clock (two writes within one millisecond, a clock stepped back, another device's clock). It is now an MD5 digest of every row's =xmin= in primary-key order (=POSTGRES_FINGERPRINT=), which every committed insert, update or delete changes; a store's row-locking no-op update also changes it, which costs a subscriber one empty re-read. SQLite's =data_version= is sound as built: the watcher's connection is detached from the pool, so the pool's own commits count as another connection's, and a notifying store's writes are broadcast at once besides.
+    - Routes are mounted on the open server only, next to =llm_proxy_routes=: the real-hosted posture lists the tables as unserved.
+    - =public-repo/api/openapi.json= is regenerated (=cargo run --example dump_openapi -p ah-rest-api-contract=); it only gains the new schemas.
+
+*** Key Source Files
+    - =crates/ah-rest-server/src/handlers/account_limits.rs=: the three handlers, the account join and the SSE feed.
+    - =crates/ah-local-db/src/account_limit_changes.rs=: the broadcast and the watcher.
+    - =crates/ah-rest-api-contract/src/account_limits.rs=: the wire types.
+    - =crates/ah-rest-server/src/data_auth.rs=: =ACCOUNT_LIMITS_SOURCE=.
+    - =crates/ah-rest-server/tests/account_limits_api.rs=: the end-to-end tests.
+
+*** Outstanding Tasks
+    - [ ] Run =just test-rust-package ah-rest-server account_limits_api= once this worktree's ah-fs-snapshots daemon runs.
+    - [x] The PostgreSQL watcher (the =xmin= digest) ran on 2026-10-21 against a throwaway PostgreSQL from =scripts/with-ephemeral-postgres.sh= (no snapshot daemon): the new =the_postgres_watcher_sees_other_connections_writes= passes (=account_limit_changes=: 4 passed). The REST tests still run on SQLite only.
+    - [ ] Spec § REST API says every route serves the daemon and the server alike; AL3 mounts them on the open server only, because the real-hosted posture lists these tables as unserved. Serving them there belongs with the server-side rows of AL15/AL16.
 
 *** Modules to Study & Entry Points
     - =crates/ah-rest-server/src/server.rs= =llm_proxy_routes= (route group pattern); =handlers/metrics.rs= =tokens_stream= (SSE pattern); =handlers/openapi.rs=.
@@ -451,7 +631,7 @@
 
 ** AL4: CLI ah credentials status (read-only)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL3
    :complexity: medium
    :END:
@@ -465,31 +645,69 @@
     =refresh-usage= alias are AL11; =--history= is AL18.
 
 *** Deliverables
-    - [ ] =CredentialCommands::Status= in =crates/ah-cli/src/credentials/commands.rs=, with the implementation in =crates/ah-cli/src/credentials/status.rs=. It authenticates with a control-socket-minted GUI token and renders through =table_utils.rs=.
-    - [ ] =--watch=: redraw on SSE events; with =--json=, NDJSON events.
-    - [ ] The offline fallback: open =<daemon.sqlite>= read-only and print the stored windows with the note "daemon not running; showing stored observations".
-    - [ ] =specs/CLI/credentials.md= gains =status=.
+    - [x] =CredentialCommands::Status= in =crates/ah-cli/src/credentials/commands.rs=, with the implementation in =crates/ah-cli/src/credentials/status.rs=. It authenticates with a control-socket-minted GUI token and renders through =table_utils.rs=.
+    - [x] =--watch=: redraw on SSE events; with =--json=, NDJSON events.
+    - [x] The offline fallback: open =<daemon.sqlite>= read-only and print the stored windows with the note "daemon not running; showing stored observations".
+    - [x] =specs/CLI/credentials.md= gains =status=.
 
 *** Verification
     - test_name: e2e_credentials_status_table_and_json_against_daemon
       file: crates/ah-cli/tests/credentials_status.rs
-      description: The real ah binary against a test daemon with seeded windows prints the table with 5H, WEEKLY, AVAILABLE and CREDENTIAL. The --json output parses to the REST list shape. A rolled-over window prints "not observed since"; a held window prints "in <duration>".
-      status: pending
+      description: The real ah binary against a test daemon with seeded windows prints the table with 5H, WEEKLY, AVAILABLE and CREDENTIAL. The --json output parses to the REST list shape. A rolled-over window prints "not observed since"; a held window prints "in <duration>". As built, the daemon is the one the command itself starts through the auto-daemonization path in a private namespace (=common/private_daemon.rs=); the test also covers ACCOUNT by registry name, =--agent=, and an unknown account (an error).
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli -E 'binary(credentials_status)': 5 passed after the AL4 review)
     - test_name: e2e_credentials_status_watch_emits_ndjson_on_updates
       file: crates/ah-cli/tests/credentials_status.rs
-      description: =--watch --json= prints the snapshot, then one line per observation recorded during the test, and exits cleanly on SIGINT.
-      status: pending
+      description: =--watch --json= prints the snapshot, then one line per observation recorded during the test, and exits cleanly on SIGINT. The observations are written from the test's own database connection (standing in for the proxy process), so the daemon's =data_version= watcher is on the path; the exit status after SIGINT is 0 and nothing else is printed.
+      status: passing (2026-10-21)
     - test_name: e2e_credentials_status_offline_reads_stored_state
       file: crates/ah-cli/tests/credentials_status.rs
-      description: With no daemon reachable, the command prints the stored windows and the "daemon not running" note, and exits 0.
-      status: pending
+      description: With no daemon reachable, the command prints the stored windows and the "daemon not running" note, and exits 0. =AH_DAEMON_INPROC= (the production spawner's existing refusal) makes "unreachable" real and immediate; the test also asserts no daemon was started, that offline =--json= is the REST list shape, and that the database is unchanged. The AL4 review added a leg with a database that has no account limits tables: a clear error, and the file gains no table.
+      status: passing (2026-10-21)
     - test_name: e2e_credentials_status_output_contains_no_secret_bytes
       file: crates/ah-cli/tests/credentials_status.rs
-      description: With registry credentials seeded with marker secrets, the table, the JSON and the NDJSON output contain no marker.
-      status: pending
+      description: With registry credentials seeded with marker secrets, the table, the JSON and the NDJSON output contain no marker. Stdout and stderr of the table, list and one-account runs, and the watch's snapshot and update, are scanned for every marker, the shared marker fragment, and any 43-character base64url word (the minted GUI token's shape).
+      status: passing (2026-10-21)
+    - test_name: the_sse_parser_reassembles_events_split_across_chunks
+      file: crates/ah-cli/src/credentials/status.rs
+      description: Added. The CLI's event-stream parser at every split point of a stream with CR, LF and CR LF endings, a comment, a multi-line data field, a split UTF-8 sequence and a data-less event. With it, unit tests of every table cell (durations, held, rolled-over, other windows, credits, no limit source, credential expiry, stale age), update application, and the unstyled, untruncated table off a terminal.
+      status: passing (2026-10-21, 9 unit tests in credentials::status; the credits cases extended in the AL4 review)
+    - test_name: test_sqlite_read_only_open_reads_the_file_and_refuses_writes
+      file: crates/ah-local-db/src/connection.rs
+      description: Added. =open_sqlite_read_only= opens the named file (a name with a tab, a space, =#= and =?=), reads it, refuses a write, and neither opens nor creates a missing file.
+      status: passing (2026-10-21, with the AL3 regression legs: cargo nextest run -p ah-local-db -p ah-rest-server (account_limit_changes, account_limits_api, account_limits unit tests, this test): 10 passed; ah-cli credentials_commands and the two daemon_rest data-endpoint tests: 44 passed)
+    - test_name: every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented
+      file: crates/ah-cli/tests/cli_doc_flag_parity.rs
+      description: Extended with an =ah credentials status= row: the documented flags are accepted, every accepted flag is documented, and the block's NOT IMPLEMENTED =--refresh= (AL11) and =--history= (AL18) are refused.
+      status: passing (2026-10-21, cli_doc_flag_parity: 3 passed)
+    - test_name: e2e_credentials_status_leaves_no_live_ui_token_behind
+      file: crates/ah-cli/tests/credentials_status.rs
+      description: Added (AL4 review). Three ordinary runs and a =--watch --json= killed with SIGKILL after its snapshot each leave the daemon with 0 outstanding UI secrets, read from the daemon's =ui_credential_revoked= audit events; one token is minted per run.
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli -E 'binary(credentials_status)': 5 passed)
+    - test_name: repeated_short_lived_clients_never_accumulate_ui_secrets
+      file: crates/ah-server/src/rpc/server.rs
+      description: Added (AL4 review). The real connection loop with the real =UiAuth= store over a real Unix socket: more short-lived connections than =MAX_OUTSTANDING_UI_SECRETS= each mint a connection-bound token and close; every mint succeeds and the store holds 1 secret while a connection is open and 0 at the end. With it, =a_connection_bound_token_dies_with_its_connection= (a plain GUI token minted on the same connection survives) and the gate tests extended to kind 3.
+      status: passing (2026-10-21, ah-server rpc::server::ui_credential_tests: 4 passed)
+    - test_name: a_revoked_token_is_refused_and_frees_its_place_under_the_cap
+      file: crates/ah-rest-server/src/data_auth.rs
+      description: Added (AL4 review). =UiAuth::revoke= refuses the revoked token, keeps the others, ignores an unknown one, and minting and revoking past the cap never fails.
+      status: passing (2026-10-21, with the ah-rest-server data_auth unit tests)
     - test_name: just test-rust-package ah-cli credentials_status
       description: The CLI tests (they spawn the daemon).
-      status: pending
+      status: pending (the recipe runs through run-test-suite.sh, which the snapshot rule forbids here: this worktree's ah-fs-snapshots daemon is not running and starting it needs operator sudo, "AL4 BLOCKED: snapshot daemon needs operator sudo". The same tests pass under cargo nextest, above)
+
+*** Implementation Details
+    - Transport: =rest_cli::observer_local_daemon_ensure_options= (new, the shared spawn recipe in observer mode: a running daemon of another payload version is used, never replaced), =ensure_daemon_running=, the pid file's REST endpoint, and a connection-bound GUI token from =request_ui_credential_on_stream= on the same control connection, which the command holds open while it runs (see "Token lifetime" below). The token lives in a =UiToken= whose =Debug= is redacted and is sent only as =Authorization: AhUiToken …=.
+    - Fallback rule: only a failure to find or start a daemon falls back. A daemon that answers but refuses (the control socket's sandbox refusal, an HTTP error, a pid file without REST) is an error, because "daemon not running" would misreport it. The note goes to stderr so =--json= stays parseable.
+    - Offline: =ah_local_db::connection::open_sqlite_read_only= (new: =mode=ro=, =PRAGMA query_only=, never creates the file) and =ah_rest_server::handlers::account_limits::read_account_limits_list= (new, the handler's join and =list_view= over any pool and registry), so offline output is exactly what the daemon would serve. =--watch= offline re-reads every 2 s.
+    - Watch: a small WHATWG event-stream parser (no new dependency); NDJSON lines are ={"event", "data"}=; the table applies =window_updated= / =credentials_updated= in place (an unknown account is re-read), redraws (clearing the screen on a terminal), and re-reads the list every 30 s so countdowns and presumed resets move. A dropped stream reconnects with backoff (new token, new snapshot). SIGINT is registered before the first wait and ends the watch with status 0.
+    - Table: =GridTable= compact mode (the spec's borderless layout), with a new =fit_to_terminal(false)= for output to a pipe or file (the 80-column fallback truncated values) and an unstyled header off a terminal. =--sort= defaults to =provider= as the spec says (the REST default is =availability=).
+    - ACCOUNT is =<agent>:<name>=, a registry name or an alias; a name several agents share selects each; no match is an error. Selection filters the list (and the watch's events) client-side, so online and offline share one path.
+    - Token lifetime (AL4 review): a plain GUI token lives 12 hours and nothing revoked it, so every run left one behind, and the daemon refuses every UI mint once 4096 are outstanding (a status bar polling every 10 s would lock the WebUI and the GUI out in about 11 hours). The command now asks for =UI_CREDENTIAL_CONNECTION_GUI_TOKEN= (wire kind 3; no wire-format change) and keeps the control connection it was minted on open in =DaemonConnection=. The daemon's connection loop (=ah_server::rpc::server=, =ConnectionBoundCredentials=) records each such token by its digest and revokes it through =UiAuth::revoke= when the loop ends, by any path, so exit, error, Ctrl-C and SIGKILL are all covered without client cleanup. A watch's reconnect drops the old connection and so revokes the old token. Each revocation is an =ah_audit= =ui_credential_revoked= event with the outstanding count. A daemon that predates kind 3 refuses it as unknown; it also predates the account limits API, so there is no fallback. =ah webui --gui-token= (the Electron GUI's token, which must outlive its short-lived child) keeps the 12-hour kind; no other CLI command reads a data endpoint, so the issue was resolved here rather than filed.
+    - Credits (AL4 review): a credits window prints =credits <balance>= (with a currency unit such as =usd=, or =credits unlimited=), never a percentage, and is left out of the multi-window peak.
+    - Offline schema (AL4 review): the read-only reader never migrates; a database without the account limits tables is an error naming the database, not a raw "no such table".
+
+*** Outstanding Tasks
+    - [ ] Run =just test-rust-package ah-cli credentials_status= once this worktree's ah-fs-snapshots daemon runs.
 
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/credentials/commands.rs= =CredentialsArgs=, =CredentialCommands=, =list_accounts=; =crates/ah-cli/src/table_utils.rs=.
@@ -498,7 +716,7 @@
 
 ** AL5: WebUI account limits dashboard (read-only)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL3
    :complexity: large
    :END:
@@ -511,52 +729,96 @@
     mock server seeded with account-limits data, and the Electron GUI token
     reaches the endpoint. There is no refresh button yet (AL11).
 
+*** Status
+    Every deliverable is done and every automated verification passes (2026-10-21). Only the NEEDS-LIVE step below is outstanding, which is why the milestone is =partially_completed=. Nothing here needed the snapshot daemon or PostgreSQL: the WebUI e2e harness runs the mock REST server over an in-memory SQLite database and the admin API over a SQLite file.
+
 *** Deliverables
-    - [ ] =webui/shared/src/viewmodel/account-limits-vm.ts= (pure) with its re-export =webui/app/src/viewmodel/account-limits-vm.ts= (the =credentials-vm.ts= pattern), =webui/app/src/components/portal/AccountLimitsDashboard.tsx=, =webui/app/src/routes/portal/account-limits.tsx= and a nav entry "Account limits".
-    - [ ] Per-provider grouping, the availability sort toggle, filters, meters with client-side countdowns re-based on SSE, the rolled-over dashed presumed-0 state, the held state, freshness and source badges, expiry rows reusing =expirySeverity=, the "no limit source" state, the sign-in notice on 401, and the 60 s polling fallback.
-    - [ ] Mock-server support: seed account-limits data through the =/__mock__= control surface, emit SSE updates, and answer an authenticated principal for proxied browser requests (the gaps that keep the Credential-Automation M13 e2e pending; close them for this route).
-    - [ ] Add =/api/v1/account-limits= to =DATA_ENDPOINT_PATH_PREFIXES= in =electron-app/src/main/daemon-ui-token.ts=, so the desktop app's GUI window sends its token to the list and the SSE stream.
-    - [ ] Update =specs/WebUI-PRD.md= with an "Account limits" page section.
+    - [x] =webui/shared/src/viewmodel/account-limits-vm.ts= (pure) with its re-export =webui/app/src/viewmodel/account-limits-vm.ts= (the =credentials-vm.ts= pattern), =webui/app/src/components/portal/AccountLimitsDashboard.tsx=, =webui/app/src/routes/portal/account-limits.tsx= and a nav entry "Account limits".
+    - [x] Per-provider grouping, the availability sort toggle, filters, meters with client-side countdowns re-based on SSE, the rolled-over dashed presumed-0 state, the held state, freshness and source badges, expiry rows reusing =expirySeverity=, the "no limit source" state, the sign-in notice on 401, and the 60 s polling fallback.
+    - [x] Mock-server support: seed account-limits data through the =/__mock__= control surface, emit SSE updates, and answer an authenticated principal for proxied browser requests (the gaps that keep the Credential-Automation M13 e2e pending; close them for this route).
+    - [x] Add =/api/v1/account-limits= to =DATA_ENDPOINT_PATH_PREFIXES= in =electron-app/src/main/daemon-ui-token.ts=, so the desktop app's GUI window sends its token to the list and the SSE stream.
+    - [x] Update =specs/WebUI-PRD.md= with an "Account limits" page section.
 
 *** Verification
     - test_name: account-limits view model groups, sorts by availability and presumes rolled-over windows
       file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
-      description: Pure view model tests for grouping, the four-group availability sort, countdown formatting, held and presumed-rollover windows, freshness badges and expiry severity reuse.
-      status: pending
+      description: Pure view model tests for grouping, the four-group availability sort, countdown formatting, held and presumed-rollover windows, freshness badges and expiry severity reuse. As built it also covers credits balances, the client-side rollover and hold expiry while the page is open, applying =window_updated= / =credentials_updated= with the clock re-based (and an update for an unknown account reporting "re-read"), the state and provider filters, collector notes, and the "no limit source" and "no observations yet" states.
+      status: passing (2026-10-21, yarn vitest run src/viewmodel/__tests__/account-limits-vm.test.ts: 32 passed)
     - test_name: account-limits view model never renders secret-looking fields
       file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
-      description: A wire object polluted with token, cookie and seed fields yields a render model containing none of their byte strings.
-      status: pending
+      description: A wire object polluted with token, cookie and seed fields yields a render model containing none of their byte strings. The account, every window, the credential facts, a factor and a collector are each polluted; neither the card nor the dashboard model carries a value or a key.
+      status: passing (2026-10-21)
     - test_name: e2e_webui_account_limits_dashboard_shows_windows_live
       file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
-      description: Against the seeded mock server, the page groups accounts by provider, shows 5h and weekly meters with ticking countdowns and an expiry row, re-sorts by availability, and applies an SSE window_updated in place.
-      status: pending
+      description: Against the seeded mock server, the page groups accounts by provider, shows 5h and weekly meters with ticking countdowns and an expiry row, re-sorts by availability, and applies an SSE window_updated in place. As built the page is served by the real account-limits handlers and SSE stream over the mock server's real database, behind the real SDS5 gate: the browser signs in through the real =/api/v1/auth/ui-login= exchange (a code from =/__mock__/ui-login-code=), and the seed writes through =AccountLimitStore= (=/__mock__/account-limits=). It also checks the held account, the credits balance, provenance, the no-source card, no reload on update, and a re-sort when a later observation limits an account.
+      status: passing (2026-10-21, just webui-test: 2 passed, both tests of the file)
     - test_name: e2e_webui_account_limits_dashboard_shows_sign_in_notice_on_401
       file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
-      description: An unauthenticated page shows the notice naming ah webui --open, not an empty list.
-      status: pending
+      description: An unauthenticated page shows the notice naming ah webui --open, not an empty list. As built the 401 is the mock server's real data-endpoint refusal (the test waits for it), not a routed response, and the page stays on its route.
+      status: passing (2026-10-21)
     - test_name: daemon-ui-token injects the GUI token for account-limits requests only from the GUI window
       file: electron-app/src/main/__tests__/daemon-ui-token.test.ts
       description: A request to /api/v1/account-limits and to /api/v1/account-limits/events from the GUI window's web contents carries the token; the same request from another web contents does not.
-      status: pending
-      falsifying_mutation: Leaving DATA_ENDPOINT_PATH_PREFIXES as ['/api/v1/chat-history'] makes the first assertion red.
+      status: passing (2026-10-21)
+      falsifying_mutation: Leaving DATA_ENDPOINT_PATH_PREFIXES as ['/api/v1/chat-history'] makes the first assertion red (checked 2026-10-21: red at =expect(fake.send(list)).toEqual(signed)=).
+    - test_name: a_seed_entry_without_an_id_gets_a_fresh_one_and_keeps_a_given_one
+      file: crates/ah-rest-server/src/mock_account_limits.rs
+      description: Added. The mock seed route's parsing: a fresh ULID when a seed entry has none, a given one kept, and a malformed entry refused with a reason (=a_malformed_seed_entry_is_refused_with_a_reason=).
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --lib mock_account_limits: 2 passed)
+    - test_name: isSignInRequiredError
+      file: webui/app/src/lib/chat-history-access.test.ts
+      description: Added. The REST client's own =ApiClientError= of a =401 data-auth-required= is a sign-in problem; other 401s, a 403 or 503 and non-errors are not.
+      status: passing (2026-10-21)
+    - test_name: e2e_mock_account_limits_routes_are_absent_from_the_real_server
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: Added by the review. A real server (=DefaultServerDependencies=, as the daemon builds it) answers =404= to =POST /__mock__/ui-login-code= and =POST= / =DELETE /__mock__/account-limits=, with and without a GUI token, mints no code, and keeps every row through the "reset". The control half runs the same requests against =MockServerDependencies=, where the code mints and redeems (=303=), the seed answers =200= and the reset =204=.
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --test account_limits_api --test data_endpoint_auth --lib mock_account_limits account_limits data_auth ui_login: 17 passed)
+      falsifying_mutation: Merging =mock_account_limits_router()= outside the =mock_control_state= branch of =Server::build_app= makes it red (checked 2026-10-21: the real server minted, 200 not 404).
+    - test_name: AccountLimitsDashboard
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: Added by the review. The real component over real view-model output in jsdom: the one-second rebuild updates each card, meter and expanded "1 more device" in place (the same elements, the section stays open, the countdown text changes); a change of availability order moves the card element rather than recreating it; wire text with markup renders as text; every meter, sort button, filter, group and card has its accessible name.
+      status: passing (2026-10-21: 4 passed)
+      falsifying_mutation: Rendering the lists with identity-keyed =For= (the original component) makes the two in-place tests red (checked 2026-10-21).
+    - test_name: the account limits page
+      file: webui/app/src/__tests__/account-limits-page.test.tsx
+      description: Added by the review. The real route, client, view model and component, with fake =fetch= and =EventSource= (justified in the file header): the sign-in notice on =401 data-auth-required= with no stream and no poll; polling every 60 s while the stream is down and reopening a stream the browser gave up on after a successful poll; keeping a stream the browser is retrying and stopping the poll when it delivers; a 401 during polling turning into the notice and stopping the poll.
+      status: passing (2026-10-21: 4 passed)
+      falsifying_mutation: Removing the reopen after a successful poll makes the "reopens a stream the browser gave up on" test red (checked 2026-10-21).
     - test_name: just webui-test-unit
-      description: The WebUI vitest suite, including the new view model tests.
-      status: pending
+      description: The WebUI vitest suite, including the new view model, component and route tests.
+      status: passing (2026-10-21 review, just webui-test-unit: 261 files, 6728 passed; webui-shared: 153 passed)
     - test_name: just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts
-      description: The dashboard Playwright e2e.
-      status: pending
+      description: The dashboard Playwright e2e. The recipe must run inside the dev shell (=./scripts/nix-env.sh -c 'just …'=): from a plain shell its =target_dir= resolves to =target/= while the dev shell builds the mock server into =CARGO_TARGET_DIR=, and the harness reports =ah-admin-api= missing. The review added a check that the card element survives the ticks and the SSE update.
+      status: passing (2026-10-21 review: 2 passed, run twice)
     - test_name: yarn workspace agent-harbor-gui run test --project=unit src/main/__tests__/daemon-ui-token.test.ts
-      description: The Electron token-injection unit test.
-      status: pending
+      description: The Electron token-injection unit test. The review added plain and percent-encoded dot segments and =/api/v1/account-limits-admin= to the URLs that must not carry the token.
+      status: passing (2026-10-21 review: 7 passed)
+
+*** Implementation Details
+    - The view model takes the render time explicitly. Each list and SSE event records =server now_ms - Date.now()=, so countdowns run on the server's clock and are re-based on every update. Between updates it applies the two transitions time alone causes: a window whose reset has passed since it was observed rolls over (presumed 0 %, status unknown), and an account held until a passed time is available. Staleness is left to the server, whose budget depends on scheduler state the page does not see.
+    - The client-side availability sort mirrors =ah_account_limits::availability_order= (the same four groups and tie-breakers); the peak leaves out credits balances, as =ah credentials status= does.
+    - A credits window renders its balance (=50.00 credits=, =12.50 USD=, =unlimited=), never a meter.
+    - The provenance badge shows the newest observation's freshness, and a held reading is badged =held=, never by its age.
+    - Credential facts render as soon as rows exist (AL6 fills them); until then a card says "Credential expiry not recorded yet". The newest device is shown, the others collapse behind "N more devices".
+    - Sign-in: =isSignInRequiredError= in =webui/app/src/lib/chat-history-access.ts= (beside the history sidebar's =isSignInRequired=, sharing its problem type and =SIGN_IN_COMMAND=). On 401 the page closes the stream and stops polling.
+    - Mock server: =crates/ah-rest-server/src/mock_account_limits.rs= is mounted only when the mock control state is present (the mock server), and only it mints a WebUI login code over HTTP. The gate is a runtime one, not a Cargo feature: only =MockServerDependencies= sets the state, and =DefaultServerDependencies= (the daemon) has a single construction site that leaves it unset; =e2e_mock_account_limits_routes_are_absent_from_the_real_server= pins this. Seeds go to the default organization, the one the data-endpoint gate scopes a signed-in single-user WebUI to.
+    - Rendering (review, 2026-10-21): the route rebuilds the model every second, so the component renders its lists keyed by account id, window key, device and provider (=KeyedFor=), not by object identity. With identity-keyed =For= every card was recreated once a second, which closed an expanded "more devices" section and dropped keyboard focus.
+    - Fallback (review, 2026-10-21): a stream the browser gave up on (a non-200 answer, e.g. while the daemon restarts) is reopened after the next successful poll, instead of the page polling for as long as it stays open.
+    - Not done here, as the milestone scopes it: the Credential-Automation M13 credentials e2e stays pending; its gaps (a credentials provider in the mock and an =X-User-Id= principal) are not the account-limits route's.
+
+*** Key Source Files
+    - =webui/shared/src/viewmodel/account-limits-vm.ts=, =webui/app/src/components/portal/AccountLimitsDashboard.tsx=, =webui/app/src/routes/portal/account-limits.tsx=.
+    - =crates/ah-rest-server/src/mock_account_limits.rs=, =webui/e2e-tests/test-helpers/account-limits.ts=.
+    - =electron-app/src/main/daemon-ui-token.ts=.
 
 *** Manual steps required
-    NEEDS-LIVE (the operator, on their workstation; the end-to-end check of the read-only dashboard that AL1-AL5 deliver):
+    NEEDS-LIVE (the operator, on their workstation, with =ah= and the Electron app built from this branch so the daemon serves the new page; the end-to-end check of the read-only dashboard that AL1-AL5 deliver):
 
     1. Run one short prompt through =ah claude= and one through =ah codex=, as in AL2.
-    2. Run =ah webui --open= and open Account limits. Each account used in step 1 shows 5h and weekly meters with source "proxy" and a ticking countdown. Every other registry account is listed, with no window or with "no limit source".
-    3. Run another prompt with the page open. The account's meter updates without a reload.
-    4. Open Account limits in the Electron app. It shows the same values and no sign-in notice.
+    2. Run =ah webui --open= and click "Account limits" in the portal navigation. The header indicator reads "Live". Each account used in step 1 shows a "5-hour" and a "Weekly" meter with a percentage, a "resets in …" countdown that ticks every second, and "From proxy" with a "fresh" badge. Every other registry account is listed too, saying "No limit observed yet." or "No limit source: …".
+    3. With the page open, run another prompt through one of those accounts. Its meter changes within a few seconds without a reload.
+    4. Open Account limits in the Electron app. It shows the same values, and not the "Sign in to see your account limits" notice.
+
 
 *** Modules to Study & Entry Points
     - =webui/app/src/routes/portal/credentials.tsx=, =webui/app/src/components/portal/CredentialsManager.tsx=, =webui/shared/src/viewmodel/credentials-vm.ts= (=expirySeverity=, =formatExpiry=).

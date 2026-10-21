@@ -38,10 +38,11 @@
 //! }
 //! ```
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
@@ -54,11 +55,59 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, ParentChainGate,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult, reopen_session_file_if_size_changed,
+    SessionWatcherResult, byte_offset_reached_end, reopen_session_file_if_size_changed,
 };
 
 // Re-export Claude session entry types for parsing
 use crate::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
+
+/// The values of the top-level `type` field that Claude Code writes into a
+/// session transcript, conversational (`user`, `assistant`) or not.
+///
+/// Only `user` and `assistant` records become conversation events; the rest
+/// carry session metadata (permission mode, cost, the last prompt, file
+/// history, titles, API request digests, PR links, …) and are forwarded as
+/// `Unknown` events. The list is what the import audit
+/// (`specs/Fleet-Session-Archive.md` §6) found in Claude Code 2.1.170–2.1.300
+/// transcripts on the fleet, plus `summary`, which older versions write; see
+/// `docs/research/Claude-Session-File-Format.md`, "Non-message records".
+///
+/// It lets a one-shot read tell a Claude Code transcript with nothing to
+/// convert from a file that is not a Claude Code transcript at all
+/// ([`super::one_shot::holds_recognized_records`]). A record type missing
+/// from it makes a metadata-only transcript of that type a refused read, which
+/// the audit reports as `read:no-events` with the record's signature, and is
+/// then added here.
+pub const CLAUDE_RECORD_TYPES: &[&str] = &[
+    "user",
+    "assistant",
+    "system",
+    "summary",
+    "attachment",
+    "agent-name",
+    "ai-title",
+    "api-request",
+    "api-request-blob",
+    "api-request-shape",
+    "atis-latch",
+    "bridge-session",
+    "cost-state",
+    "file-history-delta",
+    "file-history-snapshot",
+    "fork-context-ref",
+    "history-suppression",
+    "last-prompt",
+    "mode",
+    "permission-mode",
+    "pr-link",
+    "queue-operation",
+];
+
+/// Whether `record_type` is a top-level `type` Claude Code writes
+/// ([`CLAUDE_RECORD_TYPES`]).
+pub fn is_claude_record_type(record_type: &str) -> bool {
+    CLAUDE_RECORD_TYPES.contains(&record_type)
+}
 
 /// Claude Code session file watcher.
 ///
@@ -89,6 +138,14 @@ pub struct ClaudeCodeSessionWatcher {
     held_records: Arc<AtomicUsize>,
     /// Entries that failed to parse; see [`EntryParseFailures`].
     parse_failures: Arc<EntryParseFailures>,
+    /// Whether the file is read once as a complete file
+    /// ([`SessionFileWatcher::prepare_complete_read`]): the causal gate then
+    /// knows every `uuid` in the file and never releases by time.
+    complete_read: bool,
+    /// A pause before every read after the first, for the tests that show a
+    /// one-shot read does not depend on how fast the watcher runs (a starved
+    /// watcher on a loaded host). Always zero outside those tests.
+    read_pause: Duration,
     /// Shutdown signal sender (used to stop the background task)
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -111,8 +168,18 @@ impl ClaudeCodeSessionWatcher {
             offset: Arc::new(AtomicU64::new(0)),
             held_records: Arc::new(AtomicUsize::new(0)),
             parse_failures: EntryParseFailures::new(),
+            complete_read: false,
+            read_pause: Duration::ZERO,
             shutdown_tx: None,
         }
+    }
+
+    /// Pause before every read after the first: a stand-in for a watcher task
+    /// that the scheduler starves, which a test cannot produce on demand.
+    #[cfg(test)]
+    pub(crate) fn with_read_pause(mut self, pause: Duration) -> Self {
+        self.read_pause = pause;
+        self
     }
 
     /// Parse a Claude session entry into a [`SessionFileEvent`], discarding
@@ -295,14 +362,28 @@ impl ClaudeCodeSessionWatcher {
         if end == 0 {
             return;
         }
+        for uuid in Self::record_uuids(session_path, Some(end)).await {
+            gate.mark_seen(uuid);
+        }
+    }
+
+    /// Every non-empty `uuid` among the complete records of `session_path`,
+    /// up to byte `end` (the whole file when `None`).
+    ///
+    /// A line that is not valid JSON contributes nothing; the watch loop
+    /// counts it as a parse failure when it reaches it. A read error ends the
+    /// scan early with a warning: the set is then smaller, which can only make
+    /// a record pass the gate in file order instead of causal order.
+    async fn record_uuids(session_path: &Path, end: Option<u64>) -> HashSet<String> {
+        let mut uuids = HashSet::new();
         let Ok(mut file) = File::open(session_path).await else {
-            return;
+            return uuids;
         };
         let mut parser = IncrementalJsonlParser::new(0);
-        let mut buffer = vec![0u8; 8192];
-        let mut remaining = end;
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut remaining = end.unwrap_or(u64::MAX);
         while remaining > 0 {
-            let want = buffer.len().min(remaining as usize);
+            let want = buffer.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
             match file.read(&mut buffer[..want]).await {
                 Ok(0) => break,
                 Ok(read) => {
@@ -313,14 +394,14 @@ impl ClaudeCodeSessionWatcher {
                         };
                         if let Some(uuid) = value.get("uuid").and_then(|value| value.as_str()) {
                             if !uuid.is_empty() {
-                                gate.mark_seen(uuid);
+                                uuids.insert(uuid.to_string());
                             }
                         }
                     }
                 }
                 Err(error) => {
                     warn!(
-                        "ClaudeCodeSessionWatcher: Error seeding causal gate from {}: {}",
+                        "ClaudeCodeSessionWatcher: Error collecting record uuids from {}: {}",
                         session_path.display(),
                         error
                     );
@@ -328,6 +409,7 @@ impl ClaudeCodeSessionWatcher {
                 }
             }
         }
+        uuids
     }
 
     /// Hand a batch of released events to the channel.
@@ -355,6 +437,8 @@ impl ClaudeCodeSessionWatcher {
             offset: Arc::clone(&self.offset),
             held_records: Arc::clone(&self.held_records),
             parse_failures: Arc::clone(&self.parse_failures),
+            complete_read: self.complete_read,
+            read_pause: self.read_pause,
             shutdown_tx: None,
         }
     }
@@ -441,6 +525,12 @@ impl ClaudeCodeSessionWatcher {
                     );
                 }
             }
+        } else if watcher.complete_read {
+            // A complete file: the gate learns which parents it will ever see,
+            // so a record whose parent is in another file passes in file order
+            // at once, and nothing is released by the clock.
+            gate =
+                ParentChainGate::for_complete_file(Self::record_uuids(&session_path, None).await);
         }
 
         // Main watch loop
@@ -467,16 +557,23 @@ impl ClaudeCodeSessionWatcher {
 
             // Bound the wait on every tick, EOF ticks included: a record whose
             // parent lives in another file (a resumed or forked session, or a
-            // compaction root) would otherwise be held forever.
-            let expired = gate.release_expired(Instant::now());
-            held_records.store(gate.held_count(), Ordering::Relaxed);
-            if !expired.is_empty() && !Self::send_released(&event_tx, expired).await {
-                running.store(false, Ordering::Relaxed);
-                return;
+            // compaction root) would otherwise be held forever. A complete
+            // read needs no bound: its gate does not hold such a record, and
+            // whatever else it holds is drained when the reader stops it.
+            if !watcher.complete_read {
+                let expired = gate.release_expired(Instant::now());
+                held_records.store(gate.held_count(), Ordering::Relaxed);
+                if !expired.is_empty() && !Self::send_released(&event_tx, expired).await {
+                    running.store(false, Ordering::Relaxed);
+                    return;
+                }
             }
 
             // Read new data from file
             let current_offset = offset.load(Ordering::Relaxed);
+            if current_offset > 0 && !watcher.read_pause.is_zero() {
+                tokio::time::sleep(watcher.read_pause).await;
+            }
             if let Err(e) = file.seek(SeekFrom::Start(current_offset)).await {
                 warn!(
                     "ClaudeCodeSessionWatcher: Error seeking: {} - {}",
@@ -657,11 +754,17 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
         if self.held_records.load(Ordering::Relaxed) > 0 {
             return false;
         }
-        match std::fs::metadata(self.session_path()) {
-            Ok(metadata) => self.current_offset() >= metadata.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => false,
-        }
+        byte_offset_reached_end(self.session_path(), self.current_offset())
+    }
+
+    fn prepare_complete_read(&mut self) {
+        self.complete_read = true;
+    }
+
+    /// Every byte has been parsed, whatever the causal gate still holds:
+    /// stopping the watcher drains the gate into the channel.
+    fn has_read_to_end(&self) -> bool {
+        byte_offset_reached_end(self.session_path(), self.current_offset())
     }
 }
 

@@ -25,7 +25,6 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use ah_agents::agy_session::live_state as agy_live_state;
 use ah_agents::agy_session::source::{
@@ -42,7 +41,8 @@ use ah_agents::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
     OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType, SessionFileEvent,
-    SessionFileWatcher, create_watcher_for_path, infer_agent_type_from_path,
+    SessionFileWatcher, create_watcher_for_path, holds_recognized_records,
+    infer_agent_type_from_path, read_complete_session_file,
 };
 use ah_agents::{
     AntiGravitySessionWriter, ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter,
@@ -66,7 +66,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::rest_cli::{print_json, write_stderr_line, write_stdout, write_stdout_line};
 
-const SESSION_FILE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_DISCOVERY_FILES: usize = 20_000;
 
 #[derive(Debug, Args)]
@@ -1566,15 +1565,11 @@ pub(crate) async fn read_native_session(
     if let Some(failures) = &failures {
         failures.set_quiet(true);
     }
-    let mut rx = watcher
-        .start(false)
+    // A complete file, read once to its end: the result does not depend on
+    // how fast the parser runs, and records it holds back are released.
+    let events = read_complete_session_file(watcher.as_mut())
         .await
-        .with_context(|| format!("failed to start session-file parser for {}", path.display()))?;
-    let mut events = Vec::new();
-    while let Ok(Some(event)) = tokio::time::timeout(SESSION_FILE_DRAIN_TIMEOUT, rx.recv()).await {
-        events.push(event);
-    }
-    watcher.stop().await.ok();
+        .with_context(|| format!("failed to read session file {}", path.display()))?;
 
     let watcher_failures = failures.as_ref().map_or(0, |failures| failures.count() as usize);
     let rejected_offsets = failures.map(|failures| failures.offsets()).unwrap_or_default();
@@ -1587,7 +1582,13 @@ pub(crate) async fn read_native_session(
     };
     let (mut timeline, orphan_tool_results) =
         events_to_timeline_with_orphans(source_agent, &events);
-    if timeline.events.is_empty() {
+    // R2: no conversation is a refusal, unless the records are the source
+    // agent's own non-conversational ones: then it is a session with nothing
+    // to convert (a Claude Code transcript of permission-mode and cost
+    // records), which reads as an empty session.
+    if timeline.events.is_empty()
+        && !holds_recognized_records(&source_agent.to_agent_type(), &events)
+    {
         let lines = non_empty_lines
             .map(|lines| format!("; {lines} non-empty lines, {skipped_lines} failed to parse"))
             .unwrap_or_default();

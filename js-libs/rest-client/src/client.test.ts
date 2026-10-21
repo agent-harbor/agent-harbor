@@ -1175,3 +1175,78 @@ describe('ApiClient', () => {
     });
   });
 });
+
+describe('ApiClient account limits', () => {
+  afterEach(() => {
+    TestEventSource.instances = [];
+    if (originalEventSource) {
+      globalThis.EventSource = originalEventSource;
+    } else {
+      Reflect.deleteProperty(globalThis, 'EventSource');
+    }
+    vi.restoreAllMocks();
+  });
+
+  function jsonFetch(body: unknown) {
+    return vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify(body),
+    });
+  }
+
+  it('lists account limits with the REST query names and encodes an account id', async () => {
+    const fetchMock = jsonFetch({ now_ms: 1, accounts: [] });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const list = await client.listAccountLimits({
+      provider: 'anthropic',
+      agent: 'claude',
+      sort: 'provider',
+      changed_since: 0,
+    });
+    expect(list).toEqual({ now_ms: 1, accounts: [] });
+    await client.listAccountLimits();
+    await client.getAccountLimits('claude:work-a');
+
+    const urls = fetchMock.mock.calls.map(([url]) => url);
+    const log = writeTestLog('account-limits-urls', urls.join('\n'));
+    expect(urls, testLogHint(log)).toEqual([
+      'http://example.test/api/v1/account-limits?provider=anthropic&agent=claude&sort=provider&changed_since=0',
+      'http://example.test/api/v1/account-limits',
+      'http://example.test/api/v1/account-limits/claude%3Awork-a',
+    ]);
+  });
+
+  it('subscribes to the three account limits events and parses their data', () => {
+    globalThis.EventSource = TestEventSource as unknown as typeof EventSource;
+    const client = new ApiClient({ baseUrl: 'http://example.test/api/v1' });
+    const received: unknown[] = [];
+
+    client.subscribeAccountLimits(event => received.push(event), { provider: 'openai-chatgpt' });
+
+    const source = TestEventSource.instances[0];
+    expect(source?.url).toBe(
+      'http://example.test/api/v1/account-limits/events?provider=openai-chatgpt',
+    );
+    const handlers = new Map(
+      (source?.addEventListener.mock.calls ?? []).map(
+        ([type, handler]) => [type, handler] as [string, (event: MessageEvent<string>) => void],
+      ),
+    );
+    expect([...handlers.keys()]).toEqual(['snapshot', 'window_updated', 'credentials_updated']);
+
+    handlers.get('snapshot')?.({ data: '{"now_ms":5,"accounts":[]}' } as MessageEvent<string>);
+    handlers.get('window_updated')?.({
+      data: '{"account_id":"codex:work-b","now_ms":6}',
+    } as MessageEvent<string>);
+    expect(received).toEqual([
+      { type: 'snapshot', data: { now_ms: 5, accounts: [] } },
+      { type: 'window_updated', data: { account_id: 'codex:work-b', now_ms: 6 } },
+    ]);
+  });
+});

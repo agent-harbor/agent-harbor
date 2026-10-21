@@ -9038,6 +9038,9 @@ impl AgentStartArgs {
             return None;
         };
         let registry = self.launch_affinity.registry.clone();
+        // Account Limits Dashboard AL2: the proxy records the limit headers of
+        // the session's responses into its database under this device's id.
+        let device_id = registry.as_ref().and_then(|_| Self::proxy_limit_device_id());
         Some(llm_api_proxy::rate_limit_wait::SessionAccountBinding {
             session_id: registry.as_ref().map(|registry| registry.session_id.clone()),
             database: registry.map(|registry| registry.database),
@@ -9055,7 +9058,27 @@ impl AgentStartArgs {
             preferred_accounts: repo_llm_policy
                 .map(|policy| policy.preferred_accounts.clone())
                 .unwrap_or_default(),
+            device_id,
         })
+    }
+
+    /// This device's id for the proxy's limit observations
+    /// (`specs/Account-Limits-Dashboard.md` § Rank 1), or `None` when it
+    /// cannot be resolved: the session then runs without passive limit
+    /// recording, never without its proxy.
+    fn proxy_limit_device_id() -> Option<String> {
+        let resolved = crate::config::load_config(None, None, None)
+            .and_then(|config| crate::servers_proxy::this_device_id(&config));
+        match resolved {
+            Ok(device_id) => Some(device_id),
+            Err(error) => {
+                tracing::debug!(
+                    error = %format!("{error:#}"),
+                    "account limits: no device id, so the proxy records no limit headers"
+                );
+                None
+            }
+        }
     }
 
     async fn proxy_credential_materials(

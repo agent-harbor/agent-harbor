@@ -23,6 +23,19 @@ const UI_TOKEN_CHALLENGE = 'AhUiToken';
 export const SIGN_IN_COMMAND = 'ah webui --open';
 
 /**
+ * Whether an error the REST client threw (`ApiClientError`, carrying `status`
+ * and the parsed problem as `apiError`) is a data endpoint's refusal of a
+ * caller that is not signed in. The account limits dashboard uses it, since it
+ * reads through the client rather than `fetch` (AL5). Structural rather than
+ * `instanceof`, so it holds across module boundaries.
+ */
+export function isSignInRequiredError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const { status, apiError } = error as { status?: unknown; apiError?: { type?: unknown } };
+  return status === 401 && apiError?.type === DATA_AUTH_REQUIRED_PROBLEM;
+}
+
+/**
  * Whether `response` is a data endpoint's refusal of a caller that is not
  * signed in. Reads the body of a clone, so the caller may still read it.
  * Any other failure (a `503` when no history key is available, a network

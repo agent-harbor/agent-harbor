@@ -1,0 +1,1412 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The account limits dashboard's read-only REST API and SSE stream
+//! (`specs/Account-Limits-Dashboard.md` § REST API; milestone AL3 of
+//! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
+//!
+//! A real server (`Server::with_state` over `DefaultServerDependencies` and a
+//! real SQLite database) is served on loopback TCP and driven with plain
+//! HTTP. Its credential registry is a real `accounts.toml` with real
+//! credential files in a temporary directory, written with
+//! `ah_credentials::storage`. Windows and credential facts are written with
+//! the real `AccountLimitStore` through a **second, independently opened
+//! database** on the same file, which stands in for the `llm-api-proxy`
+//! process: it shares no pool, no channel and no memory with the server, just
+//! as the proxy's sink (a) does.
+//!
+//! # Mocks
+//!
+//! None. UI credentials are minted from the server's own `UiAuth` store (the
+//! store the control socket mints into; the control socket's peer checks are
+//! tested against a real daemon in `crates/ah-cli/tests/daemon_rest.rs`), and
+//! session capability tokens from the server's own issuer, for a session
+//! created in the server's own session store. Every account, device, token
+//! and credential here is an invented fixture; the "secrets" are marker
+//! strings that exist only to be searched for.
+
+#[path = "common/failure_log.rs"]
+mod failure_log;
+
+use std::{collections::HashMap, pin::Pin, sync::Arc, time::Duration};
+
+use ah_account_limits::{
+    CollectorOutcome, CredentialFacts, CredentialKindFact, FactorFact, LimitProvider, LimitSource,
+    ObservationId, RefreshUrgencyFact, ResetBasis, SignedInState, VerifyResultFact, WindowKind,
+    WindowObservation, WindowStatus, WindowValues,
+};
+use ah_credentials::{Account, CredentialsConfig, kind::CredentialKind, types::AccountRegistry};
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::{AccountLimitStore, CollectorStateRow, DEFAULT_TENANT_ID, Database, PoolConfig};
+use ah_rest_api_contract::{
+    CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+};
+use ah_rest_server::{
+    Server, ServerConfig,
+    data_auth::{
+        ACCOUNT_LIMITS_SOURCE, LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE, UiAuth,
+        UiCredentialKind,
+    },
+    dependencies::DefaultServerDependencies,
+    sdk_auth::SdkTokenIssuer,
+};
+use futures::{Stream, StreamExt as _};
+use reqwest::{StatusCode, header};
+use serde_json::Value;
+use tokio::task::JoinHandle;
+
+use failure_log::FailureLog;
+
+const MINUTE_MS: i64 = 60_000;
+const HOUR_MS: i64 = 60 * MINUTE_MS;
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// The API key of the server that has REST authentication configured.
+const API_KEY: &str = "al3-invented-operator-api-key";
+
+/// Marker "secrets" stored in the registry's credential files. None may
+/// appear in any response or SSE frame.
+const SECRET_MARKERS: [&str; 5] = [
+    "sk-ant-oat01-AL3MARKER-claude-work-a-access-0f9e2b",
+    "sk-ant-ort01-AL3MARKER-claude-work-a-refresh-77aa1c",
+    "AL3MARKER-codex-work-b-id-token-c0ffee",
+    "AIzaAL3MARKERgeminiApiKey00000000000000",
+    "sk-ant-oat01-AL3MARKER-claude-idle-access-5150",
+];
+
+/// The device the "proxy" observes from.
+const PROXY_DEVICE: &str = "dev-al3-proxy-fixture";
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+// ---------------------------------------------------------------------------
+// Fixture
+// ---------------------------------------------------------------------------
+
+struct RunningServer {
+    base: String,
+    ui_auth: Arc<UiAuth>,
+    sdk_tokens: Arc<SdkTokenIssuer>,
+    agent_session_id: String,
+    /// The second, independent connection: the "proxy process".
+    proxy_db: Database,
+    /// The server's own database handle, for writes this process makes.
+    server_db: Arc<Database>,
+    /// When the fixture rows were written.
+    seeded_at_ms: i64,
+    /// The server's registry file (`accounts.toml`).
+    accounts_file: std::path::PathBuf,
+    handle: JoinHandle<()>,
+    _temp: tempfile::TempDir,
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl RunningServer {
+    fn url(&self, path: &str) -> String {
+        format!("{}/api/v1/account-limits{path}", self.base)
+    }
+
+    fn gui_token(&self) -> String {
+        self.ui_auth.mint(UiCredentialKind::GuiToken).expect("mint GUI token")
+    }
+
+    fn session_token(&self, sources: &[&str]) -> String {
+        let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
+        self.sdk_tokens
+            .mint_session_capability_token(&self.agent_session_id, &sources)
+            .expect("mint session token")
+    }
+}
+
+fn account(name: &str, agent: AgentSoftware) -> Account {
+    Account::new(name.to_string(), agent)
+}
+
+/// Write the fixture registry and its credential files (with the markers).
+async fn seed_registry(credentials: &CredentialsConfig) {
+    let work_a = account("work-a", AgentSoftware::Claude);
+    let work_b = account("work-b", AgentSoftware::Codex);
+    let mut api_key = account("api-key", AgentSoftware::Gemini);
+    api_key.credential_kind = Some(CredentialKind::StaticKey);
+    let idle = account("idle", AgentSoftware::Claude);
+
+    let mut registry = AccountRegistry::new();
+    for account in [&work_a, &work_b, &api_key, &idle] {
+        registry.add_account(account.clone());
+    }
+    ah_credentials::storage::save_registry(credentials, &registry)
+        .await
+        .expect("write the fixture registry");
+
+    let files = [
+        (
+            &work_a,
+            serde_json::json!({ "claudeAiOauth": {
+                "accessToken": SECRET_MARKERS[0],
+                "refreshToken": SECRET_MARKERS[1],
+                "expiresAt": 4_102_444_800_000_u64,
+                "scopes": ["user:inference"]
+            }}),
+        ),
+        (
+            &work_b,
+            serde_json::json!({ "tokens": {
+                "id_token": SECRET_MARKERS[2],
+                "access_token": SECRET_MARKERS[2],
+                "refresh_token": SECRET_MARKERS[2]
+            }}),
+        ),
+        (
+            &api_key,
+            serde_json::json!({ "GEMINI_API_KEY": SECRET_MARKERS[3] }),
+        ),
+        (
+            &idle,
+            serde_json::json!({ "claudeAiOauth": {
+                "accessToken": SECRET_MARKERS[4],
+                "expiresAt": 4_102_444_800_000_u64
+            }}),
+        ),
+    ];
+    for (account, data) in files {
+        ah_credentials::storage::write_account_credentials(credentials, account, &data, None, None)
+            .await
+            .expect("write fixture credentials");
+    }
+}
+
+struct WindowSpec<'a> {
+    account_id: &'a str,
+    agent: &'a str,
+    provider: LimitProvider,
+    kind: WindowKind,
+    status: WindowStatus,
+    used_percent: Option<f64>,
+    reset_at_ms: Option<i64>,
+    observed_at_ms: i64,
+}
+
+fn window_observation(spec: &WindowSpec<'_>) -> WindowObservation {
+    WindowObservation {
+        values: WindowValues {
+            account_id: spec.account_id.into(),
+            agent: spec.agent.into(),
+            limit_provider: spec.provider,
+            window_kind: spec.kind,
+            scope: String::new(),
+            label: Some(format!("{} window", spec.kind)),
+            used_percent: spec.used_percent,
+            used: None,
+            limit_value: None,
+            unit: None,
+            status: spec.status,
+            reset_at_ms: spec.reset_at_ms,
+            window_seconds: None,
+            observed_at_ms: spec.observed_at_ms,
+            source: LimitSource::ProxyHeader,
+            source_detail: Some("anthropic-ratelimit-unified".into()),
+            device_id: PROXY_DEVICE.into(),
+            observation_id: ObservationId::generate(spec.observed_at_ms),
+        },
+        observed_at_raw_ms: spec.observed_at_ms,
+        reset_basis: ResetBasis::Absolute,
+    }
+}
+
+async fn record(db: &Database, spec: WindowSpec<'_>) {
+    AccountLimitStore::new(db.pool())
+        .record_observation(
+            DEFAULT_TENANT_ID,
+            &window_observation(&spec),
+            None,
+            now_ms(),
+        )
+        .await
+        .expect("record a window from the proxy connection");
+}
+
+/// The fixture windows, facts and collector state, as the proxy (and later
+/// collectors) would write them. Times are relative to `now`.
+async fn seed_store(db: &Database, now: i64) {
+    // claude:work-a: a fresh 5-hour window at 42.5 %, and a weekly window
+    // that is limited until tomorrow (held).
+    record(
+        db,
+        WindowSpec {
+            account_id: "claude:work-a",
+            agent: "claude",
+            provider: LimitProvider::Anthropic,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Ok,
+            used_percent: Some(42.5),
+            reset_at_ms: Some(now + 3 * HOUR_MS),
+            observed_at_ms: now - MINUTE_MS,
+        },
+    )
+    .await;
+    record(
+        db,
+        WindowSpec {
+            account_id: "claude:work-a",
+            agent: "claude",
+            provider: LimitProvider::Anthropic,
+            kind: WindowKind::Weekly,
+            status: WindowStatus::Limited,
+            used_percent: Some(100.0),
+            reset_at_ms: Some(now + DAY_MS),
+            observed_at_ms: now - 2 * HOUR_MS,
+        },
+    )
+    .await;
+    // codex:work-b: fresh and available.
+    record(
+        db,
+        WindowSpec {
+            account_id: "codex:work-b",
+            agent: "codex",
+            provider: LimitProvider::OpenAiChatgpt,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Ok,
+            used_percent: Some(17.0),
+            reset_at_ms: Some(now + 4 * HOUR_MS),
+            observed_at_ms: now - MINUTE_MS,
+        },
+    )
+    .await;
+    // codex:retired: not in the registry, last seen two hours ago with no
+    // reset time (stale).
+    record(
+        db,
+        WindowSpec {
+            account_id: "codex:retired",
+            agent: "codex",
+            provider: LimitProvider::OpenAiChatgpt,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Ok,
+            used_percent: Some(5.0),
+            reset_at_ms: None,
+            observed_at_ms: now - 2 * HOUR_MS,
+        },
+    )
+    .await;
+
+    let store = AccountLimitStore::new(db.pool());
+    store
+        .upsert_credential_facts(
+            DEFAULT_TENANT_ID,
+            &CredentialFacts {
+                account_id: "claude:work-a".into(),
+                device_id: PROXY_DEVICE.into(),
+                signed_in: SignedInState::SignedIn,
+                credential_kind: Some(CredentialKindFact::RotatingToken),
+                access_expires_at_ms: Some(now + 8 * HOUR_MS),
+                refresh_expires_at_ms: None,
+                issued_token_expires_at_ms: None,
+                session_expires_at_ms: None,
+                plan_tier: Some("max".into()),
+                last_verified_at_ms: Some(now - HOUR_MS),
+                last_verify_result: Some(VerifyResultFact::Success),
+                refresh_urgency: Some(RefreshUrgencyFact::None),
+                factors: vec![FactorFact {
+                    kind: "totp".into(),
+                    label: "al3-phone".into(),
+                    enrolled_at: now - 30 * DAY_MS,
+                }],
+                observed_at_ms: now - MINUTE_MS,
+                source: LimitSource::ProviderApi,
+                observation_id: ObservationId::generate(now - MINUTE_MS),
+            },
+            now,
+        )
+        .await
+        .expect("seed credential facts");
+    store
+        .upsert_collector_state(
+            DEFAULT_TENANT_ID,
+            &CollectorStateRow {
+                account_id: "codex:work-b".into(),
+                collector: "openai-chatgpt-usage".into(),
+                next_due_at_ms: Some(now + 30 * MINUTE_MS),
+                last_attempt_at_ms: Some(now - 30 * MINUTE_MS),
+                last_success_at_ms: Some(now - 30 * MINUTE_MS),
+                consecutive_failures: 0,
+                backoff_until_ms: None,
+                last_outcome: Some(CollectorOutcome::Ok),
+                last_error_code: None,
+                updated_at_ms: now,
+            },
+        )
+        .await
+        .expect("seed collector state");
+}
+
+async fn start_server(api_key: Option<&str>) -> RunningServer {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let credentials = CredentialsConfig {
+        storage_path: Some(temp.path().join("credentials")),
+        ..CredentialsConfig::default()
+    };
+    seed_registry(&credentials).await;
+    let accounts_file = credentials.accounts_file().expect("the registry path");
+
+    let database_path = temp.path().join("daemon.sqlite");
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        database_path: database_path.to_string_lossy().to_string(),
+        recordings_dir: Some(temp.path().join("recordings")),
+        credential_registry: Some(credentials),
+        api_key: api_key.map(str::to_string),
+        ..ServerConfig::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config.clone())
+        .await
+        .expect("dependencies");
+    let (state, _abort_handles) = deps.into_state_with_abort_handles();
+
+    // The "proxy process": its own database handle on the migrated file.
+    let proxy_db = Database::open_sqlite_path(&database_path, &PoolConfig::default())
+        .await
+        .expect("open the proxy's connection");
+    let seeded_at_ms = now_ms();
+    seed_store(&proxy_db, seeded_at_ms).await;
+
+    let agent_session_id = state
+        .session_store
+        .create_session(&sample_task_request())
+        .await
+        .expect("create session")
+        .pop()
+        .expect("session id");
+
+    let server_db = Arc::clone(&state.db);
+    let ui_auth = Arc::clone(&state.ui_auth);
+    let sdk_tokens = Arc::clone(&state.sdk_tokens);
+    let server = Server::with_state(config, state).await.expect("server");
+    let bound = server.bind().await.expect("bind");
+    let base = format!("http://{}", bound.local_addr());
+    let handle = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    let http = reqwest::Client::new();
+    let healthz = format!("{base}/api/v1/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(response) = http.get(&healthz).send().await {
+            if response.status().is_success() {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the server did not become healthy"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    RunningServer {
+        base,
+        ui_auth,
+        sdk_tokens,
+        agent_session_id,
+        proxy_db,
+        server_db,
+        seeded_at_ms,
+        accounts_file,
+        handle,
+        _temp: temp,
+    }
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client")
+}
+
+/// `(status, body, problem type)` of a response.
+async fn read(response: reqwest::Response) -> (StatusCode, String, Option<String>) {
+    let status = response.status();
+    let body = response.text().await.expect("body");
+    let problem_type = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|json| json["type"].as_str().map(str::to_string));
+    (status, body, problem_type)
+}
+
+async fn get_json(http: &reqwest::Client, url: &str, authorization: &str) -> Value {
+    let (status, body, _) = read(
+        http.get(url)
+            .header(header::AUTHORIZATION, authorization)
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{url}: {body}");
+    serde_json::from_str(&body).expect("JSON body")
+}
+
+fn account_ids(list: &Value) -> Vec<String> {
+    list["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .map(|account| account["account_id"].as_str().expect("account_id").to_string())
+        .collect()
+}
+
+fn find<'a>(list: &'a Value, account_id: &str) -> &'a Value {
+    list["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .find(|account| account["account_id"] == account_id)
+        .unwrap_or_else(|| panic!("{account_id} is listed"))
+}
+
+fn window<'a>(account: &'a Value, kind: &str) -> &'a Value {
+    account["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .find(|window| window["window_kind"] == kind)
+        .unwrap_or_else(|| panic!("{} has a {kind} window", account["account_id"]))
+}
+
+// ---------------------------------------------------------------------------
+// SSE
+// ---------------------------------------------------------------------------
+
+/// One server-sent event block.
+#[derive(Debug, Clone)]
+struct Frame {
+    /// The `event:` name, when the block has one.
+    event: Option<String>,
+    /// The `data:` lines joined with newlines.
+    data: String,
+    /// Whether the block is only a comment (the keep-alive).
+    comment: bool,
+    /// The block as received.
+    raw: String,
+}
+
+type ByteStream = Pin<Box<dyn Stream<Item = reqwest::Result<Vec<u8>>> + Send>>;
+
+/// Reads the `text/event-stream` format
+/// (<https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation>).
+struct SseReader {
+    stream: ByteStream,
+    buffer: String,
+}
+
+impl SseReader {
+    async fn open(http: &reqwest::Client, url: &str, authorization: &str) -> Self {
+        let response = http
+            .get(url)
+            .header(header::AUTHORIZATION, authorization)
+            .header(header::ACCEPT, "text/event-stream")
+            .send()
+            .await
+            .expect("open the event stream");
+        assert_eq!(response.status(), StatusCode::OK, "{url}");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/event-stream")
+        );
+        Self {
+            stream: Box::pin(
+                response.bytes_stream().map(|chunk| chunk.map(|bytes| bytes.to_vec())),
+            ),
+            buffer: String::new(),
+        }
+    }
+
+    /// The next block, or `None` when `within` passes first.
+    async fn next(&mut self, within: Duration) -> Option<Frame> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let normalized = self.buffer.replace("\r\n", "\n");
+            if let Some(end) = normalized.find("\n\n") {
+                let raw = normalized[..end].to_string();
+                self.buffer = normalized[end + 2..].to_string();
+                return Some(parse_block(raw));
+            }
+            let chunk = tokio::time::timeout_at(deadline, self.stream.next()).await.ok()?;
+            let bytes = chunk.expect("the stream stays open").expect("stream bytes");
+            self.buffer.push_str(std::str::from_utf8(&bytes).expect("UTF-8 stream"));
+        }
+    }
+
+    /// The next block that is an event (not a keep-alive comment).
+    async fn next_event(&mut self, within: Duration) -> Option<Frame> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let frame = self.next(left).await?;
+            if !frame.comment {
+                return Some(frame);
+            }
+        }
+    }
+}
+
+fn parse_block(raw: String) -> Frame {
+    let mut event = None;
+    let mut data: Vec<&str> = Vec::new();
+    let mut comment = true;
+    for line in raw.lines() {
+        if line.starts_with(':') {
+            continue;
+        }
+        comment = false;
+        if let Some(value) = line.strip_prefix("event:") {
+            event = Some(value.trim_start().to_string());
+        } else if let Some(value) = line.strip_prefix("data:") {
+            data.push(value.strip_prefix(' ').unwrap_or(value));
+        }
+    }
+    Frame {
+        event,
+        data: data.join("\n"),
+        comment,
+        raw,
+    }
+}
+
+fn frame_json(frame: &Frame) -> Value {
+    serde_json::from_str(&frame.data).unwrap_or_else(|_| panic!("JSON data: {}", frame.raw))
+}
+
+fn assert_no_secret(label: &str, body: &str) {
+    for marker in SECRET_MARKERS {
+        assert!(
+            !body.contains(marker),
+            "{label}: a seeded credential marker reached the response"
+        );
+    }
+    // The marker stems too, in case a field carried a fragment.
+    assert!(
+        !body.contains("AL3MARKER"),
+        "{label}: a fragment of a seeded credential reached the response"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// The list and one account return the spec shape, availability included,
+/// for registry accounts with and without windows and for an account only
+/// the store knows. Filters, both sorts and `changed_since` select as
+/// documented.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_list_and_account_over_rest() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "list_and_account");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+
+    let list = get_json(&http, &server.url(""), &auth).await;
+    log.record(format_args!("list: {list:#}"));
+    let now = list["now_ms"].as_i64().expect("now_ms");
+    assert!(now >= server.seeded_at_ms, "now_ms is the server's clock");
+
+    // The availability sort (spec § Availability): available now and fresh,
+    // available now but stale, available at a known time, unknown (ties by
+    // account id).
+    assert_eq!(
+        account_ids(&list),
+        [
+            "codex:work-b",
+            "codex:retired",
+            "claude:work-a",
+            "claude:idle",
+            "gemini:api-key"
+        ]
+    );
+
+    let work_a = find(&list, "claude:work-a");
+    assert_eq!(work_a["agent"], "claude");
+    assert_eq!(work_a["name"], "work-a");
+    assert_eq!(work_a["limit_provider"], "anthropic");
+    assert_eq!(work_a["plan_tier"], "max");
+    assert_eq!(work_a["signed_in"], "signed_in");
+    assert_eq!(work_a["no_limit_source"], false);
+    let weekly_reset = server.seeded_at_ms + DAY_MS;
+    assert_eq!(
+        work_a["availability"],
+        serde_json::json!({
+            "state": "at",
+            "available_at_ms": weekly_reset,
+            "reason": null,
+            "stale": false
+        })
+    );
+    let five_hour = window(work_a, "rolling_5h");
+    assert_eq!(five_hour["used_percent"], 42.5);
+    assert_eq!(five_hour["status"], "ok");
+    assert_eq!(five_hour["freshness"], "fresh");
+    assert_eq!(five_hour["scope"], "");
+    assert_eq!(five_hour["label"], "rolling_5h window");
+    assert_eq!(five_hour["source"], "proxy_header");
+    assert_eq!(five_hour["source_detail"], "anthropic-ratelimit-unified");
+    assert_eq!(five_hour["device_id"], PROXY_DEVICE);
+    assert_eq!(five_hour["reset_at_ms"], server.seeded_at_ms + 3 * HOUR_MS);
+    assert_eq!(five_hour["observed_at_ms"], server.seeded_at_ms - MINUTE_MS);
+    let weekly = window(work_a, "weekly");
+    assert_eq!(weekly["status"], "limited");
+    assert_eq!(weekly["freshness"], "held");
+    // Every documented window field is present, and nothing else.
+    let mut fields: Vec<&str> = five_hour
+        .as_object()
+        .expect("window object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "device_id",
+            "freshness",
+            "label",
+            "limit_value",
+            "observed_at_ms",
+            "reset_at_ms",
+            "scope",
+            "source",
+            "source_detail",
+            "status",
+            "unit",
+            "used",
+            "used_percent",
+            "window_kind",
+            "window_seconds"
+        ]
+    );
+    let credentials = work_a["credentials"].as_array().expect("credentials");
+    assert_eq!(credentials.len(), 1);
+    assert_eq!(credentials[0]["device_id"], PROXY_DEVICE);
+    assert_eq!(credentials[0]["credential_kind"], "rotating-token");
+    assert_eq!(
+        credentials[0]["access_expires_at_ms"],
+        server.seeded_at_ms + 8 * HOUR_MS
+    );
+    assert_eq!(credentials[0]["refresh_expires_at_ms"], Value::Null);
+    assert_eq!(credentials[0]["last_verify_result"], "success");
+    assert_eq!(credentials[0]["factors"][0]["label"], "al3-phone");
+    assert_eq!(work_a["collectors"], serde_json::json!([]));
+
+    let work_b = find(&list, "codex:work-b");
+    assert_eq!(work_b["limit_provider"], "openai-chatgpt");
+    assert_eq!(work_b["availability"]["state"], "now");
+    assert_eq!(work_b["availability"]["stale"], false);
+    assert_eq!(work_b["signed_in"], "unknown");
+    assert_eq!(
+        work_b["collectors"],
+        serde_json::json!([{
+            "collector": "openai-chatgpt-usage",
+            "last_outcome": "ok",
+            "last_success_at_ms": server.seeded_at_ms - 30 * MINUTE_MS,
+            "next_due_at_ms": server.seeded_at_ms + 30 * MINUTE_MS,
+            "backoff_until_ms": null
+        }])
+    );
+
+    // Only the store knows this account; it is stale, still available.
+    let retired = find(&list, "codex:retired");
+    assert_eq!(retired["agent"], "codex");
+    assert_eq!(retired["name"], "retired");
+    assert_eq!(window(retired, "rolling_5h")["freshness"], "stale");
+    assert_eq!(
+        retired["availability"],
+        serde_json::json!({"state": "now", "available_at_ms": null, "reason": "stale", "stale": true})
+    );
+
+    // Registry accounts with no observation yet.
+    let idle = find(&list, "claude:idle");
+    assert_eq!(idle["windows"], serde_json::json!([]));
+    assert_eq!(idle["credentials"], serde_json::json!([]));
+    assert_eq!(idle["no_limit_source"], false);
+    assert_eq!(idle["limit_provider"], "anthropic");
+    assert_eq!(
+        idle["availability"],
+        serde_json::json!({"state": "unknown", "available_at_ms": null, "reason": "no_source", "stale": false})
+    );
+    let api_key = find(&list, "gemini:api-key");
+    assert_eq!(api_key["limit_provider"], "google-api");
+    assert_eq!(api_key["no_limit_source"], true);
+    assert_eq!(api_key["windows"], serde_json::json!([]));
+
+    // Filters and the provider sort.
+    let anthropic = get_json(&http, &server.url("?provider=anthropic"), &auth).await;
+    assert_eq!(account_ids(&anthropic), ["claude:work-a", "claude:idle"]);
+    let codex = get_json(&http, &server.url("?agent=codex&sort=provider"), &auth).await;
+    assert_eq!(account_ids(&codex), ["codex:retired", "codex:work-b"]);
+    let by_provider = get_json(&http, &server.url("?sort=provider"), &auth).await;
+    assert_eq!(
+        account_ids(&by_provider),
+        [
+            "claude:idle",
+            "claude:work-a",
+            "gemini:api-key",
+            "codex:retired",
+            "codex:work-b"
+        ]
+    );
+    let none_changed = get_json(
+        &http,
+        &server.url(&format!("?changed_since={}", now_ms() + MINUTE_MS)),
+        &auth,
+    )
+    .await;
+    assert_eq!(account_ids(&none_changed), Vec::<String>::new());
+    let since_seed = get_json(
+        &http,
+        &server.url(&format!(
+            "?changed_since={}",
+            server.seeded_at_ms - MINUTE_MS
+        )),
+        &auth,
+    )
+    .await;
+    assert_eq!(
+        account_ids(&since_seed),
+        ["codex:work-b", "codex:retired", "claude:work-a"],
+        "only accounts with stored rows written since"
+    );
+    let (status, _, _) = read(
+        http.get(server.url("?sort=name"))
+            .header(header::AUTHORIZATION, &auth)
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "an unknown sort is refused"
+    );
+
+    // One account, percent-encoded, in the same shape.
+    let one = get_json(&http, &server.url("/claude%3Awork-a"), &auth).await;
+    assert_eq!(one["account_id"], "claude:work-a");
+    assert_eq!(one["availability"], work_a["availability"]);
+    assert_eq!(one["windows"], work_a["windows"]);
+    assert_eq!(one["credentials"], work_a["credentials"]);
+    let idle_one = get_json(&http, &server.url("/claude%3Aidle"), &auth).await;
+    assert_eq!(idle_one["windows"], serde_json::json!([]));
+    let (status, body, problem) = read(
+        http.get(server.url("/claude%3Anobody"))
+            .header(header::AUTHORIZATION, &auth)
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(problem.is_some(), "a problem document: {body}");
+}
+
+/// The first SSE frame is the snapshot. A window recorded through the second,
+/// independent database (the proxy's process) arrives as `window_updated`
+/// within 3 s, and changed credential facts as `credentials_updated`. An
+/// idle stream gets the keep-alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_sse_sees_writes_from_another_process() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "sse_cross_process");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+    let mut events = SseReader::open(&http, &server.url("/events"), &auth).await;
+
+    let snapshot = events.next_event(Duration::from_secs(5)).await.expect("the snapshot");
+    log.record(format_args!("snapshot: {}", snapshot.raw));
+    assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
+    let snapshot = frame_json(&snapshot);
+    assert_eq!(account_ids(&snapshot).len(), 5);
+    assert_eq!(
+        window(find(&snapshot, "codex:work-b"), "rolling_5h")["used_percent"],
+        17.0
+    );
+
+    // The proxy records a new reading of codex:work-b.
+    let observed = now_ms();
+    record(
+        &server.proxy_db,
+        WindowSpec {
+            account_id: "codex:work-b",
+            agent: "codex",
+            provider: LimitProvider::OpenAiChatgpt,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Warning,
+            used_percent: Some(83.0),
+            reset_at_ms: Some(observed + 4 * HOUR_MS),
+            observed_at_ms: observed,
+        },
+    )
+    .await;
+    let written = tokio::time::Instant::now();
+    let update = events
+        .next_event(Duration::from_secs(3))
+        .await
+        .expect("window_updated within 3 s of the other process's write");
+    log.record(format_args!("update: {}", update.raw));
+    assert!(written.elapsed() <= Duration::from_secs(3));
+    assert_eq!(
+        update.event.as_deref(),
+        Some("window_updated"),
+        "{}",
+        update.raw
+    );
+    let update = frame_json(&update);
+    assert_eq!(update["account_id"], "codex:work-b");
+    assert_eq!(update["window"]["window_kind"], "rolling_5h");
+    assert_eq!(update["window"]["used_percent"], 83.0);
+    assert_eq!(update["window"]["status"], "warning");
+    assert_eq!(update["window"]["observed_at_ms"], observed);
+    assert_eq!(update["availability"]["state"], "now");
+
+    // A brand-new account's first window.
+    record(
+        &server.proxy_db,
+        WindowSpec {
+            account_id: "claude:idle",
+            agent: "claude",
+            provider: LimitProvider::Anthropic,
+            kind: WindowKind::Weekly,
+            status: WindowStatus::Ok,
+            used_percent: Some(3.0),
+            reset_at_ms: Some(observed + 6 * DAY_MS),
+            observed_at_ms: observed,
+        },
+    )
+    .await;
+    let update = frame_json(
+        &events
+            .next_event(Duration::from_secs(3))
+            .await
+            .expect("window_updated for a new window"),
+    );
+    assert_eq!(update["account_id"], "claude:idle");
+    assert_eq!(update["window"]["window_kind"], "weekly");
+    assert_eq!(update["availability"]["state"], "now");
+
+    // Credential facts from the other process.
+    AccountLimitStore::new(server.proxy_db.pool())
+        .upsert_credential_facts(
+            DEFAULT_TENANT_ID,
+            &CredentialFacts {
+                account_id: "codex:work-b".into(),
+                device_id: PROXY_DEVICE.into(),
+                signed_in: SignedInState::SignedOut,
+                credential_kind: None,
+                access_expires_at_ms: None,
+                refresh_expires_at_ms: None,
+                issued_token_expires_at_ms: None,
+                session_expires_at_ms: None,
+                plan_tier: Some("plus".into()),
+                last_verified_at_ms: None,
+                last_verify_result: None,
+                refresh_urgency: None,
+                factors: Vec::new(),
+                observed_at_ms: observed,
+                source: LimitSource::ProviderApi,
+                observation_id: ObservationId::generate(observed),
+            },
+            now_ms(),
+        )
+        .await
+        .expect("facts from the proxy connection");
+    let frame = events
+        .next_event(Duration::from_secs(3))
+        .await
+        .expect("credentials_updated within 3 s");
+    assert_eq!(
+        frame.event.as_deref(),
+        Some("credentials_updated"),
+        "{}",
+        frame.raw
+    );
+    let update = frame_json(&frame);
+    assert_eq!(update["account_id"], "codex:work-b");
+    assert_eq!(update["signed_in"], "signed_out");
+    assert_eq!(update["plan_tier"], "plus");
+    assert_eq!(
+        update["availability"]["reason"], "signed_out",
+        "a signed-out account's availability is unknown"
+    );
+    assert_eq!(update["credentials"][0]["device_id"], PROXY_DEVICE);
+
+    // Idle: nothing changes, so the next block is the 15 s keep-alive.
+    let idle = events
+        .next(Duration::from_secs(18))
+        .await
+        .expect("a keep-alive on an idle stream");
+    assert!(
+        idle.comment,
+        "only a comment arrives while idle: {}",
+        idle.raw
+    );
+    assert_eq!(idle.raw.trim(), ": keep-alive");
+}
+
+/// No credential gives `401 data-auth-required`; a session token without
+/// the `account-limits` grant gives `403`. The GUI token, the WebUI cookie,
+/// a granted session token and a validated API key succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_endpoints_refuse_tenant_zero_and_session_tokens_without_grant() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "refusals");
+    let http = client();
+    let routes = ["", "/claude%3Awork-a", "/events"];
+
+    for route in routes {
+        let (status, body, problem) =
+            read(http.get(server.url(route)).send().await.expect("request")).await;
+        log.record(format_args!("unauthenticated {route}: {status} {body}"));
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{route}: {body}");
+        assert_eq!(
+            problem.as_deref(),
+            Some("https://docs.example.com/errors/data-auth-required"),
+            "{route}"
+        );
+        assert!(!body.contains("work-a\""), "{route}: no data in a refusal");
+    }
+    // A REST credential proves nothing on a daemon without REST
+    // authentication.
+    let (status, _, _) = read(
+        http.get(server.url(""))
+            .header(header::AUTHORIZATION, format!("ApiKey {API_KEY}"))
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "unverifiable API key");
+
+    let session = |sources: &[&str]| format!("AhSessionToken {}", server.session_token(sources));
+    for (label, sources) in [
+        ("no grant", &[][..]),
+        (
+            "history grants only",
+            &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE][..],
+        ),
+    ] {
+        for route in routes {
+            let (status, body, problem) = read(
+                http.get(server.url(route))
+                    .header(header::AUTHORIZATION, session(sources))
+                    .send()
+                    .await
+                    .expect("request"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{label} {route}: {body}");
+            assert_eq!(
+                problem.as_deref(),
+                Some("https://docs.example.com/errors/data-source-not-granted"),
+                "{label} {route}"
+            );
+        }
+    }
+
+    let granted = session(&[ACCOUNT_LIMITS_SOURCE]);
+    let gui = format!("AhUiToken {}", server.gui_token());
+    for authorization in [&granted, &gui] {
+        let list = get_json(&http, &server.url(""), authorization).await;
+        assert_eq!(account_ids(&list).len(), 5);
+        let one = get_json(&http, &server.url("/claude%3Awork-a"), authorization).await;
+        assert_eq!(one["account_id"], "claude:work-a");
+        let mut events = SseReader::open(&http, &server.url("/events"), authorization).await;
+        let first = events.next_event(Duration::from_secs(5)).await.expect("snapshot");
+        assert_eq!(first.event.as_deref(), Some("snapshot"));
+    }
+
+    // The WebUI's session cookie, on GET.
+    let code = server.ui_auth.mint(UiCredentialKind::LoginCode).expect("login code");
+    let cookie_secret = server
+        .ui_auth
+        .exchange_login_code(&code)
+        .expect("exchange")
+        .expect("a WebUI session");
+    let cookie = format!("ah_ui_session={cookie_secret}");
+    for route in ["", "/claude%3Awork-a"] {
+        let (status, body, _) = read(
+            http.get(server.url(route))
+                .header(header::COOKIE, &cookie)
+                .header("sec-fetch-site", "same-origin")
+                .send()
+                .await
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "cookie {route}: {body}");
+    }
+    let (status, _, _) = read(
+        http.get(server.url(""))
+            .header(header::COOKIE, &cookie)
+            .header("sec-fetch-site", "same-site")
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the cookie from another loopback origin"
+    );
+
+    // A daemon with REST authentication: its API key is a data credential.
+    let authenticated = start_server(Some(API_KEY)).await;
+    let list = get_json(&http, &authenticated.url(""), &format!("ApiKey {API_KEY}")).await;
+    assert_eq!(account_ids(&list).len(), 5);
+    let (status, _, _) = read(
+        http.get(authenticated.url(""))
+            .header(header::AUTHORIZATION, "ApiKey al3-not-the-key")
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "a wrong API key");
+    let (status, _, problem) =
+        read(http.get(authenticated.url("")).send().await.expect("request")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no credential");
+    assert_eq!(
+        problem.as_deref(),
+        Some("https://docs.example.com/errors/data-auth-required")
+    );
+}
+
+/// With registry credentials seeded with marker secrets, every route's body
+/// and the first 50 SSE frames are scanned: no marker appears, while the
+/// seeded account names and window values do (so the scan is not vacuous).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_responses_contain_no_secret_bytes() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "no_secret_bytes");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+
+    let mut scanned = String::new();
+    for route in [
+        "",
+        "?sort=provider",
+        "?provider=anthropic",
+        "/claude%3Awork-a",
+        "/codex%3Awork-b",
+        "/gemini%3Aapi-key",
+        "/claude%3Aidle",
+        "/codex%3Aretired",
+    ] {
+        let (status, body, _) = read(
+            http.get(server.url(route))
+                .header(header::AUTHORIZATION, &auth)
+                .send()
+                .await
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{route}");
+        assert_no_secret(route, &body);
+        scanned.push_str(&body);
+    }
+
+    let mut events = SseReader::open(&http, &server.url("/events"), &auth).await;
+    let mut frames = vec![events.next_event(Duration::from_secs(5)).await.expect("snapshot")];
+    // Then one window update per write, until 50 frames. Most writes are this
+    // process's (announced at once); every fifth is the proxy's (seen by the
+    // watcher within a second), so both paths are scanned.
+    let accounts = ["claude:work-a", "codex:work-b", "claude:idle"];
+    let mut used = 1.0_f64;
+    while frames.len() < 50 {
+        let account_id = accounts[frames.len() % accounts.len()];
+        let (agent, provider) = if account_id.starts_with("codex") {
+            ("codex", LimitProvider::OpenAiChatgpt)
+        } else {
+            ("claude", LimitProvider::Anthropic)
+        };
+        let observed = now_ms();
+        let spec = WindowSpec {
+            account_id,
+            agent,
+            provider,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Ok,
+            used_percent: Some(used),
+            reset_at_ms: Some(observed + 3 * HOUR_MS),
+            observed_at_ms: observed,
+        };
+        used += 1.0;
+        if frames.len() % 5 == 0 {
+            record(&server.proxy_db, spec).await;
+        } else {
+            AccountLimitStore::for_database(&server.server_db)
+                .record_observation(
+                    DEFAULT_TENANT_ID,
+                    &window_observation(&spec),
+                    None,
+                    now_ms(),
+                )
+                .await
+                .expect("record in the server's process");
+        }
+        let Some(frame) = events.next_event(Duration::from_secs(3)).await else {
+            panic!("no SSE frame within 3 s after write {}", frames.len());
+        };
+        frames.push(frame);
+    }
+    for (index, frame) in frames.iter().enumerate() {
+        log.record(format_args!("frame {index}: {}", frame.raw));
+        assert_no_secret(&format!("SSE frame {index}"), &frame.raw);
+        scanned.push_str(&frame.raw);
+    }
+    assert_eq!(frames[0].event.as_deref(), Some("snapshot"));
+    assert!(
+        frames[1..].iter().all(|frame| frame.event.as_deref() == Some("window_updated")),
+        "every later frame is a window update"
+    );
+
+    // Vacuity guard: the scanned text is the dashboard's data.
+    for expected in [
+        "claude:work-a",
+        "codex:work-b",
+        "gemini:api-key",
+        "claude:idle",
+        "codex:retired",
+        "\"used_percent\":42.5",
+        "\"used_percent\":17.0",
+        "\"plan_tier\":\"max\"",
+        "\"used_percent\":5.0",
+    ] {
+        assert!(
+            scanned.contains(expected),
+            "the scanned bodies contain {expected}"
+        );
+    }
+
+    // An unreadable registry is 503 with a fixed message on every route. A
+    // TOML diagnostic quotes the offending line, and `accounts.toml` can
+    // hold a secret, so the line with the marker must not be echoed.
+    drop(events);
+    tokio::fs::write(
+        &server.accounts_file,
+        format!(
+            "[[accounts]]\nname = \"broken\"\ntoken = \"{}\n",
+            SECRET_MARKERS[0]
+        ),
+    )
+    .await
+    .expect("corrupt the registry");
+    for route in ["", "/claude%3Awork-a", "/events"] {
+        let (status, body, _) = read(
+            http.get(server.url(route))
+                .header(header::AUTHORIZATION, &auth)
+                .send()
+                .await
+                .expect("request"),
+        )
+        .await;
+        log.record(format_args!("unreadable registry {route}: {status} {body}"));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route}: {body}");
+        assert!(
+            body.contains("could not be loaded"),
+            "{route}: the fixed message: {body}"
+        );
+        assert_no_secret(&format!("unreadable registry {route}"), &body);
+    }
+}
+
+/// The WebUI e2e's control routes (`ah_rest_server::mock_account_limits`,
+/// AL5) write account limits rows and **mint a WebUI login code** over plain
+/// HTTP. They are mounted only when the application state carries the mock
+/// control state, which only `MockServerDependencies` (the `mock_server`
+/// binary) sets; `DefaultServerDependencies`, which the daemon and every real
+/// server use, leaves it unset. This proves the real server does not answer
+/// them, whoever asks, and that its rows survive a "reset". The second half
+/// is the control: the same requests against the mock server succeed, so the
+/// 404s are not an artefact of a misspelled path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "mock_routes_absent");
+    let http = client();
+    let gui = format!("AhUiToken {}", server.gui_token());
+    let before = get_json(&http, &server.url(""), &gui).await;
+    let seed = serde_json::json!({ "windows": [], "credentials": [] });
+
+    for authorization in [None, Some(gui.as_str())] {
+        let requests = [
+            (
+                "POST /__mock__/ui-login-code",
+                http.post(format!("{}/__mock__/ui-login-code", server.base)),
+            ),
+            (
+                "POST /__mock__/account-limits",
+                http.post(format!("{}/__mock__/account-limits", server.base)).json(&seed),
+            ),
+            (
+                "DELETE /__mock__/account-limits",
+                http.delete(format!("{}/__mock__/account-limits", server.base)),
+            ),
+        ];
+        for (label, request) in requests {
+            let request = match authorization {
+                Some(value) => request.header(header::AUTHORIZATION, value),
+                None => request,
+            };
+            let (status, body, _) = read(request.send().await.expect("request")).await;
+            log.record(format_args!(
+                "real server {label} (signed in: {}): {status}",
+                authorization.is_some()
+            ));
+            // Neither message echoes the body: on a regression it would hold a
+            // live login code.
+            assert_eq!(status, StatusCode::NOT_FOUND, "{label} is mounted");
+            assert!(
+                !body.contains("\"code\""),
+                "{label}: a login code was minted"
+            );
+        }
+    }
+    let after = get_json(&http, &server.url(""), &gui).await;
+    assert_eq!(
+        account_ids(&after),
+        account_ids(&before),
+        "the DELETE removed nothing"
+    );
+    assert_eq!(
+        after["accounts"].to_string().matches("\"window_kind\"").count(),
+        before["accounts"].to_string().matches("\"window_kind\"").count(),
+        "every window is still there"
+    );
+
+    // Control: the mock server mounts the same routes.
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        ..ServerConfig::default()
+    };
+    let deps = ah_rest_server::mock_dependencies::MockServerDependencies::new(config.clone())
+        .await
+        .expect("mock dependencies");
+    let mock = Server::with_state(config, deps.into_state()).await.expect("mock server");
+    let bound = mock.bind().await.expect("bind the mock server");
+    let mock_base = format!("http://{}", bound.local_addr());
+    let mock_handle = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    let (status, body, _) = read(
+        http.post(format!("{mock_base}/__mock__/ui-login-code"))
+            .send()
+            .await
+            .expect("mint request"),
+    )
+    .await;
+    log.record(format_args!("mock server mint: {status}"));
+    assert_eq!(status, StatusCode::OK, "the mock server mints");
+    let code = serde_json::from_str::<Value>(&body).expect("JSON")["code"]
+        .as_str()
+        .map(str::to_string)
+        .expect("a code");
+    // The code is redeemed exactly as `ah webui --open`'s is (never logged).
+    let redeemed = http
+        .get(format!("{mock_base}/api/v1/auth/ui-login"))
+        .query(&[("code", code.as_str())])
+        .send()
+        .await
+        .expect("redeem request");
+    log.record(format_args!("mock server redeem: {}", redeemed.status()));
+    assert_eq!(redeemed.status(), StatusCode::SEE_OTHER);
+    let (status, _, _) = read(
+        http.post(format!("{mock_base}/__mock__/account-limits"))
+            .json(&seed)
+            .send()
+            .await
+            .expect("seed request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the mock server seeds");
+    let (status, _, _) = read(
+        http.delete(format!("{mock_base}/__mock__/account-limits"))
+            .send()
+            .await
+            .expect("reset request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "the mock server resets");
+    mock_handle.abort();
+}
+
+fn sample_task_request() -> CreateTaskRequest {
+    CreateTaskRequest {
+        execution_profile: None,
+        budget: None,
+        org_id: None,
+        project_id: None,
+        prompt: "AL3 fixture task".to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::Git,
+            url: None,
+            branch: Some("account-limits".to_string()),
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: None,
+        working_copy_mode: None,
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("Claude Sonnet".to_string()),
+            acp_stdio_launch_command: None,
+            tier: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        extras: None,
+        manager: None,
+        labels: HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+        requires: Vec::new(),
+        origin: None,
+        sub_session_launch: None,
+    }
+}

@@ -17,7 +17,7 @@ name: Sync docs to public repo
 
 on:
   push:
-    branches: [dev, live-docs, live-marketing-website]
+    branches: [dev, live-docs]
     paths:
       - 'apps/docs.agent-harbor.com/**'
       - 'README.md'

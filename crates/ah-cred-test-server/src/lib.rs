@@ -25,6 +25,7 @@
 //! `AH_LIVE_CRED_TESTS` gate so the live suite self-skips cleanly when secrets
 //! are absent. No secret material is ever written by this crate.
 
+pub mod inference;
 pub mod live_secret;
 pub mod quarantine;
 pub mod registry;
@@ -109,6 +110,9 @@ struct Inner {
     /// The relying-party state (registered passkeys, pending challenges) for the
     /// genuine WebAuthn ceremony (M3).
     webauthn: crate::webauthn_rp::WebAuthnRp,
+    /// The inference fixture's script and call counts (Account Limits
+    /// Dashboard AL2; [`crate::inference`]).
+    inference: crate::inference::InferenceState,
 }
 
 /// Shared, cheaply-cloneable server state.
@@ -126,6 +130,7 @@ impl AppState {
                 reset_count: 0,
                 totp_secret: None,
                 webauthn: crate::webauthn_rp::WebAuthnRp::default(),
+                inference: crate::inference::InferenceState::default(),
             })),
         }
     }
@@ -150,6 +155,26 @@ impl AppState {
     fn with_webauthn<R>(&self, f: impl FnOnce(&mut crate::webauthn_rp::WebAuthnRp) -> R) -> R {
         let mut inner = self.inner.lock().expect("state lock");
         f(&mut inner.webauthn)
+    }
+
+    /// Run a closure with mutable access to the inference fixture state.
+    fn with_inference<R>(&self, f: impl FnOnce(&mut crate::inference::InferenceState) -> R) -> R {
+        let mut inner = self.inner.lock().expect("state lock");
+        f(&mut inner.inference)
+    }
+
+    /// Script the inference endpoints (`POST /v1/messages`,
+    /// `POST /v1/chat/completions`) and reset their call counts.
+    pub fn set_inference_script(&self, script: crate::inference::InferenceScript) {
+        self.with_inference(|inference| {
+            inference.script = script;
+            inference.calls.clear();
+        });
+    }
+
+    /// How many inference requests each scripted account made.
+    pub fn inference_calls(&self) -> std::collections::BTreeMap<String, u64> {
+        self.with_inference(|inference| inference.calls.clone())
     }
 
     /// Mint a token for `class`, honoring the current toggles.
@@ -221,6 +246,15 @@ pub fn build_router(state: AppState) -> Router {
             "/api/webauthn/mint-managed-passkey",
             post(api_mint_managed_passkey),
         )
+        // Inference fixtures returning provider limit headers (Account Limits
+        // Dashboard AL2): scripted per presented credential.
+        .route("/v1/messages", post(inference::anthropic_messages))
+        .route(
+            "/v1/chat/completions",
+            post(inference::openai_chat_completions),
+        )
+        .route("/api/inference/script", post(inference::set_script))
+        .route("/api/inference/calls", get(inference::calls))
         .with_state(state)
 }
 

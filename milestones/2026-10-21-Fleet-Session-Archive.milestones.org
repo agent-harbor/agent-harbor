@@ -677,6 +677,110 @@ hosts.
   description: Native-Session-Migration's trap and requirement tests still pass
   status: pending
 
+*** Implementation Details
+
+**** Round A (2026-10-21): one-shot reads, classes 2–5
+
+*Root cause, classes 3–5.* =read_native_session= started a live watcher
+and stopped collecting once it had been silent for 250 ms. Two things
+followed:
+
+- On a loaded host a starved watcher is silent for longer than that between
+  two reads, so the rest of the file was lost (class 5).
+- Claude Code's causal gate (=ParentChainGate=) holds a record whose
+  =parentUuid= the file has not shown yet. It releases such a record only
+  after 5 s, or when the watcher stops. Stopping released the held records
+  into a channel nobody read any more, so they were lost. That covers every
+  record under a parent in another file: a sub-agent transcript (class 3) and
+  a resumed, forked or compacted chain (class 4).
+
+*Fix.* A one-shot read of a complete file
+(=ah_agents::session_watchers::read_complete_session_file=) works in four
+steps:
+
+1. It declares the source complete (=prepare_complete_read=).
+2. It collects events until the watcher has read the source to its end
+   (=has_read_to_end=, new on =SessionFileWatcher=), with no deadline.
+3. It stops the watcher.
+4. It reads the channel until the watcher closes it.
+
+Nothing in it depends on time.
+
+- For a complete Claude Code file the gate is built with every =uuid= in the
+  file (=ParentChainGate::for_complete_file=). A record whose parent is not
+  in the file passes at once, in file order, and a parent later in the file
+  is still waited for. Nothing is released by the clock.
+- =has_read_to_end= differs from =is_caught_up= wherever the watcher holds
+  something back:
+  - Claude Code's held records;
+  - Copilot's partial last line;
+  - an OpenCode part that never finished streaming.
+- A Goose or OpenCode SQLite scan that fails during a complete read ends
+  it, and the read fails as =watcher:stopped=. It is no longer retried
+  forever.
+
+Live tailing (the recorder, the in-VM replay) does not call
+=prepare_complete_read= and keeps its semantics.
+
+*Root cause and fix, class 2.* R2 refused every read without conversation
+events. A read now passes when its records are the agent's own
+non-conversational ones (=holds_recognized_records=). Only Claude Code's
+vocabulary is pinned (=CLAUDE_RECORD_TYPES=). The file reads as an empty
+session, and the audit counts it as =empty= with its records still
+accounted. Records Claude Code does not write (class 9's files) are still
+refused.
+
+*Fixtures and tests.* All fixtures are synthetic, in
+=crates/ah-agents/src/session_watchers/one_shot_tests.rs=:
+- =class2_metadata_only_claude_transcript_is_recognized_as_claude_records=
+- =class2_records_claude_does_not_write_are_not_recognized=
+- =class3_subagent_transcript_yields_its_whole_conversation=
+- =class4_records_under_a_missing_parent_are_kept_in_file_order=
+- =class5_starved_codex_watcher_loses_no_tail= and
+  =class5_starved_claude_watcher_loses_no_tail=, with a 600 ms test-only
+  read pause (=with_read_pause=)
+- =complete_read_keeps_restoring_causal_order_of_inverted_batches=
+- =complete_read_returns_when_the_last_line_is_unterminated=
+- =complete_read_of_copilot_returns_when_the_last_line_is_unterminated=
+
+The review of round A added, in the same file:
+- =class2_metadata_mixed_with_an_unknown_record_is_not_recognized=: a
+  session is recognized only when *every* record is one Claude Code writes,
+  as R2 says; the first version passed a file with any one such record.
+- =complete_read_of_an_unreadable_file_fails_instead_of_hanging=,
+  =complete_read_of_a_directory_fails_instead_of_hanging= and
+  =complete_read_of_a_missing_file_fails=: the watchers retry a source they
+  cannot open or read, so these reads hung (the first two until their 60 s
+  guard; a missing file returned an empty session). The read now opens the
+  source and reads a byte before it starts the watcher.
+- =complete_read_returns_when_a_chain_never_resolves= (a =parentUuid=
+  cycle) and =complete_read_of_an_unscannable_sqlite_store_fails_as_stopped=
+  (Goose and OpenCode).
+
+Elsewhere:
+- =opencode::tests::complete_read_returns_when_a_part_never_finished_streaming=;
+- =test_r2_metadata_only_claude_transcript_is_an_empty_session= in
+  =crates/ah-cli/tests/session_migration_cli.rs=.
+
+Against the old 250 ms drain, the class 3, 4 and 5 tests failed: 0 of 4
+conversation events, 3 of 6, 18 of 120 records, and 30 of 150. The CLI
+class 2 test failed with "parsed no events". Without the OpenCode override
+its test hung until its 60 s guard.
+
+*This host (nixos-ci-bare-002).* The audit was rerun with a baseline binary
+built from the parent commit and with this round's binary, back to back.
+The stores grow between runs.
+
+| run | sessions | empty | records | parse-fail | rec-fail | panics | conv-fail | timeouts | unknown | no-event | orphan |
+|-+-+-+-+-+-+-+-+-+-+-+-|
+| FSA1 report | 369 | 89 | 189375 | 0 | 0 | 0 | 0 | 0 | 107375 | 7 | 0 |
+| baseline (parent commit) | 388 | 89 | 201805 | 0 | 0 | 0 | 0 | 0 | 115065 | 7 | 0 |
+| Round A | 390 | 89 | 203073 | 0 | 0 | 0 | 0 | 0 | 115788 | 7 | 0 |
+
+This host had none of classes 2–5 to begin with. The rerun shows no
+regression; the 2.1.280 rows are identical. The classes' effect is measured
+by the remote reruns at the end of FSA2.
+
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
 :status: in_progress
@@ -700,7 +804,7 @@ hosts.
 
 ** FSA2w: Converter fixes from the Windows stores
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA1
 :complexity: medium
 :requires: os.windows

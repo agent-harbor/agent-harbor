@@ -104,6 +104,8 @@ pub struct GridTable {
     header_style: Style,
     /// Whether to render in compact mode (no borders/grid).
     compact: bool,
+    /// Whether columns shrink (and cells truncate) to the terminal's width.
+    fit_to_terminal: bool,
 }
 
 impl GridTable {
@@ -115,12 +117,22 @@ impl GridTable {
             rows: Vec::new(),
             header_style: Style::default().add_modifier(Modifier::BOLD),
             compact: false,
+            fit_to_terminal: true,
         }
     }
 
     /// Enable compact mode (no borders, no grid lines, minimal spacing).
     pub fn compact(mut self, compact: bool) -> Self {
         self.compact = compact;
+        self
+    }
+
+    /// Whether to shrink the columns to the terminal's width (the default).
+    /// Off, every cell is printed whole: for output that goes to a pipe or a
+    /// file, where the 80-column fallback would truncate values a reader or a
+    /// script needs.
+    pub fn fit_to_terminal(mut self, fit: bool) -> Self {
+        self.fit_to_terminal = fit;
         self
     }
 
@@ -173,6 +185,9 @@ impl GridTable {
                     min_widths[i] = min_widths[i].max(cell.display_width());
                 }
             }
+        }
+        if !self.fit_to_terminal {
+            return min_widths;
         }
 
         // Get terminal width and calculate available space
@@ -539,6 +554,28 @@ mod tests {
         assert!(output.contains("┘"));
         assert!(output.contains("│"));
         assert!(output.contains("─"));
+    }
+
+    /// A table not fitted to the terminal prints every cell whole, however
+    /// wide; fitted, it truncates to the terminal (80 columns at most here,
+    /// the fallback, unless the test runs in a wider terminal).
+    #[test]
+    fn a_table_not_fitted_to_the_terminal_prints_every_cell_whole() {
+        let wide = "w".repeat(400);
+        let whole = GridTable::new()
+            .compact(true)
+            .fit_to_terminal(false)
+            .headers(["A", "B"])
+            .row([wide.as_str(), "end"]);
+        let rendered = whole.render();
+        assert!(rendered.contains(&wide), "the wide cell is whole");
+        assert!(rendered.contains("end"));
+        assert!(!rendered.contains('…'));
+
+        let fitted = GridTable::new().compact(true).headers(["A", "B"]).row([wide.as_str(), "end"]);
+        if (get_terminal_width() as usize) < 400 {
+            assert!(fitted.render().contains('…'), "a fitted table truncates");
+        }
     }
 
     #[test]

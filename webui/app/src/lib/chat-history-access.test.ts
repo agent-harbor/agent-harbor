@@ -9,7 +9,13 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { DATA_AUTH_REQUIRED_PROBLEM, isSignInRequired } from './chat-history-access';
+import { ApiClientError } from '@agent-harbor/rest-client';
+
+import {
+  DATA_AUTH_REQUIRED_PROBLEM,
+  isSignInRequired,
+  isSignInRequiredError,
+} from './chat-history-access';
 
 function problem(status: number, type: string, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify({ type, title: 'invented', status }), {
@@ -53,6 +59,30 @@ describe('isSignInRequired', () => {
       new Response('', { status: 401, headers: { 'www-authenticate': 'Bearer' } }),
     ]) {
       expect(await isSignInRequired(response), String(response.status)).toBe(false);
+    }
+  });
+});
+
+describe('isSignInRequiredError', () => {
+  // The errors are the REST client's own, built from the same responses, so
+  // the test covers the shape the account limits page actually catches.
+  it('recognises the client error of a data endpoint refusing an unsigned WebUI', async () => {
+    const error = await ApiClientError.fromResponse(problem(401, DATA_AUTH_REQUIRED_PROBLEM));
+    expect(isSignInRequiredError(error)).toBe(true);
+  });
+
+  it('does not treat other errors as a sign-in problem', async () => {
+    for (const response of [
+      problem(401, 'https://docs.example.com/errors/unauthorized'),
+      problem(403, DATA_AUTH_REQUIRED_PROBLEM),
+      problem(503, 'https://docs.example.com/errors/service-unavailable'),
+      new Response('not json', { status: 401 }),
+    ]) {
+      const error = await ApiClientError.fromResponse(response);
+      expect(isSignInRequiredError(error), String(response.status)).toBe(false);
+    }
+    for (const value of [null, undefined, 'error', new Error('network down'), { status: 401 }]) {
+      expect(isSignInRequiredError(value)).toBe(false);
     }
   });
 });

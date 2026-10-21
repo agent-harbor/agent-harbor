@@ -1,0 +1,929 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Account Limits Dashboard ViewModel (`specs/Account-Limits-Dashboard.md`
+ * § WebUI dashboard; milestone AL5).
+ *
+ * Pure, framework-free functions that turn the `GET /api/v1/account-limits`
+ * list and its SSE events (`snapshot`, `window_updated`,
+ * `credentials_updated`) into view-ready state for the `/portal/account-limits`
+ * page: per-provider grouping, the "sort by soonest availability" order,
+ * filters, meters with live reset countdowns, credential expiry rows,
+ * provenance and collector notes.
+ *
+ * **Clock.** The server computes freshness and availability at the list's
+ * `now_ms`. The page ticks every second, so every function here takes the
+ * time to render at explicitly. {@link serverNowMs} re-bases the local clock
+ * on the server's: each list or event records the offset between the
+ * server's `now_ms` and the local time it arrived, so a countdown is
+ * `reset_at_ms - (localNow + offset)` and is corrected on every SSE update.
+ * Between updates the view applies the two transitions time alone causes
+ * (spec § Staleness and presumed resets): a window whose reset passed rolls
+ * over (presumed 0 %, status unknown), and an account held until a time that
+ * has passed is available. Staleness itself is left to the server: its
+ * budget depends on scheduler state the client does not see.
+ *
+ * **Never a secret.** As in `credentials-vm.ts`, the render model is a
+ * whitelist projection: only the fields named here are copied from the wire
+ * objects, so an unexpected `token`, `cookie` or `seed` field on a response
+ * can never reach the DOM (AL-AREQ6).
+ *
+ * **Key principle** (as for every WebUI ViewModel): semantic state is exposed
+ * as enums, not colors or CSS classes. The View maps tones to the design
+ * system's tokens.
+ */
+
+import type {
+  AccountAvailability,
+  AccountCredentialFacts,
+  AccountCredentialsUpdated,
+  AccountLimitCollector,
+  AccountLimitWindow,
+  AccountLimitWindowUpdated,
+  AccountLimits,
+  AccountLimitsList,
+} from '@agent-harbor/rest-client';
+
+import { expirySeverity, factorKindLabel, formatExpiry } from './credentials-vm.js';
+import type { UrgencySeverity } from './credentials-vm.js';
+import { formatCountdown } from './session-account-affinity-vm.js';
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+const SECOND_MS = 1_000;
+const MINUTE_MS = 60 * SECOND_MS;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
+/**
+ * How often the page re-reads the list when the SSE stream is unavailable
+ * (spec § WebUI dashboard, "Polling every 60 s is the fallback").
+ */
+export const POLL_FALLBACK_INTERVAL_MS = 60 * SECOND_MS;
+
+/** How often the countdowns tick. */
+export const COUNTDOWN_TICK_MS = SECOND_MS;
+
+// =============================================================================
+// Dashboard state: the list as received, plus the server clock offset
+// =============================================================================
+
+/**
+ * The dashboard's data: the accounts as the server last described them, and
+ * the offset between the server's clock and this browser's.
+ */
+export interface AccountLimitsState {
+  accounts: AccountLimits[];
+  /** `server now_ms - local Date.now()` when the newest list or event arrived. */
+  clockOffsetMs: number;
+}
+
+/** The state of a freshly received list (`GET` or the SSE `snapshot`). */
+export function stateFromList(list: AccountLimitsList, receivedAtMs: number): AccountLimitsState {
+  return { accounts: list.accounts, clockOffsetMs: list.now_ms - receivedAtMs };
+}
+
+/** The server's time now, from this browser's clock and the recorded offset. */
+export function serverNowMs(state: AccountLimitsState, localNowMs: number): number {
+  return localNowMs + state.clockOffsetMs;
+}
+
+/** What applying an SSE update did. */
+export interface UpdateResult {
+  state: AccountLimitsState;
+  /**
+   * False when the update names an account the list does not hold (a new
+   * registry account, or one that was filtered out): the caller re-reads the
+   * list instead, as `ah credentials status --watch` does.
+   */
+  applied: boolean;
+}
+
+function sameWindow(a: AccountLimitWindow, b: AccountLimitWindow): boolean {
+  return a.window_kind === b.window_kind && a.scope === b.scope;
+}
+
+/**
+ * Apply an SSE `window_updated` in place: the account's availability and the
+ * one window (added when new), and the clock re-based on the event's `now_ms`.
+ * Returns a new state; the input is not modified.
+ */
+export function applyWindowUpdated(
+  state: AccountLimitsState,
+  update: AccountLimitWindowUpdated,
+  receivedAtMs: number,
+): UpdateResult {
+  const index = state.accounts.findIndex(account => account.account_id === update.account_id);
+  if (index < 0) return { state, applied: false };
+  const account = state.accounts[index]!;
+  const replaced = account.windows.some(window => sameWindow(window, update.window));
+  const windows = replaced
+    ? account.windows.map(window => (sameWindow(window, update.window) ? update.window : window))
+    : [...account.windows, update.window];
+  const accounts = state.accounts.slice();
+  accounts[index] = { ...account, availability: update.availability, windows };
+  return {
+    state: { accounts, clockOffsetMs: update.now_ms - receivedAtMs },
+    applied: true,
+  };
+}
+
+/** Apply an SSE `credentials_updated` in place, as {@link applyWindowUpdated}. */
+export function applyCredentialsUpdated(
+  state: AccountLimitsState,
+  update: AccountCredentialsUpdated,
+  receivedAtMs: number,
+): UpdateResult {
+  const index = state.accounts.findIndex(account => account.account_id === update.account_id);
+  if (index < 0) return { state, applied: false };
+  const account = state.accounts[index]!;
+  const accounts = state.accounts.slice();
+  accounts[index] = {
+    ...account,
+    signed_in: update.signed_in,
+    plan_tier: update.plan_tier,
+    availability: update.availability,
+    credentials: update.credentials,
+  };
+  return {
+    state: { accounts, clockOffsetMs: update.now_ms - receivedAtMs },
+    applied: true,
+  };
+}
+
+// =============================================================================
+// Time-dependent classification (spec § Staleness and presumed resets)
+// =============================================================================
+
+/** A window's freshness, as served (`held`, `rolled_over`, `fresh`, `stale`). */
+export type WindowFreshness = 'held' | 'rolled_over' | 'fresh' | 'stale';
+
+const WINDOW_FRESHNESS: readonly WindowFreshness[] = ['held', 'rolled_over', 'fresh', 'stale'];
+
+function servedFreshness(window: AccountLimitWindow): WindowFreshness {
+  const served = WINDOW_FRESHNESS.find(freshness => freshness === window.freshness);
+  // A spelling a later server adds reads as the conservative "stale".
+  return served ?? 'stale';
+}
+
+/**
+ * The window's freshness at `nowMs`: as served, except that a window whose
+ * reset has passed since it was observed has rolled over, which happens while
+ * the page is open without any new observation.
+ */
+export function windowFreshnessAt(window: AccountLimitWindow, nowMs: number): WindowFreshness {
+  const reset = window.reset_at_ms;
+  if (reset !== null && reset <= nowMs && window.observed_at_ms < reset) {
+    return 'rolled_over';
+  }
+  return servedFreshness(window);
+}
+
+/** The window's used share at `nowMs`: the presumed 0 once it has rolled over. */
+export function windowUsedPercentAt(window: AccountLimitWindow, nowMs: number): number | null {
+  return windowFreshnessAt(window, nowMs) === 'rolled_over' ? 0 : window.used_percent;
+}
+
+/** The window's status at `nowMs`: `unknown` once it has rolled over. */
+export function windowStatusAt(window: AccountLimitWindow, nowMs: number): string {
+  return windowFreshnessAt(window, nowMs) === 'rolled_over' ? 'unknown' : window.status;
+}
+
+/** Whether the window is a balance (`credits`) rather than a share of a limit. */
+export function isBalanceWindow(window: AccountLimitWindow): boolean {
+  return window.window_kind === 'credits';
+}
+
+/**
+ * The account's availability at `nowMs`. As served, except that an account
+ * the server reported held until a time that has now passed is available
+ * (its held windows have rolled over; spec § Availability).
+ */
+export function availabilityAt(account: AccountLimits, nowMs: number): AccountAvailability {
+  const served = account.availability;
+  if (served.state === 'at' && served.available_at_ms !== null && served.available_at_ms <= nowMs) {
+    return { state: 'now', available_at_ms: null, reason: null, stale: false };
+  }
+  return served;
+}
+
+/**
+ * The highest used share among the account's windows at `nowMs`; credits
+ * balances are not shares and are left out (as in `ah credentials status`).
+ * `null` when no window reports a share.
+ */
+export function peakUsedPercentAt(account: AccountLimits, nowMs: number): number | null {
+  let peak: number | null = null;
+  for (const window of account.windows) {
+    if (isBalanceWindow(window)) continue;
+    const used = windowUsedPercentAt(window, nowMs);
+    if (used !== null && (peak === null || used > peak)) peak = used;
+  }
+  return peak;
+}
+
+// =============================================================================
+// Sorting, filtering and grouping
+// =============================================================================
+
+/** How the page orders accounts. */
+export type AccountLimitsSortMode = 'provider' | 'availability';
+
+/**
+ * The availability sort group (spec § Availability, "Sort by soonest
+ * availability"): 0 available now and not stale, 1 available now but stale,
+ * 2 available at a known time, 3 unknown. Mirrors
+ * `ah_account_limits::availability_order`, so the page and the server agree.
+ */
+export function availabilityGroup(account: AccountLimits, nowMs: number): 0 | 1 | 2 | 3 {
+  const availability = availabilityAt(account, nowMs);
+  switch (availability.state) {
+    case 'now':
+      return availability.stale ? 1 : 0;
+    case 'at':
+      return 2;
+    default:
+      return 3;
+  }
+}
+
+/**
+ * The "sort by soonest availability" comparator: available-now accounts that
+ * are not stale, lowest peak usage first; then stale available-now accounts
+ * in the same order; then accounts available at a known time, earliest first;
+ * then unknown. Ties fall to the account id, so the order is total.
+ */
+export function compareByAvailability(a: AccountLimits, b: AccountLimits, nowMs: number): number {
+  const groupA = availabilityGroup(a, nowMs);
+  const groupB = availabilityGroup(b, nowMs);
+  if (groupA !== groupB) return groupA - groupB;
+  let within = 0;
+  if (groupA === 0 || groupA === 1) {
+    within = (peakUsedPercentAt(a, nowMs) ?? 0) - (peakUsedPercentAt(b, nowMs) ?? 0);
+  } else if (groupA === 2) {
+    within =
+      (availabilityAt(a, nowMs).available_at_ms ?? 0) -
+      (availabilityAt(b, nowMs).available_at_ms ?? 0);
+  }
+  if (within !== 0) return within;
+  return a.account_id < b.account_id ? -1 : a.account_id > b.account_id ? 1 : 0;
+}
+
+/** Accounts in the availability order, as a new array. */
+export function sortByAvailability(accounts: AccountLimits[], nowMs: number): AccountLimits[] {
+  return accounts.slice().sort((a, b) => compareByAvailability(a, b, nowMs));
+}
+
+/** The page's state filter (spec: available, limited, signed out, stale). */
+export type AccountStateFilter = 'all' | 'available' | 'limited' | 'signed_out' | 'stale';
+
+/** The filters the page offers. `provider` is a limit provider id, or `all`. */
+export interface AccountLimitsFilters {
+  provider: string;
+  state: AccountStateFilter;
+}
+
+export const DEFAULT_FILTERS: AccountLimitsFilters = { provider: 'all', state: 'all' };
+
+/** Whether `account` passes the state filter at `nowMs`. */
+export function matchesStateFilter(
+  account: AccountLimits,
+  filter: AccountStateFilter,
+  nowMs: number,
+): boolean {
+  const availability = availabilityAt(account, nowMs);
+  switch (filter) {
+    case 'all':
+      return true;
+    case 'available':
+      return availability.state === 'now';
+    case 'limited':
+      return (
+        availability.state === 'at' ||
+        (availability.state === 'unknown' && availability.reason === 'limited_reset_unknown')
+      );
+    case 'signed_out':
+      return account.signed_in === 'signed_out' || account.signed_in === 'invalid';
+    case 'stale':
+      return (
+        availability.stale ||
+        account.windows.some(window => windowFreshnessAt(window, nowMs) === 'stale')
+      );
+  }
+}
+
+/** The accounts that pass `filters` at `nowMs`, in their input order. */
+export function filterAccounts(
+  accounts: AccountLimits[],
+  filters: AccountLimitsFilters,
+  nowMs: number,
+): AccountLimits[] {
+  return accounts.filter(
+    account =>
+      (filters.provider === 'all' || account.limit_provider === filters.provider) &&
+      matchesStateFilter(account, filters.state, nowMs),
+  );
+}
+
+/** The distinct limit providers of `accounts`, by label, for the filter. */
+export function providerOptions(
+  accounts: AccountLimits[],
+): Array<{ provider: string; label: string }> {
+  const providers = new Set(accounts.map(account => account.limit_provider));
+  return [...providers]
+    .map(provider => ({ provider, label: providerLabel(provider) }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
+
+const PROVIDER_LABELS: Record<string, string> = {
+  anthropic: 'Claude subscription',
+  'anthropic-api': 'Anthropic API',
+  'openai-chatgpt': 'ChatGPT / Codex',
+  'openai-api': 'OpenAI API',
+  'google-code-assist': 'Gemini Code Assist',
+  'google-api': 'Google AI API',
+  'github-copilot': 'GitHub Copilot',
+  cursor: 'Cursor',
+  xai: 'xAI (Grok)',
+  openrouter: 'OpenRouter',
+  deepseek: 'DeepSeek',
+  moonshot: 'Moonshot (Kimi)',
+  zai: 'Z.ai',
+  qwen: 'Qwen',
+  unknown: 'Other providers',
+};
+
+/** A human label for a limit provider; an unknown id is shown as is. */
+export function providerLabel(provider: string): string {
+  return PROVIDER_LABELS[provider] ?? provider;
+}
+
+// =============================================================================
+// Formatting
+// =============================================================================
+
+/**
+ * A countdown to a reset: `45s`, `12m 05s`, `4h 05m` (the session-affinity
+ * format), and `3d 04h` from a day on, since weekly windows reset days away.
+ */
+export function formatResetCountdown(ms: number): string {
+  const whole = Math.max(0, ms);
+  if (whole >= DAY_MS) {
+    const days = Math.floor(whole / DAY_MS);
+    const hours = Math.floor((whole % DAY_MS) / HOUR_MS);
+    return `${days}d ${String(hours).padStart(2, '0')}h`;
+  }
+  return formatCountdown(whole / SECOND_MS);
+}
+
+/** An age as its largest unit: `just now`, `12s ago`, `3m ago`, `2h ago`, `4d ago`. */
+export function formatAge(ms: number): string {
+  if (ms < 5 * SECOND_MS) return 'just now';
+  if (ms < MINUTE_MS) return `${Math.floor(ms / SECOND_MS)}s ago`;
+  if (ms < HOUR_MS) return `${Math.floor(ms / MINUTE_MS)}m ago`;
+  if (ms < DAY_MS) return `${Math.floor(ms / HOUR_MS)}h ago`;
+  return `${Math.floor(ms / DAY_MS)}d ago`;
+}
+
+/** How clock times are formatted. Injectable so tests are deterministic. */
+export interface ClockFormat {
+  /** An IANA time zone; the browser's own when absent. */
+  timeZone?: string;
+  /** A BCP 47 locale; the browser's own when absent. */
+  locale?: string;
+}
+
+/**
+ * `atMs` as a wall-clock time: `14:05` on the day of `nowMs`, otherwise with
+ * the date (`Oct 19, 14:05`).
+ */
+export function formatClockTime(atMs: number, nowMs: number, format: ClockFormat = {}): string {
+  const dayKey = new Intl.DateTimeFormat('en-CA', {
+    timeZone: format.timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const sameDay = dayKey.format(atMs) === dayKey.format(nowMs);
+  const options: Intl.DateTimeFormatOptions = {
+    timeZone: format.timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+    ...(sameDay ? {} : { month: 'short', day: 'numeric' }),
+  };
+  return new Intl.DateTimeFormat(format.locale, options).format(atMs);
+}
+
+const WINDOW_KIND_LABELS: Record<string, string> = {
+  rolling_5h: '5-hour',
+  weekly: 'Weekly',
+  daily: 'Daily',
+  monthly: 'Monthly',
+  per_minute: 'Per minute',
+  credits: 'Credits',
+  overage: 'Overage',
+  other: 'Other',
+};
+
+/**
+ * A window's label: its kind, narrowed by its scope (`Weekly · opus`), with
+ * the provider's own name when the kind is `other` and the provider gave one.
+ */
+export function windowLabel(window: AccountLimitWindow): string {
+  const kind = WINDOW_KIND_LABELS[window.window_kind] ?? window.window_kind;
+  const base = window.window_kind === 'other' && window.label ? window.label : kind;
+  return window.scope ? `${base} · ${window.scope}` : base;
+}
+
+/** A human label for an observation source (spec § `account_limit_windows`.source). */
+export function sourceLabel(source: string): string {
+  switch (source) {
+    case 'proxy_header':
+    case 'proxy_body':
+      return 'proxy';
+    case 'provider_api':
+      return 'provider API';
+    case 'browser_page':
+      return 'browser';
+    case 'agent_output':
+      return 'agent output';
+    case 'legacy_accounts_toml':
+      return 'legacy import';
+    default:
+      return source;
+  }
+}
+
+function formatNumber(value: number): string {
+  return Number.isInteger(value) ? String(value) : value.toFixed(2);
+}
+
+/**
+ * A credits balance (`limit_value`, spec: status `ok`, running out refuses
+ * nothing): `50.00 credits`, `12.50 USD`, `unlimited` (no value and the label
+ * `unlimited`), or `unknown`. Never a percentage.
+ */
+export function formatBalance(window: AccountLimitWindow): string {
+  if (window.limit_value === null) {
+    return window.label === 'unlimited' ? 'unlimited' : 'unknown';
+  }
+  const amount = window.limit_value.toFixed(2);
+  const unit = window.unit;
+  if (!unit || unit === 'credits') return `${amount} credits`;
+  return `${amount} ${unit.toUpperCase()}`;
+}
+
+// =============================================================================
+// The render model (secret-free whitelist projection)
+// =============================================================================
+
+/** The tone of a meter or badge. The View maps it to the design system's status colors. */
+export type LimitTone = 'ok' | 'warning' | 'limited' | 'unknown';
+
+function statusTone(status: string): LimitTone {
+  switch (status) {
+    case 'ok':
+    case 'warning':
+    case 'limited':
+      return status;
+    default:
+      return 'unknown';
+  }
+}
+
+/** One window, ready to draw. */
+export interface WindowMeterModel {
+  /** `<window_kind>:<scope>`, unique within an account; for test ids and keys. */
+  key: string;
+  label: string;
+  /** `meter` draws a percent bar; `balance` draws a credits balance. */
+  display: 'meter' | 'balance';
+  freshness: WindowFreshness;
+  tone: LimitTone;
+  /** Used share 0-100 for the bar width (clamped), or `null` when not reported. */
+  barPercent: number | null;
+  /** `72%`, `0% (presumed)`, `—`. */
+  percentLabel: string;
+  /** `36 / 50 messages`, when the provider gives counts. */
+  usedLabel: string | null;
+  /** The balance text of a `balance` window. */
+  balanceLabel: string | null;
+  /**
+   * The reset line: `resets in 1h 12m`, `limited until 14:05 (in 22m)`,
+   * `reset 14:05 — not observed since`, or `null` with no reset time.
+   */
+  resetLabel: string | null;
+  /** The reset as an absolute clock time, for a tooltip. */
+  resetClock: string | null;
+}
+
+/** One expiry row of a credential (spec: access, refresh, issued token, session). */
+export interface ExpiryRowModel {
+  kind: 'access' | 'refresh' | 'issued_token' | 'session';
+  label: string;
+  /** `in 3d`, `Expired`, `not stated`. */
+  value: string;
+  severity: UrgencySeverity;
+}
+
+/** One device's credential facts, ready to draw. */
+export interface CredentialDeviceModel {
+  deviceId: string;
+  signedIn: string;
+  signedInLabel: string;
+  kindLabel: string | null;
+  planTier: string | null;
+  lastVerifiedLabel: string | null;
+  expiries: ExpiryRowModel[];
+  factors: Array<{ kindLabel: string; label: string; enrolledLabel: string }>;
+}
+
+/** Provenance of an account's newest observation. */
+export interface ProvenanceModel {
+  source: string;
+  /** `3m ago`. */
+  age: string;
+  /**
+   * The newest observation's freshness. A held reading is never stale (spec
+   * § Staleness and presumed resets), so it is badged `held`, not by its age.
+   */
+  freshness: WindowFreshness;
+  /** The badge text: `fresh`, `stale`, `held`, `reset since`. */
+  freshnessLabel: string;
+  deviceId: string;
+}
+
+/** An account's availability, ready to draw. */
+export interface AvailabilityModel {
+  state: 'now' | 'at' | 'unknown';
+  /** `Available now`, `Available in 22m`, `Unknown (signed out)`. */
+  label: string;
+  tone: LimitTone;
+  stale: boolean;
+}
+
+/** One account card. Built only from whitelisted fields (AL-AREQ6). */
+export interface AccountCardModel {
+  accountId: string;
+  name: string;
+  agent: string;
+  provider: string;
+  providerLabel: string;
+  planTier: string | null;
+  availability: AvailabilityModel;
+  /** The provider exposes no limits: a state, not an error. */
+  noLimitSource: boolean;
+  /** No window observed yet, for a provider that does have a source. */
+  noObservations: boolean;
+  meters: WindowMeterModel[];
+  provenance: ProvenanceModel | null;
+  /** The newest device's facts, shown expanded. */
+  credential: CredentialDeviceModel | null;
+  /** Every other device's facts, collapsed behind "N devices". */
+  otherDevices: CredentialDeviceModel[];
+  /** Collector problems: `Backoff until 14:20 (provider throttled)`. */
+  collectorNotes: string[];
+}
+
+/** One provider group of cards. */
+export interface ProviderGroupModel {
+  provider: string;
+  label: string;
+  cards: AccountCardModel[];
+}
+
+/** The whole page. */
+export interface DashboardModel {
+  /** One group per provider in `provider` mode; one unnamed group in `availability` mode. */
+  groups: ProviderGroupModel[];
+  /** Accounts before filtering, for the "N of M" line and the empty states. */
+  totalAccounts: number;
+  shownAccounts: number;
+  providers: Array<{ provider: string; label: string }>;
+}
+
+/** Options of {@link toAccountCardModel} and {@link toDashboardModel}. */
+export interface RenderOptions {
+  clock?: ClockFormat;
+}
+
+const WINDOW_KIND_ORDER = [
+  'rolling_5h',
+  'weekly',
+  'daily',
+  'monthly',
+  'per_minute',
+  'overage',
+  'other',
+  'credits',
+];
+
+function windowOrder(window: AccountLimitWindow): number {
+  const index = WINDOW_KIND_ORDER.indexOf(window.window_kind);
+  return index < 0 ? WINDOW_KIND_ORDER.length : index;
+}
+
+/** The account's windows in display order: 5-hour, weekly, …; account-wide before scoped. */
+export function orderWindows(windows: AccountLimitWindow[]): AccountLimitWindow[] {
+  return windows.slice().sort((a, b) => {
+    const kind = windowOrder(a) - windowOrder(b);
+    if (kind !== 0) return kind;
+    return a.scope < b.scope ? -1 : a.scope > b.scope ? 1 : 0;
+  });
+}
+
+/** Build the drawable model of one window at `nowMs`. */
+export function toWindowMeterModel(
+  window: AccountLimitWindow,
+  nowMs: number,
+  options: RenderOptions = {},
+): WindowMeterModel {
+  const freshness = windowFreshnessAt(window, nowMs);
+  const rolledOver = freshness === 'rolled_over';
+  const balance = isBalanceWindow(window);
+  const used = windowUsedPercentAt(window, nowMs);
+  const reset = window.reset_at_ms;
+  const resetClock = reset === null ? null : formatClockTime(reset, nowMs, options.clock);
+
+  let resetLabel: string | null = null;
+  if (reset !== null && resetClock !== null) {
+    if (rolledOver) {
+      resetLabel = `reset ${resetClock} — not observed since`;
+    } else if (freshness === 'held') {
+      resetLabel = `limited until ${resetClock} (in ${formatResetCountdown(reset - nowMs)})`;
+    } else if (reset > nowMs) {
+      resetLabel = `resets in ${formatResetCountdown(reset - nowMs)}`;
+    }
+  }
+
+  let percentLabel = '—';
+  if (rolledOver) percentLabel = '0% (presumed)';
+  else if (used !== null) percentLabel = `${Math.round(used)}%`;
+
+  let usedLabel: string | null = null;
+  if (!balance && !rolledOver && window.used !== null && window.limit_value !== null) {
+    const unit = window.unit ? ` ${window.unit}` : '';
+    usedLabel = `${formatNumber(window.used)} / ${formatNumber(window.limit_value)}${unit}`;
+  }
+
+  return {
+    key: `${window.window_kind}:${window.scope}`,
+    label: windowLabel(window),
+    display: balance ? 'balance' : 'meter',
+    freshness,
+    tone: balance ? 'ok' : statusTone(windowStatusAt(window, nowMs)),
+    barPercent: balance || used === null ? null : Math.min(100, Math.max(0, used)),
+    percentLabel: balance ? '' : percentLabel,
+    usedLabel,
+    balanceLabel: balance ? formatBalance(window) : null,
+    resetLabel: balance ? null : resetLabel,
+    resetClock: balance ? null : resetClock,
+  };
+}
+
+const FRESHNESS_LABELS: Record<WindowFreshness, string> = {
+  fresh: 'fresh',
+  stale: 'stale',
+  held: 'held',
+  rolled_over: 'reset since',
+};
+
+const UNKNOWN_REASON_LABELS: Record<string, string> = {
+  signed_out: 'signed out',
+  invalid: 'credential refused',
+  no_source: 'no observations yet',
+  limited_reset_unknown: 'limited, reset time not reported',
+  stale: 'stale',
+};
+
+/** Build the drawable availability of `account` at `nowMs`. */
+export function toAvailabilityModel(account: AccountLimits, nowMs: number): AvailabilityModel {
+  const availability = availabilityAt(account, nowMs);
+  if (availability.state === 'now') {
+    return {
+      state: 'now',
+      label: availability.stale ? 'Available now (stale)' : 'Available now',
+      tone: availability.stale ? 'unknown' : 'ok',
+      stale: availability.stale,
+    };
+  }
+  if (availability.state === 'at' && availability.available_at_ms !== null) {
+    return {
+      state: 'at',
+      label: `Available in ${formatResetCountdown(availability.available_at_ms - nowMs)}`,
+      tone: 'limited',
+      stale: false,
+    };
+  }
+  const reason =
+    account.no_limit_source && availability.reason === 'no_source'
+      ? 'no limit source'
+      : (UNKNOWN_REASON_LABELS[availability.reason ?? ''] ?? availability.reason ?? 'unknown');
+  return {
+    state: 'unknown',
+    label: `Unknown (${reason})`,
+    tone: availability.reason === 'limited_reset_unknown' ? 'limited' : 'unknown',
+    stale: availability.stale,
+  };
+}
+
+const SIGNED_IN_LABELS: Record<string, string> = {
+  signed_in: 'Signed in',
+  signed_out: 'Signed out',
+  invalid: 'Credential refused',
+  unknown: 'Sign-in state unknown',
+};
+
+const CREDENTIAL_KIND_LABELS: Record<string, string> = {
+  'static-key': 'Static key',
+  'long-lived-issued-token': 'Long-lived token',
+  'rotating-token': 'Rotating token',
+  'browser-session': 'Browser session',
+};
+
+function expiryRow(
+  kind: ExpiryRowModel['kind'],
+  label: string,
+  atMs: number,
+  nowMs: number,
+): ExpiryRowModel {
+  // `credentials-vm.ts` takes ISO timestamps and an injectable `now`; the
+  // dashboard reuses its formatting and severity rather than a second rule.
+  const iso = new Date(atMs).toISOString();
+  const now = new Date(nowMs);
+  return { kind, label, value: formatExpiry(iso, now), severity: expirySeverity(iso, now) };
+}
+
+/** Build the drawable facts of one device at `nowMs`. */
+export function toCredentialDeviceModel(
+  facts: AccountCredentialFacts,
+  nowMs: number,
+): CredentialDeviceModel {
+  const expiries: ExpiryRowModel[] = [];
+  if (facts.access_expires_at_ms !== null) {
+    expiries.push(expiryRow('access', 'Access token', facts.access_expires_at_ms, nowMs));
+  }
+  if (facts.refresh_expires_at_ms !== null) {
+    expiries.push(expiryRow('refresh', 'Refresh token', facts.refresh_expires_at_ms, nowMs));
+  } else if (facts.credential_kind === 'rotating-token') {
+    // Spec: NULL refresh expiry "is shown as 'not stated'".
+    expiries.push({ kind: 'refresh', label: 'Refresh token', value: 'not stated', severity: 'ok' });
+  }
+  if (facts.issued_token_expires_at_ms !== null) {
+    expiries.push(
+      expiryRow('issued_token', 'Issued token', facts.issued_token_expires_at_ms, nowMs),
+    );
+  }
+  if (facts.session_expires_at_ms !== null) {
+    expiries.push(expiryRow('session', 'Browser session', facts.session_expires_at_ms, nowMs));
+  }
+  return {
+    deviceId: facts.device_id,
+    signedIn: facts.signed_in,
+    signedInLabel: SIGNED_IN_LABELS[facts.signed_in] ?? facts.signed_in,
+    kindLabel:
+      facts.credential_kind === null
+        ? null
+        : (CREDENTIAL_KIND_LABELS[facts.credential_kind] ?? facts.credential_kind),
+    planTier: facts.plan_tier,
+    lastVerifiedLabel:
+      facts.last_verified_at_ms === null
+        ? null
+        : `${formatAge(Math.max(0, nowMs - facts.last_verified_at_ms))}${
+            facts.last_verify_result ? ` (${facts.last_verify_result})` : ''
+          }`,
+    expiries,
+    factors: facts.factors.map(factor => ({
+      kindLabel: factorKindLabel(factor.kind),
+      label: factor.label,
+      enrolledLabel: new Date(factor.enrolled_at).toISOString().slice(0, 10),
+    })),
+  };
+}
+
+const COLLECTOR_OUTCOME_LABELS: Record<string, string> = {
+  signed_out: 'signed out',
+  invalid: 'credential refused',
+  throttled: 'provider throttled',
+  drift: 'drift',
+  unsupported: 'unsupported',
+  error: 'error',
+};
+
+/**
+ * The note a collector's bookkeeping warrants, or `null` when it is fine:
+ * `Backoff until 14:20 (provider throttled)` while backing off,
+ * `Collector needs update (drift)` after a drifted response, and
+ * `Collector: <outcome>` for any other failure.
+ */
+export function collectorNote(
+  collector: AccountLimitCollector,
+  nowMs: number,
+  clock: ClockFormat = {},
+): string | null {
+  const outcome = collector.last_outcome;
+  const reason = outcome ? (COLLECTOR_OUTCOME_LABELS[outcome] ?? outcome) : null;
+  if (collector.backoff_until_ms !== null && collector.backoff_until_ms > nowMs) {
+    const until = formatClockTime(collector.backoff_until_ms, nowMs, clock);
+    return reason ? `Backoff until ${until} (${reason})` : `Backoff until ${until}`;
+  }
+  if (outcome === 'drift') return 'Collector needs update (drift)';
+  if (outcome && outcome !== 'ok') return `Collector: ${reason}`;
+  return null;
+}
+
+/** Build the card of `account` at `nowMs`. Copies only whitelisted fields. */
+export function toAccountCardModel(
+  account: AccountLimits,
+  nowMs: number,
+  options: RenderOptions = {},
+): AccountCardModel {
+  const windows = orderWindows(account.windows);
+  const newest = account.windows.reduce<AccountLimitWindow | null>(
+    (best, window) =>
+      best === null || window.observed_at_ms > best.observed_at_ms ? window : best,
+    null,
+  );
+  const devices = account.credentials
+    .slice()
+    .sort((a, b) => b.observed_at_ms - a.observed_at_ms)
+    .map(facts => toCredentialDeviceModel(facts, nowMs));
+  const collectorNotes = account.collectors
+    .map(collector => collectorNote(collector, nowMs, options.clock))
+    .filter((note): note is string => note !== null);
+
+  return {
+    accountId: account.account_id,
+    name: account.name,
+    agent: account.agent,
+    provider: account.limit_provider,
+    providerLabel: providerLabel(account.limit_provider),
+    planTier: account.plan_tier,
+    availability: toAvailabilityModel(account, nowMs),
+    noLimitSource: account.no_limit_source,
+    noObservations: !account.no_limit_source && account.windows.length === 0,
+    meters: windows.map(window => toWindowMeterModel(window, nowMs, options)),
+    provenance:
+      newest === null
+        ? null
+        : {
+            source: sourceLabel(newest.source),
+            age: formatAge(Math.max(0, nowMs - newest.observed_at_ms)),
+            freshness: windowFreshnessAt(newest, nowMs),
+            freshnessLabel: FRESHNESS_LABELS[windowFreshnessAt(newest, nowMs)],
+            deviceId: newest.device_id,
+          },
+    credential: devices[0] ?? null,
+    otherDevices: devices.slice(1),
+    collectorNotes,
+  };
+}
+
+/**
+ * Build the page at `nowMs` (the server's time; see {@link serverNowMs}):
+ * filter, then either group by provider (accounts by id within a group) or
+ * list flat in the availability order.
+ */
+export function toDashboardModel(
+  accounts: AccountLimits[],
+  sort: AccountLimitsSortMode,
+  filters: AccountLimitsFilters,
+  nowMs: number,
+  options: RenderOptions = {},
+): DashboardModel {
+  const shown = filterAccounts(accounts, filters, nowMs);
+  const card = (account: AccountLimits) => toAccountCardModel(account, nowMs, options);
+  let groups: ProviderGroupModel[];
+  if (sort === 'availability') {
+    groups = [
+      { provider: 'all', label: 'All accounts', cards: sortByAvailability(shown, nowMs).map(card) },
+    ];
+  } else {
+    const byProvider = new Map<string, AccountLimits[]>();
+    for (const account of shown) {
+      const list = byProvider.get(account.limit_provider) ?? [];
+      list.push(account);
+      byProvider.set(account.limit_provider, list);
+    }
+    groups = [...byProvider.entries()]
+      .map(([provider, members]) => ({
+        provider,
+        label: providerLabel(provider),
+        cards: members
+          .slice()
+          .sort((a, b) => (a.account_id < b.account_id ? -1 : a.account_id > b.account_id ? 1 : 0))
+          .map(card),
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }
+  return {
+    groups,
+    totalAccounts: accounts.length,
+    shownAccounts: shown.length,
+    providers: providerOptions(accounts),
+  };
+}

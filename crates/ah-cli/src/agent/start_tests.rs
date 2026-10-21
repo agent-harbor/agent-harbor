@@ -14006,3 +14006,111 @@ fn sandboxed_sessions_reach_only_the_session_listener_with_their_token() {
         SandboxDaemonSessionAccess::default()
     );
 }
+
+/// Account Limits Dashboard AL2: `ah agent start` stamps this device's id on
+/// the `/prepare-session` binding of a stored-account launch the daemon
+/// registry tracks, so the proxy's passive limit recorder attributes the
+/// session's limit headers to this device
+/// (`specs/Account-Limits-Dashboard.md` § Rank 1). Without the registry row
+/// the binding has no database to write to, and carries no device id.
+///
+/// The expected id is derived independently from this host's enrollment
+/// state directory with `ah_device_id`, the derivation every other recorder
+/// of this device uses (the `accounts.toml` import, `ah servers`). The
+/// binding is also checked in its wire form, since the proxy reads it from
+/// the request body. No mock: the real argument parser, the real stored
+/// account (an invented key) and the real binding builder.
+///
+/// @tag ah-cli
+/// @tag unit
+#[tokio::test]
+#[serial_test::serial(custom_llm_api_env)]
+async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
+    use super::super::account_resolution::ResolvedCredentials;
+
+    let _log = create_test_log("proxy-binding-device-id");
+    let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+
+    let account = ah_credentials::Account::new(
+        "al2-device".to_string(),
+        ah_credentials::AgentSoftware::Codex,
+    );
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &account,
+        &serde_json::json!({ "OPENAI_API_KEY": "sk-invented-al2-device-fixture" }),
+        None,
+        None,
+    )
+    .await
+    .expect("stored account credentials should be written");
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "codex",
+        "--account",
+        "al2-device",
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ])
+    .args;
+    let resolved = ResolvedCredentials::Account(Box::new(account));
+    let materials = args
+        .proxy_credential_materials(&ah_agents::codex(), AgentSoftware::Codex, &resolved, None)
+        .await
+        .expect("proxy materials of the stored account");
+
+    let config = crate::config::load_config(None, None, None).expect("configuration loads");
+    let state_dir =
+        crate::enroll::paths::EnrollmentPaths::resolve_for_host(&config.resolved_json, None, None)
+            .expect("enrollment paths resolve")
+            .state_dir;
+    let expected = ah_device_id::DeviceIdentity::for_host(&state_dir)
+        .expect("device identity")
+        .resolve()
+        .expect("device id resolves")
+        .as_str()
+        .to_string();
+    assert_eq!(expected.len(), 32, "a device id is 32 hex digits");
+
+    // Not tracked by the daemon registry: nothing to record into.
+    let untracked = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(untracked.device_id, None);
+    assert_eq!(untracked.database, None);
+
+    args.launch_affinity.registry = Some(SessionRegistryRef {
+        database: temp_dir.path().join("daemon.sqlite"),
+        session_id: "ses-al2-device-fixture".to_string(),
+    });
+    let binding = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(binding.device_id.as_deref(), Some(expected.as_str()));
+    assert_eq!(binding.associated_account.as_deref(), Some("al2-device"));
+    assert_eq!(
+        binding.session_id.as_deref(),
+        Some("ses-al2-device-fixture")
+    );
+
+    let wire = serde_json::to_value(&binding).expect("the binding serializes");
+    assert_eq!(wire["device_id"], serde_json::json!(expected));
+    let decoded: llm_api_proxy::rate_limit_wait::SessionAccountBinding =
+        serde_json::from_value(wire).expect("the proxy decodes the binding");
+    assert_eq!(decoded.device_id.as_deref(), Some(expected.as_str()));
+
+    // The id is stable: a second launch of this device stamps the same id.
+    let again = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(again.device_id, binding.device_id);
+}

@@ -455,7 +455,14 @@ still the best way to find their bugs, so:
   synthetic stores.
   - **Phases**, each with its own failure count:
     1. parse: `read_native_session`, the path `convert` and `migrate` take;
-       a refusal is a failure class such as `read:no-events`;
+       a refusal is a failure class such as `read:no-events`, and a parser
+       that stops before the end of the input is `watcher:stopped`. The read
+       is deterministic (Native-Session-Migration.md R2): it consumes the
+       file to its end and releases every record the parser holds, whatever
+       the host's load. A session whose records are all the agent's own
+       non-conversational ones reads with nothing to convert and is counted
+       as `empty`, its records still accounted for; the remaining phases do
+       not apply to it;
     2. provenance (§3): a session without a native session id cannot be
        keyed, and is a failure; working directory, original timestamps, git
        branch and repository, agent version and sub-agent parent are counted

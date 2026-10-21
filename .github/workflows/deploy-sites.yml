@@ -678,11 +678,10 @@ jobs:
   deploy-docs-site:
     name: Deploy Docs site
     # On `push`, publish to the Cloudflare Pages production branch (`main`) when
-    # `live-docs` or `live-marketing-website` is pushed.
+    # `live-docs` is pushed.
     if: >-
       ${{ (github.event_name != 'push' ||
-           github.ref_name == 'live-docs' ||
-           github.ref_name == 'live-marketing-website') &&
+           github.ref_name == 'live-docs') &&
           (github.event_name != 'workflow_dispatch' ||
            (!inputs.production_webui &&
             !inputs.recover_production_webui_evidence &&

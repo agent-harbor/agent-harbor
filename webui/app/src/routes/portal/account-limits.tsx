@@ -1,0 +1,230 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Portal Account limits page (`specs/Account-Limits-Dashboard.md` § WebUI
+ * dashboard; milestone AL5). Read-only: the Refresh button arrives with AL11.
+ *
+ * Data flow:
+ * - On mount it reads `GET /api/v1/account-limits`, then subscribes to
+ *   `GET /api/v1/account-limits/events`: the `snapshot` replaces the list,
+ *   `window_updated` and `credentials_updated` apply in place, and an update
+ *   for an account the list does not hold (a new registry account) re-reads
+ *   the list.
+ * - While the stream is unavailable (EventSource missing, an error, a closed
+ *   connection) the list is re-read every 60 s, and polling stops when the
+ *   stream delivers again. A stream the browser gave up on is reopened after
+ *   the next successful poll.
+ * - A one-second tick re-renders the countdowns against the server's clock
+ *   (`serverNowMs`, re-based on every list and event).
+ * - A `401 data-auth-required` (this WebUI has not signed in to the daemon,
+ *   SDS5) shows the sign-in notice naming `ah webui --open`, never an empty
+ *   list. The Electron app's window presents its GUI token instead
+ *   (`electron-app/src/main/daemon-ui-token.ts`).
+ */
+
+import { Title } from '@solidjs/meta';
+import { createMemo, createSignal, onCleanup, onMount, Show } from 'solid-js';
+import type { AccountLimitsEvent } from '@agent-harbor/rest-client';
+
+import { AccountLimitsDashboard, type LiveMode } from '~/components/portal';
+import { apiClient } from '~/lib/api';
+import { SIGN_IN_COMMAND, isSignInRequiredError } from '~/lib/chat-history-access';
+import {
+  COUNTDOWN_TICK_MS,
+  DEFAULT_FILTERS,
+  POLL_FALLBACK_INTERVAL_MS,
+  applyCredentialsUpdated,
+  applyWindowUpdated,
+  serverNowMs,
+  stateFromList,
+  toDashboardModel,
+  type AccountLimitsFilters,
+  type AccountLimitsSortMode,
+  type AccountLimitsState,
+} from '~/viewmodel/account-limits-vm';
+
+type LoadStatus = 'loading' | 'ready' | 'sign-in' | 'error';
+
+export default function PortalAccountLimitsPage() {
+  const [data, setData] = createSignal<AccountLimitsState | null>(null);
+  const [status, setStatus] = createSignal<LoadStatus>('loading');
+  const [error, setError] = createSignal<string | undefined>(undefined);
+  const [live, setLive] = createSignal<LiveMode>('connecting');
+  const [sort, setSort] = createSignal<AccountLimitsSortMode>('provider');
+  const [filters, setFilters] = createSignal<AccountLimitsFilters>(DEFAULT_FILTERS);
+  const [localNow, setLocalNow] = createSignal(Date.now());
+
+  let stream: EventSource | undefined;
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let disposed = false;
+
+  /** Re-read the list. Returns false when this WebUI must sign in first. */
+  const reload = async (): Promise<boolean> => {
+    try {
+      const list = await apiClient.listAccountLimits();
+      if (disposed) return true;
+      setData(stateFromList(list, Date.now()));
+      setStatus('ready');
+      setError(undefined);
+      return true;
+    } catch (caught) {
+      if (disposed) return true;
+      if (isSignInRequiredError(caught)) {
+        // Nothing more can be read until the user signs in (a new window).
+        stream?.close();
+        stopPolling();
+        setStatus('sign-in');
+        return false;
+      }
+      // Keep the last list on screen; say that it could not be refreshed.
+      setError(caught instanceof Error ? caught.message : String(caught));
+      if (data() === null) setStatus('error');
+      return true;
+    }
+  };
+
+  const startPolling = () => {
+    setLive('polling');
+    if (pollTimer !== undefined) return;
+    pollTimer = setInterval(() => {
+      void reload().then(signedIn => {
+        // The browser retries a dropped stream itself, but gives up for good
+        // on a refused one (a non-200 answer, e.g. while the daemon restarts).
+        // Once a poll succeeds the daemon answers again, so open a new stream
+        // rather than polling for as long as the page stays open.
+        if (
+          signedIn &&
+          !disposed &&
+          stream !== undefined &&
+          stream.readyState === EventSource.CLOSED
+        ) {
+          stream.close();
+          stream = undefined;
+          subscribe();
+        }
+      });
+    }, POLL_FALLBACK_INTERVAL_MS);
+  };
+
+  const stopPolling = () => {
+    if (pollTimer !== undefined) clearInterval(pollTimer);
+    pollTimer = undefined;
+  };
+
+  const onEvent = (event: AccountLimitsEvent) => {
+    const receivedAt = Date.now();
+    stopPolling();
+    setLive('live');
+    setStatus('ready');
+    const current = data();
+    if (event.type === 'snapshot') {
+      setData(stateFromList(event.data, receivedAt));
+      return;
+    }
+    if (current === null) {
+      void reload();
+      return;
+    }
+    const result =
+      event.type === 'window_updated'
+        ? applyWindowUpdated(current, event.data, receivedAt)
+        : applyCredentialsUpdated(current, event.data, receivedAt);
+    if (result.applied) setData(result.state);
+    else void reload();
+  };
+
+  const subscribe = () => {
+    if (typeof EventSource === 'undefined') {
+      startPolling();
+      return;
+    }
+    try {
+      stream = apiClient.subscribeAccountLimits(onEvent);
+    } catch {
+      startPolling();
+      return;
+    }
+    // The browser retries a dropped stream by itself; poll meanwhile, and
+    // stop once it delivers again (`onEvent`). A refused stream closes for good.
+    stream.addEventListener('error', () => startPolling());
+  };
+
+  onMount(() => {
+    const tick = setInterval(() => setLocalNow(Date.now()), COUNTDOWN_TICK_MS);
+    onCleanup(() => clearInterval(tick));
+    void reload().then(signedIn => {
+      if (signedIn && !disposed) subscribe();
+    });
+  });
+
+  onCleanup(() => {
+    disposed = true;
+    stream?.close();
+    stopPolling();
+  });
+
+  const model = createMemo(() => {
+    const state = data();
+    if (state === null) return null;
+    return toDashboardModel(state.accounts, sort(), filters(), serverNowMs(state, localNow()));
+  });
+
+  return (
+    <>
+      <Title>Account limits - Agent Harbor Portal</Title>
+      <div class="space-y-6" data-testid="account-limits-page">
+        <div>
+          <h1 class="text-2xl font-bold text-heading">Account limits</h1>
+          <p class="mt-1 text-sm text-secondary">
+            Usage-limit windows, reset times and credential expiry for every agent account.
+          </p>
+        </div>
+
+        <Show when={status() === 'sign-in'}>
+          <div
+            role="status"
+            data-testid="account-limits-sign-in-required"
+            class="rounded-lg border border-bdr bg-surface-card px-4 py-3 text-sm text-secondary"
+          >
+            <p class="font-medium text-primary">Sign in to see your account limits</p>
+            <p class="mt-1">
+              This window is not signed in to the Agent Harbor daemon, so it cannot show your
+              accounts. Run <code class="font-mono">{SIGN_IN_COMMAND}</code> in a terminal to open a
+              signed-in window.
+            </p>
+          </div>
+        </Show>
+
+        <Show when={error()}>
+          <div
+            role="alert"
+            class="rounded-lg border border-status-error/30 bg-status-error/10 px-4 py-2 text-xs text-status-error"
+            data-testid="account-limits-error"
+          >
+            Could not read the account limits: {error()}
+          </div>
+        </Show>
+
+        <Show when={status() === 'loading'}>
+          <p class="text-sm text-muted" data-testid="account-limits-loading">
+            Loading account limits…
+          </p>
+        </Show>
+
+        <Show when={status() !== 'sign-in' && model()}>
+          {current => (
+            <AccountLimitsDashboard
+              model={current()}
+              sort={sort()}
+              onSortChange={setSort}
+              filters={filters()}
+              onFiltersChange={setFilters}
+              live={live()}
+            />
+          )}
+        </Show>
+      </div>
+    </>
+  );
+}

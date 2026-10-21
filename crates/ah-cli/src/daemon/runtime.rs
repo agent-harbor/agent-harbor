@@ -254,21 +254,27 @@ async fn acquire_daemon_instance_lock(
 
 /// SDS5: the control socket's UI-credential minter over the REST server's
 /// credential store. The wire kind selects a WebUI login code or the GUI's
-/// token; anything else is refused. The control socket calls it only for a
+/// token; anything else is refused (the control socket mints a
+/// connection-bound token as a GUI token, and revokes it through the same
+/// store when its connection closes). The control socket calls it only for a
 /// peer `ah_server::rpc::server::authorize_ui_credential_peer` accepted.
 pub(crate) fn ui_credential_minter_for(
     ui_auth: Arc<ah_rest_server::data_auth::UiAuth>,
 ) -> ah_server::rpc::server::UiCredentialMinter {
     use ah_core::control_plane_wire::{UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE};
     use ah_rest_server::data_auth::UiCredentialKind;
-    Arc::new(move |kind| {
-        let kind = match kind {
-            UI_CREDENTIAL_LOGIN_CODE => UiCredentialKind::LoginCode,
-            UI_CREDENTIAL_GUI_TOKEN => UiCredentialKind::GuiToken,
-            other => return Err(format!("unknown UI credential kind {other}")),
-        };
-        ui_auth.mint(kind).map_err(|error| error.to_string())
-    })
+    let revoker = Arc::clone(&ui_auth);
+    ah_server::rpc::server::UiCredentialMinter::new(
+        move |kind| {
+            let kind = match kind {
+                UI_CREDENTIAL_LOGIN_CODE => UiCredentialKind::LoginCode,
+                UI_CREDENTIAL_GUI_TOKEN => UiCredentialKind::GuiToken,
+                other => return Err(format!("unknown UI credential kind {other}")),
+            };
+            ui_auth.mint(kind).map_err(|error| error.to_string())
+        },
+        move |id| revoker.revoke(id).map_err(|error| error.to_string()),
+    )
 }
 
 /// Best-effort removal of a stale on-disk socket file before rebinding it.
@@ -973,6 +979,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // below — `database_path` itself is moved into the ServerConfig.
         let lease_db_path = database_path.clone();
 
+        // Account limits (AL1): import the accounts.toml usage snapshot into
+        // the daemon database's limit store, in the background. Idempotent,
+        // so it runs on every start; it never fails the daemon.
+        crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
+
         if reconcile_stale_sessions_on_startup {
             let db_url = format!("sqlite:{database_path}");
             let db = ah_local_db::Database::open(&db_url, &Default::default()).await.with_context(
@@ -1072,6 +1083,17 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             named_api_keys: env_named_api_keys.clone(),
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
+            // Account limits (AL3): `/api/v1/account-limits` lists this
+            // daemon's registry. Without it the endpoints still serve the
+            // stored observations.
+            credential_registry: crate::daemon::account_limits_import::daemon_credentials_config()
+                .inspect_err(|err| {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "account limits: no credential registry for the REST API"
+                    );
+                })
+                .ok(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
