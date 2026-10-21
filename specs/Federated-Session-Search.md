@@ -208,7 +208,7 @@ Every node in Agent Harbor—whether the local developer workstation running the
 | Agent Software         | Standard Discovery Locations                                                                                                               | Format         |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------- |
 | **Claude Code**        | `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl` (sub-agents) | JSONL events   |
-| **OpenAI Codex CLI**   | `~/.codex/sessions/**/rollout-*.jsonl`                                                                                                     | JSONL records  |
+| **OpenAI Codex CLI**   | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl` (archived threads)                               | JSONL records  |
 | **OpenCode**           | `~/.local/share/opencode/opencode.db`<br>`~/.local/share/opencode/storage/session/**/*.json`                                               | SQLite / JSON  |
 | **Google Gemini CLI**  | `~/.gemini/tmp/<project-id>/chats/session-*.jsonl`                                                                                         | JSONL          |
 | **Goose**              | `~/.local/share/goose/sessions/sessions.db`<br>`~/.local/share/goose/sessions/*.jsonl` (legacy)                                            | SQLite / JSONL |
@@ -228,6 +228,17 @@ table follows the store roots and file filters the parsers are tested
 against: `native_session_watch_roots` and `is_native_session_file` in
 `crates/ah-agents/src/session_watchers/recorder_ingest.rs`, and
 `AgyDataRoots` in `crates/ah-agents/src/agy_session/source.rs`.
+
+A reader that covers whole stores, such as the import's dry run
+(`ah session-file audit`, Fleet-Session-Archive.md §6), also reads Codex
+`archived_sessions/`, where Codex moves archived threads, and splits each
+SQLite store that holds many sessions (OpenCode `opencode.db`, Goose
+`sessions.db`) into one session per row (`list_sqlite_sessions` in the
+OpenCode and Goose watchers), where `ah session-file inspect` and `convert`
+read only the most recently updated one. A store session without messages is
+empty, not a session to convert. Of the overrides above, the audit honours
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` and `GEMINI_DIR`; it reads
+the other agents' default paths.
 
 ### 4.1 Format-Optimized Search Strategies
 

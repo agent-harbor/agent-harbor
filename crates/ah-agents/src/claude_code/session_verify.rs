@@ -740,7 +740,20 @@ fn routing_managed_settings_on_this_machine() -> Option<(PathBuf, String)> {
     #[cfg(not(target_os = "macos"))]
     let preferences: Option<&Path> = None;
     let from_env = |name: &str| std::env::var_os(name);
-    let remote = ah_recorder::claude_code_settings::remote_managed_sources(&from_env);
+    // An anchor for a `CLAUDE_CONFIG_DIR` that resolves to a relative path
+    // (`ah_recorder::claude_code_settings::config_dir`). It is deliberately
+    // *this* process's cwd and not the verification run's: that run sets
+    // `current_dir(request.cwd)` and an absolute `CLAUDE_CONFIG_DIR` of its
+    // own, so no relative `be()` of the ambient environment can reach the
+    // `claude` it launches, and `request.cwd` is not in scope here anyway.
+    // What the anchor buys is that an ambient empty or relative
+    // `CLAUDE_CONFIG_DIR` still names a directory this check can read,
+    // rather than an `Unresolvable` that would refuse every verification on
+    // the host. Reading a cache the child will not read is the same
+    // fail-closed over-read the rest of the enumeration already makes.
+    let cwd = std::env::current_dir().ok();
+    let remote =
+        ah_recorder::claude_code_settings::remote_managed_sources(&from_env, cwd.as_deref());
     ah_recorder::claude_code_settings::find_env_key(&remote, &is_routing_env_key)
         .map(|found| (found.source, found.reason))
         .or_else(|| find_routing_managed_settings(&dirs, preferences))

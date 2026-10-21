@@ -112,6 +112,7 @@ pub mod session_attach_terminal;
 pub mod session_cmd;
 pub mod session_cost;
 pub mod session_feature;
+pub mod session_file_audit;
 pub mod session_file_cmd;
 pub mod session_fork;
 pub mod session_id_resolve;

@@ -31,6 +31,21 @@
 //! | `localSettings` | `<git root, else cwd>/.claude/settings.local.json`, plus (`ame`) a second `<cwd>/.claude/settings.local.json` when the git root differs from the cwd |
 //! | `flagSettings` | `--settings`, a file path or inline JSON |
 //!
+//! # `<CLAUDE_CONFIG_DIR or $HOME/.claude>` is shorthand, and the long form matters
+//!
+//! Two rows above name that directory. It is Claude Code's `be()`, and the
+//! shorthand hides three cases that decide whether a document is read at
+//! all — an **empty** `CLAUDE_CONFIG_DIR` (which relocates the documents to
+//! the agent's **cwd**, not to the home directory), an **empty or unset**
+//! `HOME` (which sends Claude Code to the **passwd database**, not to
+//! nowhere), and a passwd lookup that fails (which leaves Claude Code with
+//! no directory at all). [`config_dir`] is the one place those are
+//! resolved, for the user document and the remote cache alike, and its
+//! documentation carries the bundle and runtime measurements. A resolver
+//! that answered "no directory" for an unset `HOME` would hand the caller
+//! a silent absence for a file Claude Code reads — the exact shape of
+//! failure this module exists to prevent.
+//!
 //! # The remote source, and the part of it that cannot be read
 //!
 //! Claude Code fetches "remote managed settings" from
@@ -98,6 +113,13 @@
 //! is never "nothing is there": both callers use the answer to decide
 //! whether to do something that is only safe when nothing is there.
 //!
+//! A source whose **path** cannot be worked out is the same answer, one
+//! step earlier ([`SettingsSource::Unresolvable`]). A file that is absent
+//! is still nothing and a directory that resolves but cannot be read is
+//! still a pin; but a directory this process cannot name is not a safe
+//! "nothing", because Claude Code's own resolution does not stop where
+//! Agent Harbor's prediction of it ran out.
+//!
 //! # Keeping this honest against a future Claude Code
 //!
 //! `crates/ah-recorder/tests/claude_code_settings_sources.rs` reads the
@@ -155,6 +177,10 @@ pub const COWORK_PLUGINS_ENV: &str = "CLAUDE_CODE_USE_COWORK_PLUGINS";
 /// Relocates the user settings directory.
 pub const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 
+/// The directory `be()` joins onto `os.homedir()` when
+/// [`CLAUDE_CONFIG_DIR_ENV`] is not set.
+pub const USER_CONFIG_DIR_NAME: &str = ".claude";
+
 /// The cache of the settings the server delivered (`sfn`), under the same
 /// directory as [`USER_SETTINGS_FILE`].
 pub const REMOTE_SETTINGS_CACHE_FILE: &str = "remote-settings.json";
@@ -186,6 +212,20 @@ pub enum SettingsSource {
         label: String,
         /// The document itself.
         text: String,
+    },
+    /// A document Claude Code will read whose **path this process cannot
+    /// name** ([`config_dir`] could not resolve the directory it lives in).
+    ///
+    /// Always reported as carrying what the caller is looking for. It is the
+    /// strongest form of the rule the rest of this module already follows:
+    /// "I could not look" is never "nothing is there", and not being able to
+    /// say *where* Claude Code will read its settings from is not being able
+    /// to look at all.
+    Unresolvable {
+        /// What to call it in a message, since it has no path.
+        label: String,
+        /// Why the path could not be resolved.
+        reason: String,
     },
 }
 
@@ -305,6 +345,10 @@ fn search_source(
                 reason,
             })
         }
+        SettingsSource::Unresolvable { label, reason } => Some(SettingsFinding {
+            source: PathBuf::from(label),
+            reason: reason.clone(),
+        }),
     }
 }
 
@@ -402,21 +446,157 @@ pub fn managed_sources(dirs: &[PathBuf], preferences: Option<&Path>) -> Vec<Sett
     sources
 }
 
-/// The user settings document, under `CLAUDE_CONFIG_DIR` or `$HOME/.claude`,
-/// named [`USER_SETTINGS_FILE`] or [`COWORK_USER_SETTINGS_FILE`] exactly as
+/// The directory Claude Code reads its user-level documents from — `be()`
+/// in the 2.1.272 bundle — resolved the way `be()` resolves it, or the
+/// reason this process cannot name it.
+///
+/// `cwd` is the **agent's** working directory, not the recorder's idea of a
+/// workspace: two of `be()`'s outcomes are relative paths, and a relative
+/// path is opened against the working directory of the process that opens
+/// it. (In `ah agent record` they are the same directory — `pty_config.cwd`
+/// is never set, so the agent inherits the recorder's — but passing it is
+/// what makes that an assumption this module states rather than one it
+/// silently relies on.)
+///
+/// # What `be()` is, read out of the bundle
+///
+/// At byte offset `167_125_246` of
+/// `claude-code-2.1.272`'s `.claude-wrapped`:
+///
+/// ```text
+/// import{homedir as R}from"os";
+/// import{basename as g,dirname as O,join as a,resolve as t}from"path";
+/// function s(){return process.env.CLAUDE_CONFIG_DIR}
+/// var be=ms(()=>(s()??a(R(),".claude")).normalize("NFC"),s);
+/// ```
+///
+/// Three things in that line decide this function, and each is a case the
+/// previous version of it got wrong:
+///
+/// * **`s()` is the raw `process.env` read**, not one of the bundle's typed
+///   accessors, and `??` is *nullish* coalescing. An **empty**
+///   `CLAUDE_CONFIG_DIR` is therefore a value, not an absence: `be()` is
+///   `""`, and `join("", "settings.json")` is the bare name
+///   `settings.json`, which Claude Code opens **against its own working
+///   directory**. The same is true of any relative value. Measured with
+///   `node -e` over the same expression (node 24.14.1, which shares
+///   `path.join`'s semantics): `CLAUDE_CONFIG_DIR=` yields
+///   `{"dir":"","settings":"settings.json"}`.
+/// * **`homedir()` is consulted only when `CLAUDE_CONFIG_DIR` is absent**,
+///   and it does not stop at `HOME`. Claude Code 2.1.272 is a Bun 1.4.3
+///   single-file executable (`Bun/1.4.3` at offset `58_609_992`; the
+///   bundle's module ids are `/$bunfs/root/chunk-*.js`), and Bun's
+///   `os.homedir()` on POSIX — `homedir()` in `src/runtime/node/node_os.rs`
+///   at tag `bun-v1.4.3` — is: `HOME` **when it is set and non-empty**,
+///   otherwise `getpwuid_r(geteuid()).pw_dir`, otherwise a thrown
+///   `ENOENT`. So an **empty** `HOME` behaves exactly like an unset one,
+///   and an unset one still finds a settings document through the passwd
+///   database. A resolver that answered "nothing" here would miss the file
+///   Claude Code actually reads.
+/// * **Nothing is left** when the passwd lookup also fails. `be()` throws,
+///   and this function reports that rather than inventing a path — see
+///   [`SettingsSource::Unresolvable`].
+///
+/// Bun's rule is a deliberate *divergence* from Node, which is why it had
+/// to be read rather than assumed: Node's `os.homedir()` is libuv's
+/// `uv_os_homedir`, whose `uv_os_getenv("HOME")` succeeds on an empty
+/// string, so Node returns `""` and resolves `.claude` against the cwd.
+/// Measured here on node 24.14.1: `HOME= node -e 'os.homedir()'` is `""`
+/// while `env -u HOME` gives `/Users/<user>`, the passwd entry
+/// (`os.userInfo().homedir`, which ignores `HOME`, agrees). If a later
+/// Claude Code is built on a runtime with libuv's rule instead, the
+/// empty-`HOME` case moves from the passwd home to the agent's cwd — the
+/// drift guard's `the_configuration_directory_is_still_resolved_the_way_
+/// this_module_resolves_it` records the shape of `be()` itself, and the
+/// runtime's rule is named here for the next re-derivation.
+///
+/// # Not reproduced: `.normalize("NFC")`
+///
+/// `be()` NFC-normalises the directory. This function does not, because
+/// APFS and HFS+ are normalisation-insensitive, so a decomposed and a
+/// composed spelling of the same path open the same file. It is recorded
+/// here rather than left as an unexplained difference.
+pub fn config_dir(
+    env: &dyn Fn(&str) -> Option<OsString>,
+    cwd: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(configured) = env(CLAUDE_CONFIG_DIR_ENV) {
+        let described = format!("{CLAUDE_CONFIG_DIR_ENV}={:?}", configured.to_string_lossy());
+        return anchor(PathBuf::from(configured), cwd, &described);
+    }
+    if let Some(home) = env("HOME").filter(|home| !home.is_empty()) {
+        let described = format!("HOME={:?}", home.to_string_lossy());
+        return anchor(
+            PathBuf::from(home).join(USER_CONFIG_DIR_NAME),
+            cwd,
+            &described,
+        );
+    }
+    // `ah_core::user_home::resolve_real_user_home` is this workspace's
+    // `getpwuid` resolver, already used wherever Agent Harbor has to look
+    // past a redirected `HOME`; a third copy of the lookup is how the two
+    // would drift. It reads `_AH_TEST_HOME` first, which is what lets a
+    // test exercise this branch without depending on the host's own passwd
+    // entry, and production never sets that name.
+    //
+    // One documented difference from Bun: it asks `getpwuid_r(getuid())`
+    // where Bun asks for the **effective** uid. Reaching a case where they
+    // differ needs `ah agent record` to run set-uid *and* the agent's
+    // `HOME` to be unset; it is named here rather than papered over.
+    ah_core::user_home::resolve_real_user_home()
+        .map(|home| home.join(USER_CONFIG_DIR_NAME))
+        .ok_or_else(|| {
+            format!(
+                "neither {CLAUDE_CONFIG_DIR_ENV} nor a non-empty HOME is set for the agent and \
+                 this host's passwd database has no home directory for the current user, so \
+                 there is no way to say which directory Claude Code would read its settings \
+                 from"
+            )
+        })
+}
+
+/// A directory `be()` produced, made absolute the way Claude Code's own
+/// `open` would: an absolute one as written, a relative one (including the
+/// empty string) against the agent's working directory.
+fn anchor(dir: PathBuf, cwd: Option<&Path>, described: &str) -> Result<PathBuf, String> {
+    if dir.is_absolute() {
+        return Ok(dir);
+    }
+    let Some(cwd) = cwd else {
+        return Err(format!(
+            "{described}, so Claude Code would read its settings from a path relative to the \
+             agent's working directory, and this process was not given one"
+        ));
+    };
+    if dir.as_os_str().is_empty() {
+        return Ok(cwd.to_path_buf());
+    }
+    Ok(cwd.join(dir))
+}
+
+/// The user settings document, under [`config_dir`], named
+/// [`USER_SETTINGS_FILE`] or [`COWORK_USER_SETTINGS_FILE`] exactly as
 /// Claude Code's `Nm` names it.
+///
+/// There is always one: a directory that cannot be resolved yields a
+/// [`SettingsSource::Unresolvable`], not an absence. Claude Code does not
+/// stop looking because this process ran out of ways to predict where it
+/// looks.
 #[must_use]
-pub fn user_source(env: &dyn Fn(&str) -> Option<OsString>) -> Option<SettingsSource> {
-    let dir = env(CLAUDE_CONFIG_DIR_ENV)
-        .map(PathBuf::from)
-        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".claude")))?;
+pub fn user_source(env: &dyn Fn(&str) -> Option<OsString>, cwd: Option<&Path>) -> SettingsSource {
     let cowork = env(COWORK_PLUGINS_ENV).is_some_and(|value| !value.is_empty());
     let file = if cowork {
         COWORK_USER_SETTINGS_FILE
     } else {
         USER_SETTINGS_FILE
     };
-    Some(SettingsSource::Json(dir.join(file)))
+    match config_dir(env, cwd) {
+        Ok(dir) => SettingsSource::Json(dir.join(file)),
+        Err(reason) => SettingsSource::Unresolvable {
+            label: format!("the Claude Code user settings document ({file})"),
+            reason,
+        },
+    }
 }
 
 /// Every place the cache of the server-delivered settings could be: the
@@ -449,24 +629,45 @@ pub fn user_source(env: &dyn Fn(&str) -> Option<OsString>) -> Option<SettingsSou
 /// spare. Over-reading one path is the fail-closed direction; under-reading
 /// the live one is not.
 #[must_use]
-pub fn remote_managed_sources(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<SettingsSource> {
+pub fn remote_managed_sources(
+    env: &dyn Fn(&str) -> Option<OsString>,
+    cwd: Option<&Path>,
+) -> Vec<SettingsSource> {
     let mut sources = Vec::new();
     if let Some(override_path) = env(REMOTE_SETTINGS_PATH_ENV) {
         if !override_path.is_empty() {
-            sources.push(SettingsSource::Json(PathBuf::from(override_path)));
+            let described = format!(
+                "{REMOTE_SETTINGS_PATH_ENV}={:?}",
+                override_path.to_string_lossy()
+            );
+            sources.push(
+                match anchor(PathBuf::from(override_path), cwd, &described) {
+                    Ok(path) => SettingsSource::Json(path),
+                    Err(reason) => SettingsSource::Unresolvable {
+                        label: format!(
+                            "the Claude Code remote-settings cache named by \
+                             {REMOTE_SETTINGS_PATH_ENV}"
+                        ),
+                        reason,
+                    },
+                },
+            );
         }
     }
-    let dir = env(CLAUDE_CONFIG_DIR_ENV)
-        .map(PathBuf::from)
-        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".claude")));
-    if let Some(dir) = dir {
+    match config_dir(env, cwd) {
         // An override that already names the default path must not make it
         // a second source; `find_env_key` would report the same document
         // twice over.
-        let default = SettingsSource::Json(dir.join(REMOTE_SETTINGS_CACHE_FILE));
-        if !sources.contains(&default) {
-            sources.push(default);
+        Ok(dir) => {
+            let default = SettingsSource::Json(dir.join(REMOTE_SETTINGS_CACHE_FILE));
+            if !sources.contains(&default) {
+                sources.push(default);
+            }
         }
+        Err(reason) => sources.push(SettingsSource::Unresolvable {
+            label: format!("the Claude Code remote-settings cache ({REMOTE_SETTINGS_CACHE_FILE})"),
+            reason,
+        }),
     }
     sources
 }
@@ -530,6 +731,32 @@ mod tests {
 
     fn wants_shell(key: &str) -> bool {
         key == "CLAUDE_CODE_SHELL"
+    }
+
+    /// Sets a process-global environment variable for the life of the
+    /// value and puts back whatever was there before — including when the
+    /// test panics, so a failing assertion cannot leak the override into
+    /// the next test.
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &Path) -> Self {
+            let original = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.original.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
     }
 
     /// Every way a document can carry — or fail to answer — the question.
@@ -695,32 +922,168 @@ mod tests {
                     .map(|(_, value)| OsString::from(*value))
             }
         };
+        let cwd = Path::new("/agent/cwd");
         assert_eq!(
-            user_source(&env(vec![("HOME", "/home/someone")])),
-            Some(SettingsSource::Json(PathBuf::from(
-                "/home/someone/.claude/settings.json"
-            )))
+            user_source(&env(vec![("HOME", "/home/someone")]), Some(cwd)),
+            SettingsSource::Json(PathBuf::from("/home/someone/.claude/settings.json"))
         );
         assert_eq!(
-            user_source(&env(vec![
-                ("HOME", "/home/someone"),
-                (COWORK_PLUGINS_ENV, "1")
-            ])),
-            Some(SettingsSource::Json(PathBuf::from(
-                "/home/someone/.claude/cowork_settings.json"
-            ))),
+            user_source(
+                &env(vec![("HOME", "/home/someone"), (COWORK_PLUGINS_ENV, "1")]),
+                Some(cwd)
+            ),
+            SettingsSource::Json(PathBuf::from("/home/someone/.claude/cowork_settings.json")),
             "`Nm` switches the FILE NAME, not the directory"
         );
         assert_eq!(
-            user_source(&env(vec![
-                (CLAUDE_CONFIG_DIR_ENV, "/elsewhere"),
-                ("HOME", "/home/someone")
-            ])),
-            Some(SettingsSource::Json(PathBuf::from(
-                "/elsewhere/settings.json"
-            )))
+            user_source(
+                &env(vec![
+                    (CLAUDE_CONFIG_DIR_ENV, "/elsewhere"),
+                    ("HOME", "/home/someone")
+                ]),
+                Some(cwd)
+            ),
+            SettingsSource::Json(PathBuf::from("/elsewhere/settings.json"))
         );
-        assert_eq!(user_source(&env(vec![])), None);
+    }
+
+    /// `be()`'s three unobvious cases, for **both** documents that live in
+    /// the directory it resolves: an empty `CLAUDE_CONFIG_DIR` (a value, not
+    /// an absence — the documents move to the agent's cwd), an empty or
+    /// unset `HOME` (the passwd database, not nothing), and a directory that
+    /// cannot be named at all (an obstacle, not an absence).
+    ///
+    /// Hermetic: no case reads the developer's real `~/.claude`. The passwd
+    /// branch is pointed at a temporary directory through
+    /// `_AH_TEST_HOME` — the override
+    /// `ah_core::user_home::resolve_real_user_home` already honours — so it
+    /// does not depend on this host's own passwd entry naming anything in
+    /// particular. The override is process-global, hence `serial`.
+    #[test]
+    #[serial_test::serial]
+    fn the_configuration_directory_is_resolved_the_way_claude_code_resolves_it() {
+        let env = |pairs: Vec<(&'static str, &'static str)>| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(*value))
+            }
+        };
+        let cwd = Path::new("/agent/cwd");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let passwd_home = dir.path().join("passwd-home");
+        let _passwd = EnvVarGuard::set(ah_core::user_home::AH_TEST_HOME_ENV, &passwd_home);
+        let resolved = |pairs: Vec<(&'static str, &'static str)>, cwd: Option<&Path>| {
+            (
+                user_source(&env(pairs.clone()), cwd),
+                remote_managed_sources(&env(pairs), cwd),
+            )
+        };
+
+        // 1. `s() ?? …` is NULLISH coalescing over the raw `process.env`
+        //    read, so an empty export is a value: `be()` is `""` and every
+        //    `join(be(), …)` is a bare file name, opened against the
+        //    agent's working directory. Measured with the same expression
+        //    under node: `CLAUDE_CONFIG_DIR= ` gives `{"dir":""}`.
+        let (user, remote) = resolved(vec![(CLAUDE_CONFIG_DIR_ENV, ""), ("HOME", "/h")], Some(cwd));
+        assert_eq!(
+            user,
+            SettingsSource::Json(PathBuf::from("/agent/cwd/settings.json")),
+            "an empty CLAUDE_CONFIG_DIR is a value `be()` keeps, not an absence it falls \
+             through: the user document moves to the agent's cwd, NOT to $HOME/.claude"
+        );
+        assert_eq!(
+            remote,
+            vec![SettingsSource::Json(PathBuf::from(
+                "/agent/cwd/remote-settings.json"
+            ))],
+            "and the remote cache moves with it"
+        );
+        // A relative value is the same rule, one step less degenerate.
+        let (user, _) = resolved(vec![(CLAUDE_CONFIG_DIR_ENV, "cfg")], Some(cwd));
+        assert_eq!(
+            user,
+            SettingsSource::Json(PathBuf::from("/agent/cwd/cfg/settings.json"))
+        );
+
+        // 2. Bun 1.4.3's `os.homedir()` takes `HOME` only when it is set
+        //    and non-empty, and otherwise reads the passwd entry. Both
+        //    shapes must land on the passwd home, and neither may answer
+        //    "nothing is there".
+        let passwd_claude = passwd_home.join(".claude");
+        for (what, pairs) in [
+            ("an unset HOME", vec![]),
+            ("an empty HOME", vec![("HOME", "")]),
+        ] {
+            let (user, remote) = resolved(pairs, Some(cwd));
+            assert_eq!(
+                user,
+                SettingsSource::Json(passwd_claude.join(USER_SETTINGS_FILE)),
+                "{what} sends Claude Code to the passwd database, so the user document is \
+                 still read and must still be enumerated"
+            );
+            assert_eq!(
+                remote,
+                vec![SettingsSource::Json(
+                    passwd_claude.join(REMOTE_SETTINGS_CACHE_FILE)
+                )],
+                "{what}: the remote cache lives in the same directory"
+            );
+        }
+        // The control that keeps the two above from being "always the
+        // passwd home": a real HOME still wins over it.
+        let (user, _) = resolved(vec![("HOME", "/home/someone")], Some(cwd));
+        assert_eq!(
+            user,
+            SettingsSource::Json(PathBuf::from("/home/someone/.claude/settings.json"))
+        );
+
+        // 3. A directory that cannot be named is an obstacle. With no cwd
+        //    to anchor it to, an empty CLAUDE_CONFIG_DIR leaves nowhere to
+        //    look — and "I could not look" is never "nothing is there".
+        let (user, remote) = resolved(vec![(CLAUDE_CONFIG_DIR_ENV, "")], None);
+        let found = find_env_key(&[user], &wants_shell)
+            .expect("a user document whose directory cannot be named is reported");
+        assert!(
+            found.reason.contains("working directory"),
+            "{}",
+            found.reason
+        );
+        let found = find_env_key(&remote, &wants_shell)
+            .expect("so is the remote cache in the same directory");
+        assert!(
+            found.reason.contains("working directory"),
+            "{}",
+            found.reason
+        );
+        // And the same environment WITH a cwd is not an obstacle, so the
+        // report above is about the missing anchor and not about the
+        // variable being set.
+        let (user, remote) = resolved(vec![(CLAUDE_CONFIG_DIR_ENV, "")], Some(dir.path()));
+        assert_eq!(find_env_key(&[user], &wants_shell), None);
+        assert_eq!(find_env_key(&remote, &wants_shell), None);
+
+        // End to end on the branch that was missing entirely: a pin in the
+        // passwd-resolved directory is found, with no HOME anywhere.
+        std::fs::create_dir_all(&passwd_claude).expect("mkdir");
+        let document = passwd_claude.join(USER_SETTINGS_FILE);
+        let (user, _) = resolved(vec![], Some(cwd));
+        assert_eq!(
+            find_env_key(std::slice::from_ref(&user), &wants_shell),
+            None,
+            "nothing is there yet"
+        );
+        std::fs::write(&document, br#"{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}"#).expect("write");
+        assert_eq!(
+            find_env_key(&[user], &wants_shell),
+            Some(SettingsFinding {
+                source: document,
+                reason: "set CLAUDE_CODE_SHELL in env".to_string()
+            }),
+            "a shell pin in the directory Claude Code reaches through the passwd database \
+             reaches the agent exactly as one under $HOME/.claude does"
+        );
     }
 
     /// The remote cache is read from the directory `be()` resolves, the
@@ -739,17 +1102,21 @@ mod tests {
             }
         };
         let json = |path: &str| SettingsSource::Json(PathBuf::from(path));
+        let cwd = Path::new("/agent/cwd");
 
         // Where it lives: `$HOME/.claude`, moved by `CLAUDE_CONFIG_DIR`.
         assert_eq!(
-            remote_managed_sources(&env(vec![("HOME", "/home/someone")])),
+            remote_managed_sources(&env(vec![("HOME", "/home/someone")]), Some(cwd)),
             vec![json("/home/someone/.claude/remote-settings.json")]
         );
         assert_eq!(
-            remote_managed_sources(&env(vec![
-                (CLAUDE_CONFIG_DIR_ENV, "/elsewhere"),
-                ("HOME", "/home/someone")
-            ])),
+            remote_managed_sources(
+                &env(vec![
+                    (CLAUDE_CONFIG_DIR_ENV, "/elsewhere"),
+                    ("HOME", "/home/someone")
+                ]),
+                Some(cwd)
+            ),
             vec![json("/elsewhere/remote-settings.json")],
             "the cache follows the config directory, exactly as the user document does"
         );
@@ -761,11 +1128,14 @@ mod tests {
         // exported `CLAUDE_CODE_REMOTE_SETTINGS_PATH` would blind the
         // whole check.
         assert_eq!(
-            remote_managed_sources(&env(vec![
-                (REMOTE_SETTINGS_PATH_ENV, "/tmp/pinned.json"),
-                (CLAUDE_CONFIG_DIR_ENV, "/elsewhere"),
-                ("HOME", "/home/someone")
-            ])),
+            remote_managed_sources(
+                &env(vec![
+                    (REMOTE_SETTINGS_PATH_ENV, "/tmp/pinned.json"),
+                    (CLAUDE_CONFIG_DIR_ENV, "/elsewhere"),
+                    ("HOME", "/home/someone")
+                ]),
+                Some(cwd)
+            ),
             vec![
                 json("/tmp/pinned.json"),
                 json("/elsewhere/remote-settings.json")
@@ -774,25 +1144,30 @@ mod tests {
         );
         // An override naming the default is not two sources.
         assert_eq!(
-            remote_managed_sources(&env(vec![
-                (
-                    REMOTE_SETTINGS_PATH_ENV,
-                    "/home/someone/.claude/remote-settings.json"
-                ),
-                ("HOME", "/home/someone")
-            ])),
+            remote_managed_sources(
+                &env(vec![
+                    (
+                        REMOTE_SETTINGS_PATH_ENV,
+                        "/home/someone/.claude/remote-settings.json"
+                    ),
+                    ("HOME", "/home/someone")
+                ]),
+                Some(cwd)
+            ),
             vec![json("/home/someone/.claude/remote-settings.json")],
             "the same document must not be reported twice"
         );
         // A blank override is not a path; the default still applies.
         assert_eq!(
-            remote_managed_sources(&env(vec![
-                (REMOTE_SETTINGS_PATH_ENV, ""),
-                ("HOME", "/home/someone")
-            ])),
+            remote_managed_sources(
+                &env(vec![
+                    (REMOTE_SETTINGS_PATH_ENV, ""),
+                    ("HOME", "/home/someone")
+                ]),
+                Some(cwd)
+            ),
             vec![json("/home/someone/.claude/remote-settings.json")]
         );
-        assert!(remote_managed_sources(&env(vec![])).is_empty());
 
         // How it is read. A real directory, so `exists()` answers honestly.
         let dir = tempfile::tempdir().expect("tempdir");
@@ -800,8 +1175,10 @@ mod tests {
         let config = home.join(".claude");
         std::fs::create_dir_all(&config).expect("mkdir");
         let home = home.to_string_lossy().into_owned();
-        let sources =
-            remote_managed_sources(&|name: &str| (name == "HOME").then(|| OsString::from(&home)));
+        let sources = remote_managed_sources(
+            &|name: &str| (name == "HOME").then(|| OsString::from(&home)),
+            Some(cwd),
+        );
         let cache = config.join(REMOTE_SETTINGS_CACHE_FILE);
 
         // Nothing fetched yet: nothing is there.
@@ -838,11 +1215,14 @@ mod tests {
         // in the cache Claude Code actually reads.
         std::fs::write(&cache, br#"{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}"#).expect("write");
         let missing_override = dir.path().join("no-such-remote-settings.json");
-        let blinded = remote_managed_sources(&|name: &str| match name {
-            "HOME" => Some(OsString::from(&home)),
-            REMOTE_SETTINGS_PATH_ENV => Some(OsString::from(missing_override.as_os_str())),
-            _ => None,
-        });
+        let blinded = remote_managed_sources(
+            &|name: &str| match name {
+                "HOME" => Some(OsString::from(&home)),
+                REMOTE_SETTINGS_PATH_ENV => Some(OsString::from(missing_override.as_os_str())),
+                _ => None,
+            },
+            Some(cwd),
+        );
         assert_eq!(
             find_env_key(&blinded, &wants_shell),
             Some(SettingsFinding {

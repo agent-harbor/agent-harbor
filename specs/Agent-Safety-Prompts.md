@@ -277,7 +277,42 @@ allow:
     A source that exists but cannot be read, **listed**, parsed or converted
     counts as pinning: "could not look" is not "nothing is there". That
     applies to the drop-in and per-user directories as directories, not only
-    to the documents in them.
+    to the documents in them. A source whose **path cannot be worked out at
+    all** counts as pinning for the same reason, one step earlier — see the
+    next paragraph.
+
+    **`<CLAUDE_CONFIG_DIR or $HOME/.claude>` is shorthand.** Two rows above
+    use it, and the long form decides whether those two documents are found.
+    It is Claude Code's `be()`, read out of the 2.1.272 bundle as
+    `(s() ?? join(homedir(), ".claude")).normalize("NFC")` where `s()` is the
+    bare `process.env.CLAUDE_CONFIG_DIR`. Three of its cases are not what the
+    shorthand suggests, and Agent Harbor reproduces each of them in
+    `ah_recorder::claude_code_settings::config_dir`:
+    - an **empty** `CLAUDE_CONFIG_DIR` is a value, not an absence — `??` only
+      falls through on null/undefined, so `be()` is `""`, `join("", …)` is a
+      bare file name, and both documents move to the **agent's cwd** (not to
+      the home directory);
+    - an **empty or unset** `HOME` does not mean "no document". Claude Code
+      2.1.272 is a Bun 1.4.3 executable, and Bun's POSIX `os.homedir()` takes
+      `HOME` only when it is set and non-empty and otherwise reads
+      `getpwuid_r(geteuid()).pw_dir`. A session with no `HOME` still has a
+      user settings document and a remote-settings cache, in the **passwd**
+      home;
+    - when the passwd lookup also fails, `be()` throws and there is no
+      directory at all. Agent Harbor reports that as an obstacle rather than
+      as an absence: if it cannot say where Claude Code will read its
+      settings from, it cannot say the shell is not pinned there, and the
+      session is not armed.
+
+    This is a _runtime_ property as well as a Claude Code one, so it is
+    recorded with the runtime: Node's `os.homedir()` is libuv's
+    `uv_os_homedir`, whose `HOME` lookup succeeds on an empty string, so a
+    Claude Code rebuilt on Node would put the empty-`HOME` case on the cwd
+    instead of in the passwd home. The drift guard
+    (`the_configuration_directory_is_still_resolved_the_way_this_module_resolves_it`)
+    reads the shape of `be()` out of the pinned binary — the bare
+    `process.env` accessor, the `??`, and the `.claude` joined onto the
+    module's `homedir` import — and fails when any of the three changes.
 
     **Why the remote source is in the list, measured on 2.1.272.** Claude
     Code fetches "remote managed settings" from `/api/claude_code/settings`

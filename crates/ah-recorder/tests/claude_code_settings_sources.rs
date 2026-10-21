@@ -188,3 +188,116 @@ fn every_enumerated_settings_source_is_still_in_the_pinned_claude_code() {
         image.display()
     );
 }
+
+/// The directory two of those sources live in is resolved by one function
+/// in the bundle, `be()`, and
+/// [`ah_recorder::claude_code_settings::config_dir`] reproduces it case for
+/// case. A marker cannot catch *that* changing: every literal in `be()`
+/// would still be in the binary if `??` became `||`, or if the `.claude`
+/// join moved off `homedir()`. Either change silently moves the user
+/// document and the remote cache somewhere Agent Harbor is not looking, so
+/// this reads the **shape** of the expression instead.
+///
+/// What it pins, in 2.1.272 (offset `167_125_246`):
+///
+/// ```text
+/// import{homedir as R}from"os";
+/// function s(){return process.env.CLAUDE_CONFIG_DIR}
+/// var be=ms(()=>(s()??a(R(),".claude")).normalize("NFC"),s);
+/// ```
+///
+/// * the accessor is the **raw** `process.env.CLAUDE_CONFIG_DIR`, with no
+///   emptiness check of its own — which, under `??`, is what makes an empty
+///   export relocate the documents to the agent's cwd;
+/// * the coalescing operator is `??`, not `||` — under `||` an empty export
+///   would fall through to the home directory instead, which is the
+///   opposite answer;
+/// * the fallback joins `".claude"` onto the module's `homedir` import, so
+///   the home half really is `os.homedir()` (whose own `HOME`-then-passwd
+///   rule is recorded in `config_dir`'s documentation, against the Bun the
+///   bundle is built with).
+///
+/// The minified names are read out of the binary rather than hard-coded,
+/// so a rebuild that renames them keeps this test green and a rebuild that
+/// changes the resolution does not.
+#[test]
+fn the_configuration_directory_is_still_resolved_the_way_this_module_resolves_it() {
+    let image = claude_image();
+    let bytes = std::fs::read(&image).unwrap_or_else(|e| {
+        panic!("cannot read {} to check it: {e}", image.display());
+    });
+    let text = String::from_utf8_lossy(&bytes);
+
+    // `function <s>(){return process.env.CLAUDE_CONFIG_DIR}` — the accessor
+    // itself, with nothing between the `return` and the property read.
+    let accessor_tail = format!(
+        "(){{return process.env.{}}}",
+        settings::CLAUDE_CONFIG_DIR_ENV
+    );
+    let at = text.find(&accessor_tail).unwrap_or_else(|| {
+        panic!(
+            "Claude Code {} ({}) no longer reads {} as a bare `process.env` property, so the \
+             rule `ah_recorder::claude_code_settings::config_dir` encodes — an EMPTY export is \
+             a value `be()` keeps, because `??` only falls through on null/undefined — may no \
+             longer hold. Re-read `be()` out of this version's bundle and update the module, \
+             this test and `specs/Agent-Safety-Prompts.md` together.",
+            claude_version(),
+            image.display(),
+            settings::CLAUDE_CONFIG_DIR_ENV,
+        )
+    });
+    let name = {
+        let head = &text[..at];
+        let start = head.rfind("function ").expect("the accessor has a `function` keyword");
+        &head[start + "function ".len()..]
+    };
+    assert!(
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "{name:?} is not an identifier, so the accessor was not matched as a whole function"
+    );
+
+    // `<s>()??<join>(<homedir>(),".claude")).normalize("NFC")`
+    let call = format!("{name}()??");
+    let coalesced = text.split(&call as &str).skip(1).find_map(|rest| {
+        let (join, rest) = rest.split_once('(')?;
+        let (home, rest) = rest.split_once("()")?;
+        let suffix = format!(
+            r#",{:?})).normalize("NFC")"#,
+            settings::USER_CONFIG_DIR_NAME
+        );
+        let identifier =
+            |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        (identifier(join) && identifier(home) && rest.starts_with(&suffix))
+            .then(|| home.to_string())
+    });
+    let home = coalesced.unwrap_or_else(|| {
+        panic!(
+            "Claude Code {} ({}) no longer resolves its configuration directory as \
+             `{name}() ?? join(<homedir>(), <config dir name>).normalize(\"NFC\")`. \
+             `ah_recorder::claude_code_settings::config_dir` reproduces exactly that \
+             expression, including the {:?} it joins, what it does with an empty {} and what \
+             it does with an empty or unset HOME, so the user document and the \
+             remote-settings cache are now being looked for in the wrong place. Re-read \
+             `be()` out of this version's bundle.",
+            claude_version(),
+            image.display(),
+            settings::USER_CONFIG_DIR_NAME,
+            settings::CLAUDE_CONFIG_DIR_ENV,
+        )
+    });
+    assert!(
+        text.contains(&format!("homedir as {home}")),
+        "Claude Code {} ({}) joins `.claude` onto `{home}()`, which this bundle does not bind \
+         to `os.homedir`: the home half of the configuration directory is now something else, \
+         and `config_dir`'s passwd fallback may be answering for the wrong function.",
+        claude_version(),
+        image.display(),
+    );
+
+    // Vacuity guard: the shape match really can fail. The same scan for an
+    // accessor that cannot be in any Claude Code finds nothing.
+    assert!(
+        !text.contains("(){return process.env.CLAUDE_CONFIG_DIR_THAT_CANNOT_EXIST}"),
+        "the shape search matches anything, so the assertions above prove nothing"
+    );
+}

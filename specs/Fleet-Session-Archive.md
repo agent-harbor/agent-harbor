@@ -37,17 +37,17 @@ so the body is in the session that opened the PR.
 
 ## Implementation Status
 
-| Component                                                              | Status | Notes                        |
-| ---------------------------------------------------------------------- | ------ | ---------------------------- |
-| Import dry-run over real stores (`ah session import --audit`)          | ☐      | Planned (FSA1)               |
-| Converter fixes found by importing real stores                         | ☐      | Planned (FSA2, FSA2m, FSA2w) |
-| Faithful import: provenance metadata, sub-agents, original timestamps  | ☐      | Planned (FSA3)               |
-| Server: imported-session registration + recording upload               | ☐      | Planned (FSA4)               |
-| Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)               |
-| Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)               |
-| Resume an archived session on any executor (`resume-ahr`)              | ☐      | Planned (FSA7)               |
-| Resume a native session in place on the executor that holds it         | ☐      | Planned (FSA7b)              |
-| Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)               |
+| Component                                                              | Status | Notes                                         |
+| ---------------------------------------------------------------------- | ------ | --------------------------------------------- |
+| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21 |
+| Converter fixes found by importing real stores                         | ☐      | Planned (FSA2, FSA2m, FSA2w)                  |
+| Faithful import: provenance metadata, sub-agents, original timestamps  | ☐      | Planned (FSA3)                                |
+| Server: imported-session registration + recording upload               | ☐      | Planned (FSA4)                                |
+| Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                |
+| Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                |
+| Resume an archived session on any executor (`resume-ahr`)              | ☐      | Planned (FSA7)                                |
+| Resume a native session in place on the executor that holds it         | ☐      | Planned (FSA7b)                               |
+| Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                |
 
 Plan: [2026-10-21-Fleet-Session-Archive.milestones.org](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
 
@@ -156,6 +156,14 @@ for each session file:
     terminal status and no placement (FSA4).
 - **The key** is `(origin_node, agent, native_session_id)`, unique within
   the tenant (`org_id`).
+  - `native_session_id` is the converter's source identity (the native
+    metadata, else the per-agent path rule of Native-Session-Migration.md
+    R3). When that names none, it is the session row id for a session of a
+    SQLite store, and for Grok the session directory
+    (`~/.grok/sessions/<cwd>/<session-uuid>/chat_history.jsonl`), which R3
+    deliberately does not use as a conversion target's id. A session that
+    still has none cannot be imported; the audit (§6) counts it as a
+    provenance failure.
   - Registering an existing key returns the existing session and its
     `acknowledged_seq`, after applying the native-file check below.
   - A higher `converter_version`, or a failed native-file check, makes the
@@ -304,7 +312,24 @@ for each session file:
 - **Exclusions.**
   - Agent Harbor's own test sessions written into real stores (Codex
     `originator` `mock-agent` or `mock-api-server`, cwd under a test dataset
-    or a temporary root).
+    or a temporary root). Concretely, in this order of precedence
+    (`ah_agents::session_pollution`, FSA1; the import uses the same filter):
+    - a Codex rollout whose `session_meta` `originator` (also read under
+      `payload.meta`) is `mock-agent` or `mock-api-server`;
+    - a working directory inside a test dataset: a path with an
+      `AH_test_zfs` or `AH_test_apfs` component, or under
+      `.cache/agent-harbor/btrfs_mount` or `.cache/agent-harbor/fskit_mount`
+      (the filesystems of Test-Filesystem.md);
+    - a working directory inside a temporary root: `/tmp`, `/var/tmp`,
+      `/dev/shm`, `/var/folders`, their `/private/…` forms, the importing
+      process's own temporary directory, `…\AppData\Local\Temp` or
+      `C:\Windows\Temp`.
+
+    The working directory is the first one the session records, the one
+    the agent started in (a later `cd /tmp` does not count); for a session
+    of a SQLite store it is the session row's. Paths are compared lexically,
+    with `\` read as `/`.
+
   - Sessions that Agent Harbor itself recorded, which are already on the
     server. Two rules find them:
     - Discovery never enters Agent Harbor's own agent homes
@@ -419,21 +444,75 @@ Converters are tested on synthetic fixtures only; real transcripts are never
 committed (Native-Session-Migration.md). Importing the fleet's real stores is
 still the best way to find their bugs, so:
 
-- `ah session import --audit [--agents …] [--json]` runs the import in dry
-  run over every native session on a machine: parse, provenance, AHR
-  conversion, and index-text extraction. It reports only aggregates and
-  structure:
-  - per agent and agent version: files, bytes, failures and panics;
-  - record types and field paths it did not understand;
-  - event-count mismatches.
-
-  It never prints content.
-
+- `ah session-file audit [--agents …] [--json] [--root <dir>] [--jobs <n>]
+[--file-timeout-secs <s>]` runs the import in dry run over every native
+  session on a machine (FSA1; command reference in
+  [CLI/session.md](CLI/session.md#ah-session-file)). It is an
+  `ah session-file` subcommand rather than `ah session import --audit`
+  because everything it drives lives there: discovery, sniffing,
+  `read_native_session`, the AHR writer and the source identity. `--root`
+  reads a directory laid out as a home, which is how its tests point it at
+  synthetic stores.
+  - **Phases**, each with its own failure count:
+    1. parse: `read_native_session`, the path `convert` and `migrate` take;
+       a refusal is a failure class such as `read:no-events`;
+    2. provenance (§3): a session without a native session id cannot be
+       keyed, and is a failure; working directory, original timestamps, git
+       branch and repository, agent version and sub-agent parent are counted
+       where present;
+    3. AHR conversion: the timeline is written as AHR and read back; a write
+       or read failure, or a read-back event count that differs from the
+       timeline's, is a failure;
+    4. index text (§4): the §4 text of the timeline fed to the chat-history
+       index builder (`build_session_blind_index`, under a throw-away key);
+       text that yields no index entries is a failure.
+  - **Records.** Each native record is `converted`, `unknown` (only
+    `Unknown` events), `no-event`, `orphan-tool-result` (a tool result that
+    completed no call), `rejected` (valid JSON the converter refused),
+    `malformed`, `not-an-object`, `unterminated` (the last line, without a
+    newline), or `unread` (in a session the read refused). `rejected`,
+    `malformed`, `not-an-object` and `unterminated` are record-level parse
+    failures; `unknown`, `no-event`
+    and `orphan-tool-result` are the event-count mismatches, the records the
+    AHR does not account for. Records are matched to events by their line,
+    which every line-oriented converter keeps as the event's `raw_json`; a
+    SQLite store's session counts each parsed entry as a record.
+  - **Report.** Per agent and agent version: sessions (empty ones apart),
+    files, bytes, records and the counts above; then each failure or
+    unaccounted class with its structural signature. A record's signature is
+    the values of its `type`, `subtype`, `role` and `kind` fields down to
+    three object levels (`message.content[].type=text|tool_use
+type=assistant`), plus its key paths down to two levels; tool payloads
+    (`args`, `arguments`, `input`, `parameters`, `params`, `result`,
+    `output`, `response`, `toolUseResult`) are never looked into, and a
+    string that is not a plain identifier (64 characters at most, four
+    digits at most, not shaped like a generated ID) is `<redacted>`. A lost
+    record's signature also says `parentUuid-chain=broken` when its
+    `parentUuid` chain reaches a record the file does not hold, and
+    `position=after-last-read` when it lies after the last record the
+    converter read. A failure class is an error class (`read:<refusal>`,
+    `io:<kind>`, `watcher:<variant>`) or a panic's source location, never a
+    message. An agent version is kept only when it is version-shaped: a
+    numeric dotted core, then at most a suffix of numbers, short hex hashes
+    and pre-release words (`alpha`, `rc`, `nightly`, …). The report also
+    counts every file of each store directory by extension, so a layout the
+    converters do not read is visible; an extension outside a fixed list of
+    common ones counts as `<other>`, since an extension is part of a file
+    name. It never prints content, file names or working directories.
+  - **Isolation.** Each session is read in a worker process of its own,
+    because release builds abort on panic: a worker that dies costs one
+    session, counted as a panic with the location its panic hook reports.
+    Workers write no core dumps (they hold transcript content) and log
+    nothing.
+  - **Exclusions** (§3): test pollution is counted apart, per agent and
+    reason; files written within 60 seconds are left out as `active`. The
+    audit does not yet apply the "recorded by Agent Harbor" rules, which
+    FSA6 builds with the upload.
 - `ah session import <file> [--agent <a>] [--output <ahr>]` exists today and
   converts one native file to a local AHR file
-  (`import_native_session_file_to_ahr`). `--audit` (FSA1) and `--upload`
-  (FSA6) extend that command; the file argument becomes optional when they
-  discover the stores themselves.
+  (`import_native_session_file_to_ahr`). `--upload` (FSA6) extends that
+  command; the file argument becomes optional when it discovers the stores
+  itself.
 - Each failure is reduced to its essence and recreated as a minimal,
   anonymized synthetic test before it is fixed.
 
@@ -502,7 +581,7 @@ names what does not exist yet and the milestone that builds it.
   `import_native_session_file_to_ahr`, `SessionFileAgent` (Claude Code,
   Codex, Goose, OpenCode, Grok, Gemini, Qwen, Copilot, AntiGravity; no
   Cursor), and the `ah session-file` subcommands `list`, `inspect`,
-  `convert` and `inspect-ahr`. `ah session import` and `resume-ahr` are
+  `convert`, `inspect-ahr` and `audit` (FSA1, `crates/ah-cli/src/session_file_audit/`). `ah session import` and `resume-ahr` are
   `SessionCommands` in `crates/ah-cli/src/session_cmd.rs`. Parsers are the
   watchers in `crates/ah-agents/src/session_watchers/`; the timeline types
   (`ObservedEventKind`, `ObservedEventTimeline`) are in
@@ -520,8 +599,11 @@ names what does not exist yet and the milestone that builds it.
   homes are `$AH_HOME/agents/<agent>/`. Codex `originator` is read in
   `crates/ah-agents/src/session_watchers/codex.rs`; the mock writers are
   `tests/tools/mock-agent/src/session_io.py` (`mock-agent`) and
-  `server.py` (`mock-api-server`). _Not there:_ machine-wide discovery and
-  the pollution filter (FSA1), `[import]` configuration and the
+  `server.py` (`mock-api-server`). Machine-wide discovery is
+  `crates/ah-cli/src/session_file_audit/discovery.rs` (FSA1), over
+  `discover_session_files_with` and the SQLite stores' `list_sqlite_sessions`;
+  the pollution filter is `crates/ah-agents/src/session_pollution.rs` (FSA1).
+  _Not there:_ `[import]` configuration and the
   `recorded-native-sessions.jsonl` ledger, written by the recorder
   (`crates/ah-tui/src/record.rs`, `recorder_ingest`) (FSA6).
 - **Index (§4).** `EncryptedChatHistoryStore`, `index_coding_session`,
