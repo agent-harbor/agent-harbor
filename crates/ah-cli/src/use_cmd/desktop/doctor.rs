@@ -409,7 +409,7 @@ fn missing_dependency_details(missing_packages: &[String], missing_services: &[S
 // Human-readable rendering
 // ---------------------------------------------------------------------------
 
-fn render_human(report: &CapabilityReport) {
+pub(crate) fn render_human(report: &CapabilityReport) {
     println!("Desktop Automation Doctor");
     println!("========================");
     println!("Host:            {}", report.host);
@@ -429,6 +429,11 @@ fn render_human(report: &CapabilityReport) {
 
 impl DoctorArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_doctor(&ga, &self).await;
+        }
         #[cfg(target_os = "macos")]
         {
             if self.request_permissions && !super::macos_substrate::is_trusted(false) {

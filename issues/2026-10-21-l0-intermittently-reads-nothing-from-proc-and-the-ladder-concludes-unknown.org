@@ -1,0 +1,110 @@
+#+TITLE: L0 intermittently reads nothing from /proc for a live process and the ladder concludes Unknown at 0%
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ e6fa9712bb (M13's Linux verification), on =gpu-server-001= (NixOS x86_64, kernel 6.18, cgroup v2, systemd-delegated user scope)
+  :area: =crates/ah-hang-diag/src/linux/= L0 process inspection (=ah_proc_inspect= =/proc/<pid>/stat=, =syscall=, =wchan=, stdin type), reaching =crates/ah-command-trace-server/src/anti_halting/tests.rs= =test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process=
+  :END:
+
+* Observed
+
+  =ah-command-trace-server=
+  =anti_halting::tests::test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process=
+  failed once in **41 runs** on this host during M13's review, on the
+  =hang_busyloop_cpu= fixture:
+
+  #+begin_example
+  thread 'anti_halting::tests::test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process'
+    panicked at crates/ah-command-trace-server/src/anti_halting/tests.rs:1423:9:
+  assertion `left == right` failed: hang_busyloop_cpu: log=…/test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process-2382562-….log (16347 bytes)
+    left: Unknown
+   right: BusyLoop
+  #+end_example
+
+  The conclusion was =Unknown= at **0%** confidence, and L0's evidence in the
+  bundle read only:
+
+  #+begin_example
+  No syscall or wchan information available
+  #+end_example
+
+  So L0 read *neither* the process's state, its syscall, its wchan nor its
+  stdin type — four independent =/proc= reads for a process that was alive.
+  Two things make a dead or vanished process an unlikely explanation:
+
+  - **L1 read the same pid moments later**, returning three descriptors.
+  - The other two fixtures in the same run (=hang_stdin_block=,
+    =hang_deadlock=) were classified normally.
+
+  This is a read of =/proc= failing where it should not, not a classification
+  being wrong. **It is not understood.**
+
+* Expected
+
+  =specs/Agent-Anti-Halting.md= § the confidence table requires
+  =hang_busyloop_cpu= to reach =BusyLoop=; on Linux it carries L0's confidence
+  (0.50) because the stack-plus-CPU verdict that would lift it needs
+  =CAP_SYS_ADMIN= (see Related). Either way the ladder must not conclude
+  =Unknown= at 0% for a live process.
+
+  Underneath the category assertion, the real expectation is that L0's reads of
+  =/proc= for a process it has just been handed either succeed or report why
+  they did not. A transient failure of all four, silently yielding "no
+  information available", gives the engine a confident-looking absence rather
+  than an error it can act on or retry.
+
+* Evidence
+
+  - The failing run is a whole-package =just test-rust-package
+    ah-command-trace-server= run on =gpu-server-001= (nextest reported it as
+    =FAIL … (86/95)=). The assertion text above is quoted verbatim from that
+    run's captured output.
+  - The per-test log the assertion names (16347 bytes) held L0's evidence
+    line; it lived under a temporary state root that has since been cleaned,
+    so the =No syscall or wchan information available= line above is quoted
+    from where M13's review recorded it at the time — the verification entry
+    for this test in
+    =milestones/2026-09-26-Agent-Notification-Channel.milestones.org= — not
+    re-read from the log.
+  - **Not reproduced.** 40 of 41 runs pass: 10 isolated, 25 isolated with all
+    24 cores saturated, 6 whole-package. The 40 runs after the failure include
+    25 under full load and 5 whole-package runs with L0's evidence
+    instrumented. No deliberate reproduction has been found.
+  - For scale, the same test fails **6 runs out of 6** on =origin/agents= on
+    this host for an unrelated and now-fixed reason (the progress sampler
+    reading a socket queue level as transferred bytes), so a bisect against
+    that baseline will not isolate this.
+
+* Suggested direction
+
+  Not a recommendation to adopt as written — the mechanism is unknown and a
+  fix written against a guess is the wrong shape.
+
+  The cheap first step is **distinguishing "read failed" from "nothing to
+  report"** in L0's inspection, so the next occurrence names the =errno= and
+  the file rather than producing an empty reading. Today those four reads
+  collapse into an absence, which is why one occurrence in 41 left nothing to
+  go on. That costs an evidence field and makes the next report diagnostic.
+
+  Whether L0 should then *retry* a failed read, or hand the engine an error
+  that keeps the ladder climbing, is a real choice with a cost either way: a
+  retry hides a systematic failure, an error path risks the ladder treating a
+  genuinely unreadable process as escalation-worthy. Deciding it without a
+  reproduction would be guessing.
+
+* Related
+
+  - =issues/2026-10-20-the-linux-hang-ladder-cannot-conclude-a-cpu-busy-loop-at-the-documented-confidence.org=
+    — the same fixture and the same test, but a *systematic* confidence
+    shortfall (0.5 against the documented 0.9) because no Linux level measures
+    CPU demand or syscall rate. That one is reproducible and is about which
+    confidence =BusyLoop= reaches; this one is about the category being lost
+    altogether, intermittently.
+  - =milestones/2026-09-26-Agent-Notification-Channel.milestones.org= M13, the
+    verification entry for
+    =test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process=, which
+    records the measurement this issue is filed from.
+  - =milestones/Agent-Anti-Halting.status.md= M32, which notes the same
+    intermittent against the Linux verification.

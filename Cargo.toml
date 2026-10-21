@@ -101,6 +101,10 @@ members = [
   "crates/ah-delegated-agent-session",
   # Workspace template materialization for delegated agents (Phase F.3)
   "crates/ah-delegated-agent-workspace",
+  # GuiAssert desktop substrate binding: drives the `guiassert` CLI and
+  # `guiassert serve` over their frozen JSON contract
+  # (specs/Computer-Use/GuiAssert-Substrate.md).
+  "crates/ah-desktop-guiassert",
   "crates/ah-devcontainer",
   # Fleet Connect M0: stable per-host device identity (Executor-Enrollment.md §2.4.3).
   # Deliberately its own crate rather than a module of ah-domain-types: that crate
@@ -477,6 +481,7 @@ ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
 ah-db-migrations = { path = "./crates/ah-db-migrations" }
 ah-delegated-agent-session = { path = "./crates/ah-delegated-agent-session" }
 ah-delegated-agent-workspace = { path = "./crates/ah-delegated-agent-workspace" }
+ah-desktop-guiassert = { path = "./crates/ah-desktop-guiassert" }
 ah-devcontainer = { path = "./crates/ah-devcontainer" }
 ah-device-id = { path = "./crates/ah-device-id" }
 ah-domain-types = { path = "./crates/ah-domain-types" }

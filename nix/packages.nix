@@ -1022,6 +1022,19 @@
           # ("slirp4netns, needed for the requested internet access not found
           # on PATH"), so a stock host cannot run a sandboxed session at all.
           sandboxHardDeps = pkgs.lib.optionals isLinux [ pkgs.slirp4netns ];
+
+          # GuiAssert — the desktop substrate `ah desktop --substrate
+          # guiassert` drives through `crates/ah-desktop-guiassert`
+          # (specs/Computer-Use/GuiAssert-Substrate.md § Packaging). Linking
+          # it into `$out/bin` puts the pinned `guiassert` on the `ah`
+          # wrapper's PATH, so the bare name the binding resolves by default
+          # (`ah_desktop_guiassert::config::DEFAULT_BINARY`) needs no host
+          # install. Additive only: the native substrate stays the default,
+          # and `AH_GUIASSERT_BIN` still overrides. GuiAssert builds for every
+          # system this flake declares, so unlike `vmSessionHardDeps` this is
+          # not Linux-gated. The fixture build is a test tool and stays in the
+          # dev shell only.
+          guiassertHardDeps = [ inputs'.guiassert.packages.guiassert ];
         in
         pkgs.runCommand "agent-harbor"
           {
@@ -1037,7 +1050,8 @@
                 agent-harbor-fs.passthru.runtimeDependencies
                 ++ computerUseHardDeps
                 ++ vmSessionHardDeps
-                ++ sandboxHardDeps;
+                ++ sandboxHardDeps
+                ++ guiassertHardDeps;
             };
             meta = with pkgs.lib; {
               description = "Agent Harbor - Unified AI agent runtime suite (CLI + Electron + FUSE + daemon)";
@@ -1084,7 +1098,7 @@
                   [ ! -e "$out/bin/$local_name" ] && ln -sf "$bin" "$out/bin/$local_name" || true
                 done
               fi
-            '') (computerUseHardDeps ++ vmSessionHardDeps ++ sandboxHardDeps)}
+            '') (computerUseHardDeps ++ vmSessionHardDeps ++ sandboxHardDeps ++ guiassertHardDeps)}
 
             # M2: Install ah-lib standard library
             cp -r ${ah-lib-path} $out/share/agent-harbor/ah-lib
