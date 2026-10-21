@@ -61,7 +61,7 @@ Every task, command, and `.ahr` session transcript is recorded for later review,
 
 Beyond the core pillars above, it is the combination of many focused engineering enhancements that makes Agent Harbor delightful to use every day:
 
-- **Prepend `ah` to any CLI agent** (`ah claude`, `ah codex`, `ah gemini`, `ah grok`, `ah copilot`, `ah amp`, `ah cursor`, `ah opencode`, `ah qwen`, `ah agy`) to keep its native TUI while gaining our custom cross-platform sandbox, anti-halting supervision, and remote session access.
+- **Prepend `ah` to any CLI agent** (`ah claude`, `ah codex`, `ah agy`, `ah grok`, `ah copilot`, `ah amp`, `ah cursor`, `ah opencode`, `ah qwen`, `ah agy`) to keep its native TUI while gaining our custom cross-platform sandbox, anti-halting supervision, and remote session access.
 - **Run adversarial cross-vendor code reviews (`ah review`)** where one vendor's model (e.g., Codex or Gemini) audits and challenges patches produced by another (e.g., Claude Code) until all findings are resolved.
 - **Consult web-only frontier models from the CLI (`ah agent ask-expert` / `ah research`)** by automating authenticated browser profiles for ChatGPT Pro, Deep Research, Gemini Deep Research, and Claude Web.
 - **Automatically pool and rotate LLM credentials** across multiple accounts and providers so multi-day campaigns seamlessly fail over when an account hits a rate limit or token quota.
@@ -183,17 +183,10 @@ See [Cloud Coding CLI Documentation](./docs/Cloud-Coding-CLI.md) for the complet
 You do not need to learn a new UI or reorganize your repositories to start using Agent Harbor. Keep running the exact third-party agent commands and native flags you already use in your terminal — simply prepend `ah`:
 
 ```bash
-# Start an interactive session or pass a prompt directly
-ah claude "Fix the race condition in the payment webhook"
-
-# Resume your most recent conversation or pick a session to resume
-ah claude --continue
 ah claude --resume
-
-# Pass native model, approval, or directory flags to the underlying CLI
 ah codex --model o3 --full-auto "Add property-based tests for the parser"
-ah gemini -m gemini-2.5-pro --include-directories ../shared "Explain the migration plan"
-ah claude --dangerously-skip-permissions "Run the full integration suite"
+ah agy "Explain the migration plan"
+ah grok "Refactor the retry middleware"
 ```
 
 Prepending `ah` has minimal impact on how you work while upgrading the agent under the hood:

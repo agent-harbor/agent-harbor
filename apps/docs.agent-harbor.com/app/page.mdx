@@ -74,17 +74,10 @@ See the [Quickstart](/getting-started/quickstart) and [Multi-Host Fleet & Cloud 
 Keep your exact terminal workflow — including all native flags, session resumption, and model selection parameters of the third-party CLI — by prepending `ah`:
 
 ```bash
-# Start a session or pass a prompt
-ah claude "Refactor the session router"
-
-# Resume a previous session using the agent's native flags
-ah claude --continue
 ah claude --resume
-
-# Pass native model, approval, or workspace flags directly
 ah codex --model o3 --full-auto "Fix the failing unit test in auth.rs"
-ah gemini -m gemini-2.5-pro --include-directories ../shared "Audit the API schema"
-ah claude --dangerously-skip-permissions "Run the integration test suite"
+ah agy "Audit the API schema"
+ah grok "Optimize the query planner"
 ```
 
 When you invoke `ah <agent>`, Agent Harbor runs in **minimal-impact mode** and configures six behaviors automatically:
@@ -117,7 +110,7 @@ See [Multi-Host Fleet, Cloud Executors & Self-Hosting](/features/fleet-and-cloud
 | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | [Quickstart](/getting-started/quickstart)                               | Complete the three onboarding paths in under five minutes                                                  |
 | [Installation](/getting-started/installation)                           | Install via `install.agent-harbor.com`, APT, DNF, Homebrew, Scoop, Nix, or build from source               |
-| [Direct Launchers & Minimal-Impact Mode](/features/minimal-impact-mode) | Use `ah claude`, `ah codex`, `ah gemini`, `ah grok`, GUI launchers, empty starts, and `--detach`           |
+| [Direct Launchers & Minimal-Impact Mode](/features/minimal-impact-mode) | Use `ah claude`, `ah codex`, `ah agy`, `ah grok`, GUI launchers, empty starts, and `--detach`              |
 | [Sandboxing, Egress & Sudo Brokers](/features/sandboxing)               | Configure `--sandbox-type`, `--allow-dynamic-domains`, and `--allowed-sudo-commands`                       |
 | [Outbound Secret Shielding](/features/secret-shielding)                 | Tokenize `.env` files, keys, and credentials before requests leave your machine                            |
 | [CoW Branches & Time Travel](/features/time-travel)                     | Create instant branches (`ah branch`), inspect snapshots, and fork session timelines (`ah session branch`) |

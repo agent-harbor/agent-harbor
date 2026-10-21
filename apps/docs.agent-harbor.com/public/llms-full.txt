@@ -89,7 +89,7 @@ ah claude
 # Prompted session
 ah claude "Fix the race condition in the payment webhook"
 ah codex "Add property-based tests for the parser"
-ah gemini "Audit the API routes for missing rate limits"
+ah agy "Audit the API routes for missing rate limits"
 ```
 
 When you run `ah <agent>`, Agent Harbor starts in **Minimal-Impact Mode** with six automatic defaults:
@@ -210,7 +210,7 @@ ah claude \
 | :--- | :--- | :---: | :---: |
 | `ah claude [PROMPT]` | Anthropic Claude Code (`claude`) | Yes | No |
 | `ah codex [PROMPT]` | OpenAI Codex CLI (`codex`) | Yes | Yes (Cloud Codex) |
-| `ah gemini [PROMPT]` | Google Gemini CLI (`gemini`) | No | Yes (Google Jules) |
+| `ah agy [PROMPT]` | Google Gemini CLI (`gemini`) | No | Yes (Google Jules) |
 | `ah grok [PROMPT]` | xAI Grok Build (`grok`) | Yes | No |
 | `ah copilot [PROMPT]` | GitHub Copilot CLI (`copilot`) | No | Yes (Cloud Copilot) |
 | `ah amp [PROMPT]` | Sourcegraph Amp (`amp`) | No | No |
