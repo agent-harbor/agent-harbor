@@ -29,11 +29,17 @@ export interface GuiCredential {
 }
 
 /**
- * Path prefixes of the daemon's data endpoints, mirroring
- * `ah_rest_server::data_auth::data_endpoint_sources`. The token is attached to
+ * Path prefixes of the daemon routes that take the GUI token: its data
+ * endpoints, mirroring `ah_rest_server::data_auth::data_endpoint_sources`, and
+ * (SDS6) its human-UI-only step-up and audit routes, mirroring
+ * `ah_rest_server::data_auth::is_human_ui_route`. The token is attached to
  * these requests only.
  */
-export const DATA_ENDPOINT_PATH_PREFIXES = ['/api/v1/chat-history'];
+export const DATA_ENDPOINT_PATH_PREFIXES = [
+  '/api/v1/chat-history',
+  '/api/v1/auth/step-up',
+  '/api/v1/audit/data-sources',
+];
 
 /** The `Authorization` scheme of the GUI token. */
 export const UI_TOKEN_SCHEME = 'AhUiToken';

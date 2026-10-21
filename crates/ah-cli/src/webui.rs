@@ -69,105 +69,7 @@ impl WebuiArgs {
 
 /// Test-friendly entry that writes the URL to a caller-provided sink.
 pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<()> {
-    // SC2 (B): the default PID file is now `server.pid`; if a pre-SC2
-    // daemon left its `daemon.pid` behind we still want to discover it
-    // for the duration of the migration window.
-    let pid_file_path = resolve_active_pid_file_path();
-    let control_sock_path = resolve_control_socket_path(None);
-
-    let exe = std::env::current_exe().context("locating current executable")?;
-    let log_file = get_standard_log_path_for_component("daemon");
-    if let Some(parent) = log_file.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
-    // SC2 (B): the spawned process is now `ah server start --no-access-point-loop`
-    // (the unified server WITHOUT the access-point ACP loop, which is
-    // exactly what the legacy `ah daemon serve` payload covered).
-    // `ah daemon serve` itself is a deprecation alias for the same
-    // path — see Commit C — but we prefer the canonical name in the
-    // spawn argv so logs and process listings make it obvious which
-    // command is responsible.
-    let spawn_args: Vec<std::ffi::OsString> = vec![
-        exe.clone().into(),
-        "--log-file".into(),
-        log_file.into(),
-        "server".into(),
-        "start".into(),
-        "--no-access-point-loop".into(),
-    ];
-
-    let mut spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
-        std::env::vars_os().collect();
-    // `--host`/`--port` flow to the daemon via env so the existing argv
-    // does not need bespoke flag-pumping. The daemon honors both env
-    // vars; ServeArgs::run reads them after parsing clap.
-    spawn_env.push(("AH_REST_HOST".into(), args.host.to_string().into()));
-    if let Some(port) = args.port {
-        spawn_env.push(("AH_REST_PORT".into(), port.to_string().into()));
-    }
-    let payload_version = crate::daemon::payload_version_for_executable(&exe);
-    spawn_env.retain(|(key, _)| key != std::ffi::OsStr::new("AH_DAEMON_PAYLOAD_VERSION"));
-    spawn_env.push((
-        std::ffi::OsString::from("AH_DAEMON_PAYLOAD_VERSION"),
-        std::ffi::OsString::from(&payload_version),
-    ));
-
-    let opts = EnsureDaemonOptions {
-        pid_file_path: pid_file_path.clone(),
-        control_sock_path: control_sock_path.clone(),
-        spawn_args,
-        spawn_env,
-        expected_version: Some(payload_version),
-        version_match: ah_server::client::PayloadVersionMatch::AllowAny,
-        // Generous: a cold daemon start under load runs migrations + binds its
-        // sockets and can take tens of seconds while still making progress;
-        // giving up early would fail to reach a healthy daemon in the field.
-        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
-    };
-
-    let mut stream = ah_server::ensure_daemon_running(opts)
-        .await
-        .context("ensuring unified daemon is running")?;
-
-    // Re-resolve after `ensure_daemon_running` returns, since the
-    // spawned `ah server start` writes to `server.pid` first; the
-    // legacy `daemon.pid` shim is written immediately after, but our
-    // initial `resolve_active_pid_file_path` may have picked the
-    // legacy path if a stale `daemon.pid` was on disk at startup.
-    let pid_file_path = resolve_active_pid_file_path();
-
-    let pid = read_pid_file(&pid_file_path)
-        .with_context(|| format!("reading PID file {}", pid_file_path.display()))?;
-
-    let rest = pid.rest.ok_or_else(|| {
-        anyhow::anyhow!(
-            "daemon at {} did not advertise a REST endpoint; \
-             ensure the daemon was started without --no-rest",
-            pid_file_path.display()
-        )
-    })?;
-
-    if let Some(requested) = args.port {
-        if requested != rest.port {
-            bail!(
-                "daemon already running on port {} but --port {} was requested; \
-                 stop the existing daemon to change the bound port",
-                rest.port,
-                requested
-            );
-        }
-    }
-    if args.host.to_string() != rest.host {
-        warn!(
-            requested = %args.host,
-            actual = %rest.host,
-            "daemon REST is bound to a different host than --host requested"
-        );
-    }
-
-    let url = crate::daemon::local_rest_base_url_from_pid_endpoint(&pid_file_path, &rest)?;
-    let url = format!("{url}/");
+    let (mut stream, url) = ensure_daemon_url(args.host, args.port).await?;
     info!("Agent Harbor WebUI: {}", url);
 
     // SDS5: data endpoints accept only a signed-in UI. The credentials are
@@ -219,6 +121,127 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
     }
 
     Ok(())
+}
+
+/// A UI credential of `kind` for a command-line client (SDS6:
+/// `ah audit data-sources`, `ah chat-history passphrase`), minted over the
+/// control socket of the daemon this starts or finds, and the daemon's base URL
+/// (ending with `/`). The secret must never be logged.
+pub(crate) async fn cli_ui_credential(kind: u8) -> Result<(String, String)> {
+    let (mut stream, url) = ensure_daemon_url(IpAddr::from([127, 0, 0, 1]), None).await?;
+    let secret = request_ui_credential(&mut stream, kind)
+        .await
+        .context("obtaining a UI credential from the daemon")?;
+    Ok((url, secret))
+}
+
+/// Ensure the daemon runs (spawning it when it does not), and return its
+/// control-socket stream and its REST base URL, ending with `/`. `host` and
+/// `port` are what a spawned daemon binds; a running daemon on another port is
+/// an error when `port` is given.
+async fn ensure_daemon_url(
+    host: IpAddr,
+    port: Option<u16>,
+) -> Result<(ah_ipc::BoxedIpcStream, String)> {
+    // SC2 (B): the default PID file is now `server.pid`; if a pre-SC2
+    // daemon left its `daemon.pid` behind we still want to discover it
+    // for the duration of the migration window.
+    let pid_file_path = resolve_active_pid_file_path();
+    let control_sock_path = resolve_control_socket_path(None);
+
+    let exe = std::env::current_exe().context("locating current executable")?;
+    let log_file = get_standard_log_path_for_component("daemon");
+    if let Some(parent) = log_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    // SC2 (B): the spawned process is now `ah server start --no-access-point-loop`
+    // (the unified server WITHOUT the access-point ACP loop, which is
+    // exactly what the legacy `ah daemon serve` payload covered).
+    // `ah daemon serve` itself is a deprecation alias for the same
+    // path — see Commit C — but we prefer the canonical name in the
+    // spawn argv so logs and process listings make it obvious which
+    // command is responsible.
+    let spawn_args: Vec<std::ffi::OsString> = vec![
+        exe.clone().into(),
+        "--log-file".into(),
+        log_file.into(),
+        "server".into(),
+        "start".into(),
+        "--no-access-point-loop".into(),
+    ];
+
+    let mut spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+        std::env::vars_os().collect();
+    // `--host`/`--port` flow to the daemon via env so the existing argv
+    // does not need bespoke flag-pumping. The daemon honors both env
+    // vars; ServeArgs::run reads them after parsing clap.
+    spawn_env.push(("AH_REST_HOST".into(), host.to_string().into()));
+    if let Some(port) = port {
+        spawn_env.push(("AH_REST_PORT".into(), port.to_string().into()));
+    }
+    let payload_version = crate::daemon::payload_version_for_executable(&exe);
+    spawn_env.retain(|(key, _)| key != std::ffi::OsStr::new("AH_DAEMON_PAYLOAD_VERSION"));
+    spawn_env.push((
+        std::ffi::OsString::from("AH_DAEMON_PAYLOAD_VERSION"),
+        std::ffi::OsString::from(&payload_version),
+    ));
+
+    let opts = EnsureDaemonOptions {
+        pid_file_path: pid_file_path.clone(),
+        control_sock_path: control_sock_path.clone(),
+        spawn_args,
+        spawn_env,
+        expected_version: Some(payload_version),
+        version_match: ah_server::client::PayloadVersionMatch::AllowAny,
+        // Generous: a cold daemon start under load runs migrations + binds its
+        // sockets and can take tens of seconds while still making progress;
+        // giving up early would fail to reach a healthy daemon in the field.
+        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+    };
+
+    let stream = ah_server::ensure_daemon_running(opts)
+        .await
+        .context("ensuring unified daemon is running")?;
+
+    // Re-resolve after `ensure_daemon_running` returns, since the
+    // spawned `ah server start` writes to `server.pid` first; the
+    // legacy `daemon.pid` shim is written immediately after, but our
+    // initial `resolve_active_pid_file_path` may have picked the
+    // legacy path if a stale `daemon.pid` was on disk at startup.
+    let pid_file_path = resolve_active_pid_file_path();
+
+    let pid = read_pid_file(&pid_file_path)
+        .with_context(|| format!("reading PID file {}", pid_file_path.display()))?;
+
+    let rest = pid.rest.ok_or_else(|| {
+        anyhow::anyhow!(
+            "daemon at {} did not advertise a REST endpoint; \
+             ensure the daemon was started without --no-rest",
+            pid_file_path.display()
+        )
+    })?;
+
+    if let Some(requested) = port {
+        if requested != rest.port {
+            bail!(
+                "daemon already running on port {} but --port {} was requested; \
+                 stop the existing daemon to change the bound port",
+                rest.port,
+                requested
+            );
+        }
+    }
+    if host.to_string() != rest.host {
+        warn!(
+            requested = %host,
+            actual = %rest.host,
+            "daemon REST is bound to a different host than --host requested"
+        );
+    }
+
+    let url = crate::daemon::local_rest_base_url_from_pid_endpoint(&pid_file_path, &rest)?;
+    Ok((stream, format!("{url}/")))
 }
 
 /// The one-time login URL for `base_url` (which ends with `/`).

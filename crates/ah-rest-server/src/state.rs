@@ -2415,6 +2415,10 @@ pub struct AppState {
     /// by `crate::data_auth` on data endpoints (SDS5).
     pub ui_auth: Arc<crate::data_auth::UiAuth>,
 
+    /// Step-up grants, read budgets, masking and audit of data-endpoint reads
+    /// (`crate::data_access`, SDS6).
+    pub data_access: Arc<crate::data_access::DataAccess>,
+
     /// Tenant-scoped in-memory editor window focus broker.
     pub editor_windows: Arc<EditorWindowRegistry>,
 

@@ -925,6 +925,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 warn!(?parent, ?err, "failed to ensure daemon DB parent directory");
             }
         }
+        // SDS6: the enrolled step-up factors live beside the daemon database,
+        // in the set every sandbox hides
+        // (`ah_domain_types::agent_harbor_state`).
+        let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
         let database_path = daemon_db_path.to_string_lossy().into_owned();
         // M2: keep a copy for the cloud VM lease-store launcher install
         // below — `database_path` itself is moved into the ServerConfig.
@@ -1029,6 +1033,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             named_api_keys: env_named_api_keys.clone(),
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
+            data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
+            step_up_factors_path: Some(step_up_factors_path),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())

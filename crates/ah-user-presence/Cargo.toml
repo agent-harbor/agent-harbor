@@ -1,0 +1,33 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-user-presence"
+description = "OS user-presence confirmation (LocalAuthentication, Windows Hello) for step-up grants"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# LAContext through the Objective-C runtime; the reply block reports the
+# user's answer (specs/Sensitive-Data-Sources.md § "Step-up").
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+# Windows.Security.Credentials.UI.UserConsentVerifier (Windows Hello).
+windows = { version = "0.52", features = [
+  "Foundation",
+  "Security_Credentials_UI",
+] }

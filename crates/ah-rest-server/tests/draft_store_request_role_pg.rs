@@ -1080,6 +1080,7 @@ fn decision_for(org_id: &str, actor: &str, allow: bool, decided_at: i64) -> Poli
         access_epoch: 3,
         trace_id: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string(),
         decided_at,
+        detail: None,
     }
 }
 

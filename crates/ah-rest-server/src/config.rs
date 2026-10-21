@@ -495,6 +495,17 @@ pub struct ServerConfig {
     /// production dependencies build the history key source from it.
     pub chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage,
 
+    /// SDS6: the human data-access policy: `[data-sources.<kind>]`
+    /// `human-access`, `masking`, `read-budget`, and `[step-up]`, resolved by
+    /// the embedding daemon with untrusted layers only narrowing
+    /// (`ah_config_types::data_sources::DataAccessPolicy::from_layers`).
+    pub data_access_policy: ah_config_types::data_sources::DataAccessPolicy,
+
+    /// SDS6: the owner-only file that keeps the enrolled step-up factors (the
+    /// history passphrase verifier, step-up passkeys); `None` keeps them in
+    /// memory only (`crate::data_access::step_up::StepUpFactorStore`).
+    pub step_up_factors_path: Option<PathBuf>,
+
     /// Event storage policy controlling how session events are persisted.
     ///
     /// - `AhrOnly`: Events in AHR files only (minimal storage)
@@ -1087,6 +1098,8 @@ impl Default for ServerConfig {
             platform: PlatformConfig::default(),
             sharing: SharingConfig::default(),
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
+            data_access_policy: Default::default(),
+            step_up_factors_path: None,
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
             rendezvous_url: None,

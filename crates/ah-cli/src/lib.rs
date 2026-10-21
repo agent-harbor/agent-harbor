@@ -41,6 +41,7 @@ pub mod config;
 pub mod config_commands;
 pub mod credentials;
 pub mod daemon;
+pub mod data_access_cmd;
 pub mod design_cmd;
 pub mod detach;
 pub(crate) mod display_session;
@@ -400,6 +401,8 @@ pub enum Commands {
     Daemon(daemon::DaemonArgs),
     /// Start the Agent Harbor WebUI server
     Webui(webui::WebuiArgs),
+    /// Inspect the daemon's audit logs (`ah audit data-sources`)
+    Audit(data_access_cmd::AuditArgs),
     /// Install or print shell completions for the ah CLI
     #[command(name = "shell-completion")]
     ShellCompletion(completions::ShellCompletionArgs),
@@ -860,6 +863,7 @@ impl Cli {
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}
             Some(Commands::Webui(_)) => {}
+            Some(Commands::Audit(_)) => {}
             Some(Commands::ShellCompletion(_)) => {}
             Some(Commands::Autocomplete(_)) => {}
             Some(Commands::Repo(_)) => {}

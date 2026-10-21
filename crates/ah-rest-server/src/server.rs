@@ -2512,6 +2512,32 @@ impl Server {
                 // code minted over the control socket (`ah webui --open`);
                 // nothing on HTTP mints one.
                 .route("/auth/ui-login", get(crate::data_auth::ui_login))
+                // SDS6: step-up and the data-source audit view. Human-UI-only
+                // (`crate::data_auth::is_human_ui_route`): the data-auth layer
+                // admits a GUI token or the WebUI cookie and nothing else.
+                .route(
+                    "/auth/step-up",
+                    get(crate::data_access::handlers::step_up_status)
+                        .post(crate::data_access::handlers::step_up)
+                        .delete(crate::data_access::handlers::end_step_up),
+                )
+                .route(
+                    "/auth/step-up/passphrase",
+                    put(crate::data_access::handlers::set_passphrase)
+                        .delete(crate::data_access::handlers::clear_passphrase),
+                )
+                .route(
+                    "/auth/step-up/passkey/challenge",
+                    post(crate::data_access::handlers::passkey_challenge),
+                )
+                .route(
+                    "/auth/step-up/passkey",
+                    post(crate::data_access::handlers::register_passkey),
+                )
+                .route(
+                    "/audit/data-sources",
+                    get(crate::data_access::handlers::list_audit),
+                )
         } else {
             api_routes
         };
