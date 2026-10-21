@@ -31,6 +31,7 @@ Agent Harbor supports **three ways to get started**:
 - [Quickstart (3 Ways to Start)](https://docs.agent-harbor.com/docs/getting-started/quickstart): Install `ah`, prepend `ah` to existing agent commands, launch across your fleet, or self-host via cloud images.
 - [Installation & Platforms](https://docs.agent-harbor.com/docs/getting-started/installation): Install scripts for macOS, Linux, Windows, Nix, and prepared cloud images.
 - [Core Architecture (Hub, Executors, Control Surfaces)](https://docs.agent-harbor.com/docs/concepts/architecture): How the Central Hub (`agent-harbor.com` or self-hosted), mTLS QUIC Executors, and personal Control Surfaces fit together.
+- **Organizational Philosophy**: One human owns entire departments (Engineering, Marketing, Finance, Legal) to eliminate human coordination overhead and execute at maximum agent speed. Collaboration across humans is asynchronous and text-driven: all work is captured in textual artifacts (`specs/*.md`, `milestones/*.org`, `issues/*.md`, `.ahr` transcripts) that `@coordinator`, `@spec-index`, and the Manager Agent summarize for other humans without verbal meetings. Workspace Templates (`ah workspace init --template <name>`) support both Department-Owner and Zero-Human autonomous workflows.
 - [The C-Suite Operating Model](https://docs.agent-harbor.com/docs/concepts/c-suite-model): Managing hundreds of concurrent agents across development, marketing, finance, and legal through the Manager Agent and executive roles.
 
 ## Direct Launchers, Branches & Sandboxing

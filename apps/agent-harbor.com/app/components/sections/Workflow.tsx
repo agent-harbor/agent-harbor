@@ -185,6 +185,23 @@ export default function Workflow() {
               </p>
             </div>
           </div>
+
+          <div className="flex items-start gap-6 group" data-no-matrix-hover>
+            <div className="w-12 h-12 shrink-0 rounded-xl bg-surface-container-high flex items-center justify-center border border-outline-variant/10 group-hover:border-primary/50 transition-colors">
+              <Icon name="description" className="w-6 h-6 text-primary" />
+            </div>
+            <div>
+              <h4 className="font-headline text-2xl font-bold mb-2">
+                One Human Per Department · Async Textual Artifacts
+              </h4>
+              <p className="text-on-surface-variant leading-relaxed">
+                Eliminate human coordination overhead so one person can own an entire department at
+                maximum agent speed. Every action is captured in textual artifacts (specs,
+                milestones, transcripts) that persistent oracle agents summarize across your team
+                without meetings — or use Workspace Templates for zero-human operation.
+              </p>
+            </div>
+          </div>
         </div>
       </div>
     </section>

@@ -87,6 +87,14 @@ Interacting with Agent Harbor's **Manager Agent** operates like briefing a C-sui
 
 Explore [C-Suite Manager Agent, Roles & Extensions](/features/manager-agent) to configure roles (`--role`), extensions (`--with`), and inbound communication channels (`ah manager join`).
 
+### One Human Owns Entire Departments & Async Artifact Collaboration
+
+Agent Harbor is designed so that **one human can own what previously required an entire department**, eliminating human-to-human coordination overhead and letting your organization execute near the maximum speed your agents can sustain:
+
+- **Async & Text-Driven by Default**: Everything every person and agent in the company does is captured in durable textual artifacts (`specs/*.md`, `milestones/*.org`, `issues/*.md`, commit history, and `.ahr` transcripts).
+- **Agents Summarize Across Humans**: Instead of verbal status meetings, persistent oracle agents (`@coordinator`, `@spec-index`) and the Manager Agent continuously read those textual artifacts and report concise briefings to other humans on demand (`ah session prompt @coordinator`, `ah spec ask`).
+- **Workspace Templates (1-Human Department & Zero-Human Modes)**: Apply built-in workspace templates (`ah workspace init --template solo-full-company` or `zero-human-company`) to pre-configure practices, persistent oracles, schedules, and governance gates.
+
 ---
 
 ## Three-Tier Architecture at a Glance
