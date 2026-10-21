@@ -71,7 +71,7 @@
   Store each limit window as its own record, keyed by provider, account,
   window kind and scope (model or feature), so that selection and the
   wait-out each read the window they need. specs/Account-Limits-Dashboard.md
-  § "Data model" specifies this, and milestones AL1 and AL3 of
+  § "Data model" specifies this, and milestones AL1 and AL9 of
   milestones/2026-10-21-Account-Limits-Dashboard.milestones.org implement it.
   The Claude DOM selectors (=data-messages-used=, =data-window-seconds=) were
   written against a fixture and have not been verified on the real page
