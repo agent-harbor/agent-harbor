@@ -4509,6 +4509,18 @@ test-agents-branch-ci-contract:
 test-large-file-hook:
     @python3 "{{root-dir}}/tests/large_file_hook_tests.py"
 
+# The public connector-host registration rule, against the platform constants
+# that the refusal message interpolates (TPWI M28, M15 residual 3).
+#
+# A **job rather than a test** for the reason
+# `check-cross-tree-generated-artifacts` is: the rule's text is a constant in the
+# platform crate and the public guide is a file here, so the comparison needs
+# both trees. A Rust test in `platform` reading this repository breaks a
+# standalone `platform` checkout, and a check that skips when `platform/` is
+# absent is a false green — so this errors instead.
+check-connector-host-doc:
+    @python3 "{{root-dir}}/tests/connector_host_doc_contract.py"
+
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,
 # and drive it with Chromium using a real DB-backed cookie session.
