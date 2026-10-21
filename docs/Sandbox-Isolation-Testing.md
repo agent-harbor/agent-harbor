@@ -39,8 +39,11 @@ Specs: [Local-Sandboxing-on-Linux.md](../specs/Sandboxing/Local-Sandboxing-on-Li
 ## Linux (blocking)
 
 `just test-sandbox-isolation` runs, and the `Sandbox isolation | x86_64-linux`
-job in `.github/workflows/ci.yml` runs on every PR, on every push to `agents`
-and in the merge queue as part of the required `Rust tests` gate:
+job in `.github/workflows/ci.yml` runs on every PR into `dev` (including the
+`agents-to-dev-<date>` promotion PR) and in the merge queue as part of the
+required `Rust tests` gate. No CI runs on `agents` itself (operator policy
+2026-09-29; `tests/agents_branch_ci_contract.py`), so on `agents` these suites
+run locally or by a hand-dispatched CI run:
 
 | Suite                                                         | Drives                                                        | Covers                                                                                 |
 | ------------------------------------------------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
