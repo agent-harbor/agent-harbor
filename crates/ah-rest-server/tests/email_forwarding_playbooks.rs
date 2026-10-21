@@ -691,10 +691,22 @@ async fn test_agent_interactive_email_forwarding_drives_unknown_webmail_and_veri
     // the model; the approvals and the report name them only as placeholders.
     let local = address.split('@').next().unwrap().to_string();
     let seen = observed(&run.policy);
-    for secret in [address.as_str(), local.as_str()] {
+    for secret in [
+        address.as_str(),
+        local.as_str(),
+        // Nor the address cut short by a backend's cap (part T2B).
+        address_token_prefix(&address).as_str(),
+    ] {
         assert!(
             !seen.to_lowercase().contains(secret),
             "an observation leaked {secret}"
+        );
+    }
+    // Nor any eight-character piece of its token (review of part T2B).
+    for piece in address_token_pieces(&address) {
+        assert!(
+            !seen.to_lowercase().contains(&piece),
+            "an observation leaked a piece of the token"
         );
     }
     assert!(

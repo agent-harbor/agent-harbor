@@ -43,22 +43,22 @@ alternative** and its **automated multi-provider setup**:
 
 ## Implementation Status
 
-| Component                                                                                                                         | Status | Notes                                                                                                                                                                                                                                                                                                                                    |
-| --------------------------------------------------------------------------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `InboundAddress` minting/rotation, `PendingLinkStore` nonce correlation, single-use guard                                         | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                                                                                                                                                  |
-| `EmailLinkAuthenticator` + `PlusEmail` autonomy gating + secret-free audit events                                                 | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                                                                                                                                                  |
-| IMAP catch-all source (provider-neutral half: recipient header, parsing; server polling in `ah_rest_server::inbound_email::imap`) | ✓      | [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs)                                                                                                                                                                                                                                    |
-| Inbound bridge: inbound message API, DKIM/DMARC verification, purpose dispatch to `email_link`                                    | ✓      | [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs), [`crates/ah-rest-server/src/inbound_email/`](../crates/ah-rest-server/src/inbound_email/) (M23 / CM4)                                                                                                                                 |
-| Hosted adapter: Amazon SES receipt rule + Lambda adapter on `mail.agent-harbor.com`                                               | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                                                                                                                                                           |
-| Login addresses registered and pending logins opened by the running credential broker                                             | ✓      | The owner-scoped `/api/v1/login-mailboxes` routes, `ah credentials email-forwarding` and the `LoginMailChannel` driver seam ([§ Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point); Inbound Email M3B, M23 / CM5 broker wiring)                                                                                |
-| Login registry and pending logins shared by every server replica                                                                  | ✓      | In the server database, held mail encrypted: [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs) (Inbound Email M3, gap (b))                                                                                                                                                     |
-| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails                                          | ✓      | [`crates/ah-credentials/src/forwarding_setup/session.rs`](../crates/ah-credentials/src/forwarding_setup/session.rs) (M23 / CM5 part A; the Gmail confirmation profile)                                                                                                                                                                   |
-| Tier-1 playbook framework: step model, step-up pause and resume, visible-window enforcement, scope gate                           | ✓      | [`crates/ah-credentials/src/forwarding_setup/`](../crates/ah-credentials/src/forwarding_setup/) ([§ 4](#4-tier-1-playbook-contract-cm5); M23 / CM5 part A)                                                                                                                                                                               |
-| Tier-1 playbooks: Consumer Gmail, Google Workspace                                                                                | ◐      | UI (visible-window browser backend) and API paths implemented and tested against hermetic mocks; not yet run against a real account (M23 / CM5)                                                                                                                                                                                          |
-| Tier-1 playbooks: Outlook/M365, Yahoo Mail                                                                                        | ◐      | Outlook (Outlook on the web and Microsoft Graph) and Yahoo Mail (mostly the refusal with the fallbacks) implemented and tested against hermetic mocks, with the visible-window hardening; not yet run against a real account (M23 / CM5 part B)                                                                                          |
-| Tier-1 playbooks: Fastmail, Proton Mail                                                                                           | ◐      | Fastmail (a "Send a copy to" rule per sender domain, Settings → Filters & Rules) and Proton Mail (a forwarding rule with sender conditions, accepted through the login mailbox) implemented and tested against hermetic mocks, browser only; not yet run against a real account (M23 / CM5 part C)                                       |
-| Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                                                    | ◐      | Part T2A implemented and tested against a hermetic custom web-mail (harness, tools, gate, arrival record, activation, scripted policy; also in a headed real Chromium); the production path refuses `no-llm-endpoint` until the LLM policy of part T2B. Web-mail only ([§ 5](#5-tier-2-interactive-setup-agent-contract-cm5); M23 / CM5) |
-| Fallbacks: manual forwarding with per-provider filter text and `verify`; opt-in IMAP read                                         | ☐      | Specified, not implemented ([§ 6](#6-fallbacks-cm5); M23 / CM5 part T2C)                                                                                                                                                                                                                                                                 |
+| Component                                                                                                                         | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                    |
+| --------------------------------------------------------------------------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InboundAddress` minting/rotation, `PendingLinkStore` nonce correlation, single-use guard                                         | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                                                                                                                                                                                                  |
+| `EmailLinkAuthenticator` + `PlusEmail` autonomy gating + secret-free audit events                                                 | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                                                                                                                                                                                                  |
+| IMAP catch-all source (provider-neutral half: recipient header, parsing; server polling in `ah_rest_server::inbound_email::imap`) | ✓      | [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs)                                                                                                                                                                                                                                                                                    |
+| Inbound bridge: inbound message API, DKIM/DMARC verification, purpose dispatch to `email_link`                                    | ✓      | [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs), [`crates/ah-rest-server/src/inbound_email/`](../crates/ah-rest-server/src/inbound_email/) (M23 / CM4)                                                                                                                                                                                 |
+| Hosted adapter: Amazon SES receipt rule + Lambda adapter on `mail.agent-harbor.com`                                               | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                                                                                                                                                                                                           |
+| Login addresses registered and pending logins opened by the running credential broker                                             | ✓      | The owner-scoped `/api/v1/login-mailboxes` routes, `ah credentials email-forwarding` and the `LoginMailChannel` driver seam ([§ Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point); Inbound Email M3B, M23 / CM5 broker wiring)                                                                                                                                |
+| Login registry and pending logins shared by every server replica                                                                  | ✓      | In the server database, held mail encrypted: [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs) (Inbound Email M3, gap (b))                                                                                                                                                                                                     |
+| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails                                          | ✓      | [`crates/ah-credentials/src/forwarding_setup/session.rs`](../crates/ah-credentials/src/forwarding_setup/session.rs) (M23 / CM5 part A; the Gmail confirmation profile)                                                                                                                                                                                                                   |
+| Tier-1 playbook framework: step model, step-up pause and resume, visible-window enforcement, scope gate                           | ✓      | [`crates/ah-credentials/src/forwarding_setup/`](../crates/ah-credentials/src/forwarding_setup/) ([§ 4](#4-tier-1-playbook-contract-cm5); M23 / CM5 part A)                                                                                                                                                                                                                               |
+| Tier-1 playbooks: Consumer Gmail, Google Workspace                                                                                | ◐      | UI (visible-window browser backend) and API paths implemented and tested against hermetic mocks; not yet run against a real account (M23 / CM5)                                                                                                                                                                                                                                          |
+| Tier-1 playbooks: Outlook/M365, Yahoo Mail                                                                                        | ◐      | Outlook (Outlook on the web and Microsoft Graph) and Yahoo Mail (mostly the refusal with the fallbacks) implemented and tested against hermetic mocks, with the visible-window hardening; not yet run against a real account (M23 / CM5 part B)                                                                                                                                          |
+| Tier-1 playbooks: Fastmail, Proton Mail                                                                                           | ◐      | Fastmail (a "Send a copy to" rule per sender domain, Settings → Filters & Rules) and Proton Mail (a forwarding rule with sender conditions, accepted through the login mailbox) implemented and tested against hermetic mocks, browser only; not yet run against a real account (M23 / CM5 part C)                                                                                       |
+| Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                                                    | ◐      | Parts T2A and T2B implemented and tested against a hermetic custom web-mail (harness, tools, gate, arrival record, activation, scripted policy, and the LLM policy through the LLM API proxy; also in a headed real Chromium); the live-model evaluation and a run against a real web-mail are pending. Web-mail only ([§ 5](#5-tier-2-interactive-setup-agent-contract-cm5); M23 / CM5) |
+| Fallbacks: manual forwarding with per-provider filter text and `verify`; opt-in IMAP read                                         | ☐      | Specified, not implemented ([§ 6](#6-fallbacks-cm5); M23 / CM5 part T2C)                                                                                                                                                                                                                                                                                                                 |
 
 ## Runtime Login-Link Flow
 
@@ -1567,11 +1567,15 @@ the inbound bridge accepting unsigned mail.
 
 > **Status:** ◐ Part T2A implemented (Credential-Automation M23, 2026-10-21): the harness, the tools,
 > the gate, the arrival record and activation, the custom web-mail mock and the CLI surface, tested
-> with a scripted policy (hermetically, and in a headed real Chromium). Part T2B (the LLM policy) is
-> pending, so a production `--mode agent-interactive` run stops with `no-llm-endpoint` before
-> anything is created. Part T2C (fallbacks, § 6) is pending. The operator decisions are at the end
-> of this section; where the implementation settles details, see
-> [Part T2A implementation notes](#part-t2a-implementation-notes).
+> with a scripted policy (hermetically, and in a headed real Chromium). Part T2B implemented
+> (2026-10-21): `LlmSetupPolicy` on the deployment's LLM API proxy, tested against a recorded
+> chat-completions transcript and, in a headed real Chromium, against the proxy's scenario
+> playback; without a configured proxy a run stops with `no-llm-endpoint` before anything is
+> created. The operator-run live-model evaluation (part T2B step 4) and a run against a real
+> web-mail are pending. Part T2C (fallbacks, § 6) is pending. The operator decisions are at the
+> end of this section; where the implementation settles details, see
+> [Part T2A implementation notes](#part-t2a-implementation-notes) and
+> [Part T2B implementation notes](#part-t2b-implementation-notes).
 
 Serves: CRED-AREQ4, CRED-AREQ8, CRED-AREQ9.
 
@@ -1888,9 +1892,13 @@ driver` until the live login driver exists, and there is no `--enable-email-auto
   banner; an editor whose only forward option is "all incoming mail"). The policy is
   `ScriptedSetupPolicy`. The probes run through an in-process `ah-rest-server` (SQLite): the mock
   sends the signed probe mails when the scripted operator "requests" them.
-- **Part T2B (wiring).** `LlmSetupPolicy` against a recorded model: the LLM API proxy's scenario
-  playback (`llmResponse` with tool calls, [Scenario-Format.md](Scenario-Format.md)) or a recorded
-  chat-completions transcript served on loopback.
+- **Part T2B (wiring).** `LlmSetupPolicy` against a recorded model: a recorded chat-completions
+  transcript served on loopback, driving the harness in the hermetic `FormBrowser`
+  (`test_llm_setup_policy_wiring_against_recorded_model`), and the LLM API proxy's scenario
+  playback (`llmResponse` and `agentToolUse` with tool calls, [Scenario-Format.md](Scenario-Format.md);
+  `tests/scenarios/credentials/setup_agent_custom_webmail.yaml`) driving the real
+  `ElectronSetupBrowser` in a headed Chromium
+  (`test_agent_interactive_through_llm_proxy_scenario_end_to_end`).
 - **Why the model is mocked in tests.** A live model is non-deterministic, costs money, needs a
   provider credential in CI, and would send mock page content to a third party on every run. The
   tests check what the harness guarantees whatever the model does: the tool schema, redaction of
@@ -1995,6 +2003,72 @@ verification-incomplete`, `409 verification-failed`, `409 login-mailbox-active`,
   which the operator confirms with the origins.
 - **Rotation** of a Tier-2 mailbox keeps its channel state; the provider's rule then points at the
   old address until the operator updates it.
+
+#### Part T2B implementation notes
+
+Where the implementation of the LLM policy (2026-10-21,
+`crates/ah-cli/src/credentials/setup_agent_llm.rs`) settles details the contract above leaves
+open:
+
+- **Endpoint resolution.** The CLI resolves the endpoint as the daemon's `ah ask` fan-out does
+  (`CliAskService::endpoint_with_credential`): the proxy URL from `AH_DEFAULT_LLM_PROVIDER_URL`
+  (the environment form of `execution.default_llm_provider_url`, which the CLI's configuration
+  does not carry), the credential an `[[llm-provider]]` preset declares for that URL or else the
+  proxy's placeholder (the proxy holds the provider credential), and the model from
+  `--llm-model`, else `AH_DEFAULT_LLM_PROVIDER_MODEL` (`execution.default_model`). No URL is
+  `no-llm-endpoint`; a URL that is not `http(s)`, or no model at all, is `invalid-request`; both
+  before anything is created. The resolved model is the one the data-egress notice and the
+  consent question name.
+- **Request.** `POST {base}/chat/completions`, non-streaming, with `model`, `messages` and exactly
+  the Tier-2 tool schema in `tools`. The messages are the fixed system message, a fixed opening
+  user message, then the transcript: each call as an assistant message with one `tool_calls`
+  entry (under the model's own call id, which the proxy's scenario playback matches on), each
+  observation as a `tool` message (the harness already put page content under
+  `untrusted_page_content`), and a text-only or discarded turn as assistant text followed by the
+  harness's rejection as a user message (`{"harness": …}`). No `tool_choice` or
+  `parallel_tool_calls` is sent, for the widest backend support; a turn with more than one tool
+  call is answered as a turn without a single call, which the harness rejects and counts.
+- **Outbound scan.** `AgentTurn` carries the run's `Redactor`; the policy scans the serialized
+  request before sending it, and a hit is not sent and ends the run (`agent-policy-failed`,
+  "the outbound scan found …").
+- **Answers.** Arguments that do not decode as JSON reach the harness as the string the model
+  sent and are rejected as out of schema; empty arguments are none. Errors never quote the
+  response body: a provider error is "the model endpoint answered HTTP <status>", a timeout or
+  connection failure is named as such, and each ends the run with `agent-policy-failed` and the
+  committed actions listed.
+- **Through the proxy.** Subscription mode for Claude OAuth carries `tools` and renames each tool
+  (`transform_tool_name`: `read_text` → `ReadText_tool`) without renaming the model's calls back;
+  the policy maps such a name to its tool and replays calls under their own names, so the proxy's
+  renaming stays consistent. The browser-backed providers' prompt-engineered tool calls arrive in
+  the OpenAI `tool_calls` shape (`llm_api_proxy::tool_calling`, now public so `ah-cli` can test
+  this). A backend that cannot make tool calls is refused with `model-without-tool-calls`
+  (`SetupPolicyError::ToolCallsUnsupported`, ending the run as `agent-policy-failed`): one that
+  answers a request with `tools` with HTTP 400/404/422/501 naming tools, or that returns tool-call
+  markup (`<tool_call>`, `<function_call>`) as text instead of `tool_calls`. No backend in the
+  proxy was found to need refusing.
+- **Logging.** One debug line per request and answer: method, turn number, request and response
+  sizes, the HTTP status, the number of messages and tool calls. No message body, page content or
+  model text.
+- **Shared parsing.** `HttpManagerLlm`'s `extract_openai_message_text` moved to
+  `ah_manager_agent::openai_chat` (with `first_choice_message` and `message_text`), which both
+  clients use.
+- **The CLI's operator terminal** is an `OperatorTerminal` (stderr and stdin in production), so
+  the end-to-end test answers the same prompts through a scripted terminal; steps 2-4 of `setup`
+  are `run_agent_session`, and the `--json` document is written by `write_agent_result`.
+- **Redaction of a truncated address** (a defect of part T2A found here). The automation host caps
+  an outline name at 120 characters, so a rule row "… Send a copy to `<address>`" reached the
+  harness cut inside the address's token, which the whole-address pattern did not match, and the
+  start of the address went to the model. The redactor now applies three rules, in order: a
+  string's tail that is the start of the address or its local part (at least six characters), or
+  of a code or a sensitive value (at least four), is replaced, since every host cap (a name at 120
+  characters, a heading at 256, a text at 2 KiB) cuts at the end; then each whole secret anywhere;
+  then any run of eight or more characters of the address's `login-<token>` left anywhere (a page
+  that breaks the address over two lines or two cells, `innerText` turning a `<br>` into a space).
+  The outbound scan flags token pieces too. The part T2A and T2B tests assert that no observation
+  or request holds the address, its local part, or any eight-character piece of its token.
+- **Cookies.** The custom mock sets a session cookie readable by page script on every response;
+  the end-to-end test asserts that the real Chromium held it (it came back to the mock) and that
+  no request to the model carried its name or value. No tool reads cookies or storage.
 
 ### 6. Fallbacks (CM5)
 
@@ -2356,8 +2430,8 @@ ah credentials email-forwarding receive <ACCOUNT> --profile <NAME> [--timeout-se
   server later. It prints the address once, followed by the filter to create (`from:` the profile's
   sender domains); `--json` includes the address. `--mode playbook` (CM5) is specified in
   [§ 4 Tier-1 Playbook Contract](#4-tier-1-playbook-contract-cm5). `--mode agent-interactive`
-  (part T2A) validates its options and then stops with `no-llm-endpoint` before anything is
-  created, until the LLM policy of part T2B; its contract is
+  validates its options and resolves the setup agent's model (part T2B), stopping with
+  `no-llm-endpoint` before anything is created when no LLM API proxy is configured; its contract is
   [§ 5](#5-tier-2-interactive-setup-agent-contract-cm5). `--mode auto` exits non-zero with "not
   implemented yet (CM5)". The planned additions to `--mode manual`
   (`--provider`, `--copy`), the `verify` command and `--mode imap-read` are in
@@ -2536,7 +2610,12 @@ setup|status|rotate|revoke|receive`, the `LoginMailChannel` driver seam and revo
   `forwarding_setup::outline`, the arrival record and activation
   (`20261021000001_login_mailbox_channel_state`, the `arrivals` and `activate` routes), the
   `outline` / `readText` / `refAct` / `findText` actions of the automation host, the custom
-  web-mail mock, and `--mode agent-interactive`. Parts T2B and T2C are pending.
+  web-mail mock, and `--mode agent-interactive`. Part T2B is implemented (2026-10-21):
+  `crates/ah-cli/src/credentials/setup_agent_llm.rs` (`LlmSetupPolicy`), the shared
+  chat-completions reader `ah_manager_agent::openai_chat`, and its two tests
+  (`crates/ah-cli/tests/setup_agent_llm_m23.rs`, and the proxy scenario
+  `tests/scenarios/credentials/setup_agent_custom_webmail.yaml` in
+  `crates/ah-cli/tests/forwarding_setup_browser_m23.rs`). Part T2C is pending.
 
 ---
 

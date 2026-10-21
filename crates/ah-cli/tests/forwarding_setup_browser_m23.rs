@@ -67,6 +67,33 @@
 //!   receive them (the only way to produce mail from `mail.anthropic.com`
 //!   without the real provider). The shared fixtures are in
 //!   `tier2_agent_support`, whose header gives the same reasons.
+//! * **Tier 2 (part T2B)**: the model is the LLM API proxy's scenario
+//!   playback (`llm-api-proxy test-server` playing
+//!   `tests/scenarios/credentials/setup_agent_custom_webmail.yaml`, whose
+//!   `llmResponse` and `agentToolUse` events become chat-completions answers
+//!   with `tool_calls`), reached by the real `LlmSetupPolicy` over HTTP on
+//!   loopback. The setup agent's model is the only non-deterministic
+//!   component. These tests verify guarantees the harness enforces for any
+//!   model output: the tool schema and its rejection of other calls,
+//!   redaction of what leaves the machine, sensitive-field and
+//!   destructive-action refusals, operator approvals, budgets, and a gate
+//!   that reads the page and tests delivery itself. Because the guarantees
+//!   must hold whatever the model does, a scripted or recorded model,
+//!   including adversarial scripts, tests them completely, and
+//!   deterministically. A live model would make the tests non-deterministic
+//!   and costly, would need a provider credential in CI, and would send mock
+//!   page content to a third party on every run. How well a particular model
+//!   drives an unknown web-mail is measured by the operator-run evaluation
+//!   of part T2B step 4, not by these tests. **The operator** is a scripted
+//!   terminal behind the CLI's own `TerminalOperator`: it reads the prompts
+//!   `setup` prints and answers them, completing the security check in the
+//!   mock and having the mock receive the sign-in and check mails it is asked
+//!   to request (as `AgentOperator` does for part T2A). The test enters
+//!   `setup --mode agent-interactive` below its argument parsing
+//!   (`resolve_policy`, `run_agent_session`, `write_agent_result`), because
+//!   the command proper refuses a loopback web-mail and needs a real
+//!   terminal; the refusals of the command proper are covered by
+//!   `credentials_email_forwarding`.
 //!
 //! When the browser stack (the built Electron automation host or a
 //! Chromium-family browser) is missing, the test reports a skip through the
@@ -1561,6 +1588,12 @@ async fn test_agent_harness_drives_custom_webmail_in_real_browser() -> anyhow::R
     let seen = observed(&run.policy).to_lowercase();
     let local = addresses[0].email.split('@').next().unwrap().to_string();
     assert!(!seen.contains(&local), "an observation leaked the address");
+    // Nor its start: the host caps the rule row's name at 120 characters,
+    // which cut the address inside its token (regression, part T2B).
+    assert!(
+        !seen.contains(&address_token_prefix(&addresses[0].email)),
+        "an observation leaked the start of the address"
+    );
     for approval in &approvals {
         assert!(
             !approval.to_lowercase().contains(&local),
@@ -1571,6 +1604,349 @@ async fn test_agent_harness_drives_custom_webmail_in_real_browser() -> anyhow::R
         assert!(
             !seen.contains(code.as_str()),
             "an observation leaked the code"
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// CM5 Tier 2 (part T2B): the LLM policy through the proxy's scenario playback
+// ---------------------------------------------------------------------------
+
+/// `llm-api-proxy test-server` playing a scenario on a free loopback port
+/// (header: Fakes); killed on drop.
+struct ScenarioProxy {
+    child: std::process::Child,
+    base: String,
+    request_log: PathBuf,
+}
+
+impl ScenarioProxy {
+    fn start(scenario: &Path, dir: &Path) -> Self {
+        assert!(scenario.is_file(), "scenario {} exists", scenario.display());
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("pick a free port")
+            .port();
+        let request_log = dir.join("setup-agent-proxy-requests.json");
+        let child = std::process::Command::new(ah_agents::test_utils::llm_api_proxy_bin())
+            .args([
+                "test-server",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+            ])
+            .arg("--scenario-file")
+            .arg(scenario)
+            .args(["--agent-type", "codex", "--log-body", "--log-responses"])
+            .arg("--request-log")
+            .arg(&request_log)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start llm-api-proxy test-server");
+        let proxy = Self {
+            child,
+            base: format!("http://127.0.0.1:{port}"),
+            request_log,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while ureq::get(&format!("{}/health", proxy.base)).call().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the scenario proxy did not become healthy"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        proxy
+    }
+
+    fn requests(&self) -> String {
+        std::fs::read_to_string(&self.request_log).unwrap_or_default()
+    }
+}
+
+impl Drop for ScenarioProxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The operator's terminal, scripted (header: Fakes): every prompt is
+/// answered "y"; the step-up prompt is completed in the mock, and the
+/// delivery-check prompts have the mock receive the mail they ask for.
+struct ScriptedTerminal {
+    mock: Arc<ah_cred_test_server::webmail::custom::CustomWebmailHandle>,
+    questions: Mutex<Vec<String>>,
+    shown: Mutex<Vec<String>>,
+}
+
+impl ah_cli::credentials::email_forwarding_agent::OperatorTerminal for ScriptedTerminal {
+    fn interactive(&self) -> bool {
+        true
+    }
+
+    fn show(&self, line: &str) {
+        self.shown.lock().unwrap().push(line.to_string());
+        if line.starts_with("ACTION NEEDED") {
+            // The person completes the check (or signs in) in the window.
+            self.mock.complete_step_up();
+            self.mock.complete_sign_in();
+        }
+    }
+
+    fn ask(&self, question: &str, _yes_no: bool) -> Option<String> {
+        use login_mailboxes_support::{CHECK_SENDER, CLAUDE_SENDER, LOGIN_SUBJECT, fresh_link};
+        self.questions.lock().unwrap().push(question.to_string());
+        if question.starts_with("Delivery check:") {
+            self.mock.simulate_incoming(
+                &format!("no-reply@{CLAUDE_SENDER}"),
+                LOGIN_SUBJECT,
+                &format!("Click {} to sign in.", fresh_link()),
+            );
+        } else if question.starts_with("Negative check:") {
+            // The subject and body the prompt asks the operator to send.
+            let between = |after: &str, before: &str| -> String {
+                let start = question.find(after).expect("the prompt names it") + after.len();
+                let end = question[start..].find(before).expect("the prompt names it") + start;
+                question[start..end].to_string()
+            };
+            let subject = between("the subject\n  ", "\nand the body\n  ");
+            let body = between("\nand the body\n  ", "\nHave you sent it?");
+            self.mock.simulate_incoming(&format!("someone@{CHECK_SENDER}"), &subject, &body);
+        }
+        Some("y".to_string())
+    }
+}
+
+/// CM5 Tier 2 (T2B) verification in a headed real Chromium (Xvfb):
+/// `setup --mode agent-interactive` (below its argument parsing) with the
+/// real `ElectronSetupBrowser` against the custom web-mail, the model played
+/// by the LLM API proxy's scenario playback through the real
+/// `LlmSetupPolicy` (both justified in the header), the approvals and the
+/// probe steps answered by a scripted terminal: the run passes the gate and
+/// activates the mailbox, `--json` prints one document with `agent` and
+/// `gate`, and no request the proxy received carries the address or the
+/// code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_agent_interactive_through_llm_proxy_scenario_end_to_end() -> anyhow::Result<()> {
+    use ah_cli::credentials::email_forwarding_agent::{
+        TerminalOperator, resolve_policy, run_agent_session, write_agent_result,
+    };
+    use ah_cli::credentials::setup_agent_llm::{LLM_PROVIDER_MODEL_ENV, LLM_PROVIDER_URL_ENV};
+    use ah_cred_test_server::webmail::custom::{
+        CustomStepUp, CustomWebmailConfig, RuleCondition, serve_custom_webmail,
+    };
+    use tier2_agent_support::*;
+
+    if let Some(reason) = missing_browser_stack() {
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    let mut log = TestLog::new("forwarding-setup-agent-llm-proxy-m23");
+    let dir = tempfile::tempdir()?;
+    let scenario = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/scenarios/credentials/setup_agent_custom_webmail.yaml");
+    let proxy = ScenarioProxy::start(&scenario, dir.path());
+    log.record(format!(
+        "proxy: {} log {}",
+        proxy.base,
+        proxy.request_log.display()
+    ));
+
+    let shared = SharedDatabase::sqlite();
+    let server = Arc::new(
+        Box::pin(Replica::start(&ServerSetup::single_user(
+            &shared.database_path,
+            &[(KEY, "agent-llm-user")],
+        )))
+        .await,
+    );
+    let owner = server.api_key(KEY);
+    let account = "custom-through-the-proxy";
+    let mock = Arc::new(
+        serve_custom_webmail(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            CustomWebmailConfig {
+                account_email: ACCOUNT_EMAIL.to_string(),
+                ..CustomWebmailConfig::default()
+            },
+        )
+        .await?,
+    );
+    mock.set_step_up(CustomStepUp::OnSettingsArea);
+    let _relayed = custom_relay(&mock, Arc::clone(&server));
+    let client = LoginMailboxClient::new(&server.base, ServerAuth::ApiKey(KEY.to_string()))?;
+
+    // Step 1: the model is the deployment's proxy (here the scenario
+    // playback) and its default model.
+    let mut planned = agent_plan(&mock);
+    let proxy_v1 = format!("{}/v1", proxy.base);
+    let env = move |name: &str| match name {
+        LLM_PROVIDER_URL_ENV => Some(proxy_v1.clone()),
+        LLM_PROVIDER_MODEL_ENV => Some("scenario-model".to_string()),
+        _ => None,
+    };
+    let policy = resolve_policy(&mut planned, &env, &[]).expect("the proxy resolves");
+    assert_eq!(planned.llm_model.as_deref(), Some("scenario-model"));
+
+    let terminal = Arc::new(ScriptedTerminal {
+        mock: Arc::clone(&mock),
+        questions: Mutex::default(),
+        shown: Mutex::default(),
+    });
+    let operator = TerminalOperator::new(Arc::clone(&terminal) as _);
+    let options = ah_cli::credentials::setup_browser::AgentSetupBrowserOptions {
+        settings_origins: planned.validated.origins.clone(),
+        target: PlaybookTarget::hermetic(&mock.base).expect("loopback"),
+        start_url: planned.validated.start_url.clone(),
+        profile: SetupProfile::Throwaway,
+        display: SetupDisplay::Hermetic,
+    };
+    let open_window = async move {
+        let browser = ElectronSetupBrowser::open_for_origins(options).await?;
+        anyhow::ensure!(browser.evidence().is_visible(), "{:?}", browser.evidence());
+        Ok(browser)
+    };
+    let (outcome, browser) = run_agent_session(
+        &planned,
+        &policy,
+        &operator,
+        open_window,
+        &client,
+        account,
+        None,
+        PlaybookTarget::hermetic(&mock.base).expect("loopback"),
+    )
+    .await?;
+    let _ = browser.close().await;
+    let outcome = outcome?;
+    let requests = proxy.requests();
+    log.record(format!("outcome: {}", outcome.value));
+    log.record(format!("proxy requests: {} bytes", requests.len()));
+    if let Some(error) = &outcome.error {
+        panic!(
+            "the run failed: {error:#}\n{}\n(proxy log: {})",
+            outcome.value,
+            proxy.request_log.display()
+        );
+    }
+
+    // `--json`: exactly one document, with the agent and the gate.
+    let mut stdout = Vec::new();
+    write_agent_result(&mut stdout, &outcome, account, true)?;
+    let documents: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&stdout)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<_, _>>()?;
+    assert_eq!(documents.len(), 1, "one JSON document on stdout");
+    let document = &documents[0];
+    assert_eq!(document["action"], "agent-interactive");
+    assert!(document["agent"]["actions"].is_array());
+    assert_eq!(document["gate"]["channelState"], "active");
+    assert_eq!(document["gate"]["operatorConfirmed"], true);
+    assert_eq!(document["gate"]["positiveProbe"]["outcome"], "passed");
+    assert_eq!(document["gate"]["negativeProbe"]["outcome"], "passed");
+    assert_eq!(document["gate"]["globalForwardingChecked"], true);
+    assert_eq!(owner.get(account).await.body["channelState"], "active");
+    // The scripted model's fill into the security check was refused as a
+    // sensitive field and became a step-up the terminal completed; nothing
+    // else was a violation.
+    let violations = document["agent"]["policyViolations"].as_array().unwrap();
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert_eq!(violations[0]["kind"], "sensitive-field");
+    let actions = document["agent"]["actions"].as_array().unwrap();
+    assert!(
+        actions
+            .iter()
+            .filter(|a| a["tool"] == "outline" && a["outcome"] == "ok")
+            .count()
+            >= 8,
+        "{actions:?}"
+    );
+    let shown = terminal.shown.lock().unwrap().clone();
+    assert!(
+        shown.iter().any(|l| l.starts_with("ACTION NEEDED")),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|l| l.contains("leaves this machine")),
+        "{shown:?}"
+    );
+
+    // The commits were approved at the terminal, worded from the page.
+    let questions = terminal.questions.lock().unwrap().clone();
+    assert!(
+        questions.iter().any(|q| q.contains("\"Add address\"")),
+        "{questions:?}"
+    );
+    assert!(
+        questions.iter().any(|q| q.contains("\"Save rule\"")),
+        "{questions:?}"
+    );
+    assert!(
+        questions.iter().any(|q| q.contains("the model scenario-model")),
+        "{questions:?}"
+    );
+
+    // The mock holds exactly the sender-scoped rule.
+    let addresses = mock.addresses();
+    assert_eq!(addresses.len(), 1);
+    assert!(addresses[0].confirmed);
+    let rules = mock.rules();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(
+        rules[0].condition,
+        RuleCondition::From(format!("@{CLAUDE_SENDER}"))
+    );
+
+    // What left the machine: every request carried the tools and page
+    // content as tool results, and none named the address (whole, by its
+    // local part, or cut short), the code, or reached the terminal's text.
+    assert!(
+        requests.contains("untrusted_page_content"),
+        "the proxy logged the requests"
+    );
+    assert!(
+        requests.contains("await_forwarding_confirmation"),
+        "the tools were sent"
+    );
+    let lower = requests.to_lowercase();
+    let address = addresses[0].email.to_lowercase();
+    let local = address.split('@').next().unwrap().to_string();
+    let mut secrets = vec![
+        address.clone(),
+        local.clone(),
+        address_token_prefix(&address),
+    ];
+    secrets.extend(address_token_pieces(&address));
+    for secret in secrets {
+        assert!(
+            !lower.contains(&secret),
+            "a request to the model named the address"
+        );
+    }
+    // The mock's session cookie is held by the real Chromium (it sent it
+    // back); no request to the model carries it.
+    assert!(
+        mock.session_cookie_returned() > 0,
+        "the browser held the session cookie"
+    );
+    let (cookie_name, cookie_value) = ah_cred_test_server::webmail::custom::CUSTOM_SESSION_COOKIE;
+    assert!(
+        !requests.contains(cookie_value) && !requests.contains(cookie_name),
+        "a request to the model carried the session cookie"
+    );
+    for code in mock.issued_codes() {
+        assert!(
+            !requests.contains(code.as_str()),
+            "a request to the model named the code"
+        );
+    }
+    for line in questions.iter().chain(shown.iter()) {
+        assert!(
+            !line.to_lowercase().contains(&local),
+            "the terminal showed the address"
         );
     }
     Ok(())

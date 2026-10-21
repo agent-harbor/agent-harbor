@@ -116,7 +116,7 @@ impl CliAskService {
     /// own credential and only falls back to [`PROXY_PLACEHOLDER_KEY`] when
     /// there is none — see [`ah_agents::llm_credentials`] and
     /// `specs/LLM-Request-Capture.md`.
-    fn endpoint_with_credential(
+    pub(crate) fn endpoint_with_credential(
         llm_provider_url: Option<String>,
         model: Option<String>,
         configured_key: Option<String>,
@@ -151,7 +151,7 @@ impl CliAskService {
     ///
     /// A preset that cannot be read is not an error here: the ask still runs,
     /// with the operator's own credential or the placeholder.
-    fn configured_key_for(
+    pub(crate) fn configured_key_for(
         presets: &[ah_config_types::llm_provider::LlmProviderPreset],
         base_url: Option<&str>,
     ) -> Option<String> {

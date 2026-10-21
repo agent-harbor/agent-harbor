@@ -54,7 +54,8 @@ use ah_cred_test_server::webmail::custom::{
     CustomWebmailHandle, serve_custom_webmail,
 };
 use ah_credentials::forwarding_setup::agent::{
-    PolicyReply, RawToolCall, ScriptedSetupPolicy, ScriptedTurn, latest_outline_ref,
+    PolicyReply, RawToolCall, ScriptedSetupPolicy, ScriptedTurn, SetupAgentPolicy,
+    latest_outline_ref,
 };
 use ah_credentials::forwarding_setup::{
     ApprovalRequest, OperatorPrompter, OperatorQuestion, PlaybookTarget, SetupBrowser, StepUpPrompt,
@@ -397,6 +398,49 @@ pub async fn run_agent_with(
     script: Vec<ScriptedTurn>,
     tune: impl FnOnce(&mut AgentOperator),
 ) -> AgentRun {
+    let policy = Arc::new(ScriptedSetupPolicy::new(script));
+    let run = run_agent_with_policy(
+        server,
+        key,
+        account,
+        browser,
+        (variant, step_up),
+        Arc::clone(&policy) as Arc<dyn SetupAgentPolicy>,
+        tune,
+        |_| {},
+    )
+    .await;
+    AgentRun {
+        outcome: run.outcome,
+        operator: run.operator,
+        policy,
+        mock: run.mock,
+        relayed: run.relayed,
+    }
+}
+
+/// A Tier-2 run with any policy (the LLM policy of part T2B in
+/// `ah-cli/tests/setup_agent_llm_m23.rs`).
+pub struct PolicyRun {
+    pub outcome: AgentOutcome,
+    pub operator: Arc<AgentOperator>,
+    pub mock: Arc<CustomWebmailHandle>,
+    pub relayed: Relayed,
+}
+
+/// As [`run_agent_with`] with `policy`; `tune_plan` adjusts the plan (for
+/// example the per-turn timeout).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent_with_policy(
+    server: &Arc<Replica>,
+    key: &str,
+    account: &str,
+    browser: BrowserChoice,
+    (variant, step_up): (CustomVariant, CustomStepUp),
+    policy: Arc<dyn SetupAgentPolicy>,
+    tune: impl FnOnce(&mut AgentOperator),
+    tune_plan: impl FnOnce(&mut AgentPlanned),
+) -> PolicyRun {
     let mock = Arc::new(
         serve_custom_webmail(
             SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -415,8 +459,8 @@ pub async fn run_agent_with(
     let mut operator = AgentOperator::new(Arc::clone(&mock), client.clone(), account);
     tune(&mut operator);
     let operator = Arc::new(operator);
-    let policy = Arc::new(ScriptedSetupPolicy::new(script));
-    let planned = agent_plan(&mock);
+    let mut planned = agent_plan(&mock);
+    tune_plan(&mut planned);
     let relayed = custom_relay(&mock, Arc::clone(server));
     let browser = browser.open(&mock, &planned).await;
     let outcome = drive_agent_setup(
@@ -432,11 +476,33 @@ pub async fn run_agent_with(
     )
     .await
     .expect("the mailbox is created");
-    AgentRun {
+    PolicyRun {
         outcome,
         operator,
-        policy,
         mock,
         relayed,
     }
+}
+
+/// The first eight characters of the random token of a login address
+/// (`<slug>.login-<token>@<domain>`), lowercased: what no observation may
+/// contain, not even cut short by a backend's cap.
+pub fn address_token_prefix(address: &str) -> String {
+    let local = address.split('@').next().unwrap_or_default();
+    let token = local.rsplit_once("login-").map_or(local, |(_, token)| token);
+    token.chars().take(8).collect::<String>().to_lowercase()
+}
+
+/// Every eight-character piece of the random token of a login address,
+/// lowercased: what nothing sent to the model may contain, not even with the
+/// address broken over two lines or cut short.
+pub fn address_token_pieces(address: &str) -> Vec<String> {
+    let local = address.split('@').next().unwrap_or_default();
+    let token: Vec<char> = local
+        .rsplit_once("login-")
+        .map_or(local, |(_, token)| token)
+        .to_lowercase()
+        .chars()
+        .collect();
+    token.windows(8).map(|piece| piece.iter().collect()).collect()
 }
