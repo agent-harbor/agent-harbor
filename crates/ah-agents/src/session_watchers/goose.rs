@@ -59,6 +59,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
     SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    SqliteStoreSession,
 };
 
 // Re-export Goose session entry types for parsing
@@ -173,6 +174,47 @@ impl GooseSessionWatcher {
     /// Create a watcher pinned to one session in Goose's shared SQLite store.
     pub fn new_pinned(session_path: PathBuf, session_id: String) -> Self {
         Self::new_with_session_id(session_path, Some(session_id))
+    }
+
+    /// Every session in Goose's shared SQLite store `db_path`, most recently
+    /// updated first (the order an unpinned watcher picks from), with its
+    /// working directory and how many messages it holds.
+    ///
+    /// A reader that covers the whole store, such as `ah session-file audit`
+    /// (`specs/Fleet-Session-Archive.md` §6), reads each one through a watcher
+    /// pinned to it ([`Self::new_pinned`]).
+    pub fn list_sqlite_sessions(db_path: &Path) -> SessionWatcherResult<Vec<SqliteStoreSession>> {
+        let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
+        // A one-shot read of a foreign file: full untrusted-database
+        // hardening, `quick_check` included.
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        let has_working_dir = conn
+            .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'working_dir'")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map_err(sqlite_error)?;
+        let working_dir = if has_working_dir {
+            "working_dir"
+        } else {
+            "NULL"
+        };
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT id, {working_dir}, \
+                 (SELECT COUNT(*) FROM messages WHERE messages.session_id = sessions.id) \
+                 FROM sessions ORDER BY updated_at DESC, created_at DESC, id DESC"
+            ))
+            .map_err(sqlite_error)?;
+        let sessions = stmt
+            .query_map([], |row| {
+                Ok(SqliteStoreSession {
+                    id: row.get(0)?,
+                    cwd: row.get::<_, Option<String>>(1)?.filter(|cwd| !cwd.trim().is_empty()),
+                    message_count: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
+                })
+            })
+            .map_err(sqlite_error)?;
+        sessions.map(|session| session.map_err(sqlite_error)).collect()
     }
 
     fn new_with_session_id(session_path: PathBuf, session_id: Option<String>) -> Self {
@@ -1335,6 +1377,47 @@ mod tests {
         ));
 
         watcher.stop().await.expect("Failed to stop");
+    }
+
+    /// A store-wide reader lists every session of the shared store, most
+    /// recently updated first, with its working directory and message count.
+    #[test]
+    fn test_list_sqlite_sessions_reports_cwd_and_message_count() -> anyhow::Result<()> {
+        let temp_dir = TempDir::new()?;
+        let db_path = temp_dir.path().join("sessions.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE sessions (\
+                 id TEXT PRIMARY KEY, working_dir TEXT NOT NULL, \
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL\
+             );\
+             CREATE TABLE messages (\
+                 id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, \
+                 content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL\
+             );\
+             INSERT INTO sessions (id, working_dir, created_at, updated_at) VALUES \
+                 ('older', '/work/a', '2026-08-01 12:00:00', '2026-08-01 12:00:00'), \
+                 ('newer', '', '2026-08-01 12:00:01', '2026-08-01 12:00:05');\
+             INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES \
+                 ('older', 'user', '[]', 1), ('older', 'assistant', '[]', 2);",
+        )?;
+        drop(conn);
+        assert_eq!(
+            GooseSessionWatcher::list_sqlite_sessions(&db_path)?,
+            vec![
+                SqliteStoreSession {
+                    id: "newer".to_string(),
+                    cwd: None,
+                    message_count: 0,
+                },
+                SqliteStoreSession {
+                    id: "older".to_string(),
+                    cwd: Some("/work/a".to_string()),
+                    message_count: 2,
+                },
+            ]
+        );
+        Ok(())
     }
 
     #[tokio::test]

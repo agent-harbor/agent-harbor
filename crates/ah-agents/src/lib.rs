@@ -219,6 +219,10 @@ pub mod session_identity;
 // (specs/Native-Session-Migration.md R6, R7)
 pub mod session_live_state;
 
+// Agent Harbor's own test sessions in real native stores
+// (specs/Fleet-Session-Archive.md §6, §7)
+pub mod session_pollution;
+
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]
 pub mod acp;
