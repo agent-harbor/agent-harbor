@@ -2167,6 +2167,23 @@
         };
       };
 
+      # `Agent Harbor.app` built from this flake (aarch64-darwin only), so a
+      # host that pins the flake by revision gets the GUI from the same pin as
+      # `ah`. See nix/macos-app.nix and specs/Packaging.md § "Nix-Built macOS
+      # App". Lazily evaluated: only the aarch64-darwin outputs below force it.
+      macosApp = import ./macos-app.nix {
+        inherit
+          pkgs
+          lib
+          inputs
+          webuiCsr
+          ah-binary-unwrapped
+          ah-command-trace-shim-binary
+          sandbox-tools-portable
+          ;
+      };
+      isAarch64Darwin = pkgs.stdenv.hostPlatform.system == "aarch64-darwin";
+
     in
     {
       # Expose ah-followerd via legacyPackages so it can be consumed by other modules
@@ -2394,6 +2411,34 @@
           touch "$out"
         '';
         ahpr-m01-legacy-signed-context-bridge = ahpr-m01-legacy-signed-context-bridge.check;
+
+        # The macOS app cannot be built on Linux, but its two Linux-testable
+        # halves are checked here: the bundle assembly and dylib-closure
+        # scripts (unit tests against synthetic bundles and stub Mach-O
+        # tools), and evaluation of the aarch64-darwin derivation, which
+        # catches a stale Electron hash or electron-builder.yml drift.
+        macos-app-scripts =
+          pkgs.runCommand "macos-app-scripts-check"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.bash
+              ];
+            }
+            ''
+              mkdir -p scripts/lib
+              cp ${../scripts/assemble-macos-app.py} scripts/assemble-macos-app.py
+              cp ${../scripts/bundle-macos-dylib-closure.sh} scripts/bundle-macos-dylib-closure.sh
+              cp ${../scripts/lib/macos-binary-utils.sh} scripts/lib/macos-binary-utils.sh
+              cp ${../scripts/test_assemble_macos_app.py} scripts/test_assemble_macos_app.py
+              export TMPDIR="$PWD/tmp"
+              mkdir -p "$TMPDIR"
+              python3 -I -m unittest discover -s scripts -p test_assemble_macos_app.py
+              touch "$out"
+            '';
+        macos-app-darwin-eval = pkgs.writeText "agent-harbor-macos-app-darwin-drv-path" (
+          builtins.unsafeDiscardStringContext inputs.self.packages.aarch64-darwin.agent-harbor-macos-app.drvPath
+        );
       };
 
       packages = {
@@ -2496,6 +2541,11 @@
         # Full relocatable ONNX Runtime dylib closure embedded next to `ah` in the
         # macOS app bundle (Contents/Resources/cli/lib). See build-onnxruntime-portable-darwin.
         onnxruntime-portable = onnxruntime-portable;
+      }
+      # The Electron app bundle, `$out/Applications/Agent Harbor.app`. Apple
+      # Silicon only, like the DMG (scripts/build-macos-electron-app.sh).
+      // lib.optionalAttrs isAarch64Darwin {
+        inherit (macosApp) agent-harbor-macos-app;
       };
 
     };
