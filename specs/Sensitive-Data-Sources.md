@@ -465,8 +465,11 @@ and `crates/ah-ipc/src/peer.rs` with `crates/ah-ipc/src/codesign.rs` (peer
 attestation).
 
 **Data endpoints.** A data endpoint is a REST path that serves content of a
-data source. Today that is `/api/v1/chat-history` and everything under it,
-which serves two sources at once: `llm-chat-history` and `session-history`.
+data source. Today these are `/api/v1/chat-history` and everything under it,
+which serves two sources at once: `llm-chat-history` and `session-history`;
+and `/api/v1/account-limits` and everything under it, which serves the
+`account-limits` source (account names, plan tiers and credential expiry;
+[Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) § REST API).
 Every future source endpoint registers its path prefix and sources in the same
 classifier (`data_endpoint_sources`). On a single-user daemon a data endpoint
 accepts only these credentials, and answers `401` with problem type

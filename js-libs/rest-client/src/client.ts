@@ -308,6 +308,10 @@ import type {
   LeaderboardFilters,
   LeaderboardResponse,
   UserPreferences,
+  AccountLimits,
+  AccountLimitsEvent,
+  AccountLimitsList,
+  AccountLimitsQuery,
 } from './types.js';
 
 /**
@@ -1676,6 +1680,91 @@ export class ApiClient {
       }
     };
 
+    return eventSource;
+  }
+
+  // ===========================================================================
+  // Account Limits (specs/Account-Limits-Dashboard.md § REST API)
+  // ===========================================================================
+
+  /** `?provider=…&agent=…&sort=…&changed_since=…`, or `''` for no filter. */
+  private static accountLimitsQueryString(
+    query?: AccountLimitsQuery,
+    includeChangedSince = true,
+  ): string {
+    const params = new URLSearchParams();
+    if (query?.provider) params.set('provider', query.provider);
+    if (query?.agent) params.set('agent', query.agent);
+    if (query?.sort) params.set('sort', query.sort);
+    if (includeChangedSince && query?.changed_since !== undefined) {
+      params.set('changed_since', String(query.changed_since));
+    }
+    const text = params.toString();
+    return text ? `?${text}` : '';
+  }
+
+  /**
+   * Lists every account's usage-limit windows, credential expiry and
+   * availability (`GET /api/v1/account-limits`). A data endpoint: the caller
+   * needs a UI credential, a REST credential or an `account-limits` grant.
+   */
+  async listAccountLimits(query?: AccountLimitsQuery): Promise<AccountLimitsList> {
+    return this.request(`/account-limits${ApiClient.accountLimitsQueryString(query)}`);
+  }
+
+  /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */
+  async getAccountLimits(accountId: string): Promise<AccountLimits> {
+    return this.request(`/account-limits/${encodeURIComponent(accountId)}`);
+  }
+
+  /**
+   * URL of the account limits event stream, for the
+   * `@agent-harbor/sse-client` package outside the browser. `changed_since`
+   * is not sent: it narrows the list only.
+   */
+  getAccountLimitsEventsUrl(query?: Omit<AccountLimitsQuery, 'changed_since'>): string {
+    return this.activeTeamUrl(
+      `${this.baseUrl}/account-limits/events${ApiClient.accountLimitsQueryString(query, false)}`,
+    );
+  }
+
+  /**
+   * Subscribes to the account limits stream with the browser's EventSource
+   * (`GET /api/v1/account-limits/events`): first a `snapshot` (the list), then
+   * `window_updated` and `credentials_updated`. The WebUI authenticates with
+   * its session cookie, which EventSource sends.
+   *
+   * @returns EventSource instance (call .close() to unsubscribe)
+   */
+  subscribeAccountLimits(
+    onEvent: (event: AccountLimitsEvent) => void,
+    query?: Omit<AccountLimitsQuery, 'changed_since'>,
+  ): EventSource {
+    if (typeof EventSource === 'undefined') {
+      throw new Error(
+        'EventSource is not available. Use @agent-harbor/sse-client with getAccountLimitsEventsUrl() outside the browser.',
+      );
+    }
+    const eventSource = new EventSource(this.getAccountLimitsEventsUrl(query), {
+      withCredentials: true,
+    });
+    const listen = (type: AccountLimitsEvent['type']) => {
+      eventSource.addEventListener(type, (event: MessageEvent<string>) => {
+        try {
+          onEvent({ type, data: JSON.parse(event.data) } as AccountLimitsEvent);
+        } catch (error) {
+          console.error(`Failed to parse the account limits ${type} event:`, error);
+        }
+      });
+    };
+    listen('snapshot');
+    listen('window_updated');
+    listen('credentials_updated');
+    eventSource.onerror = () => {
+      if (eventSource.readyState === EventSource.CLOSED) {
+        console.error('Account limits stream closed');
+      }
+    };
     return eventSource;
   }
 

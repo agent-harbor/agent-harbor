@@ -104,8 +104,9 @@ pub fn legacy_import(registry: &AccountRegistry, device_id: &str) -> LegacyImpor
 /// The credential shape the registry metadata implies, without reading the
 /// stored credential (the import must not decrypt anything). Only a static
 /// key is distinguishable this way: it is an API key. Every other kind is the
-/// agent's usual subscription credential.
-fn registry_shape(account: &Account) -> Option<CredentialShape> {
+/// agent's usual subscription credential. The REST listing (milestone AL3)
+/// uses it for an account no observation names a limit provider for yet.
+pub fn registry_shape(account: &Account) -> Option<CredentialShape> {
     let family = match account.agent {
         AgentSoftware::Claude => CredentialFamily::Anthropic,
         AgentSoftware::Codex => CredentialFamily::OpenAi,

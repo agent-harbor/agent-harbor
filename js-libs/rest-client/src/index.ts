@@ -654,6 +654,19 @@ export type {
   MarketplaceReloadResult,
   ConfigReloadRequest,
   ConfigReloadResponse,
+  // Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
+  AccountLimitsSort,
+  AccountLimitsQuery,
+  AccountAvailability,
+  AccountLimitWindow,
+  AccountCredentialFactor,
+  AccountCredentialFacts,
+  AccountLimitCollector,
+  AccountLimits,
+  AccountLimitsList,
+  AccountLimitWindowUpdated,
+  AccountCredentialsUpdated,
+  AccountLimitsEvent,
 } from './types.js';
 
 // EX16 — the removal → disabled fail-safe render model (disabled card + badge)

@@ -913,6 +913,9 @@ pub struct Database {
     /// This is necessary because SQLite's shared memory mode only works
     /// while at least one connection remains open.
     _sqlite_pool_keeper: Option<SqlitePool>,
+    /// Change notification for the account limits tables, shared by the
+    /// clones of this handle (`crate::account_limit_changes`).
+    account_limit_changes: Arc<crate::account_limit_changes::AccountLimitChanges>,
 }
 
 impl Database {
@@ -1233,6 +1236,7 @@ impl Database {
                 reader_pool: None,
                 tenant_transaction_context: None,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
+                account_limit_changes: Default::default(),
             })
         })
     }
@@ -1308,6 +1312,7 @@ impl Database {
             reader_pool: None,
             tenant_transaction_context: None,
             _sqlite_pool_keeper: None,
+            account_limit_changes: Default::default(),
         })
     }
 
@@ -1343,6 +1348,24 @@ impl Database {
     /// configured.
     pub fn pool(&self) -> &AnyPool {
         &self.pool
+    }
+
+    /// The account limits tables' change notification of this database
+    /// (`specs/Account-Limits-Dashboard.md` § REST API, "Change detection for
+    /// SSE"). Writers in this process announce through it
+    /// ([`crate::AccountLimitStore::for_database`]).
+    pub fn account_limit_changes(&self) -> &Arc<crate::AccountLimitChanges> {
+        &self.account_limit_changes
+    }
+
+    /// Subscribe to every change of the account limits tables: this
+    /// process's notifying writes at once, and any other connection's or
+    /// process's within about a second, through a watcher that runs while
+    /// anyone subscribes.
+    pub fn watch_account_limit_changes(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::AccountLimitChange> {
+        self.account_limit_changes.watch(&self.pool, self.backend)
     }
 
     /// Attach a read-replica (reader endpoint) pool to this `Database`.
@@ -1611,6 +1634,7 @@ impl Database {
             reader_pool: None,
             tenant_transaction_context: None,
             _sqlite_pool_keeper: None,
+            account_limit_changes: Default::default(),
         })
     }
 

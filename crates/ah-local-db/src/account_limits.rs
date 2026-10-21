@@ -53,6 +53,11 @@
 //! start, up to [`WRITE_ATTEMPTS`] times.
 //!
 //! Times are Unix milliseconds, supplied by the caller.
+//!
+//! A store made with [`AccountLimitStore::for_database`] announces each
+//! write that changed something to the database's change notification
+//! (`crate::account_limit_changes`, milestone AL3), which the dashboard's
+//! SSE stream subscribes to.
 
 use ah_account_limits::{
     CollectorOutcome, CredentialFacts, CredentialKindFact, LimitProvider, LimitSource,
@@ -196,6 +201,9 @@ pub struct CollectorStateRow {
 /// Store over the account limits tables.
 pub struct AccountLimitStore<'a> {
     pool: &'a AnyPool,
+    /// Where successful writes are announced, for a store over a
+    /// [`crate::Database`] ([`AccountLimitStore::for_database`]).
+    changes: Option<&'a crate::AccountLimitChanges>,
 }
 
 const VALUE_COLUMNS: &str = "account_id, agent, limit_provider, window_kind, scope, label, \
@@ -374,7 +382,28 @@ fn is_retryable(error: &crate::Error) -> bool {
 impl<'a> AccountLimitStore<'a> {
     /// A store over `pool`.
     pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            changes: None,
+        }
+    }
+
+    /// A store over `database` whose writes are announced to the subscribers
+    /// of its change notification ([`crate::Database::watch_account_limit_changes`]),
+    /// so that the dashboard's SSE stream shows them at once. Writes through
+    /// [`AccountLimitStore::new`] or another process are seen too, by the
+    /// watcher, within about a second.
+    pub fn for_database(database: &'a crate::Database) -> Self {
+        Self {
+            pool: database.pool(),
+            changes: Some(database.account_limit_changes()),
+        }
+    }
+
+    fn announce(&self, org_id: &str, account_id: &str) {
+        if let Some(changes) = self.changes {
+            changes.notify(org_id, account_id);
+        }
     }
 
     /// Record one window observation of `org_id`, received at `now_ms`.
@@ -405,7 +434,13 @@ impl<'a> AccountLimitStore<'a> {
                 Err(error) if attempt < WRITE_ATTEMPTS && is_retryable(&error) => {
                     tracing::debug!(attempt, %error, "account limit write lost a race; retrying");
                 }
-                result => return result,
+                Ok(outcome) => {
+                    if outcome != RecordOutcome::AlreadyRecorded {
+                        self.announce(org_id, &observation.values.account_id);
+                    }
+                    return Ok(outcome);
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -708,7 +743,13 @@ impl<'a> AccountLimitStore<'a> {
                 Err(error) if attempt < WRITE_ATTEMPTS && is_retryable(&error) => {
                     tracing::debug!(attempt, %error, "credential facts write lost a race; retrying");
                 }
-                result => return result,
+                Ok(stored) => {
+                    if stored {
+                        self.announce(org_id, &facts.account_id);
+                    }
+                    return Ok(stored);
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -913,6 +954,7 @@ impl<'a> AccountLimitStore<'a> {
             .bind(state.updated_at_ms)
             .execute(self.pool)
             .await?;
+        self.announce(org_id, &state.account_id);
         Ok(())
     }
 }

@@ -3322,6 +3322,7 @@ dependencies = [
  "agentharborfs-cas",
  "agentharborfs-core",
  "ah-access-pointd",
+ "ah-account-limits",
  "ah-acp-bridge",
  "ah-agents",
  "ah-ampa-manifest",

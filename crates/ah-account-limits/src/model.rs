@@ -190,6 +190,17 @@ stored_enum! {
     }
 }
 
+impl LimitProvider {
+    /// Whether any source can report this provider's limits (spec § Provider
+    /// sources). It cannot for a Gemini API key, which exposes none at any
+    /// rank, nor for [`LimitProvider::Unknown`] (Amp, the cloud agents, an
+    /// unrecognized credential). The dashboard shows these accounts as "no
+    /// limit source", which is not an error.
+    pub fn has_limit_source(self) -> bool {
+        !matches!(self, LimitProvider::GoogleApi | LimitProvider::Unknown)
+    }
+}
+
 stored_enum! {
     /// Where an observation came from (spec § Collectors), cheapest first in
     /// cost but ranked by fidelity in the merge key ([`LimitSource::merge_rank`]).
@@ -833,5 +844,15 @@ mod tests {
         let json = serde_json::to_string(&factors).expect("serialize");
         assert_eq!(CredentialFacts::parse_factors_json(&json), Ok(factors));
         assert!(CredentialFacts::parse_factors_json("{").is_err());
+    }
+
+    #[test]
+    fn only_a_gemini_api_key_and_unknown_providers_have_no_limit_source() {
+        let without: Vec<LimitProvider> = LimitProvider::ALL
+            .iter()
+            .copied()
+            .filter(|provider| !provider.has_limit_source())
+            .collect();
+        assert_eq!(without, [LimitProvider::GoogleApi, LimitProvider::Unknown]);
     }
 }

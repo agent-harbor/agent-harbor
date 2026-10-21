@@ -1,6 +1,7 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
 <!-- cspell:words unenroll -->
+<!-- cspell:ignore Awork -->
 
 ### Purpose
 
@@ -5180,6 +5181,54 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   `LlmProxyRegistration` (the pushed fields plus `updated_at`), `404` when no
   proxy registered. This is the authenticated fingerprint report a device
   verifies the CA the proxy serves against.
+
+#### Account Limits
+
+The account limits dashboard's read-only routes
+([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § REST API,
+milestone AL3) live under `/api/v1/account-limits`, on the daemon and the open
+server (not the real-hosted branch, whose posture classifies the tables as
+unserved). They are an SDS5 **data endpoint** of the `account-limits` source
+([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Daemon
+authentication as implemented (SDS5)): a single-user daemon accepts the GUI
+token (`AhUiToken`), the WebUI's `ah_ui_session` cookie (`GET`), a validated
+REST credential, or a session capability token whose grant lists
+`account-limits` (no grant does by default); anything else is `401`
+`data-auth-required`, and a session token without the grant `403`
+`data-source-not-granted`. Every query is scoped to the caller's
+organization. No response field can carry a token, cookie or seed. Contract
+types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
+`listAccountLimits` / `subscribeAccountLimits` in `js-libs/rest-client`.
+
+- `GET /api/v1/account-limits[?provider=…][&agent=…][&sort=availability|provider][&changed_since=<ms>]`
+  → `200` `{ "now_ms", "accounts": [AccountLimits] }`. The accounts are the
+  daemon's credential registry (only names and agents are read) joined with
+  every account that has a stored window, credential fact or collector row; a
+  registry account with nothing stored is listed with no windows and
+  availability `unknown`/`no_source`. Each account carries `account_id`
+  (`<agent>:<name>`), `agent`, `name`, `limit_provider`, `plan_tier`,
+  `signed_in`, `availability {state, available_at_ms, reason, stale}`,
+  `windows [...]`, `credentials [...]` (one per device), `collectors [...]` and
+  `no_limit_source` (the provider exposes no limits, for example a Gemini API
+  key). Freshness (`held`, `rolled_over`, `fresh`, `stale`) and availability
+  are computed at `now_ms`; a `rolled_over` window is served as surfaces show
+  it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
+  (the default) is the spec's four-group order. `changed_since` keeps the
+  accounts with a row written after it. An unknown `sort` is `400`; other
+  query fields are ignored. An unreadable registry is `503`.
+- `GET /api/v1/account-limits/{account_id}` → `200` one `AccountLimits`;
+  `account_id` is percent-encoded (`claude%3Awork-a`). `404` when neither the
+  registry nor the store knows it.
+- `GET /api/v1/account-limits/events[?provider=…][&agent=…][&sort=…]` → SSE. The
+  first event is `snapshot` (the list), then `window_updated`
+  (`{account_id, availability, window, now_ms}`) for each window that changed or
+  appeared, and `credentials_updated`
+  (`{account_id, signed_in, plan_tier, availability, credentials, now_ms}`) for
+  each account whose facts changed; a `: keep-alive` comment every 15 s. The
+  proxy writes from its own process, so the stream learns of changes from an
+  in-process broadcast and from a watcher of SQLite's `PRAGMA data_version`
+  (PostgreSQL: a digest of the tables' row versions), polled once a
+  second while anyone subscribes; a write appears within about a second.
 
 ### Authentication Examples
 

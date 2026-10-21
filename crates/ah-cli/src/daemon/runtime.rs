@@ -1034,6 +1034,17 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             named_api_keys: env_named_api_keys.clone(),
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
+            // Account limits (AL3): `/api/v1/account-limits` lists this
+            // daemon's registry. Without it the endpoints still serve the
+            // stored observations.
+            credential_registry: crate::daemon::account_limits_import::daemon_credentials_config()
+                .inspect_err(|err| {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "account limits: no credential registry for the REST API"
+                    );
+                })
+                .ok(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())

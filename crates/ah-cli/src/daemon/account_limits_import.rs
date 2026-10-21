@@ -45,12 +45,18 @@ pub fn spawn_legacy_import(database_path: PathBuf) -> tokio::task::JoinHandle<()
     })
 }
 
-/// Read the registry this daemon's configuration names, and record its
-/// snapshot as observations of this device. `None` when there is nothing to
-/// import.
-async fn run_legacy_import(database_path: &Path) -> Result<Option<ah_local_db::ImportReport>> {
+/// The credentials configuration of the registry this daemon's configuration
+/// names: the registry the import reads, and the one the account limits REST
+/// API lists (milestone AL3).
+pub fn daemon_credentials_config() -> Result<ah_credentials::CredentialsConfig> {
     let config = crate::config::load_config(None, None, None)
-        .context("load configuration for the account limits import")?;
+        .context("load configuration for the account limits registry")?;
+    credentials_config_of(&config)
+}
+
+fn credentials_config_of(
+    config: &crate::config::ConfigResult,
+) -> Result<ah_credentials::CredentialsConfig> {
     let mut credentials = ah_credentials::CredentialsConfig::from_resolved_config(
         &config.resolved_json,
         crate::config::base_config_dir(&config.paths),
@@ -59,6 +65,16 @@ async fn run_legacy_import(database_path: &Path) -> Result<Option<ah_local_db::I
     if credentials.base_config_dir.is_none() {
         credentials.base_config_dir = Some(crate::config::base_config_dir(&config.paths));
     }
+    Ok(credentials)
+}
+
+/// Read the registry this daemon's configuration names, and record its
+/// snapshot as observations of this device. `None` when there is nothing to
+/// import.
+async fn run_legacy_import(database_path: &Path) -> Result<Option<ah_local_db::ImportReport>> {
+    let config = crate::config::load_config(None, None, None)
+        .context("load configuration for the account limits import")?;
+    let credentials = credentials_config_of(&config)?;
     let registry = ah_credentials::storage::load_registry(&credentials)
         .await
         .context("load the account registry")?;

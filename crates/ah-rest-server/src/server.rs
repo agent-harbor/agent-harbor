@@ -2485,6 +2485,9 @@ impl Server {
                 )
                 // Remote LLM proxy: open server only (`llm_proxy_routes`).
                 .merge(llm_proxy_routes())
+                // Account limits dashboard: open server only, like the proxy's
+                // tables (`account_limits_routes`).
+                .merge(account_limits_routes())
         } else {
             api_routes
         };
@@ -3765,6 +3768,30 @@ fn llm_proxy_routes() -> Router<AppState> {
         .route(
             "/llm-proxy/registration",
             get(handlers::llm_proxy::get_registration).put(handlers::llm_proxy::put_registration),
+        )
+}
+
+/// The account limits dashboard's read-only routes, relative to `/api/v1`
+/// (`specs/Account-Limits-Dashboard.md` § REST API, milestone AL3). An SDS5 data
+/// endpoint of the `account-limits` source (`crate::data_auth`). Open server
+/// only: its tables are among the real-hosted posture's unserved tenant
+/// tables (`dependencies::REAL_HOSTED_UNSERVED_TENANT_TABLES`). Built in a
+/// function of its own, like [`llm_proxy_routes`], to keep its router
+/// temporaries out of `build_app`'s frame.
+#[inline(never)]
+fn account_limits_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/account-limits",
+            get(handlers::account_limits::list_account_limits),
+        )
+        .route(
+            "/account-limits/events",
+            get(handlers::account_limits::account_limits_events),
+        )
+        .route(
+            "/account-limits/:account_id",
+            get(handlers::account_limits::get_account_limits),
         )
 }
 

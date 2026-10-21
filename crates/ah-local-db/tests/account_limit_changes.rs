@@ -1,0 +1,289 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Change notification of the account limits tables
+//! (`specs/Account-Limits-Dashboard.md` § REST API, "Change detection for
+//! SSE"; milestone AL3).
+//!
+//! # Mocks
+//!
+//! None. Each test runs the real store and the real watcher over a SQLite
+//! file. "Another process" is a second, independently opened
+//! [`Database`] on the same file: a separate pool whose commits reach the
+//! first database's connections exactly as `llm-api-proxy`'s do. Fixture
+//! accounts, devices and values are invented.
+
+#[path = "support/test_log.rs"]
+mod test_log;
+
+use std::time::Duration;
+
+use ah_account_limits::{
+    CredentialFacts, LimitProvider, LimitSource, ObservationId, ResetBasis, SignedInState,
+    WindowKind, WindowObservation, WindowStatus, WindowValues,
+};
+use ah_local_db::{
+    AccountLimitChange, AccountLimitStore, ChangeOrigin, DEFAULT_TENANT_ID, Database, PoolConfig,
+};
+use test_log::TestLog;
+use tokio::sync::broadcast::{Receiver, error::TryRecvError};
+
+const NOW: i64 = 1_800_000_000_000;
+
+/// How long a notification may take: the watcher polls once a second.
+const WITHIN: Duration = Duration::from_secs(3);
+
+async fn open_sqlite(path: &std::path::Path) -> Database {
+    Database::open_sqlite_path(path, &PoolConfig::default())
+        .await
+        .expect("open SQLite")
+}
+
+fn observation(account_id: &str, used_percent: f64, observed_at_ms: i64) -> WindowObservation {
+    WindowObservation {
+        values: WindowValues {
+            account_id: account_id.into(),
+            agent: "claude".into(),
+            limit_provider: LimitProvider::Anthropic,
+            window_kind: WindowKind::Rolling5h,
+            scope: String::new(),
+            label: None,
+            used_percent: Some(used_percent),
+            used: None,
+            limit_value: None,
+            unit: None,
+            status: WindowStatus::Ok,
+            reset_at_ms: Some(observed_at_ms + 3_600_000),
+            window_seconds: Some(18_000),
+            observed_at_ms,
+            source: LimitSource::ProxyHeader,
+            source_detail: Some("anthropic-ratelimit-unified".into()),
+            device_id: "dev-changes-fixture".into(),
+            observation_id: ObservationId::generate(observed_at_ms),
+        },
+        observed_at_raw_ms: observed_at_ms,
+        reset_basis: ResetBasis::Absolute,
+    }
+}
+
+fn facts(account_id: &str, observed_at_ms: i64) -> CredentialFacts {
+    CredentialFacts {
+        account_id: account_id.into(),
+        device_id: "dev-changes-fixture".into(),
+        signed_in: SignedInState::SignedIn,
+        credential_kind: None,
+        access_expires_at_ms: Some(observed_at_ms + 86_400_000),
+        refresh_expires_at_ms: None,
+        issued_token_expires_at_ms: None,
+        session_expires_at_ms: None,
+        plan_tier: Some("max".into()),
+        last_verified_at_ms: None,
+        last_verify_result: None,
+        refresh_urgency: None,
+        factors: Vec::new(),
+        observed_at_ms,
+        source: LimitSource::ProviderApi,
+        observation_id: ObservationId::generate(observed_at_ms),
+    }
+}
+
+async fn next_change(receiver: &mut Receiver<AccountLimitChange>) -> AccountLimitChange {
+    tokio::time::timeout(WITHIN, receiver.recv())
+        .await
+        .expect("a change notification within 3 s")
+        .expect("the channel stays open")
+}
+
+/// Nothing arrives within `period`.
+async fn assert_quiet(receiver: &mut Receiver<AccountLimitChange>, period: Duration, what: &str) {
+    if let Ok(received) = tokio::time::timeout(period, receiver.recv()).await {
+        panic!("{what}: expected no notification, got {received:?}");
+    }
+}
+
+/// A notifying store announces its own writes at once, naming the
+/// organization and account; the in-process broadcast alone does not see a
+/// write by another connection. The watcher does, within a second or two.
+/// Without it a subscriber would never learn of the proxy's writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_writes_are_broadcast_and_other_connections_are_watched() {
+    let mut log = TestLog::new("account-limit-changes");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("daemon.sqlite");
+    let daemon = open_sqlite(&path).await;
+    let other_process = open_sqlite(&path).await;
+
+    // Broadcast only: no watcher.
+    let mut broadcast_only = daemon.account_limit_changes().subscribe();
+    AccountLimitStore::for_database(&daemon)
+        .record_observation(
+            DEFAULT_TENANT_ID,
+            &observation("claude:work-a", 10.0, NOW),
+            None,
+            NOW,
+        )
+        .await
+        .expect("record");
+    let change = next_change(&mut broadcast_only).await;
+    log.record(format!("in-process: {change:?}"));
+    assert_eq!(change.origin, ChangeOrigin::InProcess);
+    assert_eq!(change.org_id.as_deref(), Some(DEFAULT_TENANT_ID));
+    assert_eq!(change.account_id.as_deref(), Some("claude:work-a"));
+
+    // A plain store (no notification) on another connection: the broadcast
+    // never hears of it.
+    AccountLimitStore::new(other_process.pool())
+        .record_observation(
+            DEFAULT_TENANT_ID,
+            &observation("claude:work-b", 20.0, NOW + 1),
+            None,
+            NOW + 1,
+        )
+        .await
+        .expect("record from the other connection");
+    assert_quiet(
+        &mut broadcast_only,
+        Duration::from_millis(2_500),
+        "broadcast only, cross-connection write",
+    )
+    .await;
+
+    // With the watcher, the other connection's writes are seen.
+    let mut watched = daemon.watch_account_limit_changes();
+    // Let the watcher take its baseline before writing.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    AccountLimitStore::new(other_process.pool())
+        .record_observation(
+            DEFAULT_TENANT_ID,
+            &observation("claude:work-b", 30.0, NOW + 2),
+            None,
+            NOW + 2,
+        )
+        .await
+        .expect("record from the other connection");
+    let change = next_change(&mut watched).await;
+    log.record(format!("watched window: {change:?}"));
+    assert_eq!(change.origin, ChangeOrigin::Watcher);
+
+    AccountLimitStore::new(other_process.pool())
+        .upsert_credential_facts(DEFAULT_TENANT_ID, &facts("claude:work-b", NOW + 3), NOW + 3)
+        .await
+        .expect("facts from the other connection");
+    let change = next_change(&mut watched).await;
+    log.record(format!("watched facts: {change:?}"));
+    assert_eq!(change.origin, ChangeOrigin::Watcher);
+
+    // The pool's own commits are another connection's to the watcher too.
+    AccountLimitStore::new(daemon.pool())
+        .record_observation(
+            DEFAULT_TENANT_ID,
+            &observation("claude:work-a", 40.0, NOW + 4),
+            None,
+            NOW + 4,
+        )
+        .await
+        .expect("record on the daemon's pool");
+    let change = next_change(&mut watched).await;
+    log.record(format!("watched own pool: {change:?}"));
+    assert_eq!(change.origin, ChangeOrigin::Watcher);
+
+    // An idle database announces nothing.
+    assert_quiet(&mut watched, Duration::from_millis(2_500), "idle").await;
+    // One channel: while the watcher runs, every subscriber hears it, and
+    // nothing else was announced (no notifying write since the first).
+    let mut heard = 0;
+    while let Ok(change) = broadcast_only.try_recv() {
+        assert_eq!(change.origin, ChangeOrigin::Watcher, "{change:?}");
+        heard += 1;
+    }
+    assert_eq!(heard, 3, "the three watched writes");
+}
+
+/// A replayed observation changes nothing and announces nothing; facts
+/// that lose the merge are not announced either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_that_change_nothing_are_not_announced() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let daemon = open_sqlite(&temp.path().join("daemon.sqlite")).await;
+    let store = AccountLimitStore::for_database(&daemon);
+    let mut changes = daemon.account_limit_changes().subscribe();
+
+    let first = observation("codex:work-a", 50.0, NOW);
+    store
+        .record_observation(DEFAULT_TENANT_ID, &first, None, NOW)
+        .await
+        .expect("record");
+    next_change(&mut changes).await;
+    store
+        .record_observation(DEFAULT_TENANT_ID, &first, None, NOW)
+        .await
+        .expect("replay");
+    assert_eq!(changes.try_recv(), Err(TryRecvError::Empty), "a replay");
+
+    let newer = facts("codex:work-a", NOW + 10);
+    assert!(
+        store
+            .upsert_credential_facts(DEFAULT_TENANT_ID, &newer, NOW)
+            .await
+            .expect("facts"),
+        "first facts stored"
+    );
+    next_change(&mut changes).await;
+    let older = facts("codex:work-a", NOW);
+    assert!(
+        !store
+            .upsert_credential_facts(DEFAULT_TENANT_ID, &older, NOW)
+            .await
+            .expect("facts"),
+        "older facts lose the merge"
+    );
+    assert_eq!(
+        changes.try_recv(),
+        Err(TryRecvError::Empty),
+        "facts that lost"
+    );
+}
+
+/// The watcher stops when its last subscriber is gone, and a later
+/// subscriber starts a new one that works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_watcher_stops_without_subscribers_and_restarts() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("daemon.sqlite");
+    let daemon = open_sqlite(&path).await;
+    let other_process = open_sqlite(&path).await;
+
+    let changes = daemon.account_limit_changes();
+    assert!(!changes.is_watching(), "no watcher before anyone watches");
+    let first = daemon.watch_account_limit_changes();
+    let second = daemon.watch_account_limit_changes();
+    assert!(changes.is_watching(), "watching starts the watcher");
+    drop(first);
+    // One subscriber is left: the watcher keeps running past its next tick.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(changes.is_watching(), "a subscriber is left");
+    drop(second);
+    // Give the watcher a tick to notice and stop.
+    let deadline = tokio::time::Instant::now() + WITHIN;
+    while changes.is_watching() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the watcher stops within 3 s of its last subscriber leaving"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let mut again = daemon.watch_account_limit_changes();
+    assert!(changes.is_watching(), "a later subscriber starts a new one");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    AccountLimitStore::new(other_process.pool())
+        .record_observation(
+            DEFAULT_TENANT_ID,
+            &observation("claude:work-c", 5.0, NOW),
+            None,
+            NOW,
+        )
+        .await
+        .expect("record");
+    assert_eq!(next_change(&mut again).await.origin, ChangeOrigin::Watcher);
+}

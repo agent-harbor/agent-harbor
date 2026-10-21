@@ -5,7 +5,8 @@
 //!
 //! A *data endpoint* serves the content of a sensitive data source: today
 //! `/api/v1/chat-history/*`, which serves the `llm-chat-history` and
-//! `session-history` sources. On a single-user daemon every other REST route
+//! `session-history` sources, and `/api/v1/account-limits/*`, which serves
+//! the `account-limits` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
 //! configured; data endpoints never do (SDS-AREQ5). They accept:
 //!
@@ -49,6 +50,10 @@ use std::time::{Duration, Instant};
 pub const LLM_CHAT_HISTORY_SOURCE: &str = "llm-chat-history";
 /// The data source of coding-session transcripts and recordings.
 pub const SESSION_HISTORY_SOURCE: &str = "session-history";
+/// The data source of the account limits dashboard: every account's usage-limit
+/// windows and credential expiry (`specs/Account-Limits-Dashboard.md` § REST
+/// API). Account names, aliases and plan tiers are the operator's private data.
+pub const ACCOUNT_LIMITS_SOURCE: &str = "account-limits";
 
 /// `Authorization` scheme of a session capability token.
 pub const SESSION_TOKEN_SCHEME: &str = "AhSessionToken";
@@ -74,15 +79,24 @@ pub const UI_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const MAX_OUTSTANDING_UI_SECRETS: usize = 4096;
 
 const BOTH_HISTORY_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
+const ACCOUNT_LIMITS_SOURCES: &[&str] = &[ACCOUNT_LIMITS_SOURCE];
 
 /// The data sources a REST path serves, when it is a data endpoint.
 ///
 /// The unified history endpoint serves both history sources, so a session
 /// token must list both until SDS8 splits per-source views
-/// (`specs/Sensitive-Data-Sources.md`). Future source endpoints register here.
+/// (`specs/Sensitive-Data-Sources.md`). The account limits tree serves the
+/// `account-limits` source (`specs/Account-Limits-Dashboard.md`, AL3). Future
+/// source endpoints register here.
 pub fn data_endpoint_sources(path: &str) -> Option<&'static [&'static str]> {
-    let rest = path.strip_prefix("/api/v1/chat-history")?;
-    (rest.is_empty() || rest.starts_with('/')).then_some(BOTH_HISTORY_SOURCES)
+    const TREES: [(&str, &[&str]); 2] = [
+        ("/api/v1/chat-history", BOTH_HISTORY_SOURCES),
+        ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
+    ];
+    TREES.iter().find_map(|(prefix, sources)| {
+        let rest = path.strip_prefix(prefix)?;
+        (rest.is_empty() || rest.starts_with('/')).then_some(*sources)
+    })
 }
 
 /// Who a data-endpoint request was authenticated as. Inserted into the
@@ -706,6 +720,30 @@ mod tests {
             "/chat-history/sessions",
             "/api/v2/chat-history/sessions",
             "/",
+        ] {
+            assert_eq!(data_endpoint_sources(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_account_limits_tree_is_a_data_endpoint_of_its_own_source() {
+        for path in [
+            "/api/v1/account-limits",
+            "/api/v1/account-limits/events",
+            "/api/v1/account-limits/claude%3Awork-a",
+        ] {
+            assert_eq!(
+                data_endpoint_sources(path),
+                Some(ACCOUNT_LIMITS_SOURCES),
+                "{path}"
+            );
+        }
+        assert_eq!(ACCOUNT_LIMITS_SOURCES, [ACCOUNT_LIMITS_SOURCE]);
+        for path in [
+            "/api/v1/account-limitsx",
+            "/api/v1/account-limit",
+            "/account-limits",
+            "/api/v2/account-limits",
         ] {
             assert_eq!(data_endpoint_sources(path), None, "{path}");
         }
