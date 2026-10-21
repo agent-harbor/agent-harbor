@@ -32,6 +32,14 @@ In Agent Harbor, you do not micromanage individual terminal tabs. You brief the 
 | **Finance & Operations (CFO)** | Cloud & token spend reconciliation, invoice auditing, procurement comparisons, runway modelling             | Sandboxed Python/SQL analysis agents, read-only ledger connectors, spreadsheet verifiers |
 | **Legal & Compliance (GC)**    | Licence compliance audits, vendor DPA redlining, SOC 2 / ISO evidence collection, policy verification       | Document-diffing specialist agents, citation-checking reviewers, air-gapped local models |
 
+### One Human Owns Entire Departments — Async, Text-Driven Collaboration
+
+Agent Harbor is built to empower **solo developers and very small teams** so that **a single human owns what previously required an entire department** (Engineering, Marketing, Finance, or Legal):
+
+- **Zero Intra-Department Human Coordination Overhead**: Scaling a company by adding headcount multiplies synchronous communication channels by $O(N^2)$ — meetings, status syncs, and handoffs slow execution to human calendar speed. When one human directs 20–200 concurrent agents across an entire department, coordination overhead drops to zero and the organization executes near the **maximum speed the agents are capable of**.
+- **Async, Text-Driven, Agent-Mediated Collaboration**: Every action, specification, plan, defect, financial ledger, and review verdict produced by any human or agent in the company is captured in **durable textual artifacts** (`specs/*.md`, `milestones/*.org`, `issues/*.md`, commit history, and `.ahr` session transcripts). When multiple humans collaborate across departments, they do not hold verbal status meetings — persistent oracle agents (`@coordinator`, `@spec-index`) and the Manager Agent continuously synthesize those artifacts and report concise, citation-backed briefings on demand (`ah session prompt @coordinator`, `ah spec ask`).
+- **Department-Owner & Zero-Human Workspace Templates**: Initialize workspaces with declarative templates (`ah workspace init --template <name>`) tailored either for **one-human department ownership** (`solo-full-company`, `engineering-department`, `marketing-and-docs`, `finance-and-legal`) or for **zero-human autonomous operation** (`zero-human-company`, `zero-human-maintainer`) where oracle question automation, multi-vendor review gates, and hard spend circuit-breakers run closed-loop.
+
 ---
 
 ## The Big Architectural Picture
