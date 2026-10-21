@@ -37,6 +37,6 @@ pub use grant::{Grant, is_canonical_rel_path, required_grants};
 pub use model::{
     AuditRecord, Digest32, Intent, OpArg, Operation, Plan, audit_record_digest,
     decode_audit_record, decode_intent, decode_operation, decode_plan, encode_intent, encode_plan,
-    frame, intent_id, plan_id,
+    frame, intent_id, plan_id, result_id,
 };
 pub use vocab::{CapabilityKind, Family, OpStatus, OperationKind};

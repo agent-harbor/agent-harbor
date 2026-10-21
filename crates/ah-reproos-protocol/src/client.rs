@@ -94,6 +94,9 @@ pub struct OpResult {
     pub status: OpStatus,
     pub detail: String,
     pub output: Vec<u8>,
+    /// The host's identity of this result (`model::result_id`), which a
+    /// later plan of the same session cites as `evidence`.
+    pub result: Digest32,
 }
 
 /// A decoded host response.
@@ -209,10 +212,18 @@ pub fn decode_response(request: &ProviderRequest, bytes: &[u8]) -> Result<Respon
                     Some(Value::Bytes(b)) => b.clone(),
                     _ => return Err(Refusal::malformed("result output is not bytes")),
                 };
+                let result: Digest32 = match r.get("result") {
+                    Some(Value::Bytes(b)) => b
+                        .clone()
+                        .try_into()
+                        .map_err(|_| Refusal::malformed("result id is not 32 bytes"))?,
+                    _ => return Err(Refusal::malformed("result has no result id")),
+                };
                 results.push(OpResult {
                     status,
                     detail: text_field(r, "detail")?,
                     output,
+                    result,
                 });
             }
             ResponseBody::Executed { results }

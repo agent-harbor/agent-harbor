@@ -50,7 +50,11 @@ The parts of the protocol that bind a provider:
   declares exactly what the host checks;
 - RFC 8949 core deterministic CBOR for operations, intents, plans and audit
   records, with the protocol's BLAKE3 identities;
-- length-prefixed framing and a client for the host's provider socket.
+- length-prefixed framing and a client for the host's provider socket;
+- result identities: every executed operation's result carries an identity
+  that a later plan of the same session cites as evidence, so the user
+  approves a plan together with the exact diff, test and preview results it
+  rests on.
 
 The client can build only provider requests (`hello`, `session.attach`,
 `plan.submit`, `plan.execute`). It has no way to construct a session, an

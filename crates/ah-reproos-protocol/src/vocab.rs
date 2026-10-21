@@ -97,6 +97,7 @@ wire_enum! {
         SourceRead => "source.read",
         SourceWrite => "source.write",
         SourceList => "source.list",
+        SourceDiff => "source.diff",
         BuildRun => "build.run",
         TestRun => "test.run",
         PreviewStart => "preview.start",
@@ -127,7 +128,7 @@ impl OperationKind {
         match self {
             OwnershipResolve => Family::Ownership,
             CheckoutCreate => Family::Checkout,
-            SourceRead | SourceWrite | SourceList => Family::Source,
+            SourceRead | SourceWrite | SourceList | SourceDiff => Family::Source,
             BuildRun => Family::Build,
             TestRun => Family::Test,
             PreviewStart | PreviewStop => Family::Preview,
