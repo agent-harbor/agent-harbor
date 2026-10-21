@@ -1,0 +1,267 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The provider client's requests and response decoding.
+//!
+//! Request bytes are checked against their exact deterministic CBOR
+//! encodings. The round-trip test runs the client over a real Unix
+//! `socketpair`. The other end is a scripted host thread that answers with
+//! responses shaped as the reference host (reprobuild
+//! `repro_agent_protocol/wire.nim`) encodes them. A scripted peer is used
+//! because the reference host is a Nim program in another repository;
+//! what is under test here is this client's framing and decoding, and the
+//! response shapes are fixed by that file. Wire agreement on records and
+//! identities is proven separately by the conformance corpus.
+
+mod support;
+
+use ah_reproos_protocol::cbor::{self, Value};
+use ah_reproos_protocol::client::{
+    ProviderClient, ProviderRequest, ResponseBody, decode_response, read_frame,
+};
+use ah_reproos_protocol::{
+    Family, Grant, OpStatus, Operation, OperationKind, Plan, RefusalReason, frame, hex, plan_id,
+};
+use support::TestLog;
+
+fn sample_plan() -> Plan {
+    Plan {
+        session_id: "s1-00".into(),
+        intent_id: [7u8; 32],
+        base_generation: "gen-1".into(),
+        operations: vec![Operation::new(OperationKind::BuildRun, "w2")],
+        declared_capabilities: vec![Grant::parse("build.run:hello").unwrap()],
+        evidence: vec![],
+    }
+}
+
+#[test]
+fn test_reproos_client_request_encodings() {
+    let mut log = TestLog::new("test_reproos_client_request_encodings");
+    let hello = ProviderRequest::Hello {
+        families: vec![Family::Source, Family::Checkout, Family::Source],
+    };
+    let enc = hex::encode(&hello.encode());
+    log.line(format!("hello {enc}"));
+    // {"kind": "hello", "protocol": 1, "families": ["checkout.v1", "source.v1"]}
+    // with keys in deterministic order: "kind" (4) < "families" (8) =
+    // "protocol" (8), then bytewise "families" < "protocol".
+    assert_eq!(
+        enc,
+        concat!(
+            "a3",
+            "646b696e64",
+            "6568656c6c6f",
+            "6866616d696c696573",
+            "82",
+            "6b636865636b6f75742e7631",
+            "69736f757263652e7631",
+            "6870726f746f636f6c",
+            "01"
+        ),
+        "{}",
+        log.hint()
+    );
+    let exec = ProviderRequest::Execute {
+        plan_id: [0xab; 32],
+        approval: Some("a-1".into()),
+    };
+    let v = cbor::decode(&exec.encode()).unwrap();
+    assert_eq!(v.get("kind"), Some(&Value::text("plan.execute")));
+    assert_eq!(v.get("plan"), Some(&Value::Text("ab".repeat(32))));
+    assert_eq!(v.get("approval"), Some(&Value::text("a-1")));
+    let exec_without = ProviderRequest::Execute {
+        plan_id: [0; 32],
+        approval: None,
+    };
+    let v = cbor::decode(&exec_without.encode()).unwrap();
+    assert_eq!(v.get("approval"), None, "{}", log.hint());
+    // The submitted plan is the canonical plan map, so the host computes
+    // the same PlanId the provider does.
+    let submit = ProviderRequest::SubmitPlan(sample_plan());
+    let v = cbor::decode(&submit.encode()).unwrap();
+    let plan_bytes = cbor::encode(v.get("plan").unwrap());
+    assert_eq!(
+        ah_reproos_protocol::decode_plan(&plan_bytes).unwrap(),
+        sample_plan(),
+        "{}",
+        log.hint()
+    );
+}
+
+fn ok(extra: Vec<(&str, Value)>, seq: u64) -> Vec<u8> {
+    let mut entries = vec![
+        ("outcome", Value::text("ok")),
+        ("auditSeq", Value::UInt(seq)),
+    ];
+    entries.extend(extra);
+    cbor::encode(&Value::text_map(entries))
+}
+
+#[cfg(unix)]
+#[test]
+fn test_reproos_client_round_trip_over_a_socket() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let mut log = TestLog::new("test_reproos_client_round_trip_over_a_socket");
+    let (client_end, mut host_end) = UnixStream::pair().unwrap();
+    let pid = plan_id(&sample_plan());
+    let host = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let responses = vec![
+            ok(
+                vec![(
+                    "families",
+                    Value::Array(vec![Value::text("build.v1"), Value::text("teleport.v1")]),
+                )],
+                0,
+            ),
+            ok(vec![], 1),
+            ok(
+                vec![
+                    ("plan", Value::Bytes(pid.to_vec())),
+                    ("approvalRequired", Value::Array(vec![])),
+                ],
+                2,
+            ),
+            ok(
+                vec![(
+                    "results",
+                    Value::Array(vec![Value::text_map([
+                        ("status", Value::text("completed")),
+                        ("detail", Value::text("")),
+                        ("output", Value::Bytes(b"built".to_vec())),
+                    ])]),
+                )],
+                4,
+            ),
+            cbor::encode(&Value::text_map([
+                ("outcome", Value::text("refused")),
+                ("reason", Value::text("approval-required")),
+                ("detail", Value::text("operations @[0]")),
+                ("auditSeq", Value::UInt(5)),
+            ])),
+        ];
+        for resp in responses {
+            let req = read_frame(&mut host_end).unwrap().expect("a request");
+            seen.push(cbor::decode(&req).expect("request is deterministic CBOR"));
+            host_end.write_all(&frame(&resp).unwrap()).unwrap();
+        }
+        seen
+    });
+
+    let mut client = ProviderClient::from_stream(client_end);
+    let r = client
+        .call(&ProviderRequest::Hello {
+            families: vec![Family::Build],
+        })
+        .unwrap();
+    assert_eq!(
+        r.body,
+        ResponseBody::Hello {
+            families: vec![Family::Build]
+        },
+        "an unknown served family is ignored; {}",
+        log.hint()
+    );
+    let r = client
+        .call(&ProviderRequest::Attach {
+            session: "s1-00".into(),
+            secret: "c0ffee".into(),
+        })
+        .unwrap();
+    assert_eq!((r.audit_seq, r.body), (1, ResponseBody::Ok));
+    let r = client.call(&ProviderRequest::SubmitPlan(sample_plan())).unwrap();
+    let ResponseBody::Submitted {
+        plan_id: got,
+        approval_required,
+    } = r.body
+    else {
+        panic!("unexpected {:?}; {}", r.body, log.hint());
+    };
+    assert_eq!(got, pid);
+    assert!(approval_required.is_empty());
+    let r = client
+        .call(&ProviderRequest::Execute {
+            plan_id: pid,
+            approval: None,
+        })
+        .unwrap();
+    let ResponseBody::Executed { results } = r.body else {
+        panic!("unexpected {:?}; {}", r.body, log.hint());
+    };
+    assert_eq!(results[0].status, OpStatus::Completed);
+    assert_eq!(results[0].output, b"built");
+    let r = client
+        .call(&ProviderRequest::Execute {
+            plan_id: pid,
+            approval: None,
+        })
+        .unwrap();
+    match r.body {
+        ResponseBody::Refused(e) => assert_eq!(e.reason, RefusalReason::ApprovalRequired),
+        other => panic!("unexpected {other:?}; {}", log.hint()),
+    }
+    let seen = host.join().unwrap();
+    let kinds: Vec<_> = seen
+        .iter()
+        .map(|v| match v.get("kind") {
+            Some(Value::Text(t)) => t.clone(),
+            _ => String::new(),
+        })
+        .collect();
+    log.line(format!("kinds {kinds:?}"));
+    assert_eq!(
+        kinds,
+        [
+            "hello",
+            "session.attach",
+            "plan.submit",
+            "plan.execute",
+            "plan.execute"
+        ],
+        "{}",
+        log.hint()
+    );
+}
+
+#[test]
+fn test_reproos_client_refuses_malformed_responses() {
+    let mut log = TestLog::new("test_reproos_client_refuses_malformed_responses");
+    let req = ProviderRequest::Attach {
+        session: "s".into(),
+        secret: "x".into(),
+    };
+    for (name, bytes) in [
+        (
+            "unknown reason",
+            cbor::encode(&Value::text_map([
+                ("outcome", Value::text("refused")),
+                ("reason", Value::text("because")),
+                ("auditSeq", Value::UInt(0)),
+            ])),
+        ),
+        (
+            "unknown outcome",
+            cbor::encode(&Value::text_map([
+                ("outcome", Value::text("maybe")),
+                ("auditSeq", Value::UInt(0)),
+            ])),
+        ),
+        (
+            "no audit seq",
+            cbor::encode(&Value::text_map([("outcome", Value::text("ok"))])),
+        ),
+        ("not CBOR", vec![0xff]),
+    ] {
+        log.line(name);
+        let err = decode_response(&req, &bytes).unwrap_err();
+        assert_eq!(
+            err.reason,
+            RefusalReason::Malformed,
+            "{name}; {}",
+            log.hint()
+        );
+    }
+}

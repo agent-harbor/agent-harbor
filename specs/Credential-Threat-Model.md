@@ -10,14 +10,14 @@ deployment.
 
 ## 1. Assets
 
-| Asset                                                                                  | Value to an attacker                                                                         | Lifetime / revocation                      |
-| -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| Long-lived issued tokens (e.g. Claude setup-tokens, scope `user:inference`)            | Free inference on the user's subscriptions; exhausting usage limits. Not account takeover    | ~1 year; revocable in the provider account |
-| Rotating OAuth credentials (Codex/ChatGPT, Gemini/Google)                              | Session-level access to provider features the CLI uses                                       | Rotating; revocable                        |
-| Hard credentials (TOTP seeds, soft-passkeys)                                           | **Account takeover** together with a password, or alone (passkey)                            | Until removed from the account             |
-| Vault passphrase                                                                       | With the device's `umk.json`, decrypts every vault object                                    | Until rotated                              |
-| `vault/umk.json` on each enrolled device (2SKD Secret Key + wrapped UMK + device keys) | With the passphrase, everything; without it, nothing (Argon2id)                              | Per device                                 |
-| Server API key (OSS)                                                                   | Read, overwrite or delete **ciphertext** on the relay (rollback, deletion); enroll executors | Until rotated on the server                |
+| Asset                                                                                               | Value to an attacker                                                                         | Lifetime / revocation                                                 |
+| --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Long-lived issued tokens (e.g. Claude setup-tokens, scope `user:inference`)                         | Free inference on the user's subscriptions; exhausting usage limits. Not account takeover    | ~1 year; revocable in the provider account                            |
+| OAuth logins (rotating: Codex/ChatGPT, Claude Code, `grok login`; non-rotating: Gemini/Google, agy) | Session-level access to provider features the CLI uses                                       | Rotating, or (Google) until revoked or unused for 6 months; revocable |
+| Hard credentials (TOTP seeds, soft-passkeys)                                                        | **Account takeover** together with a password, or alone (passkey)                            | Until removed from the account                                        |
+| Vault passphrase                                                                                    | With the device's `umk.json`, decrypts every vault object                                    | Until rotated                                                         |
+| `vault/umk.json` on each enrolled device (2SKD Secret Key + wrapped UMK + device keys)              | With the passphrase, everything; without it, nothing (Argon2id)                              | Per device                                                            |
+| Server API key (OSS)                                                                                | Read, overwrite or delete **ciphertext** on the relay (rollback, deletion); enroll executors | Until rotated on the server                                           |
 
 Hard credentials raise the stakes from inference abuse to losing accounts:
 controls that are optional for issued tokens are required before the product

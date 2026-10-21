@@ -234,6 +234,9 @@ members = [
   "crates/ah-remote-session-daemon",
   "crates/ah-repo",
   "crates/ah-repo-providers",
+  # ReproOS agent integration protocol, provider side: canonical records,
+  # identities, grants and the integration-host client.
+  "crates/ah-reproos-protocol",
   # REST API and TUI
   "crates/ah-rest-api-contract",
   "crates/ah-rest-client",
@@ -398,7 +401,7 @@ exclude = ["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.14"
+version = "0.6.15"
 # TODO: upgrade to "2024"
 edition = "2021"
 license = "AGPL-3.0-only"

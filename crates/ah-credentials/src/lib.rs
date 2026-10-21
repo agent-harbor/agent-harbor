@@ -75,7 +75,7 @@ pub use health::{
 pub use inbound_address::{
     AddressTemplate, InboundAddressError, LoginToken, ParsedInboundAddress, Purpose, UserSlug,
 };
-pub use kind::{CredentialKind, CredentialScope, ExecutorId};
+pub use kind::{CredentialKind, CredentialScope, ExecutorId, RefreshTokenSemantics};
 pub use limit_reset::{
     ExhaustedWindow, LimitReset, LimitWindow, ResetSource, UpstreamFault, classify_upstream_fault,
 };
