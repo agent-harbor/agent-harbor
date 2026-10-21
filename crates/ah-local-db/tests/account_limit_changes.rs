@@ -8,14 +8,18 @@
 //! # Mocks
 //!
 //! None. Each test runs the real store and the real watcher over a SQLite
-//! file. "Another process" is a second, independently opened
-//! [`Database`] on the same file: a separate pool whose commits reach the
-//! first database's connections exactly as `llm-api-proxy`'s do. Fixture
-//! accounts, devices and values are invented.
+//! file, or, for the PostgreSQL leg, over a fresh database of its own in the
+//! real PostgreSQL that `DATABASE_URL` names
+//! (`scripts/with-ephemeral-postgres.sh`). "Another process" is a second,
+//! independently opened [`Database`] on the same file or database: a
+//! separate pool whose commits reach the first database's connections
+//! exactly as `llm-api-proxy`'s do. Fixture accounts, devices and values
+//! are invented.
 
 #[path = "support/test_log.rs"]
 mod test_log;
 
+use std::str::FromStr as _;
 use std::time::Duration;
 
 use ah_account_limits::{
@@ -24,7 +28,10 @@ use ah_account_limits::{
 };
 use ah_local_db::{
     AccountLimitChange, AccountLimitStore, ChangeOrigin, DEFAULT_TENANT_ID, Database, PoolConfig,
+    PostgresConfig, SslMode,
 };
+use sqlx::ConnectOptions as _;
+use sqlx::postgres::PgConnectOptions;
 use test_log::TestLog;
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
@@ -286,4 +293,121 @@ async fn the_watcher_stops_without_subscribers_and_restarts() {
         .await
         .expect("record");
     assert_eq!(next_change(&mut again).await.origin, ChangeOrigin::Watcher);
+}
+
+/// `DATABASE_URL` with its database replaced by `database`.
+fn with_database(url: &str, database: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (url, None),
+    };
+    let (server, _) = base.rsplit_once('/').expect("DATABASE_URL names a database");
+    match query {
+        Some(query) => format!("{server}/{database}?{query}"),
+        None => format!("{server}/{database}"),
+    }
+}
+
+async fn open_postgres(url: &str) -> Database {
+    let config = PostgresConfig {
+        pool: PoolConfig {
+            min_connections: 1,
+            max_connections: 4,
+            connect_timeout: 10,
+            ..Default::default()
+        },
+        ssl_mode: SslMode::Prefer,
+        require_ssl: false,
+        ..Default::default()
+    };
+    Database::open_postgres(url, &config)
+        .await
+        .expect("postgres opens and migrates")
+}
+
+/// The PostgreSQL watcher (`POSTGRES_FINGERPRINT`, a digest of every row's
+/// `xmin`) sees another pool's window and facts writes, and an `UPDATE` that
+/// leaves every `updated_at_ms` as it was, which a fingerprint of row counts
+/// and the newest `updated_at_ms` would miss; an idle database announces
+/// nothing. A fingerprint query that failed would be logged and ignored, so
+/// it would show here as a missing notification.
+///
+/// The test owns a fresh database: the fingerprint covers whole tables, and
+/// other tests writing to the shared one would make "idle" untestable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_postgres_watcher_sees_other_connections_writes() {
+    let mut log = TestLog::new("account-limit-changes-postgres");
+    let admin_url = std::env::var("DATABASE_URL").expect(
+        "DATABASE_URL must name a real PostgreSQL (scripts/with-ephemeral-postgres.sh); refusing \
+         a vacuous pass",
+    );
+    assert!(
+        admin_url.starts_with("postgres"),
+        "DATABASE_URL must be PostgreSQL"
+    );
+    let admin = PgConnectOptions::from_str(&admin_url).expect("parse DATABASE_URL");
+    let database = format!("al_changes_{}", uuid::Uuid::new_v4().simple());
+    let mut admin_connection = admin.connect().await.expect("connect admin");
+    sqlx::query(&format!("CREATE DATABASE {database}"))
+        .execute(&mut admin_connection)
+        .await
+        .expect("create database");
+    log.record(format!("created {database}"));
+    let url = with_database(&admin_url, &database);
+
+    let outcome = tokio::spawn(async move {
+        let daemon = open_postgres(&url).await;
+        let other_process = open_postgres(&url).await;
+        let mut log = TestLog::new("account-limit-changes-postgres-run");
+
+        let mut watched = daemon.watch_account_limit_changes();
+        // Let the watcher take its baseline before writing.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        AccountLimitStore::new(other_process.pool())
+            .record_observation(
+                DEFAULT_TENANT_ID,
+                &observation("claude:pg-a", 10.0, NOW),
+                None,
+                NOW,
+            )
+            .await
+            .expect("record from the other pool");
+        let change = next_change(&mut watched).await;
+        log.record(format!("watched window: {change:?}"));
+        assert_eq!(change.origin, ChangeOrigin::Watcher);
+
+        AccountLimitStore::new(other_process.pool())
+            .upsert_credential_facts(DEFAULT_TENANT_ID, &facts("claude:pg-a", NOW + 1), NOW + 1)
+            .await
+            .expect("facts from the other pool");
+        let change = next_change(&mut watched).await;
+        log.record(format!("watched facts: {change:?}"));
+        assert_eq!(change.origin, ChangeOrigin::Watcher);
+
+        assert_quiet(&mut watched, Duration::from_millis(2_500), "idle").await;
+
+        // Same row count, same newest updated_at_ms: only xmin changes.
+        let updated = sqlx::query(
+            "UPDATE account_limit_windows SET used_percent = 55.0 WHERE account_id = $1",
+        )
+        .bind("claude:pg-a")
+        .execute(other_process.pool())
+        .await
+        .expect("update without restamping");
+        assert_eq!(updated.rows_affected(), 1);
+        let change = next_change(&mut watched).await;
+        log.record(format!("watched unstamped update: {change:?}"));
+        assert_eq!(change.origin, ChangeOrigin::Watcher);
+
+        assert_quiet(&mut watched, Duration::from_millis(2_500), "idle again").await;
+    })
+    .await;
+
+    sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .execute(&mut admin_connection)
+        .await
+        .expect("drop database");
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error.into_panic());
+    }
 }
