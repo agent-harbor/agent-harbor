@@ -42,17 +42,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Runner-mode switch (metacraft-dev-guidelines ci-workflow-standards.md,
-  # "The CI_RUNNER_MODE runner-mode switch").
-  choose-runner:
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
-    with:
-      preferred: ubuntu-latest
-      fallback: '["self-hosted","linux","x64"]'
-
   detect:
-    needs: choose-runner
-    runs-on: ${{ fromJson(needs.choose-runner.outputs.runs_on) }}
+    # Runner-mode switch, inline form (metacraft-dev-guidelines
+    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"):
+    # only CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or
+    # any other value resolves to the self-hosted labels (fail-safe). No
+    # preflight job, so a saturated fleet does not queue a job twice.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     timeout-minutes: 5
     outputs:
       should_run: ${{ steps.gate.outputs.should_run }}

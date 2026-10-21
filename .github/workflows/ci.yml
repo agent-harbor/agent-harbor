@@ -1883,7 +1883,7 @@ jobs:
     # Not on pushes to `agents`; see the `push` trigger above.
     if: github.event_name != 'push'
     name: Cache substitution | windows-x64
-    # Self-hosted, and deliberately NOT through `choose-windows-runner`: the
+    # Self-hosted, and deliberately NOT through the CI_RUNNER_MODE switch: the
     # shared cache is reachable only from the fleet (repro-cache resolves to a
     # NetBird address; the Windows guests reach it through the host's
     # listener), and every portable record is scoped to its build platform, so
