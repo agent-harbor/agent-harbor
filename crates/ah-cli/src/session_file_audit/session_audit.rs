@@ -139,8 +139,11 @@ pub(crate) enum SessionOutcome {
         ahr_expected: u64,
         ahr_events: u64,
     },
-    /// The session holds no record at all (an empty file, or a store
-    /// session without messages): nothing to convert, and no failure.
+    /// Nothing to convert, and no failure: the session holds no record at
+    /// all (an empty file, or a store session without messages), or only the
+    /// agent's own non-conversational records (a Claude Code transcript of
+    /// `permission-mode`, `cost-state` and `file-history-snapshot` records),
+    /// which are still counted.
     Empty,
     /// The read refused the input, or failed.
     ParseFailed { class: String },
@@ -318,6 +321,16 @@ pub(crate) async fn audit_session(
     }
     let pollution = roots.classify(&pollution);
     let (record_counts, classes) = account_records(scanned.structure.as_ref(), &session);
+    if session.timeline.events.is_empty() {
+        // The read found only the agent's own non-conversational records (R2
+        // of Native-Session-Migration.md): nothing to convert or import, and
+        // no failure. The records are still accounted for, by signature.
+        return SessionAudit {
+            record_counts,
+            classes,
+            ..SessionAudit::ended(version, pollution, SessionOutcome::Empty)
+        };
+    }
     let mut phase_failures = Vec::new();
 
     // Phase 2: provenance (§3). The import is keyed by the native id.

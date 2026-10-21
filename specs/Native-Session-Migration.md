@@ -136,6 +136,42 @@ A parse is a hard error when it yields zero events, or when more than half of
 the non-empty lines fail to parse. Per-line parse failures are counted and
 reported once in the summary, not logged one per line.
 
+Zero events means no record the source agent is known to write. A file whose
+records are all the agent's own non-conversational ones has nothing to
+convert, which is not an error: it reads as an empty session, with its
+records counted and no conversation events. Telling such a file from the
+wrong file, or the wrong `--agent`, takes the format's record vocabulary.
+Today that vocabulary is pinned for Claude Code only: its top-level `type`
+values, listed in
+[docs/research/Claude-Session-File-Format.md](../docs/research/Claude-Session-File-Format.md)
+under "Non-message records". So a Claude Code transcript of only `mode`,
+`permission-mode`, `cost-state`, `last-prompt`, `file-history-snapshot` or
+`system` records is an empty session. A file of records Claude Code does not
+write is still refused. For every other agent, zero conversation events
+remains a refusal until fixtures pin that agent's non-conversational records
+too. Example: an AntiGravity transcript of only `SYSTEM_MESSAGE` scaffolding.
+
+A read of a native file is deterministic: the same file always yields the
+same events, however loaded the host is. The parser reads the file once, to
+its end. Nothing about the result depends on wall-clock time: the read never
+ends because the parser has been quiet for a while. Records the parser holds
+back are released, in file order, before the read returns. Two examples:
+
+- Claude Code records whose `parentUuid` names a record the file does not
+  hold, such as a sub-agent transcript's first record or a resumed or
+  compacted session's root.
+- A last line without a newline, which stays unread.
+
+A record whose parent comes later in the same file still waits for it, so
+the causal order of Claude Code's inverted batches is restored. A parser
+that stops before the end of the input, such as a SQLite store that cannot
+be scanned, fails the read rather than returning a prefix of the session.
+A source that cannot be opened and read (missing, a directory, or not
+readable by the user) fails the read at once: a live watcher waits for such
+a source to become readable, and a complete one never will.
+Live tailing of a file an agent is still writing keeps its time-bounded
+holds.
+
 ### R3 — Session identity comes from the source (T4)
 
 The session ID is taken from, in order:
@@ -349,6 +385,11 @@ All in this repository:
   [claude_code/installed_version.rs](../crates/ah-agents/src/claude_code/installed_version.rs).
   Verification:
   [claude_code/session_verify.rs](../crates/ah-agents/src/claude_code/session_verify.rs).
+- One-shot reads of a complete file (R2):
+  [session_watchers/one_shot.rs](../crates/ah-agents/src/session_watchers/one_shot.rs)
+  (`read_complete_session_file`, `holds_recognized_records`), with the
+  watchers' `prepare_complete_read` / `has_read_to_end`. Its tests are in
+  [one_shot_tests.rs](../crates/ah-agents/src/session_watchers/one_shot_tests.rs).
 - CLI: [session_file_cmd.rs](../crates/ah-cli/src/session_file_cmd.rs)
   (`ah session-file`: resolution, sniffing, conversion) and
   [session_migrate_cmd.rs](../crates/ah-cli/src/session_migrate_cmd.rs)

@@ -1,0 +1,74 @@
+#+TITLE: On Linux without a Secret Service the chat-history master key silently falls back to a user-readable key file, and no vault-backed headless custody path is documented
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ 428470974 (HBR5 run on a headless Linux executor host)
+  :area: crates/ah-local-db/src/chat_history_keys.rs (=ChatHistoryMasterKeyLoader=, the no-Secret-Service fallback), specs/Encrypted-Chat-History-Database.md §2.2 "Key storage", specs/Sensitive-Store-Key-Custody.md
+  :END:
+
+* Observed
+
+  On a headless Linux host with no Secret Service on the session bus, every
+  =ah chat-history status= and =ah chat-history search= prints a warning that
+  the chat-history master key is kept in a key file
+  (=~/.local/state/agent-harbor/chat-history.master.key=, mode =0600=) because
+  no Secret Service is configured. Nothing was configured to ask for this: the
+  host uses the default =[history] key-storage = "os-store"=. The loader
+  provisioned the file key on first use and keeps using it. Any process running
+  as the user can read the file, and with it every stored conversation.
+
+  The behaviour matches the spec currently in effect:
+  =specs/Encrypted-Chat-History-Database.md= §2.2 "Key storage" says Linux
+  "uses the =0600= key file only when =key-storage = "file"= is configured or
+  when no Secret Service exists (connecting to it fails), and logs a warning".
+  The defect is that this default contradicts the custody requirements below,
+  and that the spec gives a headless host no other path.
+
+* Expected
+
+  - =specs/Sensitive-Store-Key-Custody.md= KC-AREQ1 (proposed): "a process
+    running as the user that is not an Agent Harbor binary cannot obtain a
+    store's read key without a prompt or confirmation the user can see. Where
+    a platform cannot meet this, the product says so in =ah doctor= and in the
+    setup flow." A file key provisioned by default meets neither half: it is
+    readable silently, and the only notice is a log warning after the fact.
+  - =specs/Sensitive-Data-Sources.md= SDS-AREQ1: same-user malware harvesting
+    the store must meet "real friction"; a plain file next to the database
+    gives none.
+  - Proposed contract:
+    1. With the default =key-storage = "os-store"=, a Linux host with no
+       Secret Service refuses to provision or use a file key. The error says
+       why and names the two remedies: the vault-backed path below, or an
+       explicit =key-storage = "file"= opt-in, which accepts the weaker
+       custody and is reported by =ah doctor=.
+    2. A documented headless-Linux custody path that is vault-backed: the
+       master key wrapped under the vault (unlocked through the normal vault
+       unlock, =AH_VAULT_PASSPHRASE= or the passphrase file on a headless
+       host, as the bundle import already does), so the key at rest is never
+       a plain user-readable file.
+    3. §2.2 "Key storage" updated to state both, and the threat-model line in
+       the overview ("or, on Linux only, a =0600= key file when configured or
+       when no Secret Service exists") updated to match.
+
+* Migration constraint
+
+  Existing hosts already hold history sealed under a file key (the HBR5
+  executor host does). The change must not strand them: a host whose file key
+  already exists keeps reading it until the key is migrated into the new
+  custody path (imported, read back, confirmed, then the file deleted, as §2.2
+  already does for macOS and Windows), and the refusal applies only to
+  provisioning a new file key without opt-in. Do not move or delete an
+  existing key file by hand.
+
+* Suggested direction
+
+  - In =ChatHistoryMasterKeyLoader=, split "no Secret Service" into "existing
+    file key: use it, warn, offer migration" and "no key yet: refuse unless
+    =key-storage = "file"=".
+  - Add the vault-wrapped custody option (a third =key-storage= value, for
+    example ="vault"=) and an =ah chat-history= or =ah doctor= step that
+    migrates a file key into it.
+  - Report the effective custody in =ah chat-history status --json= and
+    =ah doctor=.

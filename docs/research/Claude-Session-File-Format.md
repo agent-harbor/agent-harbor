@@ -328,6 +328,64 @@ Claude sessions use a sophisticated threading model to track conversation flow:
 - Allows for handling interruptions and context switches
 - Maintains conversation coherence across complex interactions
 
+### Chains that leave the file
+
+A `parentUuid` does not always name a record in the same file:
+
+- **Sub-agent transcripts** live at
+  `<project>/<session-id>/subagents/agent-<agent-id>.jsonl`. Every record
+  carries `agentId` and `isSidechain: true`. The first record's `parentUuid`
+  names a record in the parent session's file, so in its own file the whole
+  sub-agent conversation hangs from a parent that is missing.
+- **Resumed, forked and compacted sessions** start a chain part-way through
+  the file whose root's parent is in another file, or nowhere.
+
+A reader that orders records by the chain must treat a parent the file does
+not hold as a root. Agent Harbor's one-shot read does this
+(`ParentChainGate::for_complete_file`): it knows every `uuid` in a complete
+file, so such a record passes at once, in file order. A live watcher cannot
+know whether the parent is still to come, so it holds the record for up to
+5 s (`CAUSAL_HOLD_LIMIT`).
+
+## Non-message records
+
+<!-- cspell:ignore atis -->
+
+Only `user` and `assistant` records carry conversation. Claude Code also
+writes session metadata into the transcript under other top-level `type`
+values. Agent Harbor reads them, forwards them as non-conversational events,
+and recognizes them as Claude Code's own (`CLAUDE_RECORD_TYPES` in
+`crates/ah-agents/src/session_watchers/claude_code.rs`).
+
+The list below is what the import audit found in Claude Code 2.1.170 to
+2.1.300 transcripts (record types only, no content), plus `summary` from
+older versions:
+
+- `system`
+- `summary`
+- `attachment`
+- `agent-name`
+- `ai-title`
+- `api-request`, `api-request-blob`, `api-request-shape`
+- `atis-latch`
+- `bridge-session`
+- `cost-state`
+- `file-history-delta`, `file-history-snapshot`
+- `fork-context-ref`
+- `history-suppression`
+- `last-prompt`
+- `mode`
+- `permission-mode`
+- `pr-link`
+- `queue-operation`
+
+A transcript can hold nothing but such records, for example `mode`,
+`permission-mode`, `cost-state`, `last-prompt`, `file-history-snapshot` and
+`system/informational`. It is a session with nothing to convert, not a
+malformed file (Native-Session-Migration.md R2). A `type` missing from the
+list makes such a transcript a refused read, which the audit reports with
+the record's signature. The type is then added to the list.
+
 ## Git Integration
 
 Each entry captures git repository state:

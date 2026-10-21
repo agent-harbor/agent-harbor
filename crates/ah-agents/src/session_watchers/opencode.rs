@@ -366,6 +366,10 @@ pub struct OpenCodeSessionWatcher {
     running: Arc<AtomicBool>,
     /// Progress counters shared with the spawned watch loop.
     progress: WatchProgress,
+    /// Whether the store is read once as a complete source
+    /// ([`SessionFileWatcher::prepare_complete_read`]): a SQLite scan that
+    /// fails then ends the read instead of being retried on the next poll.
+    complete_read: bool,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -397,6 +401,13 @@ struct WatchProgress {
     /// the source has been consumed, and claiming otherwise would let a caller
     /// stop the watcher before it had read anything.
     caught_up: Arc<AtomicBool>,
+    /// Whether a completed scan pass has found nothing new to emit, records
+    /// it deferred aside. Backs [`SessionFileWatcher::has_read_to_end`]: in a
+    /// complete store a deferred record (a part OpenCode never finished
+    /// writing) will never complete, so a one-shot read stops here instead of
+    /// waiting for `caught_up`. Once set it stays set; the store is not
+    /// expected to grow under a one-shot read.
+    reached_end: Arc<AtomicBool>,
 }
 
 impl WatchProgress {
@@ -427,7 +438,23 @@ impl WatchProgress {
     /// assistant message it is waiting for is still mid-stream.
     fn scan_completed(&self, emitted: usize, deferred: usize) {
         self.caught_up.store(emitted == 0 && deferred == 0, Ordering::Relaxed);
+        if emitted == 0 {
+            self.reached_end.store(true, Ordering::Relaxed);
+        }
     }
+
+    fn has_reached_end(&self) -> bool {
+        self.reached_end.load(Ordering::Relaxed)
+    }
+}
+
+/// How the SQLite watch loop reads the store: whether it skips what is
+/// already there, and whether the store is complete
+/// ([`OpenCodeSessionWatcher::complete_read`]).
+#[derive(Debug, Clone, Copy)]
+struct SqliteWatchMode {
+    start_from_end: bool,
+    complete_read: bool,
 }
 
 /// The outcome of one scan of the OpenCode SQLite store.
@@ -539,6 +566,7 @@ impl OpenCodeSessionWatcher {
             session_id,
             running: Arc::new(AtomicBool::new(false)),
             progress: WatchProgress::default(),
+            complete_read: false,
             shutdown_tx: None,
         }
     }
@@ -1501,8 +1529,12 @@ impl OpenCodeSessionWatcher {
         progress: WatchProgress,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
+        mode: SqliteWatchMode,
     ) {
+        let SqliteWatchMode {
+            start_from_end,
+            complete_read,
+        } = mode;
         // Logical row/call identity -> the exact payload, highest lifecycle,
         // and whether this watcher actually emitted the call's ToolUse.
         let mut seen_parts: HashMap<SqlitePartIdentity, SeenSqlitePart> = HashMap::new();
@@ -1523,6 +1555,16 @@ impl OpenCodeSessionWatcher {
             }
 
             if !db_path.exists() {
+                if complete_read {
+                    // A complete store that is gone cannot be read to its
+                    // end; closing the channel tells the reader so.
+                    warn!(
+                        path = %db_path.display(),
+                        "OpenCodeSessionWatcher: SQLite store vanished during a complete read"
+                    );
+                    running.store(false, Ordering::Relaxed);
+                    return;
+                }
                 // Nothing to consume yet, and nothing learned about whether we
                 // are caught up — leave the flag as it stands.
                 tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
@@ -1553,6 +1595,17 @@ impl OpenCodeSessionWatcher {
                         progress.set_events_seen(event_index);
                     }
                     progress.scan_completed(emitted, scan.deferred);
+                }
+                Err(e) if complete_read => {
+                    // Nobody writes a complete store, so a failed scan will
+                    // fail again: end the read, which the reader reports as
+                    // incomplete, rather than retry it forever.
+                    warn!(
+                        path = %db_path.display(),
+                        "OpenCodeSessionWatcher: SQLite read failed during a complete read: {e}"
+                    );
+                    running.store(false, Ordering::Relaxed);
+                    return;
                 }
                 Err(e) => {
                     // A single failed read is normal (the store is written
@@ -1866,6 +1919,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         let session_id = self.session_id.clone();
         let running = self.running.clone();
         let progress = self.progress.clone();
+        let complete_read = self.complete_read;
 
         // Detect format: 1.2.x uses SQLite DBs; 1.1.x uses
         // storage/session/{projectID}/ses_*.json path structure.
@@ -1887,7 +1941,10 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                     progress,
                     event_tx,
                     shutdown_rx,
-                    start_from_end,
+                    SqliteWatchMode {
+                        start_from_end,
+                        complete_read,
+                    },
                 )
                 .await;
             });
@@ -1970,6 +2027,16 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
     /// count against a database file's length and therefore never be true.
     fn is_caught_up(&self) -> bool {
         self.progress.is_caught_up()
+    }
+
+    fn prepare_complete_read(&mut self) {
+        self.complete_read = true;
+    }
+
+    /// A completed scan found nothing new, even if it deferred a part that is
+    /// still streaming: in a complete store that part will never finish.
+    fn has_read_to_end(&self) -> bool {
+        self.progress.has_reached_end()
     }
 }
 
@@ -3128,6 +3195,47 @@ mod tests {
         }
 
         watcher.stop().await.expect("Failed to stop");
+    }
+
+    /// A one-shot read of a complete store returns even when the store holds
+    /// a part OpenCode never finished writing (a text part without
+    /// `time.end`): the watcher defers it, so it never reports itself caught
+    /// up, but it has read the store to its end.
+    #[tokio::test]
+    async fn complete_read_returns_when_a_part_never_finished_streaming() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        let unfinished = serde_json::json!({
+            "id": "prt_unfinished", "sessionID": "ses_sqlite", "messageID": "msg_tool",
+            "type": "text", "text": "partial", "time": {"start": 3, "end": null}
+        });
+        conn.execute(
+            "INSERT INTO part (id, session_id, message_id, data, time_created) \
+             VALUES ('prt_unfinished', 'ses_sqlite', 'msg_tool', ?1, 3)",
+            rusqlite::params![unfinished.to_string()],
+        )
+        .expect("insert unfinished part");
+        drop(conn);
+
+        let mut watcher = OpenCodeSessionWatcher::new_pinned(db_path, "ses_sqlite".to_string());
+        let events = timeout(
+            Duration::from_secs(60),
+            crate::session_watchers::read_complete_session_file(&mut watcher),
+        )
+        .await
+        .expect("a complete read must not wait for a part that will never finish")
+        .expect("read");
+
+        assert_eq!(
+            events.len(),
+            3,
+            "the finished parts: the user text, and the tool part as call and result: {events:#?}"
+        );
+        assert!(
+            !watcher.is_caught_up(),
+            "the deferred part still keeps a live drain waiting"
+        );
     }
 
     /// Regression: `is_caught_up` must be answerable for a watcher whose
