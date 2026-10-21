@@ -650,7 +650,7 @@ hosts.
 
 ** FSA2: Converter fixes from the Linux stores
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA1
 :complexity: large
 :END:
