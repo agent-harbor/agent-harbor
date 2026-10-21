@@ -415,10 +415,17 @@ group (the deny-list), or an account that can read an enrollment's identity
 key or bootstrap handoff or the enrollment registry, or connect to the control
 socket (asked of the operating system: mode bits on Unix, an impersonated open
 on Windows; `session_identity::refuse_daemon_equivalent_account`). The refusal
-is `session_identity_refused`, terminal at the gateway. Privilege the account
-can gain is not consulted: an image that grants the session account
-passwordless `sudo` (the images do today) gives its agents the daemon's
-identity whatever this check finds; that gap is open
+is `session_identity_refused`, terminal at the gateway.
+
+**This isolation is not complete.** Privilege the account can gain is not
+consulted, and the executor images grant the `agent` session account
+passwordless `sudo` on purpose (development VMs and recipes need it): an agent
+there can read the identity key as root, whatever this check finds. The owner
+decided on 2026-10-21 to keep that grant and to move the executor's identity
+key out of root's reach instead (a TPM- or KMS-backed key, or a key held on a
+separate VM or host), in an infrastructure batch after Batch E2. Until then an
+executor whose session account can become root must be treated as one whose
+agents can act with its identity
 (`issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org`).
 
 ### 2.4 Automatic enrollment — the default path for a user's own machine

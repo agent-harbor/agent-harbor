@@ -2396,7 +2396,11 @@ logon token can actually read the daemon's identity (an unfiltered token); a
 UAC-filtered one passes, as above. The refusal is checked before an agent or a
 hosted workspace operation runs, answers `session_identity_refused` (terminal:
 a redelivery is refused the same way), and, like the deny-list, has no
-configuration switch.
+configuration switch. It asks what the account can read, not what it can become:
+the executor images give the `agent` account passwordless `sudo`, so on them
+the key is not yet out of an agent's reach; the key moves out of root's reach
+in a later batch
+([Executor-Enrollment.md §2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)).
 
 The deny-list bounds the damage; it does not replace the pin. A repo-scoped
 value naming another _ordinary_ account on the host is still a redirection, and
