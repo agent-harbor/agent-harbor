@@ -23,7 +23,7 @@ const manrope = Manrope({
 export const metadata: Metadata = {
   title: siteName,
   description:
-    'Deploy, observe, and debug complex engineering workflows in a sandboxed environment 10x more performant than git worktrees.',
+    'Efficiently manage hundreds of concurrent agents on tasks across development, marketing, finance and legal. A one stop solution for building fully agentic companies.',
   openGraph: {
     url: siteUrl,
     images: [

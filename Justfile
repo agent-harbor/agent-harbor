@@ -1373,6 +1373,61 @@ test-platform *args:
     fi
     exec just test-platform-impl platform "$@"
 
+# TPWI M27's consent-copy gate, parent half.
+#
+# Four of the seven user-visible surface classes the spec enumerates live in THIS
+# repository: product docs, SDK examples, quick-starts and in-product
+# micro-copy. The platform test
+# (`ah-platform-api::tpwi_m27_consent_copy`) owns the rule and the
+# platform-resident surfaces; this owns the parent-resident walk. Neither tree
+# can read both in every checkout, and a gate that skips when a tree is absent
+# is a false green.
+#
+# The prohibited phrases and the parent surface list are READ OUT of the
+# platform module rather than restated, so the two walks cannot disagree about
+# what they are looking for — which is the failure the whole milestone is about,
+# one level up. `--self-test` calibrates the scanner on a known-present positive
+# per phrase and a known-absent negative before the walk, because "found no
+# violations" and "read nothing" are the same output.
+#
+# Exit 2 means the rule could not be read (platform absent, or the extraction
+# found less than its floor); exit 1 means violations.
+check-consent-copy:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{root-dir}}"
+    python3 scripts/check-consent-copy.py --self-test
+    python3 scripts/check-consent-copy.py
+
+# The embed SDK's build order, which M27 had to introduce (M14 residual 1).
+#
+# `@agent-harbor/embed` now DEPENDS on `@agent-harbor/embed-protocol`: the
+# site-side enforcement layer calls `manifestAgreementDefects` from its own
+# initialization and refuses to initialize when the consented manifest document
+# and the site's declaration disagree. M14 shipped that comparison and declined
+# to wire it, because wiring it needs a `package.json` dependency, a `yarn.lock`
+# entry **and** this build order — `embed-protocol`'s `package.json` resolves to
+# `dist/`, so `embed` cannot type-check or run until the protocol package has
+# been emitted.
+#
+# Declared as a recipe rather than left to a `pre`-script because Yarn 4 runs no
+# `pretest`/`pretypecheck` hook: an ordering that exists only in a developer's
+# habit is an ordering that is not enforced.
+js-libs-embed-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{root-dir}}"
+    # 1. The dependency, first. Its own suite also runs here, because a protocol
+    #    package that does not build is the cause of every failure downstream and
+    #    reading it off `embed`'s errors wastes a round.
+    yarn workspace @agent-harbor/embed-protocol run build
+    yarn workspace @agent-harbor/embed-protocol run typecheck:tests
+    yarn workspace @agent-harbor/embed-protocol run test
+    # 2. Then the dependent.
+    yarn workspace @agent-harbor/embed run typecheck
+    yarn workspace @agent-harbor/embed run typecheck:tests
+    yarn workspace @agent-harbor/embed run test
+
 # Re-render every artifact the platform generator writes into BOTH repositories
 # and require each committed copy to be byte-identical to the render.
 #

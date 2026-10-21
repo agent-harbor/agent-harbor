@@ -98,6 +98,8 @@ struct RunningServer {
     seeded_at_ms: i64,
     /// The server's registry file (`accounts.toml`).
     accounts_file: std::path::PathBuf,
+    /// The server's registry, for rewriting a credential.
+    credentials: CredentialsConfig,
     handle: JoinHandle<()>,
     _temp: tempfile::TempDir,
 }
@@ -348,6 +350,12 @@ async fn seed_store(db: &Database, now: i64) {
 }
 
 async fn start_server(api_key: Option<&str>) -> RunningServer {
+    start_server_with(api_key, None).await
+}
+
+/// A server whose registry facts are derived on `facts_device` (AL6), when
+/// given; `None` derives nothing, as the AL3 tests expect.
+async fn start_server_with(api_key: Option<&str>, facts_device: Option<&str>) -> RunningServer {
     let temp = tempfile::tempdir().expect("tempdir");
     let credentials = CredentialsConfig {
         storage_path: Some(temp.path().join("credentials")),
@@ -355,6 +363,7 @@ async fn start_server(api_key: Option<&str>) -> RunningServer {
     };
     seed_registry(&credentials).await;
     let accounts_file = credentials.accounts_file().expect("the registry path");
+    let credentials_for_test = credentials.clone();
 
     let database_path = temp.path().join("daemon.sqlite");
     let config = ServerConfig {
@@ -362,6 +371,7 @@ async fn start_server(api_key: Option<&str>) -> RunningServer {
         database_path: database_path.to_string_lossy().to_string(),
         recordings_dir: Some(temp.path().join("recordings")),
         credential_registry: Some(credentials),
+        account_limits_device_id: facts_device.map(str::to_string),
         api_key: api_key.map(str::to_string),
         ..ServerConfig::default()
     };
@@ -420,6 +430,7 @@ async fn start_server(api_key: Option<&str>) -> RunningServer {
         server_db,
         seeded_at_ms,
         accounts_file,
+        credentials: credentials_for_test,
         handle,
         _temp: temp,
     }
@@ -1409,4 +1420,109 @@ fn sample_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
     }
+}
+
+/// The device the AL6 server derives its registry's credential facts on.
+const FACTS_DEVICE: &str = "dev-al6-daemon-fixture";
+
+/// The credential facts of `account_id` on `device` in a list or snapshot.
+fn device_facts<'a>(list: &'a Value, account_id: &str, device: &str) -> Option<&'a Value> {
+    find(list, account_id)["credentials"]
+        .as_array()
+        .expect("credentials")
+        .iter()
+        .find(|facts| facts["device_id"] == device)
+}
+
+/// AL6: a server holding the registry derives its accounts' credential
+/// facts at start, and rewriting a credential with a new expiry produces
+/// `credentials_updated` on the SSE stream with the new
+/// `access_expires_at_ms`, through the real file watcher and the notifying
+/// store. Nothing secret appears in any frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_registry_change_updates_credential_facts_over_sse() {
+    let server = start_server_with(None, Some(FACTS_DEVICE)).await;
+    let mut log = FailureLog::new("account_limits_api", "al6_registry_change_sse");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+
+    // The fixture's claude:idle states 2100-01-01 as its access expiry.
+    const FIXTURE_EXPIRY_MS: i64 = 4_102_444_800_000;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let list = loop {
+        let list = get_json(&http, &server.url(""), &auth).await;
+        if device_facts(&list, "claude:idle", FACTS_DEVICE).is_some() {
+            break list;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the facts are derived at start"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    log.record(format_args!("list: {list}"));
+    assert_no_secret("list", &list.to_string());
+    let idle = device_facts(&list, "claude:idle", FACTS_DEVICE).expect("derived facts");
+    assert_eq!(idle["access_expires_at_ms"], FIXTURE_EXPIRY_MS);
+    assert_eq!(idle["source"], "credential_metadata");
+    let api_key = device_facts(&list, "gemini:api-key", FACTS_DEVICE).expect("derived facts");
+    assert_eq!(api_key["credential_kind"], "static-key");
+    assert_eq!(
+        api_key["access_expires_at_ms"],
+        Value::Null,
+        "a key states no expiry"
+    );
+    // The AL3 fixture's facts of another device are kept beside the derived ones.
+    let work_a = find(&list, "claude:work-a");
+    assert_eq!(
+        work_a["credentials"].as_array().expect("credentials").len(),
+        2
+    );
+
+    let mut events = SseReader::open(&http, &server.url("/events"), &auth).await;
+    let snapshot = events.next_event(Duration::from_secs(5)).await.expect("the snapshot");
+    assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
+    assert_no_secret("snapshot", &snapshot.raw);
+
+    // Re-login: the credential is rewritten with a new expiry.
+    let new_expiry_ms = (now_ms() / 1000 + 5 * 3600) * 1000;
+    let idle_account = Account::new("idle".to_string(), AgentSoftware::Claude);
+    ah_credentials::storage::write_account_credentials(
+        &server.credentials,
+        &idle_account,
+        &serde_json::json!({ "claudeAiOauth": {
+            "accessToken": SECRET_MARKERS[4],
+            "expiresAt": new_expiry_ms
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("rewrite the credential");
+    let written = tokio::time::Instant::now();
+
+    let update = loop {
+        let frame = events
+            .next_event(Duration::from_secs(10).saturating_sub(written.elapsed()))
+            .await
+            .expect("credentials_updated within 10 s of the rewrite");
+        log.record(format_args!("frame: {}", frame.raw));
+        assert_no_secret("frame", &frame.raw);
+        if frame.event.as_deref() != Some("credentials_updated") {
+            continue;
+        }
+        let update = frame_json(&frame);
+        if update["account_id"] == "claude:idle" {
+            break update;
+        }
+    };
+    let facts = update["credentials"]
+        .as_array()
+        .expect("credentials")
+        .iter()
+        .find(|facts| facts["device_id"] == FACTS_DEVICE)
+        .expect("this device's facts");
+    assert_eq!(facts["access_expires_at_ms"], new_expiry_ms);
+    assert_eq!(facts["source"], "credential_metadata");
+    assert!(written.elapsed() <= Duration::from_secs(10));
 }

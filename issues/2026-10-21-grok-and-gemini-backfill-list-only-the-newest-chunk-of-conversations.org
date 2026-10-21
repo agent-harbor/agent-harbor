@@ -1,0 +1,60 @@
+#+TITLE: Grok and Gemini backfill list only the newest chunk of conversations, so older conversations are never copied
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ 219545cc63 (code reading; not yet reproduced on a live account)
+  :area: electron-app/src/main/automation-rpc.ts (=handleBackfillThreads=, =maxThreads=), electron-app/src/main/browser-automation/chat-history/backfill.ts (=listGrokConversations=, =backfillThroughPage=), electron-app/src/main/browser-automation/adapters/gemini/index.ts (=listThreads=), electron-app/src/main/browser-automation/adapters/gemini/history-rpc.ts (=listGeminiConversationsWithStatus=), crates/ah-cli/src/chat_history_cmd.rs (chunk loop)
+  :END:
+
+* Observed
+
+  From the code, not from a run. =ah chat-history backfill= requests a sweep in
+  chunks of at most 50 (=BACKFILL_CHUNK_SIZE=, =next_chunk_size=) and passes the
+  chunk size as the request's =limit=. The host turns it into
+  =ctx.maxThreads= (=automation-rpc.ts=, =handleBackfillThreads=:
+  =req.limit > 0 ? req.limit : 2000=), and two listings stop at that number
+  before the skip set is applied:
+
+  - Grok: =listGrokConversations(queue, ctx.maxThreads)= pages while
+    =discovered.length < maxItems=, so with =maxItems= 50 it reads one page of
+    100 and stops.
+  - Gemini: =backfillThroughPage= calls =adapter.listThreads(frame, { limit:
+    ctx.maxThreads })=. =listThreads= stops scrolling the sidebar at the limit,
+    calls =listGeminiConversationsWithStatus(frame, targetLimit)=, which pages
+    =MaZiqc= only while it holds fewer than the limit (so one page of 100
+    rows) and returns the first 50 of them; the merged list is then sliced to
+    the limit.
+
+  Only then are already-captured ids skipped (=targets = discovered.filter(t =>
+  !ctx.skip.has(t.id))=). Once the newest 100 (Grok) or 50 (Gemini)
+  conversations are captured, every chunk lists the same newest ones, reads
+  nothing, and the CLI ends the sweep (=resp.threads.is_empty()=). Older
+  conversations are never listed, and the sweep is reported =ok=.
+
+  ChatGPT and Claude are not affected: their listings do not take =maxThreads=.
+  The HBR5 run's Grok and Gemini accounts all held fewer conversations than the
+  cut (at most 60 and 33), so the run neither shows nor rules out the defect.
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md= §6.4: "The CLI requests a sweep in
+  chunks of 50 conversations, storing each chunk before requesting the next (and
+  skipping what earlier chunks returned)", and §6.5: =ok= means "every listed
+  conversation that was not skipped was read". A chunk limit bounds how many
+  conversations a chunk *reads*, not how many the account lists; a sweep must
+  reach conversations older than the first chunk.
+  =specs/Chat-History-Sync-State.md= (HBR6) §5.6 and §5.7 list without regard to
+  the read limit.
+
+* Suggested direction
+
+  - Apply =maxThreads= to the read targets only (after the skip set), never to
+    the Grok and Gemini listings; keep their page caps (25 pages, 50 =MaZiqc=
+    pages) as runaway guards.
+  - Regression test: a local Grok server and a Gemini =MaZiqc= fixture with more
+    than 100 conversations, the first 100 already in the skip set; the sweep
+    must read the older ones.
+  - HBR6 replaces the chunked listing altogether; until it lands, this is a
+    one-line fix per provider.

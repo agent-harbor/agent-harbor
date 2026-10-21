@@ -945,9 +945,12 @@ already captured.
   paced. It never stores a page-scraped copy over a captured row (§3.4), and
   it does not override the throttle window.
 - **Planned replacement.** [Chat-History-Sync-State.md](./Chat-History-Sync-State.md)
-  (HBR6) replaces these resume rules with a per-conversation sync state:
-  each run lists once, stops at the first unchanged page, and re-reads
-  only conversations whose update time changed.
+  (HBR6) replaces these resume rules with a per-conversation sync state
+  keyed by provider, account and conversation id: each run lists once,
+  stops early where the provider's listing allows it (an unchanged page
+  below the last clean listing's watermark), re-reads only conversations
+  whose update time changed, and merges the duplicate rows that
+  profile-keyed session ids created.
 - **Known limitations.** A conversation the user continued after it was
   captured stays skipped, with its old turns, until `--force`; comparing the
   listing's update time with the stored one would re-read only those, and

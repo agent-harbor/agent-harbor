@@ -162,7 +162,7 @@
               "string",
               "null"
             ],
-            "description": "`none`, `soon`, `due` or `overdue`."
+            "description": "`none`, `rotation-due`, `expiry-re-login` or `reactive-invalidation`."
           },
           "session_expires_at_ms": {
             "type": [
@@ -178,7 +178,7 @@
           },
           "source": {
             "type": "string",
-            "description": "Where they came from."
+            "description": "Where they came from: `credential_metadata` (derived on the device\nfrom its registry and stored credential), `legacy_accounts_toml`, or a\ncollector's source (`provider_api`, `browser_page`, …)."
           }
         }
       },

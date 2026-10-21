@@ -2,54 +2,80 @@
 
 **Status:** ☐ Planned (HBR6)  
 **Primary Crates:** `ah-local-db` (`chat_history`), `ah-cli` (`chat_history_cmd`), `electron-app` (`browser-automation/chat-history`)  
-**Related Specs:** [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md) (§3.3 schema, §6 backfill), [`CLI/chat-history.md`](./CLI/chat-history.md), [`Sensitive-Data-Sources.md`](./Sensitive-Data-Sources.md)  
+**Related Specs:** [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md) (§3.3 schema, §6 backfill, "Moving history between devices"), [`CLI/chat-history.md`](./CLI/chat-history.md), [`Sensitive-Data-Sources.md`](./Sensitive-Data-Sources.md)  
 **Milestone:** HBR6 in [milestones/2026-10-18-History-Backfill-Robustness.milestones.org](../milestones/2026-10-18-History-Backfill-Robustness.milestones.org)
 
 This document is written to be reviewed on its own. It restates the parts
 of the backfill it changes, so a reviewer who knows mail synchronization
 but not Agent Harbor can judge it. It replaces the "Resuming" rules of
-§6.6 of the domain spec, retires the never-implemented cursor plan of §6.3,
-and adds no new outcome to §6.5.
+§6.6 of the domain spec (`Encrypted-Chat-History-Database.md`), retires the
+never-implemented cursor plan of §6.3, and adds no new outcome to §6.5.
+Code references are to the `agent-harbor` repository as of 2026-10-21.
 
 ## 1. Problem
 
 `ah chat-history backfill` copies a user's existing conversations from a
 chat provider's web app (ChatGPT, Claude, Gemini, Grok) into the local
 encrypted history store. It reads them through the JSON endpoints the
-provider's own web app calls, from inside a signed-in browser profile. The
+provider's own web app calls, from inside a signed-in browser profile
+(`electron-app/src/main/browser-automation/chat-history/backfill.ts`). The
 provider rate-limits those endpoints. A throttled ChatGPT account refused
 session tokens for between 20 minutes and 3.5 hours at a time, so one
 account of about 1000 conversations needs several runs to copy.
 
-The store records only what has been **fully captured**: a
-`chat_sessions` row with a source capture (§3.4 of the domain spec). That
-is the only resume state, and it has these consequences:
+Today the store records only what has been **fully captured**: a
+`chat_sessions` row with a source capture (`encrypted_source_blob IS NOT
+NULL`). That is the only resume state, and it has these consequences:
 
 1. **The index is listed again and again.** Nothing records which
-   conversations exist, so every run, and every 50-conversation chunk
-   within a run, lists the whole account again before reading. Copying
-   1000 new conversations costs about 240 listing requests on top of the
+   conversations exist. The CLI asks for conversations in chunks of 50
+   (`BACKFILL_CHUNK_SIZE`, `crates/ah-cli/src/chat_history_cmd.rs`), each
+   chunk starts a new automation host, and each host lists the account
+   again before reading. Copying 1000 new ChatGPT conversations costs about
+   20 chunks × (the account check plus about 11 listing pages) on top of the
    1000 reads, and the listing traffic counts against the same rate limit.
 2. **Changes after capture are never seen.** "Captured" means "has a
    source capture". A conversation the user continued after it was copied
    keeps its old turns until `--force` re-reads everything.
-3. **Empty conversations are read on every run.** A conversation with no
-   turns is never stored, so it never counts as captured
+3. **Empty conversations are read on every chunk and every run.** A
+   conversation with no turns is never stored (`finishThread` returns
+   nothing for zero turns), so it never counts as captured, and the report
+   counts it as `skippedExistingCount`
    (`issues/2026-10-20-backfill-counts-empty-conversations-as-skipped-existing.org`).
 4. **Failures are not remembered.** A conversation that answers 404 under
    every account context is tried again on every run, at the front of the
-   queue, with no record of the earlier failures.
+   queue, with no record of the earlier failures. A detail body that does
+   not parse is dropped without being reported at all (`backfill.ts`, the
+   `if (!body || !detail) continue;` of each provider).
 5. **Progress cannot be stated.** "481 of 979 copied" is known only to the
    run that printed it. Nothing in the store says how many conversations
-   the account has.
+   the account has, and a sweep that stops listing early reports unread
+   conversations as already captured
+   (`issues/2026-10-20-chatgpt-backfill-reports-an-unanswered-session-endpoint-as-signed-out.org`,
+   "759 skipped-existing, none captured").
 6. **Deletions are invisible.** A conversation deleted at the provider
    still looks like an ordinary captured one.
+7. **The same conversation is stored more than once.** A backfilled
+   session's id is `<provider>:<profile_name>:<conversation id>`
+   (`chat_history_cmd.rs`, the `session_id` of the upsert), and both the
+   primary key and the unique index `idx_chat_sessions_provider_conv`
+   (`provider, profile_name, provider_conversation_id`) include the profile
+   name. The same account signed in on two managed profiles, or a profile
+   renamed (for example from `profile-2` to an email-derived name), gives
+   two rows for one conversation. Such pairs exist in real databases.
+8. **The Grok and Gemini listings are cut to the chunk size.** The host
+   passes the chunk's limit as `maxThreads`, and the Grok listing stops
+   paging once it holds that many conversations (one page of 100), Gemini's
+   once it holds 50; the skip set is applied after the cut. Conversations
+   older than the newest 100 (Grok) or 50 (Gemini) are never listed
+   (`issues/2026-10-21-grok-and-gemini-backfill-list-only-the-newest-chunk-of-conversations.org`).
 
-The `chat_backfill_cursors` table (§3.3) was designed as a cursor
-(`high_watermark_conv_id`, `oldest_backfilled_conv_id`) but nothing reads
-it to choose what to fetch. §6.6 already explains why a position in the
-listing cannot be the resume state: the listing is ordered by last
-activity and reorders whenever the user chats.
+The `chat_backfill_cursors` table (§3.3 of the domain spec) was designed
+as a cursor (`high_watermark_conv_id`, `oldest_backfilled_conv_id`). The
+CLI writes those columns after every chunk (`record_backfill_sweep_success`)
+but nothing reads them to choose what to fetch. §6.6 already explains why
+a position in the listing cannot be the resume state: the listing is
+ordered by last activity and reorders whenever the user chats.
 
 ## 2. Goals and Non-Goals
 
@@ -58,10 +84,12 @@ Goals:
 - The store states, for every conversation the provider has shown us, what
   is known about it: that it exists, whether and when its messages were
   copied, whether the copy is current, and why a read failed.
+- One conversation of one account is one row, whichever profile listed or
+  read it, and existing duplicates are merged.
 - A run resumes exactly where the previous one stopped, whether it was
   throttled, timed out or killed, without replaying a plan.
-- A run lists the account at most once, and normally lists only the pages
-  that contain changes.
+- A run lists each account at most once, and, where the provider's listing
+  allows it (§5.6), lists only the pages that can contain changes.
 - A conversation is read again only when the provider reports that it
   changed, or when the user asks.
 - Progress and backlog are answered from the store
@@ -72,11 +100,13 @@ Non-goals:
 - Pushing changes back to the provider. The sync is one-way, provider to
   local.
 - Deleting local copies when a conversation is deleted at the provider.
-  The local store is an archive.
+  The local store is an archive. (Merging two local copies of the same
+  conversation, §6.3, is not a deletion of history.)
 - Replacing the throttle window, pacing and retry rules of §6.6. They are
   kept as they are.
-- Real-time sync. Runs are still started by the CLI or the background
-  timer of §6.1.
+- Real-time sync, and the background timer. §6.1/§6.3 of the domain spec
+  describe a timer driven by `backfill-interval-secs`; no daemon code
+  implements it today. Runs are started by the CLI.
 
 ## 3. Prior Art: Mail Synchronization
 
@@ -86,137 +116,279 @@ borrows these:
 
 | Mail mechanism                                                                                                                                                                                                                                                                                                                 | What it teaches                                                                                                            | Used here as                                                                                                                           |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| IMAP `UID` and `UIDVALIDITY` ([RFC 9051 §2.3.1.1](https://www.rfc-editor.org/rfc/rfc9051#section-2.3.1.1))                                                                                                                                                                                                                     | Identify an item by a stable server id, scoped to a container whose identity can change                                    | Key rows by the provider's conversation id, scoped by provider and account context                                                     |
+| IMAP `UID` and `UIDVALIDITY` ([RFC 9051 §2.3.1.1](https://www.rfc-editor.org/rfc/rfc9051#section-2.3.1.1))                                                                                                                                                                                                                     | Identify an item by a stable server id, scoped to a container whose identity can change                                    | Key rows by the provider's conversation id, scoped by provider and account                                                             |
 | Headers first, bodies later: `FETCH ENVELOPE` vs `BODY.PEEK[]`; Thunderbird's per-message _offline_ flag; mbsync's sync state                                                                                                                                                                                                  | Knowing an item exists is separate from having its content, and the cheap step runs first                                  | Separate **envelope** (from the listing) and **body** (from the read) in each row                                                      |
-| CONDSTORE `MODSEQ` and `CHANGEDSINCE` ([RFC 7162 §3.1](https://www.rfc-editor.org/rfc/rfc7162#section-3.1))                                                                                                                                                                                                                    | Compare a per-item change marker, not content, to find what changed                                                        | Compare the provider's `update_time` with the one the body was copied at                                                               |
+| CONDSTORE `MODSEQ` and `CHANGEDSINCE` ([RFC 7162 §3.1](https://www.rfc-editor.org/rfc/rfc7162#section-3.1))                                                                                                                                                                                                                    | Compare a per-item change marker, not content, to find what changed                                                        | Compare the provider's update time with the one the body was copied at                                                                 |
+| `HIGHESTMODSEQ` ([RFC 7162 §3.1.2.1](https://www.rfc-editor.org/rfc/rfc7162#section-3.1.2.1))                                                                                                                                                                                                                                  | A per-mailbox high-water mark says what the client is in sync with                                                         | A per-account **watermark** of provider update times, moved only by a listing that ended cleanly (§5.2)                                |
 | QRESYNC `VANISHED` ([RFC 7162 §3.2](https://www.rfc-editor.org/rfc/rfc7162#section-3.2)); JMAP `cannotCalculateChanges` ([RFC 8620 §5.2](https://www.rfc-editor.org/rfc/rfc8620#section-5.2)); Gmail's full sync when `history.list` answers 404 ([Gmail API sync guide](https://developers.google.com/gmail/api/guides/sync)) | Deletions need either server support or a full enumeration, and an incremental sync needs a defined fallback to a full one | Mark a conversation gone only after a **complete** listing; fall back to a complete listing when the incremental one cannot be trusted |
 | Per-message commits in Maildir, mbsync and OfflineIMAP                                                                                                                                                                                                                                                                         | Each item's state change is durable on its own, so an interruption loses at most the item in flight                        | Each read commits its own state change                                                                                                 |
 
-One thing has no mail counterpart: the providers give no server-wide
+One thing has no direct mail counterpart: the providers give no server-wide
 change counter (IMAP's `HIGHESTMODSEQ`, JMAP's state string, Gmail's
 `historyId`). The only marker is each conversation's last-updated time in
-a listing sorted by it. §5.3 shows how far that can stand in for one, and
-where it cannot.
+a listing that is believed to be sorted by it. §5.2 and §5.3 show how far
+that can stand in for one, and §5.6 says per provider where it cannot.
 
 ## 4. Data Model
 
 ### 4.1 Identity
 
-A remote conversation is identified by `(provider, provider_conversation_id)`.
-ChatGPT, Claude and Grok ids are UUIDs, and Gemini's are opaque ids unique
-per provider, so the id needs no account scope to be unique. The same
-account is often signed in on several managed profiles; §6.6 already
-treats the skip set per provider for that reason, and this design keeps
-that: one sync row per conversation, however many profiles list it.
+A remote conversation is identified by
+**`(provider, account_key, provider_conversation_id)`**. The browser
+profile is only an attribute: which profiles listed the conversation, and
+under which account context (§4.2 `chat_sync_listings`). (Operator
+decision, 2026-10-21.)
 
-The **account context** is the scope a read must be sent under:
-ChatGPT's personal account or a Team/Enterprise workspace
-(`ChatGPT-Account-Id`), and Claude's organization. A ChatGPT read under the
-wrong context answers 404 (§6.6 "ChatGPT account context"). Each row
-records the context that listed it, and which profiles can read it.
+Conversation ids are UUIDs at ChatGPT, Claude and Grok and opaque ids at
+Gemini, so they are in practice unique per provider; the account in the
+key scopes listings, completeness and deletions to one account, and keeps
+two accounts' rows apart should a provider ever show one id to both.
+Gemini ids appear both bare and `c_`-prefixed; the key uses the bare form
+(`bareGeminiConversationId`, `adapters/gemini/history-rpc.ts`). Stored rows
+are not uniformly bare: `mergeGeminiConversationTimes` keeps a sidebar row's
+own id and makes only the RPC-only rows bare, so the seeding (§6.2) and the
+merge (§6.3) strip a leading `c_` from a stored Gemini id before they key or
+compare it.
+
+**The account** is the signed-in user, not a profile and not a workspace.
+What the code can obtain today:
+
+| Provider | Stable user id the session offers                                                                   | Email the code reads today                                                                                                                           | Account context (the scope a read is sent under)                                                                                               |
+| -------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| ChatGPT  | `user.id` in `/api/auth/session` (same response the host already reads for the token; not read yet) | `user.email` of `/api/auth/session` (`page-fetch.ts`, returned as `sessionEmail`)                                                                    | `ChatGPT-Account-Id`: the `_account` cookie's account, then every account of `accounts/check/v4-2023-04-27`; `default` only when none resolves |
+| Claude   | `account.uuid` in `/api/bootstrap` (not read yet)                                                   | `account.email_address` of `/api/bootstrap` (`listClaudeConversations`)                                                                              | The organization uuid (`/api/organizations`), which is also in every read's path                                                               |
+| Gemini   | none used                                                                                           | the login check's account label, `Google Account: <name> (<email>)`, matched for an email by the host (`automation-rpc.ts`, `handleBackfillThreads`) | `default` (no context)                                                                                                                         |
+| Grok     | none used                                                                                           | the login check's label, matched for an email the same way; may have none                                                                            | `default` (no context)                                                                                                                         |
+
+The only identifier available for every provider, and the only one existing
+rows carry (`chat_sessions.account_email`, plaintext), is the email.
+Therefore:
+
+- `account_key` is `email:` followed by the lowercased account email. The
+  email is taken from the host's `accountEmail` for this sweep, else the
+  profile's recorded email for the provider (`metadata.json`,
+  `read_profile_metadata_email`), as the CLI already resolves it
+  (`effective_email` in `execute_backfill`).
+- The host also returns the provider user id where the session gives one
+  (ChatGPT `user.id`, Claude `account.uuid`). It is stored in
+  `chat_sync_accounts.provider_user_id`, never in the key. A sweep whose
+  email differs from the one stored for the same `provider_user_id` (an
+  email change) does not create a second account silently: it is `error`,
+  naming the change, until the user resolves it (§10, question 5).
+- **The profile name is never an account key.** A sweep for which no email
+  can be resolved writes no sync state and ends `error`
+  (`account identity unknown`); no conversation is read. This is expected to
+  affect only Grok accounts whose login label carries no email (§10,
+  question 6).
+- The ChatGPT `default` context, and the `default` context of Gemini and
+  Grok, are scoped by `account_key`, so two different users' `default`
+  listings are never one listing.
+
+The **account context** stays a separate column. A ChatGPT read under the
+wrong context answers 404 (§6.6 "ChatGPT account context"), so each
+listing row records the context that listed the conversation.
 
 ### 4.2 Tables
 
 ```sql
--- One row per conversation the provider has shown us. The envelope comes
--- from listings; the body state says what we hold of its messages.
+-- One row per conversation of one account that a provider listing has
+-- shown us. The envelope comes from listings; the body state says what we
+-- hold of its messages.
 CREATE TABLE IF NOT EXISTS chat_sync_conversations (
     provider                   TEXT NOT NULL,
-    provider_conversation_id   TEXT NOT NULL,
-    account_context            TEXT NOT NULL,  -- account/workspace/org id, or 'default'
+    account_key                TEXT NOT NULL,  -- 'email:<lowercased email>' (§4.1); '' only for migrated rows not yet listed (§6.2)
+    provider_conversation_id   TEXT NOT NULL,  -- Gemini: bare form
     -- Envelope (from the listing).
-    remote_created_at          TEXT,           -- RFC 3339 UTC, as the provider reports it
-    remote_updated_at          TEXT,           -- RFC 3339 UTC; NULL when the provider gives none (§5.6)
-    remote_archived            INTEGER NOT NULL DEFAULT 0,
-    encrypted_envelope_blob    BLOB NOT NULL,  -- zstd + AEAD sealed { title, model?, raw listing item }
-    first_listed_at            TEXT NOT NULL,
-    last_listed_at             TEXT NOT NULL,
+    remote_created_at          TEXT,           -- canonical UTC (§4.5); NULL when the listing gives none (Gemini)
+    remote_updated_at          TEXT,           -- canonical UTC (§4.5); NULL when the provider gives none (§5.6)
+    remote_archived            INTEGER NOT NULL DEFAULT 0, -- 1 when it came from the archived listing (ChatGPT)
+    encrypted_envelope_blob    BLOB,           -- zstd + AEAD sealed { title, model? }; NULL for migrated rows not yet listed
+    first_listed_at            TEXT,           -- local time; NULL for migrated rows not yet listed
+    last_listed_at             TEXT,
     -- Body state.
     body_state                 TEXT NOT NULL,  -- see §4.3
-    fetched_remote_updated_at  TEXT,           -- the remote_updated_at the stored body was read at
+    fetched_remote_updated_at  TEXT,           -- the remote_updated_at the stored body was read at (invariant 3)
     fetched_at                 TEXT,
     fetched_turn_count         INTEGER,
-    session_id                 TEXT REFERENCES chat_sessions(session_id) ON DELETE SET NULL,
+    session_id                 TEXT UNIQUE,    -- the chat_sessions row holding the body
     attempts                   INTEGER NOT NULL DEFAULT 0,  -- consecutive failed reads
     last_error_status          INTEGER,        -- HTTP status; 0 when the request never completed
-    last_error_kind            TEXT,           -- 'not-found' | 'forbidden' | 'server' | 'network' | 'parse'
+    last_error_kind            TEXT,           -- 'not-found' | 'forbidden' | 'client' | 'server' | 'network' | 'parse' | 'page-only'
     next_attempt_at            TEXT,
     -- Remote presence.
     gone_at                    TEXT,           -- set only by a complete listing (§5.4)
-    PRIMARY KEY (provider, provider_conversation_id)
+    PRIMARY KEY (provider, account_key, provider_conversation_id)
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_chat_sync_queue
-    ON chat_sync_conversations (provider, body_state, remote_updated_at DESC);
+    ON chat_sync_conversations (provider, account_key, body_state, remote_updated_at DESC);
 
--- Which profile listed which conversation, and when. A read uses a
--- profile that listed the conversation recently.
-CREATE TABLE IF NOT EXISTS chat_sync_listed_by (
+-- The profile attribute: which profile listed which conversation, under
+-- which account context, and when. A read uses a profile that listed the
+-- conversation, under the context it was listed in.
+CREATE TABLE IF NOT EXISTS chat_sync_listings (
     provider                   TEXT NOT NULL,
+    account_key                TEXT NOT NULL,
     provider_conversation_id   TEXT NOT NULL,
     profile_name               TEXT NOT NULL,
+    account_context            TEXT NOT NULL,  -- ChatGPT account id, Claude org uuid, or 'default'
+    context_rank               INTEGER NOT NULL, -- the context's position in that profile's listing order (§6.6: first explicit context first)
     last_listed_at             TEXT NOT NULL,
-    PRIMARY KEY (provider, provider_conversation_id, profile_name),
-    FOREIGN KEY (provider, provider_conversation_id)
-        REFERENCES chat_sync_conversations (provider, provider_conversation_id) ON DELETE CASCADE
+    PRIMARY KEY (provider, account_key, provider_conversation_id, profile_name, account_context),
+    FOREIGN KEY (provider, account_key, provider_conversation_id)
+        REFERENCES chat_sync_conversations (provider, account_key, provider_conversation_id)
+        ON DELETE CASCADE ON UPDATE CASCADE
 ) WITHOUT ROWID;
 
--- Per (provider, account context): the listing's own progress.
+-- Per (provider, account, context): the listing's own progress.
 CREATE TABLE IF NOT EXISTS chat_sync_accounts (
-    provider                   TEXT NOT NULL,
-    account_context            TEXT NOT NULL,
-    last_listing_started_at    TEXT,
-    last_listing_completed_at  TEXT,           -- the last listing that reached the end (§5.4)
+    provider                    TEXT NOT NULL,
+    account_key                 TEXT NOT NULL,
+    account_context             TEXT NOT NULL,
+    provider_user_id            TEXT,          -- ChatGPT user.id / Claude account.uuid, when reported (§4.1)
+    watermark                   TEXT,          -- §5.2; NULL until a listing ends cleanly
+    archived_watermark          TEXT,          -- the same for the ChatGPT archived listing (§5.1); NULL elsewhere
+    last_listing_started_at     TEXT,
+    last_listing_completed_at   TEXT,          -- the last complete listing (§5.4)
     last_complete_listing_count INTEGER,       -- how many conversations it returned
-    listing_trusted            INTEGER NOT NULL DEFAULT 1, -- 0 after an order violation (§5.3)
-    PRIMARY KEY (provider, account_context)
+    listing_trusted             INTEGER NOT NULL DEFAULT 1, -- 0 after an order violation (§5.3)
+    PRIMARY KEY (provider, account_key, account_context)
+) WITHOUT ROWID;
+
+-- Per (provider, account): the throttle window. The provider rate-limits
+-- the signed-in user, not the browser profile, so every profile of one
+-- account shares it (§4.2 "Throttle state").
+CREATE TABLE IF NOT EXISTS chat_sync_account_throttle (
+    provider                    TEXT NOT NULL,
+    account_key                 TEXT NOT NULL,
+    throttled_until             TEXT,          -- as chat_backfill_cursors.throttled_until (§6.6)
+    last_outcome                TEXT,
+    deferred_count              INTEGER NOT NULL DEFAULT 0,
+    updated_at                  TEXT NOT NULL,
+    PRIMARY KEY (provider, account_key)
+) WITHOUT ROWID;
+
+-- Session ids retired by the duplicate merge (§6.3), so a reference to an
+-- old id (a bookmark, an older bundle) still resolves.
+CREATE TABLE IF NOT EXISTS chat_session_aliases (
+    old_session_id             TEXT PRIMARY KEY NOT NULL,
+    session_id                 TEXT NOT NULL,
+    merged_at                  TEXT NOT NULL
 ) WITHOUT ROWID;
 ```
 
 Titles are content, so the envelope's title is sealed like
-`encrypted_summary_blob` (§3.3); only routing data and timestamps are
-plaintext, as they already are in `chat_sessions`. Once the database is
-page-encrypted (SDS2/SDS3) those are protected too.
+`encrypted_summary_blob` (§3.3 of the domain spec), under its own AAD role
+(`AH/chat-history/envelope/v1|<provider>|<account_key>|<id>`), and the raw
+listing item is not stored (it adds nothing the read does not capture).
+The key cannot be a session's DEK (`conversation_dek(session_id)`), because
+a listed conversation may have no session yet; it is derived the same way
+from the store's payload key with the envelope's identity
+(`<provider>|<account_key>|<id>`) as the HKDF info. A row whose
+`account_key` changes (the adoption of §6.2) gets a new envelope from the
+listing that adopts it.
+Only routing data and timestamps are plaintext, as they already are in
+`chat_sessions`; `account_key` carries the email that
+`chat_sessions.account_email` already holds in plaintext. Once the database
+is page-encrypted (SDS2/SDS3) those are protected too.
 
-The per-(provider, profile) throttle window, last outcome and deferred
-count stay in `chat_backfill_cursors` (§6.6 "What is stored"). The cursor
-columns `high_watermark_conv_id`, `oldest_backfilled_conv_id` and
-`backfill_complete` are no longer written; they stay in the table so older
-binaries can still open the database.
+**Throttle state.** HBR3 keeps the throttle window per (provider, profile)
+in `chat_backfill_cursors` (`throttled_until`, `last_outcome`,
+`deferred_count`, through `get_backfill_sweep_state` and
+`record_backfill_sweep_outcome`; §6.6 "What is stored"). The provider
+throttles the account, so two profiles of one account would each run into
+the same limit. HBR6 keeps the window per account, in
+`chat_sync_account_throttle`, with the same columns and meanings
+(`deferred_count`: the conversations the sweep left unread because it
+stopped):
+
+- Before a sweep starts, the CLI resolves the account from the profile's
+  recorded email (`read_profile_metadata_email`, as `execute_backfill` does
+  today). If that account's window is open, the sweep is not started and
+  reports `throttled`, exactly as an open profile window does today.
+- A sweep whose account is known only once the host reports it (no
+  recorded email) checks the account's window on the first listing
+  response, and stops before any further request when it is open.
+- A throttle stop writes the account's window. It also still writes the
+  profile's HBR3 columns, so an older binary sharing the database keeps
+  honouring it; HBR6 reads both and treats the sweep as throttled while
+  either is open. `--ignore-throttle` overrides both, as it overrides the
+  profile window today.
+
+The cursor columns
+`high_watermark_conv_id`, `oldest_backfilled_conv_id`, `backfill_complete`
+and `total_synced_conversations` are no longer written (the
+`BackfillSyncPlanner` call after each chunk goes away); they stay in the
+table, and `BackfillCursor`, `list_backfill_cursors` and the REST
+`cursors` response keep reading them, so older binaries and readers still
+work.
 
 ### 4.3 Body states
 
-| `body_state` | Meaning                                                             | Leaves it when                                                                                   |
-| ------------ | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `discovered` | Listed; no messages read yet                                        | read succeeds (`fetched` / `empty`) or fails (`failed`)                                          |
-| `fetched`    | Body stored at `fetched_remote_updated_at`                          | a listing reports a newer `remote_updated_at` (`stale`)                                          |
-| `stale`      | Stored body is older than the provider's latest                     | read succeeds (`fetched` / `empty`) or fails (`failed`; the old body is kept)                    |
-| `empty`      | Read succeeded with zero turns at `fetched_remote_updated_at`       | a listing reports a newer `remote_updated_at` (`stale`)                                          |
-| `failed`     | Last read failed; see `attempts`, `last_error_*`, `next_attempt_at` | a retry succeeds, or the conversation is parked (`unreadable`)                                   |
-| `unreadable` | Failed with a final status `max_attempts` times                     | a listing reports a newer `remote_updated_at` (`stale` or `discovered`), or `--retry-unreadable` |
+| `body_state` | Meaning                                                                                       | Leaves it when                                                                                                                           |
+| ------------ | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `discovered` | Listed; no messages read yet                                                                  | a read succeeds (`fetched` / `empty`) or fails (`failed`)                                                                                |
+| `fetched`    | Body stored from the provider's endpoint, read at `fetched_remote_updated_at`                 | a listing reports a newer `remote_updated_at` (`stale`)                                                                                  |
+| `stale`      | A body is stored, but it is older than the provider's latest, or it was scraped from the page | a read succeeds (`fetched` / `empty`) or fails (`failed`; the old body is kept)                                                          |
+| `empty`      | Read succeeded with zero turns at `fetched_remote_updated_at`                                 | a listing reports a newer `remote_updated_at` (`stale`)                                                                                  |
+| `failed`     | Last read failed; see `attempts`, `last_error_*`, `next_attempt_at`                           | a retry succeeds, or it is parked (`unreadable`)                                                                                         |
+| `unreadable` | Failed with a final status `max_attempts` times                                               | a listing reports a newer `remote_updated_at` than at the last attempt (`stale` with a body, else `discovered`), or `--retry-unreadable` |
+
+"Newer" always compares canonical timestamps (§4.5), strictly.
 
 `gone_at` is orthogonal to `body_state`: a conversation deleted at the
 provider keeps whatever body it had. If it is listed again, `gone_at` is
 cleared.
 
-A `failed` row that had a body before (it was `stale`) keeps that body and
-its `fetched_remote_updated_at`, so search and the history view still show
+A `failed` or `unreadable` row that had a body keeps that body and its
+`fetched_remote_updated_at`, so search and the history view still show
 the last good copy. `session_id` links to the `chat_sessions` row that
 holds the body; that row's content and encryption are unchanged.
 
+**A body read only from the page** (no source capture) is `stale`: it is a
+body, but the endpoint read must replace it (§6.6 of the domain spec,
+"Page-scraped fallback is `partial`"). When the endpoint answered but gave
+nothing usable and the page was read instead (Gemini's `hNvQHb` yielding no
+turns), the read also counts as a failed attempt with `last_error_kind =
+'page-only'`, so such a conversation is retried on the backoff of §5.5 and
+parked as `unreadable` after `max_attempts`, instead of being re-read on
+every run as today (§6.6 "Known limitations").
+
 ### 4.4 Invariants
 
-1. Every `chat_sessions` row created by the backfill has exactly one
-   `chat_sync_conversations` row pointing at it.
-2. `body_state in (fetched, stale)` ⇔ the linked `chat_sessions` row has a
-   source capture. A page-scraped row (§6.6) is never `fetched`: it is
-   `discovered` or `stale`, so the endpoint read replaces it.
+1. Every `chat_sessions` row of kind `chat` whose provider is one of the
+   four backfill providers and that has a `provider_conversation_id` is
+   linked by exactly one `chat_sync_conversations` row, and no two such
+   rows exist for one `(provider, account, conversation id)` (§6.3, §6.4).
+2. `body_state in (fetched, empty)` ⇒ the linked `chat_sessions` row, if
+   any, has a source capture. A page-scraped body is never `fetched`.
 3. `fetched_remote_updated_at` is only ever set to the
-   `remote_updated_at` that was current **before** the read started, never
-   to the time of the read, so a change made during the read is not lost.
-4. A state change is committed in the same transaction as the body write
-   it describes.
-5. `gone_at` is set only by a complete listing of that account context.
+   `remote_updated_at` that was stored **before** the read was sent, never
+   to the time of the read or to the time the detail response reports, so
+   a change made during the read is seen by the next listing.
+4. A row's state change is committed in the same transaction as the body
+   write it describes. Today `upsert_session` is not one transaction: the
+   `chat_sessions` upsert commits on its own, `store_source_capture` writes
+   the source capture in a second statement, and the blind-index refresh is
+   a third, separate transaction (`crates/ah-local-db/src/chat_history.rs`,
+   `upsert_session`). A crash between them leaves a row without its
+   capture, which reads as page-scraped. HBR6 runs the session upsert, the
+   source capture, the blind-index refresh and the sync-row update in one
+   transaction.
+5. `gone_at` is set only by a complete listing of that account context
+   (§5.4).
+6. The watermark of an account context moves only after a listing of it
+   ended cleanly (§5.2).
+
+### 4.5 Times
+
+Provider times arrive as epoch seconds with a fraction (ChatGPT), RFC 3339
+strings with microseconds (Claude), RFC 3339 strings (Grok) and
+`[seconds, nanos]` pairs (Gemini `MaZiqc`). Every remote time is stored in
+the store's canonical form, `YYYY-MM-DDTHH:MM:SS.mmmZ`
+(`format_chat_timestamp`), and every comparison is between canonical
+values, so a precision difference never reads as a change. Two times equal
+after truncation to milliseconds are equal.
 
 ## 5. Algorithms
 
@@ -224,76 +396,218 @@ A run of `ah chat-history backfill` for one (provider, profile) has two
 phases, as a mail client has: **envelope sync**, then **body fetch**. Both
 are paced and throttle-stopped exactly as in §6.6.
 
+**One host per sweep.** Today each 50-conversation chunk starts a new
+automation host with one `backfillThreads` request
+(`cloud_coding::backfill_threads` per chunk). HBR6 sends every request of a
+sweep (listing pages and reads) to **one** host session, and the
+host keeps one paced queue (`PacedQueue`) per session, so the spacing and
+the "a 429 was seen" state carry across requests (§6.6 "Pacing"). If the
+host dies, the CLI starts a new one and continues from the store; the new
+host's queue starts with `throttledEarlier` from the sweep, as now.
+
 ### 5.1 Envelope sync
 
-The listing is requested once per run and account context, newest-updated
-first (ChatGPT `order=updated`; Claude, Grok and Gemini list by recency
-already). For each page, in order:
+The CLI requests the listing one page per request
+(`listConversationEnvelopes`, §5.7) and **commits each page before
+requesting the next**, so a throttle stop or a kill during the listing
+keeps what it saw. For each page, in order, in one transaction:
 
-1. Upsert every item's envelope. A new id becomes `discovered`. An item
-   whose `remote_updated_at` is newer than `fetched_remote_updated_at`
-   becomes `stale` if it was `fetched`, `empty` or `unreadable`. Record the
-   profile in `chat_sync_listed_by`. Clear `gone_at`.
-2. Check the page's order (§5.3). A violation marks the account context
-   `listing_trusted = 0` and turns this listing into a complete one.
-3. Decide whether to stop (§5.2).
+1. Compare every item with the stored row **before** writing anything, and
+   keep the result for step 4: whether the id was known, and whether its
+   stored `remote_updated_at` and `remote_archived` equal the listed ones.
+   (Compared after the upsert, every item would match.)
+2. Upsert every item's envelope. A new id becomes `discovered`. An item
+   whose `remote_updated_at` is newer than its `fetched_remote_updated_at`
+   becomes `stale` if it was `fetched` or `empty`, and is revived from
+   `unreadable` (§4.3). Upsert its `chat_sync_listings` row for this
+   profile and context. Clear `gone_at`.
+3. Check the page (§5.3). An order violation sets `listing_trusted = 0` for
+   the account context; an order violation or a shift turns this listing
+   into one that runs to the end.
+4. Decide whether to stop (§5.2), from the comparison of step 1.
 
-Every page is committed before the next is requested, so a throttle stop
-during the listing keeps what it saw.
+A listing per account context of ChatGPT is two listings, the default one
+and the archived one (`is_archived=true`); everything in this section
+applies to each, and each has its own watermark (`watermark`,
+`archived_watermark`). The two together are one complete listing (§5.4).
 
-### 5.2 The early stop
+### 5.2 The early stop and the watermark
 
-An incremental listing stops after the first page in which **every** item
-is already known with the same `remote_updated_at` and `remote_archived`
-as stored. The argument: each item on that page was last updated before
-the previous listing saw it. A conversation that changed since then has
-an update time after that listing, so it is newer than every item on the
-page and the sorted listing would have placed it on this page or an
-earlier one. So no item on a later page changed since it was last
-listed. (New conversations are covered by the same argument: they are
-newer than anything already known.)
+The account context's **watermark** `W` is set by the last listing of
+that context that **ended cleanly**: it reached the end (§5.4), or it
+stopped early by this rule, with no order violation and no shift (§5.3).
+`W` is the **smaller** of two times:
+
+- the newest `remote_updated_at` on that listing's **first page**, and
+- the local time at which that listing sent its first request.
+
+A listing that was throttled, timed out, killed, shifted or violated the
+order does not move `W`. The second term only ever lowers `W`, which only
+ever makes the listing go further; it guards against an item whose
+provider time lies in the future (a provider bug, or a time the user's
+client supplied), which would otherwise hold `W` above every later change.
+
+An incremental listing stops after the first page on which **both** hold:
+
+- every item was already known with the same `remote_updated_at` and
+  `remote_archived` as stored (step 1 of §5.1), and
+- the **oldest** item on the page has `remote_updated_at` strictly older
+  than `W − δ`, where `δ` is ten minutes.
+
+`δ` absorbs skew between the provider's own servers: two conversations'
+update times are stamped by different machines, so a conversation changed
+just after the listing that set `W` read its first page can carry a time a
+few seconds below `W`. Ten minutes is far above the skew of servers kept in
+sync by NTP and costs at most the pages that ten minutes of the user's
+activity fill.
+
+The argument. Let `L` be the listing that set `W`, `t₀` the provider time
+at which `L` read its first page, and `s` the largest skew between the
+provider's servers. Every change made after `t₀` (a new turn, an edit, a
+new conversation) gives that conversation an update time later than
+`t₀ − s`. `W` is at most the newest time on `L`'s first page, which is at
+most `t₀ + s`, so with `δ > 2s`, `W − δ < t₀ − s`: every conversation
+changed since `L` read its first page has an update time above `W − δ`.
+In a listing sorted newest first, every such conversation precedes any
+item older than `W − δ`. The stop page holds an item older than `W − δ`,
+so every conversation changed since then is on that page or an earlier
+one of this listing, and was stored by it. An item on a later page has
+not changed since before `t₀`. If `L` listed it, `L` stored its current
+state. If it lies below `L`'s own stop page, the same argument applies to
+`L` and the listing that set `L`'s watermark, and so on back to a listing
+that ran to the end. A conversation changed during this listing, after
+the listing read the page it would now be on, moves to the front; its
+update time is above this listing's own `W − δ`, so the next listing
+sees it.
+
+The first condition (the stop page is fully known and unchanged) is not
+needed by the argument; it is kept as a cross-check, so that a stop is never
+taken on a page that shows the provider's state differs from the store's.
+It costs at most one extra page.
+
+Why the watermark, and not "the first fully matching page" alone: a page
+can match fully because an **interrupted** listing stored it. Example: a
+complete listing at time S; then 150 conversations change; the next run
+stores page 1 (100 of them) and is throttled; the run after it finds page
+1 unchanged. Without `W` it would stop there and miss the 50 changed
+conversations on page 2. With `W` = the first-page maximum of the listing
+at S, page 1's oldest item is newer than `W`, so the listing goes on.
+(The run that was throttled did not move `W`: it did not end cleanly.)
+
+Ties: the comparison is strict, so an item whose time equals `W − δ` never
+allows a stop. The order check (§5.3) allows equal times, and a provider
+may return items with equal times in a different order on each request;
+§5.3 says what that can still cost.
 
 The early stop is not used, and the listing runs to the end, when any of
 these holds:
 
-- the account context has never completed a listing
-  (`last_listing_completed_at` is NULL), or is `listing_trusted = 0`;
+- `W` is NULL (the account context never ended a listing cleanly), or
+  `listing_trusted = 0`;
 - a complete listing is due: the last one is older than
-  `backfill-full-listing-interval` (default 7 days; §6.1), or the user
+  `[ask] backfill-full-listing-interval-days` (default 7), or the user
   passed `--full-listing`;
-- the provider gives no update times (§5.6).
+- the provider's listing has no early stop (§5.6: Claude, Gemini);
+- the listing came from the page (§6.6 "Page-scraped fallback"): it is
+  never trusted for an early stop, never complete, and never moves `W`.
 
-Archived conversations come from a separate ChatGPT listing, which is not
-sorted by when the conversation was archived. It runs with the same rule:
-archiving changes `update_time` at ChatGPT; if a provider is found where
-it does not, that provider's archived listing always runs to the end.
+**Archiving and moves.** The archived listing (ChatGPT) runs by the same
+rule. If archiving does not change `update_time` (§10, question 1), an
+archived conversation leaves the default listing without moving to the
+front of the archived one, and the early stop may leave `remote_archived`
+out of date until the next complete listing. That costs no body: archiving
+does not change the messages, and a later turn changes the update time. A
+conversation that leaves every listing the host runs (for example moved
+into a ChatGPT project, if project conversations are not in
+`/backend-api/conversations`; §10, question 2) becomes `gone` at the next
+complete listing and is no longer read; its local copy stays.
 
 ### 5.3 Trusting the order
 
-The early stop relies on the listing being sorted by the same
-`remote_updated_at` it reports. The host checks each page, and the CLI
-checks across pages: every item's `remote_updated_at` must be no newer
-than the previous item's. Equal times are allowed. Mail has
-`HIGHESTMODSEQ`; here the order is the only guarantee, so it is checked
-on every page and never assumed.
+The early stop relies on the listing being sorted newest-updated first by
+the same `remote_updated_at` it reports. The CLI checks every page of a
+listing that uses the early stop: each item's `remote_updated_at` must be
+no newer than the previous item's, across page boundaries too. Equal times
+are allowed. Mail has `HIGHESTMODSEQ`; here the order is the only
+guarantee, so it is checked on every page and never assumed.
 
-An item updated while the listing is being read moves to the front, and
-may be missed by this listing; it is seen by the next one, which starts at
-the front. An item may also be listed twice, which the upsert absorbs.
-Neither case breaks the early-stop rule, which looks only at pages already
-received.
+**Offset pagination shifts.** ChatGPT pages by `offset`. A conversation
+that moves to the front during the listing pushes every later item down
+one place, so an item is listed twice, which the upsert absorbs. A
+conversation that leaves the listing during it (deleted, archived) pulls
+every later item up one place, so an item at a page boundary is skipped.
+To detect this, each ChatGPT page after the first is requested from
+`n − 1`, where `n` is the number of items received so far in this listing,
+so it overlaps the previous page by one item, `X` (that page's last item):
+
+- `X` is on the new page: nothing was skipped at this boundary. Items before
+  `X` on the new page were pushed down by a conversation that moved to the
+  front; they were already listed, and the upsert absorbs them.
+- `X` is not on the new page: the listing has **shifted** (an item above the
+  boundary left the listing, or `X` itself moved or left). An unlisted item
+  may have moved above the boundary.
+
+A shifted listing goes on to the end, does not move `W`, marks nothing gone
+and is not complete (§5.4), and leaves `listing_trusted` as it was (a shift
+is the user's activity, not the provider's order). Requiring `X` to be the
+new page's **first** item instead would treat every conversation the user
+continues during a listing as a shift, and make the listing run to the end
+whenever the user is chatting while the backfill runs. Token pagination
+(Grok) is assumed stable; the order check still applies.
+
+**Where a change can still be missed.**
+
+- An item updated while the listing is being read moves to the front and
+  may be missed by this listing; its time is above this listing's `W − δ`,
+  so the next listing sees it.
+- A conversation skipped by an undetected shift in a listing that ended
+  cleanly is missed until the next complete listing (at most
+  `backfill-full-listing-interval-days`). One case is known: items with
+  **equal** update times that the provider returns in a different order on
+  two requests can swap across a page boundary while `X` stays on the new
+  page, so one of them is listed by neither page. ChatGPT reports update
+  times with sub-second precision, so equal times are expected to be rare.
+  A complete listing that skips an item this way marks it gone; the next
+  listing that names it clears `gone_at` (§4.3), and its body is read then
+  if it changed.
 
 ### 5.4 Complete listings and deletions
 
 A listing is **complete** when it reached the end of the account
-context's index (an empty or short last page) without a throttle stop or
-a time-budget stop. Only a complete listing:
+context's index without a throttle stop, a time-budget stop, a shift
+(§5.3) or a page listing:
 
-- sets `last_listing_completed_at` and `last_complete_listing_count`;
-- sets `gone_at` on every row of that account context that it did not
-  list. Rows of other contexts, and rows listed by another profile since
-  the listing started, are not touched;
+| Provider | The end                                                                                                                                                                                                                                     |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ChatGPT  | Both the default and the archived listing reached `offset >= total` (when `total` is given) or an empty page. A short page alone is not the end (the page size is the server's). Hitting the host's offset cap (5000 today) is not complete |
+| Claude   | Every organization's `chat_conversations` request answered with a list                                                                                                                                                                      |
+| Grok     | A page without `nextPageToken`. Hitting the host's page cap (25 today) is not complete                                                                                                                                                      |
+| Gemini   | `MaZiqc` answered and was followed to a page without a next token (or one that added nothing new). A sidebar-only listing is never complete                                                                                                 |
+
+Only a complete listing:
+
+- sets `last_listing_completed_at` and `last_complete_listing_count`, and
+  moves `W` if it had no violation;
+- sets `gone_at` on every row of that `(provider, account_key)` that has a
+  `chat_sync_listings` row for that account context and that neither this
+  listed (every `last_listed_at` of the row's `chat_sync_listings` rows,
+  any profile and any context, is older than this listing's start). Rows
+  of other contexts are not touched;
+- marks nothing gone, and logs that it did not, when it listed fewer than
+  half of the rows the context had not gone: a truncated or misread
+  listing must not mark the archive gone;
 - sets `listing_trusted = 1` again, when the order held throughout.
+
+A shifted listing that reached the end is not complete: it sets none of
+the above, so the next run's complete listing is still due.
+
+**Claude, until its listing is confirmed uncapped.** A Claude listing is
+one request per organization, and nothing in the code shows whether the
+endpoint caps its answer (§10, question 4). A silent cap would make every
+Claude listing look complete and mark everything beyond the cap gone (the
+"fewer than half" guard catches only a large cut). Until the live check
+answers question 4, a Claude listing marks nothing gone; it still sets the
+other fields above.
 
 A conversation that stays gone is never deleted locally (§2). Reads are
 not attempted for gone rows.
@@ -302,107 +616,348 @@ not attempted for gone rows.
 
 The work queue is computed from the store, never saved:
 
-1. `discovered`, newest `remote_updated_at` first;
+1. `discovered`, newest `remote_updated_at` first (NULLs last);
 2. `stale`, newest first;
 3. `failed` with `next_attempt_at` in the past, oldest `next_attempt_at`
    first.
 
-Gone rows and rows whose account context this profile has not listed are
-excluded. The run reads up to `--limit` conversations (default: no limit
-for the CLI, `backfill-batch-limit` for the background timer). Each read:
+Gone rows, and rows that this profile has never listed (no
+`chat_sync_listings` row for it), are excluded. The run reads up to
+`--limit` conversations (default 200, as today). The CLI sends **one
+conversation per `fetchConversations` request**, in the sweep's one host
+session, and **commits that read's result before it sends the next
+request**. A kill or a host crash therefore loses at most the read in
+flight, which stays in its earlier state and is read again by the next
+run. (Batching reads into one request would save only a local round trip
+per conversation, which is negligible beside the paced provider requests,
+and would put every read of the batch at risk.) Each read:
 
-- is sent under the row's `account_context`, with §6.6's single 404
-  retry under each other context that listed it;
-- on success, writes the `chat_sessions` row and sets `fetched` (or
-  `empty` with zero turns), `fetched_remote_updated_at` (invariant 3),
-  `fetched_turn_count`, `attempts = 0`, in one transaction;
+- is sent under the context of the row's `chat_sync_listings` entry for
+  this profile with the lowest `context_rank`, and on a 404 is retried once
+  under each other context this profile listed it in (§6.6 "ChatGPT
+  account context");
+- on success writes the `chat_sessions` row **linked by the sync row**
+  (§6.4), and sets `fetched` (or `empty` with zero turns),
+  `fetched_remote_updated_at` (invariant 3), `fetched_at`,
+  `fetched_turn_count`, `attempts = 0`, in one transaction. A page-scraped
+  body sets `stale` instead (§4.3);
 - on a final status (404 under every context, 403 without a preceding
-  429, another 4xx, a body that does not parse) increments `attempts`,
-  records the error and sets `next_attempt_at = now + min(30 days, 1 h ×
-4^(attempts−1))`. After `max_attempts` (5) it becomes `unreadable`;
+  429, another 4xx, a body that does not parse, a Gemini read that only
+  the page could answer) increments `attempts`, records the error and sets
+  `next_attempt_at = now + min(30 days, 1 h × 4^(attempts−1))`. After
+  `max_attempts` (5) it becomes `unreadable`;
 - on a retryable status that ran out of attempts (5xx, status 0) records
   the error and sets `next_attempt_at = now + 15 min` without
   incrementing toward `unreadable`;
 - on a throttle stop, leaves the row as it was. The throttle window is
-  per profile and handled by §6.6.
+  the account's (§4.2 "Throttle state") and is opened by §6.6's rules; the
+  rows the stop left unread are the sweep's `deferredCount`.
+
+The host must report every listed id it attempted: as a thread, as an
+`empty` read (zero turns), or as a failure with its status and kind,
+including bodies that did not parse. Today an empty or unparseable read is
+returned as nothing at all (`finishThread`, and the `continue` on an
+unparseable body in each provider).
 
 `--force` adds every `fetched` and `empty` row to the queue as if it were
-`stale`. `--retry-unreadable` adds `unreadable` rows.
+`stale`. `--retry-unreadable` adds `unreadable` rows. Neither overrides
+the throttle window, and `--force` still never stores a page-scraped copy
+over a captured one (§6.6).
 
-### 5.6 Providers without update times
+### 5.6 Providers
 
-Gemini's listing does not always carry a last-updated time; the backfill
-then uses the sidebar order (`timestamp_source = sidebar_rank`). For such
-items `remote_updated_at` is NULL, the early stop is off, and change
-detection falls back to the body: a row is re-read when its
-`fetched_at` is older than `backfill-unversioned-refresh-days` (default
-30), and set `stale` only if the new body's `content_hash` differs. The
-spec records per provider whether its listing carries update times:
+What the host does today (`backfill.ts`, `adapters/gemini/`), and what
+that means for the early stop. Rows marked "live check" are assumptions
+the code does not establish; HBR6 confirms them on real accounts (§10).
 
-| Provider | Listing update time                | Early stop                                  |
-| -------- | ---------------------------------- | ------------------------------------------- |
-| ChatGPT  | `update_time`                      | yes                                         |
-| Claude   | `updated_at`                       | yes                                         |
-| Grok     | `modifyTime`                       | yes                                         |
-| Gemini   | sometimes; otherwise sidebar order | only when every item on the page has a time |
+| Provider | Listing request                                                                                                                                                | Pagination                                                                                                                        | Order                                                                                             | Update time                                             | Created time                                     | Archived                                                                  | Read                                                                                                                                                          | Early stop                                                                |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| ChatGPT  | `/backend-api/conversations?offset=&limit=100&order=updated` per account context (`ChatGPT-Account-Id`), then the same with `&is_archived=true`                | offset; ends at `offset >= total` or a page under 100; offset capped at 5000 per listing                                          | requested as `order=updated`; newest first assumed (live check)                                   | `update_time` (epoch seconds)                           | `create_time`                                    | only by which listing returned it; the items carry no flag the host reads | `/backend-api/conversation/{id}` under the listing's context; one retry per other context on 404                                                              | yes, with the watermark (§5.2) and the shift check (§5.3)                 |
+| Claude   | `/api/bootstrap` (email), `/api/organizations`, then `/api/organizations/{org}/chat_conversations` once per organization                                       | none: one request per organization returns the whole list (live check: no silent cap)                                             | not relied on                                                                                     | `updated_at`                                            | `created_at`                                     | none                                                                      | `…/chat_conversations/{id}?tree=True&rendering_mode=messages&render_all_tools=true`, then without the options if that fails                                   | no: every listing is complete and costs 2 + organizations requests        |
+| Grok     | `/rest/app-chat/conversations?pageSize=100[&pageToken=]`                                                                                                       | `nextPageToken`; capped at 25 pages; **today also stopped at the chunk limit** (§1, item 8)                                       | newest `modifyTime` first assumed (live check)                                                    | `modifyTime`                                            | `createTime`                                     | none                                                                      | `…/{id}/response-node?includeThreads=true`, then `POST …/{id}/load-responses`; a read is complete only when both answer; no response nodes is an `empty` read | yes, with the watermark; no shift check (token paging)                    |
+| Gemini   | the sidebar (scrolled, no times) merged with `MaZiqc` (`batchexecute`, 100 rows a page, filter `[0, null, 1]`); RPC-only rows are appended after the sidebar's | `MaZiqc` next-page token, at most 50 pages; **today also stopped at the chunk limit** (§1, item 8); the sidebar scroll is bounded | the merged list is the sidebar's order followed by RPC-only rows, so it is **not** sorted by time | `MaZiqc` row index 5, when `MaZiqc` answered; else none | none in the listing (the read's oldest exchange) | none                                                                      | `hNvQHb` (`batchexecute`, paged), else the rendered page (no source capture); not retried or throttle-stopped by the paced queue, only spaced                 | no: every run lists in full; a listing without `MaZiqc` times uses §5.6.1 |
 
-HBR6 confirms each row of this table against the live providers and
-corrects it.
+Removing the chunk-limit cut is part of HBR6: `listConversationEnvelopes`
+lists without regard to how many conversations will be read.
+
+#### 5.6.1 Conversations without an update time
+
+When Gemini's `MaZiqc` does not answer, the listing has no times at all,
+and today the host synthesizes approximate times from the sidebar order
+(`applySidebarRankTimes`, `timestampSource: 'sidebar_rank'`). Those are not
+change markers: for such items `remote_updated_at` is NULL, and change
+detection falls back to the body. A `fetched` or `empty` row whose
+`remote_updated_at` is NULL is re-read when its `fetched_at` is older than
+`[ask] backfill-unversioned-refresh-days` (default 30). The stored body is
+replaced only if the new payload's `content_hash` differs; otherwise only
+`fetched_at` moves.
 
 ### 5.7 RPC contract
 
-A run sends the host two kinds of request instead of the current one
-`backfillThreads` per 50-conversation chunk:
+A sweep sends the host two kinds of request instead of one
+`backfillThreads` per 50-conversation chunk, all in one host session
+(§5):
 
-- `listConversationEnvelopes { service, profile, contexts?, knownEnvelopes?,
-fullListing, requestSpacingMs }` returns pages of envelopes, with
-  `complete`, `orderViolation` and `throttleStop`. `knownEnvelopes` maps id
-  to `(remote_updated_at, remote_archived)` for the early stop; it holds
-  ids and times only, no content. The CLI writes each page as it arrives,
-  or, if the host returns at the end, writes all pages before reading.
+- `listConversationEnvelopes { service, profile, context?, archived?,
+pageCursor?, requestSpacingMs, throttledEarlier }` returns **one page**:
+  `{ accountEmail?, providerUserId?, contexts, items: [{ id, title?, model?,
+createdAt?, updatedAt?, archived, accountContext }], nextPageCursor?,
+end, total?, listingSource, throttleStop? }`. `contexts` (first call only)
+  is the ordered list of account contexts to list. `pageCursor` is opaque
+  to the CLI (an offset with the one-item overlap of §5.3 at ChatGPT, a
+  page token at Grok); `end` says the listing reached its end (§5.4).
+  Claude and Gemini answer the whole listing as one page with `end` set.
+  The CLI decides the early stop; the host sends no stored state.
 - `fetchConversations { service, profile, items: [{ id, accountContext,
-otherContexts }], requestSpacingMs, throttledEarlier }` returns threads,
-  failures, `deferred` and `throttleStop`, as `backfillThreads` does now,
-  but lists nothing.
+otherContexts }], requestSpacingMs, throttledEarlier }` returns
+  `threads`, `empty: [{ id }]`, `failures: [{ id, status, kind, error?,
+accountContext? }]`, `deferred` and `throttleStop`, as `backfillThreads`
+  does now, but lists nothing. `items` is a list so the wire can batch
+  later, but the CLI sends one item per request (§5.5), and the host
+  answers each request only after that item's read finished or failed.
+  The host's paced queue (spacing, the "a 429 was seen" state) lives in the
+  host session, not in a request, so sending one read per request changes
+  no pacing.
 
-The CLI still splits the reads into chunks so a long run is not lost to
-one RPC's timeout, but no chunk lists again. `backfillThreads` stays for
-one release for older CLIs.
+`backfillThreads` stays for one release for older CLIs. Every new field is
+optional on the wire, as in HBR3.
 
 ## 6. Migration
 
-Migrations are added after the existing ones, and no existing migration
-is renumbered or edited
-(`issues/2026-10-20-renumbered-wa5-migration-locks-out-databases-migrated-before-it-landed.org`).
-The migration creates the tables and fills `chat_sync_conversations` from
-the backfilled `chat_sessions` rows:
+### 6.1 Where the schema change goes
 
-- A row with a source capture becomes `fetched`. When its
-  `timestamp_source` metadata is `provider`, `fetched_remote_updated_at`
-  is its `updated_at`. That value is the latest of the provider's update
-  time and the turn times, so a later listing that reports a newer time
-  means the conversation really changed.
-- A row with other timestamp sources becomes `fetched` with
-  `fetched_remote_updated_at` NULL. The first listing adopts the listed
-  time without a re-read, and the row is marked `adopted` in the report.
-  This accepts that a conversation changed between its capture and the
-  migration is not re-read until `--force`; re-reading every such row at
-  once would trigger the throttle the migration is meant to avoid.
-- A page-scraped row becomes `discovered`, so it is read through the
-  endpoint, as §6.6 already intends.
-- `account_context` is `default` until the first listing names it.
+The chat-history tables are **not** part of `ah-local-db`'s numbered
+migration set (`crates/ah-local-db/migrations/`, governed by
+`docs/Database-Migrations.md`, the `migrations-append-only` pre-commit hook
+and `tests/migration_policy.rs`; its latest version on 2026-10-21 is
+`20261021000100_account_limits`). They are created in the same daemon
+SQLite file by `EncryptedChatHistoryStore::ensure_schema`
+(`crates/ah-local-db/src/chat_history.rs`) on every open: `CREATE TABLE IF
+NOT EXISTS` statements, followed by idempotent `ALTER TABLE … ADD COLUMN`
+guards whose "duplicate column" error is ignored. HBR3 added its three
+`chat_backfill_cursors` columns that way. A numbered migration cannot carry
+this change: those run before `ensure_schema`, when `chat_sessions` may not
+exist yet, and every numbered migration needs a PostgreSQL twin while the
+chat-history store is SQLite only.
 
-The migration reads no encrypted content and needs no key, so it runs
-when the store opens.
+HBR6 follows the store's own convention, with the numbered set's rules
+applied by hand:
+
+- **Additive only.** New tables and indexes are appended to
+  `ensure_schema`'s statement list; no existing statement is edited,
+  reordered or removed, and no existing table or column is dropped or
+  renamed. The `migrations-append-only` hook does not see this code, so the
+  review checks it.
+- **Data steps are idempotent and run on every open.** The merge (§6.3)
+  and the seeding (§6.2) run after the DDL, in one write transaction
+  taken before the first read (`BEGIN IMMEDIATE`), so two processes opening
+  the store at once (the CLI and the daemon) run them one after the other
+  and the second finds nothing to do. Each starts
+  from one grouped query over `chat_sessions` (duplicates; chat sessions
+  without a sync row) and does nothing when it finds nothing, so a second
+  open changes nothing and a crash before the commit leaves nothing half
+  done. Running on every open, rather than once behind a marker, is what
+  repairs a duplicate an older binary wrote (below).
+- **Key-free.** Both steps read only plaintext columns
+  (`provider`, `profile_name`, `account_email`, `provider_conversation_id`,
+  `session_kind`, `origin_kind`, `updated_at`, whether
+  `encrypted_source_blob` is NULL, `session_id`, `ahr_session_id`,
+  `ahr_path`) and never decrypt or re-seal anything. `ensure_schema` runs
+  inside `open_with_master_key`, after the key has been loaded, but the
+  steps do not use it: their cost does not grow with the stored content,
+  and they cannot fail on a payload that no longer decrypts.
+  (`timestamp_source` is inside the sealed payload, so it cannot be used.)
+- **Older binaries.** They ignore the new tables. A database migrated by
+  HBR6 still opens with the previous release, which keeps writing
+  `<provider>:<profile>:<id>` rows and so can create a duplicate again; the
+  next HBR6 open merges it.
+
+### 6.2 Seeding sync rows from existing sessions
+
+After the merge, every remaining `chat_sessions` row with `session_kind =
+'chat'`, a provider among `chatgpt`, `claude`, `gemini`, `grok` and a
+`provider_conversation_id` gets a sync row, unless one already links it:
+
+- `account_key` is `email:<lowercased account_email>` when the row has
+  one, else `''` (unknown). The conversation id is the stored one, bare
+  for Gemini (§4.1). The first listing that names the id for that
+  provider adopts the row into its account (the ids are unique per
+  provider, §4.1): it moves the key, writes the envelope, and fills the
+  linked session's `account_email` when it has none. If that account
+  already has a sync row for the id (another session of the same
+  conversation, written by a sweep that knew the email), adoption is a
+  merge: the two sessions are merged by the rules of §6.3 in the same
+  transaction, and one sync row is left.
+- A row with a source capture becomes `fetched` with
+  `fetched_remote_updated_at` NULL ("not yet compared"). Its body was read
+  at some unknown provider time. At the first listing that names it:
+  - if the listed `remote_updated_at` is no newer than the session's
+    plaintext `updated_at`, the listed time is adopted as
+    `fetched_remote_updated_at` with no read. The session's `updated_at` is
+    the latest of the provider's conversation time and its turn times when
+    it was read (`resolve_session_times`), or the backfill time when the
+    provider gave none, so a conversation not changed since is never newer.
+    One residual: when `updated_at` is a local backfill time and the local
+    clock ran ahead of the provider's by `Δ`, a change made within `Δ`
+    after the capture is not newer than it, and the row is adopted without
+    a read. It is read again at the conversation's next change, or by
+    `--force`;
+  - if it is newer, the row becomes `stale` and is read once. This is what
+    finally re-reads conversations continued after capture (§1, item 2),
+    at the cost of one read each; it never re-reads the whole account at
+    once.
+- A row without a source capture (page-scraped) becomes `stale`, so the
+  endpoint read replaces it, as §6.6 intends.
+- Imported rows (HBR4 bundles) are seeded like any other: they are copies
+  of the same conversations.
+- `chat_sync_listings` stays empty until the first listing; until a
+  profile lists a row, that profile does not read it (§5.5).
+
+### 6.3 Merging duplicate sessions
+
+**Detection.** Candidate rows are the `chat_sessions` rows with
+`session_kind = 'chat'`, a provider among the four backfill providers and a
+`provider_conversation_id`. They are grouped by `provider` and conversation
+id (Gemini: the bare form, §4.1). Detection never parses `session_id`;
+today's ids only make such groups easy to see (`chatgpt:profile-2:<id>` and
+`chatgpt:<email-named-profile>:<id>`). Within a group, compared
+case-insensitively:
+
+- **At most one distinct non-null `account_email`:** the whole group is
+  one conversation of one account, and is merged into one row. Rows
+  without an email join it.
+- **Two or more distinct non-null emails:** rows of different emails are
+  never merged; they may be two accounts. The rows of each email are
+  merged among themselves, and the rows without an email are merged among
+  themselves, into a row that keeps no email (account key `''`, §6.2). The
+  null-email rows are not attached to either email, because "equal or
+  missing" is not transitive: a null row could be a copy of either. The
+  merge reports the number of such groups (`conflictingAccountGroups`).
+  Since the ids are unique per provider (§4.1), such a group most likely
+  comes from an account whose email changed (§10, question 5).
+
+The relation is between rows of one provider and one conversation id, so
+no rule merges two conversations, and no rule merges two rows with
+different non-null emails.
+
+**The winner** of each merged set is chosen by these rules, in order,
+which are total, so the result does not depend on row order:
+
+1. a row with `origin_kind = 'agent_ask'` wins over a human row. This is
+   the rule `upsert_session` already applies when a backfill meets an
+   `ah ask` row (it keeps the stored origin; `chat_history.rs`,
+   `upsert_session`). The origin is bound into the payload's AEAD
+   associated data (`AH/chat-history/<role>/v1|<session_id>|<origin_kind>|…`,
+   `build_session_aad`), so it cannot be moved to another row without the
+   key, and an `ah ask` consultation is never reclassified (§5 of the
+   domain spec). If a losing human row was newer or captured, the winner's
+   sync row is `stale`, so the next read refreshes its body through
+   `upsert_session`, which keeps the origin;
+2. a row with a source capture wins over one without;
+3. the newer `updated_at` wins;
+4. on a tie, the smallest `session_id` (byte order) wins.
+
+Rules 2 and 3 are the precedence of the HBR4 bundle import
+(`import_decision`, `crates/ah-local-db/src/chat_history/bundle.rs`: a
+captured row is kept over a page-scraped one, then the later `updated_at`
+wins). Rule 1 has no counterpart there because a bundle never carries an
+`agent_ask` row (`BundleEntry::validate` admits human chat sessions only), and rule 4 replaces the
+import's "equal times keep the local row", which has no local side here.
+
+**What happens to the losers**, in the same transaction:
+
+- `chat_blind_index` rows of the loser are deleted (the table has no
+  foreign key in the actual schema, so this is explicit). The winner's own
+  index rows are untouched and cover the winner's body;
+- every row of `chat_fts_snapshots` is deleted, when anything was merged:
+  a snapshot is sealed and may list the loser's id. It is rebuilt by the
+  next `save_fts_snapshot` (today only at the end of a backfill run;
+  `issues/2026-10-21-chat-history-import-never-refreshes-the-fts-snapshot-so-status-reports-the-pre-import-count.org`).
+  Only `ah chat-history status` reads the snapshot (`execute_status`), so
+  until then it reports no snapshot;
+- the winner's `account_email` is filled from a loser's when it has none
+  (the same `COALESCE` the upsert uses), and so are `ahr_session_id` and
+  `ahr_path` (plaintext columns outside the AAD), so an `ah ask` row's
+  archive link is not lost;
+- a sync row linking the loser is re-pointed to the winner (or dropped if
+  the winner already has one);
+- `(old_session_id = loser, session_id = winner)` goes into
+  `chat_session_aliases`, and the loser's `chat_sessions` row is deleted.
+  `get_session`, `show` and the REST session lookup resolve an alias to
+  its target.
+
+**Aliases stay one hop and never shadow a row.** In the same transaction:
+every alias that pointed to a loser is re-pointed to the winner, so no
+alias chain forms; and an alias whose `old_session_id` names a row that
+exists again is deleted before that row takes part in the merge. That case
+is real: an older binary looks a session up by `(provider, profile_name,
+provider_conversation_id)` or by its id, finds neither for the merged-away
+`<provider>:<profile>:<id>`, and inserts that id again. If the re-created
+row then wins, the former winner becomes the loser and gets the alias.
+
+**What else holds a session id.** Checked 2026-10-21 in `ah-local-db`, the
+REST server and the CLI: `chat_blind_index` and `chat_fts_snapshots` are
+the only tables that reference a chat `session_id`. The history filters
+(HSF, `crates/ah-rest-server/src/handlers/chat_history/filters.rs`,
+`crates/ah-local-db/src/chat_history/structured.rs`) add no table and no
+column; they filter on `chat_sessions` columns. Their facet cache
+(`ChatModelFacetCache`) is a process-wide static of the REST server, so a
+merge run by another process (the CLI) does not reset it; it stays correct
+because its key is a fingerprint over every row's `session_id` and
+model-relevant columns (`ModelFacetCacheKey`), so a deleted row changes the
+key. Bundle export after the merge exports one row per conversation. The
+merge reports the number of groups merged and rows removed, per provider,
+on stderr and in `ah chat-history status --json` (`mergedDuplicates`,
+`conflictingAccountGroups`), never ids.
+
+**Idempotence.** After a merge, every group satisfies: one row per email,
+plus at most one row without an email, and that row only in a group with
+two or more emails. A second open finds no set to merge and changes
+nothing, including the FTS snapshot, which is deleted only when something
+was merged.
+
+### 6.4 Writes that cannot create duplicates
+
+After HBR6 a write resolves the row by the conversation's key, not by the
+profile:
+
+- the backfill writes a body into the session linked by the sync row of
+  `(provider, account_key, id)`, whichever profile read it. Only a
+  conversation with no linked session gets a new one, and its
+  `session_id` is still `<provider>:<profile>:<id>` (ids are opaque;
+  nothing parses them);
+- `upsert_session` and the bundle import's lookup (`import_decision`,
+  which today matches `(provider, profile_name, provider_conversation_id)
+OR session_id`) first resolve an alias, then match a chat session of the
+  same provider and conversation id whose account email is equal or
+  missing, ignoring the profile. So an older bundle whose entry carries a
+  merged-away id or another profile updates the surviving row by the HBR4
+  rules instead of inserting a copy. The import then sets the sync row's
+  `fetched_remote_updated_at` to NULL when it replaced the body, so the
+  next listing compares again (§6.2);
+- the email rule of §6.3 applies to every match, including a match by
+  session id or alias: a row whose non-null email differs from the
+  entry's non-null email is never matched (the same profile name may hold
+  different accounts on two devices). Among matching rows, the one with the
+  equal email is taken, else the group's row without an email. An entry
+  without an email whose group holds rows of two or more emails, and no
+  row without one, is inserted as that row, as the merge would leave it;
+- a session the import or `upsert_session` inserts gets its sync row in
+  the same transaction, as the seeding of §6.2 would give it, so invariant
+  1 holds between opens too;
+- the existing unique index `(provider, profile_name,
+provider_conversation_id)` stays; the uniqueness HBR6 adds is the
+  primary key of `chat_sync_conversations` plus its unique `session_id`.
 
 ## 7. Reporting
 
-`ah chat-history status` and its `--json` gain a per-(provider, account
+`ah chat-history status` and its `--json` gain a per-(provider, account,
 context) block computed from the store:
 
 ```json
 {
   "provider": "chatgpt",
+  "account": "email:avery.example@example.test",
   "accountContext": "default",
   "listed": 979,
   "byState": {
@@ -420,66 +975,240 @@ context) block computed from the store:
 }
 ```
 
-Account ids are shown as `default`, `account <n>` or `workspace <n>` in
-text output, as §6.6 logs them. Each `backfill --json` sweep entry gains
-`listedCount`, `listingComplete`, `earlyStop`, `newCount`, `staleCount`
-and `emptyCount`; `skippedExistingCount` counts only rows that were
-`fetched` and unchanged.
+Text output shows the account as its email, as `status` already does in
+its "By account" list, and the context as `default`, `account <n>` or
+`workspace <n>`, as §6.6 logs them; context ids are not printed. Each
+`backfill --json` sweep entry gains `listedCount`, `listingComplete`,
+`earlyStop`, `newCount`, `staleCount` and `emptyCount`;
+`skippedExistingCount` counts only rows that were `fetched` and unchanged,
+and a conversation the sweep did not reach is `deferredCount`, never
+skipped. That resolves the counting of
+`issues/2026-10-20-backfill-counts-empty-conversations-as-skipped-existing.org`
+and the "759 skipped-existing" miscount of
+`issues/2026-10-20-chatgpt-backfill-reports-an-unanswered-session-endpoint-as-signed-out.org`;
+that issue's main defect, a throttled session endpoint read as "no session
+token", is not changed by HBR6.
+
+The CLI spec (`specs/CLI/chat-history.md`) and `Configuration.md` gain
+`--full-listing`, `--retry-unreadable`,
+`[ask] backfill-full-listing-interval-days` and
+`[ask] backfill-unversioned-refresh-days`.
 
 ## 8. Failure Analysis
 
-| Event                                | Effect                                                                                                                                               |
-| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Killed during the listing            | Pages committed so far are kept; the next run lists again from the front and stops early at known pages                                              |
-| Throttled during the listing         | As killed; the throttle window delays the next run (§6.6)                                                                                            |
-| Killed between two reads             | Every completed read is committed with its state (invariant 4); the in-flight one stays in its old state                                             |
-| Conversation changes during its read | `fetched_remote_updated_at` is the pre-read time (invariant 3); the next listing sees a newer time and marks it `stale`                              |
-| Provider reorders the listing        | The order check fails, the listing becomes complete, `listing_trusted = 0` until a complete listing holds its order                                  |
-| Account removed from a profile       | Its rows are excluded from that profile's queue (they have no recent `chat_sync_listed_by` entry); another profile with the account still reads them |
-| Two profiles list the same account   | One row per conversation; reads go through either profile; the per-profile throttle windows still apply                                              |
-| Store write fails                    | The sweep is `error` and stops, as in §6.5; the row keeps its earlier state                                                                          |
+| Event                                | Effect                                                                                                                                                       |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Killed during the listing            | Pages committed so far are kept; `W` does not move. The next run lists from the front and stops only at a page that matches and reaches below `W − δ` (§5.2) |
+| Throttled during the listing         | As killed; the account's throttle window delays the next run of every profile of the account (§4.2)                                                          |
+| Killed between two reads             | Every completed read is committed with its state (one read per request, §5.5; invariant 4); the in-flight one stays in its old state                         |
+| Conversation changes during its read | `fetched_remote_updated_at` is the pre-read time (invariant 3); the next listing sees a newer time and marks it `stale`                                      |
+| Provider reorders the listing        | The order check fails, the listing runs to the end, `listing_trusted = 0` until a complete listing holds its order                                           |
+| Listing shifts under offset paging   | Detected by the one-item overlap (§5.3); the listing runs to the end, is not complete, does not move `W` and marks nothing gone                              |
+| Account removed from a profile       | The profile's sweeps resolve another account (or none), so they never queue the old account's rows; another profile with the account still reads them        |
+| Two profiles list the same account   | One row per conversation (same `account_key`); reads go through either profile; a throttle seen through one profile stops the other's sweeps too             |
+| Two accounts share a profile name    | Different `account_key`s; no row, listing or completeness state is shared                                                                                    |
+| No account email resolvable          | The sweep is `error` (`account identity unknown`) and writes nothing                                                                                         |
+| Store write fails                    | The sweep is `error` and stops, as in §6.5; the row keeps its earlier state                                                                                  |
 
 ## 9. Tests
 
-Run against the real SQLite store and the fixture provider host that the
-existing backfill tests use. The fixture serves a listing and per-id
-reads, and can throttle, reorder and change items between runs. That is
-the only mock, because the real providers cannot be driven into these
-states on demand.
+Run against the real SQLite store. The providers are played by fixtures,
+the only mocks, because the real providers cannot be driven into these
+states on demand. **The fixtures do not exist in this form yet, and
+building them is part of HBR6:**
+
+- the CLI end-to-end tests (`crates/ah-cli/tests/chat_history_backfill_outcomes_e2e.rs`)
+  replace the automation host with a scripted `/bin/sh` stand-in that
+  answers one canned `backfillThreads` per host start and serves no
+  listing. It must become a stand-in that speaks
+  `listConversationEnvelopes` and `fetchConversations` in one session,
+  pages a scripted, mutable listing, and logs every request;
+- the Electron tests have a local `chatgpt.com` server
+  (`adapters/__tests__/chat-history-paced-reads.test.ts`) that ignores
+  `offset`/`limit`, does not sort and answers the archived listing empty. It
+  must page by offset, sort by `update_time`, serve an archived listing and
+  empty conversations, and let a test change items between and during
+  listings. Claude, Grok and Gemini need listing fixtures of the same kind.
+
+CLI end-to-end tests (real `ah`, real store, scripted host):
 
 1. A first run lists everything; a second run with no changes sends
-   exactly one listing page per context and no reads.
+   exactly one listing page per listing (ChatGPT: default and archived per
+   context) and no reads.
 2. A run throttled after 300 of 1000 reads, then resumed, reads the other
-   700 and sends no listing pages beyond the first unchanged page.
-3. A conversation updated at the provider becomes `stale` and is read
+   700 and sends no listing page beyond the early-stop page.
+3. A run throttled **during** the listing after page 1, then resumed with
+   page 1 unchanged, lists on past page 1 and reads the changed
+   conversations of page 2 (the interrupted-listing case of §5.2).
+4. A conversation updated at the provider becomes `stale` and is read
    once; its search results show the new turns.
-4. An empty conversation is read once and never again until its update
-   time changes.
-5. A conversation that answers 404 everywhere is retried on the backoff
+5. An empty conversation is read once and never again until its update
+   time changes; it is counted in `emptyCount`, not `skippedExistingCount`.
+6. A conversation that answers 404 everywhere is retried on the backoff
    schedule and becomes `unreadable` after five attempts; a newer update
-   time revives it.
-6. A deleted conversation is marked gone only by a complete listing, and
-   its local copy stays searchable.
-7. A listing whose page order is broken is completed and marks the
-   context untrusted.
-8. A process killed between two reads (the test kills the CLI) loses no
-   completed read and repeats no listing page beyond the first unchanged
-   one.
-9. The migration from a store written by the current release produces
-   the states of §6, and the first run after it re-reads only rows whose
-   listed time is newer.
-10. A database migrated by this release still opens with the previous
-    release (added tables and columns only).
+   time revives it. A body that does not parse is a `parse` failure.
+7. A deleted conversation is marked gone only by a complete listing, and
+   its local copy stays searchable; an incremental listing and a page
+   listing mark nothing gone.
+8. A listing whose page order is broken is completed and marks the
+   context untrusted; the next complete, ordered listing trusts it again.
+9. A process killed between two reads (the test kills the CLI after the
+   host answered one `fetchConversations` request and before the next)
+   loses no completed read and, on the next run, repeats no listing page
+   beyond the early-stop page and no completed read.
+10. The migration from a store written by the current release produces the
+    states of §6.2, and the first run after it re-reads only rows whose
+    listed time is newer than their stored `updated_at`.
+11. A store holding one conversation under two profile-keyed sessions
+    (`<provider>:profile-a:<id>`, `<provider>:profile-b:<id>`, one
+    captured, one scraped) is merged on open into one row by the precedence
+    of §6.3; its blind-index rows and FTS snapshot are cleaned, the alias
+    resolves, a second open changes nothing, a later backfill by either
+    profile and an import of a bundle carrying the losing id write the
+    surviving row. Two rows of different account emails are not merged;
+    with a third, email-less row in the same group, that row is merged with
+    neither and the group is counted in `conflictingAccountGroups`. A row
+    re-created under a merged-away id (as an older binary would) is merged
+    again on the next open and leaves no alias naming an existing row.
+12. Two profiles of two different accounts at one provider keep separate
+    listings and completeness: a complete listing of one marks nothing of
+    the other gone.
+13. A database migrated by this release still opens with the previous
+    release (added tables only).
+14. Two profiles of one account: a throttle stop in a sweep through the
+    first keeps a sweep through the second from starting until the
+    account's window closes; `--ignore-throttle` sweeps anyway.
+15. A conversation the user continues during a ChatGPT listing (it moves
+    to the front between two pages) is not taken for a shift; a
+    conversation deleted above the current page is, and that listing marks
+    nothing gone and does not move `W`.
+
+The fixtures' update times are spread over more than `δ` (§5.2), so that
+an unchanged first page reaches below `W − δ`.
+
+Electron tests (real host code in real Chromium against local provider
+servers):
+
+16. ChatGPT: pages by offset with the one-item overlap, and reports `end`
+    only at `total` or an empty page, not at a short page.
+17. Grok and Gemini: the listing is not cut at the read limit (more than
+    100 and more than 50 conversations are listed).
+18. Claude, Grok and Gemini report empty reads and unparseable bodies
+    explicitly.
 
 ## 10. Open Questions
 
-1. **Does archiving change `update_time` at every provider?** If not, the
-   archived listing always runs complete (§5.2). HBR6 checks it live.
-2. **Is the ChatGPT listing order exactly `update_time`?** The order check
-   (§5.3) makes a wrong assumption safe but expensive; the live data
-   decides whether the early stop helps there.
-3. **Should a title rename make a conversation `stale`?** At ChatGPT a
-   rename changes `update_time`, so it does. The cost is one read, so this
-   design accepts it rather than comparing titles.
-4. **Unreadable thresholds.** Five attempts with 1 h × 4ⁿ backoff (capped
-   at 30 days) is a first guess, to be revised from the HBR5 failures.
+These need live accounts or an operator decision; HBR6 answers the first
+four on real accounts and records the result here.
+
+1. **Does archiving change `update_time` at ChatGPT?** If not, archived
+   flags are current only after a complete listing (§5.2); no body is
+   affected.
+2. **Are conversations inside ChatGPT projects in
+   `/backend-api/conversations`?** The host lists nothing else. If they are
+   not, they are never backfilled today, and one moved into a project
+   becomes `gone`. Listing projects would be a separate change.
+3. **Is the ChatGPT listing order exactly `update_time`, and does Grok
+   list by `modifyTime`?** The order check (§5.3) makes a wrong assumption
+   safe but expensive: the listing then runs to the end every time.
+4. **Which changes move the update time** at ChatGPT, Claude and Grok: a
+   new turn (assumed everywhere), an edit or regeneration, a rename. A
+   rename that moves it costs one read; this design accepts that rather
+   than comparing titles. Claude's whole-listing request must also be
+   confirmed not to cap its answer; until it is, Claude listings mark
+   nothing gone (§5.4).
+5. **Email changes.** An account whose email changes appears as a new
+   `account_key`; with a provider user id stored, HBR6 detects it and
+   stops the sweep (§4.1). Re-keying the old rows is left to an operator
+   decision.
+6. **Grok accounts without an email** in the login label cannot be swept
+   (§4.1). If they exist, the fallback must be another provider-issued
+   account identifier, not the profile name.
+7. **Unreadable thresholds.** Five attempts with 1 h × 4ⁿ backoff (capped
+   at 30 days) is a first guess, to be revised from the HBR5 failures, and
+   so is the watermark margin `δ` of ten minutes (§5.2).
+
+## Review notes (2026-10-21)
+
+Changes made in the spec review against the code at `219545cc63`:
+
+- **Identity** (§4.1, §4.2): keyed by `(provider, account_key,
+provider_conversation_id)` by operator decision, with the profile and the
+  account context as attributes of the listing table. The account is the
+  lowercased email, the one identifier available for every provider and on
+  existing rows; provider user ids are recorded where available. Without
+  an account in the scope, the `default` context of Gemini and Grok (and of
+  ChatGPT) would have been shared by every account at that provider, and a
+  complete listing of one account would have marked another account's
+  conversations gone.
+- **Early stop** (§5.2): the "first fully matching page" rule missed
+  changes after an interrupted listing (a page stored by a throttled run
+  matches the next run). Added the watermark, strict tie handling, and the
+  example. Removed the early stop for Claude (one unpaginated request per
+  organization) and Gemini (the merged sidebar and `MaZiqc` list is not in
+  time order).
+- **Offset shifts** (§5.3): added the one-item overlap for ChatGPT, and
+  "a short page is not the end".
+- **Completeness** (§5.4): defined per provider, including the host's
+  offset and page caps, and both ChatGPT listings; added the "fewer than
+  half" guard.
+- **RPC** (§5, §5.7): per-page listing requests decided by the CLI in one
+  host session, since "the host returns at the end" contradicted per-page
+  commits, and the knownEnvelopes map is no longer needed; the fetch result
+  reports empty and unparseable reads.
+- **Provider table** (§5.6): corrected endpoints, pagination, order,
+  times, archived handling and reads from `backfill.ts` and the Gemini
+  adapter; recorded the chunk-limit cut of the Grok and Gemini listings
+  (filed as an issue).
+- **Migration** (§6): the chat tables are created by `ensure_schema`, not
+  by the numbered migration set; the change follows that convention.
+  `timestamp_source` is sealed, so the mapping now uses plaintext columns
+  only and compares the first listed time with the session's `updated_at`
+  instead of adopting it blindly. Page-scraped rows are `stale` (they have
+  a body), matching invariant 2. Added the duplicate merge (§6.3) and the
+  write-path rule that prevents new duplicates (§6.4), by operator
+  decision.
+- **Throttle state** (§4.2): stated which `chat_backfill_cursors` columns
+  HBR3 keeps using and which are no longer written.
+- **Defaults** (§5.5, §2): `--limit` defaults to 200 today, not "no
+  limit", and the background timer is not implemented.
+- **Gemini page-only reads** (§4.3): bounded by the backoff and
+  `unreadable` instead of re-reading them on every run.
+- **Tests** (§9): the fixtures the earlier text assumed do not exist;
+  stated what HBR6 must build, and added tests for the interrupted listing,
+  the merge, account separation and the listing cut.
+
+Changes made in the independent review the same day:
+
+- **Early stop** (§5.1, §5.2): the comparison is taken before the page is
+  stored (after it, every item matches). The stop compares with `W − δ`
+  (skew between the provider's servers), and `W` is capped by the local
+  listing start (an item with a future time would otherwise hold `W` above
+  every later change). The ChatGPT archived listing gets its own
+  watermark. The argument now states its bound and shows that
+  the "fully matching page" condition is a cross-check only.
+- **Offset shifts** (§5.3): the overlap item must be on the next page, not
+  first on it; "first" made every conversation continued during a listing
+  a shift. A shifted listing is not complete (§5.4). Recorded the
+  equal-time residual.
+- **Throttle state** (§4.2, §5.5): per account (`chat_sync_account_throttle`),
+  as the operator requirement asks, with the profile's HBR3 columns still
+  written for older binaries.
+- **Per-read commits** (§5.5, §5.7, test 9): one conversation per
+  `fetchConversations` request, so a kill loses at most the read in
+  flight; invariant 4 names the transaction `upsert_session` does not
+  have today.
+- **Merge** (§6.3): groups with two or more emails keep their email-less
+  rows apart ("equal or missing" is not transitive); the precedence's
+  sources are stated (`agent_ask` first is `upsert_session`'s rule, not
+  `import_decision`'s); aliases are kept one hop and never shadow a
+  re-created row; `ahr_*` links are kept; the facet cache is described as
+  it is (process-wide, fingerprint-keyed). Seeding (§6.2) handles
+  adoption into an account that already has the conversation, and the
+  local-clock residual. Write paths (§6.4) apply the email rule to session
+  id and alias matches and create the sync row with the session.
+- **Claude deletions** (§5.4): no gone marking until the listing is
+  confirmed uncapped.
+- **Gemini ids** (§4.1): stored ids are not uniformly bare.
+- **Tests** (§9): per-account throttle, user activity during a listing,
+  and the conflicting-email and re-created-row merge cases.

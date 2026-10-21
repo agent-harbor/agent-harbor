@@ -54,6 +54,15 @@ pub fn daemon_credentials_config() -> Result<ah_credentials::CredentialsConfig> 
     credentials_config_of(&config)
 }
 
+/// This host's device id, under which the daemon's server derives the
+/// account limits credential facts of its registry (milestone AL6,
+/// `ah_rest_server::account_limits_facts`).
+pub fn daemon_device_id() -> Result<String> {
+    let config = crate::config::load_config(None, None, None)
+        .context("load configuration for the account limits device id")?;
+    crate::servers_proxy::this_device_id(&config).context("resolve this device's identity")
+}
+
 fn credentials_config_of(
     config: &crate::config::ConfigResult,
 ) -> Result<ah_credentials::CredentialsConfig> {

@@ -34,6 +34,10 @@ use test_log::TestLog;
 /// The migration under test.
 const VERSION: i64 = 20261021000100;
 
+/// The AL6 migration that widens `account_credential_facts.source` with
+/// `credential_metadata`.
+const METADATA_SOURCE_VERSION: i64 = 20261021000200;
+
 /// Every table the migration creates.
 const TABLES: [&str; 6] = [
     "account_limit_windows",
@@ -155,11 +159,11 @@ async fn table_exists(pool: &sqlx::AnyPool, backend: Backend, table: &str) -> bo
     row.try_get::<i64, _>("n").expect("count") == 1
 }
 
-/// Apply every embedded migration below [`VERSION`] (up only), as the
-/// previous head would.
-async fn apply_previous_head(pool: &sqlx::AnyPool, migrator: &sqlx::migrate::Migrator) {
+/// Apply every embedded migration below `below` (up only), as the head
+/// before `below` would.
+async fn apply_below(pool: &sqlx::AnyPool, migrator: &sqlx::migrate::Migrator, below: i64) {
     for migration in migrator.iter() {
-        if migration.migration_type.is_down_migration() || migration.version >= VERSION {
+        if migration.migration_type.is_down_migration() || migration.version >= below {
             continue;
         }
         sqlx::raw_sql(migration.sql.as_ref())
@@ -174,15 +178,20 @@ async fn apply_previous_head(pool: &sqlx::AnyPool, migrator: &sqlx::migrate::Mig
     }
 }
 
-async fn apply_ours(pool: &sqlx::AnyPool, migrator: &sqlx::migrate::Migrator, down: bool) {
+async fn apply_version(
+    pool: &sqlx::AnyPool,
+    migrator: &sqlx::migrate::Migrator,
+    version: i64,
+    down: bool,
+) {
     let migration = migrator
         .iter()
-        .find(|m| m.version == VERSION && m.migration_type.is_down_migration() == down)
-        .unwrap_or_else(|| panic!("migration {VERSION} (down: {down}) is embedded"));
+        .find(|m| m.version == version && m.migration_type.is_down_migration() == down)
+        .unwrap_or_else(|| panic!("migration {version} (down: {down}) is embedded"));
     sqlx::raw_sql(migration.sql.as_ref())
         .execute(pool)
         .await
-        .unwrap_or_else(|error| panic!("apply {VERSION} (down: {down}): {error}"));
+        .unwrap_or_else(|error| panic!("apply {version} (down: {down}): {error}"));
 }
 
 /// Assert the presence or absence of every table, and when present that the
@@ -250,15 +259,15 @@ async fn exercise_migration(log: &mut TestLog, pool: &sqlx::AnyPool, backend: Ba
         Backend::Sqlite => &ah_local_db::migrations::SQLITE_MIGRATOR,
         Backend::Postgres => &ah_local_db::migrations::POSTGRES_MIGRATOR,
     };
-    apply_previous_head(pool, migrator).await;
+    apply_below(pool, migrator, VERSION).await;
     // Negative control: the previous head lacks every table.
     assert_schema(log, pool, backend, false).await;
-    apply_ours(pool, migrator, false).await;
+    apply_version(pool, migrator, VERSION, false).await;
     assert_schema(log, pool, backend, true).await;
-    apply_ours(pool, migrator, true).await;
+    apply_version(pool, migrator, VERSION, true).await;
     assert_schema(log, pool, backend, false).await;
     // And forward again: the down migration left nothing that blocks it.
-    apply_ours(pool, migrator, false).await;
+    apply_version(pool, migrator, VERSION, false).await;
     assert_schema(log, pool, backend, true).await;
 }
 
@@ -268,47 +277,70 @@ async fn test_account_limits_migrations_apply_and_roll_back_on_both_backends() {
     sqlx::any::install_default_drivers();
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let sqlite_url = format!(
-        "sqlite:{}?mode=rwc",
-        dir.path().join("previous-head.db").display()
-    );
-    let sqlite = sqlx::any::AnyPoolOptions::new()
-        .max_connections(1)
-        .connect(&sqlite_url)
-        .await
-        .expect("open a fresh SQLite file");
+    let sqlite = fresh_sqlite_pool(&dir.path().join("previous-head.db")).await;
     exercise_migration(&mut log, &sqlite, Backend::Sqlite).await;
     sqlite.close().await;
 
     // PostgreSQL: a fresh database on the ephemeral cluster, so the previous
     // head can be applied from scratch.
-    let admin_url = postgres_url();
-    let admin = sqlx::any::AnyPoolOptions::new()
+    let postgres = FreshPostgres::create().await;
+    exercise_migration(&mut log, &postgres.pool, Backend::Postgres).await;
+    postgres.drop_database().await;
+}
+
+/// A fresh SQLite file with no migration applied.
+async fn fresh_sqlite_pool(path: &std::path::Path) -> sqlx::AnyPool {
+    sqlx::any::AnyPoolOptions::new()
         .max_connections(1)
-        .connect(&admin_url)
+        .connect(&format!("sqlite:{}?mode=rwc", path.display()))
         .await
-        .expect("connect as the cluster administrator");
-    let database = format!("ah_account_limits_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(&format!("CREATE DATABASE {database}"))
-        .execute(&admin)
-        .await
-        .expect("create a fresh database");
-    let database_url = {
-        let without_query = admin_url.split('?').next().unwrap_or(&admin_url);
-        let (base, _) = without_query.rsplit_once('/').expect("url database");
-        format!("{base}/{database}")
-    };
-    let postgres = sqlx::any::AnyPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .expect("connect to the fresh database");
-    exercise_migration(&mut log, &postgres, Backend::Postgres).await;
-    postgres.close().await;
-    sqlx::raw_sql(&format!("DROP DATABASE {database}"))
-        .execute(&admin)
-        .await
-        .expect("drop the fresh database");
+        .expect("open a fresh SQLite file")
+}
+
+/// A fresh database of its own on the ephemeral PostgreSQL cluster.
+struct FreshPostgres {
+    admin: sqlx::AnyPool,
+    database: String,
+    pool: sqlx::AnyPool,
+}
+
+impl FreshPostgres {
+    async fn create() -> Self {
+        let admin_url = postgres_url();
+        let admin = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(&admin_url)
+            .await
+            .expect("connect as the cluster administrator");
+        let database = format!("ah_account_limits_{}", uuid::Uuid::new_v4().simple());
+        sqlx::raw_sql(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await
+            .expect("create a fresh database");
+        let database_url = {
+            let without_query = admin_url.split('?').next().unwrap_or(&admin_url);
+            let (base, _) = without_query.rsplit_once('/').expect("url database");
+            format!("{base}/{database}")
+        };
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url)
+            .await
+            .expect("connect to the fresh database");
+        Self {
+            admin,
+            database,
+            pool,
+        }
+    }
+
+    async fn drop_database(self) {
+        self.pool.close().await;
+        sqlx::raw_sql(&format!("DROP DATABASE {}", self.database))
+            .execute(&self.admin)
+            .await
+            .expect("drop the fresh database");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -945,4 +977,407 @@ async fn test_legacy_accounts_toml_rate_limits_import_once() {
         std::fs::read_to_string(&accounts_path).expect("read accounts.toml"),
         FIXTURE_ACCOUNTS_TOML
     );
+}
+
+// ---------------------------------------------------------------------------
+// AL6: credential facts from local metadata
+// ---------------------------------------------------------------------------
+
+/// Insert one facts row with `source`, as raw SQL so the CHECK is what is
+/// tested.
+async fn insert_facts_with_source(
+    pool: &sqlx::AnyPool,
+    account_id: &str,
+    source: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO account_credential_facts (org_id, account_id, device_id, signed_in, \
+         access_expires_at_ms, factors_json, observed_at_ms, source, observation_id, \
+         updated_at_ms) VALUES ('org', $1, 'dev-a', 'signed_in', 42, '[]', 1, $2, $3, 1)",
+    )
+    .bind(account_id)
+    .bind(source)
+    .bind(ObservationId::generate(1).as_str().to_string())
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Every column of the AL1 `account_credential_facts` table, in its order.
+const AL1_FACTS_COLUMNS: [&str; 18] = [
+    "org_id",
+    "account_id",
+    "device_id",
+    "signed_in",
+    "credential_kind",
+    "access_expires_at_ms",
+    "refresh_expires_at_ms",
+    "issued_token_expires_at_ms",
+    "session_expires_at_ms",
+    "plan_tier",
+    "last_verified_at_ms",
+    "last_verify_result",
+    "refresh_urgency",
+    "factors_json",
+    "observed_at_ms",
+    "source",
+    "observation_id",
+    "updated_at_ms",
+];
+
+/// Every facts row as one line of every column's text (NULL spelled out),
+/// in primary-key order; the same SQL on both backends.
+async fn full_facts_dump(pool: &sqlx::AnyPool) -> Vec<String> {
+    let line = AL1_FACTS_COLUMNS
+        .iter()
+        .map(|column| format!("COALESCE(CAST({column} AS TEXT), 'NULL')"))
+        .collect::<Vec<_>>()
+        .join(" || '|' || ");
+    sqlx::query(&format!(
+        "SELECT {line} AS line FROM account_credential_facts \
+         ORDER BY org_id, account_id, device_id"
+    ))
+    .fetch_all(pool)
+    .await
+    .expect("dump facts")
+    .iter()
+    .map(|row| row.try_get::<String, _>("line").expect("line"))
+    .collect()
+}
+
+async fn exercise_metadata_source_migration(
+    log: &mut TestLog,
+    pool: &sqlx::AnyPool,
+    backend: Backend,
+) {
+    let migrator = match backend {
+        Backend::Sqlite => &ah_local_db::migrations::SQLITE_MIGRATOR,
+        Backend::Postgres => &ah_local_db::migrations::POSTGRES_MIGRATOR,
+    };
+    apply_below(pool, migrator, METADATA_SOURCE_VERSION).await;
+    // Negative control: the AL1 table refuses the new source.
+    assert!(
+        insert_facts_with_source(pool, "claude:refused", "credential_metadata")
+            .await
+            .is_err(),
+        "{backend:?}: AL1 refuses credential_metadata"
+    );
+    insert_facts_with_source(pool, "claude:legacy", "legacy_accounts_toml")
+        .await
+        .expect("an AL1 row");
+    // A row with every column set, so the SQLite rebuild is shown to copy
+    // each one (a dropped or reordered column changes the dump).
+    sqlx::query(
+        "INSERT INTO account_credential_facts (org_id, account_id, device_id, signed_in, \
+         credential_kind, access_expires_at_ms, refresh_expires_at_ms, \
+         issued_token_expires_at_ms, session_expires_at_ms, plan_tier, last_verified_at_ms, \
+         last_verify_result, refresh_urgency, factors_json, observed_at_ms, source, \
+         observation_id, updated_at_ms) VALUES ('org', 'codex:full', 'dev-b', 'invalid', \
+         'rotating-token', 101, 102, 103, 104, 'plus', 105, 'invalid', \
+         'reactive-invalidation', '[{\"kind\":\"totp\",\"label\":\"phone\",\"enrolled_at\":7}]', \
+         106, 'provider_api', $1, 107)",
+    )
+    .bind(ObservationId::generate(2).as_str().to_string())
+    .execute(pool)
+    .await
+    .expect("a full AL1 row");
+    let full_rows_before = full_facts_dump(pool).await;
+    assert_eq!(full_rows_before.len(), 2, "{backend:?}: both AL1 rows");
+    assert!(
+        full_rows_before[1].contains("|101|102|103|104|plus|105|invalid|reactive-invalidation|"),
+        "{backend:?}: the dump carries every column: {}",
+        full_rows_before[1]
+    );
+
+    apply_version(pool, migrator, METADATA_SOURCE_VERSION, false).await;
+    let kept = full_facts_dump(pool).await;
+    log.record(format!("{backend:?} after up: {kept:?}"));
+    assert_eq!(
+        kept, full_rows_before,
+        "{backend:?}: existing rows are kept unchanged, every column"
+    );
+    insert_facts_with_source(pool, "claude:derived", "credential_metadata")
+        .await
+        .expect("credential_metadata is accepted");
+    assert!(
+        insert_facts_with_source(pool, "claude:bogus", "guessed").await.is_err(),
+        "{backend:?}: other spellings are still refused"
+    );
+    let duplicate = insert_facts_with_source(pool, "claude:derived", "provider_api").await;
+    assert!(duplicate.is_err(), "{backend:?}: the primary key survives");
+
+    apply_version(pool, migrator, METADATA_SOURCE_VERSION, true).await;
+    let after_down = full_facts_dump(pool).await;
+    log.record(format!("{backend:?} after down: {after_down:?}"));
+    assert_eq!(
+        after_down, full_rows_before,
+        "{backend:?}: the down migration drops derived rows only, keeping every column"
+    );
+    assert!(
+        insert_facts_with_source(pool, "claude:refused", "credential_metadata")
+            .await
+            .is_err(),
+        "{backend:?}: refused again after the down migration"
+    );
+    apply_version(pool, migrator, METADATA_SOURCE_VERSION, false).await;
+    insert_facts_with_source(pool, "claude:derived", "credential_metadata")
+        .await
+        .expect("accepted again after re-applying");
+}
+
+#[tokio::test]
+async fn test_credential_metadata_source_migration_on_both_backends() {
+    let mut log = TestLog::new("account-limits-metadata-source-migration");
+    sqlx::any::install_default_drivers();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = fresh_sqlite_pool(&dir.path().join("al1-head.db")).await;
+    exercise_metadata_source_migration(&mut log, &sqlite, Backend::Sqlite).await;
+    sqlite.close().await;
+
+    let postgres = FreshPostgres::create().await;
+    exercise_metadata_source_migration(&mut log, &postgres.pool, Backend::Postgres).await;
+    postgres.drop_database().await;
+}
+
+/// The stem every marker secret below carries.
+const AL6_MARKER: &str = "AL6MARKER";
+/// A TOTP seed (RFC 6238 Appendix B, Base32) is itself a secret here.
+const AL6_TOTP_SEED: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+const AL6_FACTOR_PASSPHRASE: &str = "AL6MARKER-fleet-passphrase";
+const AL6_AT_REST_PASSPHRASE: &str = "AL6MARKER-at-rest-passphrase";
+
+fn al6_jwt(claims: serde_json::Value) -> String {
+    use base64::Engine as _;
+    let encode = |value: &serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+    };
+    format!(
+        "{}.{}.AL6MARKER-signature",
+        encode(&serde_json::json!({"alg": "RS256", "kid": "AL6MARKER-kid"})),
+        encode(&claims)
+    )
+}
+
+/// Every column of every row of every account limits table, as text.
+async fn dump_account_limit_tables(pool: &sqlx::AnyPool) -> String {
+    let mut dump = String::new();
+    for table in TABLES {
+        let columns: Vec<String> =
+            sqlx::query(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                .fetch_all(pool)
+                .await
+                .expect("table columns")
+                .iter()
+                .map(|row| row.try_get::<String, _>("name").expect("column name"))
+                .collect();
+        assert!(!columns.is_empty(), "{table} has columns");
+        let line = columns
+            .iter()
+            .map(|column| format!("COALESCE(CAST({column} AS TEXT), 'NULL')"))
+            .collect::<Vec<_>>()
+            .join(" || '|' || ");
+        for row in sqlx::query(&format!("SELECT {line} AS line FROM {table}"))
+            .fetch_all(pool)
+            .await
+            .expect("dump table")
+        {
+            dump.push_str(table);
+            dump.push(':');
+            dump.push_str(&row.try_get::<String, _>("line").expect("line"));
+            dump.push('\n');
+        }
+    }
+    dump
+}
+
+/// AL6: facts derived from credentials seeded with marker secrets, stored
+/// through the real store, leave no marker (nor a fragment of one) in any
+/// account limits table or in the database files.
+#[tokio::test]
+async fn test_credential_facts_never_store_secret_bytes() {
+    use ah_credentials::{Account, AgentSoftware, VerifyResult, kind::CredentialKind};
+    use chrono::{Duration, TimeZone as _, Utc};
+    use serde_json::json;
+
+    let mut log = TestLog::new("account-limits-facts-no-secret");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = ah_credentials::CredentialsConfig {
+        storage_path: Some(dir.path().join("credentials")),
+        ..Default::default()
+    };
+    let now = Utc.timestamp_opt(Utc::now().timestamp(), 0).single().expect("now");
+    let claude_expiry = now + Duration::hours(7);
+    let codex_expiry = now + Duration::minutes(50);
+    let setup_expiry = now + Duration::days(300);
+
+    let account = |name: &str, agent| Account::new(name.to_string(), agent);
+    let mut claude = account("marker-claude", AgentSoftware::Claude);
+    claude.telemetry.plan_tier = Some("max".into());
+    claude.telemetry.last_verify_result = Some(VerifyResult::Success);
+    let codex = account("marker-codex", AgentSoftware::Codex);
+    let gemini = account("marker-gemini", AgentSoftware::Gemini);
+    let setup = account("marker-setup", AgentSoftware::Claude);
+    let mut key = account("marker-key", AgentSoftware::Codex);
+    key.credential_kind = Some(CredentialKind::StaticKey);
+    let mut browser = account("marker-browser", AgentSoftware::Claude);
+    browser.credential_kind = Some(CredentialKind::BrowserSession);
+    let mut sealed = account("marker-sealed", AgentSoftware::Claude);
+    sealed.encrypted = true;
+
+    let codex_access = al6_jwt(json!({
+        "exp": codex_expiry.timestamp(),
+        "sub": "AL6MARKER-subject",
+        "email": "al6marker@example.invalid"
+    }));
+    let codex_id = al6_jwt(json!({
+        "https://api.openai.com/auth": {"chatgpt_plan_type": "plus", "user_id": "AL6MARKER-user"}
+    }));
+    let payloads = [
+        (
+            &claude,
+            json!({"claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-AL6MARKER-claude-access",
+                "refreshToken": "sk-ant-ort01-AL6MARKER-claude-refresh",
+                "expiresAt": claude_expiry.timestamp_millis(),
+                "subscriptionType": "max"
+            }}),
+        ),
+        (
+            &codex,
+            json!({"tokens": {
+                "access_token": codex_access,
+                "id_token": codex_id,
+                "refresh_token": "AL6MARKER-codex-refresh",
+                "account_id": "AL6MARKER-account"
+            }}),
+        ),
+        (
+            &gemini,
+            json!({"oauth_creds.json": {
+                "access_token": "ya29.AL6MARKER-gemini-access",
+                "refresh_token": "1//AL6MARKER-gemini-refresh",
+                "expiry_date": (now + Duration::minutes(30)).timestamp_millis()
+            }}),
+        ),
+        (
+            &setup,
+            json!({
+                "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-AL6MARKER-setup",
+                "token_kind": "setup-token",
+                "expires_at": setup_expiry.to_rfc3339()
+            }),
+        ),
+        (&key, json!({"OPENAI_API_KEY": "sk-AL6MARKER-static-key"})),
+        (
+            &browser,
+            json!({"cookies": [{
+                "name": "AL6MARKER-cookie-name",
+                "value": "AL6MARKER-cookie-value",
+                "expires": (now + Duration::days(2)).timestamp()
+            }]}),
+        ),
+        (
+            &sealed,
+            json!({"claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-AL6MARKER-sealed",
+                "expiresAt": claude_expiry.timestamp_millis()
+            }}),
+        ),
+    ];
+    let mut registry = ah_credentials::types::AccountRegistry::new();
+    for (account, _) in &payloads {
+        registry.add_account((*account).clone());
+    }
+    ah_credentials::storage::save_registry(&config, &registry)
+        .await
+        .expect("registry");
+    for (account, payload) in &payloads {
+        let passphrase = account.encrypted.then_some(AL6_AT_REST_PASSPHRASE);
+        ah_credentials::storage::write_account_credentials(
+            &config, account, payload, passphrase, None,
+        )
+        .await
+        .expect("credential");
+    }
+    ah_credentials::two_factor::VaultTwoFactorStore::new(config.clone(), AL6_FACTOR_PASSPHRASE)
+        .enroll_totp("marker-claude", "phone", AL6_TOTP_SEED)
+        .await
+        .expect("enroll a factor");
+
+    let database_path = dir.path().join("daemon.sqlite");
+    let db = open_sqlite(&database_path).await;
+    let store = AccountLimitStore::new(db.pool());
+    let org = ah_local_db::DEFAULT_TENANT_ID;
+    let facts =
+        // Derived after the registry was written, as at a daemon start, so the
+        // facts are newer than the legacy import's (stamped with `last_used`).
+        ah_credentials::account_limits::derive_registry_credential_facts(
+            &config,
+            "dev-al6",
+            now + Duration::seconds(2),
+        )
+            .await
+            .expect("derive");
+    assert_eq!(facts.len(), payloads.len());
+    for facts in &facts {
+        assert!(store.upsert_credential_facts(org, facts, NOW).await.expect("store"));
+    }
+    // The legacy import of the same registry goes through the same tables.
+    let import = ah_credentials::account_limits::legacy_import(&registry, "dev-al6");
+    store
+        .record_import(org, &import.windows, &import.facts, NOW)
+        .await
+        .expect("import");
+
+    let dump = dump_account_limit_tables(db.pool()).await;
+    log.record(format!("dump:\n{dump}"));
+    // Vacuity guard: the dump holds the derived rows and their expiries.
+    assert!(!dump.is_empty());
+    for expected in [
+        "claude:marker-claude".to_string(),
+        "codex:marker-codex".to_string(),
+        "credential_metadata".to_string(),
+        claude_expiry.timestamp_millis().to_string(),
+        (codex_expiry.timestamp() * 1000).to_string(),
+        setup_expiry.timestamp_millis().to_string(),
+        "\"label\":\"phone\"".to_string(),
+        "plus".to_string(),
+    ] {
+        assert!(dump.contains(&expected), "the dump holds {expected}");
+    }
+    for secret in [
+        AL6_MARKER,
+        "al6marker",
+        AL6_TOTP_SEED,
+        "ya29.",
+        "sk-ant-",
+        "eyJ",
+    ] {
+        assert!(
+            !dump.contains(secret),
+            "a stored column holds secret material ({} bytes of dump)",
+            dump.len()
+        );
+    }
+
+    // The database files themselves, after a checkpoint.
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(db.pool())
+        .await
+        .expect("checkpoint");
+    db.pool().close().await;
+    for entry in std::fs::read_dir(dir.path()).expect("database dir").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("daemon.sqlite") {
+            continue;
+        }
+        let bytes = std::fs::read(entry.path()).expect("database file");
+        for secret in [AL6_MARKER.as_bytes(), AL6_TOTP_SEED.as_bytes()] {
+            assert!(
+                !bytes.windows(secret.len()).any(|window| window == secret),
+                "{name} holds secret material"
+            );
+        }
+    }
 }

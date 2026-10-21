@@ -450,6 +450,7 @@ There is no `workspace.auto_register`: a workspace enters a server's catalog onl
 - [Semantic-Index](Semantic-Index.md) — per-repo search index; workspace searches fan out to all repos
 - [Repository-Layout](Repository-Layout.md) — crate architecture
 - [Configuration](Configuration.md) — config scoping
+- [Workspace-Templates](Workspace-Templates.md) — department-owner and zero-human workspace templates & async artifact collaboration
 
 ## Planned Changes: Workspace Repositories and Project Materialization
 

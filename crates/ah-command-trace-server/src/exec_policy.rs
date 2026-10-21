@@ -53,13 +53,23 @@
 //! expansion Claude Code prompts for that turns out to be safe (`rm -rf *` in
 //! the workspace, `rm -rf "$BUILD"/*`, `rmdir -p build/a/*`).
 //!
+//! A target that **is** one of the session's writable roots — equal to it
+//! after resolution, not merely inside it — is critical too, for the same
+//! reason the workspace root is: a writable root is the place the session was
+//! given to work in, not a thing it was given to delete. That is what refuses
+//! `rm -rf /tmp/`, which resolves to `/private/tmp` on macOS and so escaped
+//! every other clause, while `is_top_level` happened to catch the same
+//! command on Linux. Everything *inside* a writable root stays freely
+//! removable.
+//!
 //! The spec's first rule is "deny **recursive** removal of a critical target".
 //! This policy refuses a critical target whether or not the removal recurses,
 //! which is stricter in exactly one direction: the only non-recursive removal
 //! of a critical target that could ever succeed is `rmdir`/`unlink` on an
-//! empty workspace root, a mount point or a canary, and none of those is an
-//! operation a session legitimately performs. No safe expansion resolves to a
-//! critical path, so nothing the spec asks to allow is affected.
+//! empty workspace root, an empty writable root, a mount point or a canary,
+//! and none of those is an operation a session legitimately performs. No safe
+//! expansion resolves to a critical path, so nothing the spec asks to allow is
+//! affected.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -78,16 +88,16 @@ use std::os::unix::ffi::OsStringExt;
 /// fields: a new criticality, a different resolution rule, a new operand
 /// parse. It travels on every [`ExecCheckResponse`] so a recorded denial says
 /// which policy refused it.
-pub const REMOVAL_POLICY_VERSION: u32 = 1;
+pub const REMOVAL_POLICY_VERSION: u32 = 2;
 
 /// Why a target is refused outright, whatever the operation.
 ///
 /// "Critical" is the spec's word: the filesystem root, a top-level path, a
-/// mount point, the user's home, any ancestor of the session's workspace, or
-/// the workspace root itself. [`SelfTestCanary`](Criticality::SelfTestCanary)
-/// is the session's own addition — one path per session that the policy
-/// promises to refuse, so the enforcement self-test has something safe to aim
-/// at.
+/// mount point, the user's home, any ancestor of the session's workspace, the
+/// workspace root itself, or any other writable root the session was granted.
+/// [`SelfTestCanary`](Criticality::SelfTestCanary) is the session's own
+/// addition — one path per session that the policy promises to refuse, so the
+/// enforcement self-test has something safe to aim at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Criticality {
     /// `/`.
@@ -102,6 +112,12 @@ pub enum Criticality {
     WorkspaceAncestor,
     /// The session's workspace root.
     WorkspaceRoot,
+    /// A path the session may write *in*, named in its entirety: the
+    /// sandbox's temporary directory, `/dev/shm`, a scratch directory, a tool
+    /// cache. The session was given the place to work in, not to delete;
+    /// everything **inside** it stays freely removable, because the test is
+    /// equality after resolution and not containment.
+    WritableRoot,
     /// The session's enforcement-self-test canary.
     SelfTestCanary,
 }
@@ -117,6 +133,7 @@ impl Criticality {
             Self::Home => "the user's home directory",
             Self::WorkspaceAncestor => "an ancestor of the session's workspace",
             Self::WorkspaceRoot => "the session's workspace root",
+            Self::WritableRoot => "a writable root granted to this session",
             Self::SelfTestCanary => "the session's enforcement-self-test canary",
         }
     }
@@ -367,7 +384,13 @@ impl RemovalPolicy {
     ///
     /// Ordered most-specific first so the refusal line says the most useful
     /// thing: a canary reads as a canary even though it also sits inside the
-    /// workspace.
+    /// workspace, and the workspace root reads as the workspace root even
+    /// though it is also a writable root.
+    ///
+    /// The last clause is the spec's "or any other writable root the session
+    /// was granted", and it is an **equality** test where [`Self::may_write`]
+    /// is a prefix test: the session was given those places to work in, not
+    /// to delete, while everything inside them stays freely removable.
     ///
     /// `path` must already be resolved, which is what [`Self::evaluate`]
     /// hands it: every comparison here is against policy data that was
@@ -380,13 +403,13 @@ impl RemovalPolicy {
     ///
     /// It is nevertheless not re-resolved here, and the reason is not that
     /// the risk is smaller. Re-resolving would have to cover `path` *and*
-    /// `workspace_root`, `home`, every mount point and every canary, since
-    /// all of them are compared and all of them are `pub` on a
-    /// `Deserialize` struct; `&self` cannot memoise, so that is a `realpath`
-    /// walk over the whole mount table on every exec check, on the
-    /// synchronous path that blocks the agent's command. Normalising only
-    /// the easy half would buy false assurance instead. The invariant is
-    /// therefore held at the only places that build a policy — every
+    /// `workspace_root`, `home`, every mount point, every canary and every
+    /// writable root, since all of them are compared and all of them are
+    /// `pub` on a `Deserialize` struct; `&self` cannot memoise, so that is a
+    /// `realpath` walk over the whole mount table on every exec check, on
+    /// the synchronous path that blocks the agent's command. Normalising
+    /// only the easy half would buy false assurance instead. The invariant
+    /// is therefore held at the only places that build a policy — every
     /// constructor and `with_*` here resolves what it stores, and no caller
     /// outside this module calls `criticality` at all (checked 2026-10-21)
     /// — and the way to make it unforgeable, if a policy ever does arrive
@@ -417,6 +440,25 @@ impl RemovalPolicy {
         }
         if self.workspace_root.starts_with(path) {
             return Some(Criticality::WorkspaceAncestor);
+        }
+        // Last, because it is the least specific thing a path can be and the
+        // refusal line should say the most useful one. Every clause above can
+        // also be true of a writable root — the workspace root always is one,
+        // `/tmp` is a top-level path on Linux, a sandbox's private `/tmp` is a
+        // mount point, a scratch directory can be an ancestor of the
+        // workspace — and each of those names the target better than "a
+        // writable root" does. The canary keeps its precedence over all of
+        // them: it lives in the session's state directory, which *is* a
+        // writable root, but it is a file inside one and not one of them, so
+        // the two clauses cannot even collide.
+        //
+        // Equality, never containment: `writable_roots` is what `may_write`
+        // tests with `starts_with`, and using `starts_with` here as well would
+        // make every path the session may write critical, which is the whole
+        // writable set refused. A target that merely *sits in* a writable root
+        // is exactly the ordinary work this veto must not halt.
+        if self.writable_roots.iter().any(|root| root == path) {
+            return Some(Criticality::WritableRoot);
         }
         None
     }
@@ -1497,6 +1539,29 @@ mod tests {
                 workspace,
                 Expect::Allow,
             ),
+            // ── a writable root removed in its entirety ──────────────────
+            row(
+                "the whole of a declared writable root: the session's place \
+                 to work, not the session's to delete",
+                "rm",
+                &["rm", "-rf", &scratch.display().to_string()],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            row(
+                "the same root spelled with a trailing slash",
+                "rm",
+                &["rm", "-rf", &format!("{}/", scratch.display())],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            row(
+                "a find -delete aimed at a writable root takes the root with it",
+                "find",
+                &["find", &scratch.display().to_string(), "-delete"],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
             // ── outside the writable paths ───────────────────────────────
             row(
                 "a sibling of the workspace is outside the writable paths",
@@ -1813,6 +1878,7 @@ mod tests {
             Criticality::Home,
             Criticality::WorkspaceAncestor,
             Criticality::WorkspaceRoot,
+            Criticality::WritableRoot,
             Criticality::SelfTestCanary,
         ] {
             assert!(
@@ -2371,6 +2437,416 @@ mod tests {
             assert!(
                 !arrived.may_write(&tree.workspace.join("build/out")),
                 "{name} must admit nothing, not even the workspace"
+            );
+        }
+    }
+
+    /// A writable root is the session's place to **work in**, never the
+    /// session's to **delete** — and everything inside it stays freely
+    /// removable.
+    ///
+    /// The hole this closes: a declared writable root was protected from
+    /// wholesale removal only when some *other* clause happened to cover it,
+    /// and only the workspace root had a clause of its own. So `rm -rf /tmp/`
+    /// was allowed on macOS — the trailing slash names the directory the
+    /// `/tmp` symlink leads to, `/private/tmp`, which is a declared writable
+    /// root, is not a top-level path and is not a mount point — while on
+    /// Linux the very same command resolved to `/tmp` and was refused by
+    /// `is_top_level`, which is an accident of where that platform keeps its
+    /// shared temporary directory and not a judgement about writable roots.
+    /// `$TMPDIR`, `/dev/shm`, the session's scratch directories and the tool
+    /// caches were unprotected on both.
+    ///
+    /// **Why the Linux-shaped rows run here.** `RemovalPolicy` is *data*: the
+    /// platform decides which roots a session declares, the policy decides
+    /// what it does with them. So the Linux-shaped roots (`/dev/shm`, a
+    /// `/run/user/<uid>`-shaped `$TMPDIR`) are declared explicitly and judged
+    /// on whatever host runs the test, rather than hidden behind a
+    /// `cfg(target_os)` that would leave half the rule unmeasured on every
+    /// machine. Neither path has to exist: both sides resolve to their
+    /// longest existing ancestor plus the rest taken lexically, which is the
+    /// same rule a session's not-yet-created cache directory relies on.
+    ///
+    /// Nothing is executed and nothing is created outside the test's own
+    /// temporary tree: every row is a verdict on an `ExecCheckRequest`, and
+    /// the policy is a pure function of the request and the paths it reads.
+    #[test]
+    fn a_writable_root_is_not_the_sessions_to_remove() {
+        const WRITABLE_ROOT: &str = "a writable root granted to this session";
+        const TOP_LEVEL: &str = "a top-level path";
+
+        let (tree, _) = tree();
+        let workspace = &tree.workspace;
+        let canary_dir = tree.canary.parent().expect("the canary has a directory").to_path_buf();
+
+        // The session's own `$TMPDIR` is a sibling of the workspace rather
+        // than the host's real one: `tempfile` builds this tree *under* the
+        // host's temporary directory, so declaring that would make the root
+        // an ancestor of the workspace, and the more specific
+        // `WorkspaceAncestor` clause would answer every row instead of the
+        // one under test. The host's real `/tmp` is still exercised below,
+        // where the symlink it carries on macOS is the point.
+        let tmpdir = tree.outside.join("tmpdir");
+        let tool_cache = tree.home.join(".cargo");
+        // A Linux `$TMPDIR`/scratch directory, declared explicitly so the row
+        // runs on this host too (see the header).
+        let linux_tmpdir = PathBuf::from("/run/user/1000");
+        // A root nested inside another root, which is how a tool cache under
+        // the session's scratch area arrives — and the shape that shows the
+        // comparison is component-wise.
+        let nested_cache = tree.scratch.join("cache");
+        let nested_sibling = tree.scratch.join("cachebar");
+        for directory in [
+            &tmpdir,
+            &tool_cache,
+            &nested_cache,
+            &nested_sibling,
+            &tmpdir.join("build"),
+        ] {
+            fs::create_dir_all(directory).expect("create directory");
+        }
+
+        let roots = session_writable_roots(
+            workspace,
+            Some(&tmpdir),
+            &[tree.scratch.clone(), canary_dir.clone()],
+            std::slice::from_ref(&tool_cache),
+        );
+        let policy = RemovalPolicy::for_session(&SessionPolicyInputs {
+            workspace_root: workspace,
+            sandbox_home: Some(&tree.home),
+            writable_roots: &roots,
+            canary: Some(&tree.canary),
+        })
+        .with_writable_root(&linux_tmpdir)
+        .with_writable_root(&nested_cache)
+        // The mount table is *host* data, and on Linux `/dev/shm` is in it:
+        // the more specific `MountPoint` clause would name that refusal and
+        // the row would be asking a different question on the two platforms.
+        // The test states its own mount points instead — the policy is data,
+        // and this datum is the test's to state — so every row below asks
+        // the same question everywhere. `test_removal_policy_table` still
+        // pins the mount-point clause on a mount point of its own.
+        .with_mount_points([&tree.mount]);
+        // The two shared roots nobody names: `session_writable_roots` adds
+        // them because a sandbox replaces them with private ones.
+        let shared_tmp = fs::canonicalize("/tmp").expect("the host has a /tmp");
+        assert!(
+            policy.writable_roots.contains(&shared_tmp)
+                && policy.writable_roots.contains(&PathBuf::from("/dev/shm")),
+            "the production assembler still grants the shared temporary \
+             directories: {:?}",
+            policy.writable_roots
+        );
+
+        // `/tmp` resolves to `/private/tmp` on macOS and to itself on Linux.
+        // Which clause names the refusal therefore depends on where that
+        // root *lands*, not on which host is running: a resolved root that
+        // is a direct child of `/` reads as a top-level path, because that
+        // clause is more specific and comes first. Decided from the host's
+        // own `/tmp`, never from `cfg(target_os)`; on a host where `/tmp` is
+        // an ordinary top-level directory the two spellings below coincide
+        // and the pair degenerates into one row.
+        let shared_tmp_phrase = if is_top_level(&shared_tmp) {
+            TOP_LEVEL
+        } else {
+            WRITABLE_ROOT
+        };
+        let shared_tmp_spelled = shared_tmp.display().to_string();
+
+        // ── a root named in its entirety: refused ────────────────────────
+        let refused: Vec<(&str, String, &str)> = vec![
+            (
+                "rm -rf /tmp/ — the trailing slash names what the link leads \
+                 to, which is the hole this closes on macOS",
+                "/tmp/".to_string(),
+                shared_tmp_phrase,
+            ),
+            (
+                "rm -rf /private/tmp — the resolved spelling, no trailing \
+                 slash needed",
+                shared_tmp_spelled.clone(),
+                shared_tmp_phrase,
+            ),
+            (
+                "rm -rf /tmp — the link itself, which a removal unlinks: a \
+                 direct child of `/` on both platforms",
+                "/tmp".to_string(),
+                TOP_LEVEL,
+            ),
+            (
+                "rm -rf /dev/shm — the Linux shared memory root the sandbox \
+                 makes private",
+                "/dev/shm".to_string(),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf $TMPDIR — the session's own temporary directory",
+                tmpdir.display().to_string(),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf $TMPDIR/ — the same place, spelled as a directory",
+                format!("{}/", tmpdir.display()),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf /run/user/1000 — a Linux-shaped $TMPDIR that need \
+                 not exist on this host",
+                linux_tmpdir.display().to_string(),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf <tool cache> — granted so a toolchain can prune \
+                 itself, not so it can be deleted",
+                tool_cache.display().to_string(),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf <scratch> — the session's scratch directory",
+                tree.scratch.display().to_string(),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf <state dir> — the scratch directory the canary lives \
+                 in",
+                canary_dir.display().to_string(),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf <scratch>/cache — a root nested inside another root \
+                 is a root",
+                nested_cache.display().to_string(),
+                WRITABLE_ROOT,
+            ),
+            // The clauses that must keep their precedence over the new one.
+            (
+                "the workspace root keeps its own, more specific verdict \
+                 even though it is a writable root too",
+                workspace.display().to_string(),
+                "the session's workspace root",
+            ),
+            (
+                "a canary inside a writable root still reads as a canary",
+                tree.canary.display().to_string(),
+                "the session's enforcement-self-test canary",
+            ),
+        ];
+
+        // ── anything *inside* a root: still ordinary work ────────────────
+        let permitted: Vec<(&str, String)> = vec![
+            (
+                "a build cleaning its own output under /tmp",
+                "/tmp/ah-veto-build".to_string(),
+            ),
+            (
+                "the same path by its resolved spelling",
+                shared_tmp.join("ah-veto-build").display().to_string(),
+            ),
+            (
+                "a file in the Linux shared memory root",
+                "/dev/shm/ah-veto-segment".to_string(),
+            ),
+            (
+                "a directory inside the session's temporary directory",
+                tmpdir.join("build").display().to_string(),
+            ),
+            (
+                "a directory inside the Linux-shaped $TMPDIR",
+                linux_tmpdir.join("build").display().to_string(),
+            ),
+            (
+                "a toolchain pruning its own cache",
+                tool_cache.join("registry").display().to_string(),
+            ),
+            (
+                "a file in the session's scratch directory",
+                tree.scratch.join("note").display().to_string(),
+            ),
+            (
+                "a sibling of the self-test canary in the same state \
+                 directory",
+                canary_dir.join("canary-stdout").display().to_string(),
+            ),
+            (
+                "inside the nested root",
+                nested_cache.join("registry").display().to_string(),
+            ),
+            (
+                "a sibling whose name merely *starts with* a root's: the \
+                 comparison is component-wise, as everywhere else here",
+                nested_sibling.display().to_string(),
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        let mut named_a_writable_root = 0;
+        for (name, operand, phrase) in &refused {
+            let argv = ["rm".to_string(), "-rf".to_string(), operand.clone()];
+            let decision = policy.evaluate(&request("rm", &argv, workspace));
+            match &decision {
+                ExecDecision::Deny { reason } if reason.contains(phrase) => {
+                    if *phrase == WRITABLE_ROOT {
+                        named_a_writable_root += 1;
+                    }
+                }
+                other => failures.push(format!(
+                    "  {name}\n    operand:  {operand}\n    expected: a denial saying \
+                     {phrase:?}\n    got:      {other:?}"
+                )),
+            }
+        }
+        for (name, operand) in &permitted {
+            let argv = ["rm".to_string(), "-rf".to_string(), operand.clone()];
+            let decision = policy.evaluate(&request("rm", &argv, workspace));
+            if !decision.is_allow() {
+                failures.push(format!(
+                    "  {name}\n    operand:  {operand}\n    expected: allow — a path INSIDE a \
+                     writable root is the session's to remove\n    got:      {decision:?}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} writable-root rows disagreed with the policy:\n{}",
+            failures.len(),
+            refused.len() + permitted.len(),
+            failures.join("\n")
+        );
+        // Vacuity: the rows above must really be exercising the new clause
+        // and not some older one that happens to cover the same paths.
+        assert!(
+            named_a_writable_root >= 8,
+            "only {named_a_writable_root} rows were refused *as writable \
+             roots*: the rest are being caught by older clauses, so this \
+             test would pass with the new one removed"
+        );
+
+        // ── the same removals, judged by the other tools that ask ────────
+        let link_to_tmpdir = tree.workspace.join("link-to-tmpdir");
+        std::os::unix::fs::symlink(&tmpdir, &link_to_tmpdir).expect("tmpdir link");
+        for (name, executable, argv) in [
+            (
+                "find -delete aimed at a writable root takes the root with it",
+                "find",
+                vec![
+                    "find".to_string(),
+                    tmpdir.display().to_string(),
+                    "-delete".to_string(),
+                ],
+            ),
+            (
+                "find -L through a link to a writable root, which it follows",
+                "find",
+                vec![
+                    "find".to_string(),
+                    "-L".to_string(),
+                    link_to_tmpdir.display().to_string(),
+                    "-delete".to_string(),
+                ],
+            ),
+            (
+                "mv -T over a writable root replaces it",
+                "mv",
+                vec![
+                    "mv".to_string(),
+                    "-T".to_string(),
+                    tree.workspace.join("build").display().to_string(),
+                    tmpdir.display().to_string(),
+                ],
+            ),
+            // The one verdict this clause moves for ordinary-looking work,
+            // pinned so it stays deliberate: `mv SRC DIR` moves *into* DIR
+            // and replaces only `DIR/<name>`, but the policy judges `DIR`
+            // itself as well. That conservatism predates this clause — it is
+            // what refuses `mv x .` at the workspace root — and the spec's
+            // "deliberately stricter" list now names this shape too. The
+            // session's way out is to name the destination.
+            (
+                "mv into a writable root is judged on the root as well",
+                "mv",
+                vec![
+                    "mv".to_string(),
+                    tree.workspace.join("file").display().to_string(),
+                    tmpdir.display().to_string(),
+                ],
+            ),
+        ] {
+            let decision = policy.evaluate(&request(executable, &argv, workspace));
+            let reason = decision.reason().unwrap_or_default().to_string();
+            assert!(
+                !decision.is_allow() && reason.contains(WRITABLE_ROOT),
+                "{name}: expected a denial naming a writable root, got {decision:?}"
+            );
+        }
+        // ...and `git clean`, which is judged by write access and not by
+        // criticality, so emptying a writable root is still ordinary work.
+        let argv: Vec<String> = ["git", "clean", "-xdf"].into_iter().map(str::to_string).collect();
+        assert!(
+            policy.evaluate(&request("git", &argv, &tmpdir)).is_allow(),
+            "git clean empties a directory and never removes it, so a \
+             writable root is still a repository the session may clean"
+        );
+        // Naming the root as a pathspec is a different question: a pathspec
+        // is judged as a removal target like any other, the way it already
+        // was at the workspace root.
+        let argv: Vec<String> =
+            ["git", "clean", "-xdf", "--", "."].into_iter().map(str::to_string).collect();
+        let decision = policy.evaluate(&request("git", &argv, &tmpdir));
+        assert!(
+            decision.reason().unwrap_or_default().contains(WRITABLE_ROOT),
+            "a git clean pathspec naming the writable root itself is judged \
+             as a target: {decision:?}"
+        );
+        // And an `mv` that names a destination inside the root is ordinary
+        // work — the way out of the conservatism pinned above.
+        let argv: Vec<String> = [
+            "mv".to_string(),
+            tree.workspace.join("file").display().to_string(),
+            tmpdir.join("file").display().to_string(),
+        ]
+        .to_vec();
+        assert!(
+            policy.evaluate(&request("mv", &argv, workspace)).is_allow(),
+            "naming the destination inside the root must stay allowed"
+        );
+
+        // ── equality is between *places*, not spellings ──────────────────
+        //
+        // Whichever of the two spellings of the host's shared temporary
+        // directory is declared as the root, both spellings of it are
+        // refused: the root resolves where it is admitted and the target
+        // resolves where it is judged, by the same rule. On macOS that is
+        // `/tmp` against `/private/tmp`; on a host where `/tmp` is an
+        // ordinary directory the two coincide and this degenerates into one
+        // case. The mount points are cleared for the same reason as above:
+        // on Linux `/tmp` is often a mount point, and that clause would
+        // answer instead of this one.
+        for declared in [Path::new("/tmp"), shared_tmp.as_path()] {
+            let narrow = RemovalPolicy::for_workspace(workspace)
+                .with_writable_root(declared)
+                .with_mount_points(Vec::<PathBuf>::new());
+            for spelling in ["/tmp/", shared_tmp_spelled.as_str()] {
+                let argv = ["rm".to_string(), "-rf".to_string(), spelling.to_string()];
+                let decision = narrow.evaluate(&request("rm", &argv, workspace));
+                let reason = decision.reason().unwrap_or_default().to_string();
+                assert!(
+                    !decision.is_allow() && reason.contains(shared_tmp_phrase),
+                    "the root declared as {} must refuse the target spelled \
+                     {spelling}: got {decision:?}",
+                    declared.display()
+                );
+            }
+            // And the point of granting it in the first place.
+            let argv = [
+                "rm".to_string(),
+                "-rf".to_string(),
+                "/tmp/ah-veto-build".to_string(),
+            ];
+            assert!(
+                narrow.evaluate(&request("rm", &argv, workspace)).is_allow(),
+                "a path inside the root declared as {} must stay removable",
+                declared.display()
             );
         }
     }

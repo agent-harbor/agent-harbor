@@ -217,20 +217,28 @@ stored_enum! {
         AgentOutput => "agent_output",
         /// The one-time import of the `accounts.toml` snapshot.
         LegacyAccountsToml => "legacy_accounts_toml",
+        /// Credential facts derived on the device from its own registry and
+        /// vault metadata (milestone AL6): the stored credential's expiry
+        /// fields, the registry's verification telemetry and the factor
+        /// sidecars. Credential facts only; no window has this source, and
+        /// `account_limit_windows` refuses it.
+        CredentialMetadata => "credential_metadata",
     }
 }
 
 impl LimitSource {
     /// The source's rank in the merge key, higher winning (spec merge rule,
     /// component 3): `provider_api` > `proxy_body` > `proxy_header` >
-    /// `browser_page` > `agent_output` > `legacy_accounts_toml`.
+    /// `browser_page` > `agent_output` > `credential_metadata` >
+    /// `legacy_accounts_toml`. Only the order matters; no rank is stored.
     pub fn merge_rank(self) -> u8 {
         match self {
-            LimitSource::ProviderApi => 5,
-            LimitSource::ProxyBody => 4,
-            LimitSource::ProxyHeader => 3,
-            LimitSource::BrowserPage => 2,
-            LimitSource::AgentOutput => 1,
+            LimitSource::ProviderApi => 6,
+            LimitSource::ProxyBody => 5,
+            LimitSource::ProxyHeader => 4,
+            LimitSource::BrowserPage => 3,
+            LimitSource::AgentOutput => 2,
+            LimitSource::CredentialMetadata => 1,
             LimitSource::LegacyAccountsToml => 0,
         }
     }
@@ -699,6 +707,7 @@ mod tests {
             LimitSource::ProxyHeader,
             LimitSource::BrowserPage,
             LimitSource::AgentOutput,
+            LimitSource::CredentialMetadata,
             LimitSource::LegacyAccountsToml,
         ];
         for pair in ordered.windows(2) {

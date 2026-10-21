@@ -700,87 +700,170 @@ const TaskFeedContent = (props: {
         >
           <TaskCard
             taskId="t1"
-            title="Add unit tests for authentication module"
+            title="[Engineering] Implement OAuth2 PKCE & Outbound Secret Shielding"
             agentName="Claude Opus 4.6"
-            currentMilestone="Test Coverage"
-            progress={{ completed: 1, total: 3 }}
-            executiveSummary="M1/3 — auth module, targeting 80% coverage"
+            currentMilestone="MITM Token Substitution"
+            progress={{ completed: 2, total: 3 }}
+            executiveSummary="M2/3 — wire-level secret shielding verified across 42 tests"
             inputState="normal"
             status="running"
             activity={[
-              { text: 'Analyzing test coverage gaps', type: 'thinking', elapsed: '30s' },
-              { text: 'npx vitest run tests/auth/', type: 'tool', elapsed: '2m' },
-              { text: 'tests/auth.test.ts (+50 -0)', type: 'file_edit', elapsed: '4m' },
+              {
+                text: 'Verifying synthetic token substitution in TLS proxy',
+                type: 'thinking',
+                elapsed: '18s',
+              },
+              {
+                text: 'cargo nextest run -p ah-sandbox secret_shielding',
+                type: 'tool',
+                elapsed: '1m',
+              },
+              { text: 'crates/ah-sandbox/src/mitm.rs (+84 -12)', type: 'file_edit', elapsed: '3m' },
             ]}
             onStop={() => console.log('Stop')}
           />
           <TaskCard
             taskId="t2"
-            title="Fix TypeScript compilation errors in dashboard"
-            agentName="Claude Sonnet 4.6"
-            progress={{ completed: 1, total: 1 }}
-            executiveSummary="Completed — 3 files fixed (+42 -18), 12 min"
-            inputState="normal"
-            status="completed"
-            activity={[]}
+            title="[Marketing] Q4 Competitive Battlecards & Docs Site Launch"
+            agentName="Gemini 2.5 Pro"
+            currentMilestone="Positioning & /llms.txt"
+            progress={{ completed: 3, total: 4 }}
+            executiveSummary="M3/4 — 10-layer competitor matrix & /llms-full.txt ready"
+            inputState="feedback"
+            status="running"
+            feedbackPreview="Promote live-marketing-website to production domain?"
+            activity={[
+              {
+                text: 'apps/docs.agent-harbor.com/public/llms-full.txt (+316)',
+                type: 'file_edit',
+                elapsed: '35s',
+              },
+              {
+                text: 'specs/Marketing/Competitors.md (+412 -28)',
+                type: 'file_edit',
+                elapsed: '2m',
+              },
+              { text: 'Running blind agent discoverability evals', type: 'tool', elapsed: '4m' },
+            ]}
+            onStop={() => console.log('Stop')}
           />
           <TaskCard
             taskId="t3"
-            title="Refactor database queries for better performance"
-            agentName="Claude Opus 4.6"
-            currentMilestone="Query Optimization"
-            progress={{ completed: 0, total: 2 }}
-            executiveSummary="M0/2 — profiling slow queries with EXPLAIN ANALYZE"
+            title="[Finance] Q3 Cloud Compute Ledger & Department Spend Audit"
+            agentName="Codex"
+            currentMilestone="Unit Economics"
+            progress={{ completed: 2, total: 3 }}
+            executiveSummary="M2/3 — reconciling per-second Hetzner/AWS executor burn vs quotas"
             inputState="normal"
             status="running"
             activity={[
-              { text: 'Identifying slow queries', type: 'thinking', elapsed: '1m' },
-              { text: 'psql -c "EXPLAIN ANALYZE ..."', type: 'tool', elapsed: '3m' },
+              {
+                text: 'Aggregating token & compute burn across 4 departments',
+                type: 'thinking',
+                elapsed: '40s',
+              },
+              { text: 'ah quota report --by-department --window 30d', type: 'tool', elapsed: '2m' },
+              {
+                text: 'reports/q3-unit-economics-ledger.csv (+140 -0)',
+                type: 'file_edit',
+                elapsed: '5m',
+              },
             ]}
             onStop={() => console.log('Stop')}
           />
           <TaskCard
             taskId="t4"
-            title="Deploy application to staging environment"
-            agentName="Claude Opus 4.6"
-            progress={{ completed: 0, total: 1 }}
+            title="[Legal] Enterprise MSA Redlines & SOC 2 Type II Evidence Pack"
+            agentName="Claude Sonnet 4.6"
+            progress={{ completed: 3, total: 3 }}
+            executiveSummary="Completed — 4 MSA indemnity clauses redlined, HIPAA BAA verified"
             inputState="normal"
-            status="failed"
-            executiveSummary="Docker build failed — missing env variables"
-            activity={[
-              { text: 'docker build failed with exit code 1', type: 'tool', elapsed: '25m' },
-            ]}
+            status="completed"
+            activity={[]}
           />
           <TaskCard
             taskId="t5"
-            title="Migrate user table schema and update API endpoints"
+            title="[Finance] Enforce Hard Monthly Department Circuit-Breakers"
             agentName="Claude Opus 4.6"
-            currentMilestone="Schema Migration"
+            currentMilestone="Budget Governance"
             progress={{ completed: 1, total: 3 }}
-            executiveSummary="M1/3 — destructive migration pending approval"
+            executiveSummary="M1/3 — pausing non-critical campaigns at $2,500/mo department cap"
             inputState="blocked"
             status="paused"
-            feedbackPreview="Drop users_v1 table (2.3M rows)?"
+            feedbackPreview="Approve $2,500/mo hard cap for Marketing & Legal pools?"
             activity={[
-              { text: 'Waiting for user confirmation', type: 'thinking', elapsed: '15m' },
-              { text: 'pg_dump backup completed', type: 'tool', elapsed: '18m' },
-              { text: 'migrations/003_drop_v1.sql', type: 'file_edit', elapsed: '20m' },
+              {
+                text: 'Waiting for CFO / Manager approval on spend ceiling',
+                type: 'thinking',
+                elapsed: '6m',
+              },
+              { text: '.agents/config.toml (+22 -4)', type: 'file_edit', elapsed: '9m' },
+              {
+                text: 'crates/ah-quota/src/enforcer.rs (+64 -8)',
+                type: 'file_edit',
+                elapsed: '11m',
+              },
             ]}
           />
           <TaskCard
             taskId="t6"
-            title="Update CI pipeline for ARM64 builds"
-            agentName="Gemini Pro"
-            currentMilestone="CI Configuration"
-            progress={{ completed: 2, total: 4 }}
-            executiveSummary="M2/4 — ARM64 cross-compile working, testing matrix next"
-            inputState="feedback"
+            title="[Engineering] Multi-OS Follower Verification (Linux, macOS, Windows)"
+            agentName="Codex"
+            currentMilestone="Cross-Platform CI"
+            progress={{ completed: 3, total: 4 }}
+            executiveSummary="M3/4 — CoW snapshots <10ms on APFS, Btrfs, ZFS, and ReFS"
+            inputState="normal"
             status="running"
-            feedbackPreview="Use QEMU or native runners?"
             activity={[
-              { text: 'Configuring GitHub Actions matrix', type: 'file_edit', elapsed: '45s' },
-              { text: '.github/workflows/ci.yml (+30)', type: 'file_edit', elapsed: '2m' },
-              { text: 'Reading ARM64 runner docs', type: 'read', elapsed: '5m' },
+              {
+                text: 'ah agent followers run -- cargo nextest run --workspace',
+                type: 'tool',
+                elapsed: '25s',
+              },
+              {
+                text: 'crates/ah-cow/src/apfs_clone.rs (+38 -6)',
+                type: 'file_edit',
+                elapsed: '3m',
+              },
+              {
+                text: 'Inspecting macOS Seatbelt & Windows AppContainer profiles',
+                type: 'read',
+                elapsed: '6m',
+              },
+            ]}
+            onStop={() => console.log('Stop')}
+          />
+          <TaskCard
+            taskId="t7"
+            title="[Marketing] Live Fleet Telemetry SVG & Dogfooding Benchmarks"
+            agentName="Claude Sonnet 4.6"
+            progress={{ completed: 2, total: 2 }}
+            executiveSummary="Completed — 25,840 commits & 13,590 tests indexed across 90 repos"
+            inputState="normal"
+            status="completed"
+            activity={[]}
+          />
+          <TaskCard
+            taskId="t8"
+            title="[Legal & Security] Adversarial 18-Lens Cross-Vendor Spec Audit"
+            agentName="Claude Opus 4.6"
+            currentMilestone="Cross-Vendor Review"
+            progress={{ completed: 4, total: 5 }}
+            executiveSummary="M4/5 — Claude, Codex & Gemini auditing GDPR DPA & sandbox bounds"
+            inputState="normal"
+            status="running"
+            activity={[
+              {
+                text: 'Synthesizing 18 review lenses across 3 model vendors',
+                type: 'thinking',
+                elapsed: '12s',
+              },
+              {
+                text: 'ah review --lenses security,compliance,goal-adherence',
+                type: 'tool',
+                elapsed: '1m',
+              },
+              { text: 'specs/Security-Execution-Boundaries.md', type: 'read', elapsed: '4m' },
             ]}
             onStop={() => console.log('Stop')}
           />
@@ -1210,14 +1293,19 @@ export const DashboardPage: Story = {
     const mockDrafts: DraftCardViewProps[] = [
       createDraftViewProps({
         draftId: 'draft-1',
-        prompt: 'Implement OAuth2 authentication with refresh token rotation',
-        agentSelections: [{ model: 'Claude 3.5 Sonnet', instances: 1 }],
+        prompt:
+          'Coordinate Q4 Enterprise Launch: finalize SOC 2 Secret Shielding audit, publish competitor battlecards, reconcile Q3 cloud compute ledger, and review enterprise MSA redlines',
+        agentSelections: [
+          { model: 'Claude Opus 4.6', instances: 4 },
+          { model: 'Codex', instances: 2 },
+          { model: 'Gemini 2.5 Pro', instances: 2 },
+        ],
         selectedRepository: {
           id: '1',
-          name: 'agent-harbor-webui',
-          url: 'https://github.com/example/agent-harbor-webui.git',
+          name: 'agent-harbor',
+          url: 'https://github.com/agent-harbor/agent-harbor.git',
         },
-        selectedBranch: 'main',
+        selectedBranch: 'agents',
         canSubmit: true,
         saveStatus: 'saved',
       }),
