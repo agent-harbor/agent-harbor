@@ -1757,7 +1757,9 @@ expect:
     assert!(payload.contains_key("id"));
     assert_eq!(payload["object"], "response");
     assert!(payload.contains_key("created"));
-    assert_eq!(payload["model"], "gpt-4o-mini");
+    // The scenario player answers with the default OpenAI model, not a
+    // literal the default can drift from.
+    assert_eq!(payload["model"], ah_domain_types::model_defaults::OPENAI);
     assert_eq!(payload["status"], "completed");
 
     // Check output array structure
