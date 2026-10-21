@@ -142,18 +142,6 @@ Agent Harbor ships native editor plugins under [`ide-plugins/`](./ide-plugins) f
 ah editor install vim
 ```
 
-#### Optional: Cloud Coding Agents
-
-Agent Harbor also drives asynchronous cloud coding agents such as **Jules Cloud**, **Codex Cloud**, and **Cursor Cloud**:
-
-```bash
-ah task cloud submit --agent jules-cloud --repo zah/dotfiles "Add vim-plug plugin manager"
-ah agent follow-cloud-task ses_abc123
-ah task cloud pull --agent jules-cloud ses_abc123
-```
-
-See [Cloud Coding CLI Documentation](./docs/Cloud-Coding-CLI.md) for the complete guide.
-
 ---
 
 ### Way 2: Change Nothing About Your Workflow — Prepend `ah`
