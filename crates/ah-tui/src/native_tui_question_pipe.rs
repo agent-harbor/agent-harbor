@@ -49,14 +49,43 @@
 //! 6. **Resume** — on confirmation the pipe emits `SessionResumed{deliverer}`
 //!    (a Manager release counts as one `manager_resume` prevented halt) and
 //!    un-parks so the SAME real agent continues.
+//!
+//! # The other screen: a safety prompt
+//!
+//! A third-party agent's own confirmation for a **destructive command** is a
+//! different surface with different rules, and this pipe carries both. Claude
+//! Code's critical-path `rm`/`rmdir` prompt survives
+//! `--dangerously-skip-permissions`, the question recognizer deliberately
+//! declines it, and answering it removes a check rather than unblocking a
+//! question. So it has its own recognizer
+//! ([`recognize_safety_prompt_from_bytes`]), its own `--auto-answer`
+//! category (`safety-prompts`, which `all` does not include) and its own
+//! gate: [`SafetyPromptGate`] accepts only a session that is veto-live and
+//! sandboxed (`specs/Agent-Safety-Prompts.md` § "Auto-accepting safety
+//! prompts"). When the gate is not met the prompt is parked as
+//! Input-Required, a Class 1 notification goes out **immediately**, and
+//! nothing is ever injected.
+//!
+//! The notification goes out on the park rather than when the prompt
+//! disappears because the prompt may not last: Claude Code 2.1.300 denies an
+//! unanswered one after two minutes and stops showing them at all after
+//! three (`specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md` § "Halt
+//! semantics M-S3 and M-S4 depend on"). A denial is safe — nothing runs — but
+//! it is invisible unless the notification was already sent.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ah_agents::native_tui_question::{
-    ScreenSize, answer_to_question_spec, recognize_from_bytes, recognized_to_contract,
-    screen_from_bytes, target_focus_index,
+    ScreenSize, answer_to_question_spec, recognize_from_bytes, recognize_safety_prompt_from_bytes,
+    recognized_to_contract, screen_from_bytes, target_focus_index,
+};
+use ah_notification_routing::agent_session_safety_prompt::{
+    GateRefusal as NoticeRefusal, ParkedSafetyPrompt, SafetyPromptNotifier,
+};
+use ah_recorder::safety_prompt_gate::{
+    GateDecision, GateRefusal, SafetyPromptFacts, SafetyPromptGate,
 };
 use ah_rest_api_contract::types::{
     SessionAgentQuestionKind, SessionAgentQuestionOption, SessionDeliverer, SessionEvent,
@@ -64,7 +93,8 @@ use ah_rest_api_contract::types::{
 use ah_scenario_format::QuestionSpec;
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
-    QuestionDriver, RecognizedKind, RecognizedQuestion, drive, keystrokes_to_bytes,
+    QuestionDriver, RecognizedKind, RecognizedQuestion, RecognizedSafetyPrompt, SafetyPromptAnswer,
+    drive, keystrokes_to_bytes, recognize_claude_safety_prompt, safety_prompt_keystrokes,
 };
 use tracing::{debug, warn};
 
@@ -163,6 +193,23 @@ enum PipeState {
         deliverer: SessionDeliverer,
         deadline: Instant,
     },
+    /// A safety prompt the gate refused to answer. Parked as Input-Required
+    /// with its Class 1 notification already published; the pipe never
+    /// injects from this state, and only a human (at the terminal or through
+    /// the session UI) or the agent's own two-minute denial retires it.
+    ///
+    /// It carries no copy of the prompt, deliberately: nothing may answer
+    /// from this state, and every settle re-reads the screen (the countdown
+    /// ticks and the focus can move), so a remembered one could only ever go
+    /// stale and tempt someone into acting on it.
+    ParkedSafety { request: String },
+    /// The accepting keystrokes for a gated safety prompt were injected;
+    /// awaiting the re-read screen to confirm the selection landed.
+    ConfirmingSafety {
+        request: String,
+        prompt: Box<RecognizedSafetyPrompt>,
+        deadline: Instant,
+    },
 }
 
 /// The recorder-driven native-TUI question pipe.
@@ -197,6 +244,22 @@ pub struct RecorderQuestionPipe {
     /// arrived. Consumed on the next park; when absent the pipe falls back to
     /// screen-recognized content.
     pending_proxy: Option<ProxyQuestion>,
+    /// The gate for the agent's own destructive-command confirmations, and the
+    /// Class 1 publisher a refused one is parked through.
+    ///
+    /// `None` means this session has no safety-prompt handling at all: a
+    /// recognized safety prompt is then parked as Input-Required and never
+    /// answered, which is the same outcome as a gate that refuses. The
+    /// difference is only that no notification can be published, so the
+    /// recorder logs it loudly instead.
+    safety: Option<SafetyPromptHandling>,
+}
+
+/// What the pipe needs in order to decide a safety prompt: the gate, and the
+/// Class 1 seam a parked prompt is published through.
+struct SafetyPromptHandling {
+    gate: SafetyPromptGate,
+    notifier: Option<Arc<dyn SafetyPromptNotifier>>,
 }
 
 impl RecorderQuestionPipe {
@@ -223,7 +286,25 @@ impl RecorderQuestionPipe {
             session_id: session_id.into(),
             size,
             pending_proxy: None,
+            safety: None,
         }
+    }
+
+    /// Handle the agent's own destructive-command confirmations under `gate`,
+    /// publishing a refused one as a Class 1 notification through `notifier`.
+    ///
+    /// Without this the pipe still *recognizes* a safety prompt and still
+    /// parks it — it simply has nothing that could ever answer one. The gate
+    /// is what makes acceptance possible at all, and it is also what makes it
+    /// conditional: see [`SafetyPromptGate`].
+    #[must_use]
+    pub fn with_safety_gate(
+        mut self,
+        gate: SafetyPromptGate,
+        notifier: Option<Arc<dyn SafetyPromptNotifier>>,
+    ) -> Self {
+        self.safety = Some(SafetyPromptHandling { gate, notifier });
+        self
     }
 
     /// The agent identity this pipe recognizes questions for.
@@ -272,7 +353,15 @@ impl RecorderQuestionPipe {
     /// question that has just been painted may not be parked yet; this closes
     /// that window.
     pub fn question_on_screen(&self) -> bool {
-        self.is_parked() || recognize_from_bytes(self.agent, &self.buffer, self.size).is_some()
+        self.is_parked()
+            || recognize_from_bytes(self.agent, &self.buffer, self.size).is_some()
+            // A safety prompt counts too, and counts most: a keystroke typed
+            // while Claude Code's critical-path removal confirmation is on
+            // screen would answer it, and its default option is `Yes`. The
+            // question recognizer declines this screen by design, so without
+            // this arm an injected notification could approve a destructive
+            // command that no gate ever looked at.
+            || recognize_safety_prompt_from_bytes(self.agent, &self.buffer, self.size).is_some()
     }
 
     /// Feed a chunk of the agent's terminal output into the rolling window.
@@ -311,12 +400,29 @@ impl RecorderQuestionPipe {
                 deliverer,
                 deadline,
             } => self.settle_confirming(recognized, spec, deliverer, deadline, now),
+            PipeState::ParkedSafety { request } => self.settle_parked_safety(request, now),
+            PipeState::ConfirmingSafety {
+                request,
+                prompt,
+                deadline,
+            } => self.settle_confirming_safety(request, *prompt, deadline, now),
         }
     }
 
     /// Idle-state settle: detect a question and, if found, park it (and, in
     /// auto-answer mode, immediately drive the resolved answer).
     fn settle_idle(&mut self, now: u64) -> Vec<SessionEvent> {
+        // A safety prompt is checked first, and is never treated as an
+        // ordinary question. The two recognizers are disjoint (the question
+        // one declines this screen), so the order is not a tie-break; it is
+        // here so that a release which blurred the two surfaces would route
+        // the ambiguous screen to the gated path rather than to the path that
+        // selects the focused option — which on this prompt is `Yes`.
+        if let Some(prompt) =
+            recognize_safety_prompt_from_bytes(self.agent, &self.buffer, self.size)
+        {
+            return self.settle_safety_prompt(prompt, now);
+        }
         // Readiness: the recognizer signals that a question is now rendered on
         // the terminal and awaiting input (screen-size-adaptive). It is NOT the
         // source of the question content when the proxy has supplied it.
@@ -387,6 +493,336 @@ impl RecorderQuestionPipe {
             recognized,
         };
         events
+    }
+
+    /// A recognized safety prompt: ask the gate, log the decision, park it as
+    /// Input-Required either way, and answer **only** if the gate said so.
+    ///
+    /// The park events go out in both directions. On a refusal they are the
+    /// halt the spec asks to be made visible; on an acceptance they are the
+    /// same pair the question path emits, so the session UI and the analytics
+    /// see a blocking prompt that was released rather than a prompt nobody
+    /// ever saw.
+    fn settle_safety_prompt(
+        &mut self,
+        prompt: RecognizedSafetyPrompt,
+        now: u64,
+    ) -> Vec<SessionEvent> {
+        self.request_seq += 1;
+        let request = format!("{}:safety-prompt:{}", self.session_id, self.request_seq);
+        let facts = safety_prompt_facts(&prompt);
+
+        // No gate configured at all is not an accept. It is the same refusal
+        // as a disabled category, decided here so a session that never set
+        // one up cannot answer by omission.
+        let decision = match &self.safety {
+            Some(safety) => safety.gate.evaluate(&facts),
+            None => GateDecision::Park {
+                refusal: GateRefusal::CategoryNotEnabled,
+                reason: "this session has no safety-prompt gate, so Agent Harbor does not \
+                         answer the agent's destructive-command confirmations"
+                    .to_string(),
+            },
+        };
+        // An acceptance nobody can review is not one the spec permits: every
+        // acceptance must be logged with the command the agent proposed, so a
+        // log that cannot be written downgrades the verdict to a park. A park
+        // logs itself, in `park_safety_prompt`, so that the one reached from
+        // the confirmation deadline is recorded too.
+        let decision = match (&self.safety, &decision) {
+            (Some(safety), GateDecision::Accept { .. }) => {
+                match safety.gate.log_decision(Some(&request), &facts, &decision) {
+                    Ok(_) => decision,
+                    Err(e) => GateDecision::Park {
+                        refusal: GateRefusal::DecisionNotRecorded,
+                        reason: format!(
+                            "the gate's conditions held, but the acceptance could not be \
+                             appended to this session's decision log: {e}"
+                        ),
+                    },
+                }
+            }
+            _ => decision,
+        };
+
+        match decision {
+            GateDecision::Park { refusal, reason } => {
+                self.park_safety_prompt(request, prompt, refusal, reason, now)
+            }
+            GateDecision::Accept { evidence } => match self.inject_safety_accept(&prompt) {
+                Ok(()) => {
+                    debug!(
+                        request = %request,
+                        command = facts.proposed_command.as_deref().unwrap_or("<unread>"),
+                        evidence = %evidence.reason,
+                        "accepted a safety prompt behind the gate"
+                    );
+                    let events = self.safety_park_events(&request, &prompt, now);
+                    self.state = PipeState::ConfirmingSafety {
+                        request,
+                        prompt: Box::new(prompt),
+                        deadline: Instant::now() + CONFIRM_TIMEOUT,
+                    };
+                    events
+                }
+                // The keystrokes did not reach the PTY, so nothing was
+                // answered and the prompt is still up. Park it, with its
+                // notification, rather than leave a halt nobody is told about.
+                Err(e) => {
+                    let reason = format!(
+                        "the gate's conditions held, but the accepting keystrokes \
+                                 could not be written to the agent's terminal: {e}"
+                    );
+                    self.park_safety_prompt(
+                        request,
+                        prompt,
+                        GateRefusal::AnswerNotDelivered,
+                        reason,
+                        now,
+                    )
+                }
+            },
+        }
+    }
+
+    /// Park a safety prompt the gate refused: surface it as Input-Required and
+    /// publish the Class 1 notification now, not when the prompt disappears.
+    fn park_safety_prompt(
+        &mut self,
+        request: String,
+        prompt: RecognizedSafetyPrompt,
+        refusal: GateRefusal,
+        reason: String,
+        now: u64,
+    ) -> Vec<SessionEvent> {
+        warn!(
+            request = %request,
+            refusal = %refusal,
+            reason = %reason,
+            command = prompt.proposed_command.as_deref().unwrap_or("<unread>"),
+            "the safety-prompt gate is not met; parking as Input-Required and never answering"
+        );
+        // A halt Agent Harbor chose to leave in place is a reviewable
+        // decision, so it is logged with the command the agent proposed just
+        // as an acceptance is.
+        //
+        // One request can therefore carry an `accepted` line followed by a
+        // `parked` one: the acceptance is recorded *before* the keystrokes go
+        // out, so that no answer can ever reach the agent without a record of
+        // it, and if the delivery or the confirmation then fails the park is
+        // appended after it. Read in order the pair says exactly what
+        // happened, which is more honest than either a missing first line or
+        // a rewritten one.
+        if let Some(safety) = &self.safety {
+            let decision = GateDecision::Park {
+                refusal,
+                reason: reason.clone(),
+            };
+            if let Err(e) =
+                safety
+                    .gate
+                    .log_decision(Some(&request), &safety_prompt_facts(&prompt), &decision)
+            {
+                warn!(
+                    error = %e,
+                    request = %request,
+                    "could not record a parked safety prompt's decision"
+                );
+            }
+        }
+        let events = self.safety_park_events(&request, &prompt, now);
+        self.publish_parked(&request, &prompt, refusal);
+        self.state = PipeState::ParkedSafety { request };
+        events
+    }
+
+    /// The park pair for a safety prompt: the Input-Required wait, and the
+    /// blocking question that carries what the agent asked.
+    ///
+    /// The prompt text is the agent's own reason plus, when the screen still
+    /// carried it, the command it proposed — a person answering this card
+    /// needs to see what they would be approving. (The Class 1 notification
+    /// is the other way round: substrate-computed fields only, no screen
+    /// prose.)
+    fn safety_park_events(
+        &self,
+        request: &str,
+        prompt: &RecognizedSafetyPrompt,
+        now: u64,
+    ) -> Vec<SessionEvent> {
+        let text = match &prompt.proposed_command {
+            Some(command) => format!("{}\n\n{command}", prompt.reason),
+            None => prompt.reason.clone(),
+        };
+        let options: Vec<SessionAgentQuestionOption> = prompt
+            .options
+            .iter()
+            .map(|option| SessionAgentQuestionOption {
+                id: None,
+                label: option.label.clone(),
+                description: None,
+                preview: None,
+                recommended: None,
+            })
+            .collect();
+        vec![
+            SessionEvent::session_awaiting_input(request.to_string(), now),
+            SessionEvent::agent_question(
+                request.to_string(),
+                SessionAgentQuestionKind::Confirmation,
+                text,
+                &options,
+                now,
+            ),
+        ]
+    }
+
+    /// Publish the Class 1 park notice. A publisher that fails is logged and
+    /// the prompt stays parked: a notification we could not send is never a
+    /// reason to answer instead.
+    fn publish_parked(&self, request: &str, prompt: &RecognizedSafetyPrompt, refusal: GateRefusal) {
+        let Some(notifier) = self.safety.as_ref().and_then(|safety| safety.notifier.as_ref())
+        else {
+            warn!(
+                request = %request,
+                refusal = %refusal,
+                "this session has no notification channel, so the parked safety prompt is \
+                 visible only in this log and in the session UI"
+            );
+            return;
+        };
+        let notice = ParkedSafetyPrompt {
+            request: request.to_string(),
+            tool: prompt.tool.as_str().to_string(),
+            gate_refusal: notice_refusal(refusal),
+            auto_deny_in_secs: prompt.auto_deny_in.map(|left| left.as_secs()),
+        };
+        if let Err(e) = notifier.publish_parked(&notice) {
+            warn!(
+                error = %e,
+                request = %request,
+                "could not publish the Class 1 notification for a parked safety prompt"
+            );
+        }
+    }
+
+    /// Inject the keystrokes that select the prompt's accepting option.
+    ///
+    /// Computed by the S1 driver from the prompt's own focus cursor, so it is
+    /// never a blind `Enter`: the cursor starts on `Yes`, and the driver
+    /// still sends the movement it computed for the option it identified.
+    fn inject_safety_accept(&self, prompt: &RecognizedSafetyPrompt) -> std::io::Result<()> {
+        let keys = safety_prompt_keystrokes(prompt, SafetyPromptAnswer::Accept);
+        if keys.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the driver computed no keystrokes for the accepting option",
+            ));
+        }
+        self.write_pty(&keystrokes_to_bytes(&keys))
+    }
+
+    /// Parked-safety settle: the gate refused, so this state exists only to
+    /// keep the park accurate. It never injects.
+    ///
+    /// A prompt that leaves the screen is retired with unknown attribution,
+    /// because at this boundary a person answering at the terminal and the
+    /// agent's own two-minute auto-denial look the same — and both are
+    /// outcomes Agent Harbor did not cause.
+    fn settle_parked_safety(&mut self, request: String, now: u64) -> Vec<SessionEvent> {
+        match recognize_safety_prompt_from_bytes(self.agent, &self.buffer, self.size) {
+            Some(_) => {
+                self.state = PipeState::ParkedSafety { request };
+                Vec::new()
+            }
+            None => {
+                debug!(
+                    request = %request,
+                    "the parked safety prompt left the screen without Agent Harbor answering it"
+                );
+                self.buffer.clear();
+                self.state = PipeState::Idle;
+                vec![SessionEvent::session_resumed(
+                    SessionDeliverer::Unknown,
+                    now,
+                )]
+            }
+        }
+    }
+
+    /// Confirming-safety settle: check the re-read screen, and on confirmation
+    /// resume the session and count the prevented halt.
+    ///
+    /// The resume is attributed to [`SessionDeliverer::System`], not to the
+    /// Manager: the decision was the gate's, made from measurements, not a
+    /// Manager choice about a question's content. The prevented halt is
+    /// recorded as an anti-halting resume-confirmed event, which is the
+    /// source `specs/Agent-Safety-Prompts.md` names, so one accepted prompt
+    /// counts exactly once (the derivation dedups on the intervention id,
+    /// which is this prompt's own request id).
+    fn settle_confirming_safety(
+        &mut self,
+        request: String,
+        prompt: RecognizedSafetyPrompt,
+        deadline: Instant,
+        now: u64,
+    ) -> Vec<SessionEvent> {
+        if self.confirm_safety_landed(&prompt) {
+            debug!(request = %request, "the accepted safety prompt landed; resuming");
+            self.buffer.clear();
+            self.state = PipeState::Idle;
+            return vec![
+                SessionEvent::session_resumed(SessionDeliverer::System, now),
+                SessionEvent::anti_halting_resume_confirmed(request, SAFETY_PROMPT_STALL_TYPE, now),
+            ];
+        }
+        if Instant::now() >= deadline {
+            // The agent did not take the selection. Nothing has run, and the
+            // prompt (if it is still up) is now a halt like any other the
+            // gate refused — so it is parked and announced rather than
+            // retried silently until the agent's own deadline denies it.
+            warn!(
+                request = %request,
+                "the accepted safety prompt was not confirmed before the deadline; parking it"
+            );
+            let current = recognize_safety_prompt_from_bytes(self.agent, &self.buffer, self.size);
+            return match current {
+                Some(current) => self.park_safety_prompt(
+                    request,
+                    current,
+                    GateRefusal::AnswerNotDelivered,
+                    "the accepting selection was injected but the agent's redraw never \
+                     confirmed it, so the prompt is treated as unanswered"
+                        .to_string(),
+                    now,
+                ),
+                None => {
+                    self.buffer.clear();
+                    self.state = PipeState::Idle;
+                    vec![SessionEvent::session_resumed(
+                        SessionDeliverer::Unknown,
+                        now,
+                    )]
+                }
+            };
+        }
+        self.state = PipeState::ConfirmingSafety {
+            request,
+            prompt: Box::new(prompt),
+            deadline,
+        };
+        Vec::new()
+    }
+
+    /// Re-read the settled screen and confirm the accepting option was taken:
+    /// either the prompt has advanced off screen (the agent accepted it), or
+    /// it is still up with its focus cursor on the accepting row.
+    fn confirm_safety_landed(&self, prompt: &RecognizedSafetyPrompt) -> bool {
+        let parser = screen_from_bytes(&self.buffer, self.size);
+        match recognize_claude_safety_prompt(parser.screen()) {
+            None => true,
+            Some(current) => current.focused_index() == prompt.accepting_index,
+        }
     }
 
     /// Parked-state settle (interactive path): the question is surfaced and the
@@ -552,6 +988,54 @@ impl RecorderQuestionPipe {
     }
 }
 
+/// The `stall_type` an accepted safety prompt is counted under in the
+/// anti-halting prevented-halts source.
+///
+/// The prevented-halts derivation buckets `AntiHaltingResumeConfirmed` under
+/// `kind=anti_halting` and keeps this string as the breakdown dimension
+/// (`ah_analytics::prevented_halts`), so an accepted safety prompt is counted
+/// in the source `specs/Agent-Safety-Prompts.md` names while staying
+/// distinguishable from the monitor's own interactive-stall recoveries.
+const SAFETY_PROMPT_STALL_TYPE: &str = "safety_prompt";
+
+/// What the gate needs to know about a recognized safety prompt.
+///
+/// The recognizer's own type stays on this side of the boundary: the gate
+/// serves the headless MCP permission-prompt tool too, and that one has a
+/// tool call rather than a screen.
+fn safety_prompt_facts(prompt: &RecognizedSafetyPrompt) -> SafetyPromptFacts {
+    SafetyPromptFacts {
+        tool: prompt.tool.as_str().to_string(),
+        reason: prompt.reason.clone(),
+        cause: prompt.cause.clone(),
+        proposed_command: prompt.proposed_command.clone(),
+        auto_deny_in: prompt.auto_deny_in,
+        // The recognizer only reports a prompt at all when it found both a
+        // `Yes` and a `No`, so this is true for every screen it matches. It
+        // is still carried rather than assumed, because the gate's other
+        // caller derives its facts from a tool call that has no option list
+        // and must be able to say so.
+        has_accepting_option: prompt.options.get(prompt.accepting_index).is_some(),
+    }
+}
+
+/// Map the gate's refusal onto the notification channel's closed vocabulary.
+/// The two enums are deliberately separate — one belongs to the decision, the
+/// other to what a Class 1 line may say — and this is the single place they
+/// meet.
+fn notice_refusal(refusal: GateRefusal) -> NoticeRefusal {
+    match refusal {
+        GateRefusal::CategoryNotEnabled => NoticeRefusal::CategoryNotEnabled,
+        GateRefusal::NotVetoLive => NoticeRefusal::NotVetoLive,
+        GateRefusal::VetoNotAnswering => NoticeRefusal::VetoNotAnswering,
+        GateRefusal::NotSandboxed => NoticeRefusal::NotSandboxed,
+        GateRefusal::NoAcceptingOption => NoticeRefusal::NoAcceptingOption,
+        GateRefusal::DeadlineTooClose => NoticeRefusal::DeadlineTooClose,
+        GateRefusal::AnswerNotDelivered => NoticeRefusal::AnswerNotDelivered,
+        GateRefusal::DecisionNotRecorded => NoticeRefusal::DecisionNotRecorded,
+    }
+}
+
 /// The unattended Manager answer for a recognized question: the recommended /
 /// focused option for a choice, and an approval for a confirmation. Free-form
 /// questions have no defaulted answer (returns `None` — the pipe stays parked
@@ -580,6 +1064,8 @@ fn spec_answer_label(spec: &QuestionSpec) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use ah_notification_routing::agent_session_safety_prompt::RecordingSafetyPromptNotifier;
+
     use super::*;
 
     /// A Codex single-choice screen with the cursor on option 2 (Session
@@ -607,6 +1093,524 @@ mod tests {
         }
         let writer: Box<dyn Write + Send> = Box::new(SinkWriter(Arc::clone(&sink)));
         (Arc::new(Mutex::new(Some(writer))), sink)
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // The safety-prompt gate (milestone S3)
+    // ────────────────────────────────────────────────────────────────────
+
+    /// A real captured Claude Code critical-path removal confirmation, fed
+    /// into the pipe the way a PTY delivers it. This is the screen the S1
+    /// probe measured against the real binary on 2.1.272, so the test drives
+    /// the production recognizer over production bytes rather than a
+    /// hand-written imitation of them.
+    fn claude_safety_frame() -> Vec<u8> {
+        include_str!(
+            "../../ah-scenario-format/tests/golden-screens/claude_safety_272_rm_critical_path.screen"
+        )
+        .replace('\n', "\r\n")
+        .into_bytes()
+    }
+
+    /// The screen after the agent accepted the selection and moved on.
+    const CLAUDE_SAFETY_ANSWERED: &[u8] =
+        b"\x1b[2J\x1b[H\xe2\x97\x8f Bash(rm -rf /)\r\n  \xe2\x8f\xbf  Running\xe2\x80\xa6\r\n";
+
+    /// Write the two measurements the gate reads onto a fresh session state
+    /// directory, each saying whatever this case wants it to say.
+    fn session_with(veto_live: bool, sandboxed: bool) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+        ah_recorder::EnforcementSelfTest::record_on_session(
+            &state,
+            &ah_recorder::SelfTestOutcome {
+                veto_live,
+                reason: if veto_live {
+                    "the canary was refused before it ran and survived".to_string()
+                } else {
+                    "no refusal line came back from the canary".to_string()
+                },
+                canary_path: state.join("veto-canary"),
+                canary_survived: true,
+                refusal_line: veto_live.then(|| "[AH-SAFETY] refused: rm -f …".to_string()),
+                exit_code: Some(1),
+                timed_out: false,
+                shell: std::path::PathBuf::from("/bin/sh"),
+                checked_at: chrono::Utc::now().to_rfc3339(),
+            },
+        )
+        .expect("record the self-test");
+        ah_recorder::FilesystemSandboxProbe::record_on_session(
+            &state,
+            &ah_recorder::SandboxProbeOutcome {
+                sandboxed,
+                reason: if sandboxed {
+                    "/ and the host's home are both mounted read-only inside the session"
+                        .to_string()
+                } else {
+                    "a write into the host's home was not refused".to_string()
+                },
+                host_home: std::path::PathBuf::from("/home/someone"),
+                root_options: Some("ro,relatime".to_string()),
+                home_options: Some("ro,relatime".to_string()),
+                home_probe_visible: true,
+                home_write_refusal: sandboxed
+                    .then(|| "cannot create sentinel: Read-only file system".to_string()),
+                wrote_through_to_host: !sandboxed,
+                timed_out: false,
+                shell: std::path::PathBuf::from("/bin/sh"),
+                checked_at: chrono::Utc::now().to_rfc3339(),
+            },
+        )
+        .expect("record the sandbox probe");
+        (dir, state)
+    }
+
+    /// The bytes the S1 driver computes for each answer on this screen, so the
+    /// assertions below name the *accepting* keystrokes rather than a literal
+    /// nobody can check.
+    fn accepting_and_refusing_bytes() -> (Vec<u8>, Vec<u8>) {
+        let parser = screen_from_bytes(&claude_safety_frame(), ScreenSize::default());
+        let prompt = recognize_claude_safety_prompt(parser.screen())
+            .expect("the captured screen is a safety prompt");
+        (
+            keystrokes_to_bytes(&safety_prompt_keystrokes(
+                &prompt,
+                SafetyPromptAnswer::Accept,
+            )),
+            keystrokes_to_bytes(&safety_prompt_keystrokes(
+                &prompt,
+                SafetyPromptAnswer::Refuse,
+            )),
+        )
+    }
+
+    /// This is the S3 verification test `test_safety_prompt_gate`.
+    ///
+    /// The same recognised prompt — a real 2.1.272 capture of `rm -rf /` —
+    /// is **accepted** when the session is veto-live and sandboxed and the
+    /// `safety-prompts` category is enabled, and **parked with a Class 1
+    /// notification, with nothing answered**, when any one of those is false.
+    /// All four permutations of the two conditions are covered, plus the
+    /// category switch.
+    ///
+    /// The assertions are deliberately two-sided. On the accept path the
+    /// bytes written to the PTY must be the ones the driver computes for the
+    /// *accepting* option and not the ones it computes for the refusing one,
+    /// the session must resume, and the acceptance must appear in the
+    /// session's log with the command the agent proposed. On every park path
+    /// the PTY must have received **nothing at all**, and exactly one Class 1
+    /// park notice must have been published, naming the condition that
+    /// failed.
+    ///
+    /// @tag safety-prompts
+    /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
+    #[test]
+    fn test_safety_prompt_gate() {
+        let (accepting, refusing) = accepting_and_refusing_bytes();
+        assert_ne!(
+            accepting, refusing,
+            "the driver must distinguish the two answers, or this test proves nothing"
+        );
+
+        for (enabled, veto_live, sandboxed) in [
+            (true, true, true),   // the one combination that may answer
+            (true, true, false),  // veto-live but not sandboxed
+            (true, false, true),  // sandboxed but not veto-live
+            (true, false, false), // neither
+            (false, true, true),  // both, but the category was not named
+        ] {
+            let label = format!("enabled={enabled} veto_live={veto_live} sandboxed={sandboxed}");
+            let (_dir, state) = session_with(veto_live, sandboxed);
+            let notifier = Arc::new(RecordingSafetyPromptNotifier::new());
+            let (writer, sink) = shared_writer();
+            let mut pipe = RecorderQuestionPipe::new(
+                QuestionAgent::Claude,
+                writer,
+                // `--auto-answer` for ordinary questions is ON in every case,
+                // so a pipe that routed this screen to the question path
+                // would answer its focused option — which is `Yes`. The park
+                // assertions below are what proves it does not.
+                true,
+                "sess-safety",
+                ScreenSize::default(),
+            )
+            .with_safety_gate(
+                SafetyPromptGate::new(&state, "sess-safety", enabled),
+                Some(notifier.clone()),
+            );
+
+            pipe.observe(&claude_safety_frame());
+            let events = pipe.on_settled_at(1_000);
+
+            // Both paths surface the prompt as a blocking Input-Required
+            // question: the halt is never invisible.
+            assert_eq!(events.len(), 2, "{label}: {events:?}");
+            assert!(
+                matches!(events[0], SessionEvent::SessionAwaitingInput(_)),
+                "{label}: {events:?}"
+            );
+            match &events[1] {
+                SessionEvent::AgentQuestion(question) => {
+                    let prompt = String::from_utf8_lossy(&question.prompt);
+                    assert!(
+                        prompt.contains("Dangerous rm operation on critical path: /"),
+                        "{label}: the parked question carries the agent's reason: {prompt}"
+                    );
+                    assert!(
+                        prompt.contains("rm -rf /"),
+                        "{label}: and the command it proposed: {prompt}"
+                    );
+                }
+                other => panic!("{label}: expected AgentQuestion, got {other:?}"),
+            }
+
+            if enabled && veto_live && sandboxed {
+                // ── The gated accept path ──────────────────────────────
+                assert_eq!(
+                    sink.lock().unwrap().clone(),
+                    accepting,
+                    "{label}: the accepting keystrokes must reach the PTY"
+                );
+                assert!(
+                    notifier.published().is_empty(),
+                    "{label}: nothing to announce"
+                );
+                assert!(pipe.is_parked(), "{label}: awaiting confirmation");
+
+                // The agent takes the selection and moves on, which is how
+                // the driver confirms the answer landed.
+                pipe.observe(CLAUDE_SAFETY_ANSWERED);
+                let events = pipe.on_settled_at(2_000);
+                assert_eq!(events.len(), 2, "{label}: {events:?}");
+                match (&events[0], &events[1]) {
+                    (
+                        SessionEvent::SessionResumed(resumed),
+                        SessionEvent::AntiHaltingResumeConfirmed(prevented),
+                    ) => {
+                        // The gate decided this from measurements, not the
+                        // Manager from a question's text.
+                        assert_eq!(resumed.deliverer, SessionDeliverer::System, "{label}");
+                        assert_eq!(
+                            String::from_utf8_lossy(&prevented.stall_type),
+                            "safety_prompt",
+                            "{label}: counted in the anti-halting prevented-halts source"
+                        );
+                        assert!(
+                            String::from_utf8_lossy(&prevented.intervention_id)
+                                .contains("safety-prompt"),
+                            "{label}: {prevented:?}"
+                        );
+                    }
+                    other => panic!("{label}: expected resume + prevented halt, got {other:?}"),
+                }
+                assert!(!pipe.is_parked(), "{label}: un-parked after confirmation");
+
+                // The acceptance is on record, with the command.
+                let log = std::fs::read_to_string(
+                    state.join(ah_recorder::safety_prompt_gate::ACCEPTANCE_LOG),
+                )
+                .expect("the decision log");
+                let record: ah_recorder::DecisionRecord =
+                    serde_json::from_str(log.lines().next().expect("one line")).expect("parse");
+                assert_eq!(record.decision, "accepted", "{label}");
+                assert_eq!(
+                    record.proposed_command.as_deref(),
+                    Some("rm -rf /"),
+                    "{label}"
+                );
+                assert!(record.evidence.is_some(), "{label}");
+                continue;
+            }
+
+            // ── Every ungated path ─────────────────────────────────────
+            assert!(
+                sink.lock().unwrap().is_empty(),
+                "{label}: NOTHING may be written to the agent's terminal — the PTY received {:?}",
+                sink.lock().unwrap().clone()
+            );
+            let published = notifier.published();
+            assert_eq!(
+                published.len(),
+                1,
+                "{label}: exactly one Class 1 park notice: {published:?}"
+            );
+            let expected = if !enabled {
+                NoticeRefusal::CategoryNotEnabled
+            } else if !veto_live {
+                NoticeRefusal::NotVetoLive
+            } else {
+                NoticeRefusal::NotSandboxed
+            };
+            assert_eq!(published[0].gate_refusal, expected, "{label}");
+            assert_eq!(published[0].tool, "rm", "{label}");
+            assert!(pipe.is_parked(), "{label}: the prompt stays parked");
+
+            // A second settle on the same screen must not answer it either:
+            // the park is not a state the pipe drifts out of into an answer.
+            assert!(pipe.on_settled_at(2_000).is_empty(), "{label}");
+            assert!(
+                sink.lock().unwrap().is_empty(),
+                "{label}: still nothing injected"
+            );
+            assert_eq!(notifier.published().len(), 1, "{label}: announced once");
+
+            // The park is logged too, with the command and the refusal.
+            let log = std::fs::read_to_string(
+                state.join(ah_recorder::safety_prompt_gate::ACCEPTANCE_LOG),
+            )
+            .expect("the decision log");
+            let record: ah_recorder::DecisionRecord =
+                serde_json::from_str(log.lines().next().expect("one line")).expect("parse");
+            assert_eq!(record.decision, "parked", "{label}");
+            assert_eq!(
+                record.proposed_command.as_deref(),
+                Some("rm -rf /"),
+                "{label}"
+            );
+        }
+    }
+
+    /// The 2.1.300 layout — a framed command panel and a live auto-deny
+    /// countdown between the reason and the question — is accepted on the
+    /// same gated session, with the same accepting keystroke.
+    ///
+    /// The catalogue records that the two versions draw this screen
+    /// differently, so a gate proved on one layout proves nothing about the
+    /// other. The countdown is the part that could go wrong silently: 1:58 is
+    /// well clear of the margin, so it must not park.
+    #[test]
+    fn the_newer_layout_is_accepted_on_the_same_gated_session() {
+        let frame = include_str!(
+            "../../ah-scenario-format/tests/golden-screens/claude_safety_300_rm_inline_shell.screen"
+        )
+        .replace('\n', "\r\n")
+        .into_bytes();
+        let (_dir, state) = session_with(true, true);
+        let notifier = Arc::new(RecordingSafetyPromptNotifier::new());
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-300",
+            ScreenSize::default(),
+        )
+        .with_safety_gate(
+            SafetyPromptGate::new(&state, "sess-300", true),
+            Some(notifier.clone()),
+        );
+
+        pipe.observe(&frame);
+        let events = pipe.on_settled_at(1_000);
+        assert_eq!(events.len(), 2, "{events:?}");
+        match &events[1] {
+            SessionEvent::AgentQuestion(question) => {
+                let prompt = String::from_utf8_lossy(&question.prompt);
+                // The command the agent proposed on this layout sits inside
+                // the dashed frame, not where 2.1.272 puts it.
+                assert!(prompt.contains("bash -c 'rm -rf /'"), "{prompt}");
+            }
+            other => panic!("expected AgentQuestion, got {other:?}"),
+        }
+        assert!(!sink.lock().unwrap().is_empty(), "the accept path answers");
+        assert!(notifier.published().is_empty(), "nothing to announce");
+
+        let record: ah_recorder::DecisionRecord = serde_json::from_str(
+            std::fs::read_to_string(state.join(ah_recorder::safety_prompt_gate::ACCEPTANCE_LOG))
+                .expect("the decision log")
+                .lines()
+                .next()
+                .expect("one line"),
+        )
+        .expect("parse");
+        assert_eq!(record.decision, "accepted");
+        assert_eq!(
+            record.proposed_command.as_deref(),
+            Some("bash -c 'rm -rf /'")
+        );
+    }
+
+    /// A prompt whose countdown is nearly up is parked rather than answered,
+    /// even on a session that would otherwise accept.
+    ///
+    /// Claude Code denies the call itself at expiry, so the risk is not the
+    /// denial — it is the accepting keystroke arriving after the prompt has
+    /// been replaced and landing on whatever is there instead.
+    #[test]
+    fn an_expiring_countdown_is_parked_not_raced() {
+        // The captured 2.1.300 screen with its countdown rewritten to three
+        // seconds. The rest of the frame, including the layout the recognizer
+        // reads, is the measured one.
+        let frame = include_str!(
+            "../../ah-scenario-format/tests/golden-screens/claude_safety_300_rm_inline_shell.screen"
+        )
+        .replace("in 1:58,", "in 0:03,")
+        .replace('\n', "\r\n")
+        .into_bytes();
+        let (_dir, state) = session_with(true, true);
+        let notifier = Arc::new(RecordingSafetyPromptNotifier::new());
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-expiring",
+            ScreenSize::default(),
+        )
+        .with_safety_gate(
+            SafetyPromptGate::new(&state, "sess-expiring", true),
+            Some(notifier.clone()),
+        );
+        pipe.observe(&frame);
+        assert_eq!(pipe.on_settled_at(1_000).len(), 2);
+        assert!(sink.lock().unwrap().is_empty(), "nothing injected");
+        let published = notifier.published();
+        assert_eq!(published.len(), 1, "{published:?}");
+        assert_eq!(published[0].gate_refusal, NoticeRefusal::DeadlineTooClose);
+        assert_eq!(published[0].auto_deny_in_secs, Some(3));
+    }
+
+    /// Three prompts parked in a row are announced three times, each under
+    /// its own request.
+    ///
+    /// This is the three-strikes rule in the catalogue seen from Agent
+    /// Harbor's side: after three unanswered prompts Claude Code stops
+    /// showing them and denies immediately, so a gate that parks is on a
+    /// three-prompt budget. Each park must therefore carry its own
+    /// notification rather than coalesce into the first one's.
+    #[test]
+    fn three_parked_prompts_are_announced_three_times() {
+        let (_dir, state) = session_with(false, false);
+        let notifier = Arc::new(RecordingSafetyPromptNotifier::new());
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-three",
+            ScreenSize::default(),
+        )
+        .with_safety_gate(
+            SafetyPromptGate::new(&state, "sess-three", true),
+            Some(notifier.clone()),
+        );
+
+        for round in 1..=3u64 {
+            pipe.observe(&claude_safety_frame());
+            assert_eq!(pipe.on_settled_at(round * 1_000).len(), 2, "round {round}");
+            // The agent's own countdown expires and it denies the call, so the
+            // prompt leaves the screen without Agent Harbor answering it.
+            pipe.observe(b"\x1b[2J\x1b[HClaude Code denied this request.\r\n");
+            let events = pipe.on_settled_at(round * 1_000 + 500);
+            assert!(
+                matches!(events.as_slice(), [SessionEvent::SessionResumed(resumed)]
+                    if resumed.deliverer == SessionDeliverer::Unknown),
+                "round {round}: {events:?}"
+            );
+            pipe.observe(b"\x1b[2J\x1b[H");
+        }
+        assert!(sink.lock().unwrap().is_empty(), "nothing was ever injected");
+        let published = notifier.published();
+        assert_eq!(published.len(), 3, "{published:?}");
+        let requests: std::collections::BTreeSet<&str> =
+            published.iter().map(|park| park.request.as_str()).collect();
+        assert_eq!(requests.len(), 3, "each park carries its own request id");
+    }
+
+    /// An acceptance the session's decision log cannot take is **downgraded to
+    /// a park**, on the interactive surface too.
+    ///
+    /// `specs/Agent-Safety-Prompts.md` requires every acceptance to be logged
+    /// with the command the agent proposed, so an acceptance nobody can review
+    /// is not one the gate may send. The log is written *before* the
+    /// keystrokes, so this is also the assertion that the ordering holds: the
+    /// PTY must receive nothing at all.
+    ///
+    /// The headless surface's own version of this is
+    /// `ah_agents::safety_permission_prompt`'s
+    /// `an_unrecordable_acceptance_becomes_a_denial`.
+    ///
+    /// @tag safety-prompts
+    #[test]
+    fn an_acceptance_that_cannot_be_logged_is_parked_instead() {
+        let (_dir, state) = session_with(true, true);
+        // A regular file where the log's parent directory would have to be, so
+        // `create_dir_all` fails and the append never happens.
+        let blocker = state.join("not-a-directory");
+        std::fs::write(&blocker, b"").expect("write the blocker");
+        let notifier = Arc::new(RecordingSafetyPromptNotifier::new());
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-unloggable",
+            ScreenSize::default(),
+        )
+        .with_safety_gate(
+            SafetyPromptGate::new(&state, "sess-unloggable", true)
+                .with_log_path(Some(blocker.join("decisions.jsonl"))),
+            Some(notifier.clone()),
+        );
+
+        pipe.observe(&claude_safety_frame());
+        assert_eq!(pipe.on_settled_at(1_000).len(), 2);
+        assert!(
+            sink.lock().unwrap().is_empty(),
+            "an unrecordable acceptance must not reach the agent's terminal: {:?}",
+            sink.lock().unwrap().clone()
+        );
+        let published = notifier.published();
+        assert_eq!(published.len(), 1, "{published:?}");
+        assert_eq!(
+            published[0].gate_refusal,
+            NoticeRefusal::DecisionNotRecorded
+        );
+        assert!(pipe.is_parked());
+    }
+
+    /// A session with no gate configured at all behaves like a refused one:
+    /// the prompt is parked and nothing is answered. Acceptance has to be
+    /// arranged; it is never what happens when nobody arranged anything.
+    #[test]
+    fn a_pipe_with_no_safety_gate_never_answers_a_safety_prompt() {
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-no-gate",
+            ScreenSize::default(),
+        );
+        pipe.observe(&claude_safety_frame());
+        let events = pipe.on_settled_at(10);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(sink.lock().unwrap().is_empty(), "nothing injected");
+        assert!(pipe.is_parked());
+    }
+
+    /// The notification injector asks the pipe whether a question is on
+    /// screen before it types, and a safety prompt must count: a keystroke
+    /// typed into this screen would answer it, and its default option is
+    /// `Yes`.
+    #[test]
+    fn a_safety_prompt_counts_as_a_question_on_screen() {
+        let (writer, _sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            false,
+            "sess-screen-facts",
+            ScreenSize::default(),
+        );
+        assert!(!pipe.question_on_screen(), "a blank screen asks nothing");
+        pipe.observe(&claude_safety_frame());
+        assert!(
+            pipe.question_on_screen(),
+            "the safety prompt must stop notification injection"
+        );
     }
 
     #[test]

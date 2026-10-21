@@ -118,7 +118,11 @@ export interface ManagerConsentBoundary {
  * set. An EMPTY set is treated as "unspecified" → fully permissive, preserving
  * the legacy autonomy-bias-only behaviour for loop-driver callers that pass no
  * `--auto-answer`. A non-empty set (including `['none']`) is honoured verbatim:
- * `none` contributes nothing, leaving only `allowContinue`.
+ * `none` contributes nothing, leaving only `allowContinue`. `safety-prompts` is
+ * likewise absent from the boundary: it permits answering a third-party agent's
+ * own destructive-command confirmation, which is not one of the Manager's four
+ * actions (`specs/Agent-Safety-Prompts.md`), so neither it nor `all` touches a
+ * flag here.
  */
 export function consentBoundaryFromCategories(
   categories: string[] | undefined,
@@ -154,6 +158,9 @@ export function consentBoundaryFromCategories(
         boundary.allowAnswerBlocking = true;
         boundary.allowProductDecision = true;
         break;
+      // Named rather than left to `default` so the reader sees it was
+      // considered; see the boundary note above.
+      case 'safety-prompts':
       case 'none':
       default:
         break;

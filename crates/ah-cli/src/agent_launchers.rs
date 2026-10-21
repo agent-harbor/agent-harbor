@@ -2493,6 +2493,29 @@ impl AgentLaunch {
             remote_starting_point,
             llm_proxy,
             anti_halting: None,
+            // M-S3: the session's safety machinery. The state directory and
+            // the Class 1 publisher are resolved below, next to the monitor's
+            // channel, because both need the session id.
+            //
+            // The `--auto-answer` set is read from this launcher's own flag
+            // first and from `AH_AUTO_ANSWER` only as the next layer, which
+            // is the standard precedence chain (CLI > env > config). It
+            // cannot be read from the environment alone: the CLI overlay
+            // folds `--auto-answer` into the merged *configuration document*
+            // (`crate::config::reconcile_auto_answer_key`) and never exports
+            // it, so a launch that named the category on the command line
+            // would otherwise reach the recorder with an empty set and park
+            // every safety prompt — fail-safe, but silently inert. The
+            // recorder needs the set rather than the native-TUI boolean
+            // because `safety-prompts` is a category `all` does not include
+            // (`specs/Agent-Safety-Prompts.md`).
+            session_state_dir: None,
+            auto_answer: self
+                .common
+                .auto_answer
+                .clone()
+                .or_else(ah_tui::record::auto_answer_from_env),
+            safety_prompt_notifier: None,
         };
         // M10: the session's live Anti-Halting Monitor (the recorder's
         // command-trace bridge runs it over the agent's commands).
@@ -2507,6 +2530,25 @@ impl AgentLaunch {
         )
         .await
         .map(Box::new);
+
+        // M-S3: the Class 1 publisher a safety prompt the gate refused is
+        // announced through. Resolved here for the same reason the monitor's
+        // channel is: this layer knows the session's notification database and
+        // its tenant, and the recorder's question pipe only needs something it
+        // can call from its settle loop. A session with no channel still parks
+        // such a prompt — it is then visible in the recorder's log and in the
+        // session UI's Input-Required card, and the recorder says so.
+        record_args.safety_prompt_notifier = match record_args.session_id.as_deref() {
+            Some(session_id) => crate::session_progress::ProgressChannel::attach(Some(session_id))
+                .await
+                .and_then(|channel| channel.safety_prompt_notifier(session_id))
+                .map(|notifier| {
+                    ah_tui::session_safety::SafetyPromptNotifierHandle::new(std::sync::Arc::new(
+                        notifier,
+                    ))
+                }),
+            None => None,
+        };
 
         if recording_backend == RecordingBackend::PassthroughApi {
             // Simple headless mode: use the passthrough API when the

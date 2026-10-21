@@ -23,6 +23,10 @@ ah-client-api = { workspace = true }
 # Canonical `ah-command-trace-shim` artifact naming, shared with the CLI
 # launcher and llm-api-proxy so shim discovery cannot drift per platform.
 ah-command-trace-proto = { workspace = true }
+# Milestone S3: the recorder builds its session's removal policy and attaches
+# it to the command-trace bridge the shim asks before a destructive exec
+# (`src/session_safety.rs`).
+ah-command-trace-server = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-egress-broker = { workspace = true }
@@ -71,6 +75,9 @@ nucleo-matcher = "0.3"
 once_cell = "1.0"
 ratatui = "0.29"
 ratatui-image = { version = "8", features = ["crossterm"] }
+# The one authority on which tool caches a sandbox grants a session, so the
+# removal policy's writable set cannot drift from the sandbox's own table.
+sandbox-fs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 shell-words = "1.1"

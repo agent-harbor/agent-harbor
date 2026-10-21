@@ -83,7 +83,8 @@ program
     '--auto-answer <set>',
     'Manager consent boundary: comma-separated categories the Manager may answer ' +
       'automatically instead of escalating to a human ' +
-      '(questions,permissions,feedback,product-decisions | all | none). ' +
+      '(questions,permissions,feedback,product-decisions | all | none, plus ' +
+      'safety-prompts, which all does not cover and so must be named). ' +
       'Omitted = legacy permissive behaviour.',
   )
   // Curated-backlog overrides (test harnesses + advanced users)

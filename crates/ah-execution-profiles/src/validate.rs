@@ -274,7 +274,7 @@ pub fn validate_contribution(
                     "auto-answer",
                     DiagnosticCode::InvalidValue,
                     "entries must be auto-answer categories (questions, permissions, feedback, \
-                     product-decisions, all, none)",
+                     product-decisions, safety-prompts, all, none)",
                     vec![origin.clone()],
                 ));
             }
