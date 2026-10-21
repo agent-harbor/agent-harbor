@@ -17,7 +17,7 @@ name: Sync ah-lib to public repo
 
 on:
   push:
-    branches: [dev, live-docs, live-marketing-website]
+    branches: [dev, live-docs]
     paths:
       - 'ah-lib/**'
 
