@@ -43,12 +43,14 @@ pub(crate) const TOOL_OUTPUT_INDEX_BYTES: usize = 4096;
 const TIMESTAMP_POINTERS: &[&str] = &["/timestamp", "/startTime", "/lastUpdated"];
 
 /// Where the formats record the git branch: Claude Code `gitBranch`, Codex
-/// `session_meta.payload.git.branch`.
-const BRANCH_POINTERS: &[&str] = &["/gitBranch", "/payload/git/branch"];
+/// `session_meta.payload.git.branch`, and `git.branch` of the untyped header
+/// line of a pre-0.32 Codex rollout.
+const BRANCH_POINTERS: &[&str] = &["/gitBranch", "/payload/git/branch", "/git/branch"];
 
 /// Where the formats record the repository: Codex
-/// `session_meta.payload.git.repository_url`.
-const REPOSITORY_POINTERS: &[&str] = &["/payload/git/repository_url"];
+/// `session_meta.payload.git.repository_url`, or `git.repository_url` in a
+/// pre-0.32 rollout's header.
+const REPOSITORY_POINTERS: &[&str] = &["/payload/git/repository_url", "/git/repository_url"];
 
 /// Provenance facts gathered from a session's records.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -274,6 +276,24 @@ mod tests {
             Some("2026-10-01T00:00:05+00:00".to_string())
         );
         assert!(provenance.has_branch && provenance.has_repository);
+    }
+
+    /// A pre-0.32 Codex rollout records its git state at the top level of
+    /// its untyped header line (FSA2m class M1).
+    #[test]
+    fn legacy_codex_header_names_branch_and_repository() {
+        let mut provenance = RecordProvenance::default();
+        provenance.observe_record(&json!({
+            "id": "0b0e2f8e-1111-4111-8111-00000000c0de",
+            "timestamp": "2025-07-01T10:00:00.000Z",
+            "git": {"branch": "main", "repository_url": "https://example.invalid/r.git"}
+        }));
+        assert!(provenance.has_branch, "branch from git.branch");
+        assert!(
+            provenance.has_repository,
+            "repository from git.repository_url"
+        );
+        assert!(provenance.first_timestamp.is_some());
     }
 
     #[test]

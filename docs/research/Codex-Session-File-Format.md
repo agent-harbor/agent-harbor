@@ -243,6 +243,90 @@ preview it lists a thread by.
 }
 ```
 
+### Legacy rollouts (before Codex 0.32)
+
+The `RolloutLine` envelope above (`timestamp` + `type` + `payload`) was
+introduced by [openai/codex#3380](https://github.com/openai/codex/pull/3380)
+("Introduce rollout items", 2025-09-09), first released in `rust-v0.32.0`.
+The Rust CLI wrote a different JSONL shape from its first rollout recorder
+([openai/codex#845](https://github.com/openai/codex/pull/845), May 2025) up to
+that change. Such files carry no `cli_version`, so the version they were
+written by is not recorded. Agent Harbor reads them
+(`crates/ah-agents/src/session_watchers/codex.rs`,
+`parse_legacy_untyped_line` and `is_legacy_bare_response_item`).
+
+**Location.** `~/.codex/sessions/rollout-<YYYY-MM-DDThh-mm-ss>-<uuid>.jsonl`
+until [openai/codex#1596](https://github.com/openai/codex/pull/1596)
+(2025-07-17) and `~/.codex/sessions/YYYY/MM/DD/rollout-…-<uuid>.jsonl` after
+it. The file name was the same in both layouts.
+
+**Line 1: the session header** (`SessionMeta`, later `SessionMetaWithGit`
+in `codex-rs/core/src/rollout.rs`). It has no `type` key:
+
+```json
+{
+  "id": "0b0e2f8e-1111-4111-8111-00000000c0de",
+  "timestamp": "2025-07-01T10:00:00.000Z",
+  "instructions": null,
+  "git": {
+    "commit_hash": "…",
+    "branch": "main",
+    "repository_url": "https://…"
+  }
+}
+```
+
+- `id` is the conversation UUID, the same one as at the end of the file name.
+- `instructions` holds the session's instructions as Codex had them configured, or `null`.
+- `git` came in with [openai/codex#1598](https://github.com/openai/codex/pull/1598)
+  (2025-07-24). It is omitted when the cwd is not a repository, and each
+  field inside it is optional.
+- **The header has no working directory.** Builds that inject terminal
+  context record it in the bare user `message` that Codex added at the start
+  of the session (the second or third item): `<environment_context>` with
+  `<cwd>`, `<approval_policy>`, `<sandbox_mode>`, `<network_access>` and
+  `<shell>`. Agent Harbor drops that message, as it does in current rollouts
+  (it is terminal metadata, not user input), and does not yet take the cwd
+  from it. So a converted legacy session records no cwd, and the operator
+  supplies one (R4: `--cwd`).
+- `timestamp` is formatted with a literal `Z`. Since
+  [openai/codex#922](https://github.com/openai/codex/pull/922) (2025-05-13),
+  though, the value has been taken from the **local** clock
+  (`OffsetDateTime::now_local`). It can be off by the host's UTC offset, and
+  the file does not record that offset. Agent Harbor uses it as written, as
+  the `SessionHeader` event's time.
+
+**State snapshots.** The recorder appended
+`{"record_type": "state", ...SessionStateSnapshot}` after each turn. In May
+to July 2025 builds the snapshot was `previous_response_id`; after that it
+was an empty struct, so the line is just `{"record_type":"state"}`. These
+lines are Responses-API resume bookkeeping and hold no conversation. Codex's
+own resume skipped them, and Agent Harbor projects them to no event: the
+audit counts them as `no-event`, signature `record_type=state`.
+
+**Every other line is a bare `ResponseItem`**
+(`codex-rs/protocol/src/models.rs`, before 2025-08-22 in
+`codex-rs/core/src/models.rs`). It is tagged by its own `type`, with no
+envelope and no per-line timestamp. Only the items that
+`is_persisted_response_item` accepted were written:
+
+| `type`                                         | fields                                                                                                                                            | converted to                                                                                                                                                                                                                                                           |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `message`                                      | `role` (`user`/`assistant`), `content[]` of `input_text`/`output_text`/`input_image` (`text`, `image_url`), `id` (older builds only)              | `UserMessage` / `AgentMessage`, as for `response_item/message`                                                                                                                                                                                                         |
+| `reasoning`                                    | `id`, `summary[]` of `summary_text`, `content` (`null`, or `reasoning_text`/`text`), `encrypted_content`                                          | thinking `AgentMessage` from `content` or `summary`. An item with only `encrypted_content` (opaque, server-encrypted) has no text and produces no event. Reasoning was persisted only from [openai/codex#1641](https://github.com/openai/codex/pull/1641) (2025-07-23) |
+| `function_call`                                | `name`, `arguments` (a JSON string), `call_id`, `id`                                                                                              | `ToolUse`                                                                                                                                                                                                                                                              |
+| `function_call_output`                         | `call_id`, `output`: always a **plain string**, because `FunctionCallOutputPayload` serialized only its `content`                                 | `ToolResult`, paired by `call_id`                                                                                                                                                                                                                                      |
+| `local_shell_call`                             | `call_id`, `status` (`completed`/`in_progress`/`incomplete`), `action: {type: "exec", command: [argv], timeout_ms, working_directory, env, user}` | `Bash` `ToolUse`. The argv is shell-quoted into `command` and `working_directory` becomes `cwd`. Its result arrives as a `function_call_output`                                                                                                                        |
+| `custom_tool_call` / `custom_tool_call_output` | `call_id`, `name`, `input`, `status` / `call_id`, `output` (string)                                                                               | freeform tools such as `apply_patch` ([openai/codex#2576](https://github.com/openai/codex/pull/2576), 2025-08-22). Projected like their `response_item` forms                                                                                                          |
+
+`web_search_call` and `other` were not persisted. Agent Harbor still accepts a
+bare `web_search_call`, so that such a file is not refused.
+
+Before the Rust CLI, the TypeScript `codex-cli` (April–May 2025) saved
+sessions as one JSON document, `rollout-<date>-<id>.json`, of the form
+`{"session": {"id", "timestamp", "instructions"}, "items": [...]}`. Agent
+Harbor does not read that format, and no audited host has such a file.
+
 ## 2. Session Log Files (UI Interaction Logs)
 
 ### Session Log File Location and Naming

@@ -1,0 +1,14 @@
+{"id":"0b0e2f8e-1111-4111-8111-00000000c0de","timestamp":"2025-07-01T10:00:00.000Z","instructions":null,"git":{"commit_hash":"0000000000000000000000000000000000000000","branch":"main","repository_url":"https://example.invalid/repo.git"}}
+{"record_type":"state"}
+{"type":"message","id":null,"role":"user","content":[{"type":"input_text","text":"List the files."}]}
+{"record_type":"state","previous_response_id":"resp_0001"}
+{"type":"reasoning","id":"rs_0001","summary":[{"type":"summary_text","text":"Listing the directory."}],"content":null,"encrypted_content":"ZW5jcnlwdGVk"}
+{"type":"function_call","id":"fc_0001","name":"shell","arguments":"{\"command\":[\"ls\"]}","call_id":"call_0001"}
+{"type":"function_call_output","call_id":"call_0001","output":"{\"output\":\"a.txt\\n\",\"metadata\":{\"exit_code\":0}}"}
+{"type":"reasoning","id":"rs_0002","summary":[],"content":null,"encrypted_content":"ZW5jcnlwdGVk"}
+{"type":"local_shell_call","id":"lsh_0001","call_id":"call_0002","status":"completed","action":{"type":"exec","command":["cat","a b.txt"],"timeout_ms":null,"working_directory":"/workspace","env":null,"user":null}}
+{"type":"function_call_output","call_id":"call_0002","output":"hello"}
+{"type":"custom_tool_call","id":"ctc_0001","status":"completed","call_id":"call_0003","name":"apply_patch","input":"*** Begin Patch\n*** End Patch\n"}
+{"type":"custom_tool_call_output","call_id":"call_0003","output":"Done"}
+{"type":"message","id":"msg_0001","role":"assistant","content":[{"type":"output_text","text":"The directory holds a.txt."}]}
+{"record_type":"state"}
