@@ -804,7 +804,7 @@ by the remote reruns at the end of FSA2.
 
 ** FSA2w: Converter fixes from the Windows stores
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA1
 :complexity: medium
 :requires: os.windows
