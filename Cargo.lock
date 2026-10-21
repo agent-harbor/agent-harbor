@@ -1231,6 +1231,7 @@ dependencies = [
  "ah-cred-test-server",
  "ah-credentials",
  "ah-credentials-tests",
+ "ah-desktop-guiassert",
  "ah-devcontainer",
  "ah-device-id",
  "ah-domain-types",
@@ -1923,6 +1924,19 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "ah-desktop-guiassert"
+version = "0.6.15"
+dependencies = [
+ "ah-domain-types",
+ "ci-skip-tracker",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "which 7.0.3",
 ]
 
 [[package]]
