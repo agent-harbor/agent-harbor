@@ -12,8 +12,11 @@
 //! Every in-window OpenCode release (1.14.x .. 1.17.x) persists sessions into a
 //! single SQLite database at:
 //! ```text
-//! ~/.local/share/opencode/opencode.db
+//! $XDG_DATA_HOME/opencode/opencode.db   (default, every platform: ~/.local/share/opencode/opencode.db)
 //! ```
+//!
+//! `ah_core::agent_paths` resolves the directory; on Windows a store may also
+//! sit at `%LOCALAPPDATA%\opencode`, where `XDG_DATA_HOME=%LOCALAPPDATA%` puts it.
 //!
 //! Sessions live across three tables — `session`, `message`, and `part` — where
 //! each `message`/`part` row keeps its identifiers in columns and its payload in

@@ -12550,19 +12550,25 @@ impl AgentStartArgs {
                 ah_core::agent_paths::goose_sessions_dir_relative(),
                 ah_core::agent_paths::goose_logs_dir_relative(),
             ],
-            AgentSoftware::Opencode => vec![
+            AgentSoftware::Opencode => {
                 // Current opencode (1.2+) stores the whole session in a single
                 // SQLite db at .local/share/opencode/opencode.db — a SIBLING of
                 // the legacy sessions/ and storage/ dirs below, so it must be
                 // listed explicitly or the SQLite session leaks across
                 // supervised runs. See crates/ah-agents/src/opencode_session/
-                // session_writer.rs (file_extension "db", opencode.db).
-                PathBuf::from(".local/share/opencode/opencode.db"),
-                PathBuf::from(".local/share/opencode/sessions"),
-                PathBuf::from(".local/share/opencode/storage/session"),
-                PathBuf::from(".local/share/opencode/storage/message"),
-                PathBuf::from(".local/share/opencode/storage/part"),
-            ],
+                // session_writer.rs (file_extension "db", opencode.db). The
+                // agent home's launch pins `XDG_DATA_HOME` below it, so the
+                // home-relative default data dir is the one in use on every
+                // platform (`ah_core::agent_paths`).
+                let data = ah_core::agent_paths::opencode_data_dir_relative();
+                vec![
+                    data.join("opencode.db"),
+                    data.join("sessions"),
+                    data.join("storage").join("session"),
+                    data.join("storage").join("message"),
+                    data.join("storage").join("part"),
+                ]
+            }
             AgentSoftware::Grok => vec![PathBuf::from(".grok/sessions")],
             AgentSoftware::Gemini => vec![
                 // Gemini CLI persists per-project auto-sessions (and named

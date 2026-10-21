@@ -17,9 +17,14 @@
 //!
 //! ## Configuration
 //!
-//! OpenCode follows XDG Base Directory Specification:
+//! OpenCode follows the XDG Base Directory Specification on every platform,
+//! Windows and macOS included (`ah_core::agent_paths` has the source):
 //! - Data: `$XDG_DATA_HOME/opencode/` (defaults to `~/.local/share/opencode/`)
 //! - Config: `$XDG_CONFIG_HOME/opencode/` (defaults to `~/.config/opencode/`)
+//!
+//! Launches into an isolated home set `XDG_DATA_HOME` to `<home>/.local/share`
+//! explicitly, so the home-relative paths below are the ones that OpenCode
+//! uses there whatever the developer's own `XDG_DATA_HOME` is.
 //!
 //! Configuration precedence (later overrides earlier):
 //! 1. Remote well-known configs (lowest priority)
@@ -54,7 +59,7 @@ use tracing::{debug, info};
 pub fn credential_paths() -> Vec<PathBuf> {
     vec![
         // Authentication file containing API keys and OAuth tokens
-        PathBuf::from(".local/share/opencode/auth.json"),
+        ah_core::agent_paths::opencode_data_dir_relative().join("auth.json"),
     ]
 }
 
@@ -136,7 +141,7 @@ pub async fn prepare_session_opencode_home(
     session_home: &Path,
     copy_credentials: bool,
 ) -> AgentResult<()> {
-    let opencode_data_dir = session_home.join(".local/share/opencode");
+    let opencode_data_dir = session_home.join(ah_core::agent_paths::opencode_data_dir_relative());
 
     // Create the data directory if it doesn't exist
     if !opencode_data_dir.exists() {
@@ -413,7 +418,9 @@ export default plugin
     ///
     /// OpenCode stores credentials at `~/.local/share/opencode/auth.json`.
     async fn read_auth_from_home(home_dir: &Path) -> AgentResult<String> {
-        let auth_path = home_dir.join(".local/share/opencode/auth.json");
+        let auth_path = home_dir
+            .join(ah_core::agent_paths::opencode_data_dir_relative())
+            .join("auth.json");
         tokio::fs::read_to_string(&auth_path).await.map_err(|e| {
             AgentError::CredentialCopyFailed(format!(
                 "Failed to read OpenCode auth file {}: {}",
@@ -851,9 +858,10 @@ impl AgentExecutor for OpenCode {
     }
 
     fn state_dir(&self, home: &Path) -> PathBuf {
-        // OpenCode data/state directory follows XDG specification
-        // This is where sessions and auth are stored
-        home.join(".local/share/opencode")
+        // OpenCode's data directory, where sessions and auth are stored. A
+        // launch into `home` pins `XDG_DATA_HOME` to `<home>/.local/share`, so
+        // this is the default, home-relative one (`ah_core::agent_paths`).
+        home.join(ah_core::agent_paths::opencode_data_dir_relative())
     }
 }
 

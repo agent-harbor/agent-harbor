@@ -172,21 +172,28 @@ impl Fixture {
     }
 
     fn audit_json(&self, log: &mut FailureLog, fault: Option<&str>) -> (Output, Value) {
+        self.audit_json_with(log, &[], fault)
+    }
+
+    /// `audit --json` with `extra` arguments.
+    fn audit_json_with(
+        &self,
+        log: &mut FailureLog,
+        extra: &[&str],
+        fault: Option<&str>,
+    ) -> (Output, Value) {
         let root = self.root.to_string_lossy().into_owned();
-        let output = self.ah(
-            log,
-            "audit --json",
-            &[
-                "session-file",
-                "audit",
-                "--root",
-                &root,
-                "--jobs",
-                "2",
-                "--json",
-            ],
-            fault,
-        );
+        let mut args = vec![
+            "session-file",
+            "audit",
+            "--root",
+            &root,
+            "--jobs",
+            "2",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let output = self.ah(log, "audit --json", &args, fault);
         assert!(
             output.status.success(),
             "audit --json failed; see the test log"
@@ -689,6 +696,112 @@ fn clean_store_reports_every_format_and_no_failures() {
         text.contains("Failures: 0 "),
         "text report states zero failures"
     );
+}
+
+/// The XDG-default OpenCode store, relative to a home.
+const OPENCODE_XDG_STORE: &str = ".local/share/opencode/opencode.db";
+
+/// The OpenCode store of a Windows host whose `XDG_DATA_HOME` is
+/// `%LOCALAPPDATA%`, relative to a home (`--root` maps `%LOCALAPPDATA%` to
+/// `<root>\AppData\Local`).
+const OPENCODE_LOCAL_APP_DATA_STORE: &str = "AppData/Local/opencode/opencode.db";
+
+/// What one `audit --agents opencode` saw: sessions, `.db` files counted in
+/// the store census, store directories found.
+fn opencode_census(report: &Value) -> (u64, u64, u64) {
+    (
+        agent_counts(report, "opencode")["sessions"].as_u64().unwrap_or(0),
+        report["store_files"]["opencode"]["db"].as_u64().unwrap_or(0),
+        report["store_dirs_present"]["opencode"].as_u64().unwrap_or(0),
+    )
+}
+
+/// FSA2w W1: OpenCode's Windows store was never discovered. OpenCode keeps
+/// its data in `$XDG_DATA_HOME/opencode` on every platform (default
+/// `~/.local/share/opencode`); a Windows host that sets `XDG_DATA_HOME` to
+/// `%LOCALAPPDATA%` (eli-pc: 1,129 sessions) keeps `opencode.db` in
+/// `%LOCALAPPDATA%\opencode`, and may still hold an older store in the XDG
+/// default. The audit read only the XDG default.
+///
+/// A `--root` home holding both stores, each with its own session: on
+/// Windows both are audited (two sessions, two store directories, two
+/// `.db` files), with no failure. Elsewhere `AppData/Local` means nothing
+/// and only the XDG store is read, which keeps the mapping platform-correct.
+/// Then, on Windows, the `%LOCALAPPDATA%` directory is made a junction to
+/// the XDG one: one store reached twice is audited once.
+#[test]
+fn opencode_stores_are_read_where_opencode_keeps_them() {
+    let mut log = FailureLog::new("session_file_audit", "opencode_store_locations");
+    let mut fixture = Fixture::new();
+    let xdg_source = fixture.write_source_session(SOURCE_SESSION);
+    fixture.convert_into(&mut log, &xdg_source, "opencode", OPENCODE_XDG_STORE);
+    let windows_source = fixture.write_source_session("0b0e2f8e-aaaa-4aaa-8aaa-00000000000a");
+    let windows_store = fixture.root.join(OPENCODE_LOCAL_APP_DATA_STORE);
+    std::fs::create_dir_all(windows_store.parent().expect("store dir")).expect("create store dir");
+    // Not through `convert_into`, which would count it as expected on every
+    // platform.
+    let converted = fixture.ah(
+        &mut log,
+        "convert to the Windows-layout opencode store",
+        &[
+            "session-file",
+            "convert",
+            &windows_source.to_string_lossy(),
+            "--from",
+            "claude-code",
+            "--to",
+            "opencode",
+            "--allow-missing-cwd",
+            "--output",
+            &windows_store.to_string_lossy(),
+        ],
+        None,
+    );
+    assert!(
+        converted.status.success(),
+        "convert into the Windows-layout store failed; see the test log"
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json_with(&mut log, &["--agents", "opencode"], None);
+    assert_no_content(&output, "audit --agents opencode --json", &fixture.root);
+    assert_eq!(report["failures"], 0, "both stores audit without failures");
+    let expected = if cfg!(windows) { (2, 2, 2) } else { (1, 1, 1) };
+    assert_eq!(
+        opencode_census(&report),
+        expected,
+        "(sessions, store .db files, store directories) of the two OpenCode layouts; \
+         see the test log"
+    );
+
+    #[cfg(windows)]
+    {
+        // One store, reached through both candidate directories.
+        let local_app_data_dir = windows_store.parent().expect("store dir").to_path_buf();
+        std::fs::remove_dir_all(&local_app_data_dir).expect("remove the Windows-layout store");
+        let xdg_dir = fixture.root.join(OPENCODE_XDG_STORE);
+        let xdg_dir = xdg_dir.parent().expect("store dir");
+        // `cmd` reads a `/` as the start of a switch.
+        let backslashed = |path: &Path| path.to_string_lossy().replace('/', "\\");
+        let junction = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(backslashed(&local_app_data_dir))
+            .arg(backslashed(xdg_dir))
+            .output()
+            .expect("run mklink /J");
+        log.output("mklink /J", &junction);
+        assert!(
+            junction.status.success(),
+            "mklink /J failed; see the test log"
+        );
+        let (output, report) = fixture.audit_json_with(&mut log, &["--agents", "opencode"], None);
+        assert_no_content(&output, "audit through a junction", &fixture.root);
+        assert_eq!(
+            opencode_census(&report),
+            (1, 1, 1),
+            "one store reached through two directories is audited once; see the test log"
+        );
+    }
 }
 
 #[test]

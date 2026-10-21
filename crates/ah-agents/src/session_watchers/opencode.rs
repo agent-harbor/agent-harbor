@@ -608,21 +608,18 @@ impl OpenCodeSessionWatcher {
         // Derive the storage base from the session path. OpenCode 1.1.x uses
         // .../storage/session/{projectID}/ses_*.json, while 1.2.x stores events
         // in .../opencode/*.db. SQLite paths do not use `storage_base`.
+        let default_data_dir =
+            || ah_core::agent_paths::opencode_data_dir_for_current_env(&dirs_home());
         let storage_base = if session_path.extension().is_some_and(|ext| ext == "db") {
-            session_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| dirs_home().join(".local").join("share").join("opencode"))
+            session_path.parent().map(Path::to_path_buf).unwrap_or_else(default_data_dir)
         } else {
             session_path
                 .parent() // {projectID}
                 .and_then(|p| p.parent()) // session
                 .and_then(|p| p.parent()) // storage
                 .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| {
-                    // Fallback to default storage location
-                    dirs_home().join(".local").join("share").join("opencode").join("storage")
-                })
+                // Fallback to the default storage location.
+                .unwrap_or_else(|| default_data_dir().join("storage"))
         };
 
         Self {

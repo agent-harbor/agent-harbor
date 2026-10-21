@@ -8,13 +8,41 @@ OpenCode stores session data for conversation resumption. The format is less doc
 
 ## Session Storage Location
 
-OpenCode uses platform-specific configuration directories:
+OpenCode keeps its sessions in its data directory, which follows the XDG base
+directories on **every** platform, Windows and macOS included (verified in the
+embedded bundles of the released binaries 1.14.51 to 1.18.31, and in the
+current source,
+[`packages/util/src/global-roots.ts`](https://github.com/anomalyco/opencode/blob/dev/packages/util/src/global-roots.ts),
+formerly `packages/opencode/src/global/index.ts` with the
+[`xdg-basedir`](https://github.com/sindresorhus/xdg-basedir/blob/main/index.js)
+package):
 
-| Platform | Location                                            |
-| -------- | --------------------------------------------------- |
-| Linux    | `~/.config/opencode/` or `~/.local/share/opencode/` |
-| macOS    | `~/Library/Application Support/opencode/`           |
-| Windows  | `%APPDATA%\opencode\` or `%LOCALAPPDATA%\opencode\` |
+```ts
+const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+// data dir: path.join(data, "opencode"); config: $XDG_CONFIG_HOME/opencode, …
+```
+
+| Directory | Location (all platforms)                                                       |
+| --------- | ------------------------------------------------------------------------------ |
+| Data      | `$XDG_DATA_HOME/opencode/` (default `~/.local/share/opencode/`)                |
+| Config    | `$XDG_CONFIG_HOME/opencode/` (default `~/.config/opencode/`)                   |
+| State     | `$XDG_STATE_HOME/opencode/` (default `~/.local/state/opencode/`)               |
+| Cache     | `$XDG_CACHE_HOME/opencode/` (default `~/.cache/opencode/`; `bin/` lives there) |
+
+An empty `XDG_DATA_HOME` counts as unset; a relative one is joined to
+OpenCode's working directory. There is no `~/Library/Application Support` or
+`%APPDATA%` default. On Windows `XDG_DATA_HOME` is commonly set to
+`%LOCALAPPDATA%` (eli-pc sets `XDG_DATA_HOME` and `XDG_CACHE_HOME` to
+`%LOCALAPPDATA%` and `XDG_CONFIG_HOME` to `%APPDATA%`), which puts the store at
+`%LOCALAPPDATA%\opencode\`; Agent Harbor's readers therefore read that
+directory on Windows as well as `$XDG_DATA_HOME/opencode` and
+`~/.local/share/opencode` (`opencode_data_dir_candidates` in
+`crates/ah-core/src/agent_paths.rs`).
+
+The data directory holds `opencode.db` (or `opencode-<channel>.db` for builds
+of a channel other than `latest`/`beta`/`prod`, unless
+`OPENCODE_DISABLE_CHANNEL_DB` is set; `OPENCODE_DB` names the file outright),
+the pre-SQLite `storage/` tree, `snapshot/`, `repos/`, `log/` and `auth.json`.
 
 ## Log Files
 

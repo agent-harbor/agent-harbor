@@ -1768,10 +1768,16 @@ impl SessionForker {
                 // first launch). The filename MUST be exactly `opencode.db`.
                 //
                 // Keep in sync with `ah_agents::opencode_session::OpenCodeSessionWriter`:
-                // `file_extension()` == "db" and `storage_pattern()` ==
-                // `~/.local/share/opencode`. See the Goose note above for why these
-                // are mirrored rather than derived from the writer trait.
-                base.join(".local").join("share").join("opencode").join("opencode.db")
+                // `file_extension()` == "db" and `storage_pattern()` == OpenCode's
+                // data dir. The fork is written in the workspace's spelling of a
+                // home, at the home-relative default of `crate::agent_paths`
+                // (OpenCode's data dir when `XDG_DATA_HOME` is unset, on every
+                // platform); the launcher then hands it to `opencode import`
+                // (`ah_agents::resumed_session`), which takes it into the store
+                // of the home the agent runs with. See the Goose note above for
+                // why the stem is mirrored rather than derived from the writer
+                // trait.
+                base.join(crate::agent_paths::opencode_data_dir_relative()).join("opencode.db")
             }
             AgentType::Grok => {
                 let session_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());

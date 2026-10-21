@@ -209,7 +209,7 @@ Every node in Agent Harbor—whether the local developer workstation running the
 | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
 | **Claude Code**        | `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl` (sub-agents)<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/workflows/<workflow>/agent-<id>.jsonl` (a workflow's sub-agents) | JSONL events   |
 | **OpenAI Codex CLI**   | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl` (archived threads)                                                                                                                                                         | JSONL records  |
-| **OpenCode**           | `~/.local/share/opencode/opencode{,-<channel>}.db`<br>`~/.local/share/opencode/storage/session/**/*.json`                                                                                                                                                            | SQLite / JSON  |
+| **OpenCode**           | `~/.local/share/opencode/opencode{,-<channel>}.db`<br>`~/.local/share/opencode/storage/session/**/*.json`<br>`%LOCALAPPDATA%\opencode\` (Windows)                                                                                                                    | SQLite / JSON  |
 | **Google Gemini CLI**  | `~/.gemini/tmp/<project-id>/chats/session-*.jsonl`                                                                                                                                                                                                                   | JSONL          |
 | **Goose**              | `~/.local/share/goose/sessions/sessions.db`<br>`~/.local/share/goose/sessions/*.jsonl` (legacy)                                                                                                                                                                      | SQLite / JSONL |
 | **Grok (xAI)**         | `~/.grok/sessions/<url-encoded-cwd>/<session-id>/chat_history.jsonl`                                                                                                                                                                                                 | JSONL          |
@@ -220,7 +220,13 @@ Every node in Agent Harbor—whether the local developer workstation running the
 
 These are the default paths. The parsers honour each agent's own overrides:
 `CLAUDE_CONFIG_DIR` replaces `~/.claude`, `CODEX_HOME` replaces `~/.codex`,
-`XDG_DATA_HOME` moves OpenCode, `GOOSE_PATH_ROOT` and the platform data
+`XDG_DATA_HOME` moves OpenCode (on every platform: OpenCode has no Windows or
+macOS data directory of its own, and on Windows `%LOCALAPPDATA%\opencode`, where
+the conventional `XDG_DATA_HOME=%LOCALAPPDATA%` puts it, is read as well, so
+that a reader running without the environment OpenCode ran with, such as a
+service or a daemon, still finds that store;
+`opencode_data_dir_candidates` in `crates/ah-core/src/agent_paths.rs`),
+`GOOSE_PATH_ROOT` and the platform data
 directory move Goose (`%APPDATA%/Block/goose/data` on Windows), and
 `GROK_HOME`, `GEMINI_CLI_HOME`, `QWEN_RUNTIME_DIR` / `QWEN_HOME`,
 `COPILOT_HOME` and `GEMINI_DIR` (AntiGravity) do the same for theirs. The
@@ -245,8 +251,13 @@ reads one copy (`OpenCodeSessionIndex` in
 `docs/research/OpenCode-Session-File-Format.md` § "Storage Migration"), and
 `ah session-file list` leaves out a JSON session file whose session it lists
 as a store. A JSON session without messages is empty too. Of the overrides above, the audit honours
-`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` and `GEMINI_DIR`; it reads
-the other agents' default paths.
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_DIR` and, for
+OpenCode, `XDG_DATA_HOME` (and `LOCALAPPDATA` on Windows), reading OpenCode's
+default directory as well, since a store written before the variable changed
+stays where it was; it reads the other agents' default paths. A store that
+OpenCode wrote under some other `XDG_DATA_HOME` (a per-project value set by
+direnv, say) is read by running the audit, or the import, with
+`XDG_DATA_HOME` set to that value.
 
 Some store files are no sessions, although they sit among the session files
 or share their extension. Discovery recognizes them by name and place
