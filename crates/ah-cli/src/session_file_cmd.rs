@@ -40,9 +40,10 @@ use ah_agents::session_live_state;
 use ah_agents::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
-    OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType, SessionFileEvent,
-    SessionFileWatcher, create_watcher_for_path, holds_recognized_records,
-    infer_agent_type_from_path, read_complete_session_file,
+    OpenCodeSessionIndex, OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType,
+    SessionFileEvent, SessionFileWatcher, create_watcher_for_path, holds_recognized_records,
+    infer_agent_type_from_path, opencode_index::json_session_storage_dir,
+    read_complete_session_file,
 };
 use ah_agents::{
     AntiGravitySessionWriter, ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter,
@@ -2108,16 +2109,48 @@ pub fn resolve_session_inputs(
             input.display()
         );
     }
-    Ok(discover_session_files_with(
+    let discovered = discover_session_files_with(
         input,
         agent,
         &roots,
         source.agy_options(),
         Some(MAX_DISCOVERY_FILES),
-    )?
-    .into_iter()
-    .map(ResolvedSessionInput::from)
-    .collect())
+    )?;
+    Ok(drop_shadowed_opencode_json_sessions(discovered)
+        .into_iter()
+        .map(ResolvedSessionInput::from)
+        .collect())
+}
+
+/// `discovered` without the OpenCode JSON session files whose session is
+/// read from another file found with them: usually the store row that
+/// OpenCode's JSON-to-SQLite migration copied it into, or whichever copy
+/// [`OpenCodeSessionIndex`] chooses (the same choice the audit and the
+/// import make). Store files are kept: a store holds other sessions
+/// too. Discovery that finds no legacy JSON session file returns
+/// `discovered` without reading any store.
+pub(crate) fn drop_shadowed_opencode_json_sessions(
+    discovered: Vec<DiscoveredSessionFile>,
+) -> Vec<DiscoveredSessionFile> {
+    let opencode = |file: &&DiscoveredSessionFile| file.agent == SessionFileAgent::Opencode;
+    if !discovered
+        .iter()
+        .filter(opencode)
+        .any(|file| json_session_storage_dir(&file.path).is_some())
+    {
+        return discovered;
+    }
+    let index = OpenCodeSessionIndex::build(
+        discovered.iter().filter(opencode).map(|file| file.path.clone()),
+    );
+    let shadowed = index.shadowed_json_files();
+    discovered
+        .iter()
+        .filter(|file| {
+            !(file.agent == SessionFileAgent::Opencode && shadowed.contains(file.path.as_path()))
+        })
+        .cloned()
+        .collect()
 }
 
 /// The error for a directory that holds no file the agent's discovery
@@ -2309,8 +2342,14 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
             file_name.ends_with(".rollout.jsonl")
                 || (file_name.starts_with("rollout-") && extension == "jsonl")
         }
+        // Any store, and a JSON session file, but not the message, part,
+        // project, … files of OpenCode's legacy JSON storage, which are no
+        // sessions of their own.
         SessionFileAgent::Opencode => {
-            file_name == "opencode-stable.db" || extension == "json" || extension == "db"
+            extension == "db"
+                || (extension == "json"
+                    && (json_session_storage_dir(path).is_some()
+                        || !is_inside_opencode_json_storage(path)))
         }
         SessionFileAgent::Grok => file_name == "chat_history.jsonl",
         SessionFileAgent::Gemini => file_name.starts_with("session-") && extension == "jsonl",
@@ -2320,6 +2359,16 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
         SessionFileAgent::Copilot => file_name == "events.jsonl",
         SessionFileAgent::AntiGravity => agy_source::is_transcript_file_name(file_name),
     }
+}
+
+/// Whether `path` is a file of OpenCode's legacy JSON storage
+/// (`storage/<kind>/<file>.json` or `storage/<kind>/<id>/<file>.json`,
+/// `kind` being `message`, `part`, `project`, `session_diff`, `todo`, …).
+fn is_inside_opencode_json_storage(path: &Path) -> bool {
+    path.ancestors()
+        .skip(2)
+        .take(2)
+        .any(|ancestor| ancestor.file_name().is_some_and(|name| name == "storage"))
 }
 
 /// The writer for `agent`, stamping `target_version` where the format
@@ -3523,6 +3572,73 @@ mod tests {
                 "{agent:?}"
             );
         }
+    }
+
+    /// FSA2m class M2: `ah session-file list` over an OpenCode data
+    /// directory lists a session OpenCode's JSON-to-SQLite migration left in
+    /// both places once, as the store that holds it, and keeps the JSON
+    /// session no store holds. With `--agent opencode` it also leaves out the
+    /// message and part files of the JSON storage, which are no sessions.
+    #[test]
+    fn opencode_listing_shows_each_session_once() -> Result<()> {
+        let log = SessionFileTestLog::new("opencode-listing-dedup")?;
+        let temp = TempDir::new()?;
+        let data = temp.path().join(".local/share/opencode");
+        let storage = data.join("storage");
+        let write = |path: PathBuf, content: String| -> Result<PathBuf> {
+            std::fs::create_dir_all(path.parent().context("parent")?)?;
+            std::fs::write(&path, content)?;
+            Ok(path)
+        };
+        for id in ["ses_A", "ses_J"] {
+            write(
+                storage.join("session/prj_1").join(format!("{id}.json")),
+                serde_json::json!({"id": id, "version": "1.1.23", "projectID": "prj_1",
+                    "directory": "/work/synthetic", "time": {"created": 1, "updated": 2}})
+                .to_string(),
+            )?;
+            write(
+                storage.join("message").join(id).join("msg_1.json"),
+                "{}".into(),
+            )?;
+            write(storage.join("part/msg_1/prt_1.json"), "{}".into())?;
+        }
+        let store = data.join("opencode-stable.db");
+        let conn = rusqlite::Connection::open(&store)?;
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, \
+             time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, \
+             data TEXT NOT NULL, time_created INTEGER NOT NULL);
+             INSERT INTO session VALUES ('ses_A', '/work/synthetic', 1, 2);
+             INSERT INTO message VALUES ('msg_1', 'ses_A', '{}', 1);",
+        )?;
+        drop(conn);
+
+        for agent in [None, Some(SessionFileAgent::Opencode)] {
+            let inputs = resolve_session_inputs(
+                &data,
+                agent,
+                &SessionSourceArgs::default(),
+                InputScope::DiscoverDirectories,
+            )?;
+            let mut listed: Vec<_> = inputs
+                .iter()
+                .map(|input| input.path.strip_prefix(&data).unwrap_or(&input.path).to_path_buf())
+                .collect();
+            listed.sort();
+            log.append(format!("agent={agent:?} listed={listed:#?}"))?;
+            assert_eq!(
+                listed,
+                vec![
+                    PathBuf::from("opencode-stable.db"),
+                    PathBuf::from("storage/session/prj_1/ses_J.json"),
+                ],
+                "agent={agent:?}; {}",
+                log.hint()
+            );
+        }
+        Ok(())
     }
 
     /// R1: a logs directory with both transcripts is one conversation, listed

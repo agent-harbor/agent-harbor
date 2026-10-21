@@ -70,6 +70,11 @@ pub(crate) struct AuditJob {
     /// pollution filter even when the read fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) store_cwd: Option<String>,
+    /// The OpenCode version a SQLite store's session row records (its
+    /// `version` column), for the per-version census; a JSON session file
+    /// carries its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) store_version: Option<String>,
     /// How long reading and converting may take.
     pub(crate) timeout_secs: u64,
 }
@@ -228,6 +233,7 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
         if let Some(cwd) = &job.store_cwd {
             scanned.pollution.add_cwd(Path::new(cwd));
         }
+        scanned.version = job.store_version.as_deref().and_then(structure::version);
         return Ok(scanned);
     }
     let file = std::fs::File::open(&job.path).map_err(|error| io_class(&error))?;

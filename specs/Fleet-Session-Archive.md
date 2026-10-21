@@ -615,6 +615,9 @@ names what does not exist yet and the milestone that builds it.
   `server.py` (`mock-api-server`). Machine-wide discovery is
   `crates/ah-cli/src/session_file_audit/discovery.rs` (FSA1), over
   `discover_session_files_with` and the SQLite stores' `list_sqlite_sessions`;
+  OpenCode's stores and JSON storage go through `OpenCodeSessionIndex`
+  (`crates/ah-agents/src/session_watchers/opencode_index.rs`, FSA2m), which
+  keeps one copy of each session; the import (FSA3) reads OpenCode through it;
   the pollution filter is `crates/ah-agents/src/session_pollution.rs` (FSA1).
   _Not there:_ `[import]` configuration and the
   `recorded-native-sessions.jsonl` ledger, written by the recorder
