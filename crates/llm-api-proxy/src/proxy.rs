@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use crate::account_limits::AccountLimitRecorder;
 use crate::rate_limit_wait::{
     RateLimitWaitPolicy, RateLimitWaitSettings, SessionAccountBinding, SessionAccountLedger,
     unix_now_ms,
@@ -74,6 +75,32 @@ fn capture_response_headers(
         }
     }
     out
+}
+
+/// The shape of the credential a provider presents, which, with the agent,
+/// decides the limit provider of the account it serves
+/// (`ah_account_limits::limit_provider_for`; Account Limits Dashboard AL2).
+/// A browser-backend provider presents no credential to an API, so it has
+/// none.
+fn provider_credential_shape(
+    provider: &ProviderInfo,
+) -> Option<ah_account_limits::CredentialShape> {
+    use ah_account_limits::{CredentialAuth, CredentialFamily};
+    let family = if provider.name.eq_ignore_ascii_case("openrouter") {
+        CredentialFamily::OpenRouter
+    } else {
+        match provider.api_format {
+            ApiFormat::Anthropic => CredentialFamily::Anthropic,
+            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => CredentialFamily::OpenAi,
+        }
+    };
+    let auth = match provider.auth_mode {
+        AuthMode::ApiKey => CredentialAuth::ApiKey,
+        AuthMode::OAuthSubscription => CredentialAuth::OAuthSubscription,
+        AuthMode::BearerToken => CredentialAuth::BearerToken,
+        AuthMode::BrowserBackend => return None,
+    };
+    Some(ah_account_limits::CredentialShape { family, auth })
 }
 
 /// Parse `Retry-After` from a response header map. Honors the integer-seconds
@@ -1572,6 +1599,24 @@ impl SessionManager {
         Some(config.active_account_label(provider_name))
     }
 
+    /// The account whose credential the session's next request to
+    /// `provider_name` carries (`ProviderCredentialState::active_account_name`
+    /// after a switch, else the session's bound primary account), or `None`
+    /// when the launcher named no account. Unlike
+    /// [`Self::active_account_label`] it never answers the `"primary"`
+    /// placeholder, so a limit observation is never attributed to an account
+    /// nobody named (Account Limits Dashboard AL2).
+    pub async fn serving_account(&self, api_key: &str, provider_name: &str) -> Option<String> {
+        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
+        let config_cache = self.config_cache.read().await;
+        let (config, _) = config_cache.get(&config_hash)?;
+        config
+            .credential_state
+            .get(provider_name)
+            .and_then(|state| state.active_account_name.clone())
+            .or_else(|| config.primary_account_name(provider_name))
+    }
+
     /// The cached rate-limit telemetry of `account_name`, read through the
     /// provider's dynamic source (`None` without one).
     async fn cached_rate_limits(
@@ -2079,6 +2124,11 @@ pub struct LlmApiProxy {
     /// Like the monitor bootstraps it belongs to one session, not to the
     /// routing configuration identical sessions may share.
     session_ledgers: Arc<RwLock<HashMap<String, Arc<SessionAccountLedger>>>>,
+    /// Account Limits Dashboard AL2: each prepared session's passive recorder of
+    /// provider limit headers, keyed by the session's API key. Present only when
+    /// the session binding names the daemon database, this device and the agent
+    /// ([`AccountLimitRecorder::for_session`]).
+    limit_recorders: Arc<RwLock<HashMap<String, Arc<AccountLimitRecorder>>>>,
     /// Agent Notification Channel M5: each prepared `proxy-inject` session's
     /// response notes, keyed by the session's API key (kept apart from
     /// [`SessionConfig`] for the same reason as the bootstraps: the reader
@@ -2148,6 +2198,7 @@ impl LlmApiProxy {
             backend_router,
             monitor_bootstraps: Arc::new(RwLock::new(HashMap::new())),
             session_ledgers: Arc::new(RwLock::new(HashMap::new())),
+            limit_recorders: Arc::new(RwLock::new(HashMap::new())),
             note_injectors: Arc::new(RwLock::new(HashMap::new())),
         })
     }
@@ -2207,6 +2258,7 @@ impl LlmApiProxy {
     pub async fn end_session(&self, api_key: &str) -> Result<()> {
         self.monitor_bootstraps.write().await.remove(api_key);
         self.session_ledgers.write().await.remove(api_key);
+        self.limit_recorders.write().await.remove(api_key);
         self.note_injectors.write().await.remove(api_key);
         self.session_manager.end_session(api_key).await
     }
@@ -2220,6 +2272,10 @@ impl LlmApiProxy {
     /// A binding whose database cannot be opened is an error: a session whose
     /// account switches could not be persisted would silently drift from its
     /// durable `associated_account`.
+    ///
+    /// It also installs the session's passive limit-header recorder
+    /// (Account Limits Dashboard AL2), which opens that database lazily and
+    /// never fails the session: a recorder that cannot write only logs.
     pub async fn configure_session_rate_limits(
         &self,
         api_key: &str,
@@ -2230,8 +2286,29 @@ impl LlmApiProxy {
             Some(binding) => SessionAccountLedger::open(binding).await?,
             None => None,
         };
+        let recorder = AccountLimitRecorder::for_session(binding.as_ref(), settings.agent);
         self.install_session_rate_limits(api_key, settings.policy(), binding, ledger)
-            .await
+            .await?;
+        self.install_account_limit_recorder(api_key, recorder).await;
+        Ok(())
+    }
+
+    /// Install (or, with `None`, remove) the passive limit-header recorder of
+    /// the session whose API key is `api_key` (Account Limits Dashboard AL2).
+    pub async fn install_account_limit_recorder(
+        &self,
+        api_key: &str,
+        recorder: Option<AccountLimitRecorder>,
+    ) {
+        let mut recorders = self.limit_recorders.write().await;
+        match recorder {
+            Some(recorder) => {
+                recorders.insert(api_key.to_string(), Arc::new(recorder));
+            }
+            None => {
+                recorders.remove(api_key);
+            }
+        }
     }
 
     /// [`Self::configure_session_rate_limits`] with an explicit policy and an
@@ -2649,7 +2726,13 @@ impl LlmApiProxy {
                 }
             } else {
                 (
-                    self.send_provider_request(&provider, converted_request).await?,
+                    self.send_provider_request_recorded(
+                        api_key.as_deref(),
+                        None,
+                        &provider,
+                        converted_request,
+                    )
+                    .await?,
                     None,
                 )
             };
@@ -3097,6 +3180,60 @@ impl LlmApiProxy {
         })
     }
 
+    /// [`Self::send_provider_request`], recording the limit headers of the
+    /// response, successful or not, for the account whose credential the
+    /// request carried (Account Limits Dashboard AL2, spec § Rank 1).
+    ///
+    /// `sending_account` is that account when the caller tracks it: the
+    /// credential-switching loop knows which account `provider`'s headers
+    /// carry (it installed them), so its attribution cannot be moved by a
+    /// switch that another request of the same session makes meanwhile.
+    /// Otherwise (or for the `"primary"` placeholder) the session's serving
+    /// account is read, before the request is sent, so a failover that
+    /// completes while it is in flight cannot re-attribute its headers. The
+    /// recording never changes the result.
+    async fn send_provider_request_recorded(
+        &self,
+        api_key: Option<&str>,
+        sending_account: Option<&str>,
+        provider: &ProviderInfo,
+        request: serde_json::Value,
+    ) -> Result<ProviderResponse> {
+        let recording = match api_key {
+            Some(api_key) => self.limit_recording(api_key, sending_account, &provider.name).await,
+            None => None,
+        };
+        let result = self.send_provider_request(provider, request).await;
+        if let Some((recorder, account)) = recording {
+            let headers = match &result {
+                Ok(response) => Some(&response.headers),
+                Err(Error::Provider { headers, .. }) => Some(headers),
+                Err(_) => None,
+            };
+            if let Some(headers) = headers {
+                recorder.record_response(&account, provider_credential_shape(provider), headers);
+            }
+        }
+        result
+    }
+
+    /// The session's limit-header recorder and the account its next request
+    /// to `provider_name` is attributed to (`sending_account` when it names
+    /// one, else the session's serving account), when it has both.
+    async fn limit_recording(
+        &self,
+        api_key: &str,
+        sending_account: Option<&str>,
+        provider_name: &str,
+    ) -> Option<(Arc<AccountLimitRecorder>, String)> {
+        let recorder = self.limit_recorders.read().await.get(api_key).cloned()?;
+        let account = match sending_account.filter(|account| *account != "primary") {
+            Some(account) => account.to_string(),
+            None => self.session_manager.serving_account(api_key, provider_name).await?,
+        };
+        Some((recorder, account))
+    }
+
     /// Send the request, transparently switching credentials on account/quota
     /// faults. Returns the response paired with the credentials account that
     /// ACTUALLY served the successful response (Platform-Analytics PM1) — this
@@ -3141,7 +3278,15 @@ impl LlmApiProxy {
         let mut holds: u32 = 0;
 
         loop {
-            let error = match self.send_provider_request(&active_provider, request.clone()).await {
+            let error = match self
+                .send_provider_request_recorded(
+                    Some(api_key),
+                    Some(&active_account),
+                    &active_provider,
+                    request.clone(),
+                )
+                .await
+            {
                 // The account currently active is the one that served this
                 // successful response (including after any prior switch below).
                 Ok(response) => {

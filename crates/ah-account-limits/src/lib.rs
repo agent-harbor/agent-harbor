@@ -15,7 +15,10 @@
 //!   a strict total order so every device and the server converge on the same
 //!   row whatever order observations arrive in;
 //! * [`freshness`]: staleness, presumed resets ([`classify_freshness`]),
-//!   [`availability`] and the availability sort.
+//!   [`availability`] and the availability sort;
+//! * [`headers`]: the provider limit-header table ([`parse_limit_headers`]),
+//!   shared by the proxy's passive recorder and the credential switcher's
+//!   fault classifier (milestone AL2).
 //!
 //! The storage is `ah_local_db::AccountLimitStore`, which depends on this
 //! crate. This crate depends on neither `ah-local-db` nor `ah-credentials`:
@@ -24,6 +27,7 @@
 //! enforces it.
 
 pub mod freshness;
+pub mod headers;
 pub mod merge;
 pub mod model;
 
@@ -32,6 +36,7 @@ pub use freshness::{
     MIN_FRESHNESS_BUDGET_MS, WindowView, availability, availability_order, classify_freshness,
     freshness_budget_ms, peak_used_percent, sort_by_availability, view_window,
 };
+pub use headers::{HeaderFamily, HeaderWindow, ObservedAccount, parse_limit_headers};
 pub use merge::{
     FUTURE_SKEW_TOLERANCE_MS, FactsKey, MergeKey, facts_key, facts_replace, is_future_skewed,
     is_live_limited, latest, merge_key, replaces,

@@ -11874,12 +11874,14 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 name = "llm-api-proxy"
 version = "0.6.15"
 dependencies = [
+ "ah-account-limits",
  "ah-agents",
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-config-types",
  "ah-core",
+ "ah-cred-test-server",
  "ah-credential-broker",
  "ah-credentials",
  "ah-domain-types",

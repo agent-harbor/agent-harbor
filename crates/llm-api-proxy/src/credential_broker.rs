@@ -2169,6 +2169,7 @@ mod tests {
                             provider: Some("anthropic".to_string()),
                             permitted_accounts: binding_permits,
                             preferred_accounts: Vec::new(),
+                            device_id: None,
                         }),
                     )
                     .await

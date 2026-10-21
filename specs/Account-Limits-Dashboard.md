@@ -67,27 +67,27 @@ wait-out, which today read the merged snapshot.
 
 ## Implementation Status
 
-| Component                                               | Status | Notes                                                                                                                                                                                             |
-| ------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Limit-window store and pure model (`ah-account-limits`) | ⚠     | AL1 implemented: `crates/ah-account-limits`, `AccountLimitStore`, migration `20261021000100_account_limits`, the legacy import at daemon start. The PostgreSQL legs of its tests have not run yet |
-| Passive recording of proxy limit headers                | ☐      | AL2. Today: limit headers are parsed only on 429s, to classify the fault                                                                                                                          |
-| Read-only REST API and SSE                              | ☐      | AL3                                                                                                                                                                                               |
-| CLI `ah credentials status` (read-only)                 | ☐      | AL4                                                                                                                                                                                               |
-| WebUI dashboard (read-only)                             | ☐      | AL5. The Electron app shows this route too, because it loads the WebUI                                                                                                                            |
-| Credential expiry facts                                 | ☐      | AL6. Today: one `telemetry.expires_at` per account                                                                                                                                                |
-| Registry-backed `/credentials`                          | ☐      | AL7                                                                                                                                                                                               |
-| Passive recording of the agents' usage-call bodies      | ☐      | AL8                                                                                                                                                                                               |
-| Selection and wait-out read the store                   | ☐      | AL9                                                                                                                                                                                               |
-| Refresh scheduler in the daemon                         | ☐      | AL10. Today: `ah credentials refresh-usage` loops in the foreground                                                                                                                               |
-| Manual refresh on REST, the CLI and the WebUI           | ☐      | AL11                                                                                                                                                                                              |
-| Provider API collectors                                 | ☐      | AL12 (Claude, ChatGPT, Gemini), AL14 (Copilot, OpenRouter), AL20 (DeepSeek, Kimi, Z.ai; deferrable)                                                                                               |
-| Browser collectors                                      | ⚠     | Claude (DOM) and Gemini exist but are unverified and partly wrong ([issue](../issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org)); AL13 reworks them       |
-| Observation ingest endpoint and proxy buffer sink       | ☐      | AL15                                                                                                                                                                                              |
-| Server sync (workstation daemons)                       | ☐      | AL16                                                                                                                                                                                              |
-| Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                              |
-| History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                 |
-| Agent-output collector                                  | ☐      | AL19 (deferrable)                                                                                                                                                                                 |
-| Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                 |
+| Component                                               | Status | Notes                                                                                                                                                                                               |
+| ------------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Limit-window store and pure model (`ah-account-limits`) | ⚠     | AL1 implemented: `crates/ah-account-limits`, `AccountLimitStore`, migration `20261021000100_account_limits`, the legacy import at daemon start. The PostgreSQL legs of its tests have not run yet   |
+| Passive recording of proxy limit headers                | ⚠     | AL2 implemented: `ah_account_limits::headers` (shared with `classify_upstream_fault`), sink (a) in `llm-api-proxy` (base-URL and MITM paths), the inference fixture. The live check has not run yet |
+| Read-only REST API and SSE                              | ☐      | AL3                                                                                                                                                                                                 |
+| CLI `ah credentials status` (read-only)                 | ☐      | AL4                                                                                                                                                                                                 |
+| WebUI dashboard (read-only)                             | ☐      | AL5. The Electron app shows this route too, because it loads the WebUI                                                                                                                              |
+| Credential expiry facts                                 | ☐      | AL6. Today: one `telemetry.expires_at` per account                                                                                                                                                  |
+| Registry-backed `/credentials`                          | ☐      | AL7                                                                                                                                                                                                 |
+| Passive recording of the agents' usage-call bodies      | ☐      | AL8                                                                                                                                                                                                 |
+| Selection and wait-out read the store                   | ☐      | AL9                                                                                                                                                                                                 |
+| Refresh scheduler in the daemon                         | ☐      | AL10. Today: `ah credentials refresh-usage` loops in the foreground                                                                                                                                 |
+| Manual refresh on REST, the CLI and the WebUI           | ☐      | AL11                                                                                                                                                                                                |
+| Provider API collectors                                 | ☐      | AL12 (Claude, ChatGPT, Gemini), AL14 (Copilot, OpenRouter), AL20 (DeepSeek, Kimi, Z.ai; deferrable)                                                                                                 |
+| Browser collectors                                      | ⚠     | Claude (DOM) and Gemini exist but are unverified and partly wrong ([issue](../issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org)); AL13 reworks them         |
+| Observation ingest endpoint and proxy buffer sink       | ☐      | AL15                                                                                                                                                                                                |
+| Server sync (workstation daemons)                       | ☐      | AL16                                                                                                                                                                                                |
+| Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                                |
+| History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                   |
+| Agent-output collector                                  | ☐      | AL19 (deferrable)                                                                                                                                                                                   |
+| Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                   |
 
 ## Goals `[status:proposed]`
 
@@ -676,11 +676,12 @@ account it injected:
   (`src/remote/injection.rs`).
 
 **Headers.** On **every** response, successful or not, the proxy runs
-`ah_account_limits::headers::parse_limit_headers(provider, headers)`. It calls this
-after `capture_response_headers` (`proxy.rs`) in base-URL mode, and in the
-MITM paths of `mitm.rs` (`handle_http11_request` and `handle_h2_request`,
-where `response.headers()` is read). The parser handles these header
-families:
+`ah_account_limits::headers::parse_limit_headers(provider, headers, now_ms)`
+(`now_ms` anchors the relative resets). It calls this after
+`capture_response_headers` (`proxy.rs`) in base-URL mode, and in the MITM
+paths of `mitm.rs` (`handle_http11_request` and `handle_h2_request`, where
+`response.headers()` is read, and the WebSocket upgrade response). The
+parser handles these header families:
 
 - **Anthropic unified (subscription):**
   - `anthropic-ratelimit-unified-5h-utilization` and `-5h-reset` map to
@@ -704,7 +705,18 @@ families:
   early-warning fixture writes `-reset` as `Date.now()/1000 + hours*3600`).
   The parser stores `used_percent = utilization * 100`. It rejects a value
   outside `[0, 1.5]` (over 1 is possible while a limit is exceeded) rather
-  than guess, and AL2's live step confirms the scale against `/usage`.
+  than guess, and AL2's live step confirms the scale against `/usage`. A
+  window whose utilization is rejected is dropped, unless its `-status` is
+  `rejected`: that statement does not depend on the scale, so the window is
+  kept without a `used_percent`.
+
+  Claude Code also receives labels outside these four (`slow-budget`, its
+  lower-priority allowance, and `grace-5h`). Such a label becomes an `other`
+  window scoped by the label, and only an explicit `-status` sets its
+  status: what its utilization means is unknown, and a spent lower-priority
+  allowance refuses no request. `-status` values other than `allowed`,
+  `allowed_warning` and `rejected` (such as `-slow-status: active`) are
+  ignored.
 
 - **Anthropic API key:** `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-{limit,remaining,reset}`
   maps to `per_minute`, with scope `requests`, `tokens` and so on.
@@ -745,8 +757,13 @@ only the derived window fields are kept.
 trait, with three implementations:
 
 - **(a) Direct write to the daemon database (AL2).** Used when the session
-  binding names the database. This is the same path `SessionAccountLedger`
-  uses (`Database::open_sqlite_path` in `rate_limit_wait.rs`).
+  binding names the database and this device's id (`device_id`, which
+  `ah agent start` adds to the binding), and the launch names the agent.
+  This is the same path `SessionAccountLedger` uses
+  (`Database::open_sqlite_path` in `rate_limit_wait.rs`). A MITM capture
+  process has no session binding; its launcher passes the same three facts
+  as `raw-tls-mitm-launch --account-limits-database`,
+  `--account-limits-device-id` and `--account-limits-agent`.
 - **(b) A bounded in-memory buffer (AL15).** Used when no database is known.
   The proxy flushes it to the daemon's
   `POST /api/v1/account-limits/observations:batch` on its loopback session

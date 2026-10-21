@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: AL1 is partially completed: crate ah-account-limits, the store, migration 20261021000100_account_limits, the legacy import at daemon start, and the live-limited merge rule (a newer limited reading is never hidden by an older one) are implemented, and every SQLite and pure test passes. Remaining for AL1: run the PostgreSQL legs (just test-rust-package-focused ah-local-db account_limits, plus migration_policy) once this worktree's ah-fs-snapshots daemon runs (it needed operator sudo), and push the platform lock commit 5cea5c3 to platform agents, then bump the platform pin here (gitlink plus its five followers, see Outstanding Tasks) before AL1 lands. The review (2026-10-21) found the merge rule sound, added a property test that pins its bounded cost, and confirmed that the four failing ah-credentials tests fail identically on origin/agents. Then start AL2 (passive proxy header recording). The developer should still confirm the goals AL-AREQ1..AL-AREQ8 and the Open Questions. The stash AL1-partial-before-AL0-revision is superseded by this implementation and can be dropped once AL1 lands.
+  :next_steps: AL1 is partially completed: crate ah-account-limits, the store, migration 20261021000100_account_limits, the legacy import at daemon start, and the live-limited merge rule (a newer limited reading is never hidden by an older one) are implemented, and every SQLite and pure test passes. Remaining for AL1: run the PostgreSQL legs (just test-rust-package-focused ah-local-db account_limits, plus migration_policy) once this worktree's ah-fs-snapshots daemon runs (it needed operator sudo), and push the platform lock commit 5cea5c3 to platform agents, then bump the platform pin here (gitlink plus its five followers, see Outstanding Tasks) before AL1 lands. The review (2026-10-21) found the merge rule sound, added a property test that pins its bounded cost, and confirmed that the four failing ah-credentials tests fail identically on origin/agents. AL2 (passive proxy header recording) is partially completed: the shared header table, the proxy recorder (sink a) on the base-URL and MITM paths, the inference fixture and every verification test pass under cargo nextest; the two just-recipe legs are pending on the same snapshot daemon, and its NEEDS-LIVE step (one ah claude and one ah codex prompt, then read account_limit_windows) is the operator's. A pre-existing proxy defect found while testing is recorded in issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. The AL2 review (2026-10-21) kept a spent lower-priority allowance (-slow-budget-*) from lengthening a 5-hour wait-out, kept an explicit rejected status through an out-of-range utilization, removed a panic on huge Go durations, pinned the classifier fixtures by hand, and recorded the pre-existing overage semantics question in issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (the NEEDS-LIVE step reports the live overage row). Then start AL3. The developer should still confirm the goals AL-AREQ1..AL-AREQ8 and the Open Questions. The stash AL1-partial-before-AL0-revision is superseded by this implementation and can be dropped once AL1 lands.
   :last_updated: 2026-10-21
-  :current_milestone: AL1
-  :executive_summary: AL1 partially completed: model crate, store, migration and legacy import done; live-limited merge fix added; PostgreSQL test legs blocked (snapshot daemon needs sudo).
+  :current_milestone: AL2
+  :executive_summary: AL1 and AL2 partially completed: store, model and passive proxy header recording done; PostgreSQL and just-recipe legs blocked (snapshot daemon needs sudo); AL2 live check pending.
   :END:
 
 * Introduction
@@ -400,7 +400,7 @@
 
 ** AL2: Passive recording of proxy limit headers
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL1
    :complexity: medium
    :END:
@@ -414,64 +414,112 @@
     request's status, body and outcome do not change when the sink fails.
 
 *** Deliverables
-    - [ ] =ah_account_limits::headers::parse_limit_headers(provider, headers)= covering:
+    - [x] =ah_account_limits::headers::parse_limit_headers(provider, headers, now_ms)= covering:
       - the Anthropic unified families =5h=, =7d=, =7d_oi= and =overage= (=-utilization= as a 0-1 fraction, =-reset= in Unix seconds, =-status=, =-surpassed-threshold=), rejecting a utilization outside =[0, 1.5]=;
       - the Anthropic API counters;
       - Codex =x-<limit_id>-{primary,secondary}-{used-percent,window-minutes,reset-at}= (with =-reset-after-seconds= accepted) and the credits headers;
       - =x-ratelimit-*=.
 
       Refactor =classify_upstream_fault= (=ah-credentials=) to use the same header table from =ah-account-limits=.
-    - [ ] =AccountLimitSink= trait with sink (a), a direct daemon-DB write when the session binding names the database. Sinks (b) and (c) are AL15 and AL17. Observations name =ProviderCredentialState.active_account_name= at request time.
-    - [ ] Hooks after =capture_response_headers= (=proxy.rs=) and at the =response.headers()= reads in =mitm.rs= =handle_http11_request= / =handle_h2_request=. The sink write is spawned off the response path; failures log at debug level.
-    - [ ] =ah-cred-test-server= inference fixture returning the unified and Codex header families on 200 responses.
+    - [x] =AccountLimitSink= trait with sink (a), a direct daemon-DB write when the session binding names the database. Sinks (b) and (c) are AL15 and AL17. Observations name =ProviderCredentialState.active_account_name= at request time.
+    - [x] Hooks after =capture_response_headers= (=proxy.rs=) and at the =response.headers()= reads in =mitm.rs= =handle_http11_request= / =handle_h2_request=. The sink write is spawned off the response path; failures log at debug level.
+    - [x] =ah-cred-test-server= inference fixture returning the unified and Codex header families on 200 responses.
 
 *** Verification
     - test_name: test_parse_limit_headers_anthropic_unified_windows
       file: crates/ah-account-limits/src/headers.rs
       description: The unified 5h, 7d, 7d_oi and overage headers map to rolling_5h, weekly, weekly/overage_included and overage. A utilization of 0.72 becomes used_percent 72, the reset seconds become reset_at_ms, and the status maps.
-      status: pending
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-account-limits: 30 passed; after the review, 32 passed)
       negative_control: A response with only API-key counters produces per_minute windows and no rolling_5h; a utilization of 72 (out of range) produces no window.
     - test_name: test_parse_limit_headers_codex_window_minutes_select_kind
       file: crates/ah-account-limits/src/headers.rs
       description: Primary at 300 minutes maps to rolling_5h, secondary at 10080 to weekly, and other lengths to other with window_seconds. A non-default limit id becomes the scope. The credits headers become a credits window.
-      status: pending
+      status: passing (2026-10-21)
     - test_name: test_fault_classifier_and_recorder_share_header_table
       file: crates/ah-credentials/src/limit_reset.rs
-      description: For every header fixture, classify_upstream_fault's exhausted windows equal the parse_limit_headers windows whose status is limited.
-      status: pending
+      description: For every header fixture, classify_upstream_fault's exhausted windows equal the parse_limit_headers windows whose status is limited (and that carry a reset time, since an exhausted window is a reset to wait for), and both equal a hand-written expectation per fixture (review, 2026-10-21), so the test pins what the table reads and not only that the two readers agree. The fixtures include a spent lower-priority allowance (=-slow-budget-*=) beside a rejected =5h=, which must wait for the 5-hour reset only, and a rejected =5h= with an out-of-range utilization, which must still count.
+      status: passing (2026-10-21, cargo nextest run -p ah-credentials: 333 passed, 4 failed, the four known pre-existing failures; after the review, ah-account-limits and ah-credentials together 365 passed, the same 4 failed)
+      vacuity_guard: Asserts that 12 of the 15 fixtures report exhausted windows, so the equality is not two empty lists.
     - test_name: e2e_proxy_records_limit_headers_on_successful_responses
       file: crates/llm-api-proxy/tests/account_limits_recording.rs
-      description: The real llm-api-proxy process, with a session binding to a temp daemon DB and the ah-cred-test-server inference fixture returning 200 with unified or Codex headers, records the expected latest windows after one request per family.
-      status: pending
+      description: The real llm-api-proxy process, with a session binding to a temp daemon DB and the ah-cred-test-server inference fixture returning 200 with unified or Codex headers, records the expected latest windows after one request per family. A second identical response advances observed_at_ms and appends no history row.
+      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p llm-api-proxy --test account_limits_recording: 4 passed)
       vacuity_guard: Asserts the window rows exist and carry source proxy_header and the bound account_id.
-      falsifying_mutation: Recording only on non-2xx statuses turns the test red.
+      falsifying_mutation: Recording only on non-2xx statuses turns the test red (checked 2026-10-21: this test and the failover test time out with no rows).
       allowed_mocks: ah-cred-test-server stands in for the provider (no real accounts, deterministic headers).
     - test_name: e2e_proxy_records_failover_account_not_launch_account
       file: crates/llm-api-proxy/tests/account_limits_recording.rs
       description: A session bound to work-a fails over to work-b on a 429; the next 200's headers are recorded under work-b, and work-a keeps its limited window.
-      status: pending
+      status: passing (2026-10-21)
     - test_name: e2e_proxy_request_unaffected_when_limit_sink_fails
       file: crates/llm-api-proxy/tests/account_limits_recording.rs
-      description: With an unwritable database path, the proxied response's status and body are byte-identical to the no-sink run.
-      status: pending
+      description: With an unwritable database path, the proxied response's status and body are byte-identical to the no-sink run, for a 200 and for an upstream 429.
+      status: passing (2026-10-21)
+      vacuity_guard: Waits for the proxy's debug log of the failed write, so the sink was attempted and failed.
+    - test_name: mitm_records_limit_headers_for_the_attributed_account
+      file: crates/llm-api-proxy/tests/account_limits_recording.rs
+      description: Added. The raw TLS MITM listener, over real TLS, records the limit headers of an HTTP/1.1 and an HTTP/2 inference response under the launcher's credentials account; a changed value appends history.
+      status: passing (2026-10-21)
+    - test_name: raw_mitm_launch_account_limits_flags_build_the_recorder
+      file: crates/llm-api-proxy/src/main.rs
+      description: Added. The three raw-tls-mitm-launch --account-limits-* flags parse and build the recorder together, and are refused alone or with an unknown agent.
+      status: passing (2026-10-21)
+    - test_name: inference_fixture_scripts_limit_headers_per_credential
+      file: crates/ah-cred-test-server/tests/mock_server.rs
+      description: Added. The inference fixture answers each presented credential with its scripted status and headers in both provider shapes, counts calls per scripted account, and never echoes a credential.
+      status: passing (2026-10-21, cargo nextest run -p ah-cred-test-server: 23 passed)
     - test_name: just test-rust-package llm-api-proxy account_limits
       description: Proxy recording tests (they spawn helper binaries).
-      status: pending
+      status: pending (the recipe runs through run-test-suite.sh, which the snapshot rule forbids here; the same tests passed under cargo nextest, see above. After the review, llm-api-proxy, ah-cred-test-server and ah-account-limits under cargo nextest, with the helper binaries built by hand (cargo build -p ah-credential-broker --bins and -p ah-command-trace-shim): 925 passed, 1 failed, the temp-directory flake below, which passes alone)
     - test_name: just test-rust-package-focused ah-account-limits headers
       description: The header parser tests.
-      status: pending
+      status: pending (blocked by the snapshot rule; the same tests passed under cargo nextest)
+
+*** Implementation Details
+    - =parse_limit_headers= takes =now_ms= besides the provider and headers, to anchor relative resets (=x-ratelimit-reset-*=, Codex =-reset-after-seconds=). The provider selects the families a response is read for (=HeaderFamily::for_provider=); =LimitProvider::Unknown= reads all, which the fault classifier uses.
+    - Statuses: the Anthropic =-status= decides when present (=allowed= past =-surpassed-threshold= or at 80 % reads =warning=); otherwise =used_percent= decides (=limited= at 100 %, =warning= at 80 %). An exhausted counter (=remaining= 0) is =limited=. A Codex window without =-window-minutes= takes its slot's conventional kind (primary =rolling_5h=, secondary =weekly=), as =limit_reset= always assumed. Codex =other= windows are scoped by slot (=primary=, =codex_other/primary=) so that two unusual windows stay two windows. An unknown unified label becomes an =other= window scoped by the label, whose status only an explicit =-status= sets: Claude Code 2.1.300 also receives =-slow-budget-utilization= (its lower-priority allowance) and =-grace-5h-utilization=, and a full one of those refuses no request. =-status= values other than =allowed=, =allowed_warning= and =rejected= (=-slow-status: active=) are ignored. An out-of-range =-utilization= drops its window, except that an explicit =rejected= keeps the window without a share, so the fault classifier never loses a refusal. The aggregate =anthropic-ratelimit-unified-status= stands in for its =representative-claim= window only when that window has no headers of its own.
+    - A credits balance is stored in =limit_value= with status =ok=: running out of credits does not refuse requests (the plan windows say when that happens). AL4/AL5 render it as a balance.
+    - RFC 3339 and Go-duration parsing moved into =ah_account_limits::headers= (=parse_reset_time_ms=, =parse_go_duration=). The RFC 3339 parser is hand-written, so =ah-account-limits= gains no dependency and the platform lock (5cea5c3) needs no change.
+    - =classify_upstream_fault= now derives its window-header exhausted windows from the table. Behavior changes only at the edges the old code skipped, and each can only add an exhausted window whose reset the account really waits for: an aggregate unified status names its claimed window even when another window is rejected (the claim is the provider's own statement about that window); one of the four Claude Code windows with no =-status= at 100 % or more counts as exhausted (as a Codex window at 100 % always did); a Codex window of a non-default limit id at 100 % counts (as Anthropic's model-specific windows always did); and a Codex window's kind follows =-window-minutes= when present. The RAR wait-out reads the latest reset among the exhausted windows, as before. The review (2026-10-21) found and closed one more edge: the AL2 table first read a full =-slow-budget-utilization= as a limited =other= window, which would have made a spent lower-priority allowance lengthen a 5-hour wait to its weekly reset.
+    - The rejected =overage= window was already counted as exhausted before AL2; that overage is an alternative to the plan windows rather than another window to wait for is recorded, not fixed here: issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org.
+    - Attribution in the credential-switching loop uses the account the loop installed in the request's headers (=active_account=), not a fresh read of the session state, so a switch made meanwhile by another request of the same session cannot move it.
+    - Attribution: =SessionManager::serving_account= reads =ProviderCredentialState.active_account_name=, else the binding's =associated_account=, before the request is sent, and never the ="primary"= placeholder. The account label becomes =account_id(agent, account_label(name))=. The agent comes from =rate_limit_wait_out.agent=, the device id from a new =SessionAccountBinding.device_id= that =ah agent start= fills with =servers_proxy::this_device_id= (best effort: without it the session records nothing). The limit provider comes from the agent and the provider's =auth_mode= and API format.
+    - Sink (a), =DaemonDatabaseSink=, opens (and migrates) the database lazily on the first write and retries a failed open on the next response; it never fails =/prepare-session=. The recorder lives per session API key beside the session ledger.
+    - MITM: the recorder is =AccountCacheCapture.limits=, configured by =raw-tls-mitm-launch --account-limits-database/--account-limits-device-id/--account-limits-agent=, and attributes to the active =--account-credential= profile, else =--credential-account=. Hooks are at the HTTP/1.1, HTTP/2 and WebSocket-upgrade response reads, for inference endpoints only. =ah agent start= does not pass these flags yet, because its MITM launches carry no credentials account today (=AH_CREDENTIAL_ACCOUNT= is never set by the launcher); the base-URL proxy is the path =ah claude= and =ah codex= take with a stored account.
+
+*** Key Source Files
+    - =crates/ah-account-limits/src/headers.rs=: the header table, =HeaderWindow::into_observation=, the reset-time parsers.
+    - =crates/ah-credentials/src/limit_reset.rs=: =classify_upstream_fault= over the table; =test_fault_classifier_and_recorder_share_header_table=.
+    - =crates/llm-api-proxy/src/account_limits.rs=: =AccountLimitSink=, =DaemonDatabaseSink=, =AccountLimitRecorder=.
+    - =crates/llm-api-proxy/src/proxy.rs=: =send_provider_request_recorded=, =SessionManager::serving_account=, =provider_credential_shape=.
+    - =crates/llm-api-proxy/src/mitm.rs=: =record_account_limit_headers= and its three call sites.
+    - =crates/llm-api-proxy/src/main.rs=: the =--account-limits-*= flags (=build_account_limit_recorder=).
+    - =crates/llm-api-proxy/src/rate_limit_wait.rs=: =SessionAccountBinding.device_id=; =crates/ah-cli/src/agent/start.rs=: =proxy_limit_device_id=.
+    - =crates/ah-cred-test-server/src/inference.rs=: the inference fixture.
+    - =crates/llm-api-proxy/tests/account_limits_recording.rs=: the end-to-end tests.
+
+*** Outstanding Tasks
+    - [ ] Run =just test-rust-package llm-api-proxy account_limits= and =just test-rust-package-focused ah-account-limits headers= once this worktree's ah-fs-snapshots daemon runs (2026-10-21: not running, and =sudo= unusable, "AL2 BLOCKED: snapshot daemon needs operator sudo").
+    - [ ] The NEEDS-LIVE step below.
+    - Settled by the review (2026-10-21), none caused by AL2 (=git diff origin/agents HEAD= is empty for =crates/llm-api-proxy= and =crates/ah-domain-types=, and AL2 does not touch these paths): =t_a_granted_session_runs_the_broker_under_its_own_account= and =t_third_party_sentinel_sweep= pass once their helper binaries exist (=ah-credential-broker-isolation-probe=; the =ah-command-trace-shim= cdylib, which =cargo build --bins= does not produce); =test_openai_responses_api_format= asserted a stale literal model (the scenario player answers with =model_defaults::OPENAI= since 2026-10-12) and now asserts the default; =t_binding_without_a_resolved_directory_creates_nothing= snapshots the shared temporary directory, so other tests' =.tmpXXXX= directories appearing during a parallel run fail it, while it passes alone (a pre-existing test-design flake).
+    - Found while testing, recorded, not fixed here: issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. Two non-switching sessions of one provider base URL share the first session's credential and the last session's binding, so the recorder can attribute one account's headers to the other in that state.
+    - Recorded by the review, not fixed here: issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (a rejected =overage= window is waited for as if it were a plan window; predates AL2 in the classifier, and AL2 records it).
+    - No automated test covers =ah agent start= adding =device_id= to the binding (=proxy_limit_device_id=); the NEEDS-LIVE step covers it.
 
 *** Manual steps required
     NEEDS-LIVE (the operator, on their workstation, with their own accounts; this is the passive header collector, so it is checked live like every other collector):
 
     1. Run one short prompt each through =ah claude= (a Claude subscription account) and =ah codex= (a ChatGPT account).
     2. Read the recorded windows from the daemon database (see "The daemon database" in the Introduction; =ah credentials status= arrives in AL4):
-       =sqlite3 -readonly <daemon.sqlite> "SELECT account_id, window_kind, scope, used_percent, status, datetime(reset_at_ms/1000,'unixepoch'), source FROM account_limit_windows ORDER BY account_id"=
+       =sqlite3 -readonly <daemon.sqlite> "SELECT account_id, window_kind, scope, used_percent, status, datetime(reset_at_ms/1000,'unixepoch'), observed_at_ms, source FROM account_limit_windows ORDER BY account_id"=
     3. Success looks like this:
        - each account used in step 1 has =rolling_5h= and =weekly= rows with =source= =proxy_header=;
        - =used_percent= and the reset times match Claude Code's =/usage= and Codex's =/status= within one percentage point and one minute. This confirms the 0-1 scale of the Anthropic =-utilization= headers; if it does not match, the operator reports the percentage =/usage= showed and the stored =used_percent=, with no other part of the response;
-       - =observed_at_ms= advances on a second prompt while the history table gains no row (deduplication).
-    4. Run =sqlite3 -readonly <daemon.sqlite> .dump | grep -iE 'account_limit|account_credential' | grep -Ei 'bearer|sk-ant|ya29|eyJ'=. It must print nothing.
+       - =observed_at_ms= advances on a second prompt while =account_limit_observations= gains no row (deduplication): =sqlite3 -readonly <daemon.sqlite> "SELECT count(*) FROM account_limit_observations"= prints the same number before and after the second prompt.
+       - Also report, for the Claude account, whether an =overage= row exists, its =status= and its reset date, and whether that account has extra usage turned on. This settles issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org; it is information, not a pass/fail condition.
+    4. Check that no credential reached the limit tables. This prints a count only, never a matching line:
+       =sqlite3 -readonly <daemon.sqlite> .dump | grep -E '^INSERT INTO "?account_(limit|credential)' | grep -cE 'Bearer |sk-ant-|ya29\.|eyJ[A-Za-z0-9_-]{10,}|sess-[A-Za-z0-9]{10,}'=
+       It must print =0=. If it prints anything else, do not open the dump; report the number only.
 
 *** Modules to Study & Entry Points
     - =crates/llm-api-proxy/src/proxy.rs= =capture_response_headers=, =cached_rate_limits=, =ProviderCredentialState::active_account_name=, the failover that sets it; =src/rate_limit_wait.rs= =SessionAccountBinding=, =SessionAccountLedger=.

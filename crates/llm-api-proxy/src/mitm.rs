@@ -65,6 +65,7 @@ use crate::account_cache::{
     AccountCacheLedger, AccountCredentialRewriter, ActiveAccountCredential, ObservedExchange,
     ResolvedCredential, RewrittenHeaders,
 };
+use crate::account_limits::AccountLimitRecorder;
 use crate::monitor_bootstrap::{self, Interception, MonitorBootstrap, SyntheticResponse};
 use crate::notification_injection::response::WebSocketNoter;
 use crate::notification_injection::{
@@ -129,9 +130,10 @@ impl CaptureAttribution {
     }
 }
 
-/// Account-bound credential rewriting and the account-attributed prompt-cache
-/// ledger (RAR1; see [`crate::account_cache`]). `Default` does neither: the
-/// agent's own headers are forwarded and nothing is recorded.
+/// Account-bound credential rewriting, the account-attributed prompt-cache
+/// ledger (RAR1; see [`crate::account_cache`]) and the account-attributed
+/// limit-header recorder (Account Limits Dashboard AL2). `Default` does none
+/// of them: the agent's own headers are forwarded and nothing is recorded.
 #[derive(Debug, Clone, Default)]
 pub struct AccountCacheCapture {
     /// Replaces the account-bound headers of every forwarded request with the
@@ -140,6 +142,10 @@ pub struct AccountCacheCapture {
     /// Appends one record per inference exchange, attributed to the
     /// credential that served it.
     pub ledger: Option<Arc<AccountCacheLedger>>,
+    /// Records the limit headers of every inference response, attributed to
+    /// the credential that served it (Account Limits Dashboard AL2;
+    /// [`record_account_limit_headers`]).
+    pub limits: Option<Arc<AccountLimitRecorder>>,
 }
 
 impl AccountCacheCapture {
@@ -195,6 +201,40 @@ fn record_account_cache_exchange(
     }) {
         tracing::warn!(%error, "failed to append the account cache affinity ledger");
     }
+}
+
+/// Record the limit headers of an upstream inference response, successful or
+/// not (Account Limits Dashboard AL2, spec § Rank 1), attributed to the
+/// account whose credential the request carried: the rewriter's active
+/// profile, else the launcher's `--credential-account`. Nothing is recorded
+/// without a recorder or an account. The write is spawned off the response
+/// path ([`AccountLimitRecorder::record_response`]).
+fn record_account_limit_headers<'h>(
+    context: &MitmProxyContext,
+    inference_endpoint: bool,
+    active: Option<&ActiveAccountCredential>,
+    headers: impl IntoIterator<Item = (&'h str, &'h str)>,
+) {
+    let Some(recorder) = context.account_cache.limits.as_ref().filter(|_| inference_endpoint)
+    else {
+        return;
+    };
+    let account = active.map(|credential| credential.id.as_str()).or(context
+        .cost_capture
+        .attribution
+        .credential_account
+        .as_deref());
+    if let Some(account) = account {
+        recorder.record_response(account, None, headers);
+    }
+}
+
+/// `(name, value)` pairs of a response header map, skipping values that are
+/// not visible ASCII (no limit header is).
+fn header_pairs(headers: &http::HeaderMap) -> impl Iterator<Item = (&str, &str)> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value)))
 }
 
 /// Per-capture-process cost state: the attribution, and the encoder that
@@ -1368,6 +1408,14 @@ where
     }
     let status = response.status();
     let headers = response.headers().clone();
+    // Account Limits Dashboard AL2: the limit headers of every response,
+    // successful or not, attributed to the credential this request carried.
+    record_account_limit_headers(
+        &context,
+        inference_endpoint,
+        active_credential.as_ref(),
+        header_pairs(&headers),
+    );
     let retry_after = retry_after_header(&headers);
     let mut plaintext_response_body = match &plaintext_exchange {
         Some(exchange) => Some(
@@ -1661,6 +1709,14 @@ async fn handle_h2_request(
     }
     let status = response.status();
     let headers = response.headers().clone();
+    // Account Limits Dashboard AL2: the limit headers of every response,
+    // successful or not, attributed to the credential this request carried.
+    record_account_limit_headers(
+        &context,
+        inference_endpoint,
+        active_credential.as_ref(),
+        header_pairs(&headers),
+    );
     let retry_after = retry_after_header(&headers);
     let mut response_builder = http::Response::builder().status(status.as_u16());
     for (name, value) in &headers {
@@ -1840,8 +1896,16 @@ where
         };
     let client_request = upstream_websocket_request(&ws_url, &forwarded_headers)?;
     ensure_rustls_crypto_provider();
-    let (mut upstream_ws, _upstream_response) =
+    let (mut upstream_ws, upstream_response) =
         connect_async(client_request).await.context("connect upstream websocket")?;
+    // Account Limits Dashboard AL2: a provider that answers over a WebSocket
+    // sends its limit headers once, on the upgrade response.
+    record_account_limit_headers(
+        &context,
+        inference_endpoint,
+        active_credential.as_ref(),
+        header_pairs(upstream_response.headers()),
+    );
 
     let response = create_response(&websocket_server_request(&request)?)
         .context("create websocket accept response")?;
@@ -9055,6 +9119,7 @@ data: [DONE]
             account_cache: AccountCacheCapture {
                 rewriter: Some(rewriter.clone()),
                 ledger: Some(ledger.clone()),
+                limits: None,
             },
             monitor_bootstrap: None,
             notification_injector: None,
