@@ -20,6 +20,11 @@
 //! Each line in the JSONL file contains a [`CodexRolloutLine`] with a timestamp
 //! and an item (session_meta, message, local_shell_call, function_call, or event_msg).
 //!
+//! Rollouts written before Codex 0.32 (May to September 2025) have no
+//! envelope: an untyped `SessionMeta` header line, bare `ResponseItem` lines
+//! and `record_type: "state"` snapshots. They are read too; see
+//! `docs/research/Codex-Session-File-Format.md` § "Legacy rollouts".
+//!
 //! # Usage
 //!
 //! ```rust,ignore
@@ -38,6 +43,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
@@ -133,6 +139,14 @@ impl CodexSessionEventParser {
     }
 }
 
+/// How a watch loop reads its file: where it starts, and the test-only
+/// pause before each read ([`CodexSessionWatcher::read_pause`]).
+#[derive(Debug, Clone, Copy)]
+struct WatchMode {
+    start_from_end: bool,
+    read_pause: Duration,
+}
+
 /// Codex session file watcher.
 ///
 /// This watcher monitors a Codex rollout session file (JSONL format) and emits
@@ -153,6 +167,10 @@ pub struct CodexSessionWatcher {
     offset: Arc<AtomicU64>,
     /// Entries that failed to parse; see [`EntryParseFailures`].
     parse_failures: Arc<EntryParseFailures>,
+    /// A pause before every read after the first, for the tests that show a
+    /// one-shot read does not depend on how fast the watcher runs (a starved
+    /// watcher on a loaded host). Always zero outside those tests.
+    read_pause: Duration,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -173,8 +191,17 @@ impl CodexSessionWatcher {
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
             parse_failures: EntryParseFailures::new(),
+            read_pause: Duration::ZERO,
             shutdown_tx: None,
         }
+    }
+
+    /// Pause before every read after the first: a stand-in for a watcher task
+    /// that the scheduler starves, which a test cannot produce on demand.
+    #[cfg(test)]
+    pub(crate) fn with_read_pause(mut self, pause: Duration) -> Self {
+        self.read_pause = pause;
+        self
     }
 
     /// Project one complete Codex rollout record into semantic events.
@@ -219,7 +246,28 @@ impl CodexSessionWatcher {
                 return Ok(vec![event]);
             }
             Some("response_item") => {
-                return Self::parse_response_item_entry(line_offset, json_line, &raw_value);
+                let Some(payload) = raw_value.get("payload") else {
+                    return Ok(Vec::new());
+                };
+                return Ok(Self::project_response_item(line_offset, json_line, payload));
+            }
+            // A pre-0.32 rollout persists each `ResponseItem` bare, with its
+            // own `type` tag and no `timestamp`/`payload` envelope.
+            Some(item_type) if Self::is_legacy_bare_response_item(item_type, &raw_value) => {
+                return Ok(Self::project_response_item(
+                    line_offset,
+                    json_line,
+                    &raw_value,
+                ));
+            }
+            // Untyped records only exist in pre-0.32 rollouts: the
+            // `SessionMeta` header and `record_type` state snapshots.
+            None => {
+                if let Some(events) =
+                    Self::parse_legacy_untyped_line(line_offset, json_line, &raw_value)
+                {
+                    return Ok(events);
+                }
             }
             // These records describe model/runtime state rather than a
             // semantic conversation turn. In particular, Codex 0.143 added
@@ -369,16 +417,15 @@ impl CodexSessionWatcher {
         metadata
     }
 
-    fn parse_response_item_entry(
+    /// Project one `ResponseItem` (the `payload` of a current
+    /// `response_item` line, or a bare legacy line) to at most one event.
+    fn project_response_item(
         line_offset: u64,
         json_line: &str,
-        raw_value: &serde_json::Value,
-    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
-        let Some(payload) = raw_value.get("payload") else {
-            return Ok(Vec::new());
-        };
+        payload: &serde_json::Value,
+    ) -> Vec<SessionFileEvent> {
         let Some(entry_type) = Self::response_item_entry_type(payload) else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
 
         let mut event = SessionFileEvent::new(
@@ -388,7 +435,86 @@ impl CodexSessionWatcher {
             AgentType::Codex,
         );
         event.raw_json = Some(json_line.to_string());
-        Ok(vec![event])
+        vec![event]
+    }
+
+    /// The `ResponseItem` type tags a pre-0.32 rollout persisted bare.
+    ///
+    /// Codex filtered what it wrote with `is_persisted_response_item`
+    /// (`codex-rs/core/src/rollout/policy.rs` before openai/codex#3380):
+    /// `message`, `reasoning`, `local_shell_call`, `function_call`,
+    /// `function_call_output`, `custom_tool_call` and
+    /// `custom_tool_call_output`. `web_search_call` is listed as well so a
+    /// rollout from a fork that persisted it is not refused.
+    const LEGACY_BARE_RESPONSE_ITEM_TYPES: &'static [&'static str] = &[
+        "message",
+        "reasoning",
+        "local_shell_call",
+        "function_call",
+        "function_call_output",
+        "custom_tool_call",
+        "custom_tool_call_output",
+        "web_search_call",
+    ];
+
+    /// Is this line a bare legacy `ResponseItem`?
+    ///
+    /// The `payload` check keeps the envelope shapes Agent Harbor's own older
+    /// writers produced (`{"timestamp", "type": "message", "payload"}`) on
+    /// their [`CodexRolloutLine`] path.
+    fn is_legacy_bare_response_item(item_type: &str, raw_value: &serde_json::Value) -> bool {
+        raw_value.get("payload").is_none()
+            && Self::LEGACY_BARE_RESPONSE_ITEM_TYPES.contains(&item_type)
+    }
+
+    /// Project an untyped pre-0.32 rollout line, or `None` when it is neither
+    /// legacy shape (the caller then reports it as unparseable).
+    ///
+    /// - `{"record_type": "state", ...}`: a `SessionStateSnapshot` (empty, or
+    ///   `previous_response_id` in May–July 2025 builds). It is resume
+    ///   bookkeeping for the Responses API, not conversation, so it projects
+    ///   to no event, exactly as Codex's own resume skipped it.
+    /// - The first line, `SessionMetaWithGit`: `id` (the conversation UUID),
+    ///   `timestamp`, `instructions` and an optional `git`
+    ///   (`commit_hash`, `branch`, `repository_url`). It becomes the
+    ///   `SessionHeader`; the header records no working directory. Its
+    ///   timestamp is the session's start, so it stamps the event.
+    fn parse_legacy_untyped_line(
+        line_offset: u64,
+        json_line: &str,
+        raw_value: &serde_json::Value,
+    ) -> Option<Vec<SessionFileEvent>> {
+        // Only `state` is known; any other `record_type` is refused so that
+        // the audit surfaces it instead of it vanishing as a no-event line.
+        if let Some(record_type) = raw_value.get("record_type") {
+            return (record_type.as_str() == Some("state")).then(Vec::new);
+        }
+        if raw_value.get("payload").is_some() {
+            return None;
+        }
+        let session_id = raw_value.get("id").and_then(serde_json::Value::as_str)?;
+        let mut event = SessionFileEvent::new(
+            format!("codex-{}", Uuid::new_v4()),
+            SessionEntryType::SessionHeader {
+                session_id: session_id.to_string(),
+                cwd: String::new(),
+                metadata: raw_value.clone(),
+            },
+            line_offset,
+            AgentType::Codex,
+        );
+        // Codex formatted this as `...Z` but, from May 13 2025
+        // (openai/codex#922), from the local clock: it can be off by the
+        // host's UTC offset, which the file does not record.
+        if let Some(started_at) = raw_value
+            .get("timestamp")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        {
+            event.detected_at = started_at.with_timezone(&chrono::Utc);
+        }
+        event.raw_json = Some(json_line.to_string());
+        Some(vec![event])
     }
 
     /// The semantic entry a `response_item` payload carries, or `None` for
@@ -428,14 +554,22 @@ impl CodexSessionWatcher {
                 let call_id = payload.get("call_id").and_then(|value| value.as_str()).unwrap_or("");
                 let status =
                     payload.get("status").and_then(|value| value.as_str()).unwrap_or_default();
-                let command = payload
-                    .get("action")
-                    .and_then(|action| action.get("command"))
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default();
-                let cwd = payload
-                    .get("action")
-                    .and_then(|action| action.get("cwd"))
+                let action = payload.get("action");
+                // Codex's `LocalShellExecAction` records `command` as an argv
+                // array and the directory as `working_directory`
+                // (`codex-rs/protocol/src/models.rs`); Agent Harbor's own
+                // writers used a command string and `cwd`.
+                let command = match action.and_then(|action| action.get("command")) {
+                    Some(serde_json::Value::String(command)) => command.clone(),
+                    Some(serde_json::Value::Array(argv)) => {
+                        shell_words::join(argv.iter().map(|arg| arg.as_str().unwrap_or_default()))
+                    }
+                    _ => String::new(),
+                };
+                let cwd = action
+                    .and_then(|action| {
+                        action.get("cwd").or_else(|| action.get("working_directory"))
+                    })
                     .and_then(|value| value.as_str());
 
                 Some(SessionEntryType::ToolUse {
@@ -671,8 +805,12 @@ impl CodexSessionWatcher {
         parse_failures: Arc<EntryParseFailures>,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
+        mode: WatchMode,
     ) {
+        let WatchMode {
+            start_from_end,
+            read_pause,
+        } = mode;
         let mut parser = CodexSessionEventParser::new(0);
         let mut buffer = vec![0u8; 8192];
 
@@ -730,6 +868,9 @@ impl CodexSessionWatcher {
             }
 
             let current_offset = offset.load(Ordering::Relaxed);
+            if current_offset > 0 && !read_pause.is_zero() {
+                tokio::time::sleep(read_pause).await;
+            }
             if let Err(e) = file.seek(SeekFrom::Start(current_offset)).await {
                 warn!("CodexSessionWatcher: Error seeking: {}", e);
                 tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
@@ -777,7 +918,7 @@ impl CodexSessionWatcher {
                                 }
                             }
                             Err(e) => {
-                                parse_failures.record("CodexSessionWatcher", None, &e);
+                                parse_failures.record("CodexSessionWatcher", e.offset(), &e);
                             }
                         }
                     }
@@ -803,6 +944,14 @@ impl CodexSessionWatcher {
                 }
             }
         }
+    }
+}
+
+/// Dropping a running watcher ends its watch task; see
+/// [`super::signal_watch_task_stop`].
+impl Drop for CodexSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
     }
 }
 
@@ -837,6 +986,7 @@ impl SessionFileWatcher for CodexSessionWatcher {
         let running = self.running.clone();
         let offset = self.offset.clone();
         let parse_failures = self.parse_failures.clone();
+        let read_pause = self.read_pause;
 
         tokio::spawn(async move {
             Self::watch_loop(
@@ -846,7 +996,10 @@ impl SessionFileWatcher for CodexSessionWatcher {
                 parse_failures,
                 event_tx,
                 shutdown_rx,
-                start_from_end,
+                WatchMode {
+                    start_from_end,
+                    read_pause,
+                },
             )
             .await;
         });
@@ -1690,6 +1843,157 @@ mod tests {
             }
             _ => panic!("Expected ToolResult, got {:?}", events[0].entry_type),
         }
+    }
+
+    /// A synthetic rollout in the pre-`session_meta` format Codex wrote from
+    /// May to September 2025 (FSA2m class M1): an untyped `SessionMeta`
+    /// header, `record_type: "state"` snapshots, and bare `ResponseItem`
+    /// lines with no `timestamp`/`type`/`payload` envelope. See
+    /// `docs/research/Codex-Session-File-Format.md` § "Legacy rollouts".
+    const LEGACY_ROLLOUT_FIXTURE: &str =
+        include_str!("../../tests/fixtures/codex/legacy-pre-session-meta.jsonl");
+
+    /// Every line of a legacy rollout projects; the header supplies the
+    /// session id and start time, bare items convert like their
+    /// `response_item` counterparts, and state snapshots produce nothing.
+    #[test]
+    fn test_parse_legacy_pre_session_meta_rollout() -> Result<()> {
+        let log = PersistentTestLog::new("legacy-pre-session-meta")?;
+        let mut parser = CodexSessionEventParser::new(0);
+        let projected = parser.parse_new_content(LEGACY_ROLLOUT_FIXTURE.as_bytes());
+        log.note(format!("{projected:#?}"))?;
+        let lines: Vec<&str> =
+            LEGACY_ROLLOUT_FIXTURE.lines().filter(|line| !line.trim().is_empty()).collect();
+        assert_eq!(
+            projected.len(),
+            lines.len(),
+            "one result per record; {}",
+            log.hint()
+        );
+
+        let mut per_line = Vec::new();
+        for (index, result) in projected.into_iter().enumerate() {
+            match result {
+                Ok(events) => per_line.push(events),
+                Err(error) => panic!("line {} was refused: {error}; {}", index + 1, log.hint()),
+            }
+        }
+
+        // Header: the session id and the start time come from it, and its git
+        // state is kept as session metadata.
+        let [header] = per_line[0].as_slice() else {
+            panic!("the header projects to one event; {}", log.hint());
+        };
+        match &header.entry_type {
+            SessionEntryType::SessionHeader {
+                session_id,
+                cwd,
+                metadata,
+            } => {
+                assert_eq!(session_id, "0b0e2f8e-1111-4111-8111-00000000c0de");
+                assert_eq!(cwd, "", "a legacy header records no cwd; {}", log.hint());
+                assert_eq!(metadata["git"]["branch"], "main", "{}", log.hint());
+                assert_eq!(metadata["timestamp"], "2025-07-01T10:00:00.000Z");
+            }
+            other => panic!("expected SessionHeader, got {other:?}; {}", log.hint()),
+        }
+        assert_eq!(
+            header.detected_at.to_rfc3339(),
+            "2025-07-01T10:00:00+00:00",
+            "the header's timestamp is the session's start; {}",
+            log.hint()
+        );
+        // Only `state` snapshots are known; another untyped record is refused,
+        // never silently dropped.
+        assert!(
+            CodexSessionWatcher::project_entry(0, r#"{"record_type":"checkpoint"}"#).is_err(),
+            "unknown record_type must be refused; {}",
+            log.hint()
+        );
+
+        // `record_type: "state"` snapshots carry no conversation.
+        for state_line in [1, 3, 13] {
+            assert!(
+                per_line[state_line].is_empty(),
+                "state line {} produced events; {}",
+                state_line + 1,
+                log.hint()
+            );
+        }
+        // A reasoning item with only `encrypted_content` has no readable text.
+        assert!(per_line[7].is_empty(), "{}", log.hint());
+
+        let single = |index: usize| -> &SessionEntryType {
+            let [event] = per_line[index].as_slice() else {
+                panic!("line {} projects to one event; {}", index + 1, log.hint());
+            };
+            assert!(event.raw_json.is_some(), "raw record kept; {}", log.hint());
+            &event.entry_type
+        };
+        assert_eq!(
+            single(2),
+            &SessionEntryType::UserMessage {
+                content: "List the files.".into()
+            }
+        );
+        assert_eq!(
+            single(4),
+            &SessionEntryType::AgentMessage {
+                content: "Listing the directory.".into(),
+                is_thinking: true,
+            }
+        );
+        assert_eq!(
+            single(5),
+            &SessionEntryType::ToolUse {
+                tool_name: "shell".into(),
+                tool_id: Some("call_0001".into()),
+                args: serde_json::json!({"command": ["ls"]}),
+            }
+        );
+        assert_eq!(
+            single(6),
+            &SessionEntryType::ToolResult {
+                tool_id: "call_0001".into(),
+                content: r#"{"output":"a.txt\n","metadata":{"exit_code":0}}"#.into(),
+                is_error: false,
+            }
+        );
+        // `local_shell_call`'s command is an argv array and its directory is
+        // `working_directory`; the result arrives as a `function_call_output`.
+        assert_eq!(
+            single(8),
+            &SessionEntryType::ToolUse {
+                tool_name: "Bash".into(),
+                tool_id: Some("call_0002".into()),
+                args: serde_json::json!({
+                    "command": "cat 'a b.txt'",
+                    "cwd": "/workspace",
+                    "status": "completed",
+                }),
+            }
+        );
+        assert_eq!(
+            single(9),
+            &SessionEntryType::ToolResult {
+                tool_id: "call_0002".into(),
+                content: "hello".into(),
+                is_error: false,
+            }
+        );
+        // Freeform tool calls (`custom_tool_call`, August 2025) are projected
+        // by the same code as their `response_item` form, whatever that is;
+        // here it only matters that they are not refused or dropped.
+        single(10);
+        single(11);
+        assert_eq!(
+            single(12),
+            &SessionEntryType::AgentMessage {
+                content: "The directory holds a.txt.".into(),
+                is_thinking: false,
+            }
+        );
+        Ok(())
     }
 
     /// The public byte-stream parser is the one framing/classification path for

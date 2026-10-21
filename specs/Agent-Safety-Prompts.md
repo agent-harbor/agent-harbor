@@ -142,33 +142,114 @@ as well, because the removal then happens on the far side of the link. Judging
 those by the link itself is a fail-open: `find -L link-to-root -delete` walks
 `/` while the operand sits inside the workspace.
 
+"After resolution" applies to **both sides** of the write test, not only to
+the target. A writable root is a place in the tree, never a spelling of one:
+`/tmp` is a symlink to `/private/tmp` on macOS, so a root left spelled `/tmp`
+and a target that resolved to `/private/tmp/build` never meet, and the session
+would be refused the ordinary work of cleaning its own temporary directory — a
+halt caused by the veto itself. Roots are therefore resolved where they are
+admitted and the candidate is resolved where it is tested, by the same rule
+(`realpath` of the parent, final component left alone), which keeps both
+symlink directions right: a link _inside_ a writable root that points out of
+it may still be removed, because `rm link` unlinks the link, while a path that
+reaches _into_ a writable root through a link outside it may be removed,
+because that is where the removal lands. The comparison is component-wise, so
+a root `/tmp/foo` does not admit `/tmp/foobar`.
+
+The unresolvable cases fail closed, because an unknown path must never read as
+a writable one: a candidate that is not absolute is not writable at all (the
+only working directory the server could resolve it against is its own, which
+is not the session's), and a root that is not absolute is ignored rather than
+honoured (every path starts with the empty one). A path that merely does not
+exist is not unresolvable: both sides resolve to the longest existing ancestor
+plus the rest taken lexically, so a directory the session has not created yet
+is still writable, a removal target that no longer exists is still judged, and
+a `..` chain that leaves a root lands outside it and is refused.
+
 A target is **critical** when it is the filesystem root, a top-level
 directory, a mount point, the user's home directory, any ancestor of the
-session's workspace, or the workspace root itself. The policy denies
-recursive removal of a critical target, and denies any removal outside the
-paths the session may write (the workspace, its scratch directories, tool
-caches the sandbox grants). It allows everything else, including the cases
-Claude Code was afraid of when the expansion turns out to be safe.
+session's workspace, the workspace root itself, or **any other writable root
+the session was granted**. The policy denies recursive removal of a critical
+target, and denies any removal outside the paths the session may write (the
+workspace, its scratch directories, tool caches the sandbox grants). It allows
+everything else, including the cases Claude Code was afraid of when the
+expansion turns out to be safe.
+
+The last clause is the writable set read the other way round. A writable root
+is the place the session was given to work **in**, not a thing the session was
+given to delete: the sandbox's temporary directory, its `/dev/shm`, the
+session's scratch area and the tool caches are all handed over so ordinary
+work can create and remove files inside them, and nothing ordinary removes one
+of them whole. The workspace root was already covered by its own clause for
+exactly this reason, and it is itself a writable root; the clause only says
+that the same reasoning applies to the rest of the set.
+
+Without it the two platforms disagree for a reason that has nothing to do with
+the rule. `rm -rf /tmp/` resolves to `/private/tmp` on macOS, which is not a
+top-level directory, so nothing refused it; on Linux the same command resolves
+to `/tmp`, which **is** top-level, so it was refused — by an accident of where
+the sandbox's shared temporary directory happens to sit, not by any judgement
+about writable roots. A `$TMPDIR` under `/var/folders/...`, a scratch
+directory under the session's state directory and a tool cache under the
+sandbox's home are nowhere near a top-level path on either platform, and none
+of them was protected at all.
+
+The boundary is **equality after resolution, not containment**. Both sides
+resolve by the same rule the write test uses (above), and the target is
+critical only when it resolves to exactly a writable root; everything _inside_
+a writable root stays freely removable, which is the whole point of granting
+it. So `rm -rf /tmp/`, `rm -rf /private/tmp` and `rm -rf "$TMPDIR"` are
+refused, while `rm -rf "$TMPDIR"/build` is allowed, and — because the
+comparison is component-wise over resolved paths, as everywhere else here — a
+root `/tmp/foo` neither protects nor is protected by `/tmp/foobar`.
+(`rm -rf /tmp` without the trailing slash is a third case and was never the
+hole: the removal acts on the link, so the target resolves to `/tmp` itself,
+which the top-level clause already refused on both platforms.)
 
 The policy is data, versioned and tested on its own. It is not a list of
 string patterns over the command line. It carries one more thing: the
 session's **canary paths**, which it always refuses, so the enforcement
 self-test below has something safe to aim a real removal at.
 
-Two places where the implementation
+Four places where the implementation
 (`ah_command_trace_server::exec_policy`) is deliberately stricter or looser
-than the wording above, neither of which changes an expansion the spec asks to
+than the wording above, none of which changes an expansion the spec asks to
 allow:
 
 - a critical target is refused whether or not the removal recurses. The only
   non-recursive removal of a critical target that could succeed is `rmdir` or
-  `unlink` on an empty workspace root, a mount point or a canary, and no safe
-  expansion resolves to a critical path at all;
+  `unlink` on an empty workspace root, an empty writable root, a mount point
+  or a canary, and no safe expansion resolves to a critical path at all;
 - `git clean` with `-x`/`-d` is judged by whether the session may write in the
   repository, not by that directory's own criticality — in the normal case the
-  repository _is_ the workspace root, which is critical. The write test still
-  refuses `/`, a top-level path, the home directory and every ancestor of the
-  workspace, because none of them is a writable root.
+  repository _is_ the workspace root, which is critical. The new clause does
+  not change that and must not: a repository that is itself a writable root
+  — a throwaway checkout the session made in its own scratch directory — is
+  now critical as well, and `git clean -xdf` there is still ordinary work,
+  because the command empties a directory and never removes it. The write
+  test still refuses `/`, a top-level path, the home directory and every
+  ancestor of the workspace, because none of them is a writable root. A
+  `git clean` **pathspec** is judged as a removal target like any other, so
+  naming the root itself (`git clean -xdf -- .` at a writable root) is
+  refused, exactly as it already was at the workspace root;
+- an `mv` whose destination is an existing **directory** moves _into_ it and
+  replaces only `DIR/<name>`, but the policy judges `DIR` as well. That is
+  conservative for the case the rule is written for — `mv a b` where `b` does
+  not exist really does replace `b` — and it already refused `mv x .` at the
+  workspace root. The writable-root clause widens it by exactly one shape:
+  `mv build.log "$TMPDIR"` is now refused where it used to be allowed, and
+  the session has to name the destination (`mv build.log "$TMPDIR/build.log"`).
+  Narrowing it would cost message quality on the shape that matters — a
+  `mv -t /usr …` would read "outside the paths this session may write"
+  instead of "a top-level path" — so the imprecision is kept and stated here
+  rather than traded away;
+- a `find … -delete` is judged on its **start point**, which the tool removes
+  only when the expression matches it. `find "$TMPDIR" -name '*.log' -delete`
+  removes no directory at all and is refused all the same. This is the same
+  conservatism as the bullet above, it predates this clause as well — it is
+  what already refuses `find . -name '*.o' -delete` at the workspace root —
+  and the writable-root clause widens it to the rest of the set. The way out
+  is the same: name a directory inside the root.
 
 ### Coverage gaps the implementation must close or document
 
@@ -277,7 +358,42 @@ allow:
     A source that exists but cannot be read, **listed**, parsed or converted
     counts as pinning: "could not look" is not "nothing is there". That
     applies to the drop-in and per-user directories as directories, not only
-    to the documents in them.
+    to the documents in them. A source whose **path cannot be worked out at
+    all** counts as pinning for the same reason, one step earlier — see the
+    next paragraph.
+
+    **`<CLAUDE_CONFIG_DIR or $HOME/.claude>` is shorthand.** Two rows above
+    use it, and the long form decides whether those two documents are found.
+    It is Claude Code's `be()`, read out of the 2.1.272 bundle as
+    `(s() ?? join(homedir(), ".claude")).normalize("NFC")` where `s()` is the
+    bare `process.env.CLAUDE_CONFIG_DIR`. Three of its cases are not what the
+    shorthand suggests, and Agent Harbor reproduces each of them in
+    `ah_recorder::claude_code_settings::config_dir`:
+    - an **empty** `CLAUDE_CONFIG_DIR` is a value, not an absence — `??` only
+      falls through on null/undefined, so `be()` is `""`, `join("", …)` is a
+      bare file name, and both documents move to the **agent's cwd** (not to
+      the home directory);
+    - an **empty or unset** `HOME` does not mean "no document". Claude Code
+      2.1.272 is a Bun 1.4.3 executable, and Bun's POSIX `os.homedir()` takes
+      `HOME` only when it is set and non-empty and otherwise reads
+      `getpwuid_r(geteuid()).pw_dir`. A session with no `HOME` still has a
+      user settings document and a remote-settings cache, in the **passwd**
+      home;
+    - when the passwd lookup also fails, `be()` throws and there is no
+      directory at all. Agent Harbor reports that as an obstacle rather than
+      as an absence: if it cannot say where Claude Code will read its
+      settings from, it cannot say the shell is not pinned there, and the
+      session is not armed.
+
+    This is a _runtime_ property as well as a Claude Code one, so it is
+    recorded with the runtime: Node's `os.homedir()` is libuv's
+    `uv_os_homedir`, whose `HOME` lookup succeeds on an empty string, so a
+    Claude Code rebuilt on Node would put the empty-`HOME` case on the cwd
+    instead of in the passwd home. The drift guard
+    (`the_configuration_directory_is_still_resolved_the_way_this_module_resolves_it`)
+    reads the shape of `be()` out of the pinned binary — the bare
+    `process.env` accessor, the `??`, and the `.claude` joined onto the
+    module's `homedir` import — and fails when any of the three changes.
 
     **Why the remote source is in the list, measured on 2.1.272.** Claude
     Code fetches "remote managed settings" from `/api/claude_code/settings`

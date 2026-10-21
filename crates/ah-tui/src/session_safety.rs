@@ -521,6 +521,38 @@ fn tool_caches(env_vars: &[String]) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Sets or clears a process-global environment variable for the life
+    /// of the value and puts back whatever was there before — including
+    /// when the test panics, so a failing assertion cannot leak a removed
+    /// `HOME` into the next test.
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &Path) -> Self {
+            let original = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, original }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let original = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.original.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     fn args_with(
         env: &[&str],
         auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
@@ -1011,6 +1043,79 @@ mod tests {
         assert!(
             !armed_with_local,
             "and so does the cwd-rooted `settings.local.json` Claude Code's `ame()` adds"
+        );
+    }
+
+    /// A session whose agent gets **no `HOME` at all** is still measured
+    /// against the user settings document, because Claude Code still reads
+    /// one: its `be()` falls through to `os.homedir()`, and Bun's
+    /// `os.homedir()` falls through to the passwd database. A
+    /// `CLAUDE_CODE_SHELL` pin sitting in that directory must stop the
+    /// session being armed, exactly as one under `$HOME/.claude` does — the
+    /// alternative is a session armed on a shell the agent will not use,
+    /// with a veto that is dead and nothing saying so.
+    ///
+    /// Hermetic twice over, because this test is the one that reaches for a
+    /// home directory nobody passed it. `HOME` is removed from the
+    /// process as well as from the child's environment list — the
+    /// recorder's child lookup falls back to its own environment, so
+    /// leaving it would test nothing — and `_AH_TEST_HOME` points the
+    /// passwd resolver at a temporary directory, so the developer's real
+    /// `~/.claude` is neither read nor depended on. Both are
+    /// process-global, hence `serial`.
+    #[test]
+    #[serial_test::serial]
+    fn a_shell_pin_in_the_passwd_resolved_home_stops_the_session_being_armed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("work");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let passwd_home = dir.path().join("passwd-home");
+        let config = passwd_home.join(".claude");
+        std::fs::create_dir_all(&config).expect("config dir");
+
+        let _passwd = EnvVarGuard::set(ah_core::user_home::AH_TEST_HOME_ENV, &passwd_home);
+        let _home = EnvVarGuard::remove("HOME");
+        let _config_dir = EnvVarGuard::remove(ah_recorder::agent_shell::CLAUDE_CONFIG_DIR_ENV);
+
+        // No `HOME` in the child's environment either: the whole point is
+        // the directory nobody named.
+        let mut args = args_with(
+            &[],
+            Some(vec![ah_domain_types::AutoAnswerCategory::SafetyPrompts]),
+        );
+        args.session_state_dir = Some(dir.path().join("state").display().to_string());
+        args.session_id = Some("sess-passwd-home".to_string());
+        let socket = dir.path().join("v.sock");
+
+        // The control first, and in the same place: an empty `.claude`
+        // under the passwd home must leave the session armed, so "refuse
+        // whenever HOME is unset" cannot pass this.
+        let armed_without = SessionSafety::prepare(&args, Some(&workspace), &socket).is_some();
+
+        let document = config.join("settings.json");
+        std::fs::write(&document, br#"{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}"#).expect("write");
+        let armed_with = SessionSafety::prepare(&args, Some(&workspace), &socket).is_some();
+
+        // The same document with an unrelated `env` key is not a pin, so
+        // the refusal above is about the shell and not about the file.
+        std::fs::write(&document, br#"{"env":{"ANTHROPIC_MODEL":"x"}}"#).expect("write");
+        let armed_with_unrelated =
+            SessionSafety::prepare(&args, Some(&workspace), &socket).is_some();
+
+        assert!(
+            armed_without,
+            "a session with no HOME and an empty passwd-resolved `.claude` must still arm; if \
+             it does not, the assertion below proves nothing"
+        );
+        assert!(
+            !armed_with,
+            "Claude Code reads `<passwd home>/.claude/settings.json` when no HOME is set, so a \
+             CLAUDE_CODE_SHELL pin there moves the agent off the shell this session measured \
+             and the session must not be armed"
+        );
+        assert!(
+            armed_with_unrelated,
+            "an `env` block that does not pin the shell is not an obstacle"
         );
     }
 

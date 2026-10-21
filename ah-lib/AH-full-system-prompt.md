@@ -80,3 +80,4 @@ When tasked with implementing a feature or milestone:
   what to re-read after a context compaction, when you no longer hold the request an answer belongs to.
 - `ah-lib/specs/Milestones-Files.md`: Authoritative `.milestones.org` schema and verification field definitions.
 - `ah-lib/guides/Authoring-Prose-For-Agents.md`: Associative density, token-efficient prompt engineering, and unambiguous vocabulary.
+- `ah-lib/guides/Content-Authoring-Guide.md`: Universal standard for user-facing docs (Diátaxis, executable provenance), technical marketing copy, anti-AI-slop rules, and `/llms.txt` agent discovery.

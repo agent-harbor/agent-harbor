@@ -1,67 +1,31 @@
-# ah codex
+---
+title: ah codex
+description: Launch OpenAI Codex CLI inside an Agent Harbor sandbox, Copy-on-Write branch, or remote fleet executor.
+---
 
-Launch the OpenAI Codex agent directly.
+# `ah codex`
 
-```bash
-ah codex [PROMPT] [OPTIONS] [-- AGENT_ARGS...]
-```
+Launches the OpenAI Codex CLI (`codex`) with Agent Harbor's sandbox, Secret Shield, Copy-on-Write branching, and fleet supervision.
 
-This is a shorthand for `ah agent start --agent codex`. All direct agent launchers (`ah claude`, `ah copilot`, `ah gemini`, `ah goose`, `ah amp`, `ah cursor`, `ah opencode`, `ah qwen`) share the same option surface.
-
-## Options
-
-| Option                | Description                                              | Default       |
-| --------------------- | -------------------------------------------------------- | ------------- |
-| `--model <MODEL>`     | Model to use                                             | agent default |
-| `--prompt <TEXT>`     | Prompt text (alternative to positional)                  | --            |
-| `--acp`               | Launch in ACP mode (Codex, Claude, Opencode, Goose only) | false         |
-| `--non-interactive`   | Single-turn execution                                    | false         |
-| `--sandbox`           | Enable sandbox                                           | false         |
-| `--account <NAME>`    | Credential account                                       | --            |
-| `--cwd <PATH>`        | Working directory                                        | current dir   |
-| `--mcp-config <PATH>` | MCP configuration file                                   | --            |
-
-## MCP Convenience Flags
-
-| Flag          | Server                       |
-| ------------- | ---------------------------- |
-| `--puppeteer` | Puppeteer browser automation |
-| `--github`    | GitHub API                   |
-| `--context7`  | Context7 library docs        |
-| `--linear`    | Linear issue tracker         |
-| `--jira`      | Jira / Atlassian             |
-| `--slack`     | Slack messaging              |
-| `--discord`   | Discord messaging            |
-| `--teams`     | Microsoft Teams              |
-
-## Desktop and Browser
-
-| Flag                  | Description                                 |
-| --------------------- | ------------------------------------------- |
-| `--web`               | Enable web search                           |
-| `--desktop [NAME]`    | Enable desktop automation session           |
-| `--browser [PROFILE]` | Enable browser profile (default: "default") |
-
-## Passthrough Arguments
-
-Arguments after `--` are passed verbatim to the underlying agent CLI:
+## Usage
 
 ```bash
-ah codex "Fix the build" -- --full-auto
+ah codex [AH_FLAGS...] [PROMPT] [-- NATIVE_CODEX_ARGS...]
 ```
 
 ## Examples
 
 ```bash
-# Interactive session
+# Interactive Minimal-Impact Mode
 ah codex
 
-# Non-interactive with prompt
-ah codex "Fix the failing test" --non-interactive
+# Run inside a CoW branch with pre-approved sudo commands
+ah codex \
+  --branch fix/postgres-pool \
+  --allowed-sudo-commands "systemctl restart postgresql" \
+  "Fix the connection pool timeout under high concurrency and run the integration tests"
 
-# With MCP servers
-ah codex --github --context7 "Add GitHub integration"
-
-# ACP mode
-ah codex --acp "Refactor the parser"
+# Start an empty headless session for programmatic multi-turn prompting
+SESSION_ID=$(ah codex --non-interactive --detach --branch work/refactor)
+ah session prompt "$SESSION_ID" --wait "Extract the retry policy into crates/retry"
 ```

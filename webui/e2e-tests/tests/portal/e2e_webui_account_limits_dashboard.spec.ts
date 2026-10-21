@@ -1,0 +1,293 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * Account-Limits-Dashboard AL5 — the `/portal/account-limits` page end to end.
+ *
+ * The page runs in a real browser against the SSR dev server, whose
+ * `/api/v1` proxy forwards to the mock REST server. Nothing on the account
+ * limits path is mocked inside that server: the list and the SSE stream are
+ * the real `handlers::account_limits` over the mock server's real (in-memory
+ * SQLite) database, behind the real SDS5 data-endpoint gate. The test seeds
+ * that database through `/__mock__/account-limits`, which writes with the real
+ * `AccountLimitStore`, and signs the browser in through the real
+ * `/api/v1/auth/ui-login` exchange with a code from `/__mock__/ui-login-code`.
+ *
+ * Why the mock server at all: the e2e harness has no daemon, no credential
+ * registry and no provider traffic. The seed stands in for the proxy's
+ * recorder (AL2) and the mint for the daemon's control socket, which a
+ * browser test cannot reach; both are documented in
+ * `crates/ah-rest-server/src/mock_account_limits.rs`. The live check against
+ * a real daemon is AL5's NEEDS-LIVE step.
+ *
+ * All account names and device ids are invented fixtures. The rows live in
+ * the mock's default organization, which no other spec writes account limits
+ * to; the tests run serially and reset the rows first.
+ */
+
+import { test, expect, type Page } from '@playwright/test';
+
+import {
+  resetAccountLimits,
+  seedAccountLimits,
+  signInWebUi,
+  type WindowSeed,
+} from '../../test-helpers/account-limits';
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+function claudeWindow(name: string, overrides: Partial<WindowSeed>): WindowSeed {
+  return {
+    account_id: `claude:${name}`,
+    agent: 'claude',
+    limit_provider: 'anthropic',
+    window_kind: 'rolling_5h',
+    status: 'ok',
+    observed_at_ms: Date.now() - 2 * MINUTE,
+    source: 'proxy_header',
+    source_detail: 'anthropic-ratelimit-unified',
+    device_id: 'device-e2e-a',
+    ...overrides,
+  };
+}
+
+function codexWindow(overrides: Partial<WindowSeed>): WindowSeed {
+  return {
+    account_id: 'codex:work-a',
+    agent: 'codex',
+    limit_provider: 'openai-chatgpt',
+    window_kind: 'rolling_5h',
+    status: 'ok',
+    observed_at_ms: Date.now() - MINUTE,
+    source: 'proxy_header',
+    source_detail: 'x-codex',
+    device_id: 'device-e2e-a',
+    ...overrides,
+  };
+}
+
+/** The fixture: two Claude accounts (one held), a Codex account, a no-source account. */
+async function seedFixture(): Promise<void> {
+  const now = Date.now();
+  await seedAccountLimits({
+    windows: [
+      claudeWindow('work-a', {
+        used_percent: 40,
+        reset_at_ms: now + 10 * MINUTE,
+        window_seconds: 18_000,
+      }),
+      claudeWindow('work-a', {
+        window_kind: 'weekly',
+        used_percent: 62,
+        reset_at_ms: now + 3 * DAY,
+        window_seconds: 604_800,
+      }),
+      claudeWindow('work-b', {
+        window_kind: 'weekly',
+        status: 'limited',
+        used_percent: 100,
+        reset_at_ms: now + 30 * MINUTE,
+        window_seconds: 604_800,
+      }),
+      codexWindow({ used_percent: 10, reset_at_ms: now + 4 * HOUR, window_seconds: 18_000 }),
+      codexWindow({
+        window_kind: 'weekly',
+        used_percent: 20,
+        reset_at_ms: now + 5 * DAY,
+        window_seconds: 604_800,
+      }),
+      codexWindow({ window_kind: 'credits', limit_value: 50, unit: 'credits' }),
+    ],
+    credentials: [
+      {
+        account_id: 'claude:work-a',
+        device_id: 'device-e2e-a',
+        signed_in: 'signed_in',
+        credential_kind: 'rotating-token',
+        access_expires_at_ms: now + 6 * HOUR,
+        plan_tier: 'max',
+        observed_at_ms: now - MINUTE,
+        source: 'legacy_accounts_toml',
+      },
+      {
+        // A provider no collector can read: "no limit source", not an error.
+        account_id: 'opencode:work-a',
+        device_id: 'device-e2e-a',
+        signed_in: 'signed_in',
+        credential_kind: 'static-key',
+        observed_at_ms: now - MINUTE,
+        source: 'legacy_accounts_toml',
+      },
+    ],
+  });
+}
+
+async function cardOrder(page: Page): Promise<string[]> {
+  return page
+    .locator('[data-testid^="account-limits-card-"]')
+    .evaluateAll(cards => cards.map(card => card.getAttribute('data-account-id') ?? ''));
+}
+
+test.describe('Account limits dashboard', () => {
+  test.describe.configure({ mode: 'serial' });
+  test.setTimeout(90_000);
+
+  test.beforeEach(async () => {
+    await resetAccountLimits();
+  });
+
+  test('e2e_webui_account_limits_dashboard_shows_windows_live', async ({ page, baseURL }) => {
+    await seedFixture();
+    await signInWebUi(page.context(), baseURL!);
+
+    await page.goto('/portal/account-limits');
+    await expect(page.getByTestId('account-limits-dashboard')).toBeVisible({ timeout: 30_000 });
+    // The stream is connected (the snapshot arrived).
+    await expect(page.getByTestId('account-limits-live')).toHaveAttribute('data-live', 'live');
+    await expect(page.getByTestId('account-limits-sign-in-required')).toHaveCount(0);
+
+    // Grouped by limit provider.
+    const anthropic = page.getByTestId('account-limits-group-anthropic');
+    await expect(anthropic.getByRole('heading', { name: 'Claude subscription' })).toBeVisible();
+    await expect(anthropic.getByTestId('account-limits-card-claude-work-a')).toBeVisible();
+    await expect(anthropic.getByTestId('account-limits-card-claude-work-b')).toBeVisible();
+    const openai = page.getByTestId('account-limits-group-openai-chatgpt');
+    await expect(openai.getByTestId('account-limits-card-codex-work-a')).toBeVisible();
+    await expect(page.getByTestId('account-limits-no-source-opencode-work-a')).toBeVisible();
+
+    // 5-hour and weekly meters with a ticking countdown.
+    const fiveHour = page.getByTestId('limit-window-claude-work-a-rolling_5h-');
+    const weekly = page.getByTestId('limit-window-claude-work-a-weekly-');
+    await expect(fiveHour.getByTestId('limit-window-claude-work-a-rolling_5h--percent')).toHaveText(
+      '40%',
+    );
+    await expect(weekly.getByTestId('limit-window-claude-work-a-weekly--percent')).toHaveText(
+      '62%',
+    );
+    await expect(weekly.getByRole('meter')).toHaveAttribute('aria-valuenow', '62');
+    await expect(weekly.getByTestId('limit-window-claude-work-a-weekly--reset')).toContainText(
+      /resets in [23]d \d\dh/,
+    );
+    const countdown = fiveHour.getByTestId('limit-window-claude-work-a-rolling_5h--reset');
+    await expect(countdown).toContainText(/resets in \d+m \d\ds/);
+    const first = await countdown.textContent();
+    await expect(countdown).not.toHaveText(first ?? '', { timeout: 5_000 });
+
+    // The held account: limited until its reset, available in about 30 minutes.
+    await expect(page.getByTestId('limit-window-claude-work-b-weekly-')).toHaveAttribute(
+      'data-freshness',
+      'held',
+    );
+    await expect(page.getByTestId('account-limits-availability-claude-work-b')).toContainText(
+      /Available in (29|30)m/,
+    );
+
+    // A credits window is a balance, not a meter.
+    await expect(page.getByTestId('limit-window-codex-work-a-credits--balance')).toHaveText(
+      '50.00 credits',
+    );
+
+    // The credential expiry row, provenance and freshness.
+    await expect(page.getByTestId('expiry-claude-work-a-access')).toContainText(/in [56]h/);
+    await expect(page.getByTestId('account-limits-provenance-claude-work-a')).toContainText(
+      'From proxy',
+    );
+    await expect(page.getByTestId('account-limits-freshness-claude-work-a')).toHaveText('fresh');
+
+    // Re-sort by soonest availability: available now by peak usage (Codex
+    // 20 %, Claude A 62 %), then the held account, then the unknown one.
+    await page.getByTestId('account-limits-sort-availability').click();
+    await expect(page.getByTestId('account-limits-sort-availability')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await expect
+      .poll(() => cardOrder(page))
+      .toEqual(['codex:work-a', 'claude:work-a', 'claude:work-b', 'opencode:work-a']);
+
+    // An observation recorded while the page is open arrives over SSE as
+    // `window_updated` and is applied in place, without a reload.
+    await page.evaluate(() => {
+      (window as unknown as { __al5NoReload: boolean }).__al5NoReload = true;
+    });
+    // The card element itself survives the one-second ticks and the update
+    // (it is updated in place, not rebuilt), so an expanded section or the
+    // keyboard focus inside it is not lost.
+    const workACard = page.getByTestId('account-limits-card-claude-work-a');
+    await workACard.evaluate(card => {
+      (card as unknown as { __al5Same: boolean }).__al5Same = true;
+    });
+    await seedAccountLimits({
+      windows: [
+        claudeWindow('work-a', {
+          used_percent: 95,
+          status: 'warning',
+          reset_at_ms: Date.now() + 10 * MINUTE,
+          window_seconds: 18_000,
+          observed_at_ms: Date.now(),
+        }),
+      ],
+    });
+    await expect(page.getByTestId('limit-window-claude-work-a-rolling_5h--percent')).toHaveText(
+      '95%',
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId('limit-window-claude-work-a-rolling_5h-')).toHaveAttribute(
+      'data-tone',
+      'warning',
+    );
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { __al5NoReload?: boolean }).__al5NoReload === true,
+      ),
+    ).toBe(true);
+    expect(
+      await workACard.evaluate(card => (card as unknown as { __al5Same?: boolean }).__al5Same),
+    ).toBe(true);
+
+    // Codex's limit is hit: it moves behind the account it now waits on.
+    await seedAccountLimits({
+      windows: [
+        codexWindow({
+          status: 'limited',
+          used_percent: 100,
+          reset_at_ms: Date.now() + 2 * HOUR,
+          window_seconds: 18_000,
+          observed_at_ms: Date.now(),
+        }),
+      ],
+    });
+    await expect
+      .poll(() => cardOrder(page), { timeout: 10_000 })
+      .toEqual(['claude:work-a', 'claude:work-b', 'codex:work-a', 'opencode:work-a']);
+
+    // The page never shows a secret-looking value (no token was seeded, and
+    // the response types have no field for one).
+    const body = (await page.textContent('body')) ?? '';
+    expect(body).not.toMatch(/sk-ant-|Bearer |ah_ui_session/);
+  });
+
+  test('e2e_webui_account_limits_dashboard_shows_sign_in_notice_on_401', async ({ page }) => {
+    // Rows exist, but this browser context never signed in: the data
+    // endpoint answers 401 data-auth-required, and the page says how to sign
+    // in instead of showing an empty list.
+    await seedFixture();
+    const refused = page.waitForResponse(
+      response =>
+        new URL(response.url()).pathname === '/api/v1/account-limits' && response.status() === 401,
+    );
+    await page.goto('/portal/account-limits');
+    await refused;
+
+    const notice = page.getByTestId('account-limits-sign-in-required');
+    await expect(notice).toBeVisible({ timeout: 30_000 });
+    await expect(notice).toContainText('ah webui --open');
+    await expect(page.locator('[data-testid^="account-limits-card-"]')).toHaveCount(0);
+    await expect(page.getByTestId('account-limits-empty')).toHaveCount(0);
+    expect(new URL(page.url()).pathname).toBe('/portal/account-limits');
+  });
+});

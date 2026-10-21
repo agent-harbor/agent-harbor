@@ -216,17 +216,63 @@ export const SCRIPT_INHERITED: Script = 'Zinh';
 export const SCRIPT_UNKNOWN: Script = 'Zzzz';
 
 /**
+ * How many range comparisons {@link inRanges} has performed.
+ *
+ * The **cost instrument** for the resource axis on this side (TPWI M27 unit 3;
+ * M27 unit 2's `R01`). That row degraded this function's binary search to a
+ * linear scan and did **not** time out — 43.2 s against a 44.7 s baseline —
+ * because a wall clock over a 33 820-code-point sweep on a loaded 32-core host
+ * cannot separate `O(log r)` from `O(r)` with a factor of 160 hidden under
+ * normalization and allocation. So the axis is measured as a **count of probes**
+ * instead: deterministic, load-independent, and the same move as the counting
+ * `#[global_allocator]` that made the reorder rows observable in M26 unit 4.
+ *
+ * One integer increment per probe, inside a loop that already indexes the array
+ * twice. It is not free, and a counter nobody reads would be decoration — which
+ * is why `t_range_membership_costs_log_r_probes_not_r` asserts against it, and
+ * asserts a reference linear scan **exceeds** the same bound, so the bound is
+ * known to separate the two implementations rather than merely to hold.
+ */
+let rangeProbes = 0;
+
+/** The probe count since the last {@link resetRangeProbeCount}. */
+export function rangeProbeCount(): number {
+  return rangeProbes;
+}
+
+/** Zero the probe counter. */
+export function resetRangeProbeCount(): void {
+  rangeProbes = 0;
+}
+
+/**
+ * The most probes a binary search over `ranges` may take: `floor(log2(r)) + 1`.
+ *
+ * DERIVED from the table rather than typed, so it cannot drift when the Unicode
+ * revision moves a range count. `t_range_membership_costs_log_r_probes_not_r`
+ * also carries the two bare literals (10 and 11) transcribed independently,
+ * placed after this derivation so they cannot be shadowed by it.
+ */
+export function maxRangeProbes(ranges: readonly number[]): number {
+  return Math.floor(Math.log2(ranges.length / 2)) + 1;
+}
+
+/**
  * Membership in a flat `[first, last, …]` range table, by binary search.
  *
  * The same shape as the Rust side's `in_ranges`, over the same generated table.
  * Linear scanning 741 or 1 608 ranges per character would make every string
  * screen O(n·r); this is the reason the artifact carries sorted ranges and the
  * reason {@link rangeTableIsSorted} exists to assert they are.
+ *
+ * Every probe is counted into {@link rangeProbeCount}, which is how that O(n·r)
+ * sentence became a checked property rather than a comment.
  */
 function inRanges(ranges: readonly number[], codePoint: number): boolean {
   let low = 0;
   let high = ranges.length / 2 - 1;
   while (low <= high) {
+    rangeProbes += 1;
     const middle = (low + high) >> 1;
     const first = ranges[middle * 2] as number;
     const last = ranges[middle * 2 + 1] as number;
@@ -318,6 +364,14 @@ export function scriptDataOf(codePoint: number): ScriptData | undefined {
   let low = 0;
   let high = MANIFEST_SCRIPT_RUNS.length - 1;
   while (low <= high) {
+    // Counted into the SAME instrument as `inRanges`, because this is the
+    // module's SECOND binary search over attacker-reachable input and the
+    // first draft of the probe counter covered only the first. Found by this
+    // unit's census-row generator refusing to emit a row whose replacement text
+    // already existed in the file -- the duplicate being the uninstrumented
+    // loop right here. `identifierScripts` calls this per character, so the
+    // O(log n) claim has to cover both or it covers half the walk.
+    rangeProbes += 1;
     const middle = (low + high) >> 1;
     const run = MANIFEST_SCRIPT_RUNS[middle] as readonly [number, number, string, number];
     if (codePoint < run[0]) {

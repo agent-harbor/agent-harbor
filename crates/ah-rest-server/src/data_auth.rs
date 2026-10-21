@@ -5,7 +5,8 @@
 //!
 //! A *data endpoint* serves the content of a sensitive data source: today
 //! `/api/v1/chat-history/*`, which serves the `llm-chat-history` and
-//! `session-history` sources. On a single-user daemon every other REST route
+//! `session-history` sources, and `/api/v1/account-limits/*`, which serves
+//! the `account-limits` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
 //! configured; data endpoints never do (SDS-AREQ5). They accept:
 //!
@@ -49,6 +50,10 @@ use std::time::{Duration, Instant};
 pub const LLM_CHAT_HISTORY_SOURCE: &str = "llm-chat-history";
 /// The data source of coding-session transcripts and recordings.
 pub const SESSION_HISTORY_SOURCE: &str = "session-history";
+/// The data source of the account limits dashboard: every account's usage-limit
+/// windows and credential expiry (`specs/Account-Limits-Dashboard.md` § REST
+/// API). Account names, aliases and plan tiers are the operator's private data.
+pub const ACCOUNT_LIMITS_SOURCE: &str = "account-limits";
 
 /// `Authorization` scheme of a session capability token.
 pub const SESSION_TOKEN_SCHEME: &str = "AhSessionToken";
@@ -70,19 +75,31 @@ pub const LOGIN_CODE_TTL: Duration = Duration::from_secs(120);
 /// How long a WebUI session or a GUI token stays valid.
 pub const UI_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 /// Upper bound on outstanding UI secrets, so a misbehaving local client that
-/// keeps minting cannot grow the daemon's memory without bound.
-const MAX_OUTSTANDING_UI_SECRETS: usize = 4096;
+/// keeps minting cannot grow the daemon's memory without bound. A mint beyond
+/// it is refused (`503`), which locks every UI out until secrets expire or are
+/// revoked; short-lived clients therefore use connection-bound GUI tokens,
+/// which the control socket revokes when they disconnect ([`UiAuth::revoke`]).
+pub const MAX_OUTSTANDING_UI_SECRETS: usize = 4096;
 
 const BOTH_HISTORY_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
+const ACCOUNT_LIMITS_SOURCES: &[&str] = &[ACCOUNT_LIMITS_SOURCE];
 
 /// The data sources a REST path serves, when it is a data endpoint.
 ///
 /// The unified history endpoint serves both history sources, so a session
 /// token must list both until SDS8 splits per-source views
-/// (`specs/Sensitive-Data-Sources.md`). Future source endpoints register here.
+/// (`specs/Sensitive-Data-Sources.md`). The account limits tree serves the
+/// `account-limits` source (`specs/Account-Limits-Dashboard.md`, AL3). Future
+/// source endpoints register here.
 pub fn data_endpoint_sources(path: &str) -> Option<&'static [&'static str]> {
-    let rest = path.strip_prefix("/api/v1/chat-history")?;
-    (rest.is_empty() || rest.starts_with('/')).then_some(BOTH_HISTORY_SOURCES)
+    const TREES: [(&str, &[&str]); 2] = [
+        ("/api/v1/chat-history", BOTH_HISTORY_SOURCES),
+        ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
+    ];
+    TREES.iter().find_map(|(prefix, sources)| {
+        let rest = path.strip_prefix(prefix)?;
+        (rest.is_empty() || rest.starts_with('/')).then_some(*sources)
+    })
 }
 
 /// Who a data-endpoint request was authenticated as. Inserted into the
@@ -186,6 +203,29 @@ impl UiAuth {
         self.insert(SecretKind::UiSession, UI_SESSION_TTL).map(Some)
     }
 
+    /// Forget the secret `id` names (of any kind) at once, so that it
+    /// authenticates nothing more and no longer counts against
+    /// [`MAX_OUTSTANDING_UI_SECRETS`]. Returns how many secrets are still
+    /// outstanding afterwards. Revoking a secret that is unknown or already
+    /// expired changes nothing else.
+    ///
+    /// The control socket calls it for every connection-bound GUI token when
+    /// the connection that minted it closes (`ah credentials status`), so a
+    /// client that runs every few seconds never accumulates live tokens.
+    pub fn revoke(&self, id: &UiSecretId) -> Result<usize, ServerError> {
+        let mut secrets = self.lock()?;
+        secrets.remove(&id.0);
+        purge_expired(&mut secrets, Instant::now());
+        Ok(secrets.len())
+    }
+
+    /// How many unexpired secrets are outstanding.
+    pub fn outstanding(&self) -> Result<usize, ServerError> {
+        let mut secrets = self.lock()?;
+        purge_expired(&mut secrets, Instant::now());
+        Ok(secrets.len())
+    }
+
     /// Whether `secret` is a live WebUI session or GUI token.
     pub fn authenticate(&self, secret: &str) -> bool {
         let Ok(mut secrets) = self.lock() else {
@@ -226,6 +266,25 @@ impl UiAuth {
         self.secrets
             .lock()
             .map_err(|_| ServerError::Internal("the UI credential store is poisoned".to_string()))
+    }
+}
+
+/// Names a UI secret by its SHA-256 digest, so that a holder that must revoke
+/// it later (the control-socket connection that minted a connection-bound
+/// token) keeps nothing that could be replayed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UiSecretId([u8; 32]);
+
+impl UiSecretId {
+    /// The id of `secret`.
+    pub fn of(secret: &str) -> Self {
+        Self(digest(secret))
+    }
+}
+
+impl std::fmt::Debug for UiSecretId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UiSecretId(..)")
     }
 }
 
@@ -712,6 +771,30 @@ mod tests {
     }
 
     #[test]
+    fn the_account_limits_tree_is_a_data_endpoint_of_its_own_source() {
+        for path in [
+            "/api/v1/account-limits",
+            "/api/v1/account-limits/events",
+            "/api/v1/account-limits/claude%3Awork-a",
+        ] {
+            assert_eq!(
+                data_endpoint_sources(path),
+                Some(ACCOUNT_LIMITS_SOURCES),
+                "{path}"
+            );
+        }
+        assert_eq!(ACCOUNT_LIMITS_SOURCES, [ACCOUNT_LIMITS_SOURCE]);
+        for path in [
+            "/api/v1/account-limitsx",
+            "/api/v1/account-limit",
+            "/account-limits",
+            "/api/v2/account-limits",
+        ] {
+            assert_eq!(data_endpoint_sources(path), None, "{path}");
+        }
+    }
+
+    #[test]
     fn a_login_code_is_single_use_and_is_not_a_session() {
         let auth = UiAuth::new();
         let code = auth.mint(UiCredentialKind::LoginCode).expect("mint");
@@ -750,6 +833,31 @@ mod tests {
             !other.authenticate(&token),
             "a restarted daemon signs every UI out"
         );
+    }
+
+    /// A revoked token authenticates nothing, leaves the other secrets alone
+    /// and stops counting against the cap: a client that mints and revokes
+    /// far more than `MAX_OUTSTANDING_UI_SECRETS` times is never refused.
+    #[test]
+    fn a_revoked_token_is_refused_and_frees_its_place_under_the_cap() {
+        let auth = UiAuth::new();
+        let kept = auth.mint(UiCredentialKind::GuiToken).expect("mint");
+        let revoked = auth.mint(UiCredentialKind::GuiToken).expect("mint");
+        assert_eq!(auth.outstanding().expect("count"), 2);
+        assert_eq!(auth.revoke(&UiSecretId::of(&revoked)).expect("revoke"), 1);
+        assert!(!auth.authenticate(&revoked));
+        assert!(auth.authenticate(&kept), "only the named secret is revoked");
+        assert_eq!(
+            auth.revoke(&UiSecretId::of("never-minted")).expect("revoke"),
+            1,
+            "an unknown secret changes nothing"
+        );
+
+        for _ in 0..MAX_OUTSTANDING_UI_SECRETS + 8 {
+            let token = auth.mint(UiCredentialKind::GuiToken).expect("never over the cap");
+            assert_eq!(auth.revoke(&UiSecretId::of(&token)).expect("revoke"), 1);
+        }
+        assert!(auth.authenticate(&kept));
     }
 
     #[test]

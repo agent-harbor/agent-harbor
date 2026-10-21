@@ -509,6 +509,20 @@ pub struct ServerConfig {
     /// When `None`, AHR event writing is disabled.
     pub recordings_dir: Option<PathBuf>,
 
+    /// The credential registry whose accounts `/api/v1/account-limits` lists
+    /// (`specs/Account-Limits-Dashboard.md` § REST API). Only its account
+    /// names and agents are read, never a stored credential. The daemon sets it
+    /// to its own registry; `None` (a server holding no registry) lists the
+    /// accounts that have stored observations only.
+    pub credential_registry: Option<ah_credentials::CredentialsConfig>,
+
+    /// This device's id (`ah_device_id`), under which the credential expiry
+    /// facts of [`ServerConfig::credential_registry`] are derived and stored
+    /// (milestone AL6, [`crate::account_limits_facts`]). With both set, the
+    /// open server keeps `account_credential_facts` current from the
+    /// registry's local metadata; `None` derives nothing.
+    pub account_limits_device_id: Option<String>,
+
     /// AH rendezvous directory URL used to resolve cross-machine AgentHarborFS host IDs.
     pub rendezvous_url: Option<String>,
 
@@ -1089,6 +1103,8 @@ impl Default for ServerConfig {
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
+            credential_registry: None,
+            account_limits_device_id: None,
             rendezvous_url: None,
             workspace_root: None,
             token_encryption_key_path: None,

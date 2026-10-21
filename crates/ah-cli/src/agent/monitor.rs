@@ -1603,9 +1603,12 @@ mod tests {
     }
 
     /// A tiny deterministic generator, so the interleaving below varies per
-    /// run (the seed is logged) without a dependency.
+    /// run (the seed is logged) without a dependency. Used only by the
+    /// Unix-only drain-endpoint tests.
+    #[cfg(unix)]
     struct Jitter(u64);
 
+    #[cfg(unix)]
     impl Jitter {
         fn next(&mut self, bound: u64) -> u64 {
             self.0 ^= self.0 << 13;
@@ -1636,6 +1639,10 @@ mod tests {
     /// event a claim took while it was not looking, or if the endpoint does
     /// not record a sandboxed monitor's delivery and read the note's position
     /// in one write transaction.
+    ///
+    /// Unix-only: it binds a `notification_drain::NotificationDrainEndpoint`,
+    /// which exists only on Unix, so the Windows test build did not compile.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn the_note_and_the_own_monitor_never_deliver_one_event_twice_under_concurrency() {
         use ah_domain_types::proxy_note::PROXY_INJECT_READER;
@@ -1861,7 +1868,9 @@ mod tests {
 
     /// A daemon database as `ah-server` keeps it — the local schema (the
     /// `sessions` record a drain endpoint resolves) and the notification
-    /// store — holding `session` in `org`.
+    /// store — holding `session` in `org`. Used only by the Unix-only
+    /// drain-endpoint tests.
+    #[cfg(unix)]
     async fn daemon_database(path: &Path, org: &str, session: &str) -> NotificationStore {
         let url = format!("sqlite:{}", path.display());
         drop(
@@ -1882,7 +1891,8 @@ mod tests {
     }
 
     /// The database as a monitor inside a static sandbox sees it: readable,
-    /// every write refused.
+    /// every write refused. Used only by the Unix-only drain-endpoint tests.
+    #[cfg(unix)]
     async fn read_only_pool(path: &Path) -> sqlx::SqlitePool {
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(path)
@@ -1912,6 +1922,10 @@ mod tests {
     /// Fails if a monitor handed an endpoint records through its read-only
     /// database instead (the control's duplicate), or if the endpoint does not
     /// record the session's monitor rows.
+    ///
+    /// Unix-only: it binds a `notification_drain::NotificationDrainEndpoint`,
+    /// which exists only on Unix, so the Windows test build did not compile.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_sandboxed_own_monitor_records_its_deliveries_through_its_endpoint() {
         use ah_domain_types::proxy_note::PROXY_INJECT_READER;

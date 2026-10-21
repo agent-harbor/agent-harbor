@@ -2,7 +2,7 @@
 
 |             |                                                               |
 | ----------- | ------------------------------------------------------------- |
-| Status      | open                                                          |
+| Status      | fixed in repo (`92b080140`); awaiting an ephemeral-runner run |
 | Recorded    | 2026-10-10                                                    |
 | Observed in | agent-harbor `dev` (`4cd27fe47`), PR #649 CI                  |
 | Area        | GARM ephemeral runner image, Rust tests gate, linux_substrate |
@@ -145,6 +145,20 @@ the CI baseline instead of only inside the docker bake, and asserts
 `session.conf` so a future slimming of that package list fails the build. Still
 unconfirmed end to end -- that needs a built image and a guest, and an ephemeral
 guest does not outlive the job that created it.
+
+## Resolution: the daemon now gets the config that ships beside it
+
+`503fcf384`, landed on `agents` in the merge `92b080140` (#635), makes
+`start_private_dbus` pass `--config-file=<prefix>/share/dbus-1/session.conf`,
+resolved from the canonical path of the `dbus-daemon` on PATH, and keep
+`--session` only when no such file exists. The daemon the tests use is the
+Nix-built one from the dev shell, which opens `/etc/dbus-1/session.conf` under
+`--session`; Debian/Ubuntu guests do not have that file, so this removes the
+dependency on the image's session config independently of the vm-harness recipe
+change above. Verified locally with `/etc/dbus-1` hidden in a mount namespace
+(fails without the change, passes with it). Close this once a Rust shard on an
+ephemeral `garm-*` runner passes
+`test_drop_reaps_owned_dbus_and_removes_runtime`.
 
 ## Reproduction
 

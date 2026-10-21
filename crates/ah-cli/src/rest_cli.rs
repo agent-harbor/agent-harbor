@@ -940,6 +940,15 @@ pub(crate) fn strict_local_daemon_ensure_options() -> Result<ah_server::client::
     local_daemon_ensure_options(LocalDaemonEnsureMode::Strict)
 }
 
+/// The same spawn recipe for a read-only observer (`ah credentials status`,
+/// Account Limits AL4): a live daemon of another payload version is used as
+/// it is, never replaced, because reading must not restart a daemon that is
+/// serving sessions.
+pub(crate) fn observer_local_daemon_ensure_options()
+-> Result<ah_server::client::EnsureDaemonOptions> {
+    local_daemon_ensure_options(LocalDaemonEnsureMode::Observer)
+}
+
 fn local_daemon_ensure_options(
     mode: LocalDaemonEnsureMode,
 ) -> Result<ah_server::client::EnsureDaemonOptions> {

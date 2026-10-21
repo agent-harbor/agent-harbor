@@ -320,6 +320,14 @@ impl QwenSessionWatcher {
     }
 }
 
+/// Dropping a running watcher ends its watch task; see
+/// [`super::signal_watch_task_stop`].
+impl Drop for QwenSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
+    }
+}
+
 #[async_trait]
 impl SessionFileWatcher for QwenSessionWatcher {
     fn agent_type(&self) -> AgentType {

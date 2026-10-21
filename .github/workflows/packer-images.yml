@@ -315,26 +315,42 @@ jobs:
           echo "SSH is available."
 
           # Run validation checks inside the VM.
-          SSH_CMD="ssh -o StrictHostKeyChecking=no -p ${SSH_PORT} -i test-key ah@127.0.0.1"
+          SSH_CMD=(ssh -o StrictHostKeyChecking=no -p "${SSH_PORT}" -i test-key ah@127.0.0.1)
 
-          echo "--- Checking ZFS pool ---"
-          ${SSH_CMD} "sudo zpool status tank" || echo "WARNING: ZFS pool check failed"
+          # Every check below is a release gate: a published image that fails
+          # any of them is not shippable. Failures are collected rather than
+          # aborting immediately so the QEMU guest is always torn down (an
+          # early exit would leak a VM on the runner), then the step fails.
+          FAILED_CHECKS=()
+          check() {
+            local description="$1"
+            shift
+            echo "--- ${description} ---"
+            if "$@"; then
+              return 0
+            fi
+            echo "FAILED: ${description}"
+            FAILED_CHECKS+=("${description}")
+          }
 
-          echo "--- Checking ZFS datasets ---"
-          ${SSH_CMD} "sudo zfs list -r tank" || echo "WARNING: ZFS dataset listing failed"
-
-          echo "--- Checking Agent Harbor ---"
-          ${SSH_CMD} "ah --version" || echo "WARNING: ah --version failed"
-          ${SSH_CMD} "ah health --self-test" || echo "WARNING: ah health check failed"
-
-          echo "--- Checking SSH hardening ---"
-          ${SSH_CMD} "grep -c 'PasswordAuthentication no' /etc/ssh/sshd_config" || echo "WARNING: SSH hardening check failed"
+          check "ZFS pool status" "${SSH_CMD[@]}" "sudo zpool status tank"
+          check "ZFS dataset listing" "${SSH_CMD[@]}" "sudo zfs list -r tank"
+          check "ah --version" "${SSH_CMD[@]}" "ah --version"
+          check "ah health --self-test" "${SSH_CMD[@]}" "ah health --self-test"
+          check "SSH hardening (PasswordAuthentication no)" \
+            "${SSH_CMD[@]}" "grep -c 'PasswordAuthentication no' /etc/ssh/sshd_config"
 
           echo "--- Test complete ---"
 
           # Cleanup: stop the VM.
           kill "$(cat qemu-test.pid)" 2>/dev/null || true
           rm -f test-overlay.qcow2 test-key test-key.pub qemu-test.pid
+
+          if [ "${#FAILED_CHECKS[@]}" -gt 0 ]; then
+            echo "ERROR: ${#FAILED_CHECKS[@]} image validation check(s) failed:"
+            printf '  - %s\n' "${FAILED_CHECKS[@]}"
+            exit 1
+          fi
 
           echo "${{ matrix.distro }} image test: PASSED"
 

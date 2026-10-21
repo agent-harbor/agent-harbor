@@ -1,0 +1,919 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah session-file audit`, the import dry run, over synthetic native stores
+//! (`specs/Fleet-Session-Archive.md` §6, milestone FSA1 of
+//! `milestones/2026-10-21-Fleet-Session-Archive.milestones.org`).
+//!
+//! Each test builds a home directory holding a store of every format
+//! `ah session-file` reads (Claude Code, Codex, Gemini CLI, Qwen Code, Grok,
+//! Copilot, AntiGravity, Goose, OpenCode) and runs the real `ah` binary on it
+//! with `--root`, so the audit runs its real discovery, its real worker
+//! processes and the real converters, through all four import phases
+//! (parse, provenance, AHR conversion, index text), against real files:
+//!
+//! - `clean_store_reports_every_format_and_no_failures` is the negative
+//!   control: one well-formed session per format, every record converted,
+//!   zero failures in every phase, and the counts (sessions, files, bytes,
+//!   records) equal to what the fixture holds.
+//! - `planted_faults_are_counted_per_file_and_never_leak_content` adds a
+//!   malformed record (counted, not fatal), unknown record types, a
+//!   converter panic and a worker abort (each caught per file: every other
+//!   session is still audited), an empty transcript (empty, not failed), the
+//!   test pollution an import excludes (Codex `mock-agent` and
+//!   `mock-api-server` rollouts, a temporary working directory; counted
+//!   apart, not as failures) and a file still being written (left out as
+//!   `active`). A secret marker sits in record content, in a tool argument's
+//!   nested `type`, in a working directory, in a project directory name, in
+//!   the extension of a non-session store file, in a version field and in the
+//!   planted panic's message; it must appear (in any letter case) in neither
+//!   the text nor the JSON output, stdout or stderr, and neither may any
+//!   store path. Record type values and field names that are plain
+//!   identifiers are reported by design (they are the format's schema), so
+//!   the marker is not planted there.
+//!
+//! Fixtures are synthetic, written here from each format's documented record
+//! shapes (the watchers' module docs in `crates/ah-agents/src/session_watchers/`);
+//! the Goose and OpenCode SQLite stores are produced by `ah session-file
+//! convert` from a Claude Code session outside the store, by Agent Harbor's
+//! own writers.
+//! No real transcript is read.
+//!
+//! Mock justification: the one stand-in is the panic trigger. No input is
+//! known that makes a converter panic (finding and fixing those is what the
+//! audit is for), so the test plants one through `AH_SESSION_AUDIT_FAULT`, a
+//! fault-injection switch compiled into `ah` and inert unless set
+//! (`session_audit::fault_injection`): `panic:<marker>` panics while auditing
+//! a file containing `<marker>`, with a message quoting the record the way a
+//! real slicing panic would, and `abort:<marker>` aborts the worker process
+//! the way any panic does in a `panic = "abort"` release build. Everything
+//! else is the production code path.
+
+#[path = "common/failure_log.rs"]
+mod failure_log;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, SystemTime};
+
+use failure_log::FailureLog;
+use serde_json::{Value, json};
+
+/// Must never appear in any output.
+const SECRET: &str = "SECRETMARKERzqxv";
+
+const CLAUDE_VERSION: &str = "2.1.300";
+const CODEX_VERSION: &str = "0.153.3";
+const QWEN_VERSION: &str = "0.19.9";
+const COPILOT_VERSION: &str = "1.0.40";
+
+const PANIC_TRIGGER: &str = "AUDITPANICTRIGGER";
+const ABORT_TRIGGER: &str = "AUDITABORTTRIGGER";
+
+/// How long one `ah` run may take before the test fails.
+const AH_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn ah_bin() -> PathBuf {
+    assert_cmd::cargo::cargo_bin!("ah").to_path_buf()
+}
+
+/// A synthetic home directory with native stores in it.
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    /// An empty `HOME` for the `ah` process itself.
+    process_home: PathBuf,
+    /// Native record lines written per agent, for the expected counts.
+    lines: std::collections::BTreeMap<&'static str, u64>,
+    /// Bytes written per agent.
+    bytes: std::collections::BTreeMap<&'static str, u64>,
+    /// Sessions written per agent.
+    sessions: std::collections::BTreeMap<&'static str, u64>,
+}
+
+fn jsonl(records: &[Value]) -> String {
+    records.iter().map(|record| format!("{record}\n")).collect()
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("create fixture directory");
+        let root = dir.path().join("store-home");
+        let process_home = dir.path().join("process-home");
+        std::fs::create_dir_all(&root).expect("create store home");
+        std::fs::create_dir_all(&process_home).expect("create process home");
+        Self {
+            _dir: dir,
+            root,
+            process_home,
+            lines: Default::default(),
+            bytes: Default::default(),
+            sessions: Default::default(),
+        }
+    }
+
+    /// Write a session file of `agent` and count it.
+    fn write(&mut self, agent: &'static str, relative: &str, content: &str) -> PathBuf {
+        let path = self.root.join(relative);
+        std::fs::create_dir_all(path.parent().expect("session file has a parent"))
+            .expect("create session directory");
+        std::fs::write(&path, content).expect("write session file");
+        *self.lines.entry(agent).or_default() +=
+            content.lines().filter(|line| !line.trim().is_empty()).count() as u64;
+        *self.bytes.entry(agent).or_default() += content.len() as u64;
+        *self.sessions.entry(agent).or_default() += 1;
+        path
+    }
+
+    /// The `ah` process's temporary directory.
+    fn process_tmp(&self) -> PathBuf {
+        let tmp = self.process_home.join("tmp");
+        std::fs::create_dir_all(&tmp).expect("create the process temporary directory");
+        tmp
+    }
+
+    /// Run `ah` with an isolated environment and log its output.
+    fn ah(&self, log: &mut FailureLog, label: &str, args: &[&str], fault: Option<&str>) -> Output {
+        let mut command = Command::new(ah_bin());
+        command
+            .args(args)
+            .current_dir(&self.process_home)
+            .env("HOME", &self.process_home)
+            // Its own temporary directory, to check the audit leaves nothing
+            // behind there.
+            .env("TMPDIR", self.process_tmp())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("COPILOT_HOME")
+            .env_remove("GEMINI_DIR")
+            .env_remove("AH_SESSION_AUDIT_FAULT");
+        if let Some(fault) = fault {
+            command.env("AH_SESSION_AUDIT_FAULT", fault);
+        }
+        let output = run_bounded(command, AH_TIMEOUT);
+        log.note(&format!("ah {}", args.join(" ")));
+        log.output(label, &output);
+        output
+    }
+
+    /// Backdate every file, so that none counts as still being written.
+    fn settle(&self) {
+        let past = SystemTime::now() - Duration::from_secs(3600);
+        for entry in walk(&self.root) {
+            let file =
+                std::fs::File::options().write(true).open(&entry).expect("open fixture file");
+            file.set_modified(past).expect("backdate fixture file");
+        }
+    }
+
+    fn audit_json(&self, log: &mut FailureLog, fault: Option<&str>) -> (Output, Value) {
+        let root = self.root.to_string_lossy().into_owned();
+        let output = self.ah(
+            log,
+            "audit --json",
+            &[
+                "session-file",
+                "audit",
+                "--root",
+                &root,
+                "--jobs",
+                "2",
+                "--json",
+            ],
+            fault,
+        );
+        assert!(
+            output.status.success(),
+            "audit --json failed; see the test log"
+        );
+        let report: Value =
+            serde_json::from_slice(&output.stdout).expect("audit --json prints one JSON document");
+        (output, report)
+    }
+
+    fn audit_text(&self, log: &mut FailureLog, fault: Option<&str>) -> Output {
+        let root = self.root.to_string_lossy().into_owned();
+        let output = self.ah(
+            log,
+            "audit",
+            &["session-file", "audit", "--root", &root, "--jobs", "2"],
+            fault,
+        );
+        assert!(output.status.success(), "audit failed; see the test log");
+        output
+    }
+
+    /// The native session of each format, every record of which converts.
+    fn add_clean_sessions(&mut self, log: &mut FailureLog) {
+        self.add_claude(
+            ".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-000000000001.jsonl",
+            "/work/proj",
+            &[],
+        );
+        self.add_codex(
+            ".codex/sessions/2026/10/01/rollout-2026-10-01T00-00-00-0b0e2f8e-2222-4222-8222-000000000002.jsonl",
+            "codex_cli_rs",
+        );
+        self.write(
+            "gemini",
+            ".gemini/tmp/proj/chats/session-2026-10-01T00-00-0b0e2f8e.jsonl",
+            &jsonl(&[
+                json!({"sessionId": "0b0e2f8e-3333-4333-8333-000000000003", "projectHash": "h",
+                       "startTime": "2026-10-01T00:00:00Z", "lastUpdated": "2026-10-01T00:01:00Z"}),
+                json!({"id": "m1", "type": "user", "content": format!("list files {SECRET}"),
+                       "timestamp": "2026-10-01T00:00:01Z"}),
+                json!({"id": "m2", "type": "gemini", "content": "Listing.",
+                       "toolCalls": [{"id": "c1", "name": "run_shell_command",
+                                      "args": {"command": "ls", "type": SECRET},
+                                      "result": format!("out {SECRET}"), "status": "success",
+                                      "timestamp": "2026-10-01T00:00:02Z"}],
+                       "timestamp": "2026-10-01T00:00:02Z"}),
+            ]),
+        );
+        self.write(
+            "qwen",
+            ".qwen/projects/-work-proj/chats/0b0e2f8e-4444-4444-8444-000000000004.jsonl",
+            &jsonl(&[
+                json!({"uuid": "q1", "parentUuid": null, "sessionId": "0b0e2f8e-4444-4444-8444-000000000004",
+                       "timestamp": "2026-10-01T00:00:01Z", "type": "user", "cwd": "/work/proj",
+                       "version": QWEN_VERSION, "message": {"role": "user", "parts": [{"text": format!("hi {SECRET}")}]}}),
+                json!({"uuid": "q2", "parentUuid": "q1", "sessionId": "0b0e2f8e-4444-4444-8444-000000000004",
+                       "timestamp": "2026-10-01T00:00:02Z", "type": "assistant", "cwd": "/work/proj",
+                       "version": QWEN_VERSION, "message": {"role": "model", "parts": [
+                           {"text": "Running."},
+                           {"functionCall": {"id": "f1", "name": "run_shell_command", "args": {"command": SECRET}}}]}}),
+                json!({"uuid": "q3", "parentUuid": "q2", "sessionId": "0b0e2f8e-4444-4444-8444-000000000004",
+                       "timestamp": "2026-10-01T00:00:03Z", "type": "tool_result", "cwd": "/work/proj",
+                       "version": QWEN_VERSION, "message": {"role": "user", "parts": [
+                           {"functionResponse": {"id": "f1", "name": "run_shell_command",
+                                                 "response": {"output": SECRET}}}]}}),
+            ]),
+        );
+        self.write(
+            "grok",
+            ".grok/sessions/%2Fwork%2Fproj/0b0e2f8e-5555-4555-8555-000000000005/chat_history.jsonl",
+            &jsonl(&[
+                json!({"type": "user", "content": [{"type": "text", "text": format!("hi {SECRET}")}]}),
+                json!({"type": "assistant", "content": "Running.",
+                       "tool_calls": [{"id": "t1", "name": "bash", "arguments": format!("{{\"command\":\"{SECRET}\"}}")}]}),
+                json!({"type": "tool_result", "tool_call_id": "t1", "content": SECRET}),
+            ]),
+        );
+        let session = "0b0e2f8e-6666-4666-8666-000000000006";
+        self.write(
+            "copilot",
+            &format!(".copilot/session-state/{session}/events.jsonl"),
+            &jsonl(&[
+                json!({"type": "session.start", "id": "0b0e2f8e-6666-4666-8666-0000000000a1",
+                       "timestamp": "2026-10-01T00:00:00Z", "parentId": null,
+                       "data": {"sessionId": session, "version": 1, "producer": "copilot-agent",
+                                "copilotVersion": COPILOT_VERSION, "startTime": "2026-10-01T00:00:00Z",
+                                "context": {"cwd": "/work/proj"}}}),
+                json!({"type": "user.message", "id": "0b0e2f8e-6666-4666-8666-0000000000a2",
+                       "timestamp": "2026-10-01T00:00:01Z", "parentId": "0b0e2f8e-6666-4666-8666-0000000000a1",
+                       "data": {"content": format!("hi {SECRET}")}}),
+                json!({"type": "assistant.message", "id": "0b0e2f8e-6666-4666-8666-0000000000a3",
+                       "timestamp": "2026-10-01T00:00:02Z", "parentId": "0b0e2f8e-6666-4666-8666-0000000000a2",
+                       "data": {"messageId": "m1", "content": format!("ok {SECRET}")}}),
+            ]),
+        );
+        self.write(
+            "anti-gravity",
+            ".gemini/antigravity/brain/0b0e2f8e-7777-4777-8777-000000000007/.system_generated/logs/transcript_full.jsonl",
+            &jsonl(&[
+                json!({"type": "USER_INPUT", "step_index": 0,
+                       "content": format!("<USER_REQUEST>hi {SECRET}</USER_REQUEST>")}),
+                json!({"type": "PLANNER_RESPONSE", "step_index": 1, "content": "Running.",
+                       "tool_calls": [{"name": "run_command", "args": {"CommandLine": SECRET}}]}),
+                json!({"type": "RUN_COMMAND", "step_index": 2, "content": SECRET}),
+            ]),
+        );
+        // The SQLite formats, written by Agent Harbor's own writers from a
+        // Claude Code session outside the audited home. It has no tool call:
+        // the OpenCode round trip loses tool results (its reader names a
+        // result `<tool>:<call id>`, its call `<call id>`, so they never
+        // pair), a converter defect this audit reports as an
+        // `orphan-tool-result` class and FSA2 fixes. The negative control
+        // must isolate the audit, not depend on that fix.
+        let source = self.write_source_session();
+        self.convert_into(
+            log,
+            &source,
+            "goose",
+            ".local/share/goose/sessions/sessions.db",
+        );
+        self.convert_into(
+            log,
+            &source,
+            "opencode",
+            ".local/share/opencode/opencode.db",
+        );
+    }
+
+    /// A Claude Code session: user, tool call, tool result, answer, plus
+    /// `extra` lines.
+    fn add_claude(&mut self, relative: &str, cwd: &str, extra: &[String]) -> PathBuf {
+        let session = Path::new(relative)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .expect("session file stem")
+            .to_string();
+        let record = |uuid: &str, parent: Option<&str>, kind: &str, message: Value| {
+            json!({"parentUuid": parent, "isSidechain": false, "userType": "external", "cwd": cwd,
+                   "sessionId": session, "version": CLAUDE_VERSION, "type": kind, "message": message,
+                   "uuid": uuid, "timestamp": "2026-10-01T00:00:00.000Z"})
+            .to_string()
+        };
+        let mut lines = vec![
+            record(
+                "c1",
+                None,
+                "user",
+                json!({"role": "user", "content": format!("fix it {SECRET}")}),
+            ),
+            record(
+                "c2",
+                Some("c1"),
+                "assistant",
+                json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                 "input": {"command": SECRET, "type": SECRET}}]}),
+            ),
+            record(
+                "c3",
+                Some("c2"),
+                "user",
+                json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": SECRET}]}),
+            ),
+            record(
+                "c4",
+                Some("c3"),
+                "assistant",
+                json!({"role": "assistant", "content": [
+                {"type": "text", "text": format!("done {SECRET}")}]}),
+            ),
+        ];
+        lines.extend(extra.iter().cloned());
+        let content: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        self.write("claude-code", relative, &content)
+    }
+
+    /// A Claude Code session of a prompt and an answer, outside the audited
+    /// home, to convert into the SQLite formats.
+    fn write_source_session(&self) -> PathBuf {
+        let session = "0b0e2f8e-9999-4999-8999-000000000009";
+        let record = |uuid: &str, parent: Option<&str>, kind: &str, message: Value| {
+            json!({"parentUuid": parent, "isSidechain": false, "userType": "external",
+                   "cwd": "/work/proj", "sessionId": session, "version": CLAUDE_VERSION,
+                   "type": kind, "message": message, "uuid": uuid,
+                   "timestamp": "2026-10-01T00:00:00.000Z"})
+        };
+        let path = self._dir.path().join(format!("sources/{session}.jsonl"));
+        std::fs::create_dir_all(path.parent().expect("source dir")).expect("create source dir");
+        std::fs::write(
+            &path,
+            jsonl(&[
+                record(
+                    "s1",
+                    None,
+                    "user",
+                    json!({"role": "user", "content": format!("hi {SECRET}")}),
+                ),
+                record(
+                    "s2",
+                    Some("s1"),
+                    "assistant",
+                    json!({"role": "assistant", "content": [
+                    {"type": "text", "text": format!("hello {SECRET}")}]}),
+                ),
+            ]),
+        )
+        .expect("write source session");
+        path
+    }
+
+    /// A Codex rollout: meta, prompt, call, output, answer.
+    fn add_codex(&mut self, relative: &str, originator: &str) -> PathBuf {
+        // `rollout-<timestamp>-<id>.jsonl`: the id is the stem's last 36 characters.
+        let stem = Path::new(relative).file_stem().and_then(|stem| stem.to_str()).expect("stem");
+        let id = stem[stem.len() - 36..].to_string();
+        self.write(
+            "codex",
+            relative,
+            &jsonl(&[
+                json!({"timestamp": "2026-10-01T00:00:00Z", "type": "session_meta",
+                       "payload": {"id": id, "cwd": "/work/proj",
+                                   "originator": originator, "cli_version": CODEX_VERSION,
+                                   "timestamp": "2026-10-01T00:00:00Z"}}),
+                json!({"timestamp": "2026-10-01T00:00:01Z", "type": "response_item",
+                       "payload": {"type": "message", "role": "user",
+                                   "content": [{"type": "input_text", "text": format!("hi {SECRET}")}]}}),
+                json!({"timestamp": "2026-10-01T00:00:02Z", "type": "response_item",
+                       "payload": {"type": "function_call", "name": "shell", "call_id": "call_1",
+                                   "arguments": format!("{{\"command\":[\"{SECRET}\"]}}")}}),
+                json!({"timestamp": "2026-10-01T00:00:03Z", "type": "response_item",
+                       "payload": {"type": "function_call_output", "call_id": "call_1", "output": SECRET}}),
+                json!({"timestamp": "2026-10-01T00:00:04Z", "type": "response_item",
+                       "payload": {"type": "message", "role": "assistant",
+                                   "content": [{"type": "output_text", "text": format!("done {SECRET}")}]}}),
+            ]),
+        )
+    }
+
+    /// Convert `source` into a `to` store at `relative`, and count the
+    /// entries the converter reads back from it as its records.
+    fn convert_into(
+        &mut self,
+        log: &mut FailureLog,
+        source: &Path,
+        to: &'static str,
+        relative: &str,
+    ) {
+        let output = self.root.join(relative);
+        std::fs::create_dir_all(output.parent().expect("store has a parent"))
+            .expect("create store dir");
+        let run = self.ah(
+            log,
+            &format!("convert to {to}"),
+            &[
+                "session-file",
+                "convert",
+                &source.to_string_lossy(),
+                "--from",
+                "claude-code",
+                "--to",
+                to,
+                "--allow-missing-cwd",
+                "--output",
+                &output.to_string_lossy(),
+            ],
+            None,
+        );
+        assert!(
+            run.status.success(),
+            "convert to {to} failed; see the test log"
+        );
+        let inspect = self.ah(
+            log,
+            &format!("inspect {to}"),
+            &[
+                "session-file",
+                "inspect",
+                &output.to_string_lossy(),
+                "--agent",
+                to,
+                "--json",
+            ],
+            None,
+        );
+        assert!(
+            inspect.status.success(),
+            "inspect {to} failed; see the test log"
+        );
+        let summary: Value = serde_json::from_slice(&inspect.stdout).expect("inspect --json");
+        let entries = summary["event_count"].as_u64().expect("event_count");
+        assert!(entries > 0, "the {to} store holds no entries");
+        *self.lines.entry(to).or_default() += entries;
+        *self.bytes.entry(to).or_default() += std::fs::metadata(&output).expect("store").len();
+        *self.sessions.entry(to).or_default() += 1;
+    }
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read fixture dir") {
+            let path = entry.expect("fixture dir entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// `command.output()`, killed and failed when it outlives `timeout`.
+fn run_bounded(mut command: Command, timeout: Duration) -> Output {
+    use std::io::Read;
+    use wait_timeout::ChildExt;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ah");
+    let drain = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    };
+    let stdout = drain(Box::new(child.stdout.take().expect("piped stdout")));
+    let stderr = drain(Box::new(child.stderr.take().expect("piped stderr")));
+    let status = match child.wait_timeout(timeout).expect("wait for ah") {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("ah did not finish within {timeout:?}");
+        }
+    };
+    Output {
+        status,
+        stdout: stdout.join().expect("stdout drain"),
+        stderr: stderr.join().expect("stderr drain"),
+    }
+}
+
+/// The report row of `agent` (summed over versions).
+fn agent_counts(report: &Value, agent: &str) -> Value {
+    let mut sum = serde_json::Map::new();
+    for row in report["by_agent_version"].as_array().expect("rows") {
+        if row["agent"] != agent {
+            continue;
+        }
+        for (key, value) in row.as_object().expect("row object") {
+            if let Some(number) = value.as_u64() {
+                let total = sum.get(key).and_then(Value::as_u64).unwrap_or(0) + number;
+                sum.insert(key.clone(), json!(total));
+            }
+        }
+    }
+    Value::Object(sum)
+}
+
+/// Neither the secret marker nor any path into the audited home (session
+/// files are named after working directories) may appear in an audit's
+/// output.
+fn assert_no_content(output: &Output, what: &str, root: &Path) {
+    let root = root.to_string_lossy();
+    for (stream, bytes) in [("stdout", &output.stdout), ("stderr", &output.stderr)] {
+        let text = String::from_utf8_lossy(bytes);
+        // Case-insensitively: the store census lower-cases extensions.
+        assert!(
+            !text.to_ascii_lowercase().contains(&SECRET.to_ascii_lowercase()),
+            "the secret marker appeared on the {stream} of {what}"
+        );
+        assert!(
+            !text.contains(root.as_ref()),
+            "a store path appeared on the {stream} of {what}"
+        );
+    }
+}
+
+const ALL_AGENTS: [&str; 9] = [
+    "claude-code",
+    "codex",
+    "gemini",
+    "qwen",
+    "grok",
+    "copilot",
+    "anti-gravity",
+    "goose",
+    "opencode",
+];
+
+#[test]
+fn clean_store_reports_every_format_and_no_failures() {
+    let mut log = FailureLog::new("session_file_audit", "clean_store");
+    let mut fixture = Fixture::new();
+    fixture.add_clean_sessions(&mut log);
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(&output, "audit --json", &fixture.root);
+    assert_eq!(report["schema"], "ah.session-file-audit.v1");
+    assert_eq!(report["failures"], 0, "a clean store reports no failures");
+    let totals = &report["totals"];
+    for key in [
+        "parse_failures",
+        "record_parse_failures",
+        "panics",
+        "conversion_failures",
+        "timeouts",
+        "ahr_count_mismatches",
+        "unknown_records",
+        "no_event_records",
+        "orphan_tool_results",
+        "sessions_with_unaccounted_records",
+        "provenance_failures",
+        "index_failures",
+        "sessions_without_index_text",
+    ] {
+        assert_eq!(totals[key], 0, "clean store: totals.{key}");
+    }
+    assert_eq!(report["classes"], json!([]), "a clean store has no classes");
+    assert_eq!(report["excluded"], json!([]));
+    assert!(
+        totals["index_tokens"].as_u64().is_some_and(|tokens| tokens > 0),
+        "the index-text phase ran"
+    );
+    // Every store's files are counted by extension, sessions or not.
+    assert_eq!(report["store_files"]["grok"], json!({"jsonl": 1}));
+    assert_eq!(report["store_files"]["opencode"]["db"], 1);
+    for agent in ALL_AGENTS {
+        let counts = agent_counts(&report, agent);
+        assert_eq!(
+            counts["sessions"], fixture.sessions[agent],
+            "{agent} sessions"
+        );
+        assert_eq!(counts["files"], 1, "{agent} files");
+        assert_eq!(counts["bytes"], fixture.bytes[agent], "{agent} bytes");
+        assert_eq!(counts["records"], fixture.lines[agent], "{agent} records");
+        assert_eq!(
+            counts["converted_records"], fixture.lines[agent],
+            "{agent} converted"
+        );
+        assert!(
+            counts["ahr_events"].as_u64().is_some_and(|events| events > 0),
+            "{agent} produced AHR events"
+        );
+    }
+    let versions: Vec<(String, String)> = report["by_agent_version"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| {
+            (
+                row["agent"].as_str().unwrap_or_default().to_string(),
+                row["version"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    for (agent, version) in [
+        ("claude-code", CLAUDE_VERSION),
+        ("codex", CODEX_VERSION),
+        ("qwen", QWEN_VERSION),
+        ("copilot", COPILOT_VERSION),
+        ("grok", "unrecorded"),
+    ] {
+        assert!(
+            versions.contains(&(agent.to_string(), version.to_string())),
+            "{agent} is reported under version {version}: {versions:?}"
+        );
+    }
+
+    let text = fixture.audit_text(&mut log, None);
+    assert_no_content(&text, "audit", &fixture.root);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("Failures: 0 "),
+        "text report states zero failures"
+    );
+}
+
+#[test]
+fn planted_faults_are_counted_per_file_and_never_leak_content() {
+    let mut log = FailureLog::new("session_file_audit", "planted_faults");
+    let mut fixture = Fixture::new();
+    fixture.add_clean_sessions(&mut log);
+    // A malformed record and an unknown record type in an otherwise good
+    // session, in a project directory named after a secret working directory.
+    let summary = json!({"type": "summary", "summary": SECRET, "leafUuid": "c4"}).to_string();
+    fixture.add_claude(
+        &format!(".claude/projects/-work-{SECRET}/0b0e2f8e-1111-4111-8111-000000000011.jsonl"),
+        &format!("/work/{SECRET}"),
+        &[
+            format!("{{\"type\":\"user\",\"message\":\"{SECRET} torn"),
+            summary,
+        ],
+    );
+    // A record type the AntiGravity converter does not know, carrying the
+    // secret as a `type` inside tool arguments, where a record type could
+    // be mistaken for one.
+    fixture.write(
+        "anti-gravity",
+        ".gemini/antigravity/brain/0b0e2f8e-7777-4777-8777-000000000017/.system_generated/logs/transcript_full.jsonl",
+        &jsonl(&[
+            json!({"type": "USER_INPUT", "step_index": 0, "content": format!("<USER_REQUEST>{SECRET}</USER_REQUEST>")}),
+            json!({"type": "NEW_STEP_KIND", "step_index": 1,
+                   "tool_calls": [{"name": "run_command", "args": {"type": SECRET}}]}),
+        ]),
+    );
+    // A converter panic and a worker abort, one file each.
+    fixture.add_claude(
+        ".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-000000000012.jsonl",
+        "/work/proj",
+        &[json!({"type": "user", "message": {"role": "user", "content": format!("{PANIC_TRIGGER} {SECRET}")}}).to_string()],
+    );
+    fixture.add_claude(
+        ".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-000000000013.jsonl",
+        "/work/proj",
+        &[
+            json!({"type": "user", "message": {"role": "user", "content": ABORT_TRIGGER}})
+                .to_string(),
+        ],
+    );
+    // Test pollution: a mock-agent rollout, and a session in a temporary
+    // directory with a malformed record that must not count as a failure.
+    fixture.add_codex(
+        ".codex/archived_sessions/rollout-2026-10-02T00-00-00-0b0e2f8e-2222-4222-8222-000000000022.jsonl",
+        "mock-agent",
+    );
+    fixture.add_claude(
+        ".claude/projects/-tmp-ah-test/0b0e2f8e-1111-4111-8111-000000000014.jsonl",
+        "/tmp/ah-test-1/repo",
+        &["{not json".to_string()],
+    );
+    // A rollout of Agent Harbor's mock API server: test pollution too.
+    fixture.add_codex(
+        ".codex/sessions/2026/10/03/rollout-2026-10-03T00-00-00-0b0e2f8e-2222-4222-8222-000000000033.jsonl",
+        "mock-api-server",
+    );
+    // An empty transcript: nothing to convert, and not a failure.
+    fixture.write(
+        "claude-code",
+        ".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-000000000016.jsonl",
+        "",
+    );
+    // A file that is not a session, its extension the secret: the store
+    // census counts it by extension, which must not name it.
+    std::fs::write(
+        fixture.root.join(format!(".claude/projects/-work-proj/notes.{SECRET}")),
+        "x",
+    )
+    .expect("write a non-session store file");
+    // A version field carrying the secret is no version: the session is
+    // reported under `unrecorded`.
+    fixture.write(
+        "qwen",
+        ".qwen/projects/-work-proj/chats/0b0e2f8e-4444-4444-8444-000000000044.jsonl",
+        &jsonl(&[
+            json!({"uuid": "q1", "parentUuid": null, "sessionId": "0b0e2f8e-4444-4444-8444-000000000044",
+                   "timestamp": "2026-10-01T00:00:01Z", "type": "user", "cwd": "/work/proj",
+                   "version": format!("0.1.{SECRET}"),
+                   "message": {"role": "user", "parts": [{"text": "hi"}]}}),
+        ]),
+    );
+    fixture.settle();
+    // Still being written: left out as active.
+    let mut active = fixture.root.clone();
+    active.push(".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-000000000015.jsonl");
+    std::fs::write(&active, "{\"type\":\"user\"}\n").expect("write active session");
+
+    let fault = format!("panic:{PANIC_TRIGGER};abort:{ABORT_TRIGGER}");
+    let (output, report) = fixture.audit_json(&mut log, Some(&fault));
+    assert_no_content(&output, "audit --json with planted faults", &fixture.root);
+
+    // Every session of every format was still audited despite the panic and
+    // the abort. Claude Code: the clean session, the malformed one, the
+    // panic, the abort and the empty one (the temporary-cwd one is excluded,
+    // the active one skipped). Codex: the clean rollout (both mock ones are
+    // excluded). Qwen and AntiGravity: the clean session and the planted one.
+    for (agent, sessions) in [
+        ("claude-code", 5),
+        ("codex", 1),
+        ("gemini", 1),
+        ("qwen", 2),
+        ("grok", 1),
+        ("copilot", 1),
+        ("anti-gravity", 2),
+        ("goose", 1),
+        ("opencode", 1),
+    ] {
+        assert_eq!(
+            agent_counts(&report, agent)["sessions"],
+            sessions,
+            "{agent} sessions audited despite the planted faults"
+        );
+    }
+    assert!(
+        report["by_agent_version"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .any(|row| row["agent"] == "qwen" && row["version"] == "unrecorded"),
+        "a version field that is no version is reported as unrecorded"
+    );
+    assert_eq!(
+        report["store_files"]["claude-code"]["<other>"], 1,
+        "an unknown extension is counted, not named"
+    );
+    let claude = agent_counts(&report, "claude-code");
+    assert_eq!(
+        claude["empty_sessions"], 1,
+        "the empty transcript is empty, not failed"
+    );
+    assert_eq!(
+        claude["panics"], 2,
+        "one panic and one abort, each caught per file"
+    );
+    assert_eq!(
+        claude["record_parse_failures"], 1,
+        "the malformed record is counted"
+    );
+    assert_eq!(
+        claude["parse_failures"], 0,
+        "a malformed record is not fatal to its session"
+    );
+    assert_eq!(
+        claude["unknown_records"], 1,
+        "the summary record is unknown"
+    );
+    assert_eq!(report["failures"], 3, "panic + abort + malformed record");
+    let codex = agent_counts(&report, "codex");
+    assert_eq!(
+        codex["sessions"], 1,
+        "the mock-agent rollout is not counted as codex work"
+    );
+
+    let classes = report["classes"].as_array().expect("classes");
+    let find = |kind: &str| {
+        classes
+            .iter()
+            .filter(|class| class["kind"] == kind)
+            .map(|class| class["signature"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(find("malformed"), vec!["malformed-json".to_string()]);
+    let panics = find("panic");
+    assert_eq!(panics.len(), 2, "two panic classes: {panics:?}");
+    assert!(
+        panics
+            .iter()
+            .any(|signature| signature.starts_with("session_file_audit/session_audit.rs:")),
+        "the unwinding panic is located in the code: {panics:?}"
+    );
+    assert!(
+        panics.iter().any(|signature| signature.starts_with("worker-exited:")),
+        "the abort is reported as a dead worker: {panics:?}"
+    );
+    let unknown_of = |agent: &str| {
+        classes
+            .iter()
+            .find(|class| class["kind"] == "unknown" && class["agent"] == agent)
+            .unwrap_or_else(|| panic!("an unknown-record class for {agent}"))
+    };
+    let unknown = unknown_of("claude-code");
+    assert_eq!(unknown["signature"], "type=summary");
+    assert_eq!(unknown["fields"], json!(["leafUuid", "summary", "type"]));
+    assert_eq!(unknown["failure"], false);
+    let agy_unknown = unknown_of("anti-gravity");
+    assert_eq!(agy_unknown["signature"], "type=NEW_STEP_KIND");
+    assert_eq!(
+        agy_unknown["fields"],
+        json!([
+            "step_index",
+            "tool_calls",
+            "tool_calls[].args",
+            "tool_calls[].name",
+            "type"
+        ])
+    );
+
+    let excluded = report["excluded"].as_array().expect("excluded");
+    let reasons: Vec<(String, String, u64, u64)> = excluded
+        .iter()
+        .map(|row| {
+            (
+                row["agent"].as_str().unwrap_or_default().to_string(),
+                row["reason"].as_str().unwrap_or_default().to_string(),
+                row["sessions"].as_u64().unwrap_or_default(),
+                row["sessions_with_failures"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            ("claude-code".to_string(), "temporary-cwd".to_string(), 1, 1),
+            (
+                "codex".to_string(),
+                "mock-agent-originator".to_string(),
+                2,
+                0
+            ),
+        ]
+    );
+    let skipped = report["skipped"].as_array().expect("skipped");
+    assert_eq!(
+        skipped,
+        &vec![json!({"agent": "claude-code", "reason": "active", "files": 1})]
+    );
+
+    let text = fixture.audit_text(&mut log, Some(&fault));
+    assert_no_content(&text, "audit with planted faults", &fixture.root);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("Failures: 3 "),
+        "text report counts the planted failures"
+    );
+    assert!(
+        text.contains("worker-exited:"),
+        "text report names the abort's class"
+    );
+    // The aborted worker's scratch files went with the audit's.
+    let leftovers: Vec<_> = std::fs::read_dir(fixture.process_tmp())
+        .expect("read the process temporary directory")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(leftovers.is_empty(), "the audit left {leftovers:?} behind");
+}

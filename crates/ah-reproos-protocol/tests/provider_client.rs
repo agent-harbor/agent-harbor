@@ -16,13 +16,14 @@
 mod support;
 
 use ah_reproos_protocol::cbor::{self, Value};
-use ah_reproos_protocol::client::{
-    ProviderClient, ProviderRequest, ResponseBody, decode_response, read_frame,
-};
+#[cfg(unix)]
+use ah_reproos_protocol::client::{ProviderClient, ResponseBody, read_frame};
+use ah_reproos_protocol::client::{ProviderRequest, decode_response};
 use ah_reproos_protocol::{
-    Family, Grant, OpStatus, Operation, OperationKind, Plan, RefusalReason, frame, hex, plan_id,
-    result_id,
+    Family, Grant, OpStatus, Operation, OperationKind, Plan, RefusalReason, hex, result_id,
 };
+#[cfg(unix)]
+use ah_reproos_protocol::{frame, plan_id};
 use support::TestLog;
 
 fn sample_plan() -> Plan {

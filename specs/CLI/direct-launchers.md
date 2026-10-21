@@ -8,11 +8,13 @@
 
 Top-level commands that launch specific third-party agent software directly with sandbox, recording, and agent configuration handled automatically. Each agent gets its own subcommand. `ah amp` and `ah qwen` are the same class of command as `ah codex`, `ah claude`, `ah gemini`, and the other `ah <agent>` launchers.
 
-These commands handle three responsibilities:
+These commands handle five responsibilities in **minimal-impact mode** by default (so users can simply prepend `ah` to their existing agent commands, e.g. `ah claude ...`):
 
-1. **Agent configuration** — selecting the right agent type, model, MCP servers, and passing through extra flags to the underlying agent CLI.
-2. **Sandbox setup** — sandbox is **enabled by default** (unlike `ah agent start` where it is opt-in). Use `--no-sandbox` to disable.
-3. **Session recording** — the command wraps execution with recording and persists the recording (equivalent to `ah agent record`).
+1. **Agent configuration & native TUI** — selecting the right agent type, model, MCP servers, preserving the agent's native TUI (`--agent-ui-style native`), and passing through extra flags to the underlying agent CLI.
+2. **In-place working copy** — defaults to `--working-copy in-place` so the agent operates directly in the current checkout with zero workflow disruption (automatically upgrading to `isolated` when `--from-snapshot` or `--starting-point` is passed, or when `--branch` targets an isolated branch).
+3. **Sandbox setup with native bypass mirroring** — Agent Harbor's local OS sandbox (`--sandbox-type local`) is **enabled by default** (unlike `ah agent start` where it is opt-in). Use `--no-sandbox` to disable. Furthermore, if the user disables the third-party agent's native sandbox / permission prompts on the `ah <agent>` command line (either directly, e.g. `ah claude --dangerously-skip-permissions ...`, or after `--`, e.g. `ah claude ... -- --dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `--yolo`, `--allow-all`, etc.), Agent Harbor automatically runs with its own sandbox disabled (`--no-sandbox`) while still passing the bypass flag to the third-party agent.
+4. **Anti-halting supervision** — live anti-halting monitoring is enabled by default (`--no-monitoring` disables it), catching stalled turns, prompt loops, and silent background termination.
+5. **Session recording, remote control & session persistence** — the command wraps execution with AHR session recording (`events.ahr` / `recording.ahr`). When a remote server is configured (`startup.remote_server`, `network.service_base_url`, `AH_REMOTE_SERVER`, `AH_REST_BASE_URL`, or `[servers.<name>]`) and the user is logged in (`ah login`), the local daemon automatically enrolls the host for remote control over QUIC and streams session recordings (`AhrUploader`) and workspace state to the remote server.
 
 These commands are **not** responsible for workspace snapshot/branch setup — that is handled by the TUI/task system that invokes them. The intent is for the existing `ah agent record "ah agent start ..."` flow to eventually invoke these commands instead, once integration tests verify behavioral parity.
 

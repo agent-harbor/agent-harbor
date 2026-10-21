@@ -210,6 +210,11 @@ pub fn unmeasurable_shell(
 /// the project documents under every root this session could present —
 /// **the agent's cwd as well as the workspace root**, because Claude Code
 /// roots `projectSettings` at the cwd.
+///
+/// `cwd` is wanted twice over: the project documents are rooted at it, and
+/// so is the user-level directory whenever Claude Code's `be()` resolves to
+/// a relative path (an empty or relative `CLAUDE_CONFIG_DIR`). See
+/// [`crate::claude_code_settings::config_dir`].
 #[must_use]
 pub fn claude_code_settings_sources(
     env: &dyn Fn(&str) -> Option<OsString>,
@@ -221,8 +226,8 @@ pub fn claude_code_settings_sources(
         &settings::managed_settings_dirs(),
         settings::managed_preferences_dir().as_deref(),
     );
-    sources.extend(settings::remote_managed_sources(env));
-    sources.extend(settings::user_source(env));
+    sources.extend(settings::remote_managed_sources(env, cwd));
+    sources.push(settings::user_source(env, cwd));
     sources.extend(settings::project_sources(&settings::project_roots(
         cwd,
         workspace_root,

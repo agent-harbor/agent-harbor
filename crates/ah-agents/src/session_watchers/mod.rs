@@ -81,6 +81,9 @@ pub mod copilot;
 pub mod gemini;
 pub mod goose;
 pub mod grok;
+pub mod one_shot;
+#[cfg(test)]
+mod one_shot_tests;
 pub mod opencode;
 pub mod qwen;
 pub mod recorder_ingest;
@@ -106,6 +109,7 @@ pub use copilot::CopilotSessionWatcher;
 pub use gemini::GeminiSessionWatcher;
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
+pub use one_shot::{holds_recognized_records, read_complete_session_file};
 pub use opencode::{OpenCodeSessionWatcher, OpenCodeSqliteSession};
 pub use qwen::QwenSessionWatcher;
 
@@ -364,8 +368,32 @@ pub enum SessionWatcherError {
     Timeout,
 }
 
+impl SessionWatcherError {
+    /// The byte offset of the entry that failed to parse, for a parse error.
+    pub fn offset(&self) -> Option<u64> {
+        match self {
+            Self::JsonParse { offset, .. } => Some(*offset),
+            _ => None,
+        }
+    }
+}
+
 /// Result type for session watcher operations.
 pub type SessionWatcherResult<T> = Result<T, SessionWatcherError>;
+
+/// One session of a SQLite store that holds many (OpenCode `opencode.db`,
+/// Goose `sessions.db`), as a reader that covers the whole store lists it
+/// (`ah session-file audit`, `specs/Fleet-Session-Archive.md` §6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteStoreSession {
+    /// The session's id, to pin a watcher to.
+    pub id: String,
+    /// The working directory its row records, when it records one.
+    pub cwd: Option<String>,
+    /// How many messages the store holds for it. A session with none has
+    /// nothing to convert.
+    pub message_count: u64,
+}
 
 /// Counts the entries a line-oriented watcher could not parse.
 ///
@@ -375,10 +403,17 @@ pub type SessionWatcherResult<T> = Result<T, SessionWatcherError>;
 /// reports the count once in its summary: a file that is mostly unparseable
 /// would otherwise flood the terminal with one warning per line
 /// (`specs/Native-Session-Migration.md` R2).
+///
+/// It also remembers the byte offsets of the failed entries (up to
+/// [`EntryParseFailures::MAX_RECORDED_OFFSETS`]), so that a reader that
+/// accounts for every record of a file, such as `ah session-file audit`
+/// (`specs/Fleet-Session-Archive.md` §6), can tell which records the watcher
+/// rejected without seeing the error text, which may quote the record.
 #[derive(Debug, Default)]
 pub struct EntryParseFailures {
     count: std::sync::atomic::AtomicU64,
     quiet: std::sync::atomic::AtomicBool,
+    offsets: std::sync::Mutex<Vec<u64>>,
 }
 
 impl EntryParseFailures {
@@ -392,9 +427,21 @@ impl EntryParseFailures {
         self.quiet.store(quiet, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// How many failed-entry offsets are remembered. A file with more
+    /// failures than this is still counted in full by [`Self::count`].
+    pub const MAX_RECORDED_OFFSETS: usize = 100_000;
+
     /// Count one failure, and log it unless quiet.
     pub fn record(&self, watcher: &str, offset: Option<u64>, error: &dyn std::fmt::Display) {
         self.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(offset) = offset {
+            // A poisoned lock only means another recorder panicked mid-push;
+            // the vector is still a valid list of offsets.
+            let mut offsets = self.offsets.lock().unwrap_or_else(|poison| poison.into_inner());
+            if offsets.len() < Self::MAX_RECORDED_OFFSETS {
+                offsets.push(offset);
+            }
+        }
         let offset = offset.map(|offset| format!(" at offset {offset}")).unwrap_or_default();
         if self.quiet.load(std::sync::atomic::Ordering::Relaxed) {
             tracing::trace!("{watcher}: Error parsing entry{offset}: {error}");
@@ -406,6 +453,12 @@ impl EntryParseFailures {
     /// Failures recorded so far.
     pub fn count(&self) -> u64 {
         self.count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The byte offsets of the failed entries that carried one, in the order
+    /// they failed (at most [`Self::MAX_RECORDED_OFFSETS`]).
+    pub fn offsets(&self) -> Vec<u64> {
+        self.offsets.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
     }
 }
 
@@ -439,7 +492,9 @@ pub trait SessionFileWatcher: Send + Sync {
     /// Stop watching the session file.
     ///
     /// This method should be called to clean up resources when monitoring
-    /// is no longer needed.
+    /// is no longer needed. Dropping a running watcher also ends its task
+    /// ([`signal_watch_task_stop`]), but only `stop` followed by a drain of
+    /// the channel ([`stop_and_drain`]) delivers what the watcher still holds.
     async fn stop(&mut self) -> SessionWatcherResult<()>;
 
     /// Check if the watcher is currently running.
@@ -457,11 +512,11 @@ pub trait SessionFileWatcher: Send + Sync {
     /// Whether the watcher has consumed everything the watched source
     /// currently holds.
     ///
-    /// This is the signal a caller waits on when the agent process has exited
-    /// and it needs to know that the tail of the session file has been
-    /// forwarded before it stops the watcher. Waiting on it is event-driven:
-    /// poll it at a short interval under a generous deadline, and the wait
-    /// ends as soon as the watcher actually catches up.
+    /// It includes the records the watcher holds back: a watcher whose causal
+    /// gate holds a record is not caught up. A consumer that is about to stop
+    /// the watcher waits on [`Self::has_read_to_end`] instead, and then drains
+    /// the channel until it closes ([`stop_and_drain`]); waiting here would
+    /// wait for the hold's wall clock.
     ///
     /// The default implementation is correct for every watcher whose
     /// [`Self::current_offset`] is a **byte** offset into a single append-only
@@ -479,11 +534,118 @@ pub trait SessionFileWatcher: Send + Sync {
     /// `current_offset` counts emitted events and whose watched path is a
     /// SQLite database.
     fn is_caught_up(&self) -> bool {
-        match std::fs::metadata(self.session_path()) {
-            Ok(metadata) => self.current_offset() >= metadata.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => false,
-        }
+        byte_offset_reached_end(self.session_path(), self.current_offset())
+    }
+
+    /// Declare, before [`Self::start`], that the source is a complete file to
+    /// be read once rather than a live one to be tailed.
+    ///
+    /// Reading a finished file must not depend on the wall clock: a watcher
+    /// that bounds a wait by time because more input may still arrive (Claude
+    /// Code's causal gate, [`ParentChainGate`]) waits for the end of the input
+    /// instead, and the reader stops it there ([`read_complete_session_file`]).
+    /// Watchers whose live behaviour is already right for a complete file keep
+    /// the default, which does nothing. Live tailing never calls this.
+    fn prepare_complete_read(&mut self) {}
+
+    /// Whether the watcher has read the whole source once: every byte (or
+    /// row) the source held has gone through the parser, although records the
+    /// watcher deliberately holds back may not have been forwarded yet.
+    ///
+    /// This, not [`Self::is_caught_up`], is what a consumer waits for before
+    /// it stops the watcher: a one-shot read of a complete file, and a live
+    /// consumer whose session has ended (the recorder, the in-VM replay).
+    /// `is_caught_up` also waits for held records to be released, which at
+    /// the end of a session means waiting for input that will never arrive,
+    /// or for a wall-clock limit: a Claude Code record whose parent lives in
+    /// another file, an OpenCode message that was never finished, a last line
+    /// without a newline. Stopping at the end of input instead, and reading
+    /// the channel until the watcher closes it ([`stop_and_drain`]), gets the
+    /// held records out and stops waiting for the incomplete ones.
+    ///
+    /// The default is [`Self::is_caught_up`], which is the same thing for a
+    /// watcher that holds nothing back. A watcher that holds records back
+    /// must override this.
+    fn has_read_to_end(&self) -> bool {
+        self.is_caught_up()
+    }
+}
+
+/// Stop `watcher` and collect, in order, every event it still yields on `rx`
+/// (the receiver its [`SessionFileWatcher::start`] returned) until the watcher
+/// closes the channel.
+///
+/// This is how every consumer ends a watch, one-shot or live. Stopping is what
+/// releases the records a watcher holds back: Claude Code's causal gate
+/// ([`ParentChainGate`]) drains whatever still waits for a parent (a sub-agent
+/// transcript's first record, the root of a resumed, forked or compacted
+/// session). Those records reach the channel only after `stop`, so a consumer
+/// that stops reading at `stop` loses them. The channel closes once the
+/// watcher's task has sent them and exited; every watcher's `stop` ends that
+/// task, so the drain ends. A record the source never completed (a last line
+/// without its newline, an OpenCode part still streaming) is not forwarded:
+/// the consumer stops waiting for it rather than receiving it.
+///
+/// A live consumer stops a watcher once it has read its source to the end
+/// ([`SessionFileWatcher::has_read_to_end`]) or its own deadline has passed.
+/// It does not wait for time-bounded holds such as
+/// [`CAUSAL_HOLD_LIMIT`] to expire: this drain is what delivers what they
+/// hold, in order and without a race against their clock.
+///
+/// # Errors
+///
+/// The watcher's stop error. The channel is not drained then: a watcher that
+/// failed to stop may never close it.
+pub async fn stop_and_drain(
+    watcher: &mut dyn SessionFileWatcher,
+    rx: &mut mpsc::Receiver<SessionFileEvent>,
+) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+    watcher.stop().await?;
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        events.push(event);
+    }
+    Ok(events)
+}
+
+/// End a running watcher's background task when its handle is dropped.
+///
+/// Every watcher's `Drop` calls this with its `running` flag and the shutdown
+/// sender that `start` stored. A watch task otherwise outlives a dropped
+/// handle: it polls its source until it next fails to send an event, which
+/// for a source that stops growing is never. Callers that drop watchers
+/// without stopping them (an aborted forwarding task, a consumer that stops
+/// reading) would leak one polling task per watcher.
+///
+/// Only the handle `start` was called on holds the sender, so the internal
+/// handles a watch loop builds for itself, and a handle already stopped, do
+/// nothing here. Setting `running` is what every watch loop checks on each
+/// pass; the shutdown signal is sent too where the channel has room, for the
+/// loops that look only at it. `Drop` cannot await, so unlike
+/// [`SessionFileWatcher::stop`] this does not wait for the signal to be
+/// accepted.
+pub(crate) fn signal_watch_task_stop(
+    running: &std::sync::atomic::AtomicBool,
+    shutdown_tx: &mut Option<mpsc::Sender<()>>,
+) {
+    if let Some(tx) = shutdown_tx.take() {
+        running.store(false, std::sync::atomic::Ordering::Relaxed);
+        let _ = tx.try_send(());
+    }
+}
+
+/// Whether a watcher that has consumed `offset` bytes of `path` has reached
+/// its end: the rule behind [`SessionFileWatcher::is_caught_up`] for a watcher
+/// whose offset is a byte offset into a single append-only file.
+///
+/// A missing file counts as consumed: there is nothing left in it. A
+/// `metadata` failure that cannot be classified counts as not consumed, so a
+/// caller keeps waiting rather than truncating a read on a transient error.
+pub(crate) fn byte_offset_reached_end(path: &Path, offset: u64) -> bool {
+    match std::fs::metadata(path) {
+        Ok(metadata) => offset >= metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
     }
 }
 
@@ -491,10 +653,12 @@ pub trait SessionFileWatcher: Send + Sync {
 /// gives up and releases it in file order.
 ///
 /// Five seconds matches the recorder's fusion correlation timeout
-/// (`ah-tui` `record.rs`, `EventFusionConfig::correlation_timeout`) and stays
-/// under [`recorder_ingest`]'s 10 s watcher drain budget, so a held record is
-/// always released while both the fusion buffer and the drain loop can still
-/// act on it.
+/// (`ah-tui` `record.rs`, `EventFusionConfig::correlation_timeout`), so a
+/// record released mid-session can still be correlated. The limit only
+/// matters while the session runs: when a consumer ends the watch it stops
+/// the watcher, which releases whatever is still held at once, and drains the
+/// channel until it closes ([`stop_and_drain`]). No consumer relies on this
+/// clock expiring before its own deadline.
 pub const CAUSAL_HOLD_LIMIT: Duration = Duration::from_secs(5);
 
 /// Restores the CAUSAL order of a `parentUuid`-threaded session file.
@@ -534,6 +698,12 @@ pub const CAUSAL_HOLD_LIMIT: Duration = Duration::from_secs(5);
 ///   compaction root — is released in file order after [`CAUSAL_HOLD_LIMIT`].
 /// - Timestamps are re-stamped on release so a downstream consumer that reads
 ///   `detected_at` never sees time run backwards.
+/// - For a one-shot read of a complete file ([`Self::for_complete_file`]) the
+///   gate knows every `uuid` the file holds. A record whose parent is not
+///   among them is a root, and passes at once, in file order; a record whose
+///   parent comes later in the file waits for it, however long reading takes.
+///   No wait is bounded by time, so the order of a complete read does not
+///   depend on how fast the host is.
 ///
 /// The gate is pure and clock-injected: callers pass `now`, so tests do not
 /// sleep. It lives here rather than in the Claude watcher because Qwen's
@@ -549,6 +719,9 @@ pub struct ParentChainGate {
     /// The `detected_at` of the most recently released event, so re-stamping
     /// can keep the stream monotonic.
     last_emitted: Option<DateTime<Utc>>,
+    /// For a complete file: every `uuid` it holds. A parent outside this set
+    /// will never arrive, so a record pointing at it is not held.
+    file_uuids: Option<HashSet<String>>,
 }
 
 #[derive(Debug)]
@@ -563,6 +736,24 @@ impl ParentChainGate {
     /// A gate that has seen nothing.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A gate for a one-shot read of a complete file whose records carry
+    /// `file_uuids`.
+    ///
+    /// A record whose parent is not in `file_uuids` (the first record of a
+    /// sub-agent transcript, whose parent is in the parent session's file; a
+    /// resumed, forked or compacted session's root) passes at once instead of
+    /// waiting for [`CAUSAL_HOLD_LIMIT`]: the file is complete, so that parent
+    /// will never arrive. A record whose parent IS in the file still waits for
+    /// it, so an inverted batch is put back in causal order. The caller does
+    /// not call [`Self::release_expired`]; [`Self::drain`] at the end of the
+    /// input releases whatever a malformed chain (a cycle) still holds.
+    pub fn for_complete_file(file_uuids: HashSet<String>) -> Self {
+        Self {
+            file_uuids: Some(file_uuids),
+            ..Self::default()
+        }
     }
 
     /// Record a `uuid` as seen WITHOUT emitting anything.
@@ -594,6 +785,15 @@ impl ParentChainGate {
             (None, _) => None,
             (Some(_), None) => None,
             (Some(_), Some(parent)) if self.seen.contains(parent) => None,
+            // A complete file that does not hold the parent never will.
+            (Some(_), Some(parent))
+                if self
+                    .file_uuids
+                    .as_ref()
+                    .is_some_and(|file_uuids| !file_uuids.contains(parent)) =>
+            {
+                None
+            }
             (Some(_), Some(parent)) => Some(parent.clone()),
         };
 
@@ -1184,6 +1384,8 @@ mod tests {
         failures.set_quiet(true);
         failures.record("Test", None, &"bad line");
         assert_eq!(failures.count(), 2);
+        // Only the failure that carried an offset is located.
+        assert_eq!(failures.offsets(), vec![3]);
     }
 
     #[test]

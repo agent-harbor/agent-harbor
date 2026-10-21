@@ -1687,6 +1687,66 @@ principal, metadata-only on every path):
 - `POST /api/v1/credentials/:id/reset` — clear a provider-side usage meter
   (refused with `400` when the provider has no reset)
 
+### Account Limits Page (`/portal/account-limits`)
+
+> **Full specification**: [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)
+> § WebUI dashboard. Implemented by the `AccountLimitsDashboard` component over
+> the framework-free view model
+> [account-limits-vm.ts](../webui/shared/src/viewmodel/account-limits-vm.ts)
+> (Account-Limits-Dashboard AL5). Nav label: **Account limits**.
+
+One card per account of the credential registry, with every usage-limit window
+the account's provider enforces and the account's credential expiry. It is not
+a tab of the Credentials page, and it is unrelated to `/portal/usage` (Agent
+Harbor's own billing usage). The page is read-only until AL11 adds a
+**Refresh** button.
+
+- **Order and filters.** Accounts are grouped by limit provider and listed by
+  account id. A **Soonest available** toggle lists every account flat in the
+  four-group availability order (available now and fresh, lowest peak usage
+  first; available now but stale; available at a known time, earliest first;
+  unknown). Filters by provider and by state (available, limited, signed out,
+  stale).
+- **Meters.** One per window (5-hour, weekly, scoped windows such as
+  `Weekly · opus`, …): label, percent bar (`role="meter"`), used/limit when the
+  provider gives counts, and a reset countdown that ticks every second against
+  the server's clock, re-based on every list and SSE event. The bar is colored by
+  status (ok, warning, limited, unknown) and the percentage is always written
+  beside it. A **held** window reads "limited until 14:05 (in 22m)". A
+  **rolled-over** window shows "reset 14:05 — not observed since" with a dashed,
+  empty bar and "0% (presumed)"; the page applies that transition itself when a
+  reset passes while it is open. A **credits** window shows its balance
+  (`50.00 credits`, `12.50 USD`, `unlimited`), never a percentage.
+- **Availability badge.** "Available now", "Available now (stale)",
+  "Available in 22m", or "Unknown (signed out / no observations yet / …)".
+- **Provenance.** The newest observation's source (proxy, provider API,
+  browser, agent output, legacy import), its age, a fresh/stale badge and the
+  observing device. Collector problems show as notes ("Backoff until 14:20
+  (provider throttled)", "Collector needs update (drift)").
+- **Credential.** The newest device's signed-in state, credential kind, plan
+  tier, last verification, and expiry rows (access token, refresh token — "not
+  stated" for a rotating token without one — issued token, browser session),
+  each with the Credentials page's `expirySeverity`. Enrolled factors (kind and
+  label only). Other devices collapse behind "N more devices". Until AL6
+  derives credential facts, most accounts show "Credential expiry not recorded
+  yet".
+- **States.** "No limit source" for a provider that exposes no limits (a state,
+  not an error); "No limit observed yet" for an account nothing has observed.
+- **Live updates.** The page reads `GET /api/v1/account-limits`, then
+  subscribes to `GET /api/v1/account-limits/events` and applies
+  `window_updated` / `credentials_updated` in place (an event for an account the
+  list does not hold re-reads the list). While the stream is unavailable it
+  re-reads the list every 60 s. A header indicator reads "Live" or "Updating
+  every 60 s".
+- **Sign-in notice.** The endpoint is an SDS5 data endpoint: a WebUI that has
+  not signed in (`401 data-auth-required`) shows "Sign in to see your account
+  limits" naming `ah webui --open`, never an empty list. The Electron app's GUI
+  window sends its `AhUiToken` to `/api/v1/account-limits*`
+  (`electron-app/src/main/daemon-ui-token.ts`).
+- **Never a secret.** The cards render only the view model's whitelist
+  projection (`toAccountCardModel`), so a token, cookie or seed field on a
+  response cannot reach the DOM.
+
 ### Browser Profile Manager
 
 > **Superseded / expanded by** the unified **Credentials & Sessions** page in

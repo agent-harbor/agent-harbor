@@ -97,16 +97,6 @@ env:
   PACKER_LOG: 1
 
 jobs:
-  # Runner-mode switch (metacraft-dev-guidelines ci-workflow-standards.md,
-  # "The CI_RUNNER_MODE runner-mode switch"): the org/repo variable
-  # `CI_RUNNER_MODE` picks GitHub-hosted (`preferred`) or the self-hosted
-  # `fallback` capability labels for the job below.
-  choose-runner:
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
-    with:
-      preferred: ubuntu-latest
-      fallback: '["self-hosted","linux","x64"]'
-
   # --------------------------------------------------------------------------
   # Compute the image-set to build from the trigger event:
   #   - tag-push events: build only the image whose namespace the tag
@@ -118,10 +108,14 @@ jobs:
   # generate the matrix dynamically instead and let the build job run
   # only for the images we actually want.
   # --------------------------------------------------------------------------
+  # Runner-mode switch, inline form (metacraft-dev-guidelines
+  # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"):
+  # only CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or
+  # any other value resolves to the self-hosted labels (fail-safe). No
+  # preflight job, so a saturated fleet does not queue a job twice.
   setup:
     name: Compute build matrix
-    needs: choose-runner
-    runs-on: ${{ fromJson(needs.choose-runner.outputs.runs_on) }}
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     timeout-minutes: 5
     outputs:
       images: ${{ steps.images.outputs.json }}

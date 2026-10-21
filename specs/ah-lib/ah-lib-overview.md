@@ -55,6 +55,7 @@ ah-lib/
 │   ├── AI-Development-Guide.md            # End-to-end lifecycle: Research -> Spec -> Plan -> Implement -> Review
 │   ├── Spec-Driven-Development.md         # Living ground truth, wiki organization, greppable milestone IDs
 │   ├── Authoring-Prose-For-Agents.md      # Token efficiency, associative density, unambiguous instructions
+│   ├── Content-Authoring-Guide.md         # Universal Diátaxis docs, copywriting, anti-AI-slop & llms.txt standards
 │   ├── Testing-Architecture.md            # Integration test infrastructure and mock exceptions
 │   ├── Iterative-Planning-Pattern.md      # Milestone decomposition and dependency mapping
 │   ├── Recording-Issues.md                # Standardized bug reporting format in issues/

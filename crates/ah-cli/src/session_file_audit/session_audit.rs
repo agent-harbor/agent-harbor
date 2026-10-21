@@ -1,0 +1,940 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Dry-running the import of one native session
+//! (`specs/Fleet-Session-Archive.md` §6): parse it as `ah session-file
+//! convert` does, register its provenance, convert it to AHR and extract its
+//! index text ([`super::phases`]), accounting for every record and keeping
+//! only structure.
+//!
+//! The read is [`read_native_session`], the same path `convert`, `inspect`
+//! and `ah session migrate` take, so the audit exercises the converters as
+//! they are used. Record accounting matches each native record with the
+//! events the converter emitted for it (by the hash of its line, which every
+//! line-oriented converter keeps as the event's `raw_json`), and puts it in
+//! one [`RecordKind`]:
+//!
+//! | Kind                 | The record…                                                |
+//! | -------------------- | ---------------------------------------------------------- |
+//! | `converted`          | produced an event that reaches the AHR timeline            |
+//! | `unknown`            | produced only `Unknown` events (the converter did not know it) |
+//! | `no-event`           | produced no event at all                                   |
+//! | `orphan-tool-result` | produced a tool result that completed no call             |
+//! | `rejected`           | is JSON the converter failed to parse                      |
+//! | `malformed`          | is not valid JSON                                          |
+//! | `not-an-object`      | is valid JSON but not an object                            |
+//! | `unterminated`       | is the file's last line, without a newline                 |
+//!
+//! The last four are record-level parse failures. The middle three are the
+//! records the AHR timeline does not account for:
+//! `specs/Fleet-Session-Archive.md` §6 reports them as event-count
+//! mismatches, and FSA2 either converts each class or carries it as a raw
+//! AHR record with the reason documented. SQLite stores and JSON documents
+//! have no lines; for them each parsed entry counts as a record.
+//!
+//! [`read_native_session`]: crate::session_file_cmd::read_native_session
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
+use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent, SessionWatcherError};
+use ah_core::ObservedEventKind;
+use ah_recorder::AhrEvent;
+use serde::{Deserialize, Serialize};
+
+use super::phases::{
+    IndexSummary, ProvenanceSummary, RecordProvenance, has_path_parent, index_turns, measure_index,
+    store_session_id,
+};
+use super::structure::{
+    self, JsonlStructure, LineKind, SignatureInfo, UNRECORDED_VERSION, scan_jsonl, signature_of_raw,
+};
+use crate::session_file_cmd::{
+    NativeReadError, NativeReadOptions, NativeSessionRead, SessionFileAgent, read_ahr_events,
+    read_native_session, reads_jsonl, write_timeline_to_ahr,
+};
+
+/// One session to audit: a file, or one session of a SQLite store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AuditJob {
+    pub(crate) agent: SessionFileAgent,
+    pub(crate) path: PathBuf,
+    /// The session within a SQLite store holding many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sqlite_session_id: Option<String>,
+    /// The working directory a SQLite store's session row records, for the
+    /// pollution filter even when the read fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) store_cwd: Option<String>,
+    /// How long reading and converting may take.
+    pub(crate) timeout_secs: u64,
+}
+
+/// What became of one native record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum RecordKind {
+    Converted,
+    Unknown,
+    NoEvent,
+    OrphanToolResult,
+    Rejected,
+    Malformed,
+    NotAnObject,
+    Unterminated,
+    /// In a session the read refused: no event could exist.
+    Unread,
+}
+
+impl RecordKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Converted => "converted",
+            Self::Unknown => "unknown",
+            Self::NoEvent => "no-event",
+            Self::OrphanToolResult => "orphan-tool-result",
+            Self::Rejected => "rejected",
+            Self::Malformed => "malformed",
+            Self::NotAnObject => "not-an-object",
+            Self::Unterminated => "unterminated",
+            Self::Unread => "unread",
+        }
+    }
+
+    /// A record-level parse failure.
+    pub(crate) fn is_parse_failure(self) -> bool {
+        matches!(
+            self,
+            Self::Rejected | Self::Malformed | Self::NotAnObject | Self::Unterminated
+        )
+    }
+
+    /// A record the AHR timeline does not account for.
+    pub(crate) fn is_unaccounted(self) -> bool {
+        matches!(self, Self::Unknown | Self::NoEvent | Self::OrphanToolResult)
+    }
+}
+
+/// The records of one kind and signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RecordClass {
+    pub(crate) kind: RecordKind,
+    pub(crate) signature: String,
+    pub(crate) fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fields_truncated: bool,
+    pub(crate) records: u64,
+}
+
+/// How reading and converting one session ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub(crate) enum SessionOutcome {
+    /// Read and converted. `ahr_expected` is the number of AHR events the
+    /// timeline should yield; `ahr_events` the number read back.
+    Converted {
+        events: u64,
+        ahr_expected: u64,
+        ahr_events: u64,
+    },
+    /// Nothing to convert, and no failure: the session holds no record at
+    /// all (an empty file, or a store session without messages), or only the
+    /// agent's own non-conversational records (a Claude Code transcript of
+    /// `permission-mode`, `cost-state` and `file-history-snapshot` records),
+    /// which are still counted.
+    Empty,
+    /// The read refused the input, or failed.
+    ParseFailed { class: String },
+    /// Writing or reading back the AHR failed.
+    ConversionFailed { class: String },
+    /// Reading and converting took longer than the job's timeout.
+    TimedOut,
+    /// The converter panicked (or, in a `panic = "abort"` build, the worker
+    /// died). `locations` are source locations, never panic messages.
+    Panicked { locations: Vec<String> },
+}
+
+/// A failure of the provenance or index-text phase (§6). The session still
+/// converted; the import would fail at this phase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PhaseFailure {
+    /// `provenance` or `index`.
+    pub(crate) phase: String,
+    pub(crate) class: String,
+}
+
+/// The audit of one session: structure and counts only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SessionAudit {
+    pub(crate) version: String,
+    pub(crate) pollution: Option<TestPollution>,
+    pub(crate) outcome: SessionOutcome,
+    pub(crate) record_counts: BTreeMap<RecordKind, u64>,
+    pub(crate) classes: Vec<RecordClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provenance: Option<ProvenanceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) index: Option<IndexSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) phase_failures: Vec<PhaseFailure>,
+}
+
+impl SessionAudit {
+    /// An audit that ended before any record was accounted for.
+    pub(crate) fn ended(
+        version: String,
+        pollution: Option<TestPollution>,
+        outcome: SessionOutcome,
+    ) -> Self {
+        Self {
+            version,
+            pollution,
+            outcome,
+            record_counts: BTreeMap::new(),
+            classes: Vec::new(),
+            provenance: None,
+            index: None,
+            phase_failures: Vec::new(),
+        }
+    }
+}
+
+/// What the audit knows about a session before converting it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScannedSession {
+    /// The line structure, for line-oriented formats.
+    pub(crate) structure: Option<JsonlStructure>,
+    pub(crate) version: Option<String>,
+    pub(crate) pollution: PollutionFacts,
+    pub(crate) provenance: RecordProvenance,
+}
+
+impl ScannedSession {
+    pub(crate) fn version_or_unrecorded(&self) -> String {
+        self.version.clone().unwrap_or_else(|| UNRECORDED_VERSION.to_string())
+    }
+}
+
+/// Read the structure of the job's file. A failure is a parse-failure class.
+pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
+    if job.sqlite_session_id.is_some() || is_sqlite_store(&job.path) {
+        // A SQLite store has no lines; its records are rows the converter
+        // reads. Its session row names the working directory.
+        let mut scanned = ScannedSession::default();
+        if let Some(cwd) = &job.store_cwd {
+            scanned.pollution.add_cwd(Path::new(cwd));
+        }
+        return Ok(scanned);
+    }
+    let file = std::fs::File::open(&job.path).map_err(|error| io_class(&error))?;
+    let structure = if reads_jsonl(job.agent, &job.path) {
+        scan_jsonl(job.agent, std::io::BufReader::new(file)).map_err(|error| io_class(&error))?
+    } else {
+        // A single JSON document (OpenCode `storage/session/…/ses_*.json`).
+        match serde_json::from_reader::<_, serde_json::Value>(std::io::BufReader::new(file)) {
+            Ok(document) => {
+                let structure = JsonlStructure::of_json_document(job.agent, &document);
+                return Ok(ScannedSession {
+                    version: structure.version,
+                    pollution: structure.pollution,
+                    provenance: structure.provenance,
+                    structure: None,
+                });
+            }
+            // Left for the converter, which reports it as its own failure.
+            Err(_) => return Ok(ScannedSession::default()),
+        }
+    };
+    Ok(ScannedSession {
+        version: structure.version.clone(),
+        pollution: structure.pollution.clone(),
+        provenance: structure.provenance.clone(),
+        structure: Some(structure),
+    })
+}
+
+fn is_sqlite_store(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "db")
+}
+
+/// Dry-run the import of one session (§6): parse, provenance, AHR
+/// conversion, index text. `scratch` is a private directory the AHR is
+/// written to and removed from.
+pub(crate) async fn audit_session(
+    job: &AuditJob,
+    scanned: &ScannedSession,
+    roots: &PollutionRoots,
+    scratch: &Path,
+) -> SessionAudit {
+    fault_injection::inject_if_requested(&job.path);
+    let version = scanned.version_or_unrecorded();
+    let mut pollution = scanned.pollution.clone();
+    if scanned.structure.as_ref().is_some_and(|structure| structure.lines.is_empty()) {
+        // Not a converter failure: there is nothing to convert.
+        return SessionAudit::ended(version, roots.classify(&pollution), SessionOutcome::Empty);
+    }
+    // Phase 1: parse.
+    let read = tokio::time::timeout(
+        Duration::from_secs(job.timeout_secs),
+        read_native_session(
+            &job.path,
+            NativeReadOptions {
+                source_agent: Some(job.agent),
+                agy_data_dirs: &[],
+                // AntiGravity: found next to the transcript.
+                agy_database: None,
+                sqlite_session_id: job.sqlite_session_id.as_deref(),
+            },
+        ),
+    )
+    .await;
+    let session = match read {
+        Err(_elapsed) => {
+            return SessionAudit::ended(
+                version,
+                roots.classify(&pollution),
+                SessionOutcome::TimedOut,
+            );
+        }
+        Ok(Err(error)) => {
+            // The refused file's records, by signature: what FSA2 needs to
+            // reproduce the refusal.
+            let (record_counts, classes) = unread_records(scanned.structure.as_ref());
+            return SessionAudit {
+                record_counts,
+                classes,
+                ..SessionAudit::ended(
+                    version,
+                    roots.classify(&pollution),
+                    SessionOutcome::ParseFailed {
+                        class: error_class(&error),
+                    },
+                )
+            };
+        }
+        Ok(Ok(session)) => session,
+    };
+    if let Some(cwd) = session.identity.metadata_cwds.first() {
+        pollution.add_cwd(cwd);
+    }
+    let pollution = roots.classify(&pollution);
+    let (record_counts, classes) = account_records(scanned.structure.as_ref(), &session);
+    if session.timeline.events.is_empty() {
+        // The read found only the agent's own non-conversational records (R2
+        // of Native-Session-Migration.md): nothing to convert or import, and
+        // no failure. The records are still accounted for, by signature.
+        return SessionAudit {
+            record_counts,
+            classes,
+            ..SessionAudit::ended(version, pollution, SessionOutcome::Empty)
+        };
+    }
+    let mut phase_failures = Vec::new();
+
+    // Phase 2: provenance (§3). The import is keyed by the native id.
+    let native_session_id = session
+        .identity
+        .metadata_session_id
+        .clone()
+        .or_else(|| session.identity.path_session_id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| store_session_id(job.agent, &job.path, job.sqlite_session_id.as_deref()));
+    let provenance = ProvenanceSummary {
+        native_session_id: native_session_id.is_some(),
+        cwd: !session.identity.metadata_cwds.is_empty(),
+        agent_version: scanned.version.is_some(),
+        timestamps: scanned.provenance.first_timestamp.is_some(),
+        git_branch: scanned.provenance.has_branch,
+        git_repository: scanned.provenance.has_repository,
+        parent_session: has_path_parent(job.agent, &job.path),
+    };
+    if !provenance.native_session_id {
+        phase_failures.push(PhaseFailure {
+            phase: "provenance".to_string(),
+            class: "no-native-session-id".to_string(),
+        });
+    }
+
+    // Phase 3: AHR conversion.
+    let outcome = match convert_to_ahr(&session, scratch) {
+        Ok((ahr_expected, ahr_events)) => SessionOutcome::Converted {
+            events: session.events.len() as u64,
+            ahr_expected,
+            ahr_events,
+        },
+        Err(error) => SessionOutcome::ConversionFailed {
+            class: error_class(&error),
+        },
+    };
+
+    // Phase 4: index text (§4), from the same timeline the AHR holds.
+    let (title, turns) = index_turns(job.agent, &version, &session.timeline);
+    let index = measure_index(&title, &turns);
+    if index.turns > 0 && index.tokens == 0 {
+        phase_failures.push(PhaseFailure {
+            phase: "index".to_string(),
+            class: "text-without-tokens".to_string(),
+        });
+    }
+
+    SessionAudit {
+        version,
+        pollution,
+        outcome,
+        record_counts,
+        classes,
+        provenance: Some(provenance),
+        index: Some(index),
+        phase_failures,
+    }
+}
+
+/// Write the session's timeline as AHR and read it back. Returns the number
+/// of events the timeline should yield (its events, plus the `SessionInfo`
+/// the writer adds when the timeline has none) and the number read back.
+fn convert_to_ahr(session: &NativeSessionRead, scratch: &Path) -> anyhow::Result<(u64, u64)> {
+    let output = scratch.join("audit.ahr");
+    // A leftover from a session that died mid-conversion.
+    let _ = std::fs::remove_file(&output);
+    let has_session_info = session
+        .timeline
+        .events
+        .iter()
+        .any(|event| matches!(event.kind, ObservedEventKind::SessionInfo { .. }));
+    let expected = session.timeline.events.len() as u64 + u64::from(!has_session_info);
+    let written = write_timeline_to_ahr(&session.timeline, &output);
+    let read_back = written.and_then(|_| read_ahr_events(&output));
+    let _ = std::fs::remove_file(&output);
+    let read_back = read_back?
+        .iter()
+        .filter(|event| matches!(event, AhrEvent::AgentEvent { .. }))
+        .count() as u64;
+    Ok((expected, read_back))
+}
+
+/// What one converter event amounts to.
+fn event_kind(event: &SessionFileEvent, orphan: bool) -> RecordKind {
+    match &event.entry_type {
+        SessionEntryType::Unknown { .. } => RecordKind::Unknown,
+        SessionEntryType::ToolResult { .. } if orphan => RecordKind::OrphanToolResult,
+        _ => RecordKind::Converted,
+    }
+}
+
+/// The best kind of a record that produced events of `a` and `b`: one event
+/// that reaches the timeline accounts for the record.
+fn better(a: RecordKind, b: RecordKind) -> RecordKind {
+    let rank = |kind| match kind {
+        RecordKind::Converted => 0,
+        RecordKind::Unknown => 1,
+        RecordKind::OrphanToolResult => 2,
+        _ => 3,
+    };
+    if rank(b) < rank(a) { b } else { a }
+}
+
+/// Put every record in a [`RecordKind`], grouped by signature.
+pub(crate) fn account_records(
+    structure: Option<&JsonlStructure>,
+    session: &NativeSessionRead,
+) -> (BTreeMap<RecordKind, u64>, Vec<RecordClass>) {
+    let orphans: std::collections::HashSet<usize> =
+        session.orphan_tool_results.iter().copied().collect();
+    let mut tally = ClassTally::default();
+    match structure {
+        Some(structure) => {
+            let mut by_line: HashMap<u64, RecordKind> = HashMap::new();
+            for (index, event) in session.events.iter().enumerate() {
+                let Some(raw) = event.raw_json.as_deref() else {
+                    continue;
+                };
+                let kind = event_kind(event, orphans.contains(&index));
+                by_line
+                    .entry(structure::line_hash(raw))
+                    .and_modify(|known| *known = better(*known, kind))
+                    .or_insert(kind);
+            }
+            let rejected: std::collections::HashSet<u64> =
+                session.rejected_offsets.iter().copied().collect();
+            let broken = broken_threads(structure);
+            // Records after the last one that produced any event: a read
+            // that stopped early loses exactly this tail.
+            let last_read =
+                structure.lines.iter().rposition(|line| by_line.contains_key(&line.hash));
+            for (index, line) in structure.lines.iter().enumerate() {
+                let (kind, signature) = match line.kind {
+                    LineKind::Object { signature } => {
+                        let kind = match by_line.get(&line.hash) {
+                            Some(kind) => *kind,
+                            None if rejected.contains(&line.offset) => RecordKind::Rejected,
+                            None if line.unterminated => RecordKind::Unterminated,
+                            None => RecordKind::NoEvent,
+                        };
+                        let info = &structure.signatures[signature];
+                        // The structural context FSA2 needs to reproduce a
+                        // lost record: its `parentUuid` chain leads to a
+                        // record the file does not hold, and/or it lies in
+                        // the tail after the last record that was read.
+                        let chain = kind == RecordKind::NoEvent && broken[index];
+                        let tail = kind == RecordKind::NoEvent
+                            && last_read.is_some_and(|last| index > last);
+                        if chain || tail {
+                            let mut info = info.clone();
+                            if chain {
+                                info.signature.push_str(" parentUuid-chain=broken");
+                            }
+                            if tail {
+                                info.signature.push_str(" position=after-last-read");
+                            }
+                            tally.add(kind, Some(&info));
+                            continue;
+                        }
+                        (kind, Some(info))
+                    }
+                    _ if line.unterminated => (RecordKind::Unterminated, None),
+                    LineKind::Malformed => (RecordKind::Malformed, None),
+                    LineKind::NotAnObject => (RecordKind::NotAnObject, None),
+                };
+                tally.add(kind, signature);
+            }
+        }
+        None => {
+            for (index, event) in session.events.iter().enumerate() {
+                let kind = event_kind(event, orphans.contains(&index));
+                if kind == RecordKind::Converted {
+                    tally.add(kind, None);
+                } else {
+                    tally.add(kind, Some(&signature_of_raw(event.raw_json.as_deref())));
+                }
+            }
+        }
+    }
+    tally.finish()
+}
+
+/// For each line, whether its `parentUuid` chain reaches a parent the file
+/// does not hold (a resumed, forked or compacted Claude Code session starts
+/// that way). Lines outside a threaded transcript are `false`.
+fn broken_threads(structure: &JsonlStructure) -> Vec<bool> {
+    let parent_of: HashMap<u64, Option<u64>> = structure
+        .lines
+        .iter()
+        .filter_map(|line| line.thread)
+        .map(|link| (link.uuid, link.parent))
+        .collect();
+    let mut memo: HashMap<u64, bool> = HashMap::new();
+    let mut broken = |start: u64| -> bool {
+        // Walk up, bounded by the number of records (a cycle ends the walk).
+        let mut path = Vec::new();
+        let mut current = start;
+        let verdict = loop {
+            if let Some(known) = memo.get(&current) {
+                break *known;
+            }
+            if path.len() > parent_of.len() || path.contains(&current) {
+                break false;
+            }
+            path.push(current);
+            match parent_of.get(&current) {
+                None => break true,
+                Some(None) => break false,
+                Some(Some(parent)) => current = *parent,
+            }
+        };
+        for uuid in path {
+            memo.insert(uuid, verdict);
+        }
+        verdict
+    };
+    structure
+        .lines
+        .iter()
+        .map(|line| line.thread.and_then(|link| link.parent).is_some_and(&mut broken))
+        .collect()
+}
+
+/// The classes of a session the read refused: every record, `unread`, by
+/// signature, so the refused file's structure can be reproduced.
+pub(crate) fn unread_records(
+    structure: Option<&JsonlStructure>,
+) -> (BTreeMap<RecordKind, u64>, Vec<RecordClass>) {
+    let mut tally = ClassTally::default();
+    for line in structure.map(|structure| structure.lines.as_slice()).unwrap_or_default() {
+        match line.kind {
+            LineKind::Object { signature } => {
+                let structure = structure.expect("lines come from a structure");
+                tally.add(RecordKind::Unread, Some(&structure.signatures[signature]));
+            }
+            _ if line.unterminated => tally.add(RecordKind::Unterminated, None),
+            LineKind::Malformed => tally.add(RecordKind::Malformed, None),
+            LineKind::NotAnObject => tally.add(RecordKind::NotAnObject, None),
+        }
+    }
+    tally.finish()
+}
+
+#[derive(Default)]
+struct ClassTally {
+    counts: BTreeMap<RecordKind, u64>,
+    classes: BTreeMap<(RecordKind, String), RecordClass>,
+}
+
+impl ClassTally {
+    fn add(&mut self, kind: RecordKind, signature: Option<&SignatureInfo>) {
+        *self.counts.entry(kind).or_default() += 1;
+        if kind == RecordKind::Converted {
+            return;
+        }
+        let name = match (kind, signature) {
+            (_, Some(info)) => info.signature.clone(),
+            (RecordKind::Malformed, None) => "malformed-json".to_string(),
+            (RecordKind::NotAnObject, None) => "not-an-object".to_string(),
+            (_, None) => "<unparseable>".to_string(),
+        };
+        let class = self.classes.entry((kind, name.clone())).or_insert_with(|| RecordClass {
+            kind,
+            signature: name,
+            fields: Vec::new(),
+            fields_truncated: false,
+            records: 0,
+        });
+        class.records += 1;
+        if let Some(info) = signature {
+            if class.fields.is_empty() {
+                class.fields = info.fields.iter().cloned().collect();
+                class.fields_truncated = info.fields_truncated;
+            }
+        }
+    }
+
+    fn finish(self) -> (BTreeMap<RecordKind, u64>, Vec<RecordClass>) {
+        (self.counts, self.classes.into_values().collect())
+    }
+}
+
+/// A failure class from an error chain: never its message, which names
+/// paths and may quote a record.
+pub(crate) fn error_class(error: &anyhow::Error) -> String {
+    for cause in error.chain() {
+        if let Some(read) = cause.downcast_ref::<NativeReadError>() {
+            return format!("read:{}", read.failure.as_str());
+        }
+    }
+    for cause in error.chain() {
+        if let Some(watcher) = cause.downcast_ref::<SessionWatcherError>() {
+            let variant = match watcher {
+                SessionWatcherError::FileNotFound(_) => "file-not-found",
+                SessionWatcherError::Io(_) => "io",
+                SessionWatcherError::JsonParse { .. } => "json-parse",
+                SessionWatcherError::UnsupportedAgent(_) => "unsupported-agent",
+                SessionWatcherError::Stopped => "stopped",
+                SessionWatcherError::ChannelClosed => "channel-closed",
+                SessionWatcherError::Timeout => "timeout",
+            };
+            return format!("watcher:{variant}");
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return io_class(io);
+        }
+    }
+    "other".to_string()
+}
+
+fn io_class(error: &std::io::Error) -> String {
+    format!("io:{:?}", error.kind())
+}
+
+/// A test-only way to make the audit of one file panic or abort, compiled
+/// into every build and inert unless `AH_SESSION_AUDIT_FAULT` is set.
+///
+/// `ah session-file audit` promises that a panicking converter costs one
+/// file, not the run. No input is known that makes a converter panic (each
+/// one found is fixed, FSA2), so the integration test
+/// `crates/ah-cli/tests/session_file_audit.rs` plants one: it sets
+/// `AH_SESSION_AUDIT_FAULT` to `panic:<marker>` or `abort:<marker>`, and the audit of a
+/// file containing `<marker>` panics, or aborts its worker process as a
+/// `panic = "abort"` release build does, the way a converter bug would. The
+/// panic message deliberately quotes the record, as a real slicing panic
+/// would, so the test also proves that panic messages never reach a report.
+pub(crate) mod fault_injection {
+    use std::path::Path;
+
+    /// `panic:<marker>` or `abort:<marker>`, several separated by `;`.
+    pub(crate) const FAULT_ENV: &str = "AH_SESSION_AUDIT_FAULT";
+
+    pub(crate) fn inject_if_requested(path: &Path) {
+        let Ok(spec) = std::env::var(FAULT_ENV) else {
+            return;
+        };
+        let Ok(content) = std::fs::read(path) else {
+            return;
+        };
+        let content = String::from_utf8_lossy(&content);
+        for directive in spec.split(';') {
+            let Some((mode, marker)) = directive.split_once(':') else {
+                continue;
+            };
+            if marker.is_empty() {
+                continue;
+            }
+            let Some(line) = content.lines().find(|line| line.contains(marker)) else {
+                continue;
+            };
+            match mode {
+                "panic" => panic!("injected session-file audit fault on record {line}"),
+                "abort" => std::process::abort(),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_agents::session_identity::SourceIdentity;
+    use ah_core::{AgentType, ObservedEventTimeline, SessionMetadata};
+
+    fn event(entry_type: SessionEntryType, raw: &str) -> SessionFileEvent {
+        let mut event = SessionFileEvent::new("e".into(), entry_type, 0, AgentType::Grok);
+        event.raw_json = Some(raw.to_string());
+        event
+    }
+
+    fn session(
+        events: Vec<SessionFileEvent>,
+        orphans: Vec<usize>,
+        rejected: Vec<u64>,
+    ) -> NativeSessionRead {
+        NativeSessionRead::for_audit_test(
+            SessionFileAgent::Grok,
+            events,
+            ObservedEventTimeline::new(
+                AgentType::Grok,
+                SessionMetadata::new(String::new(), PathBuf::new()),
+            ),
+            orphans,
+            rejected,
+            SourceIdentity::default(),
+        )
+    }
+
+    #[test]
+    fn every_line_lands_in_exactly_one_kind() {
+        let user = r#"{"type":"user","content":"a"}"#;
+        let system = r#"{"type":"system","content":"s"}"#;
+        let odd = r#"{"type":"odd"}"#;
+        let result = r#"{"type":"tool_result","tool_call_id":"x"}"#;
+        let rejected = r#"{"type":"assistant","tool_calls":5}"#;
+        let input = format!(
+            "{user}\n{system}\n{odd}\n{result}\n{rejected}\nnot json\n[1]\n{{\"type\":\"user\""
+        );
+        let structure =
+            scan_jsonl(SessionFileAgent::Grok, input.as_bytes()).expect("scan synthetic input");
+        let rejected_offset = structure.lines[4].offset;
+        let session = session(
+            vec![
+                event(
+                    SessionEntryType::UserMessage {
+                        content: "a".into(),
+                    },
+                    user,
+                ),
+                event(
+                    SessionEntryType::Unknown {
+                        description: "odd".into(),
+                    },
+                    odd,
+                ),
+                event(
+                    SessionEntryType::ToolResult {
+                        tool_id: "x".into(),
+                        content: String::new(),
+                        is_error: false,
+                    },
+                    result,
+                ),
+            ],
+            vec![2],
+            vec![rejected_offset],
+        );
+        let (counts, classes) = account_records(Some(&structure), &session);
+        let expected: BTreeMap<RecordKind, u64> = [
+            (RecordKind::Converted, 1),
+            (RecordKind::NoEvent, 1),
+            (RecordKind::Unknown, 1),
+            (RecordKind::OrphanToolResult, 1),
+            (RecordKind::Rejected, 1),
+            (RecordKind::Malformed, 1),
+            (RecordKind::NotAnObject, 1),
+            (RecordKind::Unterminated, 1),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(counts, expected);
+        let no_event = classes
+            .iter()
+            .find(|class| class.kind == RecordKind::NoEvent)
+            .expect("no-event class");
+        assert_eq!(no_event.signature, "type=system");
+        assert_eq!(
+            no_event.fields,
+            vec!["content".to_string(), "type".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_line_with_any_converted_event_is_converted() {
+        let line = r#"{"type":"assistant","content":"a","tool_calls":[]}"#;
+        let structure = scan_jsonl(SessionFileAgent::Grok, format!("{line}\n").as_bytes())
+            .expect("scan synthetic input");
+        let session = session(
+            vec![
+                event(
+                    SessionEntryType::Unknown {
+                        description: "x".into(),
+                    },
+                    line,
+                ),
+                event(
+                    SessionEntryType::AgentMessage {
+                        content: "a".into(),
+                        is_thinking: false,
+                    },
+                    line,
+                ),
+            ],
+            vec![],
+            vec![],
+        );
+        let (counts, classes) = account_records(Some(&structure), &session);
+        assert_eq!(counts.get(&RecordKind::Converted), Some(&1));
+        assert!(classes.is_empty());
+    }
+
+    #[test]
+    fn without_lines_each_event_is_a_record() {
+        let session = session(
+            vec![
+                event(
+                    SessionEntryType::UserMessage {
+                        content: "a".into(),
+                    },
+                    "{}",
+                ),
+                event(
+                    SessionEntryType::Unknown {
+                        description: "x".into(),
+                    },
+                    r#"{"type":"compaction","text":"SECRET"}"#,
+                ),
+            ],
+            vec![],
+            vec![],
+        );
+        let (counts, classes) = account_records(None, &session);
+        assert_eq!(counts.get(&RecordKind::Converted), Some(&1));
+        assert_eq!(classes.len(), 1);
+        assert_eq!(classes[0].signature, "type=compaction");
+        assert_eq!(
+            classes[0].fields,
+            vec!["text".to_string(), "type".to_string()]
+        );
+    }
+
+    #[test]
+    fn lost_records_under_a_missing_parent_are_marked_broken() {
+        let lines = [
+            r#"{"type":"user","uuid":"a","parentUuid":null}"#,
+            r#"{"type":"assistant","uuid":"b","parentUuid":"a"}"#,
+            r#"{"type":"user","uuid":"c","parentUuid":"not-in-file"}"#,
+            r#"{"type":"assistant","uuid":"d","parentUuid":"c"}"#,
+            r#"{"type":"user","uuid":"e","parentUuid":"a"}"#,
+        ];
+        let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let structure = scan_jsonl(SessionFileAgent::ClaudeCode, input.as_bytes())
+            .expect("scan synthetic input");
+        assert_eq!(
+            broken_threads(&structure),
+            vec![false, false, true, true, false]
+        );
+        // `a` and `e` produced events; `b` is lost with an intact chain, `c`
+        // and `d` under a missing parent. None is after the last read record.
+        let user = |line: &str| {
+            event(
+                SessionEntryType::UserMessage {
+                    content: "x".into(),
+                },
+                line,
+            )
+        };
+        let session = session(vec![user(lines[0]), user(lines[4])], vec![], vec![]);
+        let (_, classes) = account_records(Some(&structure), &session);
+        let signatures: Vec<(&str, u64)> =
+            classes.iter().map(|class| (class.signature.as_str(), class.records)).collect();
+        assert_eq!(
+            signatures,
+            vec![
+                ("type=assistant", 1),
+                ("type=assistant parentUuid-chain=broken", 1),
+                ("type=user parentUuid-chain=broken", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn records_lost_after_the_last_read_one_are_marked_as_the_tail() {
+        let lines = [
+            r#"{"type":"user","content":"a"}"#,
+            r#"{"type":"assistant","content":"b"}"#,
+            r#"{"type":"assistant","content":"c"}"#,
+        ];
+        let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let structure =
+            scan_jsonl(SessionFileAgent::Grok, input.as_bytes()).expect("scan synthetic input");
+        let session = session(
+            vec![event(
+                SessionEntryType::UserMessage {
+                    content: "a".into(),
+                },
+                lines[0],
+            )],
+            vec![],
+            vec![],
+        );
+        let (_, classes) = account_records(Some(&structure), &session);
+        assert_eq!(classes.len(), 1);
+        assert_eq!(
+            classes[0].signature,
+            "type=assistant position=after-last-read"
+        );
+        assert_eq!(classes[0].records, 2);
+    }
+
+    #[test]
+    fn a_refused_session_reports_its_records_as_unread() {
+        let input = "{\"type\":\"summary\"}\nnot json\n";
+        let structure = scan_jsonl(SessionFileAgent::ClaudeCode, input.as_bytes()).expect("scan");
+        let (counts, classes) = unread_records(Some(&structure));
+        assert_eq!(counts.get(&RecordKind::Unread), Some(&1));
+        assert_eq!(counts.get(&RecordKind::Malformed), Some(&1));
+        assert!(
+            classes
+                .iter()
+                .any(|class| class.kind == RecordKind::Unread && class.signature == "type=summary")
+        );
+    }
+
+    #[test]
+    fn error_classes_never_carry_messages() {
+        let error = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/home/u/SECRET",
+        ))
+        .context("reading /home/u/SECRET");
+        assert_eq!(error_class(&error), "io:PermissionDenied");
+        assert_eq!(error_class(&anyhow::anyhow!("SECRET")), "other");
+    }
+}
