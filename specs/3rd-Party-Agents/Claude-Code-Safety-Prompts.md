@@ -507,6 +507,99 @@ M-S4's test are written against.
 | `CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY` | absent  | present | Turns off 2.1.300's `cmd /c rd`, `rmdir`, `del` and `erase` scanner inside the PowerShell tool.                                                                                                        |
 | `CLAUDE_CODE_USE_POWERSHELL_TOOL`            | present | present | Makes Claude Code advertise the `PowerShell` tool on Linux. The probe sets it for rows 28-30 only.                                                                                                     |
 
+## The shell the Bash tool runs commands through
+
+Measured for **M-S5** (macOS), because on macOS the shell decides whether the
+exec-time veto exists at all: `DYLD_INSERT_LIBRARIES` is dropped for a
+SIP-protected image, and `/bin/zsh`, `/bin/bash` and `/bin/sh` are protected
+images. Agent Harbor can only route the agent's commands through a shell the
+shim loads into if Claude Code will actually take the shell it is given.
+
+Read out of the 2.1.272 bundle's shell-resolution function and **confirmed by
+driving the real binary** on macOS 26.5.1 (arm64, host `m4`,
+`claude 2.1.272 (Claude Code)`, the `claude-code-default` pin), the order is:
+
+1. `CLAUDE_CODE_SHELL` — used **only if its path string contains `bash` or
+   `zsh`** and the file is executable (an `X_OK` check, falling back to
+   `<path> --version` exiting 0). Otherwise the bundle logs
+   `CLAUDE_CODE_SHELL="…" is not a valid bash/zsh path, falling back to
+detection` and continues;
+2. `SHELL`, under the same `bash`/`zsh` substring rule and the same
+   test that the file can be executed — placed at the head of the candidate
+   list;
+3. otherwise `bash`/`zsh` resolved on `PATH`, then
+   `/bin/{bash,zsh}`, `/usr/bin/{bash,zsh}`, `/usr/local/bin/{bash,zsh}`,
+   `/opt/homebrew/bin/{bash,zsh}`. Which of `bash` and `zsh` is tried first
+   depends on whether `SHELL` named a `bash`;
+4. with nothing usable, Claude Code raises `No suitable shell found. Claude
+CLI requires a Posix shell environment.`
+
+Driven measurements (one Bash tool call each, reporting `$0`, `$SHELL`,
+`$BASH_VERSION`, `$ZSH_VERSION` and `ps -o comm= -p $$`):
+
+| `SHELL` for the `claude` process    | Shell the Bash tool spawned                         |
+| ----------------------------------- | --------------------------------------------------- |
+| `/bin/zsh` (the host's login shell) | `/bin/zsh`, zsh 5.9, a **direct child** of `claude` |
+| `/nix/store/…-bash-5.3p9/bin/bash`  | that exact path, bash 5.3.9                         |
+
+So `SHELL` is honoured as given, the Bash tool's shell is a direct child of
+the `claude` process with no wrapper in between, and nothing intercepts the
+path Agent Harbor supplies. Two consequences for the routing in
+[Agent-Safety-Prompts.md](../Agent-Safety-Prompts.md) § "Coverage gaps":
+
+- the routed shell's **path must contain `bash` or `zsh`** or Claude Code
+  silently ignores it and falls back to step 3 — on macOS, onto a
+  SIP-protected shell;
+- `CLAUDE_CODE_SHELL` is worth setting beside `SHELL`, because it is consulted
+  first and so survives anything later in the session that rewrites `SHELL`.
+
+### `CLAUDE_CODE_SHELL_PREFIX`, measured
+
+A separate `CLAUDE_CODE_SHELL_PREFIX` wraps commands. Agent Harbor never sets
+it, but an **operator** may have it exported, so what it does was measured
+rather than assumed: a recording wrapper was named as the prefix and one Bash
+tool call driven through it (2.1.272, macOS 26.5.1). The wrapper was invoked
+for every command, each time with the whole command as a **single argument** —
+the shell runs `'<prefix>' '<command>'` (bundle: `pTe`) — including Claude
+Code's own hook commands:
+
+```text
+ARGC=1
+ARG1=…/ah agent fs snapshot 2>/dev/null --activity resumed || true
+ARGC=1
+ARG1=source ~/.claude/shell-snapshots/snapshot-zsh-…sh … && eval 'echo MARKER; …'
+```
+
+So the prefix program, not the resolved shell, is what executes the agent's
+work. A prefix naming a SIP-restricted image — `/usr/bin/sandbox-exec` being
+the obvious one — drops `DYLD_*` for itself and everything below it, and the
+exec-time veto is gone while the shell the self-test measured is still
+perfectly good. Agent Harbor therefore refuses to arm a session whose
+environment carries a non-blank prefix
+([Agent-Safety-Prompts.md](../Agent-Safety-Prompts.md) § "Coverage gaps"). A
+blank one is ignored, matching the bundle's own
+`CLAUDE_CODE_SHELL_PREFIX?.trim() || undefined`.
+
+### A settings file beats the environment, measured
+
+Claude Code's settings `env` block is applied over the process environment.
+Driven on 2.1.272: with `CLAUDE_CODE_SHELL` **and** `SHELL` both set in the
+process environment to a Nix-store `bash`, a project `.claude/settings.json`
+of `{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}` won — the Bash tool reported
+`ARGV0=/bin/zsh`, a zsh 5.9 version string, and `CLAUDE_CODE_SHELL=/bin/zsh`. The settings sources Claude Code
+merges are the managed-policy files
+(`/Library/Application Support/ClaudeCode/managed-settings.json`,
+`/etc/claude-code/managed-settings.json`), the user file under
+`CLAUDE_CONFIG_DIR` or `$HOME/.claude`, the project's `.claude/settings.json`
+and `.claude/settings.local.json`, and `--settings` (file or inline JSON) —
+read from the bundle; only the project file was driven. An environment Agent
+Harbor builds therefore cannot be assumed authoritative, which is why a
+session whose settings pin the shell is not armed.
+
+At startup Claude Code also writes a shell snapshot named after the resolved
+shell's family, `~/.claude/shell-snapshots/snapshot-<zsh|bash|sh>-<ms>-<rand>.sh`,
+created by running `<shell> -c -l <script>`. The file name is a cheap confirmation that can be driven of which family it resolved to.
+
 ## Halt semantics M-S3 and M-S4 depend on
 
 An unanswered safety prompt does **not** hang forever in bypass mode on
@@ -661,7 +754,12 @@ Stated rather than guessed, so the gaps are not mistaken for findings:
 - **Everything about Windows, as a platform.** Nothing in this document was
   measured on Windows; Windows has no milestone in this initiative. **M-S5
   covers macOS**, including the `/private/{etc,var,tmp,home}`, `/.vol` and
-  `/.file` handling above, which is likewise bundle-read here.
+  `/.file` handling above, which is likewise bundle-read here. M-S5's
+  deliverables 1-2 measured [the shell the Bash tool runs commands
+  through](#the-shell-the-bash-tool-runs-commands-through) on macOS 26.5.1
+  against 2.1.272; the **table rows themselves** are still measured on Linux
+  only, and deliverable 3 (driving the macOS subset of M-S4's cases under a
+  Seatbelt profile) waits on M-S4.
 - **The `allow`-rule and `PreToolUse`-hook claims, end to end.** They are read
   from the bundle's circuit-breaker table, its refusal construction and its
   hook pre-check, not driven through a live rule and a live hook. M-S3 adds the

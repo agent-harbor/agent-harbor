@@ -1,10 +1,10 @@
 ---
 title: Third-Party Agent Safety Prompts
 status: Draft
-last_updated: 2026-10-20
+last_updated: 2026-10-21
 ---
 
-<!-- cspell:words rmtree execl execle execlp chdirs -->
+<!-- cspell:words rmtree execl execle execlp chdirs claudecode plutil cowork -->
 
 # Third-Party Agent Safety Prompts
 
@@ -172,14 +172,152 @@ allow:
 
 ### Coverage gaps the implementation must close or document
 
-- **macOS SIP.** `DYLD_INSERT_LIBRARIES` is stripped for SIP-protected
-  binaries such as `/bin/zsh`, `/bin/bash` and `/bin/rm`. If the agent's shell
-  is a protected binary, the shim is never loaded into it and its `rm` child
-  is never checked. Either route the agent's Bash tool through a shell the
-  shim can load into (set `SHELL` and the agent's shell setting to a
-  non-protected shell), or use the EndpointSecurity `AUTH_EXEC` path from
-  [Static-Binary-Command-Interception.md](Static-Binary-Command-Interception.md).
-  The session's enforcement self-test (below) must prove which one is live.
+- **macOS SIP — CLOSED by routing the agent's shell (M-S5).** The gap:
+  `DYLD_INSERT_LIBRARIES` is dropped for a SIP-protected binary, and
+  `/bin/zsh`, `/bin/bash`, `/bin/sh` and `/bin/rm` are all protected. A
+  session whose agent runs its commands through one of them has **no veto at
+  all**, and nothing about the commands says so — the shell starts, the `rm`
+  runs, and the only sign is that no refusal ever appears.
+
+  **The decision: route the agent's shell.** Before the agent starts, the
+  recorder picks a shell the shim is loaded into, tells the agent about it,
+  and refuses to arm the session when no such shell exists
+  (`ah_recorder::agent_shell`, called from
+  `ah_tui::session_safety::SessionSafety::prepare`). A candidate must pass
+  two different questions, both asked through `exec-image-compat` rather than
+  a probe of this layer's own:
+  1. would inserting the shim **kill** it (`injection_verdict`: a foreign
+     architecture, an `arm64e` image the kernel runs with pointer
+     authentication enabled, a Node.js single executable);
+  2. would dyld **ignore** the insertion (`insertion_verdict`, added by
+     M-S5: a set-ID image, an `SF_RESTRICTED` image, a `__RESTRICT` segment).
+
+  The second is judged **from the image's flags, not from the host's SIP
+  state**. SIP is on by default, an OS update re-enables it and the same
+  configuration moves to another Mac, so a veto that is live only while SIP
+  happens to be off is exactly the silent deadness this closes. The host's
+  state is recorded beside the verdict
+  (`exec_image_compat::sip_protects_restricted_files`,
+  `SelfTestOutcome::sip_protects_restricted_files`) as evidence, never as an
+  input to the decision.
+
+  The chosen shell has to be one the agent will really use. Claude Code
+  resolves its Bash tool's shell itself, and the resolution is
+  `CLAUDE_CODE_SHELL`, then `SHELL`, then `bash`/`zsh` on `PATH` and in
+  `/bin`, `/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin` — **and the first
+  two are honoured only if the path string contains `bash` or `zsh`**
+  (measured on 2.1.272; see
+  [Claude-Code-Safety-Prompts.md](3rd-Party-Agents/Claude-Code-Safety-Prompts.md)
+  § "The shell the Bash tool runs commands through"). The routing therefore:
+  - **starts from what Claude Code would resolve**, not from what Agent
+    Harbor intends — `CLAUDE_CODE_SHELL` first, then `SHELL` — so an ambient
+    override is a candidate the routing judges and reroutes away from rather
+    than a value it never sees;
+  - **pins `CLAUDE_CODE_SHELL` to the measured shell unconditionally** on
+    macOS, including when nothing was rerouted, and `SHELL` when the routing
+    moved the agent. Both are appended after everything else the launcher put
+    in the child's environment. Pinning only on a reroute was a real hole: an
+    operator with `CLAUDE_CODE_SHELL=/bin/zsh` exported and a routable `SHELL`
+    would have had the canary measured through the good shell while every
+    Bash tool command ran in `/bin/zsh` — recorded veto-live, no veto in
+    force. `ah agent record` has no environment allowlist on macOS
+    (`SANDBOX_RUNTIME_PARENT_ENV_VARS` is Linux-only), so the ambient value is
+    inherited verbatim unless it is overwritten;
+  - **refuses a candidate whose path Claude Code's substring rule would
+    ignore**: a shell Agent Harbor measured the veto through but the agent
+    then does not use would be worse than no routing at all.
+
+  **When the shell cannot be measured at all, the session is not armed.** Two
+  inputs can move the agent's commands after the measurement, and both are
+  checked before anything else:
+  - **`CLAUDE_CODE_SHELL_PREFIX`.** Measured on 2.1.272 by driving the real
+    binary with a recording wrapper: _every_ Bash tool command (and Claude
+    Code's own hook commands) is handed to the prefix program as a single
+    argument — the shell runs `'<prefix>' '<command>'` — so the prefix, not
+    the shell, executes the agent's work. A prefix naming a SIP-restricted
+    image (`/usr/bin/sandbox-exec` being the obvious one) drops `DYLD_*` and
+    everything below it escapes the veto, and even an unrestricted wrapper is
+    an arbitrary program that may scrub the environment or re-exec. Agent
+    Harbor does not set it and does not try to route through it: a session
+    whose environment carries a non-blank prefix is not armed, and the log
+    says so. (A blank one is ignored, exactly as Claude Code ignores it.)
+  - **A Claude Code settings document.** Measured on 2.1.272: a project
+    `.claude/settings.json` with `{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}`
+    **beat** both `CLAUDE_CODE_SHELL` and `SHELL` in the process environment
+    — the Bash tool ran `/bin/zsh`. Agent Harbor cannot win that from the
+    environment and must not edit an operator's settings file, so a session
+    is not armed when any settings source Claude Code merges pins `SHELL`,
+    `CLAUDE_CODE_SHELL` or `CLAUDE_CODE_SHELL_PREFIX` in its `env` block.
+    Those three are the whole key set: `bys` reads no other name, and the
+    override it is given is used as an absolute path tested with
+    `accessSync(X_OK)`, so there is no indirect pin through `env.PATH`.
+
+    The sources are enumerated **once**, in
+    `ah_recorder::claude_code_settings`, and shared with
+    `ah_agents::claude_code::session_verify`, which asks a different question
+    (is `claude` itself routed elsewhere?) of the same documents under the
+    same fail-closed rules. Only the key test differs. A second, thinner copy
+    of this list is how a source goes missing from one of them, which is
+    exactly how this gap was reopened once already.
+
+    | Claude Code's name | What is read                                                                                                                                                                                                                                                     |
+    | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+    | `policySettings`   | `<managed dir>/managed-settings.json`, **and every `*.json` in `<managed dir>/managed-settings.d`** (sorted, files or symlinks, dotfiles skipped). The managed dir is `/Library/Application Support/ClaudeCode`, `/etc/claude-code` or the two Windows locations |
+    | macOS MDM          | the `com.anthropic.claudecode` preference domain under `/Library/Managed Preferences`, and the same file in **each per-user directory**, converted with `plutil`                                                                                                 |
+    | `userSettings`     | `<CLAUDE_CONFIG_DIR or $HOME/.claude>/settings.json`, or **`cowork_settings.json`** under `CLAUDE_CODE_USE_COWORK_PLUGINS`                                                                                                                                       |
+    | `projectSettings`  | `<cwd>/.claude/settings.json` — the **agent's cwd**, which `ah agent record --repo <dir>` run from elsewhere makes a different directory from the workspace root                                                                                                 |
+    | `localSettings`    | `<git root, else cwd>/.claude/settings.local.json`, plus the second cwd-rooted one Claude Code adds when the git root differs                                                                                                                                    |
+    | `flagSettings`     | `--settings`, a file path or inline JSON                                                                                                                                                                                                                         |
+
+    A source that exists but cannot be read, **listed**, parsed or converted
+    counts as pinning: "could not look" is not "nothing is there". That
+    applies to the drop-in and per-user directories as directories, not only
+    to the documents in them.
+
+    **Keeping the list honest against a future Claude Code.**
+    `crates/ah-recorder/tests/claude_code_settings_sources.rs` reads the
+    version-pinned `claude` binary and fails when the marker of any source
+    above is no longer in it, so a renamed or removed source breaks the build
+    rather than the guarantee. It cannot catch an _added_ source — a new file
+    leaves a literal nobody is looking for — so the module cites Claude
+    Code's own function names (`zAe`, `x2t`, `to`, `Pm`, `Nm`, `ame`) for
+    whoever re-derives the list against the next version.
+
+  Both surfaces of the gate inherit this. The MCP permission-prompt tool is a
+  _reader_ of the self-test record, and the recorder is the only party that
+  writes one, so a session the recorder refused to arm cannot be seen as
+  veto-live there either.
+
+  **The rejected alternative: the EndpointSecurity `AUTH_EXEC` path**
+  ([Static-Binary-Command-Interception.md](Static-Binary-Command-Interception.md)
+  Tier 3, `crates/ah-es-observer`). It can deny an exec SIP-on and needs no
+  shell cooperation, but it is not available in the posture `ah` runs in:
+  an ES client needs the Apple-granted
+  `com.apple.developer.endpoint-security.client` provisioning entitlement,
+  **root**, and Full Disk Access. Measured on this host (macOS 26.5.1,
+  arm64): the cargo-built `ah-es-observer` carries no entitlements at all and
+  `es_new_client` fails with `ES_NEW_CLIENT_RESULT_ERR_NOT_PRIVILEGED` for an
+  ordinary user. The self-signed substitute the crate documents
+  (`scripts/sign-es-observer.sh`) needs SIP **off** plus
+  `amfi_get_out_of_my_way` — so on the very hosts where the shell gap exists
+  (SIP on) it is the route that is unavailable, while the shell routing works
+  in both states. It also only allows or denies against the shared
+  command-trace **allowlist**, not against this spec's removal policy, so
+  adopting it would mean a second authority for the same decision. Tier 3
+  remains the right answer for a DYLD-immune _agent_ binary, which is a
+  different problem from the agent's shell.
+
+  **What is still not closed.** The routing is applied on macOS only. On
+  Linux every shell carries the veto, so a `SHELL=/bin/sh` session whose
+  agent silently uses `bash` instead costs the self-test its _precision_ (it
+  measured a sibling shell) but not the protection; moving every such session
+  onto `bash` for no safety gain was judged the worse trade, and the
+  imprecision is recorded here rather than fixed. A macOS host with no
+  unrestricted `bash` or `zsh` anywhere on `PATH`,
+  `/usr/local/bin` or `/opt/homebrew/bin` has no veto: the session is not
+  armed, every safety prompt parks, and the log names every candidate and why
+  it was refused.
+
 - **Static binaries** and binaries that issue `unlink`/`rmdir` syscalls
   without exec (a Python `shutil.rmtree`, a build tool) are not seen by an
   exec check. The filesystem sandbox is the protection there.
@@ -232,6 +370,14 @@ file. `ah_recorder::enforcement_self_test` runs it,
 `record_on_session` writes the outcome and its reason into the session's state
 directory, and `session_is_veto_live` is what the gate below asks — false for a
 session with no record, an unreadable record, or a negative one.
+
+**The shell is judged before the canary is run.** A shell the shim is not
+loaded into (§ Coverage gaps, macOS SIP) is reported as not veto-live
+_without the canary being run at all_: there is nothing to learn from running
+it — such a shell meets no veto by construction — and running it is the one
+way the self-test can lose a file. The reason is recorded in
+`SelfTestOutcome::shell_rejection`, so a parked prompt can say which shell was
+refused and why.
 
 ## Auto-accepting safety prompts
 
