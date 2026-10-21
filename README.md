@@ -57,28 +57,6 @@ Every task, command, and `.ahr` session transcript is recorded for later review,
 
 ---
 
-## Things You Can Do with Agent Harbor
-
-Beyond the core pillars above, it is the combination of many focused engineering enhancements that makes Agent Harbor delightful to use every day:
-
-- **Prepend `ah` to any CLI agent** (`ah claude`, `ah codex`, `ah agy`, `ah grok`, `ah copilot`, `ah amp`, `ah cursor`, `ah opencode`, `ah qwen`, `ah agy`) to keep its native TUI while gaining our custom cross-platform sandbox, anti-halting supervision, and remote session access.
-- **Run adversarial cross-vendor code reviews (`ah review`)** where one vendor's model (e.g., Codex or Gemini) audits and challenges patches produced by another (e.g., Claude Code) until all findings are resolved.
-- **Consult web-only frontier models from the CLI (`ah agent ask-expert` / `ah research`)** by automating authenticated browser profiles for ChatGPT Pro, Deep Research, Gemini Deep Research, and Claude Web.
-- **Automatically pool and rotate LLM credentials** across multiple accounts and providers so multi-day campaigns seamlessly fail over when an account hits a rate limit or token quota.
-- **Intercept and scrub secrets in flight (Outbound Secret Shielding)** so `.env` values, private keys, and cloud tokens are replaced with neutral placeholders before reaching LLM APIs and restored transparently on tool execution.
-- **Let parallel agents bind the same localhost ports** (e.g., ten concurrent agents all starting a dev server on `localhost:3000`) without colliding, on Linux, macOS, and Windows alike.
-- **Automatically diagnose hung test suites and child processes** via stack/process inspection (`ah-hang-diag`) and inject actionable diagnostics directly into the agent's next turn.
-- **Grant scoped, auditable `sudo` capabilities (`ah-sudo-broker`)** and dynamic domain egress rules (`ah-egress-broker`) without giving the agent unrestricted root or network access.
-- **Answer agent questions asynchronously from a Smart Inbox** across the Web UI, Desktop App, TUI, mobile PWA, or chat bridges instead of babysitting blocked terminal tabs.
-- **Give agents their own email inbox and chat handles** on Slack, Telegram, WhatsApp, Matrix, Zulip, or IRC so teammates and external stakeholders can message them directly.
-- **Talk to your Manager Agent by voice (`ah voice`)** using low-latency local or cloud ASR/TTS pipelines for hands-free status briefings and task dispatch.
-- **Schedule cron and event-driven agent jobs** (nightly cross-OS release QA, continuous documentation sync, dependency audits, financial reconciliation) that run unattended and post reports to your channels.
-- **Steer agents directly from your editor** using native plugins for **Neovim/Vim** (`ah editor install vim`), **VS Code**, and **Emacs**, or arrange multi-agent panes automatically in **tmux**, **zellij**, **iTerm2**, **Kitty**, **WezTerm**, **Ghostty**, and **Tilix**.
-- **Provision burst cloud executors on demand** across AWS, GCP, Azure, Hetzner, DigitalOcean, OCI, Proxmox, and Kubernetes with zero inbound firewall ports via outbound SPIFFE/SVID mTLS over QUIC.
-- **Initialize complete organizational workflows (`ah workspace init --template`)** with ready-made templates for solo department ownership or fully autonomous maintenance.
-
----
-
 ## The Big Architectural Picture
 
 Agent Harbor separates coordination, sandboxed execution, and human control surfaces into three decoupled tiers connected over mutually authenticated channels:
@@ -236,9 +214,28 @@ I ([@zah](https://github.com/zah)) use Agent Harbor every day to develop and mai
 
 ## Documentation
 
-- **[User Documentation (`docs.agent-harbor.com`)](https://docs.agent-harbor.com)**: Comprehensive guides on every feature of Agent Harbor.
-- **[Installing and Upgrading](./docs/Installing-And-Upgrading.md)**: User-facing install and upgrade notes for installed-version activation, including the Nix/Home Manager smooth-upgrade workflow.
+- **[User Documentation (`docs.agent-harbor.com`)](https://docs.agent-harbor.com)**: Comprehensive guides and CLI reference for every feature of Agent Harbor.
 - **[Project Specifications](./specs)**: Agent Harbor follows a rigorous **spec-driven development** process. You can read the engineering specifications for every component in the [`specs/`](./specs) directory.
+
+### Some Unique Things Agent Harbor Can Do
+
+Beyond the headline features, it is the combination of many small engineering enhancements that makes Agent Harbor delightful to use every day:
+
+- **[Prepend `ah` to any CLI agent](https://docs.agent-harbor.com/features/minimal-impact-mode)** (`ah claude`, `ah codex`, `ah agy`, `ah grok`, `ah copilot`, `ah amp`, `ah cursor`, `ah opencode`, `ah qwen`) to keep its native TUI while gaining our custom cross-platform sandbox, anti-halting supervision, and remote session access.
+- **[Run adversarial cross-vendor code reviews (`ah review`)](https://docs.agent-harbor.com/cli/commands/review)** where one vendor's model (e.g., Codex or Gemini) audits and challenges patches produced by another (e.g., Claude Code) until all findings are resolved.
+- **[Consult web-only frontier models from the CLI (`ah agent ask-expert` / `ah research`)](./docs/Ask-Expert-Command.md)** by automating authenticated browser profiles for ChatGPT Pro, Deep Research, Gemini Deep Research, and Claude Web.
+- **[Automatically pool and rotate LLM credentials](https://docs.agent-harbor.com/cli/commands/credentials)** across multiple accounts and providers so multi-day campaigns seamlessly fail over when an account hits a rate limit or token quota.
+- **[Intercept and scrub secrets in flight (Outbound Secret Shielding)](https://docs.agent-harbor.com/features/secret-shielding)** so `.env` values, private keys, and cloud tokens are replaced with neutral placeholders before reaching LLM APIs and restored transparently on tool execution.
+- **[Let parallel agents bind the same localhost ports](https://docs.agent-harbor.com/features/sandboxing)** (e.g., ten concurrent agents all starting a dev server on `localhost:3000`) without colliding, on Linux, macOS, and Windows alike.
+- **[Automatically diagnose hung test suites and child processes](https://docs.agent-harbor.com/guides/workflows/long-horizon-tasks)** via stack and process inspection (`ah-hang-diag`) and inject actionable diagnostics directly into the agent's next turn.
+- **[Grant scoped, auditable `sudo` capabilities and dynamic domain egress rules](https://docs.agent-harbor.com/features/sandboxing)** without giving the agent unrestricted root or network access.
+- **[Answer agent questions asynchronously from a Smart Inbox](https://docs.agent-harbor.com/features/manager-agent)** across the Web UI, Desktop App, TUI, mobile PWA, or chat bridges instead of babysitting blocked terminal tabs.
+- **[Give agents their own email inbox and chat handles](https://docs.agent-harbor.com/features/manager-agent)** on Slack, Telegram, WhatsApp, Matrix, Zulip, or IRC so teammates and external stakeholders can message them directly.
+- **[Talk to your Manager Agent by voice (`ah voice`)](./docs/Voice-Local-Models.md)** using low-latency local or cloud ASR/TTS pipelines for hands-free status briefings and task dispatch.
+- **[Schedule cron and event-driven agent jobs](https://docs.agent-harbor.com/features/manager-agent)** (nightly cross-OS release QA, continuous documentation sync, dependency audits, financial reconciliation) that run unattended and post reports to your channels.
+- **[Steer agents directly from your editor or terminal multiplexer](https://docs.agent-harbor.com/editor-support)** using native plugins for **Neovim/Vim** (`ah editor install vim`), **VS Code**, and **Emacs**, or arrange multi-agent panes automatically in **tmux**, **zellij**, **iTerm2**, **Kitty**, **WezTerm**, **Ghostty**, and **Tilix**.
+- **[Provision burst cloud executors on demand](https://docs.agent-harbor.com/features/fleet-and-cloud)** across AWS, GCP, Azure, Hetzner, DigitalOcean, OCI, Proxmox, and Kubernetes with zero inbound firewall ports via outbound SPIFFE/SVID mTLS over QUIC.
+- **[Supervise child agents programmatically from another AI agent](https://docs.agent-harbor.com/guides/agent-supervision)** via `ah session prompt` and `--detach`, or initialize complete organizational workflows (`ah workspace init --template`) for solo department ownership.
 
 ## Supported Agents, Protocols, and Trait-Based Integrations
 
