@@ -777,10 +777,23 @@ mod tests {
             shell_rejection(&routing.shell, agent_recognition_required()),
             None
         );
+        // `agent_env`'s contract: `SHELL` exactly when the agent is moved,
+        // `CLAUDE_CODE_SHELL` exactly where Claude Code's path rule is
+        // enforced (macOS). On macOS `/bin/bash` is refused, so both appear;
+        // on a Linux host with a usable `/bin/bash` neither does; and on one
+        // without it (NixOS) the routing moves the agent and only `SHELL`
+        // is set.
         let env = routing.agent_env();
-        assert_eq!(env.len(), 2);
+        let names: Vec<&str> = env.iter().map(|(name, _)| name.as_str()).collect();
+        let mut expected = Vec::new();
+        if routing.reroutes() {
+            expected.push("SHELL");
+        }
+        if agent_recognition_required() {
+            expected.push("CLAUDE_CODE_SHELL");
+        }
+        assert_eq!(names, expected, "{}", routing.summary());
         assert!(env.iter().all(|(_, value)| Path::new(value) == routing.shell));
-        assert!(env.iter().any(|(name, _)| name == "CLAUDE_CODE_SHELL"));
     }
 
     /// With nowhere to look and an unusable preference, the routing fails
