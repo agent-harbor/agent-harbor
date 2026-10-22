@@ -41,6 +41,7 @@
 //! | Goose | `<goose sessions dir>/sessions.db` (current, shared SQLite/WAL) or legacy `YYYYMMDD_HHMMSS.jsonl` (platform-specific directory; see `ah_core::agent_paths`) |
 //! | Grok Build | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
 //! | OpenCode | `<data>/opencode.db` (current) or `<data>/storage/session/{projectID}/ses_*.json` (1.1.x), `<data>` = `$XDG_DATA_HOME/opencode` on every platform (default `~/.local/share/opencode`; see `ah_core::agent_paths`) |
+//! | Cursor | `~/.cursor/chats/<md5(cwd)>/<id>/store.db` (CLI store), `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` (lossy transcript), or one conversation of `<Cursor user dir>/globalStorage/state.vscdb` (IDE); see `crate::cursor_session` |
 //! | AntiGravity (`agy`) | `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` (complete) or `transcript.jsonl` (lossy: long fields elided); `<root>` is `antigravity-cli` by default, else the `--app_data_dir` value (`antigravity-cli/brain/<id>` is then a symlink into it) |
 //!
 //! Note: OpenCode 1.1.x uses a multi-file format where session files only contain
@@ -78,6 +79,7 @@ pub mod agy;
 pub mod claude_code;
 pub mod codex;
 pub mod copilot;
+pub mod cursor;
 pub mod gemini;
 pub mod goose;
 pub mod grok;
@@ -109,6 +111,7 @@ pub use agy::{AntiGravityNoEventReason, AntiGravitySessionWatcher};
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::{CodexNoEventReason, CodexSessionWatcher};
 pub use copilot::CopilotSessionWatcher;
+pub use cursor::CursorSessionWatcher;
 pub use gemini::{
     GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher, is_legacy_session_document,
     is_migrated_legacy_session_document, legacy_session_document_records,
@@ -1206,6 +1209,15 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
     if crate::agy_session::source::is_agy_store_path(path) {
         return AgentType::AntiGravity;
     }
+
+    // Cursor: the CLI's per-conversation store
+    // (`chats/<md5(cwd)>/<id>/store.db`), its agent transcripts
+    // (`agent-transcripts/<id>/<id>.jsonl`, `…/<parent>/subagents/<id>.jsonl`)
+    // and the IDE's `Cursor/User/globalStorage/state.vscdb`
+    // (`crate::cursor_session::paths`).
+    if crate::cursor_session::CursorSourceKind::of_path(path).is_some() {
+        return AgentType::Cursor;
+    }
     if crate::agy_session::source::is_agy_transcript_path(path)
         || (path_str.contains("antigravity-cli/brain/")
             && path
@@ -1247,6 +1259,7 @@ pub async fn create_watcher_for_path(
         AgentType::Qwen => Box::new(QwenSessionWatcher::new(path.to_path_buf())),
         AgentType::Copilot => Box::new(CopilotSessionWatcher::new(path.to_path_buf())),
         AgentType::AntiGravity => Box::new(AntiGravitySessionWatcher::new(path.to_path_buf())),
+        AgentType::Cursor => Box::new(CursorSessionWatcher::new(path.to_path_buf())),
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));
         }
@@ -1343,6 +1356,34 @@ impl IncrementalJsonlParser {
     /// Check if there's a partial line buffered.
     pub fn has_partial_line(&self) -> bool {
         !self.line_buffer.is_empty()
+    }
+
+    /// The offset just past the last complete line: [`Self::offset`] less the
+    /// buffered partial line. A reader whose progress marker must not count
+    /// bytes it has not turned into records yet reports this one.
+    pub fn complete_offset(&self) -> u64 {
+        self.offset.saturating_sub(self.line_buffer.len() as u64)
+    }
+
+    /// Take the buffered partial line, with its offset, when it is already a
+    /// complete JSON value: the last record of a file written whole without a
+    /// trailing newline (Cursor's agent transcripts are, `crate::cursor_session`).
+    ///
+    /// A JSON value that parses cannot grow into another record without a
+    /// newline first, so taking it never splits a record a writer is still
+    /// appending; the newline that may follow it later yields an empty line,
+    /// which [`Self::parse_new_content`] skips. A partial line that does not
+    /// parse (a record still being written) stays buffered.
+    pub fn take_complete_partial_line(&mut self) -> Option<(u64, String)> {
+        let line = String::from_utf8_lossy(&self.line_buffer);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
+            return None;
+        }
+        let record = trimmed.to_string();
+        let start = self.offset.saturating_sub(self.line_buffer.len() as u64);
+        self.line_buffer.clear();
+        Some((start, record))
     }
 }
 

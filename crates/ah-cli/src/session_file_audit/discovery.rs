@@ -50,9 +50,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ah_agents::agy_session::source::{AgyDataRoots, AgyResolveOptions};
+use ah_agents::cursor_session::{self, CursorSourceKind};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
-    GooseSessionWatcher, OpenCodeSessionCopy, OpenCodeSessionIndex,
+    CursorSessionWatcher, GooseSessionWatcher, OpenCodeSessionCopy, OpenCodeSessionIndex,
     grok_sessions_without_transcript, is_migrated_legacy_session_document, non_session_store_file,
 };
 
@@ -141,6 +142,18 @@ impl StoreLocations {
                 .iter()
                 .flat_map(|root| [root.path.join("brain"), root.path.join("conversations")])
                 .collect(),
+            // The CLI's stores (`CURSOR_CONFIG_DIR`, `XDG_CONFIG_HOME`), the
+            // agent transcripts (`CURSOR_DATA_DIR`) and the IDE's global
+            // state database (`ah_agents::cursor_session::paths`).
+            SessionFileAgent::Cursor => {
+                let env = |variable: &str| {
+                    env(variable).map(|value| value.to_string_lossy().into_owned())
+                };
+                let mut dirs = cursor_session::paths::cli_chats_dirs(home, &env);
+                dirs.extend(cursor_session::paths::transcript_project_dirs(home, &env));
+                dirs.extend(cursor_session::paths::ide_global_storage_dirs(home, &env));
+                dirs
+            }
         }
     }
 
@@ -237,6 +250,8 @@ pub(crate) fn plan(
         let mut opencode_files: Vec<PathBuf> = Vec::new();
         // AntiGravity's, kept one per conversation across its data roots.
         let mut agy_files: Vec<DiscoveredSessionFile> = Vec::new();
+        // Cursor's, kept one per conversation across its stores.
+        let mut cursor_files: Vec<PathBuf> = Vec::new();
         for dir in distinct_existing_dirs(locations.store_dirs(agent)) {
             *plan.store_dirs_present.entry(agent).or_default() += 1;
             census_store_files(&mut plan, agent, &dir);
@@ -278,6 +293,10 @@ pub(crate) fn plan(
                     agy_files.push(file);
                     continue;
                 }
+                if agent == SessionFileAgent::Cursor {
+                    cursor_files.push(file.path);
+                    continue;
+                }
                 if agent == SessionFileAgent::Goose && is_imported_goose_legacy_session(&file.path)
                 {
                     plan.skip(agent, "duplicate-copy");
@@ -305,6 +324,17 @@ pub(crate) fn plan(
             for file in kept {
                 let lossy = file.lossy_fallback.is_some();
                 plan_file(&mut plan, agent, file.path, lossy, context);
+            }
+        }
+        if !cursor_files.is_empty() {
+            // A transcript of a conversation whose store is read is a copy
+            // (`ah_agents::cursor_session::keep_one_copy_per_conversation`).
+            let (kept, duplicates) = cursor_session::keep_one_copy_per_conversation(cursor_files);
+            for _ in 0..duplicates {
+                plan.skip(agent, "duplicate-copy");
+            }
+            for path in kept {
+                plan_file(&mut plan, agent, path, false, context);
             }
         }
     }
@@ -454,6 +484,7 @@ fn is_imported_goose_legacy_session(path: &Path) -> bool {
 
 fn is_sqlite_store(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "db")
+        || CursorSourceKind::of_path(path) == Some(CursorSourceKind::IdeStore)
 }
 
 fn plan_file(
@@ -488,8 +519,49 @@ fn plan_file(
         plan.jobs.push(job(None, None));
         return;
     }
+    let settled = |outcome: SessionOutcome, pollution: Option<TestPollution>| AuditedSession {
+        agent,
+        path: path.clone(),
+        bytes: metadata.len(),
+        lossy: false,
+        audit: SessionAudit::ended(UNRECORDED_VERSION.to_string(), pollution, outcome),
+    };
+    let cursor_kind = (agent == SessionFileAgent::Cursor)
+        .then(|| CursorSourceKind::of_path(&path))
+        .flatten();
+    if cursor_kind == Some(CursorSourceKind::CliStore) {
+        // One conversation per store. A store without a message, superseded
+        // ones included (a chat opened and left), has nothing to convert:
+        // empty, not failed. A store that cannot be read is left to its
+        // worker, which reports why.
+        if let Ok(read) =
+            cursor_session::read_cli_store(&path, cursor_session::CliReadMode::Complete)
+        {
+            if read.message_count == 0 {
+                let mut facts = PollutionFacts::default();
+                for record in &read.records {
+                    if let Ok(record) = serde_json::from_str::<serde_json::Value>(&record.json) {
+                        facts.observe_record(&record);
+                    }
+                }
+                plan.settled.push(settled(
+                    SessionOutcome::Empty,
+                    context.roots.classify(&facts),
+                ));
+                return;
+            }
+        }
+        plan.jobs.push(job(None, None));
+        return;
+    }
     let sessions = match agent {
-        SessionFileAgent::Goose => GooseSessionWatcher::list_sqlite_sessions(&path),
+        SessionFileAgent::Goose => GooseSessionWatcher::list_sqlite_sessions(&path)
+            .map_err(|error| super::session_audit::error_class(&anyhow::Error::new(error))),
+        // The Cursor IDE's `state.vscdb`: one session per conversation.
+        SessionFileAgent::Cursor if cursor_kind == Some(CursorSourceKind::IdeStore) => {
+            CursorSessionWatcher::list_sqlite_sessions(&path)
+                .map_err(|error| error.class().to_string())
+        }
         // No other agent keeps a multi-session SQLite store here (OpenCode's
         // are planned by `plan_opencode`); its converter decides what a
         // `.db` is.
@@ -498,17 +570,9 @@ fn plan_file(
             return;
         }
     };
-    let settled = |outcome: SessionOutcome, pollution: Option<TestPollution>| AuditedSession {
-        agent,
-        path: path.clone(),
-        bytes: metadata.len(),
-        lossy: false,
-        audit: SessionAudit::ended(UNRECORDED_VERSION.to_string(), pollution, outcome),
-    };
     let sessions = match sessions {
         Ok(sessions) => sessions,
-        Err(error) => {
-            let class = super::session_audit::error_class(&anyhow::Error::new(error));
+        Err(class) => {
             plan.settled.push(settled(
                 SessionOutcome::ParseFailed {
                     class: format!("store:{class}"),

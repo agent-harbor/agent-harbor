@@ -6,8 +6,8 @@
 //! Every native record either converts to conversation events, or is one the
 //! reader knows and deliberately does not convert, or is of a type the
 //! reader does not know. [`IgnoredRecordReason`] names the second case for
-//! the readers that share it (Claude Code, Grok, Copilot, and the Codex
-//! records handed on as `Unknown`), so that the import audit
+//! the readers that share it (Claude Code, Grok, Copilot, Cursor, and the
+//! Codex records handed on as `Unknown`), so that the import audit
 //! (`ah session-file audit`, `specs/Fleet-Session-Archive.md` §6) can count
 //! them as `ignored` under a fixed reason instead of `unknown`, and
 //! `unknown` keeps meaning "not recognised". Codex and AntiGravity records
@@ -67,6 +67,14 @@ pub enum IgnoredRecordReason {
     /// The user rolled the last turns back. No AHR event represents a
     /// rollback.
     Rollback,
+    /// A compaction summary the agent wrote in place of earlier messages
+    /// that the reader converts from their archived copies (Cursor's
+    /// `providerOptions.cursor.isSummary` message).
+    CompactionSummary,
+    /// A copy the agent superseded: a message no checkpoint of the
+    /// conversation reaches any more (a retried or reverted turn of a
+    /// Cursor store), kept apart from the conversation.
+    Superseded,
 }
 
 impl IgnoredRecordReason {
@@ -87,6 +95,8 @@ impl IgnoredRecordReason {
             Self::ErrorNotice => "error-notice",
             Self::TurnBoundary => "turn-boundary",
             Self::Rollback => "rollback",
+            Self::CompactionSummary => "compaction-summary",
+            Self::Superseded => "superseded",
         }
     }
 }

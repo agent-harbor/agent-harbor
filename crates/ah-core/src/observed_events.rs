@@ -652,6 +652,9 @@ pub enum AgentType {
     Copilot,
     /// Google AntiGravity CLI agent
     AntiGravity,
+    /// Anysphere's Cursor: the Cursor CLI (`cursor-agent`) and the Cursor IDE's
+    /// agent conversations (read-only native session format)
+    Cursor,
     /// Mock agent for testing purposes
     MockAgent,
     /// Unknown or custom agent type
@@ -671,6 +674,7 @@ impl AgentType {
             AgentType::Qwen => "Qwen",
             AgentType::Copilot => "GitHub Copilot",
             AgentType::AntiGravity => "AntiGravity",
+            AgentType::Cursor => "Cursor",
             AgentType::MockAgent => "Mock Agent",
             AgentType::Unknown(name) => name,
         }

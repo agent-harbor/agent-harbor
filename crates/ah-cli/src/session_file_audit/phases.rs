@@ -132,8 +132,14 @@ pub(crate) fn store_session_id(
 
 /// Whether `path` is a sub-agent transcript whose parent session the path
 /// names: Claude Code writes them as `<session-id>/subagents/agent-*.jsonl`
-/// next to `<session-id>.jsonl`.
+/// next to `<session-id>.jsonl`, Cursor as
+/// `agent-transcripts/<parent>/subagents/<id>.jsonl`.
 pub(crate) fn has_path_parent(agent: SessionFileAgent, path: &std::path::Path) -> bool {
+    // Cursor writes a sub-agent's transcript as
+    // `agent-transcripts/<parent>/subagents/<id>.jsonl`.
+    if agent == SessionFileAgent::Cursor {
+        return ah_agents::cursor_session::paths::transcript_parent_conversation(path).is_some();
+    }
     agent == SessionFileAgent::ClaudeCode
         && path
             .parent()

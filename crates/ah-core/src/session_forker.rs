@@ -606,6 +606,10 @@ impl AgentLaunchConfig {
                         // session writer/fork registration exists yet. Do not
                         // invent a file-path resume spelling here.
                     }
+                    AgentType::Cursor => {
+                        // Cursor sessions are read (`cursor_session`), but
+                        // there is no Cursor session writer to resume from.
+                    }
                     AgentType::Grok => {
                         if let Some(target) = resume_target {
                             args.push("--resume".to_string());
@@ -1030,6 +1034,12 @@ pub fn agent_restore_support(agent: &AgentType) -> AgentRestoreSupport {
         AgentType::Copilot => AgentRestoreSupport::Stateless {
             reason: "Agent Harbor has no Copilot session writer to produce a session for \
                      copilot --resume",
+        },
+        // `cursor-agent --resume <id>` reads its own `chats/<md5>/<id>/store.db`,
+        // which Agent Harbor reads but does not write.
+        AgentType::Cursor => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Cursor session writer to produce a store for \
+                     cursor-agent --resume",
         },
     }
 }
@@ -1821,6 +1831,9 @@ impl SessionForker {
             }
             AgentType::Copilot => {
                 return Err(ForkError::UnsupportedAgent(AgentType::Copilot));
+            }
+            AgentType::Cursor => {
+                return Err(ForkError::UnsupportedAgent(AgentType::Cursor));
             }
             AgentType::AntiGravity => {
                 // A fork materializes in agy's transcript layout,

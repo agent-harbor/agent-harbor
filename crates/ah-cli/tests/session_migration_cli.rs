@@ -116,6 +116,8 @@
 
 #[path = "common/agy_fixture.rs"]
 mod agy_fixture;
+#[path = "common/cursor_fixture.rs"]
+mod cursor_fixture;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 
@@ -4467,4 +4469,198 @@ fn e2e_migrated_agy_session_resumes_in_real_claude() {
         !attempts.is_empty() && attempts.iter().all(|line| line.contains("203.0.113.1")),
         "the request went to the blocking proxy and nowhere else: {attempts:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Cursor sources (FSA2m class M6)
+// ---------------------------------------------------------------------------
+
+/// Cursor's three sources are read by `inspect`, `list` and `convert`: the
+/// CLI's `store.db` names its conversation and verified workspace, its tool
+/// call converts paired with its result; an agent transcript names its
+/// conversation by its file and its workspace by its project directory; the
+/// IDE's `state.vscdb` holds conversations by id. `list` of a directory
+/// holding a store and the transcript Cursor wrote from it lists the store
+/// alone. Cursor is a read-only format: converting *to* it is refused.
+#[test]
+fn test_cursor_sources_inspect_list_and_convert() {
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "cursor-sources");
+    let home = env.root.join("cursor-home");
+    // Real directories, so that the conversion's working directory exists.
+    let store_cwd = env.root.join("work/cursor-store");
+    let transcript_cwd = env.root.join("work/cursor-transcript");
+    for dir in [&store_cwd, &transcript_cwd] {
+        std::fs::create_dir_all(dir).expect("create a workspace");
+    }
+    let store_cwd = path_str(&store_cwd).to_string();
+    let transcript_cwd = path_str(&transcript_cwd).to_string();
+    let sample = cursor_fixture::write_sample(
+        &home,
+        &store_cwd,
+        &ah_agents::cursor_session::paths::workspace_hash(&store_cwd),
+        &transcript_cwd,
+        "synthetic",
+    );
+
+    let inspect = env.ah(
+        &mut log,
+        "inspect-store",
+        &["--json", "session-file", "inspect", path_str(&sample.store)],
+    );
+    assert!(inspect.status.success(), "inspect of a CLI store succeeds");
+    let summary = stdout_json(&inspect);
+    assert_eq!(summary["agent"], "cursor");
+    assert_eq!(summary["session_id"], cursor_fixture::STORE_ID);
+    assert_eq!(summary["session_id_source"], "metadata");
+    assert_eq!(summary["cwd"], store_cwd.as_str());
+    assert_eq!(summary["entry_type_counts"]["tool_use"], 1);
+    assert_eq!(summary["entry_type_counts"]["tool_result"], 1);
+    assert_eq!(summary["entry_type_counts"]["user_message"], 2);
+
+    let inspect = env.ah(
+        &mut log,
+        "inspect-transcript",
+        &[
+            "--json",
+            "session-file",
+            "inspect",
+            path_str(&sample.transcript),
+        ],
+    );
+    assert!(inspect.status.success(), "inspect of a transcript succeeds");
+    let summary = stdout_json(&inspect);
+    assert_eq!(summary["session_id"], cursor_fixture::TRANSCRIPT_ID);
+    assert_eq!(summary["session_id_source"], "path");
+    assert_eq!(summary["cwd"], transcript_cwd.as_str());
+    // The last line has no newline (Cursor writes a transcript whole); it is
+    // read all the same.
+    assert_eq!(summary["entry_type_counts"]["tool_use"], 1);
+    assert_eq!(summary["skipped_line_count"], 0);
+
+    let inspect = env.ah(
+        &mut log,
+        "inspect-ide",
+        &[
+            "--json",
+            "session-file",
+            "inspect",
+            path_str(&sample.ide_state),
+        ],
+    );
+    assert!(
+        inspect.status.success(),
+        "inspect of the IDE store succeeds"
+    );
+    let summary = stdout_json(&inspect);
+    assert_eq!(summary["session_id"], cursor_fixture::IDE_COMPOSER);
+    assert_eq!(summary["cwd"], "/work/cursor-ide");
+
+    let chats = home.join(".cursor");
+    let list = env.ah(
+        &mut log,
+        "list",
+        &[
+            "--json",
+            "session-file",
+            "list",
+            path_str(&chats),
+            "--agent",
+            "cursor",
+        ],
+    );
+    assert!(list.status.success(), "list succeeds");
+    let listed: Vec<String> = stdout_json(&list)
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|file| file["path"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(
+        listed.contains(&path_str(&sample.store).to_string()),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&path_str(&sample.transcript).to_string()),
+        "{listed:?}"
+    );
+    assert!(
+        !listed.contains(&path_str(&sample.store_transcript).to_string()),
+        "the store's own transcript is a copy: {listed:?}"
+    );
+
+    let out = env.out_dir("cursor-to-claude");
+    let convert = env.ah(
+        &mut log,
+        "convert-store",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "cursor",
+            path_str(&sample.store),
+            "--to",
+            "claude-code",
+            "--output",
+            path_str(&out),
+            "--target-version",
+            "2.1.300",
+        ],
+    );
+    assert!(
+        convert.status.success(),
+        "a CLI store converts to claude-code"
+    );
+    let json = stdout_json(&convert);
+    assert_eq!(json[0]["cwd"], store_cwd.as_str());
+    let (_, records) = single_converted(&out);
+    let text = serde_json::to_string(&records).expect("records serialize");
+    assert!(
+        text.contains("list the files synthetic"),
+        "the prompt is converted"
+    );
+    assert!(
+        text.contains("https://github.com/example/repo/pull/7"),
+        "the tool result is converted"
+    );
+    assert!(
+        !text.contains("You are a synthetic agent."),
+        "Cursor's system prompt is not a conversation turn"
+    );
+    let tool_use_ids: Vec<&str> = records
+        .iter()
+        .flat_map(|record| record["message"]["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_use")
+        .filter_map(|block| block["id"].as_str())
+        .collect();
+    let tool_result_ids: Vec<&str> = records
+        .iter()
+        .flat_map(|record| record["message"]["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_result")
+        .filter_map(|block| block["tool_use_id"].as_str())
+        .collect();
+    assert_eq!(tool_use_ids.len(), 1, "one tool call: {text}");
+    assert_eq!(
+        tool_use_ids, tool_result_ids,
+        "the call and its result stay paired"
+    );
+
+    let refused = env.ah(
+        &mut log,
+        "convert-to-cursor",
+        &[
+            "session-file",
+            "convert",
+            "--from",
+            "cursor",
+            path_str(&sample.store),
+            "--to",
+            "cursor",
+            "--output",
+            path_str(&env.out_dir("to-cursor")),
+        ],
+    );
+    assert!(!refused.status.success(), "converting to Cursor is refused");
+    assert!(combined(&refused).contains("read-only"), "and says why");
 }

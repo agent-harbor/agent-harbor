@@ -236,6 +236,10 @@ pub mod codex;
 #[cfg(feature = "cursor-cli")]
 pub mod cursor;
 
+/// Cursor's native session stores (CLI `store.db`, agent transcripts, the IDE's
+/// `state.vscdb`), read as session records.
+pub mod cursor_session;
+
 #[cfg(feature = "copilot-cli")]
 pub mod copilot;
 

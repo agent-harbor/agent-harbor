@@ -526,7 +526,11 @@ still the best way to find their bugs, so:
     must be found in another file. Records are matched to events by their
     line, which every line-oriented converter keeps as the event's
     `raw_json`; a SQLite store's session counts each parsed entry as a
-    record. A record that produced several events (a Claude Code record
+    record, except the stores whose records the converter renders as JSONL
+    lines and parses (an AntiGravity trajectory store's steps, a Cursor
+    `store.db`'s or IDE conversation's records,
+    `docs/research/Cursor-Session-File-Format.md`), which are scanned like
+    transcript lines. A record that produced several events (a Claude Code record
     with several content blocks) is `orphan-tool-result` when one of them
     is an orphan tool result, so that an orphan is never hidden behind a
     sibling that converted; otherwise `converted` when any of them
@@ -557,8 +561,8 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     `reason=<name>`, the converter's fixed name for the decision, whether
     the record projects to no event (Codex: `CodexNoEventReason`;
     AntiGravity: `AntiGravityNoEventReason`; Grok and Copilot) or only to
-    `Unknown` events that keep its raw line (Claude Code, and Codex's turn,
-    rollback and error markers: `IgnoredRecordReason`). A record with a
+    `Unknown` events that keep its raw line (Claude Code, Cursor, and
+    Codex's turn, rollback and error markers: `IgnoredRecordReason`). A record with a
     reason is `ignored` even when it also carries one of the markers above,
     which stay in its signature: a read that lost it would have had nothing
     to convert, and the records such a loss costs are `no-event` without a
@@ -585,8 +589,12 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     session in its JSON storage and a store, an AntiGravity conversation
     as a transcript and a store or in several data roots, a legacy Goose
     JSONL session that Goose 1.10+ imported into `sessions.db`, a pre-0.4x
-    Gemini CLI `session-*.json` migrated to the `.jsonl` beside it) is
+    Gemini CLI `session-*.json` migrated to the `.jsonl` beside it, a Cursor
+    agent transcript of a conversation whose CLI `store.db` is readable) is
     audited once and every other copy counted as `duplicate-copy`. The
+    Cursor IDE's `state.vscdb` is split into one session per conversation,
+    as Goose's `sessions.db` is; a draft conversation, and a CLI `store.db`
+    without a message, is `empty`. The
     audit does not yet apply the "recorded by Agent Harbor" rules, which
     FSA6 builds with the upload.
   - **Store files that are no sessions** (Federated-Session-Search.md §4)
@@ -675,8 +683,8 @@ names what does not exist yet and the milestone that builds it.
 - **Conversion (§3, §6).** All in `crates/ah-cli/src/session_file_cmd.rs`:
   `read_native_session`, `events_to_timeline`, `write_timeline_to_ahr`,
   `import_native_session_file_to_ahr`, `SessionFileAgent` (Claude Code,
-  Codex, Goose, OpenCode, Grok, Gemini, Qwen, Copilot, AntiGravity; no
-  Cursor), and the `ah session-file` subcommands `list`, `inspect`,
+  Codex, Goose, OpenCode, Grok, Gemini, Qwen, Copilot, AntiGravity, Cursor;
+  Copilot and Cursor are read-only sources), and the `ah session-file` subcommands `list`, `inspect`,
   `convert`, `inspect-ahr` and `audit` (FSA1, `crates/ah-cli/src/session_file_audit/`). `ah session import` and `resume-ahr` are
   `SessionCommands` in `crates/ah-cli/src/session_cmd.rs`. Parsers are the
   watchers in `crates/ah-agents/src/session_watchers/`; the timeline types
@@ -691,7 +699,10 @@ names what does not exist yet and the milestone that builds it.
   `native_session_watch_roots` and `is_native_session_file` in
   `crates/ah-agents/src/session_watchers/recorder_ingest.rs` (private,
   per agent, driven by a child's environment); `AgyDataRoots` in
-  `crates/ah-agents/src/agy_session/source.rs`. Agent Harbor's own agent
+  `crates/ah-agents/src/agy_session/source.rs`; Cursor's in
+  `crates/ah-agents/src/cursor_session/paths.rs`, with its store readers and
+  the one-copy-per-conversation rule in `crates/ah-agents/src/cursor_session/`
+  (FSA2m class M6). Agent Harbor's own agent
   homes are `$AH_HOME/agents/<agent>/`. Codex `originator` is read in
   `crates/ah-agents/src/session_watchers/codex.rs`; the mock writers are
   `tests/tools/mock-agent/src/session_io.py` (`mock-agent`) and

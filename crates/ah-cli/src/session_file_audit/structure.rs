@@ -32,8 +32,9 @@ use super::phases::RecordProvenance;
 use ah_agents::session_pollution::PollutionFacts;
 use ah_agents::session_watchers::{
     AntiGravityNoEventReason, AntiGravitySessionWatcher, ClaudeCodeSessionWatcher,
-    CodexNoEventReason, CodexSessionWatcher, CopilotSessionWatcher, GeminiNoEventReason,
-    GeminiRecordReader, GeminiSessionWatcher, GrokSessionWatcher, IgnoredRecordReason,
+    CodexNoEventReason, CodexSessionWatcher, CopilotSessionWatcher, CursorSessionWatcher,
+    GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher, GrokSessionWatcher,
+    IgnoredRecordReason,
 };
 use serde_json::Value;
 
@@ -246,10 +247,12 @@ fn version_pointers(agent: SessionFileAgent) -> &'static [&'static str] {
         SessionFileAgent::Opencode => &["/version"],
         // Gemini CLI, Grok, Goose and AntiGravity transcripts record no
         // agent version.
+        // Cursor's stores and transcripts record no agent version either.
         SessionFileAgent::Gemini
         | SessionFileAgent::Grok
         | SessionFileAgent::Goose
-        | SessionFileAgent::AntiGravity => &[],
+        | SessionFileAgent::AntiGravity
+        | SessionFileAgent::Cursor => &[],
     }
 }
 
@@ -399,7 +402,7 @@ pub(crate) struct LineRecord {
 /// know it. The record either projects to no event (Codex:
 /// [`CodexNoEventReason`]; AntiGravity: [`AntiGravityNoEventReason`]; Grok
 /// and Copilot) or is handed on only as `Unknown` events that keep its raw
-/// line (Claude Code, and Codex's turn, rollback and error markers:
+/// line (Claude Code, Cursor, and Codex's turn, rollback and error markers:
 /// [`IgnoredRecordReason`]). With the reason, the audit counts the record as
 /// `ignored` rather than `unknown` or `no-event`, so that those two keep
 /// meaning "not recognised" and "lost" (FSA2 classes 1, 6, 7 and 10, FSA2m
@@ -422,6 +425,9 @@ pub(crate) fn ignored_reason(agent: SessionFileAgent, record: &Value) -> Option<
         }
         SessionFileAgent::Copilot => {
             CopilotSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
+        }
+        SessionFileAgent::Cursor => {
+            CursorSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
         }
         _ => None,
     }

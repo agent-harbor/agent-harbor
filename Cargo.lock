@@ -874,6 +874,7 @@ dependencies = [
  "hex",
  "libc",
  "llm-api-proxy",
+ "md-5",
  "prost",
  "regex",
  "reqwest 0.12.28",

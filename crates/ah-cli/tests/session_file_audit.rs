@@ -49,6 +49,8 @@
 //! the way any panic does in a `panic = "abort"` release build. Everything
 //! else is the production code path.
 
+#[path = "common/cursor_fixture.rs"]
+mod cursor_fixture;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 
@@ -2391,4 +2393,101 @@ fn opencode_file_parts_convert_as_attachments() {
     );
     assert_eq!(opencode["records"], 6, "{report:#}");
     assert_eq!(opencode["converted_records"], 6, "{report:#}");
+}
+
+/// FSA2m class M6, through the real audit: Cursor's three stores (the CLI's
+/// `chats/<md5>/<id>/store.db`, the agent transcripts, and the IDE's
+/// `state.vscdb`) are discovered, each conversation once (a transcript
+/// Cursor wrote from a store it holds is a duplicate copy), and every record
+/// of each is accounted for: converted, or ignored under its documented
+/// reason (Cursor's instructions, injected context, a compaction summary
+/// whose archived messages are read instead, encrypted-only reasoning, the
+/// sub-agent marker, a superseded message), with none unknown, lost or
+/// orphaned, and nothing of the content in the report. Before Cursor had a
+/// reader, `--agents cursor` was refused and none of these stores was read.
+#[test]
+fn cursor_stores_are_discovered_once_and_every_record_is_accounted() {
+    use cursor_fixture::{STORE_CWD, STORE_CWD_MD5, TRANSCRIPT_CWD, write_sample};
+    let mut log = FailureLog::new("session_file_audit", "cursor_stores");
+    let fixture = Fixture::new();
+    let sample = write_sample(
+        &fixture.root,
+        STORE_CWD,
+        STORE_CWD_MD5,
+        TRANSCRIPT_CWD,
+        SECRET,
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json_with(&mut log, &["--agents", "cursor"], None);
+    assert_no_content(&output, "audit --json of Cursor stores", &fixture.root);
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let cursor = agent_counts(&report, "cursor");
+    // The store, the transcript-only conversation, and the IDE's two
+    // conversations (the draft is empty).
+    assert_eq!(cursor["sessions"], 4, "{report:#}");
+    assert_eq!(cursor["empty_sessions"], 1, "{report:#}");
+    let records = sample.store_records + sample.transcript_records + sample.ide_records;
+    let ignored = sample.store_ignored + sample.transcript_ignored;
+    assert_eq!(cursor["records"], records, "{report:#}");
+    assert_eq!(cursor["converted_records"], records - ignored, "{report:#}");
+    assert_eq!(cursor["ignored_records"], ignored, "{report:#}");
+    for key in [
+        "parse_failures",
+        "record_parse_failures",
+        "unknown_records",
+        "no_event_records",
+        "orphan_tool_results",
+        "sessions_with_unaccounted_records",
+        "ahr_count_mismatches",
+        "conversion_failures",
+        "panics",
+        "timeouts",
+        "provenance_failures",
+        "index_failures",
+        "sessions_without_cwd",
+    ] {
+        assert_eq!(cursor[key], 0, "cursor {key}: {report:#}");
+    }
+    assert!(
+        cursor["index_urls"].as_u64().is_some_and(|urls| urls >= 1),
+        "the tool result's URL reaches the index text: {report:#}"
+    );
+    assert!(
+        report["skipped"]
+            .as_array()
+            .expect("skipped")
+            .contains(&json!({"agent": "cursor", "reason": "duplicate-copy", "files": 1})),
+        "the store's own transcript is a duplicate copy: {report:#}"
+    );
+    let mut reasons: Vec<String> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["agent"] == "cursor")
+        .map(|class| {
+            assert_eq!(class["kind"], "ignored", "only ignored classes: {report:#}");
+            class["signature"]
+                .as_str()
+                .and_then(|signature| signature.split(" reason=").nth(1))
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    reasons.sort();
+    reasons.dedup();
+    assert_eq!(
+        reasons,
+        [
+            "compaction-summary",
+            "injected-context",
+            "instructions",
+            "session-metadata",
+            "superseded",
+            "turn-boundary",
+            "unreadable-reasoning",
+        ],
+        "{report:#}"
+    );
+    log.note(&format!("store files: {}", report["store_files"]["cursor"]));
 }

@@ -44,10 +44,11 @@ use std::time::Duration;
 
 use ah_agents::agy_session::overlay as agy_overlay;
 use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
+use ah_agents::cursor_session::CursorSourceKind;
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
-    CodexNoEventReason, SessionEntryType, SessionFileEvent, SessionWatcherError,
-    is_legacy_session_document, legacy_session_document_records,
+    CodexNoEventReason, CursorSessionWatcher, SessionEntryType, SessionFileEvent,
+    SessionWatcherError, is_legacy_session_document, legacy_session_document_records,
 };
 use ah_recorder::AhrEvent;
 use serde::{Deserialize, Serialize};
@@ -248,6 +249,26 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
         let (read, _) = agy_overlay::read_store_filled(&job.path)
             .map_err(|error| format!("store:{}", agy_store_error_class(&error)))?;
         return scan_rendered_records(job.agent, read.records.iter().map(|record| &record.json));
+    }
+    if job.agent == SessionFileAgent::Cursor
+        && CursorSourceKind::of_path(&job.path)
+            .is_some_and(|kind| kind != CursorSourceKind::Transcript)
+    {
+        // A Cursor store (the CLI's `store.db`, or one conversation of the
+        // IDE's `state.vscdb`): its records are rendered as the converter
+        // reads them, so each one is accounted for by signature.
+        let records = CursorSessionWatcher::read_store_records(
+            &job.path,
+            job.sqlite_session_id.as_deref(),
+            true,
+        )
+        .map_err(|error| format!("store:{}", error.class()))?;
+        let mut scanned =
+            scan_rendered_records(job.agent, records.iter().map(|record| &record.json))?;
+        if let Some(cwd) = &job.store_cwd {
+            scanned.pollution.add_cwd(Path::new(cwd));
+        }
+        return Ok(scanned);
     }
     if job.agent == SessionFileAgent::Gemini && is_legacy_session_document(&job.path) {
         // A pre-0.4x Gemini CLI session document: its records are rendered as

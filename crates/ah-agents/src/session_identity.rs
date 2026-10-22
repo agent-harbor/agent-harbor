@@ -180,6 +180,8 @@ impl TargetIdentityRules {
     ///   IDs must start with `ses` (opencode's `SessionID` schema) and are
     ///   generated as `ses_<12 hex><14 base62>`.
     /// - Goose: `sessions.db` rows record `working_dir`; lookup is by ID.
+    /// - Cursor: a read-only source (there is no Cursor writer); its ids are
+    ///   whatever Cursor recorded (UUIDs), and the cwd is recorded.
     /// - AntiGravity: conversation IDs are UUIDs; the transcript writer
     ///   records no working directory.
     pub fn for_agent(agent: &AgentType) -> Self {
@@ -199,6 +201,7 @@ impl TargetIdentityRules {
             AgentType::AntiGravity => rules(SessionIdFormat::Uuid, false, CwdUse::Ignored),
             AgentType::Goose
             | AgentType::Copilot
+            | AgentType::Cursor
             | AgentType::MockAgent
             | AgentType::Unknown(_) => rules(SessionIdFormat::Any, false, CwdUse::Recorded),
         }
@@ -306,6 +309,23 @@ impl SourceIdentity {
                 }
             }
         }
+        // A Cursor agent transcript records no working directory; its project
+        // directory and its tool calls' working directories name it
+        // (`cursor_session::paths::transcript_cwd`).
+        if *agent == AgentType::Cursor && identity.metadata_cwds.is_empty() {
+            let working_directories = events.iter().filter_map(|event| match &event.entry_type {
+                SessionEntryType::ToolUse { args, .. } => args
+                    .get("working_directory")
+                    .or_else(|| args.get("cwd"))
+                    .and_then(serde_json::Value::as_str),
+                _ => None,
+            });
+            if let Some((cwd, _)) =
+                crate::cursor_session::paths::transcript_cwd(path, working_directories)
+            {
+                identity.metadata_cwds.push(cwd);
+            }
+        }
         identity
     }
 
@@ -400,6 +420,8 @@ fn line_identity(raw_json: Option<&str>) -> (Option<String>, Option<String>) {
 ///   `<id>.rollout.jsonl`.
 /// - Copilot (`session-state/<id>/events.jsonl`) and AHR recordings
 ///   (`<session-id>/events.ahr`): the parent directory.
+/// - Cursor: the `<id>` of `chats/<md5>/<id>/store.db`, or the stem of an
+///   agent transcript; none for the IDE's `state.vscdb`.
 /// - Gemini (`session-<timestamp>-<prefix>`) and Grok (`chat_history.jsonl`):
 ///   none; their IDs are only in the metadata.
 /// - Others: the file stem, unless generic.
@@ -430,6 +452,9 @@ pub fn path_session_id(agent: &AgentType, path: &Path) -> Option<String> {
                 .or_else(|| usable(stem).filter(|_| !stem.starts_with("rollout-")))
         }
         AgentType::Copilot => parent_name(),
+        // A CLI store's directory, a transcript's stem; the IDE store holds
+        // many conversations and names none.
+        AgentType::Cursor => crate::cursor_session::paths::conversation_id_from_path(path),
         AgentType::Gemini | AgentType::Grok => None,
         _ if stem == "events" && path.extension().is_some_and(|ext| ext == "ahr") => parent_name(),
         _ => usable(stem),

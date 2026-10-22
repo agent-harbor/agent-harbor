@@ -82,6 +82,9 @@ flate2 = "1.0"
 fs2 = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
+# The Cursor CLI names a workspace's chats directory after the MD5 of its
+# path; `cursor_session::paths` verifies a recorded working directory by it.
+md-5 = "0.10"
 # Decodes the AntiGravity conversation database's protobuf metadata
 # (`agy_session::metadata`).
 prost = "0.14"

@@ -169,7 +169,8 @@ Before a JSONL-based parser starts, the input is sniffed. A SQLite header
 (`SQLite format 3\0`) or a first non-empty line that is not a JSON object makes
 the command fail before parsing begins. The error says what the file is and,
 for AntiGravity, names the transcript that R1 resolves it to. Formats whose
-native store really is SQLite (OpenCode) are exempt.
+native store really is SQLite (OpenCode, Goose's `sessions.db`, Cursor's
+`store.db` and the Cursor IDE's `state.vscdb`) are exempt.
 
 A parse is a hard error when it yields zero events, or when more than half of
 the non-empty lines fail to parse. Per-line parse failures are counted and
@@ -225,6 +226,12 @@ kind shows up there until it is decided. The decisions, by format:
 | Copilot     | `session.model_change`, `session.shutdown`                                                                                                                                                                                      | `runtime-state`                                                                             | A model switch; the session's closing totals                                                                                                                                                           |
 | Copilot     | `session.error`                                                                                                                                                                                                                 | `error-notice`                                                                              | An error Copilot showed                                                                                                                                                                                |
 | Copilot     | `assistant.message`, `assistant.reasoning` without text                                                                                                                                                                         | `empty-content`                                                                             | No text to convert                                                                                                                                                                                     |
+| Cursor      | `system` message                                                                                                                                                                                                                | `instructions`                                                                              | Cursor's system prompt                                                                                                                                                                                 |
+| Cursor      | a user message that is only injected context (`<user_info>`, `<rules>`, `<git_status>`, …)                                                                                                                                      | `injected-context`                                                                          | Context Cursor injects for the model; its own transcripts drop it too                                                                                                                                  |
+| Cursor      | a compaction summary (`providerOptions.cursor.isSummary`)                                                                                                                                                                       | `compaction-summary`                                                                        | The archived messages it summarizes are read instead                                                                                                                                                   |
+| Cursor      | an assistant message of `redacted-reasoning` only; a message with no parts                                                                                                                                                      | `unreadable-reasoning`, `empty-content`                                                     | Only an encrypted body, or nothing                                                                                                                                                                     |
+| Cursor      | a model message no checkpoint references (`origin: "unreferenced"`)                                                                                                                                                             | `superseded`                                                                                | A retried or reverted turn, kept apart from the conversation                                                                                                                                           |
+| Cursor      | `subagent`; a transcript's `turn_ended`                                                                                                                                                                                         | `session-metadata`, `turn-boundary`                                                         | A sub-agent's identity (its messages follow); the end of a turn                                                                                                                                        |
 
 Claude Code's `queued_command` attachment (a prompt the user typed, or a
 background task's notification, that reached the model while a turn ran)
@@ -518,6 +525,11 @@ target's tools.
 ## Non-goals
 
 - Mapping source tool names to target tool names.
+- Writing Cursor sessions. Cursor is a read-only source, as Copilot is
+  (`convert --to cursor` is refused): resuming in `cursor-agent` needs its
+  `store.db` checkpoint and turn structure, which no requirement here asks
+  for ([docs/research/Cursor-Session-File-Format.md](../docs/research/Cursor-Session-File-Format.md),
+  "Writing").
 - Migrating sub-agent conversations: AntiGravity `invoke_subagent` children
   remain separate conversations.
 - Live two-way sync between agents.
@@ -574,6 +586,10 @@ All in this repository:
   which one-shot reads and live consumers share to end a watch. Its tests
   are in
   [one_shot_tests.rs](../crates/ah-agents/src/session_watchers/one_shot_tests.rs).
+- Cursor's stores (the CLI `store.db`, agent transcripts, the IDE
+  `state.vscdb`) and the one-copy-per-conversation rule:
+  [cursor_session/](../crates/ah-agents/src/cursor_session/), converted by
+  [session_watchers/cursor.rs](../crates/ah-agents/src/session_watchers/cursor.rs).
 - CLI: [session_file_cmd.rs](../crates/ah-cli/src/session_file_cmd.rs)
   (`ah session-file`: resolution, sniffing, conversion) and
   [session_migrate_cmd.rs](../crates/ah-cli/src/session_migrate_cmd.rs)

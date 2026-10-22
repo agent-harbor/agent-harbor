@@ -33,6 +33,7 @@ use ah_agents::agy_session::source::{
 use ah_agents::agy_session::trajectory::AgyStoreKind;
 use ah_agents::claude_code::installed_version as claude_installed_version;
 use ah_agents::codex_session::installed_version as codex_installed_version;
+use ah_agents::cursor_session::CursorSourceKind;
 use ah_agents::session_identity::{
     self, CwdSource, FidelityReport, IdentityOverrides, LiveStateItem, ResolvedIdentity,
     SessionIdSource, SourceIdentity, TargetIdentityRules,
@@ -40,11 +41,11 @@ use ah_agents::session_identity::{
 use ah_agents::session_live_state;
 use ah_agents::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
-    CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
-    OpenCodeSessionIndex, OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType,
-    SessionFileEvent, SessionFileWatcher, create_watcher_for_path, holds_recognized_records,
-    infer_agent_type_from_path, non_session_store_file, opencode_index::json_session_storage_dir,
-    read_complete_session_file,
+    CopilotSessionWatcher, CursorSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher,
+    GrokSessionWatcher, OpenCodeSessionIndex, OpenCodeSessionWatcher, QwenSessionWatcher,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, create_watcher_for_path,
+    holds_recognized_records, infer_agent_type_from_path, non_session_store_file,
+    opencode_index::json_session_storage_dir, read_complete_session_file,
 };
 use ah_agents::{
     AntiGravitySessionWriter, ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter,
@@ -259,6 +260,9 @@ pub enum SessionFileAgent {
     Qwen,
     Copilot,
     AntiGravity,
+    /// Cursor: the CLI's `store.db`, its agent transcripts, and the IDE's
+    /// `state.vscdb` (read-only; `ah_agents::cursor_session`).
+    Cursor,
 }
 
 /// A native session file found by directory discovery.
@@ -1577,6 +1581,38 @@ pub(crate) async fn read_native_session(
             ));
         }
     }
+    // The Cursor IDE's store holds many conversations, likewise. Unpinned,
+    // the parser reads the most recently updated one that holds messages;
+    // a store with none (only drafts) is refused here, saying so.
+    if source_agent == SessionFileAgent::Cursor
+        && CursorSourceKind::of_path(path) == Some(CursorSourceKind::IdeStore)
+    {
+        match options.sqlite_session_id {
+            Some(id) => {
+                watcher = Box::new(CursorSessionWatcher::new_pinned(
+                    path.to_path_buf(),
+                    id.to_string(),
+                ));
+            }
+            None => {
+                let composers =
+                    CursorSessionWatcher::list_sqlite_sessions(path).with_context(|| {
+                        format!("failed to list the conversations of {}", path.display())
+                    })?;
+                if composers.iter().all(|composer| composer.message_count == 0) {
+                    return Err(read_failure(
+                        NativeReadFailure::SqliteSessionMissing,
+                        format!(
+                            "{} holds no Cursor conversation with messages ({} empty or draft \
+                             conversations)",
+                            path.display(),
+                            composers.len()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
     // R2: refuse input that is not what a JSONL parser expects before it runs.
     let scan = if reads_jsonl(source_agent, path) {
         Some(scan_jsonl_input(path, source_agent, options.agy_data_dirs)?)
@@ -1767,6 +1803,10 @@ pub(crate) fn reads_jsonl(agent: SessionFileAgent, path: &Path) -> bool {
         // A conversation with no transcript is read from its trajectory
         // store (`conversations/<id>.db` or `.pb`).
         SessionFileAgent::AntiGravity => AgyStoreKind::of_path(path).is_none(),
+        // Only the agent transcripts are JSONL; the stores are SQLite.
+        SessionFileAgent::Cursor => {
+            CursorSourceKind::of_path(path).is_none_or(|kind| kind == CursorSourceKind::Transcript)
+        }
         _ => true,
     }
 }
@@ -1908,6 +1948,7 @@ async fn create_watcher(
             SessionFileAgent::AntiGravity => {
                 Box::new(AntiGravitySessionWatcher::new(path.to_path_buf()))
             }
+            SessionFileAgent::Cursor => Box::new(CursorSessionWatcher::new(path.to_path_buf())),
         };
         return Ok((watcher, agent));
     }
@@ -2499,7 +2540,34 @@ pub(crate) fn discover_session_files_with(
     }
     let mut discovered = discovered.into_values().collect::<Vec<_>>();
     discovered.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(keep_one_copy_per_agy_conversation(discovered).0)
+    let discovered = keep_one_copy_per_agy_conversation(discovered).0;
+    Ok(keep_one_copy_per_cursor_conversation(discovered).0)
+}
+
+/// `discovered` with one file per Cursor conversation, and how many other
+/// copies were dropped: an agent transcript yields to a readable CLI store of
+/// its conversation (or of its parent conversation, for a sub-agent's
+/// transcript), which holds everything the transcript does and more
+/// ([`ah_agents::cursor_session::keep_one_copy_per_conversation`]). Files of
+/// other agents are kept as they are.
+pub(crate) fn keep_one_copy_per_cursor_conversation(
+    discovered: Vec<DiscoveredSessionFile>,
+) -> (Vec<DiscoveredSessionFile>, u64) {
+    let cursor_paths: Vec<PathBuf> = discovered
+        .iter()
+        .filter(|file| file.agent == SessionFileAgent::Cursor)
+        .map(|file| file.path.clone())
+        .collect();
+    if cursor_paths.is_empty() {
+        return (discovered, 0);
+    }
+    let (kept, dropped) = ah_agents::cursor_session::keep_one_copy_per_conversation(cursor_paths);
+    let kept: HashSet<PathBuf> = kept.into_iter().collect();
+    let files = discovered
+        .into_iter()
+        .filter(|file| file.agent != SessionFileAgent::Cursor || kept.contains(&file.path))
+        .collect();
+    (files, dropped)
 }
 
 /// `discovered` with one file per AntiGravity conversation, and how many
@@ -2611,6 +2679,7 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
             agy_source::is_transcript_file_name(file_name)
                 || agy_source::is_conversation_store_path(path)
         }
+        SessionFileAgent::Cursor => CursorSourceKind::of_path(path).is_some(),
     }
 }
 
@@ -2658,6 +2727,12 @@ fn writer_for_agent(
             )
         }
         SessionFileAgent::AntiGravity => Box::new(AntiGravitySessionWriter::new()),
+        SessionFileAgent::Cursor => {
+            bail!(
+                "Cursor sessions are a read-only native format; converting or exporting to Cursor \
+                 is not supported"
+            )
+        }
     };
     Ok(writer)
 }
@@ -3037,6 +3112,9 @@ impl SessionFileAgent {
                 "Copilot events.jsonl is a read-only native format; AHR export to Copilot is not supported"
             ),
             "antigravity" | "agy" => Ok(Self::AntiGravity),
+            "cursor" => bail!(
+                "Cursor sessions are a read-only native format; AHR export to Cursor is not supported"
+            ),
             _ => bail!(
                 "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, grok, gemini, qwen, or antigravity"
             ),
@@ -3054,6 +3132,7 @@ impl SessionFileAgent {
             SessionFileAgent::Qwen => "qwen",
             SessionFileAgent::Copilot => "copilot",
             SessionFileAgent::AntiGravity => "antigravity",
+            SessionFileAgent::Cursor => "cursor",
         }
     }
 
@@ -3077,6 +3156,10 @@ impl SessionFileAgent {
             SessionFileAgent::Qwen => "expected <session-id>.jsonl files under chats/",
             SessionFileAgent::Copilot => "expected events.jsonl files under session-state/<id>/",
             SessionFileAgent::AntiGravity => agy_source::ACCEPTED_TRANSCRIPTS_HINT,
+            SessionFileAgent::Cursor => {
+                "expected chats/<hash>/<id>/store.db, agent-transcripts/<id>/<id>.jsonl or \
+                 Cursor/User/globalStorage/state.vscdb files (as under ~/.cursor/)"
+            }
         }
     }
 
@@ -3099,6 +3182,8 @@ impl SessionFileAgent {
             SessionFileAgent::Qwen => "jsonl",
             SessionFileAgent::Copilot => "jsonl",
             SessionFileAgent::AntiGravity => "jsonl",
+            // Read-only: no writer, so nothing is ever named with it.
+            SessionFileAgent::Cursor => "jsonl",
         }
     }
 
@@ -3113,6 +3198,7 @@ impl SessionFileAgent {
             SessionFileAgent::Qwen => AgentType::Qwen,
             SessionFileAgent::Copilot => AgentType::Copilot,
             SessionFileAgent::AntiGravity => AgentType::AntiGravity,
+            SessionFileAgent::Cursor => AgentType::Cursor,
         }
     }
 
@@ -3127,6 +3213,7 @@ impl SessionFileAgent {
             AgentType::Qwen => Some(SessionFileAgent::Qwen),
             AgentType::Copilot => Some(SessionFileAgent::Copilot),
             AgentType::AntiGravity => Some(SessionFileAgent::AntiGravity),
+            AgentType::Cursor => Some(SessionFileAgent::Cursor),
             AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }
@@ -3158,7 +3245,11 @@ mod tests {
                     "{}",
                     agent.as_str()
                 ),
-                Err(_) => assert_eq!(*agent, SessionFileAgent::Copilot, "{}", agent.as_str()),
+                Err(_) => assert!(
+                    matches!(agent, SessionFileAgent::Copilot | SessionFileAgent::Cursor),
+                    "{}",
+                    agent.as_str()
+                ),
             }
         }
     }
