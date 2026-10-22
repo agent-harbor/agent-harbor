@@ -182,11 +182,16 @@ Collector B imports sessions from one or many personal browser profiles into Age
      `fingerprint`, and a `sourceBrowserProfile` provenance block (`browserId`, `profileDir`,
      `displayName`). Recording `sourceBrowserProfile` allows subsequent `ah credentials import
 --from-browser --refresh` runs to re-sync updated soft credentials from the user's personal
-     browser profiles without re-prompting for profile mappings. - A **vault-sealed `SessionBundle`** under `acct/<account-slug>/<provider>:browser-session`.
+     browser profiles without re-prompting for profile mappings. - A **vault-sealed session**: today the managed profile's `acct/<account-slug>/browser-profile` object carrying the decrypted session cookies; the spec-named `SessionBundle` object `acct/<account-slug>/<provider>:browser-session` is M21 (see Path B1 below).
 2. **Extraction Techniques:**
    - **Path B1 — Batch OS-Keystore Decrypt + LevelDB Read (Default Fast Path):**
      - Resolves the browser installation's OS encryption key once (e.g., one Keychain lookup for
        Chrome on macOS) and reuses it across all selected profiles (`Default`, `Profile 1`, …).
+       _As implemented (M20):_ the key is cached for the process, so a run resolves it at most
+       once (reported as `keystoreUnlocks`; tested for two profiles of one installation); `AH_CHROME_SAFE_STORAGE_PASSWORD`, when set, is the only key
+       source and the OS keychain is not consulted. The sealed object is the managed profile's
+       `acct/<account>/browser-profile` (decrypted cookies; no `localStorage`), not yet a
+       `<provider>:browser-session` `SessionBundle` object (M21).
      - Reads SQLite `Cookies` (`Network/Cookies` or `Cookies`) from a read-only snapshot so import
        succeeds even while the user's personal browser is open and holding a WAL lock.
      - Decrypts matching provider cookies to cleartext, reads matching origin `localStorage` entries
@@ -248,9 +253,12 @@ Serves: CRED-AREQ6, CRED-AREQ8.
 Tracked in
 [`milestones/Credential-Automation.milestones.org`](../milestones/Credential-Automation.milestones.org):
 
-- ☐ **M20**: 1:1 account + AH browser profile creation,
-  single-prompt batch OS-keystore decryption into vault-sealed `SessionBundle`s, and profile-driven
-  batch token minting (`claude setup-token`, `codex login`).
+- ◐ **M20**: 1:1 account + AH browser profile creation and single-prompt batch OS-keystore
+  decryption are implemented; the session cookies are sealed as the managed profile's
+  `browser-profile` vault object (not a `<provider>:browser-session` `SessionBundle` object, M21).
+  Profile-driven batch token minting is implemented for `claude` through the CDP consent driver on
+  the managed profile (not `claude setup-token` in a PTY via `ah browser`); `codex login` is
+  planned.
 - ☐ **M21**: Wire `SessionBundle` vault objects (`acct/<account>/<provider>:browser-session`) into
   `vault_bridge` push/pull reconciliation so `ah credentials push` and `pull` sync portable browser
   sessions alongside CLI tokens, verified end-to-end with `ah ask` locally and on a self-hosted OSS

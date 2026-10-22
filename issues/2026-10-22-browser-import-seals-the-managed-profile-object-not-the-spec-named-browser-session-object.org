@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (deliberate chunk-2 trade-off; to be reconciled in M21)
+  :status: open (spec reconciled to the shipped behaviour 2026-10-22, option 1; the dedicated =browser-session= object remains an M21 decision)
   :recorded: 2026-10-22
   :observed_in: agent-harbor @ 772a2390 + the Credential-Automation M20 chunk-2 import on branch =credential-acquisition=, found while reviewing the chunk before commit
   :area: crates/ah-cli/src/credentials/import_browser.rs (=seal_profiles=, =import_one=) and crates/ah-cli/src/credentials/vault_bridge.rs (=seal_browser_profile=, =browser_profile_object_id=)
@@ -94,3 +94,15 @@ reconciliation.
 - Specs: =specs/Browser-Session-Migration.md=,
   =specs/Credential-Minting-and-Sync.md=, =specs/CLI/credentials.md= §
   "ah credentials import --from-browser".
+
+* Update 2026-10-22 (M20 test-gap closure)
+
+The specs now describe the shipped behaviour (option 1, spec side only):
+=Browser-Session-Migration.md= (Collector B, Path B1, Planned Changes),
+=Credential-Minting-and-Sync.md= (batch import) and =CLI/credentials.md= say the
+import seals the managed profile's =acct/<slug>/browser-profile= object, which
+carries the decrypted session cookies (not a full =SessionBundle=: no
+=localStorage=, no fingerprint), and that the =<provider>:browser-session=
+object is M21's. The milestone test entry no longer claims a =browser-session=
+object. The issue stays open for M21: wiring the dedicated =SessionBundle=
+object (option 2) or dropping it from the spec for good is still its decision.
