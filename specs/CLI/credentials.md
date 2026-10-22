@@ -51,6 +51,32 @@ OPTIONS
   --from-file <PATH>            Read an already-minted credential from a file or agent home directory.
   --encrypted                   Store the registry key file encrypted at rest with the vault passphrase.
   --browser-cmd <CMD>           Browser command for the provider login (passed as $BROWSER).
+
+CDP-ATTACHED CONSENT MINT (claude; M20 CM3)
+  --browser-profile <NAME>      Attach to this managed Agent Browser Profile (e.g. one created by
+                                `import --from-browser`) over CDP and click through the provider's
+                                CLI-token consent page for the signed-in account. No paste. The
+                                token is probed, stored as `LongLivedIssuedToken`, and sealed.
+  --profile-dir <DIR>           Same, for a Chromium-family user-data directory (refused while a
+                                browser has it open). Conflicts with --browser-profile.
+  --consent-url <URL>           The consent page to drive (env: AH_MINT_CONSENT_URL). Required: no
+                                real provider's page is built in until it is live-verified.
+  --probe-url <URL>             Base URL of the 1-token inference probe (env: AH_MINT_PROBE_BASE_URL;
+                                default: https://api.anthropic.com). https, or http on loopback only.
+  --browser-bin <PATH>          Chromium-family executable (default: first of chrome, chromium, brave on PATH).
+  --headless                    Run the attached browser headless. Default is a visible window so a
+                                provider step-up can be completed by the user.
+  --page-timeout <SECS>        Seconds the consent page may take to reach a recognised state, and the
+                                token to appear after approval (default: 30).
+
+  AH_MINT_BROWSER_ARGS (env) adds shell-quoted flags to the attached browser (for example
+  `--no-sandbox` in a container); it is a diagnostic and test knob, not needed normally.
+
+  The CDP flags conflict with --from-stdin and --from-file and apply to `--provider claude`.
+  If the profile is not signed in, the consent page is not in the expected state, the token is
+  malformed, or the probe fails, nothing is stored; the error says why and ends with the manual
+  fallback (`ah credentials mint --provider claude --token-stdin`). See
+  [Credential-Minting-and-Sync.md § CDP-Attached Consent Mint](../Credential-Minting-and-Sync.md#cdp-attached-consent-mint-cm3).
 ```
 
 ### ah credentials scan
@@ -144,6 +170,7 @@ ah credentials import --from-browser [<BROWSER:PROFILE>]
   [--provider <claude|chatgpt|cursor|gemini|grok>]
   [--refresh]
   [--browser-home <DIR>]
+  [--mint-tokens [--consent-url <URL>] [--probe-url <URL>] [--browser-bin <PATH>] [--headless]]
   [--vault-passphrase <P>]
   [--dry-run] [--json]
 
@@ -163,8 +190,7 @@ DESCRIPTION
   reason shown. Capture today is cookies-only (no `localStorage`) and decrypts Chromium `v10`
   values, so a Linux libsecret (`v11`) or Windows App-Bound (`v20`) store yields no importable
   cookies and is skipped; Safari source stores are not read. `localStorage`/full-state capture,
-  batch CLI token minting (`--mint-tokens`) and email-forwarding setup
-  (`--setup-email-forwarding`) are later M20 chunks (Planned, below).
+  email-forwarding setup (`--setup-email-forwarding`) is a later M20 chunk (Planned, below).
 
 OPTIONS
   <BROWSER:PROFILE>          Import one profile, e.g. `Chrome:Default` (browser id or display
@@ -179,15 +205,31 @@ OPTIONS
                              When the vault stays locked the sessions are written locally and
                              `ah credentials push` seals them later.
   --dry-run                  Report what would be imported without writing anything.
+  --mint-tokens              After the import, mint a CLI token per newly imported claude pair: attach
+                             to that pair's own managed profile over CDP, drive the consent page
+                             (`--consent-url`, required), probe the token, store it as the account
+                             `<account>-token`, and seal it. Strictly one profile at a time. A
+                             `chatgpt`/`codex` pair is skipped with a reason. Two pairs of one provider
+                             reporting the same organization: the later token is discarded
+                             (`duplicate-org`). Not combinable with `--refresh`. The mint flags are
+                             those of `mint` above.
   --json                     Emit the `ah-browser-import/v1` document (one result per pair:
                              `browser`, `profile`, `provider`, `account`, `status`
                              (`imported`/`refreshed`/`would-import`/`skipped`/`failed`),
-                             `detail`, `vaultObject`).
+                             `detail`, `vaultObject`). With `--mint-tokens` each result also carries
+                             `mint` (additive; consumers of `v1` that ignore unknown fields are
+                             unaffected, and the `schema` tag stays `ah-browser-import/v1`):
+                             `status` (`minted`/`duplicate-org`/`skipped`/`failed`/`would-mint`),
+                             `account` (the token account, when minted), `orgFingerprint` (12 hex
+                             characters of SHA-256 of the organization id, never the id),
+                             `duplicateOf` (the account that already holds that organization),
+                             `detail`. The table gains a TOKEN column.
 
 EXIT STATUS
   0 when every selected pair imported, refreshed or was skipped with a reason. Non-zero when
   no source is selected, a `Browser:Profile` selector is invalid, or a selected pair could not
-  be written or sealed (status `failed`).
+  be written or sealed (status `failed`), or a requested mint ended `failed` (the session import
+  itself stays done). `duplicate-org` and `skipped` mints are not failures.
 ```
 
 ### ah credentials add / import
@@ -800,14 +842,14 @@ DESCRIPTION
   (`<provider>-<profile-slug>`) and isolated managed Agent Browser Profile (never clobbering a
   single `default` profile; the OS browser keystore key is resolved once per installation), the
   decrypted cookies are written into the profile and sealed into the vault, and `sourceBrowserProfile`
-  provenance is recorded so `--refresh` re-reads the same source. Still planned on top of this chunk:
-  batch CLI token minting (`--mint-tokens`: `claude setup-token` / `codex login` via `ah browser`,
-  with the 1-token Haiku inference probe for account uniqueness) and automated Claude magic-link
-  email-forwarding setup (`--setup-email-forwarding`)
+  provenance is recorded so `--refresh` re-reads the same source. Batch CLI token minting (`--mint-tokens`: the CDP consent mint per claude profile with the 1-token
+  inference probe for account uniqueness) is implemented for `claude`; `codex login` minting and
+  automated Claude magic-link email-forwarding setup (`--setup-email-forwarding`) remain planned
   ([Credential-Minting-and-Sync.md § Syncing Existing Browser Profiles and Batch Multi-Account Onboarding](../Credential-Minting-and-Sync.md#syncing-existing-browser-profiles-and-batch-multi-account-onboarding)).
-- ☐ **BYO-profile and direct-sync flags on `ah credentials mint` (M20 / CM3):**
-  `--from-browser <chrome|chromium|brave|edge>`, `--profile-dir <DIR>`, and `--server <NAME|URL>`
-  to drive OAuth consent in an already-authenticated browser profile via CDP and push immediately
+- ◐ **BYO-profile and direct-sync flags on `ah credentials mint` (M20 / CM3):**
+  `--browser-profile` and `--profile-dir` (implemented, see [ah credentials mint](#ah-credentials-mint)) drive
+  consent in an already-authenticated browser profile via CDP; still planned: `--from-browser
+<chrome|chromium|brave|edge>` (a running daily browser) and `--server <NAME|URL>` to push immediately
   ([Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md)).
 - ☐ **Automated email magic-link forwarding setup (`ah credentials email-forwarding`, M23):**
   ```text
