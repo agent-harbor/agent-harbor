@@ -32,6 +32,10 @@
 //! [`OpenCodeSessionIndex`], which keeps one copy per session; every other
 //! copy is counted as `duplicate-copy`, never audited a second time.
 //!
+//! A pre-0.4x Gemini CLI `session-*.json` that a later Gemini CLI migrated to
+//! the `.jsonl` beside it is counted as `duplicate-copy` too
+//! ([`is_migrated_legacy_session_document`]).
+//!
 //! A store file that is, by its name and place, no session (Claude Code's
 //! workflow journal, Grok's search index, Gemini CLI's project marker; see
 //! `ah_agents::session_watchers::store_layout`) is never planned, and is
@@ -49,7 +53,7 @@ use ah_agents::agy_session::source::{AgyDataRoots, AgyResolveOptions};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
     GooseSessionWatcher, OpenCodeSessionCopy, OpenCodeSessionIndex,
-    grok_sessions_without_transcript, non_session_store_file,
+    grok_sessions_without_transcript, is_migrated_legacy_session_document, non_session_store_file,
 };
 
 use super::session_audit::{AuditJob, SessionAudit, SessionOutcome};
@@ -258,6 +262,12 @@ pub(crate) fn plan(
             for file in discovered.into_iter().filter(|file| file.agent == agent) {
                 let key = std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
                 if !seen.insert(key) {
+                    continue;
+                }
+                if agent == SessionFileAgent::Gemini
+                    && is_migrated_legacy_session_document(&file.path)
+                {
+                    plan.skip(agent, "duplicate-copy");
                     continue;
                 }
                 if agent == SessionFileAgent::Opencode {

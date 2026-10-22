@@ -47,6 +47,7 @@ use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
     CodexNoEventReason, SessionEntryType, SessionFileEvent, SessionWatcherError,
+    is_legacy_session_document, legacy_session_document_records,
 };
 use ah_recorder::AhrEvent;
 use serde::{Deserialize, Serialize};
@@ -246,18 +247,21 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
         // accounted for by signature.
         let (read, _) = agy_overlay::read_store_filled(&job.path)
             .map_err(|error| format!("store:{}", agy_store_error_class(&error)))?;
-        let mut text = String::new();
-        for record in &read.records {
-            text.push_str(&record.json);
-            text.push('\n');
-        }
-        let structure = scan_jsonl(job.agent, text.as_bytes()).map_err(|error| io_class(&error))?;
-        return Ok(ScannedSession {
-            version: structure.version.clone(),
-            pollution: structure.pollution.clone(),
-            provenance: structure.provenance.clone(),
-            structure: Some(structure),
-        });
+        return scan_rendered_records(job.agent, read.records.iter().map(|record| &record.json));
+    }
+    if job.agent == SessionFileAgent::Gemini && is_legacy_session_document(&job.path) {
+        // A pre-0.4x Gemini CLI session document: its records are rendered as
+        // the JSONL lines that replaced it, which the converter reads, so
+        // every message is accounted for by signature (FSA2m class M11).
+        let bytes = std::fs::read(&job.path).map_err(|error| io_class(&error))?;
+        let records = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|document| legacy_session_document_records(&document));
+        return match records {
+            Some(records) => scan_rendered_records(job.agent, records.iter()),
+            // Left for the converter, which reports it as its own failure.
+            None => Ok(ScannedSession::default()),
+        };
     }
     if job.sqlite_session_id.is_some() || is_sqlite_store(&job.path) {
         // A SQLite store has no lines; its records are rows the converter
@@ -288,6 +292,27 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
             Err(_) => return Ok(ScannedSession::default()),
         }
     };
+    Ok(ScannedSession {
+        version: structure.version.clone(),
+        pollution: structure.pollution.clone(),
+        provenance: structure.provenance.clone(),
+        structure: Some(structure),
+    })
+}
+
+/// The structure of a session whose records the audit renders as JSONL
+/// lines, as its converter reads them (an AntiGravity trajectory store's
+/// steps, a legacy Gemini CLI document's messages).
+fn scan_rendered_records<'a>(
+    agent: SessionFileAgent,
+    records: impl Iterator<Item = &'a String>,
+) -> Result<ScannedSession, String> {
+    let mut text = String::new();
+    for record in records {
+        text.push_str(record);
+        text.push('\n');
+    }
+    let structure = scan_jsonl(agent, text.as_bytes()).map_err(|error| io_class(&error))?;
     Ok(ScannedSession {
         version: structure.version.clone(),
         pollution: structure.pollution.clone(),

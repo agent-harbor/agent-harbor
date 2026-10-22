@@ -1799,6 +1799,206 @@ fn store_files_that_are_not_sessions_are_classified_not_failed() {
     );
 }
 
+/// FSA2m class M11: a Gemini CLI 0.6x session file's bookkeeping records
+/// (`$set` metadata updates, which the fleet audit reported as a "hash-keyed"
+/// object, a `$patch` history rewrite, a `$rewindTo`), its notices
+/// (`info`, `warning`, `error`) and a message appended again under its id
+/// each convert to no event for a documented reason (counted `ignored`), and
+/// the appended message's tool call converts once. A pre-0.4x `session-*.json` document is
+/// a session too, one that a later Gemini CLI migrated to the `.jsonl` beside
+/// it is a `duplicate-copy`, and the project's prompt log and saved chat are
+/// classified as no sessions.
+#[test]
+fn gemini_bookkeeping_records_legacy_documents_and_project_files_are_settled() {
+    let mut log = FailureLog::new("session_file_audit", "gemini_records_and_layout");
+    let mut fixture = Fixture::new();
+    let header = |id: &str| {
+        json!({"sessionId": id, "projectHash": "0b0e2f8e", "startTime": "2026-05-13T18:59:00.000Z",
+               "lastUpdated": "2026-05-13T18:59:00.000Z", "kind": "main"})
+    };
+    let set = || json!({"$set": {"lastUpdated": "2026-05-13T19:00:00.000Z"}});
+    let call = json!({"id": "call_1", "name": "run_shell_command", "args": {"command": SECRET},
+                      "result": [{"text": SECRET}], "status": "success",
+                      "timestamp": "2026-05-13T18:59:03.000Z"});
+    let answer = json!({"id": "m2", "timestamp": "2026-05-13T18:59:02.000Z", "type": "gemini",
+                        "content": format!("on it {SECRET}"), "thoughts": [], "model": "gemini-x"});
+    let mut answer_with_call = answer.clone();
+    answer_with_call["toolCalls"] = json!([call]);
+    let mut answer_with_tokens = answer_with_call.clone();
+    answer_with_tokens["tokens"] =
+        json!({"input": 1, "output": 1, "cached": 0, "thoughts": 0, "tool": 0, "total": 2});
+    let notice = |kind: &str| {
+        json!({"id": format!("n-{kind}"), "timestamp": "2026-05-13T18:59:05.000Z", "type": kind,
+               "content": format!("{kind} {SECRET}")})
+    };
+    fixture.write(
+        "gemini",
+        ".gemini/tmp/0b0e2f8e/chats/session-2026-05-13T18-59-0b0e2f8e.jsonl",
+        &jsonl(&[
+            header("0b0e2f8e-1111-4111-8111-0000000000e1"),
+            json!({"id": "m1", "timestamp": "2026-05-13T18:59:01.000Z", "type": "user",
+                   "content": [{"text": format!("list {SECRET}")}]}),
+            set(),
+            answer,
+            answer_with_call,
+            answer_with_tokens,
+            set(),
+            notice("info"),
+            notice("warning"),
+            notice("error"),
+            json!({"$patch": {"updates": [{"id": "m2", "content": "masked"}]}}),
+            json!({"$rewindTo": "m2"}),
+        ]),
+    );
+    // A pre-0.4x session: one document.
+    let legacy = json!({
+    "sessionId": "0b0e2f8e-1111-4111-8111-0000000000e2", "projectHash": "0b0e2f8f",
+    "startTime": "2025-11-26T13:00:00.000Z", "lastUpdated": "2025-11-26T13:00:09.000Z",
+    "messages": [
+        {"id": "u1", "timestamp": "2025-11-26T13:00:01.000Z", "type": "user",
+         "content": format!("hello {SECRET}")},
+        {"id": "g1", "timestamp": "2025-11-26T13:00:02.000Z", "type": "gemini",
+         "content": format!("hi {SECRET}"), "toolCalls": [call],
+         "thoughts": [{"subject": "s", "description": SECRET,
+                       "timestamp": "2025-11-26T13:00:02.000Z"}],
+         "tokens": {"input": 1, "output": 1, "cached": 0, "thoughts": 0, "tool": 0, "total": 2},
+         "model": "gemini-x"}
+    ]});
+    let legacy_text = serde_json::to_string_pretty(&legacy).expect("render legacy document");
+    fixture.write(
+        "gemini",
+        ".gemini/tmp/0b0e2f8f/chats/session-2025-11-26T13-00-0b0e2f8e.json",
+        &legacy_text,
+    );
+    // A legacy document a later Gemini CLI migrated to the JSONL beside it.
+    let root = fixture.root.clone();
+    let raw = |relative: &str, content: &str| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, content).expect("write store file");
+    };
+    raw(
+        ".gemini/tmp/0b0e2f8f/chats/session-2025-11-27T15-51-0b0e2f8f.json",
+        &legacy_text,
+    );
+    fixture.write(
+        "gemini",
+        ".gemini/tmp/0b0e2f8f/chats/session-2025-11-27T15-51-0b0e2f8f.jsonl",
+        &jsonl(&[
+            header("0b0e2f8e-1111-4111-8111-0000000000e3"),
+            json!({"id": "u1", "timestamp": "2025-11-27T15:51:01.000Z", "type": "user",
+                   "content": format!("hello {SECRET}")}),
+        ]),
+    );
+    raw(
+        ".gemini/tmp/0b0e2f8f/logs.json",
+        &json!([{"sessionId": "0b0e2f8e-1111-4111-8111-0000000000e2", "messageId": 0,
+                 "type": "user", "message": SECRET, "timestamp": "2025-11-26T13:00:01.000Z"}])
+        .to_string(),
+    );
+    raw(
+        ".gemini/tmp/0b0e2f8f/checkpoint-review.json",
+        &json!([{"role": "user", "parts": [{"text": SECRET}]}]).to_string(),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(&output, "audit --json of Gemini CLI stores", &fixture.root);
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let gemini = agent_counts(&report, "gemini");
+    assert_eq!(
+        gemini["sessions"], 3,
+        "the 0.6x file, the legacy document and the migrated file: {report:#}"
+    );
+    assert_eq!(gemini["parse_failures"], 0, "{report:#}");
+    assert_eq!(gemini["unknown_records"], 0, "{report:#}");
+    assert_eq!(gemini["orphan_tool_results"], 0, "{report:#}");
+    assert_eq!(
+        gemini["no_event_records"], 0,
+        "every record not converted is ignored for a reason: {report:#}"
+    );
+    assert_eq!(gemini["ignored_records"], 8, "{report:#}");
+    // 0.6x file: header, user, the answer's first and second records;
+    // legacy document: header and two messages; migrated file: 2.
+    assert_eq!(gemini["converted_records"], 9, "{report:#}");
+    let mut no_event: Vec<(String, u64)> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["agent"] == "gemini" && class["kind"] == "ignored")
+        .map(|class| {
+            (
+                class["signature"].as_str().unwrap_or_default().to_string(),
+                class["records"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    no_event.sort();
+    let reasons: Vec<(String, u64)> = no_event
+        .iter()
+        .map(|(signature, records)| {
+            let reason = signature
+                .split_whitespace()
+                .find_map(|part| part.strip_prefix("reason="))
+                .unwrap_or("<none>")
+                .to_string();
+            (reason, *records)
+        })
+        .fold(
+            Vec::new(),
+            |mut sums: Vec<(String, u64)>, (reason, records)| {
+                match sums.iter_mut().find(|(known, _)| *known == reason) {
+                    Some((_, sum)) => *sum += records,
+                    None => sums.push((reason, records)),
+                }
+                sums
+            },
+        );
+    let mut reasons = reasons;
+    reasons.sort();
+    assert_eq!(
+        reasons,
+        vec![
+            ("history-rewrite".to_string(), 1),
+            ("message-update".to_string(), 1),
+            ("metadata-update".to_string(), 2),
+            ("notice".to_string(), 3),
+            ("rewind".to_string(), 1),
+        ],
+        "every ignored record has its documented reason: {no_event:?} {report:#}"
+    );
+    let mut skipped: Vec<(String, String, u64)> = report["skipped"]
+        .as_array()
+        .expect("skipped")
+        .iter()
+        .map(|row| {
+            (
+                row["agent"].as_str().unwrap_or_default().to_string(),
+                row["reason"].as_str().unwrap_or_default().to_string(),
+                row["files"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    skipped.sort();
+    assert_eq!(
+        skipped,
+        vec![
+            ("gemini".to_string(), "duplicate-copy".to_string(), 1),
+            (
+                "gemini".to_string(),
+                "not-a-session:chat-checkpoint".to_string(),
+                1
+            ),
+            (
+                "gemini".to_string(),
+                "not-a-session:prompt-log".to_string(),
+                1
+            ),
+        ],
+        "{report:#}"
+    );
+}
+
 /// FSA2m residual: a conversation with only the lossy `transcript.jsonl`
 /// and a trajectory store is read from the store, which the reader fills
 /// from that transcript where `agy` cleared it, so it is no lossy input;

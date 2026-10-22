@@ -413,18 +413,81 @@ the following:
 
 ```
 ~/.gemini/tmp/<project>/.project_root                     # the project's path, one line
-~/.gemini/tmp/<project>/logs.json                         # beside saved chats
+~/.gemini/tmp/<project>/logs.json                         # the prompt log, beside saved chats
+~/.gemini/tmp/<project>/checkpoint-<tag>.json             # a `/chat save <tag>` copy
 ~/.gemini/tmp/<project>/chats/session-<timestamp>-<id>.jsonl
+~/.gemini/tmp/<project>/chats/session-<timestamp>-<id>.json   # before 0.4x
 ```
 
 Gemini CLI writes `.project_root` for every project directory it creates,
 whether or not a chat is ever saved. Most project directories on the fleet
 hold nothing else. Such a directory holds no session. Session discovery
-reads only `chats/session-*.jsonl` (Federated-Session-Search.md §4), and
-`ah session-file audit` counts each `.project_root` as
-`not-a-session:project-root-marker` (`non_session_store_file` in
+reads only `chats/session-*.jsonl` and `chats/session-*.json`
+(Federated-Session-Search.md §4), and `ah session-file audit` counts each
+file that is no session under its reason (`non_session_store_file` in
 `crates/ah-agents/src/session_watchers/store_layout.rs`), so a store of
-markers alone reports no session and no failure.
+such files alone reports no session and no failure:
+
+- `.project_root`: `not-a-session:project-root-marker`.
+- `logs.json`: `not-a-session:prompt-log`. An array of
+  `{sessionId, messageId, type, message, timestamp}`, one entry per prompt
+  the user sent in the project, for the input box's history (`Logger`,
+  `packages/core/src/core/logger.ts`). Each prompt is also a `user` message
+  of its session file.
+- `checkpoint-<tag>.json`: `not-a-session:chat-checkpoint`. The model history
+  (`Content[]`) of a conversation that `/chat save <tag>` copied, for
+  `/chat resume <tag>`; it has no session identity, and the conversation is
+  its session file.
+
+**Before 0.4x** a session was one `chats/session-<timestamp>-<id>.json`
+document, a `ConversationRecord` (`sessionId`, `projectHash`, `startTime`,
+`lastUpdated`, `messages[]`, optional `summary`, `directories`, `kind`),
+rewritten whole on every change. Two such files (November 2025) are on m4.
+The reader converts it as its JSONL successor: the metadata without
+`messages` is the header, then each message is a record
+(`legacy_session_document_records` in
+`crates/ah-agents/src/session_watchers/gemini.rs`), which the audit accounts
+for as lines. Resuming such a session, a later Gemini CLI copies the document
+into `<same name>.jsonl` beside it and appends there from then on, leaving
+the document in place (`ChatRecordingService.initialize`); the audit then
+reads the `.jsonl` and counts the document as `duplicate-copy`.
+
+### Session file records
+
+A `session-*.jsonl` is an append-only log that Gemini CLI replays to rebuild
+the conversation (`loadConversationRecord` in
+`packages/core/src/services/chatRecordingService.ts`; record types in
+`chatRecordingTypes.ts`, 0.64.0). The reader (`GeminiRecordReader`) tells the
+records apart in Gemini CLI's own order, keeps what it converted of each
+message, and gives each record that converts to no event a documented reason
+(`GeminiNoEventReason`; `ah session-file audit` counts such a record as
+`ignored`, with `reason=<name>`):
+
+| Record                                                                    | Converts to                                                                                                                                                     | No-event reason   |
+| ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| first line: `{sessionId, projectHash, startTime, lastUpdated, kind}`      | session header                                                                                                                                                  |                   |
+| `{"id", "type":"user", "content"}`                                        | user message                                                                                                                                                    | `empty-message`   |
+| `{"id", "type":"gemini", "content", "toolCalls"[], "tokens", "thoughts"}` | agent message, then a tool use and its result per call                                                                                                          | `empty-message`   |
+| a message record whose `id` is in the history                             | only what it adds (a changed text, a new call, a result); Gemini CLI appends a message again when it adds its tokens or calls                                   | `message-update`  |
+| `{"id", "type":"info"\|"warning"\|"error", "content"}`                    | nothing: a UI notice (a cancelled request, an API error), left out of resumed history by Gemini CLI too                                                         | `notice`          |
+| `{"$set": {...}}`                                                         | nothing: metadata (`lastUpdated` after every message, `summary`, `directories`, `memoryScratchpad`); a pre-0.4x `messages` checkpoint converts its new messages | `metadata-update` |
+| `{"$patch": {updates, removeIds, orderIds}}`                              | an `Unknown` marker: a history-sync rewrite (tool-output masking, compression); the originals already converted in full; a first result for a call converts     | `history-rewrite` |
+| `{"$rewindTo": "<id>"}`                                                   | an `Unknown` marker: the rewound turns happened and stay in the archive; the marker says where the resumed history was cut                                      | `rewind`          |
+
+A rewind, a patch's `removeIds` and a `$set` full-history checkpoint drop
+messages from the history Gemini CLI resumes, as `loadConversationRecord`
+does; the reader drops them from what it remembers too, so a message Gemini
+CLI appends later under such an id (its history sync re-adding a turn)
+converts in full rather than as an update. The rewind and rewrite markers
+are carried as `Unknown` events with their raw line, as Codex's
+`thread_rolled_back` is (Native-Session-Migration.md, "Records not converted
+by design"), so the archive keeps where the resumed history diverges from
+the recorded one.
+
+The fleet audit (FSA2m class M11) reported the `$set` records as a
+`<no-discriminant>` object with a redacted key, because the redaction took
+`$set` for an identifier; on m4 they were 24 of the 11 sessions' 59 records,
+with 4 `info` and 1 `error` notices.
 
 ## Findings — Session File Experiments (2025-10-28)
 

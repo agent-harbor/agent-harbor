@@ -210,7 +210,7 @@ Every node in Agent Harbor—whether the local developer workstation running the
 | **Claude Code**        | `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl` (sub-agents)<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/workflows/<workflow>/agent-<id>.jsonl` (a workflow's sub-agents) | JSONL events   |
 | **OpenAI Codex CLI**   | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl` (archived threads)                                                                                                                                                         | JSONL records  |
 | **OpenCode**           | `~/.local/share/opencode/opencode{,-<channel>}.db`<br>`~/.local/share/opencode/storage/session/**/*.json`<br>`%LOCALAPPDATA%\opencode\` (Windows)                                                                                                                    | SQLite / JSON  |
-| **Google Gemini CLI**  | `~/.gemini/tmp/<project-id>/chats/session-*.jsonl`                                                                                                                                                                                                                   | JSONL          |
+| **Google Gemini CLI**  | `~/.gemini/tmp/<project-id>/chats/session-*.jsonl` (before 0.4x `session-*.json`)                                                                                                                                                                                    | JSONL          |
 | **Goose**              | `~/.local/share/goose/sessions/sessions.db`<br>`~/.local/share/goose/sessions/*.jsonl` (legacy)                                                                                                                                                                      | SQLite / JSONL |
 | **Grok (xAI)**         | `~/.grok/sessions/<url-encoded-cwd>/<session-id>/chat_history.jsonl`                                                                                                                                                                                                 | JSONL          |
 | **Qwen Code**          | `~/.qwen/projects/<cwd-slug>/chats/<session-uuid>.jsonl`                                                                                                                                                                                                             | JSONL          |
@@ -273,7 +273,9 @@ watches or converts them:
   derives it from its transcripts, and it holds no transcript of its own.
 - Gemini CLI's `~/.gemini/tmp/<project>/.project_root`, which Gemini CLI
   writes for every project directory, whether or not a chat is ever saved
-  under `chats/`.
+  under `chats/`; its prompt log `logs.json`, whose prompts are also messages
+  of their session files; and its `/chat save` copies,
+  `checkpoint-<tag>.json`, of a conversation its session file holds.
 
 A Grok session directory has a `summary.json` from the moment the session
 starts, and a `chat_history.jsonl` only once it has a message. A directory
