@@ -228,4 +228,45 @@ describe('AccountLimitsDashboard', () => {
     expect(screen.getByRole('region', { name: 'Claude subscription' })).toBeTruthy();
     expect(screen.getByRole('article', { name: 'work-a' })).toBeTruthy();
   });
+
+  it('names the agent credential and the soft/hard state as the CLI does (AL4b)', () => {
+    const accounts = [
+      account('claude:work-a', {
+        credentials: [
+          { ...facts('device-a', NOW - MINUTE), credential_kind: 'long-lived-issued-token' },
+        ],
+        credential_summary: {
+          agent_credential: { kind: 'setup_token', label: 'setup token', device_id: 'device-a' },
+          soft: { present: true, expires_at_ms: NOW + 9 * 24 * HOUR, device_id: 'device-a' },
+          hard: { factor_kinds: ['totp', 'passkey'], factor_count: 2 },
+          plan_tier_source: null,
+        },
+      }),
+      // Nothing observed yet, from a server that predates the summary.
+      account(
+        'claude:work-b',
+        {
+          availability: {
+            state: 'unknown',
+            available_at_ms: null,
+            reason: 'no_source',
+            stale: false,
+          },
+        },
+        [],
+      ),
+    ];
+    renderDashboard(toDashboardModel(accounts, 'provider', DEFAULT_FILTERS, NOW, UTC));
+    expect(screen.getByTestId('account-limits-agent-credential-claude-work-a').textContent).toBe(
+      'Setup token',
+    );
+    expect(screen.getByTestId('account-limits-soft-hard-claude-work-a').textContent).toBe(
+      'Soft: session 9d · Hard: TOTP + passkey',
+    );
+    expect(screen.queryByTestId('account-limits-credential-summary-claude-work-b')).toBeNull();
+    expect(screen.getByTestId('account-limits-availability-claude-work-b').textContent).toBe(
+      'No data yet',
+    );
+    expect(screen.getByTestId('account-limits-no-windows-claude-work-b')).toBeTruthy();
+  });
 });

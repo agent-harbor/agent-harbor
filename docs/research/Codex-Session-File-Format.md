@@ -528,7 +528,12 @@ and projects every other type to no event, with the reason `ui-event` (or
 | `task_started`, `token_count`, `thread_settings_applied`                                                                                                                                  | turn, usage and settings bookkeeping, as in `turn_context`                                                                                                 |
 | `thread_goal_updated`                                                                                                                                                                     | the goal's state (`objective`, `status`, tokens and time used), rewritten at every update. The objective reaches the model as an injected context message  |
 
-The three kept as `Unknown`:
+The three kept as `Unknown`, each with a reason the import audit counts it
+under as `ignored` (`CodexSessionWatcher::carried_reason`; FSA2 round E):
+`task_complete` is `turn-boundary`, `thread_rolled_back` is `rollback` and
+`error` is `error-notice`. A `<turn_aborted>` user-message fragment, also
+kept as `Unknown`, is `turn-boundary` too. Any other record handed on as
+`Unknown` has no reason and is counted as `unknown`.
 
 - `task_complete` ends a turn for the recorder.
 - `thread_rolled_back` (`num_turns`): the user rolled the last turns back.

@@ -176,6 +176,9 @@ pub const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005_u32 as i32;
 /// FileNamesInformation).
 #[allow(dead_code)]
 pub const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003_u32 as i32;
+/// `STATUS_INVALID_DEVICE_REQUEST`: what WinFsp answers for a class or a
+/// device control its file system does not implement.
+pub const STATUS_INVALID_DEVICE_REQUEST: i32 = 0xC000_0010_u32 as i32;
 
 /// NTSTATUS the shim returns when the daemon is unreachable or the response
 /// shape is unexpected. Maps to a generic "internal error" on the NT side,

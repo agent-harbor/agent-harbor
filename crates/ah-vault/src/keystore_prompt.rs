@@ -19,12 +19,29 @@
 //!   [`PendingKeystoreCall::start`] turns the Keychain's user interface off for
 //!   the duration of the call (`SecKeychainSetUserInteractionAllowed`,
 //!   <https://developer.apple.com/documentation/security/1393306-seckeychainsetuserinteractionallo>),
-//!   so a read that would prompt fails at once with
-//!   `errSecInteractionNotAllowed`; [`keystore_refusal`] recognises that.
+//!   so a read that would prompt fails at once instead; [`keystore_refusal`]
+//!   recognises the answer.
 //! - [`PendingKeystoreCall`] runs the call on a worker thread and lets callers
 //!   wait for it with a bound. A call that outlives the bound keeps running
 //!   (a blocked Security-framework call cannot be cancelled), and its result
 //!   stays available to a later wait on the same handle.
+//!
+//! What "fails at once" answers, and why no dialog can appear: with the switch
+//! off, the legacy file keychain sends a read with *null* item credentials
+//! instead of the "prompt" credentials (`Globals::itemCredentials` in
+//! <https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/Globals.cpp>,
+//! used by `ItemImpl::getContent`, which `SecKeychainFindGenericPassword`
+//! reaches). `securityd` asks `SecurityAgent` only while validating the
+//! keychain-prompt ACL subject against a prompt sample
+//! (`KeychainPromptAclSubject::validate` in
+//! <https://github.com/apple-oss-distributions/securityd/blob/main/src/acl_keychain.cpp>);
+//! with null credentials there is no such sample, so the access list simply
+//! does not match and the read fails with `errSecAuthFailed` (-25293). That is
+//! the answer an unapproved build gets, and it does not mean that anybody
+//! clicked "Deny". `errSecInteractionNotAllowed` (-25308) is what a session
+//! without a window server (SSH) or a locked keychain answers. So
+//! [`KeystoreRefusal::is_explicit_denial`] treats an authorization failure as
+//! a denial only when the caller let the Keychain ask.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -83,21 +100,45 @@ impl KeystoreInteraction {
 }
 
 /// Why the keystore refused to release an item although it exists.
+///
+/// The status alone does not say whether a person refused: see
+/// [`Self::is_explicit_denial`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeystoreRefusal {
-    /// Releasing the item needs the user's approval, and asking was not
-    /// allowed (`errSecInteractionNotAllowed`, -25308).
+    /// The keystore could not ask (`errSecInteractionNotAllowed`, -25308): its
+    /// user interface was off, the session has no window server, or the
+    /// keychain is locked.
     InteractionNotAllowed,
-    /// The user denied or cancelled the dialog (`errSecAuthFailed`, -25293, or
-    /// `errSecUserCanceled`, -128).
-    Denied,
+    /// The access list did not admit this program (`errSecAuthFailed`,
+    /// -25293). After a dialog that is the user's "Deny"; with the user
+    /// interface off it is the answer for any build nobody has approved yet,
+    /// with no dialog at all (module docs).
+    AuthFailed,
+    /// A dialog was cancelled (`errSecUserCanceled`, -128).
+    UserCanceled,
+}
+
+impl KeystoreRefusal {
+    /// Whether this refusal is evidence that a person refused access: only a
+    /// failure after a dialog the caller let the keystore show. Every other
+    /// refusal means "not granted", which may equally be "nobody was asked".
+    pub const fn is_explicit_denial(self, interaction: KeystoreInteraction) -> bool {
+        match self {
+            Self::InteractionNotAllowed => false,
+            Self::AuthFailed | Self::UserCanceled => {
+                matches!(interaction, KeystoreInteraction::Allowed)
+            }
+        }
+    }
 }
 
 /// `errSecInteractionNotAllowed`
 /// (<https://developer.apple.com/documentation/security/errsecinteractionnotallowed>).
 pub const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
 /// `errSecAuthFailed`, the legacy keychain's answer when the user clicks
-/// "Deny" (<https://developer.apple.com/documentation/security/errsecauthfailed>).
+/// "Deny", and also when the user interface is off and the item's access list
+/// does not include the caller
+/// (<https://developer.apple.com/documentation/security/errsecauthfailed>).
 pub const ERR_SEC_AUTH_FAILED: i32 = -25293;
 /// `errSecUserCanceled` (<https://developer.apple.com/documentation/security/errsecusercanceled>).
 pub const ERR_SEC_USER_CANCELED: i32 = -128;
@@ -129,7 +170,8 @@ pub fn keystore_refusal(err: &keyring_core::Error) -> Option<KeystoreRefusal> {
     };
     match os_status(inner)? {
         ERR_SEC_INTERACTION_NOT_ALLOWED => Some(KeystoreRefusal::InteractionNotAllowed),
-        ERR_SEC_AUTH_FAILED | ERR_SEC_USER_CANCELED => Some(KeystoreRefusal::Denied),
+        ERR_SEC_AUTH_FAILED => Some(KeystoreRefusal::AuthFailed),
+        ERR_SEC_USER_CANCELED => Some(KeystoreRefusal::UserCanceled),
         _ => None,
     }
 }
@@ -255,6 +297,13 @@ pub enum KeystoreWait<T> {
 /// Clones share the call: every clone can wait for it, and each sees the same
 /// result. The worker is detached, so a call that never returns (a dialog that
 /// is never answered) costs one parked thread, not a hung caller.
+///
+/// The worker is deliberately a plain `std::thread`, never a tokio blocking
+/// task: dropping a tokio runtime waits for every blocking task it started
+/// (<https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#shutdown>),
+/// so a stuck Keychain call on the runtime's pool would hold the process at
+/// exit long after the caller's bounded wait gave up. Nothing joins this
+/// thread, and process exit does not wait for it.
 pub struct PendingKeystoreCall<T> {
     shared: Arc<CallShared<T>>,
 }
@@ -444,13 +493,13 @@ mod tests {
         );
         assert_eq!(
             keystore_refusal(&wrap(ERR_SEC_AUTH_FAILED)),
-            Some(KeystoreRefusal::Denied)
+            Some(KeystoreRefusal::AuthFailed)
         );
         assert_eq!(
             keystore_refusal(&keyring_core::Error::NoStorageAccess(Box::new(
                 OsStatusError(ERR_SEC_USER_CANCELED)
             ))),
-            Some(KeystoreRefusal::Denied)
+            Some(KeystoreRefusal::UserCanceled)
         );
         // Not a refusal: the item does not exist, or another failure.
         assert_eq!(keystore_refusal(&keyring_core::Error::NoEntry), None);
@@ -459,6 +508,20 @@ mod tests {
             keystore_refusal(&keyring_core::Error::PlatformFailure("locked".into())),
             None
         );
+    }
+
+    /// An authorization failure is a person's refusal only when the caller let
+    /// the keystore show a dialog; with the user interface off it is what an
+    /// unapproved build gets without anybody being asked.
+    #[test]
+    fn only_a_refusal_after_an_allowed_dialog_is_a_denial() {
+        use KeystoreInteraction::{Allowed, NotAllowed};
+        assert!(KeystoreRefusal::AuthFailed.is_explicit_denial(Allowed));
+        assert!(KeystoreRefusal::UserCanceled.is_explicit_denial(Allowed));
+        assert!(!KeystoreRefusal::AuthFailed.is_explicit_denial(NotAllowed));
+        assert!(!KeystoreRefusal::UserCanceled.is_explicit_denial(NotAllowed));
+        assert!(!KeystoreRefusal::InteractionNotAllowed.is_explicit_denial(Allowed));
+        assert!(!KeystoreRefusal::InteractionNotAllowed.is_explicit_denial(NotAllowed));
     }
 
     /// macOS only: the native store's own error type is classified, and the
@@ -478,7 +541,7 @@ mod tests {
         );
         assert_eq!(
             keystore_refusal(&native(ERR_SEC_AUTH_FAILED)),
-            Some(KeystoreRefusal::Denied)
+            Some(KeystoreRefusal::AuthFailed)
         );
 
         assert!(keystore_ui_allowed(), "the interface starts on");

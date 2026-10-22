@@ -142,3 +142,5 @@ When forking or rewinding, Agent Harbor synchronizes the agent's internal conver
 1. **Native Checkpoint Restore**: Restores the agent's checkpoint matching the target moment and injects the new steering instruction.
 2. **Session Transcript Trim & Resume**: Clones the native session file into the branched workspace, truncates turns/tool calls after the target mid-turn timestamp, and resumes the agent cleanly.
 3. **Cross-Agent Conversion (Optional)**: Combine branching with `ah session migrate` to fork a session at a specific point and continue it in a completely different coding agent (e.g., from AntiGravity or Claude Code into Codex).
+
+4. **Prompt-Cache-Efficient Self-Forking & Cross-Host Migration**: Agents can cheaply fork their own session to fix a newly discovered issue while reusing the warm LLM prompt cache and CoW build artifacts, or migrate their live session to another computer with a single command (`ah agent command switch-os <os>`) that transports both the session files and the workspace filesystem state.

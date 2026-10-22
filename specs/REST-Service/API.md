@@ -5150,6 +5150,19 @@ SHA-256 of a token; its value appears once, in the issue response.
 "...", "expires_in_seconds"?: 3600..31536000 }` (default 90 days). A revoked
   device is refused with `403` `llm_proxy_device_revoked` until it is allowed
   again.
+- **Plain HTTP.** Both issuing routes (`device-tokens`, `service-tokens`)
+  answer `403` `llm_proxy_plain_http_refused` to a request that reached the
+  server over plain HTTP from another host: the peer address is not a
+  loopback address, or the peer is a loopback front end whose
+  `X-Forwarded-Proto` has an `http` entry and whose `X-Forwarded-For` is
+  missing or has an entry that is not a loopback address (a front end appends
+  the real client to whatever the client sent). Forwarding headers are consulted only from a loopback
+  peer, and only to refuse. The server has no TLS listener
+  of its own, so a TLS deployment terminates TLS in a front end on the same
+  host. The server TOML key `llm-proxy.allow-plain-http = true` lifts the
+  refusal for a network the operator trusts
+  ([Remote-LLM-Proxy.md § Device authentication](../Remote-LLM-Proxy.md#device-authentication),
+  decision Q29).
 - `GET /api/v1/llm-proxy/tokens[?kind=device|service][&device_id=...]` (user
   session) → `{ "tokens": [LlmProxyTokenSummary] }`, newest first: id, kind,
   device, label, issuing user, times, `device_revoked` and `active`; never a

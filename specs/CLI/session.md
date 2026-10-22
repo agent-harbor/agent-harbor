@@ -746,7 +746,11 @@ files, bytes, records, the failures of each phase (refused sessions, rejected
 or malformed records, panics, conversion failures, timeouts, AHR event-count
 mismatches, provenance and index-text failures), and the records the AHR does
 not account for (`unknown`, `no-event`, `orphan-tool-result`), with the
-structural signature of each class. Agent Harbor's own test sessions found in
+structural signature of each class. Records a converter deliberately does
+not convert are counted apart as `ignored`, each class under the
+converter's documented reason (`reason=<name>`), so that `unknown` is only
+what no converter recognises and `no-event` only what may have been lost.
+Agent Harbor's own test sessions found in
 the real stores are counted apart, files written within the last 60 seconds
 are left out as `active`, and every file under a store directory is counted
 by extension (an extension outside a fixed list of common ones as `<other>`).

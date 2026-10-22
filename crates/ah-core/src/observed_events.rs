@@ -490,6 +490,23 @@ pub const UNNAMED_TOOL: &str = "unknown";
 /// event, that holds the ID of the call the result completes.
 pub const TOOL_EXECUTION_ID_ARG: &str = "tool_execution_id";
 
+/// The key, in the `metadata` of an [`ObservedEventKind::SessionInfo`]
+/// event, that holds the URL of the pull request the native session is
+/// linked to (Claude Code's `pr-link` record, `prUrl`). Such a `SessionInfo`
+/// carries only metadata: its `session_id` and `cwd` are empty
+/// ([`ObservedEventKind::names_session`] is false), so it never stands in
+/// for the session's identity. `specs/Native-Session-Migration.md` R2,
+/// "Records not converted by design", describes it.
+pub const SESSION_INFO_PR_URL: &str = "pr_url";
+
+/// The key of the linked pull request's number (Claude Code `prNumber`), next
+/// to [`SESSION_INFO_PR_URL`].
+pub const SESSION_INFO_PR_NUMBER: &str = "pr_number";
+
+/// The key of the linked pull request's repository (Claude Code
+/// `prRepository`, `owner/name`), next to [`SESSION_INFO_PR_URL`].
+pub const SESSION_INFO_PR_REPOSITORY: &str = "pr_repository";
+
 impl ObservedEventKind {
     /// A tool result whose call is not among the events it travels with.
     ///
@@ -526,6 +543,25 @@ impl ObservedEventKind {
         };
         let args = args.as_object().filter(|args| args.len() == 1)?;
         args.get(TOOL_EXECUTION_ID_ARG)?.as_str()
+    }
+
+    /// Whether this is a [`Self::SessionInfo`] that names the session: a
+    /// non-empty session ID or working directory. A `SessionInfo` that
+    /// carries only metadata (a linked pull request, [`SESSION_INFO_PR_URL`])
+    /// does not, so a writer that must record the session's identity still
+    /// adds one of its own.
+    pub fn names_session(&self) -> bool {
+        matches!(self, Self::SessionInfo { session_id, cwd, .. }
+            if !session_id.trim().is_empty() || !cwd.trim().is_empty())
+    }
+
+    /// The URL of the pull request a [`Self::SessionInfo`] links the session
+    /// to ([`SESSION_INFO_PR_URL`]). `None` for every other event.
+    pub fn linked_pull_request_url(&self) -> Option<&str> {
+        let Self::SessionInfo { metadata, .. } = self else {
+            return None;
+        };
+        metadata.get(SESSION_INFO_PR_URL)?.as_str().filter(|url| !url.trim().is_empty())
     }
 }
 

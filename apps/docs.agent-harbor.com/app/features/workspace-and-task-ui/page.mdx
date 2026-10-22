@@ -1,51 +1,59 @@
 ---
 title: Customizable Workspace & Task UI
-description: Customize the WebUI and TUI of every workspace or individual task using portable extensions (--with), workspace panels, and agent-authored UI adapters.
+description: Customize the WebUI and TUI of every workspace or individual task using portable extensions (--with), workspace panels, and agent-authored UI plugins.
 ---
 
 import { Callout } from 'nextra/components';
 
 # Customizable Workspace & Task UI
 
-Different projects—and even individual tasks—benefit from tailored dashboards, domain-specific status panels, and custom verification views. Agent Harbor provides rich extensibility points (`--with` extensions, the **Plugin Framework**, and per-task UI adapters) that allow the UI of every workspace or an individual task to be customized by humans or **by the agents themselves**.
+Different projects—and even individual tasks—benefit from tailored dashboards, domain-specific status panels, and custom verification views. Agent Harbor provides rich extensibility points ([portable `--with` Extensions](/extending/extensions) and the [Plugin Framework](/extending/ui-plugins)) that allow the UI of every workspace or an individual task to be customized by humans or **by the agents themselves**.
 
 ---
 
 ## One Rendering Model Across WebUI and TUI
 
-Agent Harbor's UI extensibility is designed around a unified **box** composition model that works across both graphical and terminal control surfaces:
+Agent Harbor's UI extensibility is built around the **Plugin Framework** (`experimental.plugins`), which uses a unified **box** and **Frame Protocol** across both graphical and terminal control surfaces:
 
-- **WebUI Surfaces**: Extensions contribute live-updating **HTML fragments** rendered inside sandboxed, host-positioned layout regions (**boxes**).
-- **Terminal TUI Surfaces (`ah` / `ah tui`)**: The same extensions render **ANSI terminal frames** into corresponding TUI panes.
-- **Host-Owned Layout & Security Isolation**: Agent Harbor owns the surface layout, theme tokens, and security boundaries. Plugins run in an isolated out-of-process extension host so custom UI components can never crash the daemon or access unauthorized secrets.
+- **WebUI Surfaces (`panel/web/frame`)**: Plugins emit live-updating **HTML fragments** with declarative `data-ah-action` and `data-ah-model` bindings that Agent Harbor morphs into host-allocated layout regions (**boxes**). Plugin JavaScript never executes in the browser.
+- **Terminal TUI Surfaces (`panel/tui/frame` in `ah` / `ah tui`)**: The same plugins emit **ANSI terminal frames** (or cell buffers) that `ah-tui` parses through a virtual terminal (VT) parser into a bounded ratatui `Rect`.
+- **Host-Owned Layout & Process Isolation**: Agent Harbor owns the surface layout, scope selector (`session` / `project` / `global`), theme tokens, and security boundaries. Plugins run in an isolated out-of-process Plugin Host (`crates/ah-plugin-host`) so custom UI components can never crash the daemon or read unauthorized secrets.
 
 ---
 
-## Customizing Workspaces with Portable Extensions (`--with`)
+## Customizing Workspaces with Portable Extensions (`extension.toml` & `--with`)
 
-An **Extension** is a versioned bundle declared once and shared across machines, workspaces, and agents. A single extension can package:
+An **[Extension](/extending/extensions)** (`extension.toml`) is the single add-on unit for a workspace or repository, declared once and shared across machines, workspaces, and coding agents. A single `extension.toml` can bundle:
 
-1. **Workspace & Analytics UI Panels**: Custom boxes for CI health, test coverage matrices, deployment pipelines, financial/token spend ledgers, or issue trackers.
-2. **Agent Skills & Prompt Libraries**: Automatically translated at launch into each agent's native format (`SKILL.md`, `CLAUDE.md`, `.cursor/`, Codex `config.toml`).
-3. **MCP Servers & Vault Credentials**: Wired automatically with scoped secrets from your encrypted credential vault.
+1. **Workspace & Analytics UI Plugins (`[[ui_plugins]]`)**: Directories containing an `ah-plugin.json` manifest that contribute `panel`, `inbox-item`, `slot`, or `activity-feed` surfaces.
+2. **Agent Skills (`[[skills]]`) & Plugins (`[[plugins]]`)**: Automatically translated at launch into each coding agent's native format (e.g., Claude Code `.claude/skills/<name>/SKILL.md`, Goose `--with-extension`).
+3. **MCP Servers (`[[mcp_servers]]`) & Vault Credentials (`[[credentials]]`)**: Materialized into `.mcp.json`, `.cursor/mcp.json`, or Codex `config.toml` and injected with scoped secrets from your encrypted credential vault.
 
 ```bash
-# Configure default extensions for a workspace or attach them per task
+# Attach extensions or override typed options per task at launch
 ah claude \
-  --with gh:metacraft-labs/rust-ci-matrix-ui \
-  --with gh:metacraft-labs/figma-wireframing \
-  "Update the checkout flow and verify visual diffs in the task panel"
+  --with repo-stats:window=30d \
+  --with figma-wireframing \
+  "Update the checkout flow and inspect repository throughput"
 ```
 
-### Composable Service Interfaces
+### Composable Service Interfaces (`forge.provider` & `ci.provider`)
 
-Plugins can expose and consume typed, versioned **service interfaces**. For example, an abstract _CI & PR Status_ workspace panel consumes a generic forge interface provided by interchangeable GitHub, GitLab, or Linear plugins—while each provider plugin keeps its own credentials and network egress strictly isolated.
+UI plugins compose through versioned **service interfaces**. For example, the platform-agnostic `repo-stats` plugin consumes `forge.provider` and `ci.provider` to render repository health panels and actionable `inbox-item` review alerts—while provider plugins (`github`, `gitlab`) own the credentials, network egress allowlists, and webhooks in isolation.
 
 ---
 
-## Agent-Customized Task UIs
+## Agent-Customized Task & Workspace UIs
 
-Because task UI panels and workspace extensions are declared through workspace files and structured extension manifests, **agents can customize the UI of the very task they are working on**:
+Because Extensions (`extension.toml`), UI plugins (`ah-plugin.json`), and custom CI metrics (`.ah/metrics/*.jsonl`) are file-backed and managed via `ah extensions`, **agents can customize the UI of the workspace or task they are working on**:
 
-- **Task-Specific Verification Panels**: An agent implementing a parser benchmark or UI animation can attach a live benchmark chart, flame-graph viewer, or side-by-side screenshot diff panel directly to its task view in the WebUI and TUI.
-- **Interactive Approval & Review Cards**: Workflow agents (`ah spec`, `ah plan`, `ah review`) render structured feature-map trees, milestone dependency graphs, and multi-vendor review matrices directly in the task UI so you can inspect and steer campaigns at a glance.
+- **Per-File Custom Time-Series Metrics (`.ah/metrics/*.jsonl`)**: Agents and CI jobs can emit per-file coverage, latency, or bundle-size JSONL records into `.ah/metrics/*.jsonl`, which are automatically ingested into the host `timeseries` store for live rendering in `panel` contributions.
+- **Actionable Smart Inbox Items (`inbox-item`)**: Plugins can surface actionable external items (`pr.review-requested`, `ci.broken`) with `open`, `approve`, `snooze`, and `dismiss` actions directly inside the dashboard Input-Required inbox alongside active agent sessions.
+
+<Callout type="info">
+  **Build Your Own Extensions & UI Plugins**: Ready to author an `extension.toml` bundle or a dual
+  WebUI/TUI plugin? Head over to **[Extending Agent Harbor](/extending)**, **[Portable Extensions
+  (`extension.toml`)](/extending/extensions)**, and **[Workspace & Task UI Plugins
+  (`ah-plugin.json`)](/extending/ui-plugins)** for complete manifest schemas, JSON-RPC wire
+  examples, and SDK guides.
+</Callout>

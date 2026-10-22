@@ -142,18 +142,18 @@ fn decode_tool_args(args: Option<&Value>) -> Value {
 /// Each is a documented skip, so `ah session-file audit` can tell a record
 /// skipped by design from a lost one
 /// (`docs/research/AntiGravity-Session-File-Format.md`, "Steps that convert
-/// to no event"). `SYSTEM_MESSAGE`, `CHECKPOINT` and `ERROR_MESSAGE` also
-/// project to nothing; their decision belongs to FSA2's class 10 and they
-/// are not named here yet.
+/// to no event"). `SYSTEM_MESSAGE`, `CHECKPOINT` and `ERROR_MESSAGE` were
+/// decided in FSA2 round E (FSA1 class 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AntiGravityNoEventReason {
     /// `CONVERSATION_HISTORY`: the digest of *other*, earlier conversations
     /// `agy` injects as context. It is not a turn of this conversation, and
     /// indexing it would make this session match the other sessions' text.
     PriorConversationDigest,
-    /// `EPHEMERAL_MESSAGE`, `KNOWLEDGE_ARTIFACTS`, `DIRECTORY_RULES`: context
-    /// the harness injects for one model call (reminders, knowledge items,
-    /// rule files), not a turn.
+    /// `SYSTEM_MESSAGE`, `EPHEMERAL_MESSAGE`, `KNOWLEDGE_ARTIFACTS`,
+    /// `DIRECTORY_RULES`: prompt scaffolding and context the harness injects
+    /// for one model call (reminders, knowledge items, rule files), not a
+    /// turn.
     InjectedContext,
     /// A user, planner or question step with no text and no calls: a step
     /// whose content was cleared (`status` `CLEARED`) or never generated.
@@ -161,6 +161,14 @@ pub enum AntiGravityNoEventReason {
     /// `CODE_ACKNOWLEDGEMENT` without written feedback: the user accepted or
     /// rejected an edit in the IDE; the decision has no text to convert.
     CodeAcknowledgement,
+    /// `CHECKPOINT`: the summary `agy` writes when it truncates the context,
+    /// a model-written digest of earlier steps of this same conversation,
+    /// which the transcript holds in full.
+    CompactionSummary,
+    /// `ERROR_MESSAGE` that answers no call: an internal model-retry
+    /// diagnostic (`error`), neither the user's nor the model's message. One
+    /// that names its call is that call's failed result and converts.
+    ErrorNotice,
 }
 
 impl AntiGravityNoEventReason {
@@ -171,6 +179,8 @@ impl AntiGravityNoEventReason {
             Self::InjectedContext => "injected-context",
             Self::EmptyStep => "empty-step",
             Self::CodeAcknowledgement => "code-acknowledgement",
+            Self::CompactionSummary => "compaction-summary",
+            Self::ErrorNotice => "error-notice",
         }
     }
 }
@@ -326,9 +336,11 @@ impl AntiGravitySessionWatcher {
         }
         match kind {
             "CONVERSATION_HISTORY" => Some(AntiGravityNoEventReason::PriorConversationDigest),
-            "EPHEMERAL_MESSAGE" | "KNOWLEDGE_ARTIFACTS" | "DIRECTORY_RULES" => {
+            "SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE" | "KNOWLEDGE_ARTIFACTS" | "DIRECTORY_RULES" => {
                 Some(AntiGravityNoEventReason::InjectedContext)
             }
+            "CHECKPOINT" => Some(AntiGravityNoEventReason::CompactionSummary),
+            "ERROR_MESSAGE" => Some(AntiGravityNoEventReason::ErrorNotice),
             "CODE_ACKNOWLEDGEMENT" if text_field(record, "content").is_none() => {
                 Some(AntiGravityNoEventReason::CodeAcknowledgement)
             }
@@ -1422,6 +1434,46 @@ mod tests {
             events.is_empty(),
             "a cleared planner step converts to nothing; {}",
             log.hint()
+        );
+    }
+
+    /// FSA2 round E (FSA1 class 10): the system steps that FSA1 found
+    /// converting to nothing without a reason now name one, so the audit
+    /// counts them as `ignored`. An `ERROR_MESSAGE` that answers a call is
+    /// the call's failed result, and names none.
+    #[test]
+    fn class10_system_checkpoint_and_error_steps_name_their_reason() {
+        let reason = |line: &str| {
+            AntiGravitySessionWatcher::no_event_reason(&serde_json::from_str(line).unwrap())
+                .map(AntiGravityNoEventReason::as_str)
+        };
+        let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
+        for (line, expected) in [
+            (
+                r#"{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"x"}"#,
+                "injected-context",
+            ),
+            (
+                r#"{"step_index":2,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","content":"x"}"#,
+                "compaction-summary",
+            ),
+            (
+                r#"{"step_index":3,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"x"}"#,
+                "error-notice",
+            ),
+        ] {
+            assert_eq!(reason(line), Some(expected), "{line}");
+            assert!(
+                watcher.parse_entry_for_test(0, line).expect("parses").is_empty(),
+                "a step with a reason converts to nothing: {line}"
+            );
+        }
+        assert_eq!(
+            reason(
+                r#"{"step_index":4,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"x","tool_call":{"id":"c1","name":"run_command"}}"#
+            ),
+            None,
+            "a failed result converts"
         );
     }
 

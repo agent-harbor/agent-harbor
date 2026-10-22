@@ -26,9 +26,12 @@
 //! that touches the registry, the profiles directory and the vault, and renders
 //! the per-profile, per-provider outcomes.
 //!
-//! Batch CLI token minting (`--mint-tokens`) and email-forwarding setup
-//! (`--setup-email-forwarding`) are later M20 chunks; this chunk delivers the
-//! bulk session import and vault sealing.
+//! `--mint-tokens` (M20 chunk 3) then mints a CLI token per newly imported
+//! claude pair by driving the provider's consent page in that pair's own managed
+//! profile over CDP ([`crate::credentials::cdp_consent`]), strictly one profile
+//! at a time, and probes each token so two imports of the same subscription are
+//! reported as `duplicate-org` instead of stored twice. Email-forwarding setup
+//! (`--setup-email-forwarding`) is a later chunk.
 
 #![allow(clippy::disallowed_methods)] // CLI is allowed to print to stdout/stderr
 
@@ -57,6 +60,8 @@ use browser_credentials_migration::{
 use chrono::Utc;
 use serde_json::json;
 
+use crate::credentials::cdp_consent::{CdpMintSettings, ProfileSource, mint_in_profile};
+use crate::credentials::mint::{MintProvider, claude_token_credential, store_minted_account};
 use crate::credentials::scan::{BROWSER_HOME_ENV, resolve_locations};
 use crate::credentials::vault_bridge;
 use crate::credentials::vault_unlock::{self, PromptPolicy};
@@ -83,6 +88,10 @@ pub struct ImportFromBrowserArgs {
     pub vault_passphrase: Option<String>,
     /// Show what would happen without writing anything.
     pub dry_run: bool,
+    /// Mint a CLI token per newly imported claude pair (CM3).
+    pub mint_tokens: bool,
+    /// Consent page, probe, browser and window settings for `mint_tokens`.
+    pub mint_cdp: CdpMintSettings,
     /// Emit the `ah-browser-import/v1` JSON document.
     pub json: bool,
 }
@@ -97,6 +106,8 @@ struct Outcome {
     status: OutcomeStatus,
     detail: String,
     sealed_object: Option<String>,
+    /// The `--mint-tokens` result for this pair, when one was attempted.
+    mint: Option<MintOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,11 +139,19 @@ pub async fn run_import_from_browser(
     let base_dir = resolve_base_dir()
         .map_err(|e| anyhow::anyhow!("resolve Agent Browser Profiles directory: {e}"))?;
 
-    let outcomes = if args.refresh {
+    if args.mint_tokens && args.refresh {
+        bail!(
+            "--mint-tokens applies to newly imported profiles; it cannot be combined with --refresh"
+        );
+    }
+    let mut outcomes = if args.refresh {
         refresh_existing(config, &args, &base_dir).await?
     } else {
         import_new(config, &args, &base_dir).await?
     };
+    if args.mint_tokens {
+        mint_tokens(config, &args, &mut outcomes).await;
+    }
 
     render(&outcomes, args.json)?;
 
@@ -143,6 +162,15 @@ pub async fn run_import_from_browser(
             "{} browser session(s) could not be imported; see the report above",
             outcomes.iter().filter(|o| o.status == OutcomeStatus::Failed).count()
         );
+    }
+    // A requested mint that failed is a failure too; the session import itself
+    // stays done. `duplicate-org` and `skipped` are reports, not failures.
+    let failed_mints = outcomes
+        .iter()
+        .filter(|o| o.mint.as_ref().is_some_and(|m| m.status == MintStatus::Failed))
+        .count();
+    if failed_mints > 0 {
+        bail!("{failed_mints} token mint(s) failed; see the report above");
     }
     Ok(())
 }
@@ -182,6 +210,7 @@ async fn import_new(
             status: OutcomeStatus::Skipped,
             detail: skip.reason.clone(),
             sealed_object: None,
+            mint: None,
         });
     }
 
@@ -204,6 +233,7 @@ async fn import_new(
                     target.slug, target.browser_name, target.profile_dir
                 ),
                 sealed_object: None,
+                mint: None,
             }),
             Ok(ImportStep::Created { profile_dir }) => {
                 created.push((target.clone(), profile_dir));
@@ -216,6 +246,7 @@ async fn import_new(
                 status: skip_or_fail(&e),
                 detail: format!("{e:#}"),
                 sealed_object: None,
+                mint: None,
             }),
         }
     }
@@ -236,6 +267,7 @@ async fn import_new(
                 status: OutcomeStatus::Imported,
                 detail: seal_detail(&profile_dir, &sealed_object),
                 sealed_object,
+                mint: None,
             });
         }
     }
@@ -617,7 +649,251 @@ fn refresh_outcome(
         status,
         detail,
         sealed_object,
+        mint: None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Token minting (`--mint-tokens`, CM3)
+// ---------------------------------------------------------------------------
+
+/// What happened to one pair's token mint.
+#[derive(Debug, Clone)]
+struct MintOutcome {
+    status: MintStatus,
+    /// The registry account holding the token, once stored.
+    account: Option<String>,
+    /// Fingerprint of the organization the probe named (never the id).
+    org_fingerprint: Option<String>,
+    /// The account that already holds this organization, for a duplicate.
+    duplicate_of: Option<String>,
+    /// The sealed vault object of the token account.
+    vault_object: Option<String>,
+    detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MintStatus {
+    Minted,
+    DuplicateOrg,
+    WouldMint,
+    Skipped,
+    Failed,
+}
+
+impl MintStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            MintStatus::Minted => "minted",
+            MintStatus::DuplicateOrg => "duplicate-org",
+            MintStatus::WouldMint => "would-mint",
+            MintStatus::Skipped => "skipped",
+            MintStatus::Failed => "failed",
+        }
+    }
+}
+
+impl MintOutcome {
+    fn new(status: MintStatus, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            account: None,
+            org_fingerprint: None,
+            duplicate_of: None,
+            vault_object: None,
+            detail: detail.into(),
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        json!({
+            "status": self.status.as_str(),
+            "account": self.account,
+            "orgFingerprint": self.org_fingerprint,
+            "duplicateOf": self.duplicate_of,
+            "vaultObject": self.vault_object,
+            "detail": self.detail,
+        })
+    }
+}
+
+/// The registry account that holds a pair's minted token. The imported
+/// `BrowserSession` account `<slug>` keeps its own credential.
+fn token_account_name(slug: &str) -> String {
+    format!("{slug}-token")
+}
+
+/// Mint a CLI token for each newly imported (or, on a dry run, importable)
+/// pair, one profile at a time, and attach the result to its outcome.
+///
+/// Strictly sequential on purpose: each mint attaches a browser to exactly one
+/// managed profile and ends it before the next starts, so no profile's session,
+/// tab or lock is ever shared or interleaved.
+async fn mint_tokens(
+    config: &CredentialsConfig,
+    args: &ImportFromBrowserArgs,
+    outcomes: &mut [Outcome],
+) {
+    // (provider, organization fingerprint) -> the account that first held it.
+    let mut seen: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut stored: Vec<String> = Vec::new();
+
+    for outcome in outcomes.iter_mut() {
+        let importable = matches!(
+            outcome.status,
+            OutcomeStatus::Imported | OutcomeStatus::WouldImport
+        );
+        if !importable {
+            continue;
+        }
+        outcome.mint = Some(match outcome.provider.as_str() {
+            "claude" if args.dry_run => MintOutcome::new(
+                MintStatus::WouldMint,
+                format!(
+                    "would mint a token into '{}'",
+                    token_account_name(&outcome.slug)
+                ),
+            ),
+            "claude" => {
+                mint_one(
+                    config,
+                    &outcome.slug,
+                    &outcome.provider,
+                    &args.mint_cdp,
+                    &mut seen,
+                    &mut stored,
+                )
+                .await
+            }
+            "chatgpt" => MintOutcome::new(
+                MintStatus::Skipped,
+                "codex token minting has no verified consent contract yet; run \
+                 `ah credentials mint --provider codex`",
+            ),
+            other => MintOutcome::new(
+                MintStatus::Skipped,
+                format!("{other} has no CLI token to mint"),
+            ),
+        });
+    }
+
+    if stored.is_empty() {
+        return;
+    }
+    let sealed = seal_token_accounts(config, args.vault_passphrase.clone(), &stored).await;
+    for outcome in outcomes.iter_mut() {
+        let Some(mint) = outcome.mint.as_mut() else {
+            continue;
+        };
+        let Some(account) = mint.account.clone() else {
+            continue;
+        };
+        mint.vault_object = sealed.get(&account).cloned().flatten();
+        mint.detail = match &mint.vault_object {
+            Some(id) => format!("{}; sealed as {id}", mint.detail),
+            None => format!(
+                "{}; not sealed into the vault yet (`ah credentials push` seals it)",
+                mint.detail
+            ),
+        };
+    }
+}
+
+/// Mint, probe and store one pair's token.
+async fn mint_one(
+    config: &CredentialsConfig,
+    slug: &str,
+    provider: &str,
+    settings: &CdpMintSettings,
+    seen: &mut BTreeMap<(String, String), String>,
+    stored: &mut Vec<String>,
+) -> MintOutcome {
+    let account = token_account_name(slug);
+    let minted = match mint_in_profile(&ProfileSource::Managed(slug.to_string()), settings).await {
+        Ok(minted) => minted,
+        Err(e) => return MintOutcome::new(MintStatus::Failed, format!("{e:#}")),
+    };
+    let fingerprint = minted.organization.to_string();
+    let key = (provider.to_string(), fingerprint.clone());
+    if let Some(first) = seen.get(&key) {
+        // The same subscription reached through a second profile: keep the
+        // first token, discard this one (it is dropped, and zeroed, here).
+        let mut outcome = MintOutcome::new(
+            MintStatus::DuplicateOrg,
+            format!("same organization as '{first}'; this token was not stored"),
+        );
+        outcome.org_fingerprint = Some(fingerprint);
+        outcome.duplicate_of = Some(first.clone());
+        return outcome;
+    }
+
+    let credential = claude_token_credential(minted.token.expose().to_string());
+    match store_minted_account(
+        config,
+        MintProvider::Claude,
+        &account,
+        &credential,
+        Some(slug),
+    )
+    .await
+    {
+        Ok(_) => {
+            seen.insert(key, account.clone());
+            stored.push(account.clone());
+            let mut outcome = MintOutcome::new(
+                MintStatus::Minted,
+                format!("stored as '{account}' (organization {fingerprint})"),
+            );
+            outcome.account = Some(account);
+            outcome.org_fingerprint = Some(fingerprint);
+            outcome
+        }
+        Err(e) => MintOutcome::new(
+            MintStatus::Failed,
+            format!("could not store the token: {e:#}"),
+        ),
+    }
+}
+
+/// Seal the stored token accounts under one vault unlock. Best effort, like
+/// the session seal: an unavailable vault leaves them for `ah credentials push`.
+async fn seal_token_accounts(
+    config: &CredentialsConfig,
+    vault_passphrase: Option<String>,
+    accounts: &[String],
+) -> BTreeMap<String, Option<String>> {
+    let mut result: BTreeMap<String, Option<String>> =
+        accounts.iter().map(|a| (a.clone(), None)).collect();
+    let Ok(credentials_dir) = config.storage_dir() else {
+        return result;
+    };
+    let mut vault = Vault::open(&credentials_dir);
+    if !vault.is_initialized() {
+        return result;
+    }
+    if !matches!(
+        vault_unlock::try_unlock_vault(&mut vault, vault_passphrase, PromptPolicy::IfTerminal),
+        Ok(Some(_))
+    ) {
+        return result;
+    }
+    if let Ok(registry) = ah_credentials::storage::load_registry(config).await {
+        for name in accounts {
+            let Some(account) =
+                registry.find_account_by_name_and_agent(name, &AgentSoftware::Claude).cloned()
+            else {
+                continue;
+            };
+            if let Ok(
+                vault_bridge::SealOutcome::Sealed(id) | vault_bridge::SealOutcome::Unchanged(id),
+            ) = vault_bridge::seal_account(&mut vault, config, &account, None).await
+            {
+                result.insert(name.clone(), Some(id));
+            }
+        }
+    }
+    vault.lock();
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -629,7 +905,7 @@ fn render(outcomes: &[Outcome], json_output: bool) -> Result<()> {
         let results: Vec<_> = outcomes
             .iter()
             .map(|o| {
-                json!({
+                let mut result = json!({
                     "browser": o.browser,
                     "profile": o.profile_dir,
                     "provider": o.provider,
@@ -637,7 +913,13 @@ fn render(outcomes: &[Outcome], json_output: bool) -> Result<()> {
                     "status": o.status.as_str(),
                     "detail": o.detail,
                     "vaultObject": o.sealed_object,
-                })
+                });
+                // Additive to `ah-browser-import/v1`: present only when a mint
+                // was requested for the pair.
+                if let Some(mint) = &o.mint {
+                    result["mint"] = mint.to_json();
+                }
+                result
             })
             .collect();
         println!(
@@ -654,19 +936,33 @@ fn render(outcomes: &[Outcome], json_output: bool) -> Result<()> {
         println!("No browser profiles matched the selection.");
         return Ok(());
     }
+    let with_mint = outcomes.iter().any(|o| o.mint.is_some());
+    let token_header = if with_mint {
+        format!("{:<14} ", "TOKEN")
+    } else {
+        String::new()
+    };
     println!(
-        "{:<16} {:<12} {:<10} {:<22} {:<12} DETAIL",
+        "{:<16} {:<12} {:<10} {:<22} {:<12} {token_header}DETAIL",
         "BROWSER", "PROFILE", "PROVIDER", "ACCOUNT", "STATUS"
     );
     for o in outcomes {
+        let token = match (&o.mint, with_mint) {
+            (Some(m), _) => format!("{:<14} ", m.status.as_str()),
+            (None, true) => format!("{:<14} ", "-"),
+            (None, false) => String::new(),
+        };
+        let detail = match &o.mint {
+            Some(m) => format!("{}; token: {}", o.detail, m.detail),
+            None => o.detail.clone(),
+        };
         println!(
-            "{:<16} {:<12} {:<10} {:<22} {:<12} {}",
+            "{:<16} {:<12} {:<10} {:<22} {:<12} {token}{detail}",
             o.browser,
             o.profile_dir,
             o.provider,
             o.slug,
             o.status.as_str(),
-            o.detail
         );
     }
     Ok(())
@@ -679,6 +975,11 @@ fn render(outcomes: &[Outcome], json_output: bool) -> Result<()> {
 /// Convert a bundle's cookies into writable Chromium cookies (plaintext, for a
 /// `--password-store=basic` managed profile).
 fn bundle_cookies(bundle: &SessionBundle) -> Vec<Cookie> {
+    // A cookie with a null creation time makes Chromium's network service reject
+    // the cookie-access report and restart (observed: "Invalid message ...
+    // CookieAccessObserver", after which requests stall). The source capture
+    // carries no creation time, so stamp the import time.
+    let now = Utc::now().timestamp();
     bundle
         .cookies
         .iter()
@@ -699,8 +1000,8 @@ fn bundle_cookies(bundle: &SessionBundle) -> Vec<Cookie> {
                 "None" => SameSite::None,
                 _ => SameSite::Lax,
             },
-            created: 0,
-            last_accessed: 0,
+            created: now,
+            last_accessed: now,
         })
         .collect()
 }

@@ -557,9 +557,10 @@ On the device, a remote-mode launch holds only a placeholder
   of the precedence above: in remote mode the proxy host's account is the
   only credential that can reach the provider, so an exported device
   credential would serve no purpose and would only be exposed to the agent.
-- The device proxy token is cached owner-only under
-  `$XDG_STATE_HOME/agent-harbor/llm-proxy/` and handed to the device relay on
-  a named pipe, never to the agent.
+- The device proxy token (one per device and vouching server, written by
+  `ah servers proxy register` or by the first launch) is stored owner-only
+  under `$XDG_STATE_HOME/agent-harbor/llm-proxy/` and handed to the device
+  relay on a named pipe, never to the agent.
 - A proxy, server or token failure fails the launch. The agent is never
   started against the provider directly.
 

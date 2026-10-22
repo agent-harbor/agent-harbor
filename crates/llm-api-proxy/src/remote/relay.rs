@@ -391,7 +391,17 @@ pub fn load_verified_ca(path: &Path, sha256: &str, proxy_host: &str) -> Result<S
     }
     let public_name: PublicName =
         proxy_host.parse().map_err(|error: ca::CaError| ca_error(error.to_string()))?;
-    ca::require_name_constrained(&inspected, &[public_name])
+    // `ah` verified this certificate against the server's report (whose
+    // declared public names it checked) and pinned it by fingerprint; the
+    // relay re-checks the same structure with the certificate's own extra
+    // names as the declared ones (`specs/Remote-LLM-Proxy.md` § Certificate
+    // distribution, decision Q30).
+    let declared = inspected
+        .name_constraints
+        .as_ref()
+        .map(|extension| ca::declared_public_names(&extension.constraints))
+        .unwrap_or_default();
+    ca::require_proxy_ca(&inspected, &public_name, &declared)
         .map_err(|error| ca_error(error.to_string()))?;
     Ok(pem)
 }

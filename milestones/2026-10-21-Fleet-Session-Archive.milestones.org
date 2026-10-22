@@ -1642,6 +1642,256 @@ to =tests/session_file_audit.rs=; both tests kept): =ah-agents= 1629 of
 binaries 65 of 65, =ah-cli= lib filters 455 of 456 (the 1 known), clippy
 =-D warnings= on =ah-agents= and =ah-cli= clean.
 
+**** Round E (2026-10-22): records not converted by design, class 10
+
+*Inventory.* Aggregates only, from the record signatures of round D's
+report on this host and the FSA1 reports of the seven remote hosts (the
+latter predate FSA2m, so they still hold the Codex items FSA2m converted).
+Every =unknown= class, and every =no-event= class without a reason, falls
+in one of the rows below; none is left over.
+
+| agent | records (type families) | versions | this host (round D) | fleet (FSA1, 7 hosts) | decision |
+|-+-+-+-+-+-|
+| claude-code | =api-request=, =-blob=, =-shape= | 2.1.170–2.1.300 | 63,676 | 187,371 | ignored, =api-request-log= |
+| claude-code | 14 =attachment= kinds of runtime state (=total_tokens_reminder=, =environment=, =date=, …) | 2.1.170–2.1.300 | 40,038 | 441,414 | ignored, =runtime-state= |
+| claude-code | 12 session-state types (=last-prompt=, =mode=, =ai-title=, =pr-link=, …) | 2.1.170–2.1.300 | 19,525 | 221,461 | ignored, =session-metadata=; =pr-link= with a URL *converted* in review: metadata-only =SessionInfo= |
+| claude-code | =queue-operation= | 2.1.170–2.1.300 | 8,739 | 163,839 | ignored, =queue-log= |
+| claude-code | 10 =attachment= kinds of instructions and listings | 2.1.170–2.1.300 | 7,515 | 43,142 | ignored, =instructions= |
+| claude-code | 10 =system= subtypes (=turn_duration=, =stop_hook_summary=, …) | 2.1.170–2.1.300 | 2,708 | 20,569 | ignored, =ui-notice= |
+| claude-code | =attachment/queued_command= | 2.1.170–2.1.300 | 2,281 | 29,338 | *converted*: user message |
+| claude-code | 12 =attachment= kinds of injected context (=hook_*=, =file=, =edited_text_file=, …) | 2.1.170–2.1.300 | 2,211 | 178,783 | ignored, =injected-context= |
+| claude-code | =file-history-snapshot=, =-delta= | 2.1.170–2.1.300 | 411 | 5,693 | ignored, =file-history= |
+| claude-code | =user= with no text block | 2.1.220 | 0 | 3 | ignored, =empty-content=, if its blocks are images only |
+| codex | =event_msg/task_complete= | 0.128.0–0.162.1 | 1 | 6,538 | ignored, =turn-boundary= (kept =Unknown=) |
+| codex | =custom_tool_call*=, =agent_message=, =web_search_call=, =tool_search_*= | 0.137.0–0.162.1 | 0 | 509,825 | converted by FSA2m (=dbb81516f=) |
+| grok | =backend_tool_call= (=web_search=) | unrecorded | 0 | 2 | *converted*: call and result |
+| grok | =system=, =reasoning= without summary (no-event) | unrecorded | 0 | 10 | ignored, =instructions=, =unreadable-reasoning= |
+| anti-gravity | =SYSTEM_MESSAGE=, =CHECKPOINT=, =ERROR_MESSAGE= (no-event) | unrecorded | 0 | 559 | ignored, =injected-context=, =compaction-summary=, =error-notice= |
+| copilot | =system.message=, =assistant.turn_*=, =session.model_change=, =session.shutdown=, =session.error= (no-event) | 1.0.40 | 0 | 34 | ignored, =instructions=, =ui-event=, =runtime-state=, =error-notice= |
+
+*How the decisions were made.* Structure was surveyed read-only: key paths
+and value types through =jq=, enum-like values (=operation=, =reason=,
+=origin.kind=) only when identifier-shaped, and counts of whether a
+record's text also occurs in a converted record of the same file, computed
+in place. No value was printed. Grok's two records were surveyed over SSH
+on gpu-server-002 (key paths and types only, a throw-away =known_hosts=).
+Claude Code 2.1.300's bundle classifies every record type when it loads a
+transcript (=user=, =assistant=, =system=, =attachment= are the transcript;
+the rest are "last wins" session state or logs); that table, next to
+=linkSessionToPR=, is the basis for =session-metadata= and the logs.
+- =queued_command= is input that reached the model while a turn ran (a
+  typed prompt, a background task's notification, a continuation). None of
+  the 2,281 on this host is also a =user= record, so it was a lost prompt.
+- =queue-operation= is the queue's log. Every queued typed prompt (282) is
+  also a converted prompt. About 2,200 of 3,300 task notifications appear
+  only there: they were delivered through an attachment Claude Code does
+  not write, so a resumed Claude Code session does not see them either.
+  Decided as =queue-log=; *flagged for review* below.
+- =last-prompt= is a truncated copy (the first 40 characters of all 3,860
+  are in a converted prompt).
+- =pr-link= (=prNumber=, =prUrl=, =prRepository=) is session metadata, and
+  23 of the 24 linked PR URLs on this host appear nowhere else in their
+  transcript. It is not a conversation event, so it is ignored as
+  =session-metadata=; keeping it with the session's provenance from the raw
+  record is FSA3's (Goal 3), and the PR search (FSA5, FSA9) depends on it.
+- Grok =backend_tool_call= (=kind.tool_type=, =id=, =status=,
+  =action.{type,query,sources[].url}=) is a server-side web search, done as
+  Codex's hosted =web_search_call=.
+
+*Fix.*
+- =crates/ah-agents/src/session_watchers/ignored.rs= (new):
+  =IgnoredRecordReason=, the shared reason names.
+- =claude_code.rs=: the =queued_command= attachment converts to a user
+  message (string prompt, or the text blocks of a block prompt);
+  =ClaudeCodeSessionWatcher::ignored_reason= names the reason of every
+  decided record, from explicit lists, so an undecided type, =system=
+  subtype or attachment kind keeps no reason. Ignored records are still
+  handed on as =Unknown= events with their raw line (no live behaviour
+  change). =ClaudeSessionEntry= gains =attachment=.
+- =codex.rs=: =CodexSessionWatcher::carried_reason= for the records kept as
+  =Unknown= on purpose (=task_complete= and =<turn_aborted>=
+  =turn-boundary=, =thread_rolled_back= =rollback=, =error= =error-notice=).
+- =agy.rs=: =SYSTEM_MESSAGE= =injected-context=, =CHECKPOINT=
+  =compaction-summary=, =ERROR_MESSAGE= answering no call =error-notice=.
+- =grok.rs=: =backend_tool_call= converts to a =ToolUse= (the action without
+  its sources) and its =ToolResult= (the sources' URLs; the status without
+  sources; failed when =failed= or =error=); =no_event_reason= for =system=,
+  encrypted-only =reasoning= and text-less =user=.
+- =copilot.rs=: =no_event_reason= for the six Copilot 1.0.40 types above
+  and text-less messages.
+- The audit (=structure.rs=, =session_audit.rs=, =report.rs=): a record with
+  a reason is the new kind =ignored=, its signature keeping =reason=<name>=
+  (and any loss marker), counted in =ignored_records= and listed in its own
+  text table. It is not unaccounted. A Codex =paired=no= prompt copy stays
+  =no-event=. So =unknown= is what no reader recognises and =no-event= what
+  may have been lost. This also moves Codex's and AntiGravity's reasoned
+  no-event records (rounds B, FSA2m) to =ignored=.
+
+*Fixtures and tests.* Synthetic:
+=crates/ah-agents/tests/fixtures/claude-code/records-not-converted.jsonl=
+(one record of every decided type, subtype and kind, two =queued_command=
+shapes, the two =empty-content= shapes),
+=crates/ah-cli/tests/fixtures/claude-code/queued-command.jsonl= and
+=crates/ah-cli/tests/fixtures/grok/backend-tool-call/chat_history.jsonl=.
+New tests:
+- =ah-agents=: =claude_code::tests::class10_queued_command_attachments_convert_to_user_messages=,
+  =class10_every_record_not_converted_names_its_reason= (and that undecided
+  types, subtypes and kinds name none);
+  =codex::tests::class10_turn_rollback_and_error_markers_name_their_reason=;
+  =agy::tests::class10_system_checkpoint_and_error_steps_name_their_reason=;
+  =grok::tests::class10_backend_tool_call_converts_to_a_call_and_its_result=,
+  =class10_records_without_an_event_name_their_reason=;
+  =copilot::tests::class10_records_without_an_event_name_their_reason=.
+- =ah-cli= lib: =session_audit::tests::class10_records_not_converted_by_design_are_ignored_not_unknown=;
+  =session_file_cmd::tests::class10_a_queued_prompt_converts_and_survives_a_round_trip=
+  and =class10_a_grok_backend_tool_call_converts_and_survives_a_round_trip=
+  (each through Agent Harbor's own writer and back).
+- Integration, through the real =ah=:
+  =session_file_audit::class10_records_not_converted_by_design_are_ignored_by_reason=
+  (ignored by reason, two undecided records still =unknown=, the secret
+  marker absent from text and JSON).
+- Updated to the new kind: =every_line_lands_in_exactly_one_kind=,
+  =codex_records_skipped_by_design_carry_the_converters_reason=,
+  =planted_faults_are_counted_per_file_and_never_leak_content= (its unknown
+  record is now an undecided type; the =summary= record is ignored),
+  =codex_record_shapes_from_the_fleet_read_without_parse_failures=,
+  =codex_freeform_and_hosted_tool_items_convert_and_pair=,
+  =antigravity_trajectory_stores_are_discovered_once_and_convert=.
+
+Failing first: with every fix undone in place at once (the
+=queued_command= arm, the =backend_tool_call= arm, each reason function
+returning nothing, and the audit's =ignored= kind never assigned), all 7
+new =ah-agents= tests failed, and 10 of the =ah-cli= tests above (the 3 new
+lib tests, the new integration test and the 6 updated ones).
+
+*This host (nixos-ci-bare-002).* This round's =ah= (a dev-shell build),
+=nice -n 19 ionice -c3 ah session-file audit --json --jobs 2=, report
+=~/.local/state/fsa-corpus/audit/nixos-ci-bare-002-roundE.json=, against
+round D's. Live Claude Code 2.1.300 transcripts grew in between; 2.1.280's
+82 sessions are unchanged but for 3 records.
+
+| run | sessions | records | converted | failures | unknown | no-event | ignored | unaccounted sessions |
+|-+-+-+-+-+-+-+-+-|
+| round D | 524 | 254052 | 106939 | 0 | 147105 | 8 | — | 366 |
+| round E | 540 | 263706 | 112976 | 0 | 0 | 0 | 150730 | 0 |
+
+Claude Code 2.1.280: converted 33,794 → 35,020 and AHR events 21,987 →
+23,213, the 1,226 =queued_command= prompts it held; =unknown= 26,836 → 0.
+Ignored by reason: =api-request-log= 66,882, =runtime-state= 41,434,
+=session-metadata= 20,101, =queue-log= 8,897, =instructions= 7,963,
+=ui-notice= 2,764, =injected-context= 2,256, =file-history= 424; Codex 9
+(=instructions= 3, =runtime-state= 2, =ui-event= 2, =injected-context= 1,
+=turn-boundary= 1).
+
+Runs on this host (=MemoryMax=31G=), on =origin/agents= =c727f25e1= plus
+this round:
+- =ah-agents= (mock-agent built first): 1644 of 1652 pass. The 8 failures
+  are the known ones (6 =live_anti_halting=, 2 sandbox network).
+- =ah-core=: 808 of 808 pass.
+- =ah-cli= =--test session_file_audit --test session_migration_cli --test
+  fm1_recorder_fusion_e2e --test sc8_in_vm_recording --test
+  direct_session_activity=: 67 of 67 pass.
+- =ah-cli= lib, =session_=, =native_session=, =ahr=, =tool_result=, =c2_=,
+  =class8= to =class11= and =grok_summary=: 458 of 459 pass. The 1 failure
+  is the known =an_account_that_can_read_the_daemons_secrets_is_refused=.
+- clippy (=ah-agents=, =ah-cli=, all targets, =-D warnings=) and =prek= on
+  the changed files are clean.
+
+Specs and docs amended: Native-Session-Migration.md R2 ("Records not
+converted by design", with the table by format);
+Fleet-Session-Archive.md §6 (the =ignored= kind; reasons for every
+format); CLI/session.md (=ah session-file audit=); the research docs of
+Claude Code ("Records not converted by design"), Codex ("Event messages"),
+AntiGravity ("Steps that convert to no event") and Grok ("Entry types",
+"Backend tool call structure").
+
+*Open* (as left by the round; resolved in the review below).
+- =pr-link=: converted in review (=SessionInfo= with =pr_url=).
+  =fork-context-ref= is FSA3's parent link (its deliverable now says so);
+  =remote_session_change.pr= names no PR (attribution text).
+- Queue-only task notifications: kept =queue-log= in review, with the
+  grounds recorded; FSA3's deliverable now says ignored records are
+  carried raw.
+- The 3 Claude Code 2.1.220 =user= records: image-only, per arch's FSA1
+  signature, so =empty-content=.
+- The remote hosts' reports still predate this round; FSA2's final reruns
+  measure them.
+
+*Review (adversarial pass).* Aggregates only; structure read with =jq=
+key paths and character-class skeletons, no value printed.
+- =pr-link= *converted*. 24 of 25 linked PR URLs on this host occur in no
+  other record of their transcript (sub-agent transcripts included), and
+  the AHR has no raw-record kind, so as =ignored= the URL reached neither
+  the AHR nor the index. The AHR already has the fitting carrier:
+  =SessionInfo= (tag 5), whose =metadata= is free-form session metadata,
+  and §4 indexes session metadata. A =pr-link= with =prUrl= now converts
+  to a =SessionHeader= with an empty session ID and cwd and =metadata=
+  =pr_url=, =pr_number=, =pr_repository= (=ah_core::SESSION_INFO_PR_*=);
+  one without =prUrl= stays =Unknown=, =session-metadata=. Two consequent
+  fixes: =write_timeline_to_ahr= wrote its identity =SessionInfo= only
+  when the timeline had none, so a link would have stripped a Claude Code
+  AHR of its session ID and cwd; it now asks whether an event names the
+  session (=ObservedEventKind::names_session=, also used by the audit's
+  expected AHR count). The audit's §4 index text now holds the linked PR
+  URL (=linked_pull_request_url=, a =System= turn). Native writers skip
+  =SessionInfo=, so a native conversion does not carry the link; the AHR
+  does. Live paths (=ah agent record=, the in-VM projector, the PTY
+  bridge, =recorder_ingest=, anti-halting) treat =SessionHeader= exactly
+  as =Unknown=: no live change.
+- =fork-context-ref= (=agentId=, =contextLength=, =parentLastUuid=,
+  =parentSessionId=, 10 here) stays =session-metadata=: it is the parent
+  link, FSA3's; FSA3's deliverable now names it, and the fixture line now
+  has the real key set. =remote_session_change.pr= and =.commit= (392
+  here) are the attribution texts Claude Code appends to PR bodies and
+  commits, not a PR reference; the research doc said otherwise and is
+  fixed.
+- Queue-only task notifications stay =queue-log=. Of 2,901 enqueued
+  notification task IDs here, 383 are in a =user= record, 97 in a
+  =queued_command=, 2,421 only in =queue-operation=. The 2.1.300 bundle's
+  loader table classes =queue-operation= as ="last-wins"= state, so Claude
+  Code never replays one as a message, and an =enqueue= is not a delivery
+  (converting it would duplicate the 383). FSA3's deliverable now says
+  records ignored by design are carried raw, as R2 already claimed.
+- The 3 Claude Code 2.1.220 =user= records are arch's FSA1 class
+  =message.content[].type=image message.role=user type=user=: image-only,
+  hence deterministically =empty-content=; the fixture's image-only
+  record and the =document=-block negative case cover it.
+- The six tests changed from =no-event= to =ignored= are reclassifications,
+  not weakenings: each keeps an unreasoned =no-event= or =unknown= case
+  (=lost_kind=, =a-future-record=, the =paired=no= copy).
+- Failing first, one area at a time, each undone in place and restored
+  (=git diff= identical after each): =queued_command= arm (4 tests fail),
+  =backend_tool_call= arm (3), every reason function returning nothing
+  (10), the audit's =ignored= kind never assigned (8, all six changed
+  tests among them), the =pr-link= arm (5), the writer's identity rule
+  (1: =class10_a_pr_link_reaches_the_ahr_beside_the_sessions_identity=),
+  the index arm (2: =index_text_holds_the_linked_pull_request= and the
+  integration test's =index_urls=).
+- New tests: =claude_code::tests::class10_a_pr_link_converts_to_session_metadata=;
+  =session_file_cmd::tests::class10_a_pr_link_reaches_the_ahr_beside_the_sessions_identity=;
+  =phases::tests::index_text_holds_the_linked_pull_request= (every word
+  of the URL is in the blind index). Updated: the integration test (the
+  link converted, =index_urls= 1, no AHR count mismatch).
+- This host, the review's =ah=, report
+  =~/.local/state/fsa-corpus/audit/nixos-ci-bare-002-roundE-review.json=
+  (stores grew since round E): 555 sessions, 271,345 records, 116,860
+  converted, 0 failures, 0 =unknown=, 0 =no-event=, 154,485 ignored, 0
+  unaccounted sessions, 0 AHR count mismatches. The 423 =pr-link= records
+  =ignored= in round E's run now all convert.
+- Runs (=MemoryMax=31G=): =ah-agents= 1645 of 1653 (the 8 known);
+  =ah-core= 808 of 808; the five =ah-cli= integration binaries 67 of 67;
+  =ah-cli= lib filters (as above, plus =index_text=) 460 of 461 (the 1
+  known); clippy =-D warnings= on =ah-core=, =ah-agents=, =ah-cli=,
+  =ah-tui= clean. After rebasing onto =origin/agents= (=2af87e270=, which
+  touched the Claude Code, Codex and AntiGravity watchers; no conflict):
+  =ah-agents= 1656 of 1664 (the 8 known), =ah-core= 808 of 808,
+  integration 67 of 67, lib filters 460 of 461 (the 1 known), clippy
+  clean.
+- Specs amended: Native-Session-Migration.md R2 (=pr-link= converts;
+  =fork-context-ref= is the parent link); Fleet-Session-Archive.md §4 (the
+  linked PR is indexed session metadata) and §6 (the writer's identity
+  =SessionInfo=); the Claude Code research doc.
+
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
 :status: in_progress
@@ -1702,9 +1952,18 @@ binaries 65 of 65, =ah-cli= lib filters 455 of 456 (the 1 known), clippy
   - the parent session of a sub-agent transcript;
   - origin host, native session id, native path and =converter_version=.
 - [x] Tool calls and tool results are kept in a form the index can read.
-  Records the converter does not understand become raw AHR records.
+  Records the converter does not understand become raw AHR records, and so
+  do the records it ignores by design (Native-Session-Migration.md R2,
+  "Records not converted by design", says the import carries them; the AHR
+  has no raw-record kind yet). Among them are the Claude Code task
+  notifications found only in =queue-operation= records (FSA2 round E).
+  Claude Code =pr-link= already converts to a =SessionInfo= with =pr_url=
+  (FSA2 round E review); keep it as it is.
 - [x] Sub-agent transcripts (Claude =subagents/=, Codex forks) are imported
   as their own sessions, linked to the parent through =parent_session_ids=.
+  A forked Claude Code transcript names its parent in a =fork-context-ref=
+  record (=parentSessionId=), which the converter ignores as
+  =session-metadata=; the parent link reads it from the raw record.
 
 *** Verification
 - test_name: just test-rust-package-focused ah-cli --test session_import_fidelity

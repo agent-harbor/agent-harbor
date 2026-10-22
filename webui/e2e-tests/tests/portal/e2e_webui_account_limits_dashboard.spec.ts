@@ -121,7 +121,9 @@ async function seedFixture(): Promise<void> {
         signed_in: 'signed_in',
         credential_kind: 'rotating-token',
         access_expires_at_ms: now + 6 * HOUR,
+        session_expires_at_ms: now + 9 * DAY + HOUR,
         plan_tier: 'max',
+        factors: [{ kind: 'totp', label: 'phone', enrolled_at: now - 30 * DAY }],
         observed_at_ms: now - MINUTE,
         source: 'legacy_accounts_toml',
       },
@@ -205,6 +207,13 @@ test.describe('Account limits dashboard', () => {
 
     // The credential expiry row, provenance and freshness.
     await expect(page.getByTestId('expiry-claude-work-a-access')).toContainText(/in [56]h/);
+    // AL4b: the server's credential summary, in the CLI's words.
+    await expect(page.getByTestId('account-limits-agent-credential-claude-work-a')).toHaveText(
+      'OAuth',
+    );
+    await expect(page.getByTestId('account-limits-soft-hard-claude-work-a')).toHaveText(
+      'Soft: session 9d · Hard: TOTP',
+    );
     await expect(page.getByTestId('account-limits-provenance-claude-work-a')).toContainText(
       'From proxy',
     );

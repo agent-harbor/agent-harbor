@@ -81,6 +81,7 @@ pub mod copilot;
 pub mod gemini;
 pub mod goose;
 pub mod grok;
+pub mod ignored;
 pub mod one_shot;
 #[cfg(test)]
 mod one_shot_tests;
@@ -112,6 +113,7 @@ pub use copilot::CopilotSessionWatcher;
 pub use gemini::GeminiSessionWatcher;
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
+pub use ignored::IgnoredRecordReason;
 pub use one_shot::{holds_recognized_records, read_complete_session_file};
 pub use opencode::{OpenCodeSessionWatcher, OpenCodeSqliteSession, OpenCodeSqliteSessionRow};
 pub use opencode_index::{

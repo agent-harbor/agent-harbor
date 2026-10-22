@@ -449,7 +449,11 @@ session.
 
 - **Text indexed:** user and assistant messages, tool names and inputs,
   tool output truncated per call, session metadata (title, cwd, repo,
-  branch, agent, model, origin), and URLs found anywhere in the session.
+  branch, agent, model, origin, and the pull request the session is linked
+  to: a `SessionInfo` event's `pr_url`, which a Claude Code `pr-link` record
+  converts to, Native-Session-Migration.md R2), and URLs found anywhere in
+  the session. The linked PR matters most: on the hosts audited, a Claude
+  Code transcript's `pr-link` is usually the only record that names its PR.
 - **Source.** The indexer reads `{recordings_dir}/{id}/events.ahr` through
   the server's `SessionEvent` readers, so it treats an imported and a live
   recording alike. Re-indexing a session replaces its entry
@@ -549,13 +553,21 @@ still the best way to find their bugs, so:
        index builder (`build_session_blind_index`, under a throw-away key);
        text that yields no index entries is a failure.
   - **Records.** Each native record is `converted`, `unknown` (only
-    `Unknown` events), `no-event`, `orphan-tool-result` (a tool result whose
+    `Unknown` events), `no-event`, `ignored` (a record the converter knows
+    and deliberately does not convert, for a documented reason),
+    `orphan-tool-result` (a tool result whose
     call no record of the session converted to), `rejected` (valid JSON the
     converter refused), `malformed`, `not-an-object`, `unterminated` (the
     last line, without a newline), or `unread` (in a session the read
     refused). `rejected`, `malformed`, `not-an-object` and `unterminated` are
     record-level parse failures; `unknown` and `no-event` are the event-count
-    mismatches, the records the AHR does not account for. An
+    mismatches, the records the AHR does not account for. An `ignored`
+    record is accounted for: not converting it is a decision, documented
+    with its reason in the format's research doc and in
+    Native-Session-Migration.md R2 ("Records not converted by design"), and
+    the import still carries its raw line (FSA3). So `unknown` means a
+    record no converter recognises, and `no-event` one that may have been
+    lost. An
     `orphan-tool-result` reaches the AHR as a tool result without its call
     (Native-Session-Migration.md R2) and is counted apart, because its call
     must be found in another file. Records are matched to events by their
@@ -567,8 +579,8 @@ still the best way to find their bugs, so:
     sibling that converted; otherwise `converted` when any of them
     converted, and `unknown` when all of them are `Unknown`.
   - **Report.** Per agent and agent version: sessions (empty ones apart),
-    files, bytes, records and the counts above; then each failure or
-    unaccounted class with its structural signature. A record's signature is
+    files, bytes, records and the counts above; then each failure,
+    unaccounted or ignored class with its structural signature. A record's signature is
     the values of its `type`, `subtype`, `role` and `kind` fields down to
     three object levels (`message.content[].type=text|tool_use
 type=assistant`), plus its key paths down to two levels; tool payloads
@@ -585,14 +597,20 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     call ID (the call is in another file), and `call=unread-block` when one
     does (the reader skipped the block that carries it; since every block
     converts, FSA2 round C2, this marks a reader defect), plus
-    `parentUuid-chain=broken` as above. A `no-event` record that the
-    converter skips by design says `reason=<name>`, the converter's fixed
-    name for the decision
-    (Codex: `CodexNoEventReason`, documented in the Codex research doc
-    under "Records that convert to no event"). A Codex prompt's UI copy
-    (`reason=user-message-event`) also says `paired=yes` when a converted
-    user prompt came after the previous one, and `paired=no` otherwise,
-    which would be a lost prompt. A failure class is an error class (`read:<refusal>`,
+    `parentUuid-chain=broken` as above. A record that the converter does
+    not convert by design is `ignored`, and its signature says
+    `reason=<name>`, the converter's fixed name for the decision, whether
+    the record projects to no event (Codex: `CodexNoEventReason`;
+    AntiGravity: `AntiGravityNoEventReason`; Grok and Copilot) or only to
+    `Unknown` events that keep its raw line (Claude Code, and Codex's turn,
+    rollback and error markers: `IgnoredRecordReason`). A record with a
+    reason is `ignored` even when it also carries one of the markers above,
+    which stay in its signature: a read that lost it would have had nothing
+    to convert, and the records such a loss costs are `no-event` without a
+    reason. A Codex prompt's UI copy (`reason=user-message-event`) also says
+    `paired=yes` when a converted user prompt came after the previous one,
+    and `paired=no` otherwise. A `paired=no` copy stays `no-event`, because
+    it says a prompt was lost. A failure class is an error class (`read:<refusal>`,
     `io:<kind>`, `watcher:<variant>`) or a panic's source location, never a
     message. An agent version is kept only when it is version-shaped: a
     numeric dotted core, then at most a suffix of numbers, short hex hashes
