@@ -942,7 +942,7 @@
     - test_name: the_credentials_reads_are_data_endpoints_of_the_account_limits_source
       file: crates/ah-rest-server/src/data_auth.rs
       description: Added by the AL7 review. The classifier: GET and HEAD of the four credentials read paths serve =account-limits=; POST, DELETE, PUT and PATCH of the same paths and of the action paths are not data endpoints; look-alike prefixes are not either.
-      status: passing (2026-10-22, after merging origin/agents c727f25e12: cargo nextest run -p ah-rest-server --lib: 1309 passed, 1 failed — executor::tests::a_relaunch_delivers_the_pending_turn_in_the_sessions_output_mode overflows its stack, in executor code AL7 does not touch)
+      status: passing (2026-10-22, after merging origin/agents 1bf6ece720: cargo nextest run -p ah-rest-server --lib: 1310 passed)
     - test_name: daemon-ui-token injects the GUI token for credentials reads only
       file: electron-app/src/main/__tests__/daemon-ui-token.test.ts
       description: Added by the AL7 review. The GUI window's GET and HEAD of the credentials list, one account and its factors carry the GUI token; its POST, DELETE and PUT, a request of no known method, a longer path segment and another web contents' read do not.
@@ -995,7 +995,7 @@
 *** Outstanding Tasks
     - [ ] Run =just test-rust-package ah-rest-server credentials_api= once this worktree's ah-fs-snapshots daemon runs.
     - [ ] The NEEDS-LIVE step above.
-    - Landing reruns (2026-10-22, after merging origin/agents c727f25e12; cargo nextest inside =scripts/nix-env.sh=, =AH_TEST_RESOURCE_GUARD=1=): =ah-rest-server= =credentials_api= + =account_limits_api= + =data_endpoint_auth= 19 passed; =ah-rest-server --lib= 1309 passed, 1 failed (the executor stack overflow above, not AL7 code); =ah-cli --test credentials_status --test daemon_rest= 25 passed; =ah-credentials= 375 passed, 3 failed (the three known =config_precedence_integration= failures); clippy =-D warnings= on =ah-rest-server= and =ah-credentials= clean; WebUI vitest (app 6739, shared 153), type-check and lint pass; =js-libs/rest-client= 195 passed; Electron =daemon-ui-token.test.ts= 8 passed; =just webui-test= account limits spec 4 passed. PostgreSQL legs not rerun: AL7 changes no store or migration.
+    - Landing reruns (2026-10-22, after merging origin/agents c727f25e12; cargo nextest inside =scripts/nix-env.sh=, =AH_TEST_RESOURCE_GUARD=1=): =ah-rest-server= =credentials_api= + =account_limits_api= + =data_endpoint_auth= 19 passed; =ah-rest-server --lib= 1309 passed, 1 failed (an executor test overflowed its stack, in code AL7 does not touch; origin/agents cf14344f42 fixed it, and after merging origin/agents 1bf6ece720 the lib run is 1310 passed and the three REST binaries 19 passed again); =ah-cli --test credentials_status --test daemon_rest= 25 passed; =ah-credentials= 375 passed, 3 failed (the three known =config_precedence_integration= failures); clippy =-D warnings= on =ah-rest-server= and =ah-credentials= clean; WebUI vitest (app 6739, shared 153), type-check and lint pass; =js-libs/rest-client= 195 passed; Electron =daemon-ui-token.test.ts= 8 passed; =just webui-test= account limits spec 4 passed. PostgreSQL legs not rerun: AL7 changes no store or migration.
 
 *** Modules to Study & Entry Points
     - =crates/ah-rest-server/src/credentials_provider.rs= =CredentialsProvider=, =InMemoryCredentialsProvider=, =CredentialHealthView=; =dependencies.rs= =DefaultServerDependencies::build=.
