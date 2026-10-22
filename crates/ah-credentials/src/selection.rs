@@ -221,9 +221,10 @@ pub fn score_account(
 
     // -------- weekly_pressure --------
     // "How urgent is it to use this account before its window resets?"
-    // Requires both a known cap and a known reset time. Until a provider
-    // adapter populates these, the pressure term is silently 0 — which
-    // is the right neutral default for "we don't know".
+    // Requires the window's unused share (from counts, else its usage
+    // percentage; [`remaining_fraction`]) and a known reset time. Until a
+    // provider adapter populates these, the pressure term is silently 0 —
+    // which is the right neutral default for "we don't know".
     score += weekly_pressure_score(candidate.limits.weekly.as_ref(), weights, now);
 
     // -------- new_window_bonus --------
@@ -261,13 +262,11 @@ fn weekly_pressure_score(
     let Some(rl) = weekly else {
         return 0.0;
     };
-    // Need cap, remaining, and reset_at to compute pressure.
-    let (limit, remaining, reset_at) = match (rl.requests_limit, rl.requests_remaining, rl.reset_at)
-    {
-        (Some(l), Some(r), Some(reset)) if l > 0 => (l as f64, r as f64, reset),
-        _ => return 0.0,
+    // Need the unused share and reset_at to compute pressure.
+    let (Some(remaining_quota_fraction), Some(reset_at)) = (remaining_fraction(rl), rl.reset_at)
+    else {
+        return 0.0;
     };
-    let remaining_quota_fraction = (remaining / limit).clamp(0.0, 1.0);
     let total_window_secs = window_total_seconds(rl, reset_at).unwrap_or(0.0);
     if total_window_secs <= 0.0 {
         return 0.0;
@@ -321,16 +320,32 @@ fn five_hour_risk_score(candidate: &AccountCandidate, weights: &PolicyWeights) -
             return (candidate.concurrent_sessions as f64) * weights.w_risk * 0.1;
         }
     };
-    let headroom_fraction = match (rl.requests_limit, rl.requests_remaining) {
-        (Some(limit), Some(remaining)) if limit > 0 => {
-            (remaining as f64 / limit as f64).clamp(0.0, 1.0)
-        }
-        _ => {
-            return (candidate.concurrent_sessions as f64) * weights.w_risk * 0.1;
-        }
+    let Some(headroom_fraction) = remaining_fraction(rl) else {
+        return (candidate.concurrent_sessions as f64) * weights.w_risk * 0.1;
     };
     let inv_headroom = 1.0 / headroom_fraction.max(EPS);
     inv_headroom * inv_headroom * (candidate.concurrent_sessions as f64 + 1.0) * weights.w_risk
+}
+
+/// The unused share of one window, in `[0, 1]`: the `remaining_quota_fraction`
+/// of `weekly_pressure` and the headroom of `five_hour_risk`
+/// (`specs/Credentials-Management.md` § Scored selection, "Window inputs").
+///
+/// A window that reports counts gives `remaining / limit`. A window that
+/// reports only a usage percentage (the Claude unified and Codex limit
+/// headers, the Claude usage page) gives `1 - usage_percent / 100`. Counts win
+/// when both are present, so a reading that carries counts scores exactly as
+/// it did before percentages were read. `None` when the window reports
+/// neither, which every component reads as "no telemetry".
+fn remaining_fraction(rl: &RateLimitInfo) -> Option<f64> {
+    match (rl.requests_limit, rl.requests_remaining) {
+        (Some(limit), Some(remaining)) if limit > 0 => {
+            Some((remaining as f64 / limit as f64).clamp(0.0, 1.0))
+        }
+        _ => rl
+            .usage_percent
+            .map(|percent| (1.0 - f64::from(percent) / 100.0).clamp(0.0, 1.0)),
+    }
 }
 
 fn failure_backoff_score(telemetry: &HealthTelemetry, weights: &PolicyWeights) -> f64 {
@@ -1788,6 +1803,144 @@ mod tests {
         )
         .expect("plan");
         assert_eq!(soon.priority, 0.499999750000125);
+    }
+
+    /// A window that reports only its usage percentage, as the Claude unified
+    /// and Codex limit headers do: no counts.
+    fn percent_only(
+        used_percent: u8,
+        window_seconds: u32,
+        reset_at: DateTime<Utc>,
+    ) -> RateLimitInfo {
+        RateLimitInfo {
+            reset_at: Some(reset_at),
+            window_seconds: Some(window_seconds),
+            observed_at: now(),
+            usage_percent: Some(used_percent),
+            ..Default::default()
+        }
+    }
+
+    /// A candidate of `name` whose only usage window is `reading`, of `kind`.
+    fn candidate_with_window(
+        name: &str,
+        kind: WindowKind,
+        reading: RateLimitInfo,
+    ) -> AccountCandidate {
+        let account = active_account(name);
+        let source = InMemoryLimitSnapshots::new().with_window(account.agent, name, kind, reading);
+        AccountCandidate {
+            limits: source.account_limits(&account),
+            account,
+            concurrent_sessions: 0,
+        }
+    }
+
+    /// A window that reports only a usage percentage feeds `five_hour_risk`
+    /// and `weekly_pressure` with `1 - usage_percent / 100` as its unused
+    /// share, so the percentage telemetry most providers send ranks accounts.
+    /// Falsified by reading only counts (both accounts would then score the
+    /// same and the input order would win).
+    #[test]
+    fn test_percent_only_windows_rank_accounts() {
+        let weights = PolicyWeights::default();
+        let rotation = RotationState::new();
+        let pick = |candidates: &[AccountCandidate]| {
+            select_assignments(
+                candidates,
+                1,
+                &weights,
+                &rotation,
+                &AgentSoftware::Claude,
+                now(),
+            )
+            .into_iter()
+            .map(|assignment| assignment.account_name)
+            .collect::<Vec<_>>()
+        };
+
+        // 5-hour window: 95 % used ranks below 10 % used, whatever the order.
+        let five_hour_reset = now() + Duration::hours(2);
+        let spent = candidate_with_window(
+            "spent-5h",
+            WindowKind::Rolling5h,
+            percent_only(95, 18_000, five_hour_reset),
+        );
+        let roomy = candidate_with_window(
+            "roomy-5h",
+            WindowKind::Rolling5h,
+            percent_only(10, 18_000, five_hour_reset),
+        );
+        // risk = (1 / headroom)^2 * (0 + 1) * w_risk.
+        assert!(
+            (five_hour_risk_score(&spent, &weights) - weights.w_risk / (0.05 * 0.05)).abs() < 1e-6
+        );
+        assert!(
+            (five_hour_risk_score(&roomy, &weights) - weights.w_risk / (0.9 * 0.9)).abs() < 1e-6
+        );
+        assert_eq!(pick(&[spent.clone(), roomy.clone()]), vec!["roomy-5h"]);
+        assert_eq!(pick(&[roomy, spent]), vec!["roomy-5h"]);
+
+        // Weekly window, same reset: the account with more of its week left
+        // unused carries more pressure to be used before the reset.
+        let weekly_reset = now() + Duration::days(3);
+        let unused = candidate_with_window(
+            "unused-week",
+            WindowKind::Weekly,
+            percent_only(20, 604_800, weekly_reset),
+        );
+        let used = candidate_with_window(
+            "used-week",
+            WindowKind::Weekly,
+            percent_only(90, 604_800, weekly_reset),
+        );
+        // pressure = clamp(log2(unused share / (3 / 7)), -2, 5) * w_pressure.
+        let pressure =
+            |share: f64| (share / (3.0 / 7.0)).log2().clamp(-2.0, 5.0) * weights.w_pressure;
+        let weekly = |candidate: &AccountCandidate| {
+            weekly_pressure_score(candidate.limits.weekly.as_ref(), &weights, now())
+        };
+        assert!(
+            (weekly(&unused) - pressure(0.8)).abs() < 1e-6,
+            "{}",
+            weekly(&unused)
+        );
+        assert!(
+            (weekly(&used) - pressure(0.1)).abs() < 1e-6,
+            "{}",
+            weekly(&used)
+        );
+        assert_eq!(pick(&[used.clone(), unused.clone()]), vec!["unused-week"]);
+        assert_eq!(pick(&[unused, used]), vec!["unused-week"]);
+
+        // Counts win over a percentage that disagrees with them, so a reading
+        // carrying counts scores as it did before percentages were read.
+        let counted = candidate_with_window(
+            "counted",
+            WindowKind::Rolling5h,
+            RateLimitInfo {
+                requests_limit: Some(100),
+                requests_remaining: Some(50),
+                ..percent_only(95, 18_000, five_hour_reset)
+            },
+        );
+        assert!((five_hour_risk_score(&counted, &weights) - weights.w_risk * 4.0).abs() < 1e-6);
+
+        // A window with neither counts nor a percentage stays neutral: only
+        // the light concurrency penalty of "no telemetry".
+        let blind = candidate_with_window(
+            "blind",
+            WindowKind::Rolling5h,
+            RateLimitInfo {
+                usage_percent: None,
+                ..percent_only(0, 18_000, five_hour_reset)
+            },
+        );
+        assert_eq!(five_hour_risk_score(&blind, &weights), 0.0);
+        assert_eq!(
+            score_account(&blind, &weights, now(), None, 0),
+            score_account(&cand("blind", 0), &weights, now(), None, 0)
+        );
     }
 
     /// The reading of the pre-AL9 fixtures: `used` of 100 used.
