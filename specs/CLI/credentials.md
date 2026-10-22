@@ -53,6 +53,89 @@ OPTIONS
   --browser-cmd <CMD>           Browser command for the provider login (passed as $BROWSER).
 ```
 
+### ah credentials scan
+
+```text
+ah credentials scan --browsers [--json] [--browser-home <DIR>]
+
+DESCRIPTION
+  Survey the personal browser profiles on this machine (read-only) and report, per profile,
+  its directory, display name and signed-in email, and which AI-provider and web-mail
+  sessions it holds. Reads Chromium `Local State` / `Preferences` / cookie metadata and
+  Firefox `profiles.ini` / `prefs.js` / cookie metadata. Never reads cookie values, never
+  unlocks the OS keystore, never opens saved-password stores (`Login Data`, `logins.json`,
+  `key4.db`), never writes into a browser directory. Detection rules, browser locations
+  and the never-list: Credential-Minting-and-Sync.md § Browser Scan.
+
+OPTIONS
+  --browsers                 Scan installed personal browsers (required: the only scan source today).
+  --json                     Emit the `ah-browser-scan/v1` JSON document instead of the table
+                             (also accepted before the subcommand: `ah credentials --json scan`).
+  --browser-home <DIR>       Resolve browser locations under <DIR> instead of the user's home
+                             (env: AH_PERSONAL_BROWSER_HOME; the flag wins). <DIR> must exist.
+
+EXIT STATUS
+  0 when the scan ran (finding nothing is not an error; unreadable or malformed browser files
+  are reported as issues). Non-zero when `--browsers` is missing or <DIR> does not exist.
+```
+
+Human output prints one row per detected `(browser, profile, service)` and one `(none)` row per
+profile without sessions, then the issues:
+
+```text
+BROWSER         PROFILE               NAME        EMAIL                SERVICE   CATEGORY     STATE    MIGRATABILITY
+Google Chrome   Default *             Personal    alice@example.test   claude    ai-provider  active   migratable
+Google Chrome   Default *             Personal    alice@example.test   gmail     webmail      active   device-bound
+Google Chrome   Profile 1             Work        bob@example.test     chatgpt   ai-provider  expired  migratable
+Firefox         abcd1234.default *    default-release  -               (none)
+issues:
+  Google Chrome / Profile 2: Preferences is not valid JSON (expected value at line 1 column 1)
+```
+
+`*` marks the default profile; `-` marks an unknown field. The JSON document has the shape below;
+`email` is the primary signed-in email and `accountEmails` lists every distinct one, `expiresAt` is
+the latest explicit expiry among the matching cookies (`null` when only browser-session cookies
+match), and `issues` hold human-readable notes (never secret material):
+
+```json
+{
+  "schema": "ah-browser-scan/v1",
+  "browserHome": "/path/given/with/--browser-home or null",
+  "browsers": [
+    {
+      "id": "chrome",
+      "name": "Google Chrome",
+      "family": "chromium",
+      "dataDir": "/home/alice/.config/google-chrome",
+      "issues": [],
+      "profiles": [
+        {
+          "dir": "Default",
+          "path": "/home/alice/.config/google-chrome/Default",
+          "displayName": "Personal",
+          "email": "alice@example.test",
+          "accountEmails": ["alice@example.test"],
+          "isDefault": true,
+          "issues": [],
+          "sessions": [
+            {
+              "service": "claude",
+              "category": "ai-provider",
+              "state": "active",
+              "confidence": "session-cookie",
+              "cookieNames": ["sessionKey"],
+              "hosts": [".claude.ai"],
+              "expiresAt": "2027-01-01T00:00:00Z",
+              "migratability": "migratable"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
 ### ah credentials add / import
 
 ```text
@@ -607,16 +690,9 @@ DESCRIPTION
 
 ## Planned Changes
 
-- ☐ **Multi-profile personal browser discovery (`ah credentials scan --browsers`, M20):**
-  ```text
-  ah credentials scan --browsers [--json]
-  ```
-  Enumerates installed personal browser profiles (`Default`, `Profile 1`, … across Chrome,
-  Chromium, Brave, Edge, Arc, Firefox) with human display names (`Local State` / `Preferences` /
-  `profiles.ini`), signed-in browser emails, detected active AI provider sessions (`claude`,
-  `chatgpt`, `cursor`, `grok`, `gemini`), and co-located web-mail sessions (`gmail`, `outlook`,
-  `fastmail`, `proton`, …)
-  ([Browser-Session-Migration.md § Multi-Profile Personal Browser Discovery](../Browser-Session-Migration.md#multi-profile-personal-browser-discovery)).
+- ☐ **Safari in `ah credentials scan --browsers`:** parse `Cookies.binarycookies` (needs Full
+  Disk Access) so Safari profiles appear in the scan; implemented today: Chromium family and
+  Firefox family ([ah credentials scan](#ah-credentials-scan)).
 - ☐ **Multi-profile browser import and batch onboarding (`ah credentials import --from-browser`, M20):**
   ```text
   ah credentials import --from-browser [<BROWSER:PROFILE> | --all-profiles]
@@ -663,6 +739,53 @@ DESCRIPTION
   proxy (part T2B), tested hermetically; the live-model evaluation and a run against a real
   web-mail are pending. `--mode auto` and `--all-claude` remain planned
   ([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
+- ☐ **Single-holder custody for the remote LLM proxy (`ah credentials hold`, Q18):**
+
+  ```text
+  ah credentials hold <ACCOUNT> [--on <DEVICE_ID>] [--server <NAME|URL>]
+
+  DESCRIPTION
+    Make one vault device the only holder of a rotating subscription login
+    (a Codex ChatGPT login or a `grok login` OIDC login), so the remote LLM
+    proxy on that device refreshes and injects it for every device.
+
+    Without --on (or with this device's id), run on the proxy host: take
+    custody of <ACCOUNT> from this host's registry (after `add` or `import`)
+    or from a handover object addressed to this device. Retires every other
+    copy on this host, records the holder in the account entry, replaces the
+    account's vault object with a secret-free tombstone, and refreshes the
+    login once so a dead login fails here.
+
+    With --on <DEVICE_ID> naming another device (an id from `ah credentials
+    device list`), run on the device that has the login: refuses while an
+    Agent Harbor session using the account is running, retires every copy on
+    this device, seals the login to that device alone and uploads it. Run
+    on the current holder, this moves custody to another proxy host.
+
+    Refuses an encrypted account (the proxy cannot open one; decrypt it
+    first) and any login other than the two shapes above.
+
+    Copies Agent Harbor owns are renamed and marked `retired` (removed later
+    with `ah credentials remove`). Copies in the agent's own files
+    (~/.codex/auth.json, ~/.grok/auth.json, $CODEX_HOME, $GROK_HOME) are
+    moved aside only after a per-file confirmation on the terminal; without a
+    terminal, or when one is declined, nothing is changed and the command
+    exits non-zero listing them. Never retire a Codex copy with `codex
+    logout`: it revokes the login at the provider.
+
+  OPTIONS
+    --on <DEVICE_ID>             The vault device that will hold the login (default: this device).
+    --server <NAME|URL>          Server for the vault relay and the proxy registration (as `push`).
+  ```
+
+  Other commands change with it: `push` never uploads a held or retired
+  account and refuses one the server's proxy registration lists as held
+  (`credential_held_by_llm_proxy`); `pull` retires local copies of a held
+  account; `list` shows `held` (with the state of its last refresh) and
+  `retired` accounts; `status` shows a held login's state in the CREDENTIAL
+  column; `remove` deletes a retired account's renamed files
+  ([Remote-LLM-Proxy.md § Planned Changes](../Remote-LLM-Proxy.md#planned-changes)).
+
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
   and `ah credentials import <FILE.ahc> [--overwrite]`

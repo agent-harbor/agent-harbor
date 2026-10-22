@@ -1,0 +1,53 @@
+#+TITLE: =ah browser-profiles discover= reports a Gemini, Gmail or Grok session for any cookie on =google.com= or =x.com=, signed in or not, and reads cookie values to do it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ 04faa2fc8b (=crates/ah-cli/src/browser_profiles/commands.rs= last changed in 0cfc2e6548; identical on =origin/agents=), found by reading the code while implementing =ah credentials scan --browsers= (M20)
+  :area: crates/ah-cli/src/browser_profiles/commands.rs (=AI_SERVICE_DOMAINS=, =detect_services_from_cookies=, =cmd_discover=, =import_interactive=)
+  :END:
+
+* Observed
+
+  =cmd_discover= (line 1205) and =import_interactive= (line 777) decide which
+  services a browser profile is signed in to with =detect_services_from_cookies=
+  (line 1341): a service is listed when /any/ cookie's host ends with one of its
+  =AI_SERVICE_DOMAINS= entries (line 24). The entries for Gemini and Gmail are
+  =.google.com= (lines 27, 29) and for Grok =.x.com= / =.twitter.com= (line 28).
+
+  Cookie names and expiry are not consulted. A profile that merely visited a
+  Google or X page while signed out — which leaves cookies such as Google's
+  consent and preference cookies on =.google.com=, or X's guest cookies on
+  =.x.com= — is reported as holding Gemini, Gmail and Grok sessions, and an
+  expired session is reported like a live one. Because Gemini and Gmail share
+  the =.google.com= entry, they are always reported together.
+
+  The cookies are read with =CookieReader::read_cookies=, which selects the
+  =value= / =encrypted_value= columns, although only the host is used.
+
+  Three tables of "session cookies per service" now exist and disagree:
+  this one; =cookie_spec_for_service= in
+  =crates/agent-browser-profiles-utils/src/cookie_check.rs= (names and a
+  minimum count, no expiry; counts Claude's =lastActiveOrg= as a session
+  cookie); and =SERVICE_SIGNATURES= in
+  =crates/browser-credentials-migration/src/scan.rs= (names, minimum count and
+  expiry; added by M20 for =ah credentials scan --browsers=).
+
+* Expected
+
+  [[file:../specs/Browser-Session-Migration.md][Browser-Session-Migration.md § Multi-Profile Personal Browser Discovery]]
+  names =ah browser-profiles discover= as one of the surveying paths and says it
+  "checks each profile's cookie store for unexpired session cookies matching
+  known provider domain groups". The precise signatures, and the rule that a
+  survey never reads cookie values, are in
+  [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md § Browser Scan]].
+
+* Suggested direction
+
+  Have =cmd_discover= and =import_interactive= call
+  =browser_credentials_migration::scan::detect_sessions= on
+  =read_cookie_metadata()= instead of =detect_services_from_cookies= on
+  =read_cookies=, and have =cookie_check.rs= use the same signature table, so
+  there is one definition of "signed in" per service. The =AI_SERVICE_DOMAINS=
+  domain list is still needed as the import filter for =import-cookies=.

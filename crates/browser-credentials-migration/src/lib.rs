@@ -50,10 +50,17 @@
 
 pub mod chromium;
 pub mod firefox;
+pub mod locations;
+pub mod scan;
 pub mod session;
 
+pub use locations::BrowserLocations;
+
+use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use std::fmt;
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use tracing::{debug, warn};
 
 // ---------------------------------------------------------------------------
 // Browser family
@@ -222,6 +229,9 @@ pub struct Cookie {
 /// A browser installation found on the system.
 #[derive(Debug, Clone)]
 pub struct BrowserInstallation {
+    /// Stable kebab-case browser identifier (`chrome`, `brave`, `firefox`, …),
+    /// as listed in `specs/Credential-Minting-and-Sync.md` § "Browser Scan".
+    pub id: String,
     /// Which family this browser belongs to.
     pub family: BrowserFamily,
     /// Human-readable browser name (e.g., "Google Chrome", "Firefox").
@@ -239,6 +249,10 @@ pub struct BrowserProfileInfo {
     pub name: String,
     /// Absolute path to the profile directory.
     pub path: PathBuf,
+    /// Whether this is the browser's default profile: Chromium `Default`, or
+    /// the Firefox profile `profiles.ini` marks with `Default=1` or names in an
+    /// `[Install…]` section.
+    pub is_default: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -332,10 +346,252 @@ pub trait CookieWriter {
 /// Scans well-known locations for Chromium-based and Firefox browsers.
 /// Only returns installations whose base data directory actually exists.
 pub fn discover_browsers() -> Vec<BrowserInstallation> {
+    match BrowserLocations::from_process_env() {
+        Some(locations) => discover_browsers_in(&locations),
+        None => Vec::new(),
+    }
+}
+
+/// Discover all browser installations under explicit [`BrowserLocations`].
+///
+/// The same discovery as [`discover_browsers`], rooted wherever `locations`
+/// points (for example a fixture home built with
+/// [`BrowserLocations::under_home`]).
+pub fn discover_browsers_in(locations: &BrowserLocations) -> Vec<BrowserInstallation> {
     let mut browsers = Vec::new();
-    browsers.extend(chromium::discover_installations());
-    browsers.extend(firefox::discover_installations());
+    browsers.extend(chromium::discover_installations_in(locations));
+    browsers.extend(firefox::discover_installations_in(locations));
     browsers
+}
+
+// ---------------------------------------------------------------------------
+// Cookie metadata (names, hosts, expiry — never values)
+// ---------------------------------------------------------------------------
+
+/// The value-free part of a cookie: where it is scoped, what it is called
+/// and when it expires.
+///
+/// Produced by the stores' `read_cookie_metadata` methods for read-only
+/// surveys such as `ah credentials scan --browsers`, which must never read
+/// cookie values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookieMetadata {
+    /// Host or domain key (e.g., `.claude.ai`, `mail.google.com`).
+    pub host: String,
+    /// Cookie name (e.g., `sessionKey`).
+    pub name: String,
+    /// When the cookie expires.
+    pub expires: CookieExpiry,
+}
+
+/// Run a fixed `SELECT <host>, <name>, <expiry> FROM <table>` against a
+/// browser cookie store and map each row to [`CookieMetadata`].
+///
+/// The store is opened read-only with the untrusted-database hardening, the
+/// integrity scan bounded to `tables`. A running browser can hold a lock that
+/// makes the consistent read-only open fail (Chromium keeps its cookie
+/// database in exclusive locking mode); the read is then retried as an
+/// `immutable=1` snapshot of the main file, which takes no locks and ignores
+/// the `-wal` file (<https://www.sqlite.org/uri.html#uriimmutable>). Rows
+/// with a NULL host or name are skipped.
+///
+/// A WAL-mode store whose `-wal` or `-shm` file is absent (Firefox's
+/// `cookies.sqlite` after the browser closed) is read as an immutable
+/// snapshot straight away: a read-only connection to it would *create* the
+/// missing files in the profile directory, and the survey writes nothing
+/// there. With no `-wal` file there is no WAL content to honour, so the
+/// snapshot is the consistent state. See [`wal_sidecars_missing`].
+pub(crate) fn read_cookie_metadata_rows(
+    db_path: &Path,
+    tables: &'static [&'static str],
+    sql: &str,
+    expiry: fn(i64) -> CookieExpiry,
+) -> Result<Vec<CookieMetadata>, CookieError> {
+    if !db_path.exists() {
+        return Err(CookieError::DatabaseNotFound(db_path.to_path_buf()));
+    }
+    let read = |options: ForeignOpenOptions| -> Result<Vec<CookieMetadata>, CookieError> {
+        let conn = open_foreign_sqlite(db_path, options)?;
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?;
+        let mut cookies = Vec::new();
+        for row in rows {
+            match row {
+                Ok((Some(host), Some(name), raw_expiry)) => cookies.push(CookieMetadata {
+                    host,
+                    name,
+                    expires: expiry(raw_expiry.unwrap_or(0)),
+                }),
+                Ok(_) => {
+                    debug!(path = %db_path.display(), "skipping cookie row without host or name")
+                }
+                Err(e) => {
+                    warn!(path = %db_path.display(), "failed to read cookie metadata row: {e}")
+                }
+            }
+        }
+        Ok(cookies)
+    };
+
+    let options = ForeignOpenOptions::new().checking_tables(tables);
+    if wal_sidecars_missing(db_path) {
+        debug!(
+            path = %db_path.display(),
+            "WAL-mode cookie store without -wal/-shm files; reading it as an immutable snapshot"
+        );
+        return read(options.immutable());
+    }
+    match read(options) {
+        Ok(cookies) => Ok(cookies),
+        Err(first) => {
+            debug!(
+                path = %db_path.display(),
+                "read-only cookie metadata read failed ({first}); retrying as an immutable snapshot"
+            );
+            read(options.immutable())
+        }
+    }
+}
+
+/// Whether `db_path` is a WAL-mode SQLite database whose `-wal` or `-shm`
+/// file does not exist.
+///
+/// Bytes 18 and 19 of the database header are the file-format write and read
+/// versions; 2 means WAL mode
+/// (<https://www.sqlite.org/fileformat.html#file_format_version_numbers>).
+/// A read-only connection to such a database creates the missing sidecar
+/// files when the directory is writable
+/// (<https://www.sqlite.org/wal.html#readonly>). A file that cannot be read or
+/// is too short for a header is reported as `false`, leaving the diagnosis to
+/// the SQLite open.
+fn wal_sidecars_missing(db_path: &Path) -> bool {
+    let mut header = [0u8; 20];
+    let is_wal = std::fs::File::open(db_path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map(|()| header[18] == 2 || header[19] == 2)
+        .unwrap_or(false);
+    if !is_wal {
+        return false;
+    }
+    let sidecar = |suffix: &str| {
+        let mut name = db_path.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    !sidecar("-wal").exists() || !sidecar("-shm").exists()
+}
+
+// ---------------------------------------------------------------------------
+// Browser metadata files (`Local State`, `Preferences`, `profiles.ini`, …)
+// ---------------------------------------------------------------------------
+
+/// The largest browser metadata file the survey reads (32 MiB).
+///
+/// `Preferences` and `Local State` are normally well under a megabyte; the
+/// bound keeps a corrupt or hostile file from exhausting memory.
+pub const MAX_METADATA_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Why a browser metadata file could not be used.
+///
+/// Every variant names the file and none carries file contents, so the
+/// message is safe to show to the user as a scan issue.
+#[derive(Debug, thiserror::Error)]
+pub enum MetadataError {
+    /// The file does not exist.
+    #[error("{} is missing", .path.display())]
+    Missing {
+        /// The file that was looked for.
+        path: PathBuf,
+    },
+    /// The file exceeds [`MAX_METADATA_FILE_BYTES`].
+    #[error("{} is larger than {limit} bytes", .path.display())]
+    TooLarge {
+        /// The oversized file.
+        path: PathBuf,
+        /// The limit it exceeded.
+        limit: u64,
+    },
+    /// The file could not be read.
+    #[error("cannot read {}: {source}", .path.display())]
+    Io {
+        /// The unreadable file.
+        path: PathBuf,
+        /// The underlying error.
+        source: std::io::Error,
+    },
+    /// The file is not UTF-8 text.
+    #[error("{} is not valid UTF-8", .path.display())]
+    NotUtf8 {
+        /// The file with invalid text.
+        path: PathBuf,
+    },
+    /// The file is not valid JSON.
+    #[error("{} is not valid JSON ({source})", .path.display())]
+    Json {
+        /// The malformed file.
+        path: PathBuf,
+        /// The parser's diagnosis (position only, no file contents).
+        source: serde_json::Error,
+    },
+}
+
+impl MetadataError {
+    /// Whether the error only says the file is absent (often expected, e.g.
+    /// a Firefox profile without `prefs.js`).
+    pub fn is_missing(&self) -> bool {
+        matches!(self, MetadataError::Missing { .. })
+    }
+}
+
+/// Read a browser metadata file as UTF-8 text, refusing files larger than
+/// [`MAX_METADATA_FILE_BYTES`].
+pub(crate) fn read_metadata_text(path: &Path) -> Result<String, MetadataError> {
+    let io_error = |source: std::io::Error| MetadataError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(MetadataError::Missing {
+                path: path.to_path_buf(),
+            });
+        }
+        Err(e) => return Err(io_error(e)),
+    };
+    // Read at most one byte past the limit: the length from `metadata()` can
+    // change under a concurrent writer, the bounded read cannot.
+    let mut bytes = Vec::new();
+    file.take(MAX_METADATA_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() as u64 > MAX_METADATA_FILE_BYTES {
+        return Err(MetadataError::TooLarge {
+            path: path.to_path_buf(),
+            limit: MAX_METADATA_FILE_BYTES,
+        });
+    }
+    String::from_utf8(bytes).map_err(|_| MetadataError::NotUtf8 {
+        path: path.to_path_buf(),
+    })
+}
+
+/// Read and parse a browser metadata JSON file (bounded like
+/// [`read_metadata_text`]).
+pub(crate) fn read_metadata_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<T, MetadataError> {
+    let text = read_metadata_text(path)?;
+    serde_json::from_str(&text).map_err(|source| MetadataError::Json {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 // ---------------------------------------------------------------------------
