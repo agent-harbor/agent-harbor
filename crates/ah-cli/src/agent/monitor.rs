@@ -346,6 +346,7 @@ impl AgentMonitorArgs {
             &mut stdout,
             POLL_INTERVAL,
             presence.as_ref(),
+            &UNCONFIRMED_RECORDS,
         )
         .await;
         if let Some(presence) = &presence {
@@ -1073,6 +1074,7 @@ pub async fn stream_events_with_presence<W: Write>(
         out,
         poll_interval,
         presence,
+        &UNCONFIRMED_RECORDS,
     )
     .await
 }
@@ -1173,11 +1175,103 @@ impl QueueSource<'_> {
     }
 }
 
-/// How long, once the session has ended, a session's own monitor keeps asking
-/// to record a delivery that was not confirmed before it gives up on the
-/// events it could not record (and exits with an error rather than writing
-/// them unrecorded). While the session is live it keeps asking.
-const UNCONFIRMED_GRACE_AFTER_END: Duration = Duration::from_secs(30);
+/// How a session's own monitor treats delivery records that are not
+/// confirmed ([`DeliveryRecord::Unconfirmed`]).
+#[derive(Debug, Clone, Copy)]
+struct UnconfirmedRecordPolicy {
+    /// How long, once the session has ended, the monitor keeps asking to
+    /// record a delivery that was not confirmed before it gives up on the
+    /// events it could not record (and exits with an error rather than
+    /// writing them unrecorded). While the session is live it keeps asking.
+    grace_after_end: Duration,
+    /// How often, at most, a run of unconfirmed records is warned about while
+    /// it lasts. Its first record is warned about at once.
+    warning_interval: Duration,
+}
+
+/// The policy every monitor runs with (`specs/Agent-Notification-Channel.md`
+/// § "No event twice, between the note and the monitor", and § "Logging").
+const UNCONFIRMED_RECORDS: UnconfirmedRecordPolicy = UnconfirmedRecordPolicy {
+    grace_after_end: Duration::from_secs(30),
+    warning_interval: Duration::from_secs(60),
+};
+
+/// A run of consecutive delivery records that were not confirmed.
+#[derive(Debug, Default)]
+struct UnconfirmedRun {
+    /// Unconfirmed records in this run.
+    attempts: u32,
+    /// When the run's first record was answered.
+    started: Option<std::time::Instant>,
+    /// When the run's first record answered after the session had ended was.
+    since_end: Option<std::time::Instant>,
+    /// When the run was last warned about, and its attempt count then.
+    last_warning: Option<(std::time::Instant, u32)>,
+}
+
+/// What one more unconfirmed record means for its run.
+#[derive(Debug, PartialEq, Eq)]
+enum UnconfirmedStep {
+    /// Keep asking, without a warning now.
+    Retry,
+    /// Keep asking, and warn: the run has lasted `withheld_for`, with
+    /// `attempts_since_warning` records since the previous warning (all of
+    /// them, on the first) and `attempts` in all.
+    Warn {
+        withheld_for: Duration,
+        attempts: u32,
+        attempts_since_warning: u32,
+    },
+    /// The session has ended and the grace has run out: give up.
+    GiveUp { attempts: u32 },
+}
+
+impl UnconfirmedRun {
+    /// Count one more unconfirmed record, answered at `now`.
+    fn unconfirmed(
+        &mut self,
+        now: std::time::Instant,
+        ended: bool,
+        policy: &UnconfirmedRecordPolicy,
+    ) -> UnconfirmedStep {
+        self.attempts += 1;
+        let started = *self.started.get_or_insert(now);
+        if ended {
+            let since_end = *self.since_end.get_or_insert(now);
+            if now.duration_since(since_end) >= policy.grace_after_end {
+                return UnconfirmedStep::GiveUp {
+                    attempts: self.attempts,
+                };
+            }
+        }
+        let due = self
+            .last_warning
+            .is_none_or(|(at, _)| now.duration_since(at) >= policy.warning_interval);
+        if !due {
+            return UnconfirmedStep::Retry;
+        }
+        let attempts_since_warning =
+            self.attempts - self.last_warning.map_or(0, |(_, attempts)| attempts);
+        self.last_warning = Some((now, self.attempts));
+        UnconfirmedStep::Warn {
+            withheld_for: now.duration_since(started),
+            attempts: self.attempts,
+            attempts_since_warning,
+        }
+    }
+
+    /// A record was confirmed at `now`: end the run, and return its attempt
+    /// count and length if it was warned about (so its end is reported too).
+    fn recorded(&mut self, now: std::time::Instant) -> Option<(u32, Duration)> {
+        let run = std::mem::take(self);
+        run.last_warning.map(|_| {
+            (
+                run.attempts,
+                run.started.map_or(Duration::ZERO, |at| now.duration_since(at)),
+            )
+        })
+    }
+}
 
 /// [`stream_events_with_presence`] over either [`QueueSource`].
 async fn stream_from<W: Write>(
@@ -1187,14 +1281,13 @@ async fn stream_from<W: Write>(
     out: &mut W,
     poll_interval: Duration,
     presence: Option<&OwnReaderPresence>,
+    unconfirmed_policy: &UnconfirmedRecordPolicy,
 ) -> Result<()> {
     let queue = source.queue();
     let mut cursor = since;
     let mut last_heartbeat: Option<std::time::Instant> = None;
-    // Consecutive delivery records that were not confirmed, and when the
-    // first of them was answered after the session had ended.
-    let mut unconfirmed_records = 0_u32;
-    let mut unconfirmed_since_end: Option<std::time::Instant> = None;
+    // The current run of delivery records that were not confirmed.
+    let mut unconfirmed = UnconfirmedRun::default();
     loop {
         if let Some(presence) = presence {
             if last_heartbeat.is_none_or(|at| at.elapsed() >= MONITOR_PRESENCE_HEARTBEAT) {
@@ -1218,8 +1311,20 @@ async fn stream_from<W: Write>(
         if let (Some(presence), Some(last)) = (presence, events.last()) {
             note_position = match presence.record_delivery(last.id).await {
                 DeliveryRecord::Recorded { note_position } => {
-                    unconfirmed_records = 0;
-                    unconfirmed_since_end = None;
+                    if let Some((attempts, withheld_for)) =
+                        unconfirmed.recorded(std::time::Instant::now())
+                    {
+                        info!(
+                            component = "ah-cli",
+                            operation = "agent_monitor",
+                            session_id = %target.session_id,
+                            through = last.id,
+                            attempts,
+                            withheld_secs = withheld_for.as_secs(),
+                            "the delivery record is confirmed again; writing the events it \
+                             withheld"
+                        );
+                    }
                     note_position
                 }
                 // The record may not have been made (a failed or refused
@@ -1228,31 +1333,51 @@ async fn stream_from<W: Write>(
                 // none of them, and record again after the poll interval. The
                 // cursor stays, so nothing is skipped.
                 DeliveryRecord::Unconfirmed => {
-                    unconfirmed_records += 1;
-                    let since_end = lifecycle.has_ended().then(|| {
-                        *unconfirmed_since_end.get_or_insert_with(std::time::Instant::now)
-                    });
-                    if since_end.is_some_and(|at| at.elapsed() >= UNCONFIRMED_GRACE_AFTER_END) {
-                        bail!(
+                    match unconfirmed.unconfirmed(
+                        std::time::Instant::now(),
+                        lifecycle.has_ended(),
+                        unconfirmed_policy,
+                    ) {
+                        UnconfirmedStep::GiveUp { attempts } => bail!(
                             "could not record this monitor's delivery of session `{}`'s events \
-                             after {} through {} before writing them, and the session has \
-                             ended; they are not written, so the session's proxy note may \
-                             still deliver them, never both",
+                             after {} through {} before writing them ({attempts} attempts), and \
+                             the session has ended; they are not written, so the session's \
+                             proxy note may still deliver them, never both",
                             target.session_id,
                             cursor,
                             last.id
-                        );
+                        ),
+                        // A record that stays unconfirmed withholds every
+                        // event the session queues meanwhile, which must not
+                        // go unnoticed for as long as it lasts.
+                        UnconfirmedStep::Warn {
+                            withheld_for,
+                            attempts,
+                            attempts_since_warning,
+                        } => warn!(
+                            component = "ah-cli",
+                            operation = "agent_monitor",
+                            session_id = %target.session_id,
+                            after = cursor,
+                            through = last.id,
+                            attempts,
+                            attempts_since_warning,
+                            withheld_secs = withheld_for.as_secs(),
+                            "the delivery record is not confirmed; this monitor writes none of \
+                             the session's events until one is, and the session's proxy note \
+                             may deliver them meanwhile"
+                        ),
+                        UnconfirmedStep::Retry => debug!(
+                            component = "ah-cli",
+                            operation = "agent_monitor",
+                            session_id = %target.session_id,
+                            after = cursor,
+                            through = last.id,
+                            attempt = unconfirmed.attempts,
+                            "the delivery record was not confirmed; writing nothing and \
+                             recording again"
+                        ),
                     }
-                    debug!(
-                        component = "ah-cli",
-                        operation = "agent_monitor",
-                        session_id = %target.session_id,
-                        after = cursor,
-                        through = last.id,
-                        attempt = unconfirmed_records,
-                        "the delivery record was not confirmed; writing nothing and recording \
-                         again"
-                    );
                     tokio::time::sleep(poll_interval).await;
                     continue;
                 }
@@ -2117,6 +2242,349 @@ mod tests {
             ClaimOutcome::Claimed
         );
         drop(endpoint);
+    }
+
+    /// A session with three queued events, read by its own monitor through a
+    /// monitor endpoint that refuses every request (so every delivery record
+    /// is [`DeliveryRecord::Unconfirmed`]). The endpoint and the directory
+    /// holding the database must outlive the stream.
+    #[cfg(unix)]
+    struct RefusedMonitorFixture {
+        _directory: tempfile::TempDir,
+        endpoint: crate::notification_drain::NotificationDrainEndpoint,
+        target: ResolvedAgentSession,
+        queue: AgentEventQueue,
+        appended: Vec<EventId>,
+    }
+
+    #[cfg(unix)]
+    impl RefusedMonitorFixture {
+        const ORG: &str = "org-refused";
+        const SESSION: &str = "ses-refused";
+
+        async fn new() -> Self {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let path = directory.path().join("daemon.sqlite");
+            let store = daemon_database(&path, Self::ORG, Self::SESSION).await;
+            let mut allowlist = AdmissionAllowlist::new();
+            allowlist.register(
+                EventKind::new("session.finished").expect("kind"),
+                AdmissionClass::SpawnedSessionProgress,
+            );
+            let appender = AgentEventQueue::new(store.pool().clone(), allowlist);
+            let mut appended = Vec::new();
+            for summary in ["one", "two", "three"] {
+                appended.push(
+                    appender
+                        .append(Self::ORG, Self::SESSION, event(summary))
+                        .await
+                        .expect("append")
+                        .id,
+                );
+            }
+            // Scoped to an organization the session is not recorded in, the
+            // endpoint refuses every monitor request.
+            let endpoint = crate::notification_drain::NotificationDrainEndpoint::bind(
+                crate::notification_drain::NotificationDrainScope::new(
+                    Self::SESSION,
+                    "org-not-recording-it",
+                    path.clone(),
+                    crate::notification_drain::DrainReader::Monitor,
+                ),
+            )
+            .expect("bind the monitor endpoint");
+            let target = ResolvedAgentSession {
+                session_id: Self::SESSION.to_string(),
+                org_id: Self::ORG.to_string(),
+                status: "running".to_string(),
+                lifecycle: SessionLifecycle::Live,
+            };
+            let queue =
+                AgentEventQueue::new(read_only_pool(&path).await, AdmissionAllowlist::new());
+            Self {
+                _directory: directory,
+                endpoint,
+                target,
+                queue,
+                appended,
+            }
+        }
+
+        async fn presence(&self) -> OwnReaderPresence {
+            let pool = read_only_pool(&self._directory.path().join("daemon.sqlite")).await;
+            OwnReaderPresence::new(
+                ah_notification_routing::MonitorPresence::new(pool),
+                &self.target,
+            )
+            .through_endpoint(self.endpoint.socket_path().to_path_buf())
+        }
+
+        /// Stream with `policy` for at most `bound`, as the session goes
+        /// through `lifecycles`.
+        async fn stream(
+            &self,
+            lifecycles: &[SessionLifecycle],
+            policy: &UnconfirmedRecordPolicy,
+            bound: Duration,
+        ) -> (Result<Result<()>, tokio::time::error::Elapsed>, Vec<u8>) {
+            let presence = self.presence().await;
+            let records = ScriptedRecords::new(Self::ORG, Self::SESSION, lifecycles);
+            let mut out = Vec::new();
+            let streamed = tokio::time::timeout(
+                bound,
+                stream_from(
+                    &QueueSource::Database {
+                        queue: &self.queue,
+                        records: &records,
+                    },
+                    &self.target,
+                    NO_EVENT_SEEN,
+                    &mut out,
+                    Duration::from_millis(1),
+                    Some(&presence),
+                    policy,
+                ),
+            )
+            .await;
+            (streamed, out)
+        }
+    }
+
+    /// Once the session has ended, a monitor whose delivery records stay
+    /// unconfirmed gives up after the grace (30 s in production, a few
+    /// milliseconds here) with an error naming the range of events it
+    /// abandoned, and writes none of them; it keeps asking until then.
+    ///
+    /// Fails if the monitor gives up at once, never gives up on an ended
+    /// session, writes the events unrecorded, or names no range.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ended_sessions_monitor_gives_up_on_unconfirmed_events_naming_them() {
+        let fixture = RefusedMonitorFixture::new().await;
+        let grace = Duration::from_millis(150);
+        let policy = UnconfirmedRecordPolicy {
+            grace_after_end: grace,
+            warning_interval: Duration::from_secs(3600),
+        };
+        let started = std::time::Instant::now();
+        let (streamed, out) = fixture
+            .stream(&[SessionLifecycle::Ended], &policy, Duration::from_secs(30))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            out.is_empty(),
+            "the monitor wrote {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let error = streamed
+            .expect("an ended session's monitor gives up within its grace")
+            .expect_err("giving up is an error");
+        let message = format!("{error:#}");
+        let range = format!("after {NO_EVENT_SEEN} through {}", fixture.appended[2]);
+        assert!(
+            message.contains(&range) && message.contains(RefusedMonitorFixture::SESSION),
+            "the error names the session and the abandoned range ({range}): {message}"
+        );
+        assert!(
+            elapsed >= grace,
+            "the monitor gave up after {elapsed:?}, before its {grace:?} grace"
+        );
+        assert!(
+            !message.contains("(1 attempts)"),
+            "the monitor asked again before giving up: {message}"
+        );
+    }
+
+    /// The warnings of a run of unconfirmed records: the first at once, then
+    /// at most one per interval, counting the attempts since the previous
+    /// one; the run's end is reported once it was warned about; and an ended
+    /// session's run gives up after the grace.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn a_run_of_unconfirmed_records_is_warned_about_once_per_interval() {
+        let policy = UnconfirmedRecordPolicy {
+            grace_after_end: Duration::from_secs(30),
+            warning_interval: Duration::from_secs(60),
+        };
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut run = UnconfirmedRun::default();
+        assert_eq!(
+            run.unconfirmed(at(0), false, &policy),
+            UnconfirmedStep::Warn {
+                withheld_for: Duration::ZERO,
+                attempts: 1,
+                attempts_since_warning: 1,
+            }
+        );
+        for secs in 1..60 {
+            assert_eq!(
+                run.unconfirmed(at(secs), false, &policy),
+                UnconfirmedStep::Retry
+            );
+        }
+        assert_eq!(
+            run.unconfirmed(at(60), false, &policy),
+            UnconfirmedStep::Warn {
+                withheld_for: Duration::from_secs(60),
+                attempts: 61,
+                attempts_since_warning: 60,
+            }
+        );
+        assert_eq!(
+            run.unconfirmed(at(61), false, &policy),
+            UnconfirmedStep::Retry
+        );
+        assert_eq!(
+            run.recorded(at(62)),
+            Some((62, Duration::from_secs(62))),
+            "the end of a warned-about run is reported"
+        );
+        assert_eq!(
+            run.unconfirmed(at(63), false, &policy),
+            UnconfirmedStep::Warn {
+                withheld_for: Duration::ZERO,
+                attempts: 1,
+                attempts_since_warning: 1,
+            },
+            "a confirmed record starts a new run"
+        );
+
+        // Once the session has ended, the grace counts from the first record
+        // answered after the end.
+        let mut ended = UnconfirmedRun::default();
+        assert!(matches!(
+            ended.unconfirmed(at(0), false, &policy),
+            UnconfirmedStep::Warn { .. }
+        ));
+        assert_eq!(
+            ended.unconfirmed(at(10), true, &policy),
+            UnconfirmedStep::Retry
+        );
+        assert_eq!(
+            ended.unconfirmed(at(39), true, &policy),
+            UnconfirmedStep::Retry
+        );
+        assert_eq!(
+            ended.unconfirmed(at(40), true, &policy),
+            UnconfirmedStep::GiveUp { attempts: 4 }
+        );
+    }
+
+    /// While a live session's delivery records stay unconfirmed, the monitor
+    /// says so at `warn` repeatedly — not only on the first failure — and
+    /// otherwise logs each retry at `debug`.
+    ///
+    /// Fails if a persistent failure is warned about only once (the rest at
+    /// `debug`), or if every retry is a warning.
+    ///
+    /// The log is captured by a thread-scoped subscriber, and `tracing`
+    /// caches whether a callsite is enabled across every subscriber in the
+    /// process: beside other tests' subscribers (a plain `cargo test` runs
+    /// them all in one process) a scoped one can miss events. So the body runs
+    /// in a child copy of the test binary that runs this test alone.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed() {
+        const TEST_PATH: &str = "agent::monitor::tests::a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed";
+        const CHILD_ENV: &str = "AH_CLI_MONITOR_WARNING_TEST_ALONE";
+        if std::env::var(CHILD_ENV).as_deref() != Ok(TEST_PATH) {
+            let output =
+                tokio::process::Command::new(std::env::current_exe().expect("current_exe"))
+                    .args(["--exact", TEST_PATH, "--nocapture", "--test-threads=1"])
+                    .env(CHILD_ENV, TEST_PATH)
+                    .output()
+                    .await
+                    .expect("run the test alone in a child");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "the test failed alone (status {:?}):\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        #[derive(Clone, Default)]
+        struct CapturedLog(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for CapturedLog {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("captured log").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLog {
+            type Writer = Self;
+            fn make_writer(&self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let fixture = RefusedMonitorFixture::new().await;
+        let policy = UnconfirmedRecordPolicy {
+            grace_after_end: Duration::from_secs(30),
+            warning_interval: Duration::from_secs(1),
+        };
+        let captured = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let (streamed, out) = fixture
+            .stream(
+                &[SessionLifecycle::Live],
+                &policy,
+                Duration::from_millis(3500),
+            )
+            .await;
+        drop(guard);
+        assert!(
+            streamed.is_err(),
+            "a live session's monitor keeps asking: {streamed:?}"
+        );
+        assert!(
+            out.is_empty(),
+            "the monitor wrote {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let log =
+            String::from_utf8(captured.0.lock().expect("captured log").clone()).expect("utf-8");
+        let warnings = log
+            .lines()
+            .filter(|line| {
+                line.contains("WARN") && line.contains("the delivery record is not confirmed")
+            })
+            .count();
+        let retries = log
+            .lines()
+            .filter(|line| {
+                line.contains("DEBUG") && line.contains("the delivery record was not confirmed")
+            })
+            .count();
+        assert!(
+            warnings >= 2,
+            "a persistent failure is warned about more than once ({warnings} warnings, {retries} quiet retries):\n{log}"
+        );
+        assert!(
+            retries > warnings,
+            "retries within an interval stay at debug ({warnings} warnings, {retries} quiet retries)"
+        );
     }
 
     /// A daemon database as `ah-server` keeps it — the local schema (the
