@@ -1423,8 +1423,7 @@ mod tests {
         }
 
         impl MonitorReader {
-            fn spawn(database: &SessionDatabase) -> Self {
-                let ah = ah_test_paths::require_executable("ah");
+            fn spawn(ah: &Path, database: &SessionDatabase) -> Self {
                 let mut child = std::process::Command::new(ah)
                     .args([
                         "agent",
@@ -1507,6 +1506,11 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn test_live_monitor_conclusion_reaches_the_session_queue() {
             let mut log = TestLog::new("test_live_monitor_conclusion_reaches_the_session_queue");
+            // The workspace `ah` binary (`ah agent monitor`, `ah agent
+            // evidence show`) is located the standard way, and before anything
+            // is started: when it has not been built the test stops here with
+            // the lookup's own instructions rather than part-way through.
+            let ah = ah_test_paths::require_executable("ah");
             let database = SessionDatabase::new("ses_live_queue").await;
             let evidence = tempfile::tempdir().expect("evidence dir");
             let sockets = socket_dir();
@@ -1520,7 +1524,7 @@ mod tests {
             )
             .await
             .expect("start the bridge");
-            let monitor = MonitorReader::spawn(&database);
+            let monitor = MonitorReader::spawn(&ah, &database);
 
             let stuck = ShellCommand::spawn("sleep 600; :");
             send(&socket, &[stuck.start()]).await;
@@ -1560,7 +1564,7 @@ mod tests {
                 levels >= 2,
                 "the ladder escalated through several levels before concluding: {log}"
             );
-            let shown = std::process::Command::new(ah_test_paths::require_executable("ah"))
+            let shown = std::process::Command::new(&ah)
                 .args(&argv[1..])
                 .env("AH_HOME", database.dir.path())
                 .output()

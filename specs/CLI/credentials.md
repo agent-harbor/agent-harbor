@@ -743,6 +743,10 @@ ah credentials email-forwarding verify <ACCOUNT> [--account-email <EMAIL>]
     [--imap-read [--vault-passphrase <P>]] [--server <NAME|URL>] [--json]
 ah credentials email-forwarding revoke <ACCOUNT> [--server <NAME|URL>]
 ah credentials email-forwarding receive <ACCOUNT> --profile <NAME> [--timeout-seconds <N>] [--reveal] [--server <NAME|URL>]
+ah credentials email-forwarding login <ACCOUNT> [--browser-profile <NAME>] [--account-email <EMAIL>]
+    [--channel <auto|login-mailbox|imap-read>] [--window-seconds <N>] [--attempts <N>]
+    [--step-up-timeout-seconds <N>] [--sign-in-url <URL>] [--vault-passphrase <P>]
+    [--server <NAME|URL>] [--json]
 
 DESCRIPTION
   Manage the login mailbox of a credential account: the secret `{slug}.login-<token>` inbound
@@ -896,6 +900,19 @@ DESCRIPTION
            Ctrl-C. On success prints `consumed` with the sender domain and nonce; the link or code
            only with `--reveal`, and only to stdout. This is the operator path and the manual
            relay for a code-shaped mail or Gmail's forwarding confirmation.
+  login    The live Claude email-login driver (M23 / CM5; Email-Login-Link-Forwarding.md § "Claude
+           Email-Login Driver (CM5)"): signs the account's Agent Browser Profile (--browser-profile,
+           else the account's recorded profile; never a throw-away one) in to claude.ai in a visible
+           window. It opens a pending login on the channel (--channel: the login mailbox, or the
+           verified IMAP-read inbox; auto picks the one the account has), requests Claude's
+           sign-in mail for --account-email (else the profile's login expectation), takes it, opens
+           the link in the same browser or enters the code on the requesting page, and confirms
+           the signed-in page. A human check pauses for you (--step-up-timeout-seconds); Agent
+           Harbor never solves one. --attempts (1-3, default 2) bounds the resends;
+           --window-seconds (60-900, default 300) each login's window. --sign-in-url names another
+           https origin. The session stays in the profile; its metadata records the authenticated
+           origin. Never prints the address, the link, the code or a cookie; --json prints the
+           report (account, outcome, shape, nonce, senderDomain, attempts, stepUps, channel).
 ```
 
 ### Operational Notes

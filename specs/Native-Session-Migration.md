@@ -121,12 +121,17 @@ missing full file. `--require-full` turns that warning into an error.
 A store is read step by step, never as JSONL (T1): each step is rendered as
 the transcript record the mirror would hold for it and converted by the same
 parser. A store is complete except for the steps `agy` cleared and any step it
-does not hold yet; the reader fills those from the transcript beside the store
+does not hold yet; the reader fills those from the best transcript of the
+conversation in the store's data root or any AntiGravity root beside it
 (`crates/ah-agents/src/agy_session/overlay.rs`): a text field the store lacks
 is taken from the transcript record of the same step and type, a cleared
-planner step gets back the calls no store step records, and a transcript-only
-step is added. Such a record carries `transcript_fill` (and `truncated_fields`
-for what the lossy transcript elided), so reading the store over a lossy
+planner step gets back the calls no store step records (matched by the step
+that executed them, else their arguments, else their order among the calls
+of their tool, so each call is announced exactly once), and a transcript-only
+step is added. Such a record carries
+`transcript_fill` (and `truncated_fields` for what the lossy transcript
+elided, including fields an older `agy` cut without listing them, recognized
+by the cut's exact shape), so reading the store over a lossy
 transcript loses nothing and is not a lossy fallback. A store that cannot be
 read is replaced by the transcript beside it, and the failure is counted. A
 `.pb` is decrypted with the AES-256-GCM key the AntiGravity language server
@@ -181,6 +186,63 @@ is a string `type` with a `payload`, and its records are listed in
 [docs/research/Codex-Session-File-Format.md](../docs/research/Codex-Session-File-Format.md)
 under "Record types the reader does not know" and "Records that convert to
 no event".
+
+**Records not converted by design.** A record a reader knows and does not
+convert is never dropped silently. Each such decision has a fixed reason
+name, documented in the format's research doc. The reader either projects
+the record to no event, or hands it on as an `Unknown` event that keeps its
+raw line, and the import carries the raw record either way
+(Fleet-Session-Archive.md, FSA3). The import audit counts the record as
+`ignored` under its reason (`reason=<name>`, Fleet-Session-Archive.md §6).
+So `unknown` stays "no reader recognises this", and a new record type or
+kind shows up there until it is decided. The decisions, by format:
+
+<!-- cspell:ignore atis ultrathink -->
+
+| Format      | Records                                                                                                                                                                                                            | Reason                                  | Why not converted                                                                                                                                                                                      |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Claude Code | `summary`, `ai-title`, `agent-name`, `mode`, `permission-mode`, `cost-state`, `atis-latch`, `bridge-session`, `history-suppression`, `fork-context-ref`, `last-prompt`, a `pr-link` without `prUrl`                | `session-metadata`                      | Session state outside the `parentUuid` thread that Claude Code replays on resume. `fork-context-ref` names a forked transcript's parent session, for the import's parent link (FSA3), not conversation |
+| Claude Code | `file-history-snapshot`, `file-history-delta`                                                                                                                                                                      | `file-history`                          | Undo checkpoints of edited files                                                                                                                                                                       |
+| Claude Code | `api-request`, `api-request-blob`, `api-request-shape`                                                                                                                                                             | `api-request-log`                       | Copies and digests of the model requests, whose messages are the transcript's own records                                                                                                              |
+| Claude Code | `queue-operation`                                                                                                                                                                                                  | `queue-log`                             | The input queue's log; what was delivered is a `user` record or a `queued_command` attachment, which convert                                                                                           |
+| Claude Code | `system` of subtypes `informational`, `local_command`, `turn_duration`, `stop_hook_summary`, `api_error`, `scheduled_task_fire`, `away_summary`, `agents_killed`, `bridge_status`, `compact_boundary`              | `ui-notice`                             | Status lines of Claude Code's UI, which the model does not see                                                                                                                                         |
+| Claude Code | `attachment` of kinds `instructions`, `nested_memory`, skill, tool, MCP and agent listings, `command_permissions`                                                                                                  | `instructions`                          | The model's instructions                                                                                                                                                                               |
+| Claude Code | `attachment` of kinds `file`, `compact_file_reference`, `edited_text_file`, `hook_*`, `task_status`, `task_reminder`, `goal_status`, `read_truncation_notice`                                                      | `injected-context`                      | Context injected for the model next to a turn                                                                                                                                                          |
+| Claude Code | `attachment` of kinds `date`, `date_change`, `environment`, `session_context`, `model`, `auto_mode`, `credential_org`, `remote_session_change`, reminders, `thinking_drop`, `prompt_snapshot`, `ultrathink_effort` | `runtime-state`                         | Model and runtime state                                                                                                                                                                                |
+| Claude Code | a `user` record of image blocks only; a `queued_command` without text                                                                                                                                              | `empty-content`                         | No text to convert                                                                                                                                                                                     |
+| Codex       | the records in "Records that convert to no event"                                                                                                                                                                  | as listed there                         | See the Codex research doc                                                                                                                                                                             |
+| Codex       | `event_msg/task_complete`, a `<turn_aborted>` fragment                                                                                                                                                             | `turn-boundary`                         | The end of a turn; kept as `Unknown`                                                                                                                                                                   |
+| Codex       | `event_msg/thread_rolled_back`                                                                                                                                                                                     | `rollback`                              | No AHR event represents a rollback; kept as `Unknown`                                                                                                                                                  |
+| Codex       | `event_msg/error`                                                                                                                                                                                                  | `error-notice`                          | An error Codex showed, neither side's message; kept as `Unknown`                                                                                                                                       |
+| AntiGravity | `SYSTEM_MESSAGE` (and the injected steps listed in its research doc)                                                                                                                                               | `injected-context`                      | Prompt scaffolding                                                                                                                                                                                     |
+| AntiGravity | `CHECKPOINT`                                                                                                                                                                                                       | `compaction-summary`                    | A digest of earlier steps of the same conversation, which the transcript holds                                                                                                                         |
+| AntiGravity | `ERROR_MESSAGE` that answers no call                                                                                                                                                                               | `error-notice`                          | A model-retry diagnostic; one that answers a call is its failed result                                                                                                                                 |
+| Grok        | `system`                                                                                                                                                                                                           | `instructions`                          | The system prompt                                                                                                                                                                                      |
+| Grok        | `reasoning` without summary text, `user` without text                                                                                                                                                              | `unreadable-reasoning`, `empty-content` | Only an encrypted body, or no text                                                                                                                                                                     |
+| Copilot     | `system.message`                                                                                                                                                                                                   | `instructions`                          | The system prompt                                                                                                                                                                                      |
+| Copilot     | `assistant.turn_start`, `assistant.turn_end`                                                                                                                                                                       | `ui-event`                              | Turn bookkeeping                                                                                                                                                                                       |
+| Copilot     | `session.model_change`, `session.shutdown`                                                                                                                                                                         | `runtime-state`                         | A model switch; the session's closing totals                                                                                                                                                           |
+| Copilot     | `session.error`                                                                                                                                                                                                    | `error-notice`                          | An error Copilot showed                                                                                                                                                                                |
+| Copilot     | `assistant.message`, `assistant.reasoning` without text                                                                                                                                                            | `empty-content`                         | No text to convert                                                                                                                                                                                     |
+
+Claude Code's `queued_command` attachment (a prompt the user typed, or a
+background task's notification, that reached the model while a turn ran)
+converts to a user message, and Grok's `backend_tool_call` (a tool the xAI
+API ran itself) to a tool call and its result. Both used to be `Unknown`.
+
+Claude Code's `pr-link` record (the pull request Claude Code linked the
+session to) is session metadata, not a turn, but it is often the only place
+the transcript names the PR, and finding the session behind a PR is what
+the archive's index is for (Fleet-Session-Archive.md, Goal 2, §4). A
+`pr-link` with a `prUrl` therefore converts to a `SessionHeader`, which the
+AHR keeps as a `SessionInfo` event, that carries only metadata: its session
+ID and cwd are empty, so it never stands for the session's identity
+(`ObservedEventKind::names_session`), and its `metadata` holds `pr_url`,
+`pr_number` and `pr_repository` (`ah_core::SESSION_INFO_PR_URL` and its
+siblings). Because a Claude Code timeline has no `SessionInfo` that names the
+session, the AHR import still writes one of its own from the source identity
+(R3, R4). Every native writer skips `SessionInfo` events, so a conversion to
+a native format does not carry the link; the AHR does.
 
 Zero events means no record the source agent is known to write. A file whose
 records are all the agent's own non-conversational ones has nothing to

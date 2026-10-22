@@ -16,7 +16,8 @@
 //! # Entry Format
 //!
 //! Each line in `chat_history.jsonl` is a JSON object with a `type` field:
-//! `system`, `user`, `reasoning`, `assistant`, or `tool_result`.
+//! `system`, `user`, `reasoning`, `assistant`, `tool_result`, or
+//! `backend_tool_call` (a tool the xAI API ran on the server side).
 //!
 //! Tool call IDs in `assistant.tool_calls[].id` and `tool_result.tool_call_id`
 //! are the correlation keys for AHR event fusion.
@@ -35,8 +36,9 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
-    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
+    SessionWatcherResult,
 };
 
 /// Grok Build CLI session file watcher.
@@ -100,6 +102,7 @@ impl GrokSessionWatcher {
                 }
             }
             "assistant" => self.convert_assistant_entry(&value),
+            "backend_tool_call" => Self::convert_backend_tool_call(&value, line_offset),
             "tool_result" => {
                 if let Some(entry) = self.convert_tool_result_entry(&value) {
                     vec![entry]
@@ -122,6 +125,83 @@ impl GrokSessionWatcher {
         super::number_record_parts(&mut file_events);
 
         Ok(file_events)
+    }
+
+    /// Why this reader deliberately converts `record`, one parsed
+    /// `chat_history.jsonl` line, to no event, or `None` when it converts
+    /// the record or does not know its type
+    /// (`docs/research/Grok-Session-File-Format.md` § "Entry types"). The
+    /// import audit counts such a record as `ignored` under the reason.
+    pub fn no_event_reason(record: &Value) -> Option<IgnoredRecordReason> {
+        let text_of = |key: &str| extract_text_blocks(record.get(key).unwrap_or(&Value::Null));
+        match record.get("type").and_then(Value::as_str)? {
+            "system" => Some(IgnoredRecordReason::Instructions),
+            "reasoning" if text_of("summary").is_empty() => {
+                Some(IgnoredRecordReason::UnreadableReasoning)
+            }
+            "user" if text_of("content").is_empty() => Some(IgnoredRecordReason::EmptyContent),
+            _ => None,
+        }
+    }
+
+    /// A tool the xAI API ran itself (Grok 1.0.52 writes `web_search`):
+    /// `{"type": "backend_tool_call", "kind": {"tool_type", "id", "status",
+    /// "action": {"type", "query", "sources": [{"type", "url"}]}}}`, one
+    /// record written when the tool has finished. The record is both the
+    /// call and its completion, so it becomes both events, as Codex's hosted
+    /// `web_search_call` does: a call of `tool_type` whose arguments are the
+    /// action without its sources, and its result, the sources' URLs one per
+    /// line (the status when there are none). A record without a
+    /// `tool_type` is handed on as `Unknown`.
+    fn convert_backend_tool_call(value: &Value, line_offset: u64) -> Vec<SessionEntryType> {
+        let kind = value.get("kind");
+        let Some(tool_name) = kind
+            .and_then(|kind| kind.get("tool_type"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+        else {
+            return vec![SessionEntryType::Unknown {
+                description: "Grok backend_tool_call without a tool_type".to_string(),
+            }];
+        };
+        let field = |key: &str| kind.and_then(|kind| kind.get(key)).and_then(Value::as_str);
+        let tool_id = field("id")
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("grok-backend-{line_offset}"));
+        let mut args = kind
+            .and_then(|kind| kind.get("action"))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        let sources = args.as_object_mut().and_then(|action| action.remove("sources"));
+        let urls: Vec<&str> = sources
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|sources| {
+                sources
+                    .iter()
+                    .filter_map(|source| source.get("url").and_then(Value::as_str))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let status = field("status").unwrap_or_default();
+        let content = if urls.is_empty() {
+            status.to_string()
+        } else {
+            urls.join("\n")
+        };
+        vec![
+            SessionEntryType::ToolUse {
+                tool_name: tool_name.to_string(),
+                tool_id: Some(tool_id.clone()),
+                args,
+            },
+            SessionEntryType::ToolResult {
+                tool_id,
+                content,
+                is_error: matches!(status, "failed" | "error"),
+            },
+        ]
     }
 
     fn convert_user_entry(&self, value: &Value) -> Option<SessionEntryType> {
@@ -477,6 +557,87 @@ mod tests {
 
     fn fixture_line(index: usize) -> String {
         FIXTURE.lines().nth(index).expect("fixture line").to_string()
+    }
+
+    /// A Grok 1.0.52 `backend_tool_call` record, synthetic: a web search the
+    /// xAI API ran itself, with its two sources.
+    const BACKEND_WEB_SEARCH: &str = r#"{"type":"backend_tool_call","kind":{"tool_type":"web_search","id":"ws_demo_1","status":"completed","action":{"type":"search","query":"demo query","sources":[{"type":"url","url":"https://example.invalid/a"},{"type":"url","url":"https://example.invalid/b"}]}}}"#;
+
+    /// FSA2 round E (FSA1 class 10): a server-side tool call converts to the
+    /// call (the action without its sources) and its result (the sources'
+    /// URLs), paired by the record's id. Before this round it was an
+    /// `Unknown` event, and the search and its sources were lost.
+    #[test]
+    fn class10_backend_tool_call_converts_to_a_call_and_its_result() {
+        let watcher = GrokSessionWatcher::new(PathBuf::from("chat_history.jsonl"));
+        let events = watcher.parse_entry(40, BACKEND_WEB_SEARCH).expect("parses");
+        let entries: Vec<&SessionEntryType> =
+            events.iter().map(|event| &event.entry_type).collect();
+        assert!(
+            matches!(
+                entries.as_slice(),
+                [
+                    SessionEntryType::ToolUse { tool_name, tool_id: Some(call), args },
+                    SessionEntryType::ToolResult { tool_id, content, is_error: false },
+                ] if tool_name == "web_search"
+                    && call == "ws_demo_1"
+                    && tool_id == "ws_demo_1"
+                    && *args == serde_json::json!({"type": "search", "query": "demo query"})
+                    && content == "https://example.invalid/a\nhttps://example.invalid/b"
+            ),
+            "{entries:?}"
+        );
+        assert!(events.iter().all(|event| event.raw_json.as_deref() == Some(BACKEND_WEB_SEARCH)));
+
+        // Without sources the result is the status, a failure when it failed;
+        // without an id the call still pairs with its result.
+        let failed = r#"{"type":"backend_tool_call","kind":{"tool_type":"web_search","status":"failed","action":{"type":"search","query":"q"}}}"#;
+        let events = watcher.parse_entry(7, failed).expect("parses");
+        assert!(
+            matches!(
+                events.iter().map(|event| &event.entry_type).collect::<Vec<_>>().as_slice(),
+                [
+                    SessionEntryType::ToolUse { tool_id: Some(call), .. },
+                    SessionEntryType::ToolResult { tool_id, content, is_error: true },
+                ] if call == "grok-backend-7" && tool_id == call && content == "failed"
+            ),
+            "{events:?}"
+        );
+        let untyped = r#"{"type":"backend_tool_call","kind":{"status":"completed"}}"#;
+        assert!(matches!(
+            watcher.parse_entry(0, untyped).expect("parses")[0].entry_type,
+            SessionEntryType::Unknown { .. }
+        ));
+    }
+
+    /// FSA2 round E: the records that convert to no event name their reason
+    /// (the audit's `ignored`); records that convert, and types the reader
+    /// does not know, name none.
+    #[test]
+    fn class10_records_without_an_event_name_their_reason() {
+        let reason = |line: &str| {
+            GrokSessionWatcher::no_event_reason(&serde_json::from_str(line).expect("JSON"))
+                .map(IgnoredRecordReason::as_str)
+        };
+        assert_eq!(
+            reason(r#"{"type":"system","content":"x"}"#),
+            Some("instructions")
+        );
+        assert_eq!(
+            reason(r#"{"type":"reasoning","summary":[],"encrypted_content":"x"}"#),
+            Some("unreadable-reasoning")
+        );
+        assert_eq!(
+            reason(r#"{"type":"user","content":[]}"#),
+            Some("empty-content")
+        );
+        assert_eq!(
+            reason(r#"{"type":"reasoning","summary":[{"type":"summary_text","text":"t"}]}"#),
+            None
+        );
+        assert_eq!(reason(r#"{"type":"user","content":"hi"}"#), None);
+        assert_eq!(reason(BACKEND_WEB_SEARCH), None);
+        assert_eq!(reason(r#"{"type":"future_record"}"#), None);
     }
 
     #[tokio::test]

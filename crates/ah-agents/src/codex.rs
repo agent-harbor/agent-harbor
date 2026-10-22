@@ -67,7 +67,17 @@ const CODEX_NO_DAEMON_FLAG: &str = "--no-daemon";
 /// prints clap's usage text (about 0.1 s for Codex 0.159.2), so this bound
 /// only matters for a wedged binary. A timeout is not cached, so a binary that
 /// hangs costs this much on every launch; keep it short.
-const CODEX_HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// Unit tests probe `#!/bin/sh` stand-ins while the rest of the suite is
+/// spawning hundreds of processes; on a loaded macOS host a probe has taken
+/// longer than five seconds, and a timed-out probe answers "unsupported",
+/// which the tests (correctly) read as the wrong decision. No test exercises
+/// the timeout itself, so under `cfg(test)` the bound is only a hang guard.
+const CODEX_HELP_PROBE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(120)
+} else {
+    Duration::from_secs(5)
+};
 
 /// Whether `help` (the output of `codex --help`) lists `flag` as an option.
 ///

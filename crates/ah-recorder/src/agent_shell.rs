@@ -670,6 +670,34 @@ fn os_bytes(value: &OsStr) -> &[u8] {
     value.to_str().map(str::as_bytes).unwrap_or(b"")
 }
 
+/// [`exec_image_compat::injection_verdict`] for a test that compares it with
+/// a second verdict for the same image (one inside [`shell_rejection`]).
+///
+/// A verdict that rests on observing the kernel's pointer-authentication
+/// decision is cached only once the observation succeeds; a probe that could
+/// not be spawned (a loaded host at its process limit) answers
+/// `PointerAuthenticationUnobserved` uncached, so two calls in a row could
+/// disagree and make such a comparison flaky. This retries past that
+/// transient answer, which also leaves the observed one in the cache for the
+/// call being compared, and fails loudly if it never settles.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn settled_injection_verdict(image: &std::ffi::CStr) -> exec_image_compat::Verdict {
+    let unobserved =
+        exec_image_compat::Verdict::Incompatible(Incompatibility::PointerAuthenticationUnobserved);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let verdict = exec_image_compat::injection_verdict(image);
+        if verdict != unobserved {
+            return verdict;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pointer-authentication decision for {image:?} could not be observed for 30 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,10 +777,23 @@ mod tests {
             shell_rejection(&routing.shell, agent_recognition_required()),
             None
         );
+        // `agent_env`'s contract: `SHELL` exactly when the agent is moved,
+        // `CLAUDE_CODE_SHELL` exactly where Claude Code's path rule is
+        // enforced (macOS). On macOS `/bin/bash` is refused, so both appear;
+        // on a Linux host with a usable `/bin/bash` neither does; and on one
+        // without it (NixOS) the routing moves the agent and only `SHELL`
+        // is set.
         let env = routing.agent_env();
-        assert_eq!(env.len(), 2);
+        let names: Vec<&str> = env.iter().map(|(name, _)| name.as_str()).collect();
+        let mut expected = Vec::new();
+        if routing.reroutes() {
+            expected.push("SHELL");
+        }
+        if agent_recognition_required() {
+            expected.push("CLAUDE_CODE_SHELL");
+        }
+        assert_eq!(names, expected, "{}", routing.summary());
         assert!(env.iter().all(|(_, value)| Path::new(value) == routing.shell));
-        assert!(env.iter().any(|(name, _)| name == "CLAUDE_CODE_SHELL"));
     }
 
     /// With nowhere to look and an unusable preference, the routing fails
@@ -1089,7 +1130,7 @@ mod tests {
             "/usr/bin/env",
         ] {
             let image = CString::new(shell).expect("path");
-            let expected = match exec_image_compat::injection_verdict(&image) {
+            let expected = match settled_injection_verdict(&image) {
                 exec_image_compat::Verdict::Incompatible(why) => ShellRejection::WouldBeKilled(why),
                 _ => ShellRejection::InsertionIgnored(InsertionIgnored::SystemIntegrityProtected),
             };

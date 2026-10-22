@@ -1136,6 +1136,17 @@ fn default_native_import_output_filename(input: &Path) -> PathBuf {
     input.with_file_name(format!("{file_name}.ahr"))
 }
 
+/// Whether `timeline` holds a `SessionInfo` event that names the session
+/// (a session ID or a cwd: [`ObservedEventKind::names_session`]).
+/// [`write_timeline_to_ahr`] writes one of its own, from the timeline's
+/// session, when it does not. A `SessionInfo` that carries only metadata,
+/// such as a Claude Code PR link, does not count: without this rule, a
+/// Claude Code transcript (whose records carry no header) with a PR link
+/// would lose its session ID and cwd in the AHR.
+pub(crate) fn timeline_names_session(timeline: &ObservedEventTimeline) -> bool {
+    timeline.events.iter().any(|event| event.kind.names_session())
+}
+
 pub(crate) fn write_timeline_to_ahr(
     timeline: &ObservedEventTimeline,
     output: &Path,
@@ -1144,11 +1155,7 @@ pub(crate) fn write_timeline_to_ahr(
         .with_context(|| format!("failed to create imported AHR {}", output.display()))?;
     let mut event_idx: u32 = 0;
 
-    if !timeline
-        .events
-        .iter()
-        .any(|event| matches!(event.kind, ObservedEventKind::SessionInfo { .. }))
-    {
+    if !timeline_names_session(timeline) {
         let session_info = ObservedEventKind::SessionInfo {
             session_id: timeline.session.session_id.clone(),
             cwd: timeline.session.cwd.to_string_lossy().to_string(),
@@ -4431,6 +4438,216 @@ mod tests {
                 "user:Use the first one.",
                 "assistant:Done.",
             ],
+            "{}",
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// Convert `source` (read as `source_agent`) to `target_agent`'s format
+    /// at `output`, then read the written session back.
+    async fn round_trip(
+        source: &Path,
+        source_agent: SessionFileAgent,
+        target_agent: SessionFileAgent,
+        output: &Path,
+        log: &SessionFileTestLog,
+    ) -> Result<NativeSessionRead> {
+        let identity = IdentityOverrides {
+            allow_missing_cwd: true,
+            session_id: Some("0b0e2f8e-e0e0-4e0e-8e0e-0000000000e0".to_string()),
+            cwd: Some(PathBuf::from("/workspace/demo")),
+        };
+        convert_native_session_file(
+            source,
+            ConvertOutput::File(output.to_path_buf()),
+            ConvertNativeSessionOptions {
+                prepare: PrepareConversionOptions {
+                    read: NativeReadOptions {
+                        source_agent: Some(source_agent),
+                        ..NativeReadOptions::default()
+                    },
+                    identity: &identity,
+                    lossy_fallback: None,
+                    target_agent,
+                    up_to_event_index: None,
+                    message: None,
+                    target_version: None,
+                },
+                overwrite: false,
+            },
+        )
+        .await
+        .with_context(|| format!("convert; {}", log.hint()))?;
+        log.append(format!("written={}", std::fs::read_to_string(output)?))?;
+        read_native_session(
+            output,
+            NativeReadOptions {
+                source_agent: Some(target_agent),
+                ..NativeReadOptions::default()
+            },
+        )
+        .await
+        .with_context(|| format!("read back; {}", log.hint()))
+    }
+
+    /// FSA2 round E (FSA1 class 10): a prompt the user typed while a turn
+    /// ran reaches the transcript as a `queued_command` attachment, not as a
+    /// `user` record. It converts to a user message at its place in the
+    /// thread, and survives a round trip through Agent Harbor's Claude Code
+    /// writer. The queue's log converts to nothing, and the PR link beside it
+    /// to session metadata, which is no conversation turn
+    /// (`class10_a_pr_link_reaches_the_ahr_beside_the_sessions_identity`).
+    /// Before this round the prompt was an `Unknown` event and was lost.
+    #[tokio::test]
+    async fn class10_a_queued_prompt_converts_and_survives_a_round_trip() -> Result<()> {
+        let log = SessionFileTestLog::new("class10-queued-command")?;
+        let session = read_claude_fixture("queued-command.jsonl", &log).await?;
+        let expected = vec![
+            "user:Read the demo notes.",
+            "Read:ok:demo notes",
+            "user:Then list the tests.",
+            "assistant:The notes are short; there are two tests.",
+        ];
+        assert_eq!(
+            timeline_conversation(&session.timeline),
+            expected,
+            "{}",
+            log.hint()
+        );
+
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude-code/queued-command.jsonl");
+        let temp = TempDir::new()?;
+        let output = temp.path().join("0b0e2f8e-e0e0-4e0e-8e0e-0000000000e0.jsonl");
+        let read_back = round_trip(
+            &source,
+            SessionFileAgent::ClaudeCode,
+            SessionFileAgent::ClaudeCode,
+            &output,
+            &log,
+        )
+        .await?;
+        assert_eq!(
+            timeline_conversation(&read_back.timeline),
+            expected,
+            "{}",
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// FSA2 round E review: a Claude Code `pr-link` record reaches the AHR
+    /// as a metadata-only `SessionInfo` that carries the PR URL, and reading
+    /// the AHR back keeps it. The session's identity is not displaced: the
+    /// AHR still opens with the `SessionInfo` that names the session's ID
+    /// and cwd, which the writer adds because no event of a Claude Code
+    /// timeline names the session. Before the review the link was an
+    /// `Unknown` event and the PR URL was in no AHR event; without the
+    /// writer's rule, the link would have suppressed the identity header.
+    ///
+    /// The native writers write no `SessionInfo` (each format records its
+    /// own header), so a conversion back to a Claude Code transcript does
+    /// not carry the link; the AHR is the archive that keeps it.
+    #[tokio::test]
+    async fn class10_a_pr_link_reaches_the_ahr_beside_the_sessions_identity() -> Result<()> {
+        let log = SessionFileTestLog::new("class10-pr-link-ahr")?;
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude-code/queued-command.jsonl");
+        let temp = TempDir::new()?;
+        let output = temp.path().join("imported.ahr");
+        import_native_session_file_to_ahr(
+            &source,
+            Some(SessionFileAgent::ClaudeCode),
+            Some(&output),
+        )
+        .await
+        .with_context(|| format!("import; {}", log.hint()))?;
+        let timeline = recorded_timeline(&output)?;
+        log.append(format!("ahr timeline={timeline:#?}"))?;
+
+        let session_infos: Vec<&ObservedEventKind> = timeline
+            .events
+            .iter()
+            .map(|event| &event.kind)
+            .filter(|kind| matches!(kind, ObservedEventKind::SessionInfo { .. }))
+            .collect();
+        assert_eq!(session_infos.len(), 2, "{}", log.hint());
+        assert!(
+            matches!(
+                timeline.events.first().map(|event| &event.kind),
+                Some(ObservedEventKind::SessionInfo { session_id, cwd, .. })
+                    if session_id == "00000000-0000-4000-8000-0000000000e2"
+                        && cwd == "/workspace/demo"
+            ),
+            "the AHR opens with the session's identity; {}",
+            log.hint()
+        );
+        assert_eq!(
+            timeline.session.session_id,
+            "00000000-0000-4000-8000-0000000000e2",
+            "{}",
+            log.hint()
+        );
+        assert_eq!(timeline.session.cwd, PathBuf::from("/workspace/demo"));
+        let links: Vec<&str> =
+            session_infos.iter().filter_map(|kind| kind.linked_pull_request_url()).collect();
+        assert_eq!(
+            links,
+            vec!["https://example.invalid/demo/pull/7"],
+            "{}",
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// FSA2 round E (FSA1 class 10): a Grok server-side web search
+    /// (`backend_tool_call`) converts to the call and its result, the
+    /// sources' URLs, and survives a round trip through Agent Harbor's Grok
+    /// writer. The system prompt and the encrypted reasoning convert to
+    /// nothing. Before this round the search was an `Unknown` event.
+    #[tokio::test]
+    async fn class10_a_grok_backend_tool_call_converts_and_survives_a_round_trip() -> Result<()> {
+        let log = SessionFileTestLog::new("class10-grok-backend-tool-call")?;
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/grok/backend-tool-call/chat_history.jsonl");
+        let session = read_native_session(
+            &source,
+            NativeReadOptions {
+                source_agent: Some(SessionFileAgent::Grok),
+                ..NativeReadOptions::default()
+            },
+        )
+        .await
+        .with_context(|| format!("read; {}", log.hint()))?;
+        log.append(format!("events={:#?}", session.events))?;
+        let expected = vec![
+            "user:Search the web for the demo project.",
+            "web_search:ok:https://example.invalid/demo\nhttps://example.invalid/demo/docs",
+            "assistant:The demo project has a website and docs.",
+        ];
+        assert_eq!(
+            timeline_conversation(&session.timeline),
+            expected,
+            "{}",
+            log.hint()
+        );
+        assert!(session.orphan_tool_results.is_empty(), "{}", log.hint());
+
+        let temp = TempDir::new()?;
+        let directory = temp.path().join("0b0e2f8e-e0e0-4e0e-8e0e-0000000000e0");
+        std::fs::create_dir_all(&directory)?;
+        let read_back = round_trip(
+            &source,
+            SessionFileAgent::Grok,
+            SessionFileAgent::Grok,
+            &directory.join("chat_history.jsonl"),
+            &log,
+        )
+        .await?;
+        assert_eq!(
+            timeline_conversation(&read_back.timeline),
+            expected,
             "{}",
             log.hint()
         );

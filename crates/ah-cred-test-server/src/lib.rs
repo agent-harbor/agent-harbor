@@ -31,6 +31,7 @@
 //! counterpart verifies against. No secret material is ever written by this
 //! crate.
 
+pub mod claude_login;
 pub mod inference;
 pub mod live_secret;
 pub mod quarantine;

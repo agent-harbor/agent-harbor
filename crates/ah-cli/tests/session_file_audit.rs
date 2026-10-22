@@ -687,15 +687,18 @@ fn planted_faults_are_counted_per_file_and_never_leak_content() {
     let mut log = FailureLog::new("session_file_audit", "planted_faults");
     let mut fixture = Fixture::new();
     fixture.add_clean_sessions(&mut log);
-    // A malformed record and an unknown record type in an otherwise good
-    // session, in a project directory named after a secret working directory.
+    // A malformed record, a record the converter ignores by design and an
+    // unknown record type in an otherwise good session, in a project
+    // directory named after a secret working directory.
     let summary = json!({"type": "summary", "summary": SECRET, "leafUuid": "c4"}).to_string();
+    let future = json!({"type": "a-future-record", "note": SECRET}).to_string();
     fixture.add_claude(
         &format!(".claude/projects/-work-{SECRET}/0b0e2f8e-1111-4111-8111-000000000011.jsonl"),
         &format!("/work/{SECRET}"),
         &[
             format!("{{\"type\":\"user\",\"message\":\"{SECRET} torn"),
             summary,
+            future,
         ],
     );
     // A record type the AntiGravity converter does not know, carrying the
@@ -828,7 +831,11 @@ fn planted_faults_are_counted_per_file_and_never_leak_content() {
     );
     assert_eq!(
         claude["unknown_records"], 1,
-        "the summary record is unknown"
+        "the record of a type Claude Code does not write is unknown"
+    );
+    assert_eq!(
+        claude["ignored_records"], 1,
+        "the summary record is ignored by design"
     );
     assert_eq!(report["failures"], 3, "panic + abort + malformed record");
     let codex = agent_counts(&report, "codex");
@@ -865,9 +872,16 @@ fn planted_faults_are_counted_per_file_and_never_leak_content() {
             .unwrap_or_else(|| panic!("an unknown-record class for {agent}"))
     };
     let unknown = unknown_of("claude-code");
-    assert_eq!(unknown["signature"], "type=summary");
-    assert_eq!(unknown["fields"], json!(["leafUuid", "summary", "type"]));
+    assert_eq!(unknown["signature"], "type=a-future-record");
+    assert_eq!(unknown["fields"], json!(["note", "type"]));
     assert_eq!(unknown["failure"], false);
+    let ignored = classes
+        .iter()
+        .find(|class| class["kind"] == "ignored" && class["agent"] == "claude-code")
+        .expect("an ignored class for claude-code");
+    assert_eq!(ignored["signature"], "type=summary reason=session-metadata");
+    assert_eq!(ignored["fields"], json!(["leafUuid", "summary", "type"]));
+    assert_eq!(ignored["failure"], false);
     let agy_unknown = unknown_of("anti-gravity");
     assert_eq!(agy_unknown["signature"], "type=NEW_STEP_KIND");
     assert_eq!(
@@ -999,7 +1013,10 @@ fn codex_record_shapes_from_the_fleet_read_without_parse_failures() {
     // The header, both prompts and the answer.
     assert_eq!(codex["converted_records"], 4);
     assert_eq!(codex["unknown_records"], 1);
-    assert_eq!(codex["no_event_records"], 6);
+    // Skipped by design: `ignored`, with the converter's reason. Only the
+    // prompt copy without its prompt may be a lost record: `no-event`.
+    assert_eq!(codex["ignored_records"], 5);
+    assert_eq!(codex["no_event_records"], 1);
 
     let classes = report["classes"].as_array().expect("classes");
     let mut signatures: Vec<(String, String, bool)> = classes
@@ -1020,30 +1037,30 @@ fn codex_record_shapes_from_the_fleet_read_without_parse_failures() {
         signatures,
         vec![
             (
-                "no-event".to_string(),
+                "ignored".to_string(),
                 format!("{user_message} reason=empty-content"),
                 false
             ),
             (
-                "no-event".to_string(),
+                "ignored".to_string(),
                 format!("{user_message} reason=environment-context"),
+                false
+            ),
+            (
+                "ignored".to_string(),
+                "payload.type=user_message type=event_msg reason=user-message-event paired=yes"
+                    .to_string(),
+                false
+            ),
+            (
+                "ignored".to_string(),
+                "type=inter_agent_communication_metadata reason=inter-agent-metadata".to_string(),
                 false
             ),
             (
                 "no-event".to_string(),
                 "payload.type=user_message type=event_msg reason=user-message-event paired=no"
                     .to_string(),
-                false
-            ),
-            (
-                "no-event".to_string(),
-                "payload.type=user_message type=event_msg reason=user-message-event paired=yes"
-                    .to_string(),
-                false
-            ),
-            (
-                "no-event".to_string(),
-                "type=inter_agent_communication_metadata reason=inter-agent-metadata".to_string(),
                 false
             ),
             (
@@ -1139,7 +1156,8 @@ fn codex_freeform_and_hosted_tool_items_convert_and_pair() {
     assert_eq!(codex["converted_records"], 8, "{report:#}");
     assert_eq!(codex["unknown_records"], 0, "{report:#}");
     assert_eq!(codex["orphan_tool_results"], 0, "{report:#}");
-    assert_eq!(codex["no_event_records"], 1, "{report:#}");
+    assert_eq!(codex["no_event_records"], 0, "{report:#}");
+    assert_eq!(codex["ignored_records"], 1, "{report:#}");
     let signatures: Vec<&str> = report["classes"]
         .as_array()
         .expect("classes")
@@ -1286,7 +1304,10 @@ fn antigravity_trajectory_stores_are_discovered_once_and_convert() {
     // A: 4 steps, B: 3, C: 3 transcript lines.
     assert_eq!(agy["records"], 10, "{report:#}");
     assert_eq!(agy["converted_records"], 8, "{report:#}");
-    assert_eq!(agy["no_event_records"], 2, "{report:#}");
+    // The cleared planner step and the prior-conversation digest: skipped
+    // by design, with their reasons (FSA2 round E counts them as ignored).
+    assert_eq!(agy["ignored_records"], 2, "{report:#}");
+    assert_eq!(agy["no_event_records"], 0, "{report:#}");
     assert_eq!(agy["unknown_records"], 0, "{report:#}");
     assert_eq!(agy["orphan_tool_results"], 0, "{report:#}");
     assert_eq!(agy["sessions_without_timestamps"], 0, "{report:#}");
@@ -1568,4 +1589,143 @@ fn antigravity_lossy_transcript_yields_to_its_store() {
     assert_eq!(agy["orphan_tool_results"], 0, "{report:#}");
     assert_eq!(agy["sessions_without_timestamps"], 0, "{report:#}");
     assert_eq!(report["store_files"]["anti-gravity"]["db"], 1, "{report:#}");
+}
+
+/// FSA2 round E (FSA1 class 10), through the real audit: records each
+/// reader knows and deliberately does not convert are counted as `ignored`,
+/// each class under the reader's documented reason, and not as `unknown` or
+/// `no-event`; a record type, `system` subtype or attachment kind the reader
+/// does not know stays `unknown`. The shapes this round converts (a Claude
+/// Code `queued_command` prompt and `pr-link`, a Grok server-side web
+/// search) are `converted`. Every planted value, the secret marker included, stays out
+/// of the report.
+#[test]
+fn class10_records_not_converted_by_design_are_ignored_by_reason() {
+    let mut log = FailureLog::new("session_file_audit", "class10_ignored");
+    let mut fixture = Fixture::new();
+    let attachment = |kind: &str, extra: Value| {
+        let mut body = json!({"type": kind, "content": SECRET});
+        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            body.extend(extra.clone());
+        }
+        json!({"type": "attachment", "attachment": body, "uuid": format!("a-{kind}"),
+               "parentUuid": "c4", "timestamp": "2026-10-01T00:00:05.000Z"})
+        .to_string()
+    };
+    fixture.add_claude(
+        ".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-0000000000e1.jsonl",
+        "/work/proj",
+        &[
+            json!({"type": "pr-link", "prNumber": 7, "prUrl": format!("https://example.invalid/{SECRET}/pull/7"),
+                   "prRepository": SECRET, "sessionId": "s"})
+            .to_string(),
+            json!({"type": "queue-operation", "operation": "enqueue", "content": SECRET}).to_string(),
+            json!({"type": "last-prompt", "lastPrompt": SECRET}).to_string(),
+            json!({"type": "system", "subtype": "turn_duration", "durationMs": 1, "uuid": "s1",
+                   "parentUuid": "c4"})
+            .to_string(),
+            attachment("total_tokens_reminder", json!({})),
+            attachment("hook_success", json!({"stdout": SECRET})),
+            attachment("queued_command", json!({"prompt": format!("queued {SECRET}"),
+                                                "commandMode": "prompt", "origin": {"kind": "human"}})),
+            json!({"type": "a-future-record", "note": SECRET}).to_string(),
+            attachment("a_future_attachment", json!({})),
+        ],
+    );
+    fixture.write(
+        "grok",
+        ".grok/sessions/%2Fwork%2Fproj/0b0e2f8e-5555-4555-8555-0000000000e5/chat_history.jsonl",
+        &jsonl(&[
+            json!({"type": "system", "content": SECRET}),
+            json!({"type": "user", "content": [{"type": "text", "text": format!("search {SECRET}")}]}),
+            json!({"type": "backend_tool_call", "kind": {"tool_type": "web_search", "id": "ws_1",
+                   "status": "completed", "action": {"type": "search", "query": SECRET,
+                   "sources": [{"type": "url", "url": format!("https://example.invalid/{SECRET}")}]}}}),
+            json!({"type": "assistant", "content": format!("found {SECRET}")}),
+        ]),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(&output, "audit --json of class 10 records", &fixture.root);
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let claude = agent_counts(&report, "claude-code");
+    // The base session's four records, the queued prompt and the PR link
+    // (a metadata-only `SessionInfo`, whose URL is the session's one URL in
+    // the index text).
+    assert_eq!(claude["converted_records"], 6, "{report:#}");
+    assert_eq!(claude["ignored_records"], 5, "{report:#}");
+    assert_eq!(claude["index_urls"], 1, "{report:#}");
+    assert_eq!(claude["ahr_count_mismatches"], 0, "{report:#}");
+    assert_eq!(claude["unknown_records"], 2, "{report:#}");
+    assert_eq!(claude["no_event_records"], 0, "{report:#}");
+    let grok = agent_counts(&report, "grok");
+    assert_eq!(grok["converted_records"], 3, "{report:#}");
+    assert_eq!(grok["ignored_records"], 1, "{report:#}");
+    assert_eq!(grok["unknown_records"], 0, "{report:#}");
+    assert_eq!(grok["orphan_tool_results"], 0, "{report:#}");
+
+    let mut classes: Vec<(String, String, String)> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .map(|class| {
+            (
+                class["agent"].as_str().unwrap_or_default().to_string(),
+                class["kind"].as_str().unwrap_or_default().to_string(),
+                class["signature"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    classes.sort();
+    let class = |agent: &str, kind: &str, signature: &str| {
+        (agent.to_string(), kind.to_string(), signature.to_string())
+    };
+    assert_eq!(
+        classes,
+        vec![
+            class(
+                "claude-code",
+                "ignored",
+                "attachment.type=hook_success type=attachment reason=injected-context"
+            ),
+            class(
+                "claude-code",
+                "ignored",
+                "attachment.type=total_tokens_reminder type=attachment reason=runtime-state"
+            ),
+            class(
+                "claude-code",
+                "ignored",
+                "subtype=turn_duration type=system reason=ui-notice"
+            ),
+            class(
+                "claude-code",
+                "ignored",
+                "type=last-prompt reason=session-metadata"
+            ),
+            class(
+                "claude-code",
+                "ignored",
+                "type=queue-operation reason=queue-log"
+            ),
+            class(
+                "claude-code",
+                "unknown",
+                "attachment.type=a_future_attachment type=attachment"
+            ),
+            class("claude-code", "unknown", "type=a-future-record"),
+            class("grok", "ignored", "type=system reason=instructions"),
+        ],
+        "{report:#}"
+    );
+
+    let text = fixture.audit_text(&mut log, None);
+    assert_no_content(&text, "audit of class 10 records", &fixture.root);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("Records not converted by design (ignored), by reason:")
+            && text.contains("reason=queue-log"),
+        "the text report lists the ignored classes apart"
+    );
 }

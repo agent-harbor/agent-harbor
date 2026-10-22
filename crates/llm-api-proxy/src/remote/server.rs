@@ -56,9 +56,19 @@
 //! the function the CA's name constraints are generated from, so the proxy
 //! cannot route a host its CA cannot sign for. `--route HOST=URL` may only
 //! change the upstream of a host already in that table (tests point it at a
-//! loopback simulator); it can never add a host. (`serve-remote` hands a
-//! `--route` for a held login's token endpoint host, `auth.openai.com` or
-//! `auth.x.ai`, to the held-login refresher instead; it is no route.)
+//! loopback simulator); it can never add a host.
+//!
+//! The token endpoint hosts of held logins (`auth.openai.com`, `auth.x.ai`)
+//! are in that table, but nothing a device sends there is forwarded: their
+//! connections get [`super::auth_host::AuthHostHooks`], which answer a
+//! placeholder refresh and the issuer's discovery document themselves and
+//! refuse everything else. A `--route` for one of them redirects the proxy's
+//! own refreshes (`serve-remote` hands it to the held-login refresher) and
+//! its issuer-document fetches. A CA generated before these hosts joined the
+//! table does not permit them: the listener then keeps serving every other
+//! host, routes neither auth host, and refuses a capture session for a held
+//! login with `remote_proxy_ca_rotation_required` until the CA is rotated
+//! (decision Q26).
 //!
 //! # Revocation
 //!
@@ -115,6 +125,7 @@ use super::auth::{
     AuthFailure, AuthenticatedDevice, DeviceToken, DeviceTokenVerifier, TokenRejection,
     TokenVerdict, authenticate, proxy_credentials,
 };
+use super::auth_host::{AuthHostHooks, CA_ROTATION_REQUIRED, IssuerUpstream, is_auth_host};
 use super::ca::PublicName;
 use super::capture::{
     CaptureSessionError, CaptureSessionIssued, CaptureSessionLimits, CaptureSessions,
@@ -280,6 +291,8 @@ struct Settings {
     public_names: Vec<PublicName>,
     routes: HashMap<String, MitmRoute>,
     upstream_ca_cert_path: Option<PathBuf>,
+    /// Where the auth hosts' discovery documents are fetched from.
+    issuers: Arc<IssuerUpstream>,
 }
 
 /// Everything derived from one CA: the listener's TLS acceptor, the
@@ -289,16 +302,36 @@ struct Generation {
     ca_json: Vec<u8>,
     listener_acceptor: TlsAcceptor,
     interceptor: MitmInterceptor,
+    /// Whether the CA permits the token endpoint hosts of held logins
+    /// ([`ah_domain_types::REMOTE_PROXY_AUTH_HOSTS`]). A CA generated before
+    /// they joined the intercepted set does not: the listener then routes
+    /// neither of them and refuses a capture session for a held login with
+    /// [`CA_ROTATION_REQUIRED`] until `serve-remote rotate-ca` (decision Q26).
+    auth_hosts_permitted: bool,
 }
 
 impl Generation {
     fn build(ca: ProxyCa, settings: &Settings) -> anyhow::Result<Self> {
         // The interceptor issues one leaf for every routed host; a CA that
         // does not permit one of them would make every device reject it.
+        // The auth hosts are the exception (decision Q26): a CA from before
+        // they joined the intercepted set keeps serving everything else, and
+        // the auth hosts are not routed until the CA is rotated.
         let constraints = &ca.metadata().name_constraints;
-        if let Some(host) =
-            settings.routes.keys().find(|host| !dns_name_permitted(constraints, host))
-        {
+        let auth_hosts_permitted = ah_domain_types::REMOTE_PROXY_AUTH_HOSTS
+            .iter()
+            .all(|host| dns_name_permitted(constraints, host));
+        let mut routes = settings.routes.clone();
+        if !auth_hosts_permitted {
+            routes.retain(|host, _| !is_auth_host(host));
+            tracing::warn!(
+                sha256 = %ca.metadata().sha256,
+                "the proxy CA predates the token endpoint hosts of held logins (auth.openai.com, \
+                 auth.x.ai) in its name constraints; held Codex and grok accounts are refused \
+                 ({CA_ROTATION_REQUIRED}) until `llm-api-proxy serve-remote rotate-ca`"
+            );
+        }
+        if let Some(host) = routes.keys().find(|host| !dns_name_permitted(constraints, host)) {
             return Err(anyhow!(
                 "the CA does not permit routed host {host}; rotate the CA"
             ));
@@ -330,7 +363,7 @@ impl Generation {
                 listen_addr: settings.listen_addr,
                 ca_cert_path: PathBuf::new(),
                 ca_key_path: PathBuf::new(),
-                routes: settings.routes.clone(),
+                routes,
                 upstream_ca_cert_path: settings.upstream_ca_cert_path.clone(),
                 enable_http2: true,
                 capture_tx: None,
@@ -359,6 +392,7 @@ impl Generation {
             ca_json,
             listener_acceptor: TlsAcceptor::from(Arc::new(tls_config)),
             interceptor,
+            auth_hosts_permitted,
         })
     }
 }
@@ -493,11 +527,28 @@ impl RemoteProxyServer {
         if config.public_names.is_empty() {
             return Err(RemoteProxyError::NoPublicNames);
         }
+        // The auth hosts' `--route` overrides point the proxy's discovery
+        // fetches at simulated issuers too; nothing else goes to them.
+        let auth_overrides: HashMap<String, String> = config
+            .route_overrides
+            .iter()
+            .filter(|route| is_auth_host(&route.host))
+            .map(|route| (route.host.clone(), route.upstream_base_url.clone()))
+            .collect();
+        let upstream_ca_pem = match &config.upstream_ca_cert_path {
+            Some(path) => Some(std::fs::read(path).map_err(|error| {
+                RemoteProxyError::Tls(anyhow!("read the upstream CA {}: {error}", path.display()))
+            })?),
+            None => None,
+        };
+        let issuers = IssuerUpstream::new(&auth_overrides, upstream_ca_pem.as_deref())
+            .map_err(|error| RemoteProxyError::Tls(error.context("build the issuer client")))?;
         let settings = Settings {
             listen_addr: config.listen_addr,
             routes: remote_routes(&config.route_overrides)?,
             public_names: config.public_names,
             upstream_ca_cert_path: config.upstream_ca_cert_path,
+            issuers: Arc::new(issuers),
         };
         let capture_root = config.state_dir.clone();
         let state = CaStateDir::new(config.state_dir);
@@ -679,7 +730,7 @@ async fn handle_connection(
     let read = tokio::time::timeout_at(read_deadline, read_http11_body(&mut tls, head)).await;
     let request = request_read_step(&mut tls, read).await?;
     if request.target == WELL_KNOWN_CAPTURE_SESSIONS {
-        serve_capture_session_request(&shared, tls, &request, &device).await
+        serve_capture_session_request(&shared, &generation, tls, &request, &device).await
     } else if request.method.eq_ignore_ascii_case("CONNECT") {
         serve_connect(&shared, &generation, tls, &request, &device).await
     } else {
@@ -806,14 +857,12 @@ impl Refusal {
     }
 }
 
-/// The upstream injection for a connection of `device` to `host`: its
-/// capture session, and the session's account resolved to a credential that
-/// belongs to `host`. Nothing upstream is touched.
-async fn connection_injection(
+/// The capture session a proxied request of `device` names, bound to the
+/// device and its token.
+fn bound_session(
     shared: &Shared,
     device: &AuthenticatedDevice,
-    host: &str,
-) -> Result<Arc<ConnectionInjection>, Refusal> {
+) -> Result<Arc<super::capture::CaptureSession>, Refusal> {
     let Some(session_id) = device.capture_session_id.as_deref() else {
         return Err(Refusal {
             status: 403,
@@ -825,14 +874,67 @@ async fn connection_injection(
             retry_after_secs: None,
         });
     };
-    let session = shared.capture_sessions.bind(session_id, device).map_err(|error| {
+    shared.capture_sessions.bind(session_id, device).map_err(|error| {
         tracing::info!(
             device_id = %device.identity.device_id,
             code = error.code(),
             "refused a request naming an unusable capture session"
         );
         Refusal::capture_session(&error)
-    })?;
+    })
+}
+
+/// The refusal of a held login while the CA predates the auth hosts
+/// (decision Q26).
+fn ca_rotation_required() -> Refusal {
+    Refusal {
+        status: 502,
+        reason: "Bad Gateway",
+        code: CA_ROTATION_REQUIRED,
+        message: "the remote LLM proxy's CA does not permit the token endpoint hosts of held \
+                  logins (auth.openai.com, auth.x.ai), so a held Codex or grok login cannot be \
+                  served; run `llm-api-proxy serve-remote rotate-ca` on the proxy host, then \
+                  launch again"
+            .to_string(),
+        retry_after_secs: None,
+    }
+}
+
+/// The request hooks for a connection of `device` to `host`: on an auth
+/// host the proxy's own answers ([`AuthHostHooks`]), on a provider host the
+/// upstream injection ([`connection_injection`]).
+async fn connection_hooks(
+    shared: &Shared,
+    generation: &Generation,
+    device: &AuthenticatedDevice,
+    host: &str,
+) -> Result<Arc<dyn crate::mitm::UpstreamRequestHooks>, Refusal> {
+    if is_auth_host(host) {
+        if !generation.auth_hosts_permitted {
+            return Err(ca_rotation_required());
+        }
+        let session = bound_session(shared, device)?;
+        return Ok(Arc::new(AuthHostHooks::new(
+            session,
+            shared.credentials.clone(),
+            device.identity.device_id.clone(),
+            shared.settings.issuers.clone(),
+        )));
+    }
+    let injection: Arc<dyn crate::mitm::UpstreamRequestHooks> =
+        connection_injection(shared, device, host).await?;
+    Ok(injection)
+}
+
+/// The upstream injection for a connection of `device` to `host`: its
+/// capture session, and the session's account resolved to a credential that
+/// belongs to `host`. Nothing upstream is touched.
+async fn connection_injection(
+    shared: &Shared,
+    device: &AuthenticatedDevice,
+    host: &str,
+) -> Result<Arc<ConnectionInjection>, Refusal> {
+    let session = bound_session(shared, device)?;
     let refuse = |error: InjectionError| {
         tracing::info!(
             device_id = %device.identity.device_id,
@@ -867,8 +969,14 @@ async fn connection_injection(
 /// selection, check it resolves to a credential now (so a launch fails
 /// before its agent starts rather than on its first request), and issue a
 /// session bound to the device and token.
+///
+/// For a login this host holds, the answer carries the `placeholder`
+/// descriptor the device writes its agent's placeholder login from, and the
+/// session is refused with [`CA_ROTATION_REQUIRED`] while the CA does not
+/// permit the auth hosts the agent's own refresh would reach.
 async fn serve_capture_session_request<S>(
     shared: &Shared,
+    generation: &Generation,
     mut stream: S,
     request: &RawHttpRequest,
     device: &AuthenticatedDevice,
@@ -892,15 +1000,29 @@ where
         Ok(parsed) => parsed,
         Err(error) => return Refusal::capture_session(&error).send(&mut stream).await,
     };
-    if let Err(error) = shared.credentials.resolve(&selection).await {
-        tracing::info!(
+    let credential = match shared.credentials.resolve(&selection).await {
+        Ok(credential) => credential,
+        Err(error) => {
+            tracing::info!(
+                device_id = %device.identity.device_id,
+                agent = %selection.agent.cli_arg(),
+                code = error.code(),
+                error = %error,
+                "refused a capture session: no upstream credential"
+            );
+            return Refusal::injection(&error).send(&mut stream).await;
+        }
+    };
+    let placeholder = credential.placeholder().cloned();
+    if placeholder.is_some() && !generation.auth_hosts_permitted {
+        tracing::warn!(
             device_id = %device.identity.device_id,
             agent = %selection.agent.cli_arg(),
-            code = error.code(),
-            error = %error,
-            "refused a capture session: no upstream credential"
+            account = %credential.account_name(),
+            code = CA_ROTATION_REQUIRED,
+            "refused a capture session for a held login: the CA predates the auth hosts"
         );
-        return Refusal::injection(&error).send(&mut stream).await;
+        return ca_rotation_required().send(&mut stream).await;
     }
     let session = match shared.capture_sessions.issue(device, &body) {
         Ok(session) => session,
@@ -915,6 +1037,7 @@ where
         capture_session_id = %record.capture_session_id,
         agent = %record.agent,
         account = record.account.as_deref().unwrap_or("<host default>"),
+        placeholder = placeholder.as_ref().map(|placeholder| placeholder.shape()).unwrap_or("none"),
         "issued capture session"
     );
     let issued = CaptureSessionIssued {
@@ -923,6 +1046,7 @@ where
         agent: record.agent.clone(),
         account: record.account.clone(),
         created_at: record.created_at,
+        placeholder,
     };
     let body = serde_json::to_vec(&issued).context("serialise capture session")?;
     respond(
@@ -969,6 +1093,13 @@ async fn serve_connect<S>(
 where
     S: tokio::io::AsyncRead + AsyncWrite + Unpin,
 {
+    // An auth host the current CA cannot sign for is refused with the
+    // reason, rather than as an unrouted host (decision Q26).
+    if connect_authority_host(&request.target).is_some_and(|host| is_auth_host(&host))
+        && !generation.auth_hosts_permitted
+    {
+        return ca_rotation_required().send(&mut stream).await;
+    }
     let decision = decide_connect(
         generation.interceptor.routes(),
         &request.target,
@@ -981,8 +1112,8 @@ where
                 .ok_or_else(|| anyhow!("CONNECT target is not host:port"))?;
             // Resolved before the 200: a tunnel that would carry no
             // credential, or another provider's, is never opened.
-            let injection = match connection_injection(shared, device, &host).await {
-                Ok(injection) => injection,
+            let hooks = match connection_hooks(shared, generation, device, &host).await {
+                Ok(hooks) => hooks,
                 Err(refusal) => return refusal.send(&mut stream).await,
             };
             stream
@@ -991,7 +1122,7 @@ where
                 .context("write CONNECT response")?;
             // The tunnel is bound to the host it was authorised for: neither
             // the inner SNI nor any request's Host may name another one.
-            generation.interceptor.serve_connect_tunnel(stream, &host, injection).await
+            generation.interceptor.serve_connect_tunnel(stream, &host, hooks).await
         }
         // Unreachable under `DenyUnrouted`. The policy alone decides, so the
         // listener's behaviour cannot drift from the policy it names.
@@ -1047,6 +1178,9 @@ where
         )
         .await;
     };
+    if is_auth_host(&host) && !generation.auth_hosts_permitted {
+        return ca_rotation_required().send(&mut stream).await;
+    }
     if !generation.interceptor.routes().contains_key(&host) {
         tracing::info!(
             device_id = %device.identity.device_id,
@@ -1062,16 +1196,14 @@ where
         )
         .await;
     }
-    let injection = match connection_injection(shared, device, &host).await {
-        Ok(injection) => injection,
+    let hooks = match connection_hooks(shared, generation, device, &host).await {
+        Ok(hooks) => hooks,
         Err(refusal) => return refusal.send(&mut stream).await,
     };
     request.host = host;
     request.target = path;
-    if let Err(error) = generation
-        .interceptor
-        .serve_http11_request(&mut stream, request, injection)
-        .await
+    if let Err(error) =
+        generation.interceptor.serve_http11_request(&mut stream, request, hooks).await
     {
         let _ = write_error_response(&mut stream, 502, "Bad Gateway").await;
         return Err(error);

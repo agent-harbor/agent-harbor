@@ -592,8 +592,19 @@ fn process_enumeration_and_signal_isolation() {
     let tag = format!("{}", std::process::id());
     let mut marker = host_marker(&tag);
     let pid = marker.id();
+    // One `grep` over every `/proc/<pid>/cmdline`, not a `tr` fork per
+    // process: the host control scans every host process, and forking once
+    // for each (~1900 on a CI host) took 74 s at load ~300, past nextest's
+    // cap. `-z` splits cmdline at its NULs and `-x` matches a whole argv
+    // element, so the hit is the marker's `3600.<tag>` argument and nothing
+    // else. The pattern is written `3600[.]<tag>` so neither grep's own argv
+    // nor the `sh -c` script can match it. grep's exit status alone cannot
+    // tell "no match" from "could not scan" (a process exiting mid-scan
+    // makes it 2), so a scan that cannot run at all (no grep, no /proc
+    // entries) is reported as `error` up front and never reads as
+    // "invisible".
     let enumerate = format!(
-        "vis=no; for f in /proc/[0-9]*/cmdline; do [ \"$(tr '\\0' ' ' < \"$f\" 2>/dev/null)\" = \"sleep 3600.{tag} \" ] && vis=yes; done; echo visible=$vis"
+        "set -- /proc/[0-9]*/cmdline; if ! command -v grep >/dev/null || [ ! -e \"$1\" ]; then vis=error; elif grep -qszx '3600[.]{tag}' \"$@\"; then vis=yes; else vis=no; fi; echo visible=$vis"
     );
     let script = format!(
         "{enumerate}; if kill -0 {pid} 2>/dev/null; then echo signal=allowed; else echo signal=denied; fi; kill -KILL {pid} 2>/dev/null; true"

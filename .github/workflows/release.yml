@@ -407,7 +407,16 @@ jobs:
   # --------------------------------------------------------------------------
   build-portable-linux-aarch64:
     name: Build portable Linux binaries (aarch64)
-    runs-on: eph-linux-arm64
+    # Runner-mode switch, inline form (metacraft-dev-guidelines
+    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
+    # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
+    # resolves to the self-hosted route. That route is still the m3 scale-set
+    # NAME, not the [self-hosted, linux, arm64] label array: a scale set is
+    # matched by its exact name only, and agent-harbor has no ARM capability
+    # pool (infra central-garm.nix serves m3's ARM pools to metacraft-labs
+    # alone), so the label array would match no runner and queue forever. Move
+    # to the array in the same change that gives agent-harbor an ARM pool.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64' }}
 
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
@@ -570,7 +579,16 @@ jobs:
 
   build-electron-linux-arm64:
     name: Build Electron Linux (arm64)
-    runs-on: eph-linux-arm64
+    # Runner-mode switch, inline form (metacraft-dev-guidelines
+    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
+    # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
+    # resolves to the self-hosted route. That route is still the m3 scale-set
+    # NAME, not the [self-hosted, linux, arm64] label array: a scale set is
+    # matched by its exact name only, and agent-harbor has no ARM capability
+    # pool (infra central-garm.nix serves m3's ARM pools to metacraft-labs
+    # alone), so the label array would match no runner and queue forever. Move
+    # to the array in the same change that gives agent-harbor an ARM pool.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64' }}
 
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
@@ -759,7 +777,16 @@ jobs:
 
   build-docker-arm64:
     name: Build Docker image (arm64)
-    runs-on: eph-linux-arm64
+    # Runner-mode switch, inline form (metacraft-dev-guidelines
+    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
+    # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
+    # resolves to the self-hosted route. That route is still the m3 scale-set
+    # NAME, not the [self-hosted, linux, arm64] label array: a scale set is
+    # matched by its exact name only, and agent-harbor has no ARM capability
+    # pool (infra central-garm.nix serves m3's ARM pools to metacraft-labs
+    # alone), so the label array would match no runner and queue forever. Move
+    # to the array in the same change that gives agent-harbor an ARM pool.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64' }}
     permissions:
       contents: read
       packages: write
@@ -1463,7 +1490,12 @@ jobs:
   # --------------------------------------------------------------------------
   build-windows-x64:
     name: Build Windows installers (x64)
-    runs-on: eph-win-x64-release
+    # Runner-mode switch, inline form (see ci.yml's Windows jobs, which use the
+    # same labels). Not `eph-win-x64-release`: since the capability-pools
+    # cutover that name is only a second alias on the same pool, so it
+    # reserves nothing, and the guidelines retire it ("Do not name it").
+    # GitHub-hosted runners cap a job at 360 minutes, below timeout-minutes.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Without this the job gets GitHub's default 360 minutes, and the 0.6.2 dry
     # run (37703648951) used all of them on an uncached build: 2h40 for
     # `yarn install` alone, then 3h in the NSIS/MSI build when it was cut off.
@@ -1641,7 +1673,16 @@ jobs:
 
   build-windows-arm64:
     name: Build Windows installers (arm64)
-    runs-on: eph-win-arm64
+    # Runner-mode switch, inline form (metacraft-dev-guidelines
+    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
+    # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
+    # resolves to the self-hosted route. That route is still the m3 scale-set
+    # NAME, not the [self-hosted, windows, arm64] label array: a scale set is
+    # matched by its exact name only, and agent-harbor has no ARM capability
+    # pool (infra central-garm.nix serves m3's ARM pools to metacraft-labs
+    # alone), so the label array would match no runner and queue forever. Move
+    # to the array in the same change that gives agent-harbor an ARM pool.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-11-arm' || 'eph-win-arm64' }}
     # No job-level timeout-minutes yet: no arm64 run has completed, so there is
     # no successful duration to size one from, and the pre-build steps alone
     # have taken up to ~230 min. The slow setup steps carry their own limits

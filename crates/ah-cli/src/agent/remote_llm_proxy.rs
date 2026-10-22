@@ -46,6 +46,9 @@ pub use ah_tui::record::{RECORD_LLM_PROXY_ENV, RecordedLlmProxy};
 use anyhow::Context as _;
 
 use crate::llm_proxy_client::{CaptureSessionParams, RemoteProxyClient};
+use ah_credentials::held_placeholder::PlaceholderDescriptor;
+
+mod held_placeholder;
 
 /// A launch in remote mode: the proxy and its trust anchors, and the layered
 /// configuration they were read from. The configuration is kept because the
@@ -377,6 +380,9 @@ struct PreparedRelay {
     ca_sha256: String,
     token: crate::llm_proxy_client::DeviceProxyToken,
     capture_session_id: String,
+    /// For an account whose login the proxy holds, the shape of the
+    /// placeholder login the agent runs with (`held_placeholder`).
+    placeholder: Option<PlaceholderDescriptor>,
 }
 
 /// Obtain the verified CA, the device token and a capture session for
@@ -399,12 +405,21 @@ async fn prepare_relay(
     match joined.filter(|joined| joined.url == url) {
         Some(joined) => {
             let (ca, token) = client.verified_ca_and_token().await.map_err(failed)?;
+            // The recorded launcher received the session's placeholder
+            // descriptor and handed it on; a malformed one fails the launch
+            // rather than starting the agent without its login.
+            let placeholder = joined
+                .placeholder
+                .map(serde_json::from_value::<PlaceholderDescriptor>)
+                .transpose()
+                .context("the recorded launch handed on an unreadable placeholder descriptor")?;
             Ok(PreparedRelay {
                 url,
                 ca_path: ca.path,
                 ca_sha256: ca.sha256,
                 token,
                 capture_session_id: joined.capture_session_id,
+                placeholder,
             })
         }
         None => {
@@ -415,6 +430,7 @@ async fn prepare_relay(
                 ca_sha256: prepared.ca.sha256,
                 token: prepared.token,
                 capture_session_id: prepared.capture_session.capture_session_id,
+                placeholder: prepared.capture_session.placeholder,
             })
         }
     }
@@ -465,6 +481,12 @@ pub async fn prepare_recorded_launch(
         RecordedLlmProxy {
             url: prepared.url,
             capture_session_id: prepared.capture_session_id,
+            placeholder: prepared
+                .placeholder
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .context("serialise the placeholder descriptor")?,
         }
         .to_env_value(),
     ))
@@ -505,9 +527,32 @@ pub async fn prepare_agent_command(
         "the remote LLM proxy needs the llm-api-proxy helper (next to ah, on PATH, or \
          AH_LLM_API_PROXY_BIN), and it was not found",
     )?;
+    // A login the proxy holds: the agent runs with a placeholder login of its
+    // own format and no API key (`held_placeholder`). The descriptor is
+    // checked before the agent is prepared.
+    if let Some(descriptor) = &relay.placeholder {
+        descriptor.validate_for(agent_software).context(
+            "the remote LLM proxy described a held login this agent cannot use; the launch is \
+             refused",
+        )?;
+    }
+    let config = match &relay.placeholder {
+        Some(_) => held_placeholder::held_login_config(config),
+        None => config,
+    };
     let mut prepared = agent.prepare_launch(config).await?;
     ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
     let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
+    let placeholder_home = match &relay.placeholder {
+        Some(descriptor) => Some(held_placeholder::write_placeholder_home(
+            prepared.as_std(),
+            agent_software,
+            descriptor,
+            &out_dir,
+            chrono::Utc::now(),
+        )?),
+        None => None,
+    };
     #[cfg(target_os = "linux")]
     let dial = in_linux_namespace_sandbox.then(|| launch.linux_sandbox_route().dial).flatten();
     #[cfg(not(target_os = "linux"))]
@@ -522,6 +567,7 @@ pub async fn prepare_agent_command(
         &proxy_bin,
         &out_dir,
         dial,
+        placeholder_home.as_ref(),
     )
 }
 
@@ -536,6 +582,7 @@ fn wrap_in_relay(
     proxy_bin: &str,
     out_dir: &Path,
     dial: Option<std::net::SocketAddr>,
+    placeholder_home: Option<&held_placeholder::PlaceholderHome>,
 ) -> anyhow::Result<tokio::process::Command> {
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("create the relay's directory {}", out_dir.display()))?;
@@ -614,6 +661,15 @@ fn wrap_in_relay(
             Some(value) => relay_command.env(key, value),
             None => relay_command.env_remove(key),
         };
+    }
+    // A held login: no credential variable at all (Codex would prefer an
+    // API key over the placeholder login), and the agent reads its
+    // configuration from the session-scoped directory holding it.
+    if let Some(home) = placeholder_home {
+        for key in held_placeholder::held_login_environment_removals() {
+            relay_command.env_remove(key);
+        }
+        relay_command.env(home.var, &home.dir);
     }
     Ok(relay_command)
 }

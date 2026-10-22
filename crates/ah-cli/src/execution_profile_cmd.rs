@@ -697,17 +697,24 @@ mod tests {
 
     /// The request `ah task --executor exec-a --executor exec-b` sends.
     fn executor_request() -> CreateTaskRequest {
-        let cli = crate::Cli::try_parse_from([
-            "ah",
-            "task",
-            "create",
-            "--prompt",
-            "run on the GPU box",
-            "--executor",
-            "exec-a",
-            "--executor",
-            "exec-b",
-        ])
+        // Parsed on the stack `ah` itself parses on: its `main` runs Clap on
+        // `run_on_entrypoint_stack`'s enlarged stack, and building and
+        // matching the whole `ah` command tree in a debug build needs more
+        // than a test thread's 2 MiB.
+        let cli = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-cli-parse", || {
+            crate::Cli::try_parse_from([
+                "ah",
+                "task",
+                "create",
+                "--prompt",
+                "run on the GPU box",
+                "--executor",
+                "exec-a",
+                "--executor",
+                "exec-b",
+            ])
+        })
+        .expect("spawn the ah CLI parse thread")
         .expect("ah task parses");
         let Some(crate::Commands::Task {
             subcommand: crate::task::TaskCommands::Create(args),

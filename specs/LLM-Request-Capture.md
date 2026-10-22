@@ -980,19 +980,21 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   route table is answered `403`, a path without the prefix `404`, and a path that would
   resolve to another origin (`//...`, a backslash) is refused. Requests whose
   upstream URL leaves the route's origin are not forwarded on either path.
-- The route table is exactly the intercepted provider host set, the same set
-  the CA's name constraints come from. `--route HOST=URL` changes the upstream
-  of a host already in that set (for simulated providers in tests) and is
-  refused for any other host, except the token endpoint hosts of held logins
-  (`auth.openai.com`, `auth.x.ai`): there it redirects only the proxy's own
-  refreshes of held logins and adds no route. `--upstream-ca-cert` adds a CA
-  trusted only by the upstream client (and by those refreshes).
+- The route table is exactly the intercepted host set, the same set the CA's
+  name constraints come from: the provider hosts plus the token endpoint
+  hosts of held logins (`auth.openai.com`, `auth.x.ai`), on which nothing is
+  forwarded (below). `--route HOST=URL` changes the upstream of a host
+  already in that set (for simulated providers in tests) and is refused for
+  any other host; for an auth host it redirects the proxy's own refreshes of
+  held logins and its fetches of the issuer's discovery document.
+  `--upstream-ca-cert` adds a CA trusted only by the upstream client (and by
+  those refreshes and fetches).
 
 On start the service prints
 `[llm-api-proxy] serve-remote listening on ADDR ca_sha256=HEX`; `rotate-ca`
 prints the new fingerprint and `rotated_at`.
 
-◐ **Held rotating logins.** ✓ The service serves Codex ChatGPT and Grok OIDC
+✓ **Held rotating logins.** The service serves Codex ChatGPT and Grok OIDC
 logins that the proxy host holds, refreshing them itself and injecting the
 current access token per request (`ah_credentials::held`,
 `crates/llm-api-proxy/tests/remote_held_logins.rs`). ✓ At start it marks the
@@ -1001,15 +1003,26 @@ the store's vault device), and its registration carries `vault_device`,
 `vault_fingerprint` and `held_accounts`, pushed again when a held login is
 added or removed or its state changes (`ah_credentials::proxy_store`,
 `llm_api_proxy::remote::custody`;
-`serve_remote_marks_its_store_and_registers_held_accounts`). ☐ Planned: it intercepts the
-agents' token endpoint hosts (`auth.openai.com`, `auth.x.ai`, which join the
-route table and the CA's name constraints): a refresh grant carrying the
-device's placeholder refresh token is answered by the proxy and never
-forwarded, the issuer's discovery document is forwarded without credentials,
-and everything else on those hosts is refused (`403`
-`remote_proxy_auth_host_refused`). The capture-session `201` answer gains a
-`placeholder` descriptor
-([Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)).
+`serve_remote_marks_its_store_and_registers_held_accounts`). ✓ It intercepts the
+agents' token endpoint hosts (`auth.openai.com`, `auth.x.ai`, which are in the
+route table and the CA's name constraints) and answers every request there
+itself (`llm_api_proxy::remote::auth_host`): a refresh grant carrying the
+device's placeholder refresh token is answered once the held account has a
+current token pair and is never forwarded (a held login that needs a login
+answers its `502` code), a refresh grant carrying any other refresh token is
+refused (`403` `remote_proxy_device_refresh_token_refused`), the issuer's
+discovery document and JWKS are fetched by the proxy without any header of
+the agent's (a `token_endpoint` naming another host is moved to the issuer
+host), and everything else on those hosts is refused (`403`
+`remote_proxy_auth_host_refused`). These answers are logged in the capture
+session's `requests.jsonl` like forwarded exchanges. For a held account the
+capture-session `201` answer carries a `placeholder` descriptor, and a CA
+generated before the auth hosts joined the set makes the proxy refuse that
+capture session (`502` `remote_proxy_ca_rotation_required`) until `rotate-ca`
+while it keeps serving everything else
+([Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes);
+`device_agent_refresh_is_answered_by_the_proxy_and_never_forwarded`,
+`held_logins_need_a_ca_that_permits_the_auth_hosts`).
 
 ### Remote-mode launch (device relay)
 
@@ -1038,6 +1051,20 @@ provider traffic goes.
    one the proxy does not have fails the launch before the agent starts
    (`remote_proxy_account_not_found`). The device's own registry is not
    consulted.
+
+   When the proxy's `201` answer carries a `placeholder` descriptor (the
+   account is a Codex ChatGPT or grok login the proxy host holds), the
+   adapter is given no API key at all, and `ah` writes the placeholder login
+   in the agent's own format into a session-scoped configuration directory
+   (`held-login-<id>`, `0700`, under `.agent-harbor/held-login/` of the
+   agent's isolated session home, else under the relay directory) that links
+   every other entry of the agent's own configuration directory, and points
+   `CODEX_HOME` / `GROK_HOME` at it
+   ([Remote-LLM-Proxy.md § What the device's agent sees](Remote-LLM-Proxy.md#what-the-devices-agent-sees);
+   `e2e_held_login_launch_writes_the_placeholder_and_scrubs_credentials`). A
+   recorded launch hands the descriptor to the inner launch with the capture
+   session (`AH_RECORD_LLM_PROXY`); it is not recorded.
+
 3. `ah` runs the relay in place of the agent:
 
    ```text
@@ -1074,7 +1101,9 @@ provider traffic goes.
 6. Every provider credential the operator exported
    (`ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS`) is removed from
    the agent's environment and the agent's own credential variables are set
-   to the placeholder. The proxy replaces whatever the agent presents
+   to the placeholder (for a held login they stay unset, because Codex
+   prefers an API key over its `auth.json`). The proxy replaces whatever the
+   agent presents
    ([Credentials-Management.md](Credentials-Management.md) § Remote proxy
    accounts).
 
