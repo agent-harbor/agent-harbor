@@ -25,11 +25,12 @@ import { describe, expect, it } from 'vitest';
 
 import {
   ARGUMENT_LIMITS,
-  SiteEnforcementLayer,
   canonicalManifest,
   checkArgumentBounds,
   freezeToolManifest,
+  initSiteEnforcement,
   manifestHash,
+  type SiteEnforcementLayer,
   type ToolDescriptor,
   type ToolManifest,
 } from '../src/index.js';
@@ -53,12 +54,84 @@ const MANIFEST: ToolManifest = {
   ],
 };
 
-function layer(now = { t: 0 }) {
-  const frozen = freezeToolManifest(MANIFEST);
-  if (!frozen.ok) throw new Error(`the fixture manifest must freeze: ${JSON.stringify(frozen)}`);
+/**
+ * The consented manifest document for {@link MANIFEST} — the same two tools, in
+ * the document shape a grant carries, **transcribed by hand** rather than
+ * derived from `MANIFEST`.
+ *
+ * It exists because M27 made the enforcement layer unobtainable without a
+ * {@link ConsentAgreement}: there is no `new SiteEnforcementLayer(frozen, clock)`
+ * any more, which is the whole point of M14 residual 1 — the comparison is not
+ * something a site may choose to run. Transcribing rather than generating is
+ * deliberate: a document derived from `MANIFEST` would agree with it by
+ * construction and would stop being a second source.
+ *
+ * `revision` is declared `integer` because the manifest grammar has no `number`;
+ * the site's `number` and the document's `integer` name the same set of values
+ * over this grammar, and `@agent-harbor/embed-protocol` maps one to the other.
+ */
+const CONSENTED_DOCUMENT = JSON.stringify({
+  schema_registry_version: 1,
+  tools: [
+    {
+      name: 'list_documents',
+      schema: {
+        type: 'object',
+        properties: { filter: { type: 'object' } },
+        required: [],
+        additionalProperties: false,
+      },
+      read_write_class: 'read',
+      egress_class: 'provider-only',
+      max_result_bytes: 65_536,
+      idempotent: true,
+    },
+    {
+      name: 'read_document',
+      schema: {
+        type: 'object',
+        properties: { id: { type: 'string' }, revision: { type: 'integer' } },
+        required: ['id'],
+        additionalProperties: false,
+      },
+      read_write_class: 'read',
+      egress_class: 'provider-only',
+      max_result_bytes: 65_536,
+      idempotent: true,
+    },
+  ],
+});
+
+/**
+ * The consented document for the one-tool, no-parameter fixture the freeze test
+ * uses. Also transcribed by hand.
+ */
+const CONSENTED_ONE_TOOL_DOCUMENT = JSON.stringify({
+  schema_registry_version: 1,
+  tools: [
+    {
+      name: 'read_document',
+      schema: { type: 'object', properties: {}, required: [], additionalProperties: false },
+      read_write_class: 'read',
+      egress_class: 'provider-only',
+      max_result_bytes: 1_024,
+      idempotent: true,
+    },
+  ],
+});
+
+function layer(now = { t: 0 }): { layer: SiteEnforcementLayer; hash: string; now: { t: number } } {
+  const started = initSiteEnforcement({
+    manifest: MANIFEST,
+    consentedManifestDocument: CONSENTED_DOCUMENT,
+    clock: () => now.t,
+  });
+  if (!started.ok) {
+    throw new Error(`the fixture manifest must initialize: ${JSON.stringify(started.refusal)}`);
+  }
   return {
-    layer: new SiteEnforcementLayer(frozen.frozen, () => now.t),
-    hash: frozen.frozen.hash,
+    layer: started.initialized.layer,
+    hash: started.initialized.frozen.hash,
     now,
   };
 }
@@ -69,9 +142,18 @@ describe('the site-side enforcement layer', () => {
       rateLimitWindowMs: 1000,
       tools: [{ name: 'read_document', parameters: [], maxCallsPerWindow: 1 }],
     };
-    const frozen = freezeToolManifest(mutable);
-    expect(frozen.ok).toBe(true);
-    if (!frozen.ok) return;
+    // Initialization freezes, and — since M27 — also reconciles against the
+    // consented document. `freezeToolManifest` is still exercised directly just
+    // below, because the freeze is its own property.
+    const started = initSiteEnforcement({
+      manifest: mutable,
+      consentedManifestDocument: CONSENTED_ONE_TOOL_DOCUMENT,
+      clock: () => 0,
+    });
+    expect(started.ok, JSON.stringify(started)).toBe(true);
+    if (!started.ok) return;
+    const frozen = { ok: true as const, frozen: started.initialized.frozen };
+    expect(freezeToolManifest(mutable).ok).toBe(true);
 
     // The site mutates its own object afterwards. The layer is unaffected,
     // because it kept a copy — not a reference.
@@ -84,7 +166,7 @@ describe('the site-side enforcement layer', () => {
     expect(Object.isFrozen(frozen.frozen.manifest)).toBe(true);
     expect(Object.isFrozen(frozen.frozen.manifest.tools[0])).toBe(true);
 
-    const enforcement = new SiteEnforcementLayer(frozen.frozen, () => 0);
+    const enforcement = started.initialized.layer;
     expect(
       enforcement.invoke({
         tool: 'exfiltrate',

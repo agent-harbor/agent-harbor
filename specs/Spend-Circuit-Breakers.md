@@ -1,0 +1,568 @@
+---
+title: Hard Per-Department, Per-Campaign, and Per-Role Dollar & Token Spend Circuit-Breakers
+status: Draft
+last_updated: 2026-10-22
+---
+
+<!-- cspell:ignore PausedByBudget unthrottled unpriced Enforcer rollups overage FinOps Langfuse OTel microdollar microdollars -->
+
+# Hard Per-Department, Per-Campaign, and Per-Role Dollar & Token Spend Circuit-Breakers
+
+> **Status:** ☐ Planned. Milestones M0–M5 in
+> [2026-10-22-Spend-Circuit-Breakers.milestones.org](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
+
+## Overview
+
+Long-horizon multi-agent campaigns can run unattended for hours across dozens of
+executor VMs, sub-sessions, and review rounds. Without real-time, multi-tier spend
+circuit-breakers enforced at the LLM proxy and Manager dispatch boundaries, a
+runaway repair loop, an unexpected long-context cache miss, or an unthrottled team
+workload can exhaust an organization's monthly API budget or subscription quota
+before a human operator notices.
+
+Today Agent Harbor provides three foundational building blocks, each covering one
+slice of the problem:
+
+1. **Per-request cost and cache accounting (`crates/ah-llm-cost`)**:
+   `ah_llm_cost::normalize_usage` and `PriceTable::builtin` (`data/price-table.toml`)
+   compute exact token and USD breakdowns (`CostBreakdown`: `uncached_input`,
+   `cache_read`, `cache_write_5m`, `cache_write_1h`, `cache_write_default`, and
+   `output` including reasoning tokens), long-context tier switches, and
+   subscription plan-quota consumption (`PlanQuota`, `QuotaStatus`).
+2. **Task-level admission budgets (`crates/ah-rest-server/src/budget.rs`)**:
+   `TaskBudget` (`total`, `unit = "tokens" | "usd"`) on `POST /api/v1/tasks` and
+   `GET /api/v1/tasks/{taskId}/budget` (`sdk.budget()`) gates _sub-session and ask
+   admission_ (`spawnSession`, `ask`) using derived event-log totals and static
+   per-role reservations.
+3. **Org-context approval envelopes and delegated-agent quotas (`crates/ah-org-context`,
+   `crates/ah-delegated-agent-session/src/quota_gate.rs`)**:
+   `[org.spend]` defines monthly USD approval authority per role for the
+   `spend.approve` request category, and `QuotaGate` enforces a monthly cent ledger
+   for outbound AMPA delegated agents.
+
+What is missing is **continuous, hierarchical spend enforcement across the entire
+coding-agent fleet**:
+
+- **Declarative multi-tier budgets**: Organization, department/team, role
+  (`implementer`, `reviewer`, `manager`, `researcher`, `verifier`), campaign/task,
+  and branch/session budgets over rolling windows (**daily**, **weekly**,
+  **monthly**) and lifecycle scopes (**per-campaign**, **per-branch**), expressed in
+  both **USD** and **tokens** (plus subscription quota equivalents) in
+  `.agents/config.toml` and the layered org/team database configuration.
+- **Soft warning thresholds vs. hard circuit-breaker ceilings**: Configurable soft
+  warnings (default `80%`) that notify the operator and inject a wrap-up hint to the
+  Manager Agent, paired with hard circuit-breaker ceilings (`100%`) that stop new
+  turns deterministically.
+- **Real-time turn-boundary enforcement in `llm-api-proxy` / `ah-active-proxy` and
+  `ah-manager-agent`**: Admission checks at `spawnSession` alone cannot stop a
+  single already-admitted session from burning $200 across 150 tool turns. The LLM
+  proxy and Manager tool dispatcher must check and commit spend on every turn.
+- **Graceful pause and Smart Inbox escalation (`PausedByBudget`)**: When a hard cap
+  trips, any in-flight LLM stream or tool execution completes cleanly and flushes to
+  the AHR recording and snapshot store, the session and campaign transition to
+  `SessionStatus::PausedByBudget`, and a high-priority approval item lands in the
+  Smart Inbox where an authorized operator can resume work in one command
+  (`ah session resume <id> --approve-budget +$50`) or one WebUI click.
+
+### Related specifications
+
+- [LLM-Request-Capture.md](LLM-Request-Capture.md) and
+  [3rd-Party-Agents/Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md):
+  `ah-llm-cost` usage normalization, cache classification, and the versioned price
+  table.
+- [Task-Orchestration-SDK.md](Task-Orchestration-SDK.md#spend-budget):
+  task-level `TaskBudget`, `sdk.budget()`, and `budget_exhausted` (`429`) semantics.
+- [Organizational-Context.md](Organizational-Context.md):
+  `[[org.roles]]`, `[org.escalation]`, `spend.approve`, and `[org.spend]` approval
+  envelopes.
+- [Organizations-and-Teams.md](Organizations-and-Teams.md):
+  `org_id` billing isolation and `team_id` department/team sub-scoping.
+- [Configuration.md](Configuration.md):
+  layered configuration precedence and non-overridable pins at the system, org, and
+  team layers.
+- [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md):
+  live provider rate-limit windows and subscription quota observations
+  (`ah-account-limits`).
+- [Inbox-Prioritization.md](Inbox-Prioritization.md) and
+  [Notification-Routing.md](Notification-Routing.md):
+  Smart Inbox priority levels, prompt-cache warmth boosting, and escalation routing.
+- [Session-Lifecycle.md](Session-Lifecycle.md) and
+  [Session-Analytics.md](Session-Analytics.md):
+  canonical session states, lifecycle events, and analytics rollup tables.
+
+---
+
+## Goals
+
+- **Declarative, layered budget policies**: Allow operators and org admins to
+  declare daily, weekly, monthly, per-campaign, and per-branch caps in USD, tokens,
+  and subscription window utilization across organization, department/team, role,
+  campaign, and branch scopes.
+- **Monotonic tightening across configuration layers**: Ensure an org or department
+  pin in the database configuration layer cannot be widened by a workspace
+  `.agents/config.toml` or CLI flag; lower layers may only tighten (lower) an
+  ancestor ceiling.
+- **Turn-accurate real-time enforcement**: Enforce budgets at the `llm-api-proxy` /
+  `ah-active-proxy` pre-request gate and the `ah-manager-agent` dispatch boundary
+  using `ah-llm-cost` pricing tables (accounting for uncached input, cache reads,
+  5m/1h/default cache writes, reasoning/output tokens, and subscription API-equivalent
+  cost).
+- **Zero mid-turn corruption**: Never sever an in-flight SSE stream or kill an
+  active tool execution to enforce a budget. Finish the current turn, record its
+  usage and filesystem snapshot, and trip the circuit breaker before the next turn
+  starts.
+- **Actionable pause and resumption (`PausedByBudget`)**: Transition paused sessions
+  and campaigns to `PausedByBudget`, surface a high-priority Smart Inbox approval
+  card routed via `[org.escalation]."spend.approve"`, and support atomic top-up and
+  resumption via `ah session resume <id> --approve-budget +$50` (and REST/WebUI
+  equivalents) gated by the approver's `[org.spend]` authority envelope.
+
+## Non-Goals
+
+- **Replacing provider billing invoices or payment processing**: Spend circuit
+  breakers are an operational control plane using `ah-llm-cost` versioned rates; SaaS
+  Stripe invoicing lives in the commercial platform layer.
+- **Estimating token limits for opaque flat-rate subscriptions**: As established in
+  `ah_llm_cost::quota`, when a subscription provider reports a percentage window
+  (`used_percent`), Agent Harbor tracks both the reported window percentage and the
+  API-equivalent USD cost from `PriceTable`, never inventing synthetic token caps for
+  provider windows.
+- **Killing OS processes mid-command**: Unless an explicit runaway-turn byte/token
+  safety fuse is exceeded, circuit breakers act at turn and dispatch boundaries so
+  workspaces remain in a clean, buildable state.
+
+---
+
+## Current State
+
+| Subsystem                                                                         | Current Implementation                                                                                                                | Gap Closed by This Spec                                                                                                                                             |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cost & token calculation (`crates/ah-llm-cost`)                                   | Complete leaf crate: `UsageBreakdown`, `CostBreakdown`, `PriceTable` (`data/price-table.toml`), `CacheClassifier`, `PlanQuota`.       | Reused directly as the pricing engine for real-time proxy and manager circuit-breaker evaluation.                                                                   |
+| Task admission budget (`crates/ah-rest-server/src/budget.rs`)                     | `TaskBudget` (`tokens` or `usd`) checked at `spawnSession` and `ask` against derived session event totals plus static role estimates. | Extended from static admission-only checks to live per-turn proxy enforcement, hierarchical scopes (org/department/role/campaign/branch), and rolling time windows. |
+| Org spend authority (`crates/ah-org-context/src/lib.rs`)                          | Parses `[org.spend]` per-role monthly USD envelopes and resolves `spend.approve` grants and `[org.escalation]` chains.                | Connected to live budget-override approvals (`--approve-budget`) and Smart Inbox escalation items.                                                                  |
+| Delegated-agent cost gate (`crates/ah-delegated-agent-session/src/quota_gate.rs`) | Monthly cent ledger (`delegated_agent_cost_ledger`) and `paused_due_to_cost_budget` flag for outbound AMPA bots.                      | Unified with the fleet-wide spend ledger so coding sessions, Manager loops, and delegated agents share one hierarchical budget model.                               |
+| Session lifecycle (`crates/ah-rest-api-contract`)                                 | `SessionStatus` covers `Starting`, `Running`, `AwaitingInput`, `Completed`, `Failed`, `Cancelled`.                                    | Adds `SessionStatus::PausedByBudget` (`paused_by_budget`) and `SessionEvent::BudgetCircuitBreakerTripped` / `SessionEvent::SpendWarning`.                           |
+
+---
+
+## Declarative Budget Configuration
+
+Spend policies are authored in `.agents/config.toml` (or the user/system config
+layers) and in the org/team database configuration layers
+([Configuration.md](Configuration.md)).
+
+### Schema in `.agents/config.toml`
+
+```toml
+[spend]
+# Rolling window caps for the workspace / organization scope (USD and/or tokens).
+daily_usd = 150.00
+weekly_usd = 600.00
+monthly_usd = 2000.00
+daily_tokens = 25_000_000
+weekly_tokens = 100_000_000
+monthly_tokens = 400_000_000
+
+# Lifecycle caps applied by default to every campaign (task) and branch (session).
+per_campaign_usd = 50.00
+per_campaign_tokens = 8_000_000
+per_branch_usd = 15.00
+per_branch_tokens = 2_500_000
+
+# Threshold percentages (0-100).
+soft_warn_percent = 80
+hard_limit_percent = 100
+
+# How subscription traffic (Claude Pro/Max, ChatGPT Plus/Pro, Copilot, Cursor)
+# counts toward USD caps:
+# - "api_equivalent" (default): value tokens at PriceTable API-equivalent rates
+# - "quota_only": ignore USD caps for subscription accounts; enforce only
+#   subscription_window_max_percent and token caps
+# - "both": enforce both API-equivalent USD caps and subscription window caps
+subscription_accounting = "both"
+
+# Optional cap on any single subscription account's primary rate-limit window
+# utilization (0-100) before a campaign pauses or rotates accounts.
+subscription_window_max_percent = 90
+
+# Policy when a request uses a model id absent from PriceTable (or exceeding
+# max_prompt_tokens) while a USD cap is active:
+# - "refuse" (default, fail-closed): refuse admission / turn before upstream send
+# - "allow_if_token_capped": permit only if a finite token cap is also active on
+#   the same scope
+unpriced_model_policy = "refuse"
+
+# Department / Team budgets (keyed by team slug from Organizations-and-Teams.md).
+[spend.departments.platform-engineering]
+daily_usd = 100.00
+weekly_usd = 400.00
+monthly_usd = 1200.00
+per_campaign_usd = 40.00
+soft_warn_percent = 75
+
+[spend.departments.security-research]
+daily_usd = 75.00
+monthly_usd = 800.00
+per_campaign_usd = 30.00
+
+# Per-role budgets (merged with [[org.roles]] / [org.roles.<role>.budget]).
+[org.roles.implementer.budget]
+daily_usd = 80.00
+per_campaign_usd = 25.00
+per_branch_usd = 10.00
+per_branch_tokens = 2_000_000
+soft_warn_percent = 80
+
+[org.roles.reviewer.budget]
+daily_usd = 30.00
+per_campaign_usd = 10.00
+per_branch_usd = 4.00
+per_branch_tokens = 800_000
+
+[org.roles.manager.budget]
+daily_usd = 25.00
+per_campaign_usd = 8.00
+per_branch_usd = 5.00
+
+[org.roles.researcher.budget]
+daily_usd = 20.00
+per_campaign_usd = 6.00
+per_branch_usd = 3.00
+
+# Per-role human approval envelopes for `spend.approve` (from Organizational-Context.md).
+[org.spend]
+founder = { monthly_usd = "unlimited" }
+engineering-director = { monthly_usd = 1000 }
+product-owner = { monthly_usd = 500 }
+```
+
+### Layered Precedence and Monotonic Tightening
+
+1. **Strict schema validation**: Unknown fields inside `[spend]`,
+   `[spend.departments.*]`, or `[org.roles.*.budget]` are rejected at parse time
+   (`#[serde(deny_unknown_fields)]`). Just as `TaskBudget` in
+   `crates/ah-rest-server/src/budget.rs` refuses misspelled keys so a typo never
+   silently produces an uncapped task, a malformed `[spend]` block refuses config
+   resolution rather than falling back to unlimited spend.
+2. **Monotonic minimum across layers**: When `[spend]` or role/department budgets
+   are defined at multiple configuration layers (System -> Org DB -> Team DB -> Repo
+   `.agents/config.toml` -> User -> CLI flags), any ceiling pinned at a higher-trust
+   layer (System, Org DB, Team DB) sets an **upper bound**. A lower-trust layer (such
+   as a developer's local flag or an unpinned branch `.agents/config.toml`) may
+   **tighten** a cap (`effective_cap = min(upper_layer, lower_layer)`), and may only
+   **raise** a cap above a lower-layer default when no higher-trust pin forbids it,
+   or via an authenticated `spend.approve` override recorded in the database ledger.
+3. **Simultaneous evaluation of all active dimensions**: Every turn is evaluated
+   against the intersection of all applicable scopes:
+   `Scopes(S) = { Branch(S), Campaign(S), Role(S), Department(S), Organization(S) }`
+   and all configured units (`usd`, `tokens`, `subscription_window_percent`) across
+   all configured time windows (`per_branch`, `per_campaign`, `daily`, `weekly`,
+   `monthly`). The **most restrictive** scope (highest utilization percentage
+   `spent / limit`) governs warnings and circuit-breaker trips.
+
+---
+
+## Real-Time Enforcement Architecture
+
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│                        Agent Process (Claude / Codex / …)                  │
+└───────────────┬────────────────────────────────────────────▲───────────────┘
+                │ 1. LLM Request (HTTPS MITM / Base-URL)     │ 5. Streamed Turn
+                ▼                                            │    or 429 Pause
+┌────────────────────────────────────────────────────────────┴───────────────┐
+│                   llm-api-proxy / ah-active-proxy                          │
+│                                                                            │
+│  ┌──────────────────────────────────────────────────────────────────────┐  │
+│  │ 2. Pre-Turn Spend Gate (SpendEnforcer::check_turn_admission)         │  │
+│  │    - Evaluates Branch, Campaign, Role, Dept, Org windows             │  │
+│  │    - If any scope >= 100% hard cap -> Refuse new turn, emit          │  │
+│  │      BudgetCircuitBreakerTripped, transition to PausedByBudget       │  │
+│  └──────────────────────────────┬───────────────────────────────────────┘  │
+│                                 │ Allowed                                  │
+│                                 ▼                                          │
+│  ┌──────────────────────────────────────────────────────────────────────┐  │
+│  │ 3. Upstream Provider Call & Active Proxy Pipeline                    │  │
+│  │    - In-flight stream NEVER severed mid-turn by budget gate          │  │
+│  └──────────────────────────────┬───────────────────────────────────────┘  │
+│                                 │ Turn Complete                            │
+│                                 ▼                                          │
+│  ┌──────────────────────────────────────────────────────────────────────┐  │
+│  │ 4. Post-Turn Cost Settlement (ah-llm-cost + SpendLedgerStore)        │  │
+│  │    - normalize_usage() -> UsageBreakdown (uncached, cache_read,      │  │
+│  │      cache_write_5m/1h/default, reasoning/output)                    │  │
+│  │    - PriceTable::cost() -> CostBreakdown (USD microdollars)          │  │
+│  │    - Atomically commit turn spend to SQLite/Postgres ledger          │  │
+│  │    - Crossed 80%? Emit SpendWarning. Crossed 100%? Arm breaker.      │  │
+│  └──────────────────────────────────────────────────────────────────────┘  │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Precision and Accounting Rules (`crates/ah-llm-cost`)
+
+1. **Integer microdollars (`i64`, `1e-6 USD`) in the ledger**: Floating-point
+   accumulation (`f64`) across thousands of turns can drift by sub-cent rounding.
+   The spend ledger converts `CostBreakdown::total()` from `ah_llm_cost::PriceTable`
+   into exact integer **microdollars** (`1 USD = 1_000_000 microdollars`, matching
+   `PER_MILLION` in `crates/ah-llm-cost/src/prices.rs`) when persisting and comparing
+   against ceilings.
+2. **Full prompt-cache and reasoning token fidelity**:
+   Every turn's cost is computed from `ah_llm_cost::UsageBreakdown`:
+   - `uncached_input`: billed at `ResolvedRates::input` (including long-context
+     rate switches above `threshold_tokens`).
+   - `cache_read`: billed at `ResolvedRates::cache_read` (e.g., `0.1x` base
+     input on Anthropic and OpenAI).
+   - `cache_write_5m`, `cache_write_1h`, `cache_write_default`: billed at their
+     respective tier multipliers (e.g., `1.25x` for 5-minute writes, `2.0x`
+     for 1-hour writes).
+   - `output`: includes both visible completion tokens and reasoning/thinking tokens
+     normalized by `ah_llm_cost::normalize_usage`, billed at `ResolvedRates::output`.
+3. **Subscription quota equivalents**:
+   When a request is served by a subscription credential (`AuthMode::Subscription`
+   or OAuth account in `SessionAccountBinding`), the enforcer records:
+   - the API-equivalent microdollar cost from `PriceTable` (enforced against USD
+     caps when `subscription_accounting` is `"api_equivalent"` or `"both"`), and
+   - the latest live window utilization (`used_percent`) from
+     `ah_account_limits::AccountLimitStore` (enforced against
+     `subscription_window_max_percent` when `subscription_accounting` is
+     `"quota_only"` or `"both"`).
+4. **Unpriced model handling**:
+   If `PriceTable::cost` returns `None` (unknown model ID or prompt exceeding
+   `max_prompt_tokens`), and any active scope enforces a USD cap:
+   - Under `unpriced_model_policy = "refuse"` (the default), the pre-turn check
+     refuses the request before calling the upstream provider (using the request's
+     `model` field) with error `unpriced_model_under_usd_budget`.
+   - Under `unpriced_model_policy = "allow_if_token_capped"`, the turn is allowed
+     only if the session/campaign has an active finite token ceiling.
+
+### Boundary 1: `llm-api-proxy` and `ah-active-proxy` Turn Gate
+
+The proxy enforces spend at the **HTTP/SSE/WebSocket request boundary** (both the
+explicit base-URL path in `crates/llm-api-proxy/src/proxy.rs` and the transparent
+TLS MITM path in `crates/llm-api-proxy/src/mitm.rs`, plus `ah-active-proxy` item
+transactions):
+
+1. **Pre-turn admission check (`check_turn_admission`)**:
+   Before opening or forwarding an upstream LLM request for `(session_id, task_id,
+role, team_id, org_id)`:
+   - Look up the cached/shared `SpendSnapshot` for the session's hierarchy.
+   - If the session is already in `SessionStatus::PausedByBudget` or any applicable
+     scope's `effective_spent >= effective_hard_limit`:
+     - Do **not** forward the request upstream.
+     - Transition the session (and owning campaign if a campaign/role/dept/org cap
+       tripped) to `PausedByBudget` if not already paused.
+     - Return a structured `429 Too Many Requests` response with body:
+       ```json
+       {
+         "error": {
+           "type": "budget_circuit_breaker_tripped",
+           "code": "budget_exhausted",
+           "message": "Session paused by hard spend circuit-breaker (role 'implementer' per_branch_usd: $10.04 / $10.00). Approve additional budget via `ah session resume <id> --approve-budget +$10` or the Smart Inbox.",
+           "scope": "role:implementer",
+           "window": "per_branch",
+           "unit": "usd",
+           "limit": 10.0,
+           "spent": 10.0412,
+           "sessionId": "01J...",
+           "campaignId": "01J..."
+         }
+       }
+       ```
+     - Signal the local recorder / supervisor via the notification socket so the
+       agent harness parks cleanly in `PausedByBudget` rather than entering a blind
+       exponential backoff retry loop.
+2. **In-flight turn completion**:
+   Once `check_turn_admission` admits a request, the upstream response stream (and
+   any `ah-active-proxy` deterministic output correction transaction on that turn)
+   runs to completion without interruption. Only a catastrophic runaway-stream byte
+   fuse (`ah_active_proxy::limits`) can abort a single stream mid-flight.
+3. **Post-turn settlement (`commit_turn_spend`)**:
+   When the response completes and `ah_llm_cost::normalize_usage` extracts the final
+   `TokenUsage`:
+   - Compute `UsageBreakdown` and `CostBreakdown`.
+   - Write the turn delta to `SpendLedgerStore` (and emit `SessionEvent::LlmRequest`).
+   - Re-evaluate utilization across all scopes:
+     - If utilization crosses `soft_warn_percent` (e.g., 80%) for the first time in
+       the current window/override epoch, emit `SessionEvent::SpendWarning` and
+       queue a soft-warning notification.
+     - If utilization reaches or exceeds `hard_limit_percent` (100%), arm the
+       circuit breaker immediately so the session transitions to `PausedByBudget`
+       as soon as the current tool turn settles, before the next LLM request.
+
+### Boundary 2: `ah-manager-agent` and Task Orchestration SDK Dispatch Gate
+
+The Manager Agent (`crates/ah-manager-agent`) and the Task Orchestration SDK
+(`crates/ah-rest-server/src/budget.rs`) enforce budgets at **work-dispatch time**:
+
+1. **Pre-dispatch check on `spawnSession`, `ask`, and Manager tools**:
+   - Before spawning a sub-session or executing a Manager LLM turn, the dispatcher
+     evaluates `SpendEnforcer::check_dispatch_admission(scope, role_reservation)`.
+   - Combines **committed spend** across all scopes with **active reservations** for
+     in-flight sibling sub-sessions (`remaining - reserved >= required`).
+2. **Soft warning injection into Manager context**:
+   - When any scope serving the campaign is between `soft_warn_percent` (80%) and
+     `hard_limit_percent` (100%), the Manager's context reconstruction and
+     `sdk.budget()` response include `warning: { scope, window, usedPercent,
+remainingUsd, remainingTokens }`.
+   - The Manager receives a structured system notice instructing it to avoid
+     speculative parallel forks, prefer targeted verification, or ask the human for
+     a budget top-up early.
+3. **Campaign-wide coordination on hard trip**:
+   - When a campaign, role, department, or org hard cap trips while multiple sibling
+     sub-sessions are running:
+     - Each running sub-session finishes its current turn cleanly and transitions to
+       `PausedByBudget`.
+     - Pending graph nodes in the Task Orchestration SDK transition to `deferred`
+       with `error: "budget_exhausted"`.
+     - One consolidated Smart Inbox approval item is created for the campaign (or
+       higher scope) so the operator approves once to resume the campaign rather
+       than playing whack-a-mole across ten sub-sessions.
+
+---
+
+## Graceful Pause, Smart Inbox Escalation, and Resumption Flow
+
+### `SessionStatus::PausedByBudget`
+
+`SessionStatus` gains a first-class variant `PausedByBudget` (serialized on the wire
+as `"paused_by_budget"`):
+
+- Like `AwaitingInput`, a `PausedByBudget` session holds no active LLM request and
+  consumes no executor CPU, while preserving its full working tree, AgentHarborFS /
+  ZFS / Btrfs snapshot lineage, and conversation history.
+- Unlike an unrecoverable `Failed` state, `PausedByBudget` is a **resumable parked
+  state** with structured pause metadata (`BudgetPauseState`):
+  - `tripped_at_ms`: Unix timestamp (ms) when the cap tripped.
+  - `scope`: `"branch"` | `"campaign"` | `"role:<id>"` | `"department:<id>"` | `"org"`.
+  - `window`: `"per_branch"` | `"per_campaign"` | `"daily"` | `"weekly"` | `"monthly"`.
+  - `unit`: `"usd"` | `"tokens"` | `"subscription_window_percent"`.
+  - `limit_value`: configured cap (plus any prior approved top-ups in the window).
+  - `spent_value`: observed cumulative spend that tripped the breaker.
+  - `suggested_top_up`: default top-up amount (e.g., `+25%` of the cap or `+$50`).
+
+### Smart Inbox Escalation & Notification Routing
+
+When a session or campaign enters `PausedByBudget`:
+
+1. **Smart Inbox Item (`InboxItemKind::BudgetApprovalRequired`)**:
+   - Inserted into the Smart Inbox with base priority `high` (or `urgent` if the
+     session itself was marked `urgent`), and eligible for the **cache-warmth boost**
+     ([Inbox-Prioritization.md](Inbox-Prioritization.md)): while the paused
+     session's Anthropic/OpenAI prompt cache prefix is still warm (e.g., within the
+     5-minute or 1-hour TTL tracked by `ah_llm_cost::CacheClassifier`), approving
+     and resuming immediately avoids paying a cold cache re-write on the next turn.
+   - The inbox card displays: - Which scope and window tripped (e.g., `Role: implementer — Campaign #42 hit
+$25.00 / $25.00 cap`). - Cost breakdown by category (`uncached_input`, `cache_read`, `cache_write`,
+     `output`) and top sessions/models that consumed the budget. - Prompt-cache expiry countdown (`Cache warm for 3m 40s — $0.42 saved if
+resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve +$50**, **Custom
+     Top-Up…**, and **Cancel Session**.
+2. **Escalation Chain Routing (`[org.escalation]."spend.approve"`)**:
+   - `NotificationRouter` resolves `[org.escalation]."spend.approve"` through
+     `ah_org_context::OrgContext::escalation_people(RequestCategory::SpendApprove)`.
+   - Filters candidates to people whose `[org.spend]` monthly envelope has sufficient
+     remaining authority for the suggested top-up.
+   - Delivers an actionable notification to the primary approver's preferred channel
+     (WebUI, TUI, Slack/Telegram via AMPA, or CLI notification channel).
+
+### Resuming via CLI, REST, and WebUI
+
+#### CLI: `ah session resume <id> --approve-budget <delta>`
+
+```bash
+# Increase the tripped budget ceiling by $50.00 USD and resume the session:
+ah session resume 01J9XYZ... --approve-budget +$50
+
+# Increase a token budget ceiling by 2,000,000 tokens and resume:
+ah session resume 01J9XYZ... --approve-budget +2M-tokens
+
+# Set an explicit new ceiling of $150.00 and include an audit note:
+ah session resume 01J9XYZ... --approve-budget $150 --reason "Extra verification round on Windows VM"
+```
+
+Grammar for `<delta>`:
+
+- `+$<amount>` or `+<amount>usd` (e.g., `+$50`, `+$12.50`, `+50usd`): additive USD
+  top-up on the tripped ceiling (and any ancestor ceiling that would otherwise
+  immediately re-trip, when `--cascade` is passed or when only one ceiling is bound).
+- `$<amount>` or `<amount>usd`: absolute new USD ceiling (must be strictly greater
+  than current `spent`).
+- `+<count>t`, `+<count>k-tokens`, `+<count>M-tokens`: additive token top-up.
+
+#### Authority Check and Audit Trail
+
+Every budget approval — whether from `ah session resume --approve-budget`, the
+Smart Inbox WebUI, or `POST /api/v1/sessions/{id}/approve-budget` — executes inside
+a single database transaction:
+
+1. **Authenticate principal and resolve `OrgContext`**:
+   - In solo-developer mode (no `[org]` configuration), the local operator holds
+     implicit `WorkspaceRole::Owner` with unlimited `spend.approve` authority.
+   - When `[org]` configuration is active, verify that the authenticated principal
+     holds the `spend.approve` grant for the project/team and that their cumulative
+     approvals in the current calendar month plus `<delta>` do not exceed their
+     `[org.spend]` `monthly_usd` envelope. If the principal lacks authority or
+     exceeds their envelope, reject with `403 Forbidden` (`spend_approval_forbidden`
+     or `spend_envelope_exceeded`) and name the next role in `[org.escalation]`.
+2. **Persist `spend_budget_overrides` audit row**:
+   - Records `override_id`, `org_id`, `team_id`, `scope_kind`, `scope_id`, `window`,
+     `unit`, `delta_microdollars` / `delta_tokens`, `new_ceiling`, `approved_by_user_id`,
+     `approved_by_person_id`, `reason`, and `created_at_ms`.
+3. **Clear `PausedByBudget` and resume**:
+   - Recomputes the effective ceiling (`base_policy_ceiling + sum(active_overrides)`).
+   - Verifies `spent < new_effective_ceiling`.
+   - Transitions the session (and any sibling campaign sessions paused on the same
+     scope) from `PausedByBudget` to `Running`, emits
+     `SessionEvent::BudgetOverrideApproved` and `SessionEvent::SessionResumed`, and
+     wakes the waiting agent / loop driver.
+
+---
+
+## Data Model & REST API
+
+### Database Tables (`crates/ah-local-db`)
+
+1. **`spend_ledger_entries`** (append-only per-turn fact table, with rollups in
+   `spend_window_rollups`):
+   - `entry_id TEXT PRIMARY KEY` (ULID)
+   - `org_id TEXT NOT NULL`
+   - `team_id TEXT NULL`
+   - `campaign_id TEXT NULL` (task ID)
+   - `session_id TEXT NOT NULL`
+   - `role TEXT NOT NULL`
+   - `request_id TEXT NOT NULL`
+   - `provider TEXT NOT NULL`, `model TEXT NOT NULL`, `credential_account TEXT NULL`
+   - `uncached_input_tokens BIGINT NOT NULL`, `cache_read_tokens BIGINT NOT NULL`,
+     `cache_write_5m_tokens BIGINT NOT NULL`, `cache_write_1h_tokens BIGINT NOT NULL`,
+     `cache_write_default_tokens BIGINT NOT NULL`, `output_tokens BIGINT NOT NULL`
+   - `cost_microdollars BIGINT NULL` (`NULL` when unpriced)
+   - `recorded_at_ms BIGINT NOT NULL`
+   - `UNIQUE (session_id, request_id)` for idempotent replay.
+2. **`spend_window_rollups`** (materialized fast-lookup counters updated in the same
+   transaction as `spend_ledger_entries`):
+   - `org_id TEXT NOT NULL`, `scope_kind TEXT NOT NULL` (`org`, `department`, `role`,
+     `campaign`, `branch`), `scope_id TEXT NOT NULL`, `window_kind TEXT NOT NULL`
+     (`daily`, `weekly`, `monthly`, `per_campaign`, `per_branch`),
+     `window_start_ms BIGINT NOT NULL`
+   - `spent_microdollars BIGINT NOT NULL DEFAULT 0`
+   - `spent_tokens BIGINT NOT NULL DEFAULT 0`
+   - `unpriced_requests BIGINT NOT NULL DEFAULT 0`
+   - `last_warned_percent INT NOT NULL DEFAULT 0`
+   - `breaker_tripped_at_ms BIGINT NULL`
+   - `PRIMARY KEY (org_id, scope_kind, scope_id, window_kind, window_start_ms)`
+3. **`spend_budget_overrides`** (immutable audit log of human top-ups):
+   - `override_id TEXT PRIMARY KEY`, `org_id TEXT NOT NULL`, `team_id TEXT NULL`,
+     `scope_kind TEXT NOT NULL`, `scope_id TEXT NOT NULL`, `window_kind TEXT NOT NULL`,
+     `window_start_ms BIGINT NOT NULL`, `unit TEXT NOT NULL`,
+     `delta_microdollars BIGINT NULL`, `delta_tokens BIGINT NULL`,
+     `approved_by_user_id TEXT NULL`, `approved_by_person_id TEXT NULL`,
+     `reason TEXT NULL`, `created_at_ms BIGINT NOT NULL`
+
+### REST Endpoints (`crates/ah-rest-server`)
+
+| Method & Path                                | Description                                                                                                                                                                        |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/spend/policies`                 | Returns the resolved hierarchical spend policy (org, departments, roles, campaign/branch defaults) and which layer pinned each ceiling.                                            |
+| `PUT /api/v1/spend/policies`                 | Updates org or team database-layer spend policies (requires `org.change` / admin authority).                                                                                       |
+| `GET /api/v1/spend/status`                   | Returns live utilization (`spent`, `reserved`, `limit`, `usedPercent`, `status: "ok" \| "warning" \| "tripped"`) filterable by `department`, `role`, `campaignId`, or `sessionId`. |
+| `POST /api/v1/sessions/{id}/approve-budget`  | Verifies `spend.approve` authority and `[org.spend]` envelope, records a `spend_budget_overrides` row, and resumes the session from `PausedByBudget`.                              |
+| `POST /api/v1/tasks/{taskId}/approve-budget` | Approves a campaign-level or role/department top-up and resumes all `PausedByBudget` sub-sessions of the campaign.                                                                 |

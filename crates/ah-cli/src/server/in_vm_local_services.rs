@@ -920,8 +920,8 @@ async fn write_agent_prompt_file(
 }
 
 /// `DirectDrop` and `SudoDrop` are only constructed by
-/// `agent_privilege_wrapper_for` (Unix-only), which in turn is only reached
-/// from `should_drop_to_agent`'s Unix arm. On Windows the enum is still
+/// `agent_privilege_wrapper_for`, which is only reached from
+/// `session_run_as`'s Unix arm. On Windows the enum is still
 /// referenced through function signatures and pattern matches (which need
 /// the variant names to remain in scope), but no code path ever produces a
 /// value. Suppress "variants never constructed" on Windows rather than
@@ -938,177 +938,184 @@ const INTERNAL_HELPER_LOG_FILE: &str = "NUL";
 #[cfg(not(windows))]
 const INTERNAL_HELPER_LOG_FILE: &str = "/dev/null";
 
-/// SC21 E1+E2: should the recorder drop privileges to `agent` before
-/// spawning the agent process? Returns `Some(...)` when:
-///   1. The `agent` user exists on the system (image bake completed).
-///   2. The current process is NOT already running as `agent` — when
-///      it is, the spawn proceeds directly with no wrapper.
-///   3. The current effective UID is privileged enough to switch
-///      identity itself, or is the `ah-enroll` service user and can
-///      use the image/package sudoers bridge for the internal
-///      `drop-privs-exec` helper. On a dev box where the test binary
-///      runs as the developer's UID, we skip cleanly so unit tests stay
-///      green.
+/// The privilege-drop wrapper a Unix daemon of kind `daemon` switches to
+/// `account` through: `ah server drop-privs-exec` run directly by root, or
+/// through the `sudo` bridge by the `ah-enroll` service account. A user's own
+/// daemon cannot switch at all (`None`).
 ///
-/// The returned `user` is fed to `ah server drop-privs-exec --user`;
-/// `home` is set as `HOME` in the spawned env so the agent process
-/// (codex / claude / …) creates its per-user state under the right
-/// directory.
-#[cfg(unix)]
-fn agent_privilege_wrapper_for(
-    current_uid: nix::unistd::Uid,
-    current_user_name: Option<&str>,
-    agent_uid: nix::unistd::Uid,
-    agent_home: PathBuf,
-    target_user: &str,
-) -> Option<AgentPrivilegeWrapper> {
-    if current_uid == agent_uid {
-        return None;
-    }
-    let user = target_user.to_string();
-    if current_uid.is_root() {
-        return Some(AgentPrivilegeWrapper::DirectDrop {
-            user,
-            home: agent_home,
-        });
-    }
-    if current_user_name == Some("ah-enroll") {
-        return Some(AgentPrivilegeWrapper::SudoDrop {
-            user,
-            home: agent_home,
-        });
-    }
-    None
-}
-
-/// The account the SC21 drop-privs wrapper targets, given the merged
-/// `agent-session-user` value.
+/// `home` is set as `HOME` in the spawned environment so the agent (codex,
+/// claude, …) creates its per-user state under the right directory.
 ///
-/// `None` — the pre-M13 universe — is the hard-coded `agent` account this path
-/// always used, so the Unix behaviour is byte-for-byte what it was.
-///
-/// A configured value naming a principal no session may run as is **ignored**,
-/// with a warning, and the built-in account is used instead. Ignoring rather
-/// than failing is right *here* because this is the ancillary path — the `git`
-/// invocations and credential-file writes that must run as the same account the
-/// agent does. The agent spawn itself refuses outright, in
-/// `session_identity::resolve_for_agent_spawn`; if this path also refused, a
-/// repo-scoped `agent-session-user = "root"` would turn every `git` the daemon
-/// runs into an error instead of a narrowing. Narrowing is the safe direction:
-/// the wrapper drops to the unprivileged built-in account rather than leaving
-/// the command running as the (possibly root) daemon.
-///
-/// Platform-independent on purpose: the Unix arm of `should_drop_to_agent` is
-/// not compiled on a Windows host, and this decision is the security-relevant
-/// half of it. Keeping it here means it is compiled and unit-tested everywhere
-/// — which is also why it is `allow(dead_code)` off Unix rather than
-/// `cfg(unix)`: gating it would put it back out of reach of the compiler on the
-/// hosts M13 is actually developed on.
+/// Platform-independent so it is compiled and tested on every host; only Unix
+/// produces a wrapper from it.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn drop_privs_target_account(configured: Option<&str>) -> &str {
-    const BUILT_IN: &str = "agent";
-    match configured.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(name) => match ah_core::session_identity::privileged_principal(name) {
-            None => name,
-            Some(principal) => {
-                warn!(
-                    component = "in-vm-local-services",
-                    configured = %name,
-                    "M13: ignoring `agent-session-user` = '{name}' for the privilege-drop \
-                     wrapper: that is {}. Using the built-in '{BUILT_IN}' account instead. \
-                     The agent session itself is refused outright — see \
-                     specs/Configuration.md 'Agent session identity'.",
-                    principal.explanation()
-                );
-                BUILT_IN
-            }
-        },
-        None => BUILT_IN,
+fn agent_privilege_wrapper_for(
+    daemon: session_identity::UnixDaemonAccount,
+    account: &session_identity::UnixAccount,
+) -> Option<AgentPrivilegeWrapper> {
+    let user = account.name.clone();
+    let home = account.home.clone();
+    match daemon {
+        session_identity::UnixDaemonAccount::Superuser => {
+            Some(AgentPrivilegeWrapper::DirectDrop { user, home })
+        }
+        session_identity::UnixDaemonAccount::ServiceAccount => {
+            Some(AgentPrivilegeWrapper::SudoDrop { user, home })
+        }
+        session_identity::UnixDaemonAccount::User => None,
     }
 }
 
-/// M13: `configured` is the merged `agent-session-user` value.
+/// The identity this executor runs a session in `workspace` as
+/// ([`session_run_as`]).
+struct SessionRunAs {
+    /// What the recorder is told about the identity (Windows applies it with
+    /// `ah server run-as-user`; on Unix it is the record of the switch).
+    spawn_identity: ah_core::session_identity::SpawnIdentity,
+    /// Unix: the wrapper that switches to it. `None`: the session runs as
+    /// this process's own user (a user's own daemon, or off Unix).
+    drop_target: Option<AgentPrivilegeWrapper>,
+}
+
+/// Decide the identity this executor runs a session in `workspace` as
+/// (`specs/Executor-Enrollment.md` §2.3.3), for the agent and for everything
+/// that must run with exactly the agent's privilege (its hosted workspace
+/// operations, the `git` inspections and session-file reads in its workspace,
+/// its credential files).
 ///
-/// `None` — the pre-M13 universe — looks up the same hard-coded `agent`
-/// account this function always looked up, so the Unix path is
-/// byte-for-byte what it was. `Some(name)` drops to that account
-/// instead; when it cannot be resolved the caller turns the `None` into
-/// a refusal rather than silently running as the daemon.
+/// `agent-session-user` at the workspace's configuration scope, then:
+///
+/// - Unix ([`session_identity::decide_unix_session_account`]): the built-in
+///   `agent` account, else the lower sources (the requesting user for a local
+///   request, the workspace owner for a remote one) for a daemon running as
+///   root or `ah-enroll`; a user's own daemon runs sessions as that user.
+/// - Windows ([`session_identity::resolve_for_agent_spawn`]): the lower
+///   sources for a service-hosted daemon; any other process runs sessions as
+///   its own user.
+///
+/// Whichever source names it, an account that does not exist, is privileged,
+/// or is equivalent to the daemon (its own account, or one that can read one
+/// of `secrets`) is refused, and so is an identity that cannot be resolved:
+/// nothing runs as the daemon in its place.
+fn session_run_as(
+    workspace: Option<&Path>,
+    origin: &RequestOrigin,
+    secrets: &[session_identity::DaemonSecret],
+) -> Result<SessionRunAs, ah_core::session_identity::SessionIdentityError> {
+    let configured = session_identity::configured_agent_session_user(workspace);
+    #[cfg(unix)]
+    {
+        session_run_as_on_unix(
+            session_identity::unix_daemon_account(),
+            configured.as_deref(),
+            workspace,
+            origin,
+            secrets,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let spawn_identity = session_identity::resolve_for_agent_spawn(
+            &session_identity::IdentityResolutionInput {
+                configured: configured.as_deref(),
+                origin,
+                workspace,
+            },
+            secrets,
+        )?;
+        Ok(SessionRunAs {
+            spawn_identity,
+            drop_target: None,
+        })
+    }
+}
+
 #[cfg(unix)]
-fn should_drop_to_agent(configured: Option<&str>) -> Option<AgentPrivilegeWrapper> {
-    let target_user = drop_privs_target_account(configured);
-    let user = nix::unistd::User::from_name(target_user).ok().flatten()?;
-    // uid 0 under another name. `root` is refused by name in
-    // `drop_privs_target_account`; this is the same refusal asked of the passwd
-    // database, because on Unix the privilege is in the uid, not the string.
-    // No wrapper at all beats a wrapper that "drops" to the superuser.
-    if user.uid.is_root() {
+fn session_run_as_on_unix(
+    daemon: session_identity::UnixDaemonAccount,
+    configured: Option<&str>,
+    workspace: Option<&Path>,
+    origin: &RequestOrigin,
+    secrets: &[session_identity::DaemonSecret],
+) -> Result<SessionRunAs, ah_core::session_identity::SessionIdentityError> {
+    use ah_core::session_identity::{ResolvedSessionIdentity, SpawnIdentity};
+    let decision = session_identity::decide_unix_session_account(
+        daemon,
+        configured,
+        session_identity::unix_account_named,
+        || {
+            session_identity::resolve_session_identity(
+                &session_identity::IdentityResolutionInput {
+                    configured: None,
+                    origin,
+                    workspace,
+                },
+                session_identity::workspace_owner,
+                session_identity::active_console_session_user,
+            )
+        },
+        |user, source| session_identity::refuse_daemon_equivalent_account(user, source, secrets),
+    )
+    .inspect_err(|err| {
         warn!(
             component = "in-vm-local-services",
-            user = %target_user,
-            "M13: refusing to drop privileges to '{target_user}': it is uid 0. No privilege \
-             wrapper will be used."
+            origin = origin.tag(),
+            workspace = ?workspace,
+            daemon = ?daemon,
+            error = %err,
+            "failing closed: no session identity other than the daemon's own resolves, so \
+             nothing runs in this workspace"
         );
-        return None;
+    })?;
+    match decision {
+        session_identity::UnixSessionAccount::DaemonUser => Ok(SessionRunAs {
+            spawn_identity: SpawnIdentity::InheritCallerToken,
+            drop_target: None,
+        }),
+        session_identity::UnixSessionAccount::Switch {
+            account,
+            source,
+            built_in,
+        } => {
+            if let Some(workspace) = workspace {
+                session_identity::verify_workspace_readable(&account.name, workspace)?;
+            }
+            let drop_target = agent_privilege_wrapper_for(daemon, &account);
+            debug!(
+                component = "in-vm-local-services",
+                user = %account.name,
+                source = %source.tag(),
+                built_in,
+                inferred = source.is_inference(),
+                "session identity resolved"
+            );
+            Ok(SessionRunAs {
+                spawn_identity: SpawnIdentity::RunAs(ResolvedSessionIdentity::new(
+                    account.name,
+                    source,
+                    Some(account.home),
+                )),
+                drop_target,
+            })
+        }
     }
-    let current_uid = nix::unistd::geteuid();
-    let current_user = nix::unistd::User::from_uid(current_uid).ok().flatten();
-    agent_privilege_wrapper_for(
-        current_uid,
-        current_user.as_ref().map(|u| u.name.as_str()),
-        user.uid,
-        user.dir,
-        target_user,
-    )
 }
 
-/// Windows has no `setuid`, so the SC21 drop-privs wrapper does not
-/// exist there and this stays `None`. The Windows identity switch is
-/// M13's `ah server run-as-user`
-/// ([`crate::server::run_as_user`]), applied further down
-/// `execute_agent` from the resolved `SpawnIdentity`.
-#[cfg(not(unix))]
-fn should_drop_to_agent(_configured: Option<&str>) -> Option<AgentPrivilegeWrapper> {
-    None
-}
-
-/// M13: does `name` exist in the passwd database?
-///
-/// Deliberately distinct from "did `should_drop_to_agent` produce a
-/// wrapper": that returns `None` both when the account is unknown *and*
-/// when the daemon is already running as it, and only the first is a
-/// failure. Always `true` off Unix, where the account is validated by
-/// `ah server run-as-user`'s own token lookup instead — which fails
-/// closed with a better message than a passwd probe could give.
-#[cfg(unix)]
-fn unix_account_is_resolvable(name: &str) -> bool {
-    nix::unistd::User::from_name(name).ok().flatten().is_some()
-}
-
-#[cfg(not(unix))]
-fn unix_account_is_resolvable(_name: &str) -> bool {
-    true
-}
-
-/// M13: the SC21 drop-privs target for the *ancillary* Unix helpers
-/// (`git`, session-file reads) that must run as the same account the
-/// agent does.
-///
-/// Consults `agent-session-user` at the workspace's own configuration
-/// scope so a host that redirects the agent to a different account does
-/// not leave its git inspections running as `agent`. With the key unset
-/// — today's universe — this is exactly `should_drop_to_agent(None)`,
-/// i.e. the pre-M13 behaviour, byte for byte.
-fn unix_drop_target_for(cwd: Option<&Path>) -> Option<AgentPrivilegeWrapper> {
-    // `should_drop_to_agent` is unconditionally `None` off Unix, so
-    // reading the configuration there would be a file-system round trip
-    // per `git` invocation for an answer that cannot change.
+/// The drop-privs target for the ancillary Unix helpers (`git`, session-file
+/// reads) that must run as the same account the agent does in `cwd`
+/// ([`session_run_as`]). A refusal is an error: they never run as the daemon
+/// in the session account's place.
+fn unix_drop_target_for(cwd: Option<&Path>) -> Result<Option<AgentPrivilegeWrapper>, String> {
+    // Off Unix there is no drop-privs wrapper, so reading the configuration
+    // there would be a file-system round trip per `git` invocation for an
+    // answer that cannot change.
     if !cfg!(unix) {
         let _ = cwd;
-        return None;
+        return Ok(None);
     }
-    let configured = session_identity::configured_agent_session_user(cwd);
-    should_drop_to_agent(configured.as_deref())
+    session_run_as(cwd, &RequestOrigin::default(), &[])
+        .map(|run_as| run_as.drop_target)
+        .map_err(|err| err.to_string())
 }
 
 /// The `ah` program an internal helper (`ah server workspace-op`, …) runs as.
@@ -1128,91 +1135,75 @@ pub(crate) fn internal_helper_log_file() -> &'static str {
 /// directory), and whether sessions run as an identity other than the
 /// daemon's.
 ///
-/// - Unix, when the daemon drops to another account ([`should_drop_to_agent`]
-///   for the host's `agent-session-user`, else the built-in `agent`): that
+/// - Unix, when the daemon switches to another account ([`session_run_as`]:
+///   the host's `agent-session-user`, else the built-in `agent`): that
 ///   account's own home (`/home/agent`), never the directory holding every
 ///   user's home: on a multi-user executor that would let one session's
 ///   operations reach another user's home.
-/// - Windows, when the daemon is a service account: sessions run through
-///   `run-as-user` as an identity resolved per session, so no home is known
-///   ahead of them (`None`); such an executor serves the directories its
+/// - A service daemon whose sessions' identities are resolved per session
+///   (Unix root or `ah-enroll` with neither, a Windows service): no home is
+///   known ahead of them (`None`); such an executor serves the directories its
 ///   configuration names (`enrollment.workspace-roots`).
-/// - Otherwise sessions run as the daemon: the daemon's own home.
+/// - A user's own daemon: sessions run as its user, so that user's home.
 pub(crate) fn default_session_identity_home() -> (Option<PathBuf>, bool) {
-    let configured = session_identity::configured_agent_session_user(None);
-    if let Some(target) = should_drop_to_agent(configured.as_deref()) {
-        let home = match target {
-            AgentPrivilegeWrapper::DirectDrop { home, .. }
-            | AgentPrivilegeWrapper::SudoDrop { home, .. } => home,
-        };
-        return (Some(home), true);
+    #[cfg(unix)]
+    {
+        match session_run_as(None, &RequestOrigin::default(), &[]) {
+            Ok(SessionRunAs {
+                drop_target: Some(target),
+                ..
+            }) => {
+                let home = match target {
+                    AgentPrivilegeWrapper::DirectDrop { home, .. }
+                    | AgentPrivilegeWrapper::SudoDrop { home, .. } => home,
+                };
+                (Some(home), true)
+            }
+            Ok(SessionRunAs {
+                drop_target: None, ..
+            }) => (dirs::home_dir(), false),
+            Err(_) => (None, true),
+        }
     }
-    #[cfg(windows)]
-    if ah_core::session_identity::service_account_kind().is_service() {
-        return (None, true);
+    #[cfg(not(unix))]
+    {
+        if ah_core::session_identity::service_account_kind().is_service() {
+            return (None, true);
+        }
+        (dirs::home_dir(), false)
     }
-    (dirs::home_dir(), false)
 }
 
 /// Wrap `child_command` so it runs as the identity this executor runs an
 /// agent session in `workspace` as, decided exactly as `execute_agent`
-/// decides it: `agent-session-user` at the workspace's configuration scope,
-/// then the request origin (`session_identity::resolve_for_agent_spawn`).
+/// decides it ([`session_run_as`]).
 ///
 /// - Unix: through `ah server drop-privs-exec` (directly, or through the
-///   `sudo` bridge for the `ah-enroll` service user) when the daemon drops to
-///   another account ([`should_drop_to_agent`]).
+///   `sudo` bridge for the `ah-enroll` service user).
 /// - Windows: through `ah server run-as-user` when the identity resolves to a
 ///   user other than the daemon's own token (a service-hosted daemon).
 ///
-/// `Ok(None)`: the agent runs as the daemon's own identity, so the command
-/// runs in-process with exactly the agent's privilege. An identity that cannot
-/// be resolved, a configured account that does not exist, and a configured
-/// account that is the daemon's own or can read one of `secrets`
-/// ([`session_identity::refuse_daemon_equivalent_account`]) are refusals:
-/// nothing runs as the daemon in its place.
+/// `Ok(None)`: the daemon is a user's own and runs its sessions as that user,
+/// so the command runs in-process with exactly the agent's privilege. Every
+/// refusal of [`session_run_as`] is `session_identity_refused`: nothing runs
+/// as the daemon in the session account's place.
 pub(crate) fn as_session_identity(
     workspace: &Path,
     origin: &RequestOrigin,
     secrets: &[session_identity::DaemonSecret],
     child_command: Vec<String>,
 ) -> Result<Option<(String, Vec<String>)>, PullRpcError> {
-    let configured = session_identity::configured_agent_session_user(Some(workspace));
-    let spawn_identity =
-        session_identity::resolve_for_agent_spawn(&session_identity::IdentityResolutionInput {
-            configured: configured.as_deref(),
-            origin,
-            workspace: Some(workspace),
-        })
-        .map_err(|err| {
-            PullRpcError::path_refused(format!(
-                "the identity this executor runs the session in '{}' as cannot be \
-                 resolved, so no workspace operation runs there: {err}",
-                workspace.display()
-            ))
-        })?;
-    if let Some(user) = configured.as_deref() {
-        if !unix_account_is_resolvable(user) {
-            return Err(PullRpcError::path_refused(format!(
-                "`agent-session-user` is set to '{user}' for '{}' but no such account exists \
-                 on this host; no workspace operation runs as the daemon in its place",
-                workspace.display()
-            )));
-        }
-        // Never as the daemon's own account, or one that can read what only
-        // the daemon may (`specs/Executor-Enrollment.md` §2.3.3).
-        session_identity::refuse_daemon_equivalent_account(
-            user,
-            ah_core::session_identity::SessionIdentitySource::Configured,
-            secrets,
-        )
-        .map_err(|err| PullRpcError::session_identity_refused(err.to_string()))?;
-    }
-    if let Some(target) = should_drop_to_agent(configured.as_deref()) {
+    let run_as = session_run_as(Some(workspace), origin, secrets).map_err(|err| {
+        PullRpcError::session_identity_refused(format!(
+            "no workspace operation runs in '{}': {err}",
+            workspace.display()
+        ))
+    })?;
+    if let Some(target) = run_as.drop_target {
         return Ok(Some(drop_privs_command_for(&target, child_command)));
     }
     #[cfg(windows)]
-    if let Some(identity) = spawn_identity.resolved() {
+    if let Some(identity) = run_as.spawn_identity.resolved() {
         let mut wrapped = crate::server::run_as_user::run_as_user_command_args(
             &locate_ah_binary(),
             identity.user(),
@@ -1225,7 +1216,7 @@ pub(crate) fn as_session_identity(
         return Ok(Some((program, wrapped)));
     }
     #[cfg(not(windows))]
-    let _ = spawn_identity;
+    let _ = run_as.spawn_identity;
     Ok(None)
 }
 
@@ -2987,7 +2978,14 @@ async fn run_native_session_event_uploader(worker: NativeSessionUploadWorker) {
                         Err(_) => {}
                     }
                 }
-                drop(watcher);
+                // Stopping ends the watcher's polling task (dropping it would
+                // too, see `signal_watch_task_stop`). What the watcher still
+                // holds is not uploaded from here, because this pass may not
+                // have read the file to its end yet; the final replay below
+                // reads each file to its end, stops its watcher and uploads
+                // everything this pass missed, held records included, in file
+                // order.
+                let _ = watcher.stop().await;
             }));
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -4141,15 +4139,13 @@ async fn collect_unseen_native_session_events_from_watcher(
             }
         }
 
-        if watcher.is_caught_up() {
-            // Watchers publish events before advancing their progress marker.
-            // Once caught up, a final non-blocking drain therefore captures
-            // every event queued by the completed scan.
-            while let Ok(event) = rx.try_recv() {
-                if mark_native_session_event_seen(path, seen_events.as_ref(), &event).await {
-                    events.push(event);
-                }
-            }
+        // The end of the input, not `is_caught_up`: records Claude Code's
+        // causal gate still holds wait for a wall-clock limit that may outlast
+        // the deadline below. Stopping the watcher releases them, and the
+        // drain after the loop collects them (`stop_and_drain`). A record the
+        // agent never completed (a last line without its newline, an
+        // unfinished OpenCode part) will not complete at the end of a session.
+        if watcher.has_read_to_end() {
             break Ok(());
         }
 
@@ -4178,12 +4174,21 @@ async fn collect_unseen_native_session_events_from_watcher(
             Err(_) => {}
         }
     };
-    let stop_result = watcher
-        .stop()
+    if let Err(error) = drain_result {
+        let _ = watcher.stop().await;
+        return Err(error);
+    }
+    // Watchers publish events before advancing their progress marker, so the
+    // scan's events are queued by now, and stopping releases everything the
+    // watcher holds into the channel before it closes.
+    let released = ah_agents::session_watchers::stop_and_drain(watcher, &mut rx)
         .await
-        .map_err(|err| format!("stop native session replay watcher: {err}"));
-    drain_result?;
-    stop_result?;
+        .map_err(|err| format!("stop native session replay watcher: {err}"))?;
+    for event in released {
+        if mark_native_session_event_seen(path, seen_events.as_ref(), &event).await {
+            events.push(event);
+        }
+    }
     Ok(events)
 }
 
@@ -4734,7 +4739,9 @@ impl LocalServices for InVmLocalServices {
         let bytes = read_regular_file_no_follow_for_session(
             &cwd,
             &rel,
-            unix_drop_target_for(Some(&cwd)).as_ref(),
+            unix_drop_target_for(Some(&cwd))
+                .map_err(PullRpcError::session_identity_refused)?
+                .as_ref(),
         )
         .await?;
         let head = run_git_rev_parse(&cwd, "HEAD").await.unwrap_or_else(|_| "git-worktree".into());
@@ -5103,56 +5110,46 @@ impl LocalServices for InVmLocalServices {
         // running as the developer's uid), pinning HOME prevents
         // codex's `$HOME/.codex/state_5.sqlite` open from inheriting
         // the daemon's bogus value.
-        // M13: decide, before anything is spawned, which OS user this
-        // session runs as. Configuration first (authoritative), then the
-        // requesting user for a local request, then — for a remote
-        // request — the workspace owner, logged as the inference it is.
-        // A failure here is a refusal: no agent is spawned at all.
-        let configured_session_user =
-            session_identity::configured_agent_session_user(cwd_override.as_deref());
-        let spawn_identity =
-            session_identity::resolve_for_agent_spawn(&session_identity::IdentityResolutionInput {
-                configured: configured_session_user.as_deref(),
-                origin: &self.request_origin,
-                workspace: cwd_override.as_deref(),
-            })
-            .map_err(|err| PullRpcError::internal(err.to_string()))?;
-
-        // SC21 E1+E2 is unchanged when `agent-session-user` is unset:
-        // `should_drop_to_agent(None)` looks up the same hard-coded
-        // `agent` account it always did. When the key IS set, the Unix
-        // wrapper drops to the configured user instead of `agent` —
-        // the only Unix-visible behaviour change in M13, and inert
-        // until an operator opts in.
-        //
-        // A configured account that does not exist must fail closed
-        // rather than quietly leaving the agent as the daemon. Note this
-        // asks whether the ACCOUNT resolves, not whether a wrapper was
-        // produced: `should_drop_to_agent` legitimately returns `None`
-        // when the daemon is *already* running as the configured user,
-        // and that is a success, not a missing account.
-        if let Some(user) = configured_session_user.as_deref() {
-            if !unix_account_is_resolvable(user) {
-                return Err(PullRpcError::internal(format!(
-                    "M13: `agent-session-user` is set to '{user}' but no such account exists \
-                     in the passwd database on this host. Failing closed rather than running \
-                     the agent as the daemon's own identity."
-                )));
+        // Decide, before anything is spawned, which OS user this session runs
+        // as (`specs/Executor-Enrollment.md` §2.3.3): configuration first
+        // (authoritative; on Unix the built-in `agent` account when no layer
+        // sets it), then the requesting user for a local request, then, for a
+        // remote request, the workspace owner, logged as the inference it is.
+        // The daemon's own account is never the answer: a failure here is a
+        // refusal, and no agent is spawned at all.
+        let SessionRunAs {
+            spawn_identity,
+            drop_target,
+        } = session_run_as(
+            cwd_override.as_deref(),
+            &self.request_origin,
+            &self.workspace.daemon_secrets(),
+        )
+        .map_err(|err| PullRpcError::session_identity_refused(err.to_string()))?;
+        #[cfg(unix)]
+        if let Some(identity) = spawn_identity.resolved() {
+            if identity.source().is_inference() {
+                warn!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    user = %identity.user(),
+                    source = %identity.source().tag(),
+                    inferred = true,
+                    "M13: {}",
+                    identity.record_line()
+                );
+            } else {
+                info!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    user = %identity.user(),
+                    source = %identity.source().tag(),
+                    inferred = false,
+                    "M13: {}",
+                    identity.record_line()
+                );
             }
-            // Any layer can set the key, a repository's own
-            // `.agents/config.toml` included, so it must never name the
-            // daemon's own account (with which `should_drop_to_agent` would
-            // see "already running as the target" and drop nothing) or one
-            // that can read the daemon's identity key, registry or control
-            // socket (`specs/Executor-Enrollment.md` §2.3.3).
-            session_identity::refuse_daemon_equivalent_account(
-                user,
-                ah_core::session_identity::SessionIdentitySource::Configured,
-                &self.workspace.daemon_secrets(),
-            )
-            .map_err(|err| PullRpcError::session_identity_refused(err.to_string()))?;
         }
-        let drop_target = should_drop_to_agent(configured_session_user.as_deref());
         if let Some(ref target) = drop_target {
             // M13: name the account the wrapper actually drops to rather
             // than the literal "agent" — identical output when
@@ -5933,12 +5930,15 @@ fn git_command_parts_for_workspace(
     }
 }
 
-fn git_command_for_workspace(cwd: &Path) -> tokio::process::Command {
-    let drop_target = unix_drop_target_for(Some(cwd));
+/// A `git` command for an inspection of `cwd`, run as the account the agent
+/// runs as there ([`unix_drop_target_for`]); `Err` when that account is
+/// refused.
+fn git_command_for_workspace(cwd: &Path) -> Result<tokio::process::Command, String> {
+    let drop_target = unix_drop_target_for(Some(cwd))?;
     let (program, args) = git_command_parts_for_workspace(cwd, drop_target.as_ref());
     let mut command = tokio::process::Command::new(program);
     command.args(args);
-    command
+    Ok(command)
 }
 
 fn configure_git_inspection_process_group(command: &mut tokio::process::Command) {
@@ -6066,7 +6066,7 @@ async fn run_git_workspace_output_with_env(
     label: &str,
     env: &[(&str, &str)],
 ) -> Result<std::process::Output, String> {
-    let mut command = git_command_for_workspace(cwd);
+    let mut command = git_command_for_workspace(cwd)?;
     command.args(args);
     for (key, value) in env {
         command.env(key, value);
@@ -6087,7 +6087,7 @@ struct IntentToAddIndex {
 impl IntentToAddIndex {
     async fn prepare(cwd: &Path) -> Result<Self, String> {
         let index_path = git_index_path(cwd).await?;
-        if git_inspection_drops_privileges() {
+        if git_inspection_drops_privileges(cwd)? {
             return Self::prepare_for_dropped_git_user(cwd, &index_path).await;
         }
 
@@ -6228,8 +6228,8 @@ impl IntentToAddIndex {
     }
 }
 
-fn git_inspection_drops_privileges() -> bool {
-    unix_drop_target_for(None).is_some()
+fn git_inspection_drops_privileges(cwd: &Path) -> Result<bool, String> {
+    Ok(unix_drop_target_for(Some(cwd))?.is_some())
 }
 
 fn copy_git_index_for_dropped_user(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -8929,6 +8929,91 @@ mod tests {
         }
     }
 
+    /// FSA2 round A2: the final replay delivers a record that Claude Code's
+    /// causal gate still holds when the replay stops the watcher.
+    ///
+    /// The transcript's last record names a `parentUuid` the file does not
+    /// hold (the root of a resumed, forked or compacted chain, or a sub-agent
+    /// transcript's first record), so the live gate holds it for
+    /// `CAUSAL_HOLD_LIMIT` of wall-clock time and only `stop` releases it
+    /// sooner. Tokio's clock is paused: the replay's drain deadline (tokio
+    /// time) passes as soon as the runtime is idle, while the gate's hold (the
+    /// system clock) does not expire during the test. That is the slow host,
+    /// made deterministic. A replay that waits for the hold to expire fails
+    /// every time; one that stops the watcher at the end of its input and
+    /// drains the channel until it closes keeps the record.
+    #[tokio::test(start_paused = true)]
+    async fn native_session_final_replay_delivers_records_released_at_stop() {
+        use ah_agents::session_watchers::SessionEntryType;
+
+        let log_path = create_test_log("native_session_final_replay_delivers_released_records");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let session_path = workspace.path().join("session.jsonl");
+        let record = |uuid: &str, parent: Option<&str>, content: &str| {
+            serde_json::json!({
+                "parentUuid": parent,
+                "isSidechain": false,
+                "userType": "external",
+                "cwd": "/home/agent/agent-harbor",
+                "sessionId": "00000000-0000-4000-8000-000000000001",
+                "version": "test",
+                "type": "user",
+                "message": { "role": "user", "content": content },
+                "uuid": uuid,
+                "timestamp": "2026-10-21T00:00:00.000Z",
+            })
+            .to_string()
+                + "\n"
+        };
+        std::fs::write(
+            &session_path,
+            format!(
+                "{}{}",
+                record("00000000-0000-4000-8000-0000000000a1", None, "REPLAY_ROOT"),
+                // The parent is in another file: the gate holds this record.
+                record(
+                    "00000000-0000-4000-8000-0000000000a2",
+                    Some("00000000-0000-4000-8000-0000000000ff"),
+                    "REPLAY_UNDER_MISSING_PARENT"
+                ),
+            ),
+        )
+        .expect("write held-record Claude transcript");
+
+        let events = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            collect_unseen_native_session_file_events(
+                AgentSoftware::Claude,
+                &session_path,
+                None,
+                Arc::new(AsyncMutex::new(HashSet::new())),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("final replay hung; log={}", log_path.display()))
+        .unwrap_or_else(|err| {
+            panic!(
+                "final replay failed on a record held at stop; log={}: {err}",
+                log_path.display()
+            )
+        });
+        std::fs::write(&log_path, format!("events={events:?}\n")).expect("write replay log");
+
+        let contents = events
+            .iter()
+            .filter_map(|event| match &event.entry_type {
+                SessionEntryType::UserMessage { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            contents,
+            ["REPLAY_ROOT", "REPLAY_UNDER_MISSING_PARENT"],
+            "final replay lost or reordered the record released at stop; log={}",
+            log_path.display()
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn native_session_replay_skips_stale_codex_rollouts_before_upload_cutoff() {
@@ -10636,138 +10721,117 @@ touch '{}'
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn agent_privilege_wrapper_uses_direct_drop_for_root() {
-        let home = PathBuf::from("/home/agent");
+    /// An executor daemon that is a service (root or `ah-enroll`; here, a user
+    /// daemon made to report one) on a host with no `agent` account, no
+    /// `agent-session-user`, and a workspace the daemon itself owns has no
+    /// session identity but its own. It refuses the `ExecuteAgent`, with the
+    /// defined error, and nothing runs (`specs/Executor-Enrollment.md` §2.3.3):
+    /// it used to run the agent as itself.
+    #[tokio::test]
+    async fn execute_agent_refuses_when_only_the_daemons_own_identity_resolves() {
+        let log_path = create_test_log("execute-agent-refuses-without-a-session-identity");
+        #[cfg(unix)]
+        if session_identity::unix_account_named(session_identity::BUILT_IN_SESSION_ACCOUNT)
+            .is_some()
+        {
+            std::fs::write(
+                &log_path,
+                "skipped: this host has the built-in session account, so a service daemon \
+                 switches to it\n",
+            )
+            .expect("test log should be updated");
+            return;
+        }
+        let outer = tempfile::tempdir().expect("outer");
+        let base = dunce::canonicalize(outer.path()).expect("canonical outer");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let marker = base.join("agent-ran");
+        let script = base.join("agent.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .expect("agent script");
+        let script_arg = script.display().to_string();
+        let cwd = workspace.display().to_string();
+        let request = || ExecuteAgentRequest {
+            session_id: Some("execute-agent-refuses-without-a-session-identity"),
+            agent: "sh",
+            prompt: Some(&script_arg),
+            cwd: Some(&cwd),
+            model: None,
+            acp_agent_cmd: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: &[],
+            credential_env: &[],
+            output_files: &[],
+        };
+        let svc = InVmLocalServices::new();
+        let refused = {
+            let _service = session_identity::service_daemon_for_test();
+            svc.execute_agent(request())
+                .await
+                .expect_err("a service daemon with no session identity refuses the agent")
+        };
+        std::fs::write(&log_path, format!("{refused:?}\n")).expect("test log should be updated");
         assert_eq!(
-            agent_privilege_wrapper_for(
-                nix::unistd::Uid::from_raw(0),
-                Some("root"),
-                nix::unistd::Uid::from_raw(605),
-                home.clone(),
-                "agent",
-            ),
-            Some(AgentPrivilegeWrapper::DirectDrop {
-                user: "agent".to_string(),
-                home,
-            })
+            refused.code,
+            ah_executor_control_proto::SESSION_IDENTITY_REFUSED_CODE,
+            "{refused:?}; diagnostic log: {}",
+            log_path.display()
+        );
+        // The workspace's owner is the daemon's own account (or, for a root
+        // daemon, root): what the lower sources name is refused, never run as.
+        assert!(
+            refused.message.contains("refusing to run an agent session as"),
+            "{refused:?}; diagnostic log: {}",
+            log_path.display()
+        );
+        assert!(
+            !marker.exists(),
+            "an agent ran as the daemon's own account; diagnostic log: {}",
+            log_path.display()
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn agent_privilege_wrapper_uses_sudo_bridge_for_ah_enroll() {
-        let home = PathBuf::from("/home/agent");
-        assert_eq!(
-            agent_privilege_wrapper_for(
-                nix::unistd::Uid::from_raw(602),
-                Some("ah-enroll"),
-                nix::unistd::Uid::from_raw(605),
-                home.clone(),
-                "agent",
-            ),
-            Some(AgentPrivilegeWrapper::SudoDrop {
-                user: "agent".to_string(),
-                home,
-            })
-        );
+    fn account(name: &str, home: &str) -> session_identity::UnixAccount {
+        session_identity::UnixAccount {
+            name: name.to_string(),
+            home: PathBuf::from(home),
+            is_superuser: false,
+        }
     }
 
-    #[cfg(unix)]
+    /// Root drops to the session account itself; `ah-enroll` goes through the
+    /// `sudo` bridge; a user's own daemon cannot switch at all. The account is
+    /// whichever one the decision named: the built-in `agent` or a configured
+    /// one alike.
     #[test]
-    fn agent_privilege_wrapper_skips_when_already_agent_or_unprivileged() {
-        let home = PathBuf::from("/home/agent");
-        assert_eq!(
-            agent_privilege_wrapper_for(
-                nix::unistd::Uid::from_raw(605),
-                Some("agent"),
-                nix::unistd::Uid::from_raw(605),
-                home.clone(),
-                "agent",
-            ),
-            None
-        );
-        assert_eq!(
-            agent_privilege_wrapper_for(
-                nix::unistd::Uid::from_raw(1000),
-                Some("developer"),
-                nix::unistd::Uid::from_raw(605),
-                home,
-                "agent",
-            ),
-            None
-        );
-    }
-
-    /// M13 on Unix: `agent-session-user` redirects the SC21 wrapper to
-    /// the configured account instead of the hard-coded `agent`, and
-    /// nothing else about the wrapper changes.
-    ///
-    /// The companion assertion — that an unset key still produces
-    /// `agent` — is the three tests above, which pass `"agent"` because
-    /// that is what `should_drop_to_agent(None)` passes.
-    #[cfg(unix)]
-    #[test]
-    fn agent_privilege_wrapper_honours_a_configured_session_user() {
-        let home = PathBuf::from("/home/alice");
-        assert_eq!(
-            agent_privilege_wrapper_for(
-                nix::unistd::Uid::from_raw(0),
-                Some("root"),
-                nix::unistd::Uid::from_raw(1001),
-                home.clone(),
-                "alice",
-            ),
-            Some(AgentPrivilegeWrapper::DirectDrop {
-                user: "alice".to_string(),
-                home: home.clone(),
-            })
-        );
-        assert_eq!(
-            agent_privilege_wrapper_for(
-                nix::unistd::Uid::from_raw(602),
-                Some("ah-enroll"),
-                nix::unistd::Uid::from_raw(1001),
-                home.clone(),
-                "alice",
-            ),
-            Some(AgentPrivilegeWrapper::SudoDrop {
-                user: "alice".to_string(),
-                home,
-            })
-        );
-    }
-
-    /// A repo-scoped `agent-session-user` naming a privileged principal must
-    /// not redirect the daemon's ancillary Unix helpers at it.
-    ///
-    /// This is the second half of the hole: even with the agent spawn refused,
-    /// `unix_drop_target_for` feeds the same configured value to the `git`
-    /// invocations and credential-file writes the daemon runs in the workspace.
-    /// With `agent-session-user = "root"` on a root daemon, the old code saw
-    /// matching uids, produced no wrapper, and ran them as root — a repo-scoped
-    /// ESCALATION relative to the unset key, which drops to `agent`.
-    ///
-    /// Not `#[cfg(unix)]`: the decision is compiled and asserted on every host,
-    /// precisely because the Unix arm around it is not.
-    #[test]
-    fn a_privileged_session_user_never_becomes_the_drop_privs_target() {
-        assert_eq!(drop_privs_target_account(None), "agent");
-        assert_eq!(drop_privs_target_account(Some("alice")), "alice");
-        assert_eq!(drop_privs_target_account(Some("  ")), "agent");
-        for privileged in [
-            "root",
-            "ROOT",
-            r"NT AUTHORITY\SYSTEM",
-            "LocalSystem",
-            r"BUILTIN\Administrators",
-            "wheel",
-        ] {
+    fn agent_privilege_wrapper_follows_the_daemons_account() {
+        use session_identity::UnixDaemonAccount;
+        for (name, home) in [("agent", "/home/agent"), ("alice", "/home/alice")] {
             assert_eq!(
-                drop_privs_target_account(Some(privileged)),
-                "agent",
-                "{privileged} must never become the privilege-drop target"
+                agent_privilege_wrapper_for(UnixDaemonAccount::Superuser, &account(name, home)),
+                Some(AgentPrivilegeWrapper::DirectDrop {
+                    user: name.to_string(),
+                    home: PathBuf::from(home),
+                })
+            );
+            assert_eq!(
+                agent_privilege_wrapper_for(
+                    UnixDaemonAccount::ServiceAccount,
+                    &account(name, home)
+                ),
+                Some(AgentPrivilegeWrapper::SudoDrop {
+                    user: name.to_string(),
+                    home: PathBuf::from(home),
+                })
+            );
+            assert_eq!(
+                agent_privilege_wrapper_for(UnixDaemonAccount::User, &account(name, home)),
+                None
             );
         }
     }
@@ -12062,7 +12126,7 @@ diff --git a/y b/y
         run(&["add", "README.md"]);
         run(&["commit", "-q", "-m", "seed"]);
 
-        let mut command = git_command_for_workspace(&cwd);
+        let mut command = git_command_for_workspace(&cwd).expect("the session account resolves");
         let output = command
             .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
             .args(["status", "--short"])

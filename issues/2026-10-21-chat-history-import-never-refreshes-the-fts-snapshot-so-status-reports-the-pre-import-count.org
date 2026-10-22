@@ -1,0 +1,58 @@
+#+TITLE: =ah chat-history import= never refreshes the FTS snapshot, so =status= keeps reporting the pre-import document count
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: operator workstation after the HBR5 bundle import (1344 inserted, 35 updated, 128 skipped as older; 1832 sessions stored), with the ah build installed there (its version was not recorded); cause read from agent-harbor @ 219545cc63
+  :area: crates/ah-cli/src/chat_history_cmd.rs (=execute_backfill=, =execute_status=), crates/ah-cli/src/chat_history_bundle_cmd.rs (import), crates/ah-local-db/src/chat_history/bundle.rs (=import_bundle=), crates/ah-local-db/src/chat_history.rs (=save_fts_snapshot=, =load_fts_snapshot=)
+  :END:
+
+* Observed
+
+  After the import, =ah chat-history status= on the workstation still prints
+  =FTS snapshot documents: 488=, the count from before the import, while the
+  store holds 1832 sessions and =ah chat-history search= finds sessions that
+  only the import brought in.
+
+  Where the figure comes from: =execute_status= loads the stored snapshot
+  =latest= (=store.load_fts_snapshot("latest")=) and prints the number of
+  documents in it (=fts_snapshot.documents.len()=, text and =ftsSnapshotDocuments=
+  in =--json=). The snapshot is a sealed row of =chat_fts_snapshots=, written
+  only by =save_fts_snapshot=, which decrypts every session and records it. The
+  only production caller of =save_fts_snapshot= is the end of =execute_backfill=
+  ("Refresh the warm encrypted BM25 FTS snapshot"). Neither =import_bundle= nor
+  the import command calls it, invalidates it, or deletes the row. Nothing else
+  reads the snapshot: search goes through the blind index (=chat_blind_index=,
+  which the import's upsert does rewrite) and decrypts the candidates, which is
+  why search is current.
+
+  So this is not a stale in-memory figure: it is a persisted snapshot that the
+  import never rebuilds, and =status= shows its size as if it described the
+  store. The same holds after any write that is not a backfill run (=ah ask=
+  indexing, coding-session indexing).
+
+* Expected
+
+  Not specified for import. =specs/Encrypted-Chat-History-Database.md= §4.2 item
+  4 describes the snapshot as a checkpoint of the in-memory BM25 index, taken
+  periodically by the daemon (no daemon code does this), and "Moving history
+  between devices" says imported entries are re-sealed and re-indexed through
+  the backfill's upsert, without mentioning the snapshot. Proposed:
+
+  - an import that inserted or updated anything refreshes the snapshot as a
+    backfill run does (or deletes it, so it is rebuilt on the next refresh);
+  - =status= reports the snapshot's coverage next to the store's
+    (=ftsSnapshotCoveredUpTo= is already in =--json=; text mode shows it too, and
+    says "stale" when sessions newer than it, or more sessions than it holds,
+    exist), so a stale snapshot is never read as the index size.
+
+* Suggested direction
+
+  - Call =save_fts_snapshot("latest")= at the end of a non-dry-run import that
+    wrote entries, and cover it in =crates/ah-cli/tests/chat_history_bundle_e2e.rs=:
+    after importing into a store whose snapshot predates the import, =status
+    --json= reports =ftsSnapshotDocuments= equal to the session count.
+  - =specs/Chat-History-Sync-State.md= §6.3 (HBR6's duplicate merge) deletes the
+    snapshot rows for the same reason; the refresh rule should be one shared
+    helper.

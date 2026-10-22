@@ -69,18 +69,22 @@ pub enum ProviderArg {
     Fastmail,
     /// Proton Mail (part C).
     Proton,
+    /// Any other provider: `--mode manual` prints the generic recipe
+    /// (Credential-Automation M23 part T2C); it has no playbook.
+    Other,
 }
 
 impl ProviderArg {
-    /// The library's provider.
-    pub fn provider(self) -> MailProvider {
+    /// The library's provider (`None` for `other`, which has no playbook).
+    pub fn provider(self) -> Option<MailProvider> {
         match self {
-            Self::Gmail => MailProvider::ConsumerGmail,
-            Self::GoogleWorkspace => MailProvider::GoogleWorkspace,
-            Self::Outlook => MailProvider::OutlookM365,
-            Self::Yahoo => MailProvider::YahooMail,
-            Self::Fastmail => MailProvider::Fastmail,
-            Self::Proton => MailProvider::ProtonMail,
+            Self::Gmail => Some(MailProvider::ConsumerGmail),
+            Self::GoogleWorkspace => Some(MailProvider::GoogleWorkspace),
+            Self::Outlook => Some(MailProvider::OutlookM365),
+            Self::Yahoo => Some(MailProvider::YahooMail),
+            Self::Fastmail => Some(MailProvider::Fastmail),
+            Self::Proton => Some(MailProvider::ProtonMail),
+            Self::Other => None,
         }
     }
 }
@@ -177,7 +181,7 @@ impl PlaybookOptions {
 }
 
 /// The step-up timeout range, in seconds.
-const STEP_UP_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 30..=3600;
+pub(crate) const STEP_UP_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 30..=3600;
 
 /// How a validated playbook authenticates to the provider's API.
 #[derive(Debug)]
@@ -234,7 +238,13 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
     let provider = options
         .provider
         .ok_or_else(|| anyhow!("--mode playbook needs --provider"))?
-        .provider();
+        .provider()
+        .ok_or_else(|| {
+            anyhow!(
+                "--provider other has no playbook; use --mode manual (a recipe for the rule) or \
+                 --mode agent-interactive"
+            )
+        })?;
     if !provider.playbook_implemented() {
         bail!("the playbook for {provider} is not implemented yet; use --mode manual");
     }
@@ -332,10 +342,29 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
             })
         }
     };
-    let names: Vec<String> = if options.sender_profiles.is_empty() {
+    let (_, sender_domains) = resolve_sender_profiles(&options.sender_profiles)?;
+    let seconds = options.step_up_timeout_seconds.unwrap_or(600);
+    if !STEP_UP_TIMEOUT_RANGE.contains(&seconds) {
+        bail!("--step-up-timeout-seconds must be between 30 and 3600");
+    }
+    Ok(PlaybookPlan {
+        provider,
+        access,
+        sender_domains,
+        step_up_timeout: Duration::from_secs(seconds),
+        microsoft_account,
+    })
+}
+
+/// The login sender profiles `requested` names (`claude` when none) and
+/// their sender domains, without duplicates; a forwarding-confirmation or
+/// unknown profile is refused. Shared by `--mode playbook` and `--mode
+/// agent-interactive`.
+pub(crate) fn resolve_sender_profiles(requested: &[String]) -> Result<(Vec<String>, Vec<String>)> {
+    let names: Vec<String> = if requested.is_empty() {
         vec!["claude".to_string()]
     } else {
-        options.sender_profiles.clone()
+        requested.to_vec()
     };
     let profiles = LoginSenderProfiles::built_in();
     let mut sender_domains = Vec::new();
@@ -351,17 +380,7 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
             }
         }
     }
-    let seconds = options.step_up_timeout_seconds.unwrap_or(600);
-    if !STEP_UP_TIMEOUT_RANGE.contains(&seconds) {
-        bail!("--step-up-timeout-seconds must be between 30 and 3600");
-    }
-    Ok(PlaybookPlan {
-        provider,
-        access,
-        sender_domains,
-        step_up_timeout: Duration::from_secs(seconds),
-        microsoft_account,
-    })
+    Ok((names, sender_domains))
 }
 
 /// The Graph credentials of `--provider outlook --via api` (spec § 4,

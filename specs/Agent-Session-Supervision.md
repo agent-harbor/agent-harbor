@@ -1,7 +1,7 @@
 ---
 title: Agent Session Supervision
 status: Draft
-last_updated: 2026-08-25
+last_updated: 2026-10-21
 ---
 
 <!-- cspell:words Apalache bootid Byzantine cgroupfs pidfd reapproval rediscoverable STONITH systemd TLAPS -->
@@ -545,6 +545,14 @@ history with no lossy compaction. An authorized developer must explicitly
 approve any `structured_context` or `replay` result that omits, summarizes, or
 changes the semantics of recorded context. Unsupported targets fail preflight
 before the source execution is quiesced or a fork obligation is allocated.
+
+The code has the import-mode enum (`AhrImportMode` in
+`crates/ah-domain-types/src/session_supervision.rs`) but no capability type
+yet. A native session imported into the server
+([Fleet Session Archive](Fleet-Session-Archive.md)) is an ordinary recorded
+session with an AHR, so resuming it on another executor goes through this
+capability: `native` for Claude Code and Codex, `structured_context` for the
+other agents (planned, FSA7 of that plan).
 
 ### 7.4 AHR continuation checkpoint
 
@@ -1444,6 +1452,9 @@ tests against a weakened/unverified abstract protocol, is insufficient.
   approval-bound, idempotent privileged environment readiness before launch.
 - [Session Forking Implementation Details](3rd-Party-Agents/Session-Forking-Implementation-Details.md)
   — AHR-to-target-agent conversion and fork materialization.
+- [Fleet Session Archive](Fleet-Session-Archive.md) — import of native agent
+  sessions into the server as recorded sessions, and their resume on any
+  executor through `AhrImportCapability`.
 - [Session Leadership Migration](Session-Leadership-Migration.md) — shared
   AHR fence and cross-executor handoff machinery.
 - [Executor Enrollment](Executor-Enrollment.md#63-service-definition-pattern)

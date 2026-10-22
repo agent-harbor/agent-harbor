@@ -28,7 +28,7 @@ on:
   # This is a separate production path from the WebUI's explicit dispatch noted
   # above: that one moves the app, this one moves the marketing site.
   push:
-    branches: [live-marketing-website]
+    branches: [live-marketing-website, live-docs]
 
   # Enable option to manually run the action:
   workflow_dispatch:
@@ -677,10 +677,11 @@ jobs:
   # Job 1: Deploy Docs site (runs immediately, no dependency on CI)
   deploy-docs-site:
     name: Deploy Docs site
-    # `push` here means the marketing production branch, which publishes the
-    # website only; the docs site keeps its own promotion path.
+    # On `push`, publish to the Cloudflare Pages production branch (`main`) when
+    # `live-docs` is pushed.
     if: >-
-      ${{ github.event_name != 'push' &&
+      ${{ (github.event_name != 'push' ||
+           github.ref_name == 'live-docs') &&
           (github.event_name != 'workflow_dispatch' ||
            (!inputs.production_webui &&
             !inputs.recover_production_webui_evidence &&
@@ -691,6 +692,7 @@ jobs:
       cf_project: agent-harbor-docs
       build_command: yarn workspace @agent-harbor/docs.agent-harbor.com build
       dist_path: apps/docs.agent-harbor.com/out
+      deployment_branch: ${{ (github.event_name == 'push' && 'main') || '' }}
     permissions:
       contents: read
     secrets:
@@ -760,10 +762,12 @@ jobs:
   deploy-website:
     name: Deploy Website
     if: >-
-      ${{ github.event_name != 'workflow_dispatch' ||
-          (!inputs.production_webui &&
-           !inputs.recover_production_webui_evidence &&
-           inputs.recovery_authorization == '') }}
+      ${{ (github.event_name != 'push' ||
+           github.ref_name == 'live-marketing-website') &&
+          (github.event_name != 'workflow_dispatch' ||
+           (!inputs.production_webui &&
+            !inputs.recover_production_webui_evidence &&
+            inputs.recovery_authorization == '')) }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: Website
@@ -875,25 +879,18 @@ jobs:
 
   # Note: Install script deployment has been moved to nix-ci.yml
 
-  # Runner-mode switch for the PR comment job (metacraft-dev-guidelines
-  # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): the
-  # org/repo variable `CI_RUNNER_MODE` picks GitHub-hosted (`preferred`) or the
-  # self-hosted `fallback` labels. The production-evidence jobs above stay
-  # pinned to GitHub-hosted on purpose (see
+  # Runner-mode switch for the PR comment job, inline form (metacraft-dev-guidelines
+  # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
+  # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or any
+  # other value resolves to the self-hosted labels (fail-safe). The
+  # production-evidence jobs above stay pinned to GitHub-hosted on purpose (see
   # tests/production_webui_deploy_workflow_contract.py) and do not use it.
-  choose-runner:
-    if: github.event.pull_request.number
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
-    with:
-      preferred: ubuntu-latest
-      fallback: '["self-hosted","linux","x64"]'
-
   # Job 5: Comment deployment links on PR
   comment-deployments:
     name: Comment all deployment links
-    runs-on: ${{ fromJson(needs.choose-runner.outputs.runs_on) }}
-    if: github.event.pull_request.number && always() && needs.choose-runner.result == 'success'
-    needs: [choose-runner, deploy-docs-site, deploy-webui, deploy-webui-storybook, deploy-website]
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    if: github.event.pull_request.number && always()
+    needs: [deploy-docs-site, deploy-webui, deploy-webui-storybook, deploy-website]
     permissions:
       pull-requests: write
     steps:

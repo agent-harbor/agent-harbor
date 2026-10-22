@@ -16,7 +16,7 @@ use ah_core::control_plane_wire::{
     PrepareSessionResponse, PrepareWorkspaceResponse, ReconcileFleetResponse,
     RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
     SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse, TaskEventPush,
-    UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
+    UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -367,12 +367,88 @@ pub async fn serve_control_socket_with_remote_tunnel_and_fleet<
     .await
 }
 
-/// SDS5: mints a UI credential of the requested kind
-/// ([`ah_core::control_plane_wire::UI_CREDENTIAL_LOGIN_CODE`] or
-/// [`ah_core::control_plane_wire::UI_CREDENTIAL_GUI_TOKEN`]). Injected by the
-/// daemon, which owns the REST server's credential store; it is called only
-/// after [`authorize_ui_credential_peer`] accepted the peer.
-pub type UiCredentialMinter = Arc<dyn Fn(u8) -> Result<String, String> + Send + Sync + 'static>;
+/// SDS5: the daemon's UI credential store as the control socket uses it.
+/// Injected by the daemon, which owns the REST server's store
+/// ([`ah_rest_server::data_auth::UiAuth`]).
+///
+/// `mint` is given [`UI_CREDENTIAL_LOGIN_CODE`] or [`UI_CREDENTIAL_GUI_TOKEN`]
+/// and is called only after [`authorize_ui_credential_peer`] accepted the
+/// peer; a [`UI_CREDENTIAL_CONNECTION_GUI_TOKEN`] is minted as a GUI token.
+/// `revoke` forgets a secret and returns how many remain outstanding; the
+/// connection loop calls it for each connection-bound token when the
+/// connection closes.
+#[derive(Clone)]
+pub struct UiCredentialMinter {
+    mint: Arc<MintFn>,
+    revoke: Arc<RevokeFn>,
+}
+
+/// [`UiCredentialMinter`]'s mint: wire kind to secret, or the refusal.
+type MintFn = dyn Fn(u8) -> Result<String, String> + Send + Sync + 'static;
+/// [`UiCredentialMinter`]'s revoke: secret id to the remaining count.
+type RevokeFn =
+    dyn Fn(&ah_rest_server::data_auth::UiSecretId) -> Result<usize, String> + Send + Sync + 'static;
+
+impl UiCredentialMinter {
+    /// A minter over `mint` and `revoke` (see the type's documentation).
+    pub fn new(
+        mint: impl Fn(u8) -> Result<String, String> + Send + Sync + 'static,
+        revoke: impl Fn(&ah_rest_server::data_auth::UiSecretId) -> Result<usize, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            mint: Arc::new(mint),
+            revoke: Arc::new(revoke),
+        }
+    }
+}
+
+/// The connection-bound GUI tokens minted on one control-socket connection.
+/// Dropping it revokes them: the connection loop owns it, so they are revoked
+/// however the loop ends (the peer closed or died, a read failed, a tunnel
+/// took the stream over, or the task was cancelled). Only the tokens' digests
+/// are kept, as in the store itself.
+struct ConnectionBoundCredentials {
+    minter: Option<UiCredentialMinter>,
+    ids: Vec<ah_rest_server::data_auth::UiSecretId>,
+}
+
+impl ConnectionBoundCredentials {
+    fn new(minter: Option<UiCredentialMinter>) -> Self {
+        Self {
+            minter,
+            ids: Vec::new(),
+        }
+    }
+}
+
+impl Drop for ConnectionBoundCredentials {
+    fn drop(&mut self) {
+        let Some(minter) = self.minter.as_ref() else {
+            return;
+        };
+        for id in self.ids.drain(..) {
+            match (minter.revoke)(&id) {
+                Ok(outstanding) => tracing::info!(
+                    target: "ah_audit",
+                    event = "ui_credential_revoked",
+                    kind = UI_CREDENTIAL_CONNECTION_GUI_TOKEN,
+                    outstanding,
+                    "revoked a connection-bound UI credential as its control connection closed"
+                ),
+                Err(reason) => warn!(
+                    target: "ah_audit",
+                    event = "ui_credential_revoke_failed",
+                    kind = UI_CREDENTIAL_CONNECTION_GUI_TOKEN,
+                    reason = %reason,
+                    "could not revoke a connection-bound UI credential"
+                ),
+            }
+        }
+    }
+}
 
 /// Who is on the other end of a control-socket connection, and whether the
 /// daemon mints UI credentials on it. Connections served without it (the
@@ -438,9 +514,12 @@ pub fn authorize_ui_credential_peer(peer: &ah_ipc::PeerProcess) -> Result<(), St
     }
 }
 
+/// Answer `request` for `control_peer`. A connection-bound GUI token is
+/// recorded in `bound`, which revokes it when the connection ends.
 fn mint_ui_credential(
     request: &MintUiCredentialRequest,
     control_peer: &ControlPeer,
+    bound: &mut ConnectionBoundCredentials,
 ) -> MintUiCredentialResponse {
     let refuse = |reason: String| {
         warn!(
@@ -457,12 +536,13 @@ fn mint_ui_credential(
             error: reason.into_bytes(),
         }
     };
-    if !matches!(
-        request.kind,
-        UI_CREDENTIAL_LOGIN_CODE | UI_CREDENTIAL_GUI_TOKEN
-    ) {
-        return refuse(format!("unknown UI credential kind {}", request.kind));
-    }
+    // The store knows no connection-bound kind: binding the token to this
+    // connection is the loop's job (`bound`), the token itself is a GUI token.
+    let store_kind = match request.kind {
+        UI_CREDENTIAL_LOGIN_CODE | UI_CREDENTIAL_GUI_TOKEN => request.kind,
+        UI_CREDENTIAL_CONNECTION_GUI_TOKEN => UI_CREDENTIAL_GUI_TOKEN,
+        other => return refuse(format!("unknown UI credential kind {other}")),
+    };
     if let Err(reason) = authorize_ui_credential_peer(&control_peer.peer) {
         return refuse(reason);
     }
@@ -471,8 +551,11 @@ fn mint_ui_credential(
             "this daemon mints no UI credentials (its REST server is disabled)".to_string(),
         );
     };
-    match minter(request.kind) {
+    match (minter.mint)(store_kind) {
         Ok(secret) => {
+            if request.kind == UI_CREDENTIAL_CONNECTION_GUI_TOKEN {
+                bound.ids.push(ah_rest_server::data_auth::UiSecretId::of(&secret));
+            }
             tracing::info!(
                 target: "ah_audit",
                 event = "ui_credential_minted",
@@ -524,6 +607,9 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(Mutex::new(writer));
     let next_subscription_id = Arc::new(AtomicU64::new(1));
+    // Revokes this connection's connection-bound UI tokens when the loop
+    // ends, by any path (it is dropped with this function's frame).
+    let mut bound_credentials = ConnectionBoundCredentials::new(control_peer.ui_minter.clone());
 
     loop {
         let req = match read_request(&mut reader).await {
@@ -541,7 +627,7 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         // SDS5: a UI credential is minted here, where the peer is known, and
         // only for a peer `authorize_ui_credential_peer` accepts.
         if let ControlRequest::MintUiCredential(r) = &req {
-            let response = mint_ui_credential(r, &control_peer);
+            let response = mint_ui_credential(r, &control_peer, &mut bound_credentials);
             send(&writer, ControlResponse::MintUiCredential(response)).await;
             continue;
         }
@@ -1227,18 +1313,50 @@ async fn try_send(writer: &Arc<Mutex<ControlWriter>>, response: ControlResponse)
     response.write_to(&mut *guard).await.is_ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod ui_credential_tests {
     //! SDS5: the control socket mints a UI credential only for an attested
-    //! peer, only with a minter, and only of a known kind. The minter here is
-    //! a closure returning a fixed invented string, because what is under
-    //! test is the gate in front of it; the real minter (`UiAuth`) is tested
-    //! in `ah_rest_server::data_auth`, and the real daemon's refusal of a
-    //! sandboxed peer in `crates/ah-cli/tests/daemon_rest.rs`.
+    //! peer, only with a minter, and only of a known kind, and revokes a
+    //! connection-bound GUI token when its connection closes.
+    //!
+    //! The gate tests use a minter closure returning a fixed invented string,
+    //! because what is under test is the gate in front of it. The
+    //! connection-binding tests use the real store
+    //! (`ah_rest_server::data_auth::UiAuth`) behind the real connection loop
+    //! over a real Unix socket, so what they count is what the daemon counts.
+    //! Their task manager answers nothing: a `MintUiCredential` never reaches
+    //! it. The real daemon's refusal of a sandboxed peer is tested in
+    //! `crates/ah-cli/tests/daemon_rest.rs`.
     use super::*;
+    // Every user of these is a `cfg(target_os = "linux")` test below, so on
+    // any other target they are unused and the workspace's `-D warnings`
+    // clippy hook refuses the build. The gate matches its users'.
+    #[cfg(target_os = "linux")]
+    use ah_rest_server::data_auth::{
+        MAX_OUTSTANDING_UI_SECRETS, UiAuth, UiCredentialKind, UiSecretId,
+    };
 
     fn minter() -> UiCredentialMinter {
-        Arc::new(|kind| Ok(format!("invented-credential-{kind}")))
+        UiCredentialMinter::new(|kind| Ok(format!("invented-credential-{kind}")), |_| Ok(0))
+    }
+
+    /// The daemon's own wiring of the store (`ah-cli`'s
+    /// `ui_credential_minter_for`), repeated here because `ah-server` cannot
+    /// depend on `ah-cli`.
+    #[cfg(target_os = "linux")]
+    fn store_minter(auth: Arc<UiAuth>) -> UiCredentialMinter {
+        let revoker = Arc::clone(&auth);
+        UiCredentialMinter::new(
+            move |kind| {
+                let kind = match kind {
+                    UI_CREDENTIAL_LOGIN_CODE => UiCredentialKind::LoginCode,
+                    UI_CREDENTIAL_GUI_TOKEN => UiCredentialKind::GuiToken,
+                    other => return Err(format!("unknown UI credential kind {other}")),
+                };
+                auth.mint(kind).map_err(|error| error.to_string())
+            },
+            move |id| revoker.revoke(id).map_err(|error| error.to_string()),
+        )
     }
 
     fn request(kind: u8) -> MintUiCredentialRequest {
@@ -1246,6 +1364,10 @@ mod ui_credential_tests {
             request_id: 3,
             kind,
         }
+    }
+
+    fn no_bound() -> ConnectionBoundCredentials {
+        ConnectionBoundCredentials::new(None)
     }
 
     #[cfg(target_os = "linux")]
@@ -1263,12 +1385,45 @@ mod ui_credential_tests {
     async fn an_attested_peer_gets_a_credential_of_a_known_kind_only() {
         let (peer, _client) = own_process_peer().await;
         let control_peer = ControlPeer::new(peer, Some(minter()));
-        let minted = mint_ui_credential(&request(UI_CREDENTIAL_LOGIN_CODE), &control_peer);
+        let minted = mint_ui_credential(
+            &request(UI_CREDENTIAL_LOGIN_CODE),
+            &control_peer,
+            &mut no_bound(),
+        );
         assert!(minted.ok);
         assert_eq!(minted.request_id, 3);
         assert_eq!(minted.secret, b"invented-credential-1".to_vec());
 
-        let unknown_kind = mint_ui_credential(&request(99), &control_peer);
+        // A connection-bound token is a GUI token in the store, and is
+        // recorded for revocation; a plain GUI token is not.
+        let mut bound = no_bound();
+        let connection_bound = mint_ui_credential(
+            &request(UI_CREDENTIAL_CONNECTION_GUI_TOKEN),
+            &control_peer,
+            &mut bound,
+        );
+        assert!(connection_bound.ok);
+        assert_eq!(connection_bound.secret, b"invented-credential-2".to_vec());
+        assert_eq!(
+            bound.ids,
+            vec![UiSecretId::of("invented-credential-2")],
+            "the connection-bound token is recorded by its digest"
+        );
+        let mut unbound = no_bound();
+        assert!(
+            mint_ui_credential(
+                &request(UI_CREDENTIAL_GUI_TOKEN),
+                &control_peer,
+                &mut unbound
+            )
+            .ok
+        );
+        assert!(
+            unbound.ids.is_empty(),
+            "a GUI token outlives its connection"
+        );
+
+        let unknown_kind = mint_ui_credential(&request(99), &control_peer, &mut no_bound());
         assert!(!unknown_kind.ok);
         assert!(unknown_kind.secret.is_empty());
 
@@ -1276,6 +1431,7 @@ mod ui_credential_tests {
         let without_minter = mint_ui_credential(
             &request(UI_CREDENTIAL_GUI_TOKEN),
             &ControlPeer::new(peer, None),
+            &mut no_bound(),
         );
         assert!(!without_minter.ok);
         assert!(without_minter.secret.is_empty());
@@ -1287,13 +1443,191 @@ mod ui_credential_tests {
     #[tokio::test]
     async fn an_unattested_peer_gets_nothing() {
         let control_peer = ControlPeer::new(ah_ipc::PeerProcess::unknown(), Some(minter()));
-        let refused = mint_ui_credential(&request(UI_CREDENTIAL_GUI_TOKEN), &control_peer);
+        let mut bound = no_bound();
+        let refused = mint_ui_credential(
+            &request(UI_CREDENTIAL_CONNECTION_GUI_TOKEN),
+            &control_peer,
+            &mut bound,
+        );
         assert!(!refused.ok);
         assert!(refused.secret.is_empty());
+        assert!(bound.ids.is_empty());
         let reason = String::from_utf8_lossy(&refused.error);
         assert!(reason.contains("could not be attested"), "{reason}");
         assert!(
-            !mint_ui_credential(&request(UI_CREDENTIAL_GUI_TOKEN), &ControlPeer::anonymous()).ok
+            !mint_ui_credential(
+                &request(UI_CREDENTIAL_GUI_TOKEN),
+                &ControlPeer::anonymous(),
+                &mut no_bound()
+            )
+            .ok
         );
+    }
+
+    /// One control-socket connection, served by the real connection loop
+    /// with the real store, from a peer the kernel attests (this process).
+    #[cfg(target_os = "linux")]
+    struct ServedConnection {
+        client: BoxedIpcStream,
+        served: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn serve_one(
+        listener: &tokio::net::UnixListener,
+        path: &std::path::Path,
+        auth: &Arc<UiAuth>,
+    ) -> ServedConnection {
+        let client = tokio::net::UnixStream::connect(path).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let peer = ah_ipc::PeerProcess::of_unix_stream(&server);
+        let control_peer = ControlPeer::new(peer, Some(store_minter(Arc::clone(auth))));
+        let served = tokio::spawn(serve_daemon_control_socket(
+            Arc::new(NoTaskManager),
+            server,
+            None,
+            None,
+            None,
+            control_peer,
+        ));
+        ServedConnection {
+            client: Box::new(client),
+            served,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ServedConnection {
+        async fn mint(&mut self, kind: u8) -> String {
+            crate::rpc::client::request_ui_credential_on_stream(&mut self.client, kind)
+                .await
+                .expect("the daemon mints for this process")
+        }
+
+        /// Close the client end and wait until the loop has ended.
+        async fn close(self) {
+            drop(self.client);
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.served)
+                .await
+                .expect("the loop ends when the peer closes")
+                .expect("join")
+                .expect("the loop ends cleanly");
+        }
+    }
+
+    /// A connection-bound GUI token works while its connection is open and is
+    /// refused once it closes; a plain GUI token minted on the same
+    /// connection keeps working (the Electron GUI depends on that).
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_bound_token_dies_with_its_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let auth = Arc::new(UiAuth::new());
+
+        let mut connection = serve_one(&listener, &path, &auth).await;
+        let bound = connection.mint(UI_CREDENTIAL_CONNECTION_GUI_TOKEN).await;
+        let gui = connection.mint(UI_CREDENTIAL_GUI_TOKEN).await;
+        assert!(
+            auth.authenticate(&bound),
+            "live while the connection is open"
+        );
+        assert!(auth.authenticate(&gui));
+        assert_eq!(auth.outstanding().expect("count"), 2);
+
+        connection.close().await;
+        assert!(
+            !auth.authenticate(&bound),
+            "revoked when the connection closed"
+        );
+        assert!(
+            auth.authenticate(&gui),
+            "a GUI token outlives its connection"
+        );
+        assert_eq!(auth.outstanding().expect("count"), 1);
+    }
+
+    /// A client that runs again and again, each run minting a
+    /// connection-bound token and exiting (`ah credentials status` in a status
+    /// bar), never accumulates outstanding secrets: more runs than the cap all
+    /// succeed and leave nothing behind.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_short_lived_clients_never_accumulate_ui_secrets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let auth = Arc::new(UiAuth::new());
+
+        for run in 0..MAX_OUTSTANDING_UI_SECRETS + 4 {
+            let mut connection = serve_one(&listener, &path, &auth).await;
+            let token = connection.mint(UI_CREDENTIAL_CONNECTION_GUI_TOKEN).await;
+            assert!(auth.authenticate(&token), "run {run}");
+            assert_eq!(auth.outstanding().expect("count"), 1, "run {run}");
+            connection.close().await;
+        }
+        assert_eq!(auth.outstanding().expect("count"), 0);
+    }
+
+    /// The task manager of the connection-binding tests. A `MintUiCredential`
+    /// is answered by the connection loop and never reaches it.
+    #[cfg(target_os = "linux")]
+    struct NoTaskManager;
+
+    #[async_trait::async_trait]
+    #[cfg(target_os = "linux")]
+    impl TaskManager for NoTaskManager {
+        fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {}
+        fn description(&self) -> &str {
+            "none (test)"
+        }
+        async fn launch_task(&self, _params: TaskLaunchParams) -> TaskLaunchResult {
+            TaskLaunchResult::Failure {
+                error: "none".to_string(),
+            }
+        }
+        async fn save_draft_task(
+            &self,
+            _draft_id: &str,
+            _description: &str,
+            _repository: &str,
+            _branch: &str,
+            _models: &[AgentChoice],
+        ) -> SaveDraftResult {
+            SaveDraftResult::Failure {
+                error: "none".to_string(),
+            }
+        }
+        async fn stop_task(&self, _task_id: &str) -> TaskStopResult {
+            TaskStopResult::Failure {
+                error: "none".to_string(),
+            }
+        }
+        async fn clear_task(&self, _task_id: &str) -> TaskStopResult {
+            TaskStopResult::Failure {
+                error: "none".to_string(),
+            }
+        }
+        async fn get_initial_tasks(
+            &self,
+        ) -> (
+            Vec<ah_domain_types::TaskInfo>,
+            Vec<ah_domain_types::TaskExecution>,
+        ) {
+            (Vec::new(), Vec::new())
+        }
+        fn task_events_receiver(
+            &self,
+            _task_id: &str,
+        ) -> tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent> {
+            tokio::sync::broadcast::channel(1).1
+        }
+        fn launch_commands(
+            &self,
+            _params: &TaskLaunchParams,
+        ) -> Vec<ah_core::task_manager::TaskLaunchCommand> {
+            Vec::new()
+        }
     }
 }

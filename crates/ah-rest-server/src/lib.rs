@@ -10,6 +10,7 @@
 pub extern crate ah_extensions as ah_extras;
 pub use ah_extensions;
 
+pub mod account_limits_facts;
 pub mod acp;
 pub mod acp_bridge;
 pub mod admission;
@@ -69,6 +70,7 @@ pub mod group_attention;
 pub mod handlers;
 pub mod hosted_placement;
 pub mod hosted_share_backends;
+pub mod hosted_task_state_sync;
 pub mod hosted_workspace;
 pub mod inbound_email;
 pub mod inbound_messages;
@@ -81,6 +83,7 @@ pub mod manager_channel_handler;
 pub mod matrix_inbound;
 pub mod middleware;
 pub mod milestone_parser;
+pub mod mock_account_limits;
 pub mod mock_control;
 pub mod mock_control_store;
 pub mod mock_dependencies;

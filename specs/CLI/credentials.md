@@ -201,6 +201,66 @@ OPTIONS
   --json                        Output credentials list as JSON
 ```
 
+### ah credentials status
+
+```text
+ah credentials status [ACCOUNT] [OPTIONS]
+
+DESCRIPTION
+  Show usage-limit windows, reset times, availability and credential expiry
+  for every account (or one account), from the daemon's account-limits store.
+  Never prints a secret. Reads the local daemon's account limits REST API,
+  starting the daemon when it is not running, with a connection-bound GUI
+  token minted over its control socket (the daemon revokes it when the
+  command exits, however it exits). When no daemon can be reached, opens the
+  daemon database read-only, prints the stored state and says "daemon not
+  running; showing stored observations" on stderr (exit status 0). A
+  database that has no account limits store yet is an error; it is never
+  migrated by this command.
+
+ARGUMENTS
+  [ACCOUNT]                     One account: <agent>:<name>, a registry name or an
+                                alias (a name several agents share selects each).
+                                No match is an error.
+
+OPTIONS
+  --provider <P>                Filter by limit provider (anthropic, openai-chatgpt, ...)
+  --agent <A>                   Filter by agent (claude, codex, ...)
+  --sort <availability|provider>
+                                Order of the accounts (default: provider)
+  --json                        Machine-readable output: the REST list shape
+                                ({now_ms, accounts}). With --watch, one JSON
+                                object per line (NDJSON): {"event": <name>,
+                                "data": <payload>}, starting with "snapshot",
+                                then "window_updated" and "credentials_updated"
+  --watch                       Keep the view live over the daemon's SSE stream
+                                until Ctrl-C (exit status 0). The table is
+                                redrawn on every event and re-read every 30 s;
+                                offline, the database is re-read every 2 s
+
+  NOT IMPLEMENTED yet: `--refresh` (milestone AL11) and `--history` (AL18), see
+  Account-Limits-Dashboard.md § CLI.
+
+OUTPUT
+  One row per account. 5H and WEEKLY are the account-wide windows as
+  "72% ↺1h12m" (used share, time until reset); a window whose reset passed
+  since it was last observed prints "reset 14:05 (not observed since)" and
+  counts as 0 %. OTHER is any other window ("opus 88% ↺3d4h", "2 windows
+  ≤35%"), a credits balance ("credits 50.00", "credits 12.50 usd", "credits
+  unlimited"; a balance, never a percentage) or "no limit source". AVAILABLE is "now", "in 22m" (a
+  held limit), "signed out", "invalid", "limited" (limited with no reset
+  time) or "unknown". CREDENTIAL is the newest device's expiry ("access ok,
+  6h", "access expired", "session 9d", "refresh: not stated"). AGE is the
+  newest observation's age and source ("3m proxy"), with "(stale)" when it is
+  older than its freshness budget. Off a terminal the table is unstyled and
+  never truncated.
+
+EXAMPLES
+  ah credentials status
+  ah credentials status claude:work-a --json
+  ah credentials status --agent codex --sort availability --watch
+```
+
 ### ah credentials set
 
 ```text
@@ -446,7 +506,13 @@ DESCRIPTION
 ### ah credentials email-forwarding
 
 ```text
-ah credentials email-forwarding setup <ACCOUNT> --mode manual [--slug <SLUG>] [--server <NAME|URL>]
+ah credentials email-forwarding setup <ACCOUNT> --mode manual
+    [--provider <gmail|google-workspace|outlook|yahoo|fastmail|proton|other>]
+    [--sender-profile <NAME>]... [--copy] [--slug <SLUG>] [--server <NAME|URL>] [--json]
+ah credentials email-forwarding setup <ACCOUNT> --mode imap-read --accept-whole-mailbox-read
+    --imap-host <HOST> [--imap-port <PORT>] [--imap-tls <implicit|none>] --imap-user <USER>
+    --imap-password-file <FILE> [--imap-folder <FOLDER>]... [--sender-profile <NAME>]...
+    [--vault-passphrase <P>] [--json]
 ah credentials email-forwarding setup <ACCOUNT> --mode playbook --provider <PROVIDER>
     [--via <browser|api>] [--sender-profile <NAME>]... [--browser-profile <NAME>]
     [--gmail-access-token-file <FILE>] [--service-account-key <FILE> --workspace-user <EMAIL>]
@@ -456,6 +522,9 @@ ah credentials email-forwarding setup <ACCOUNT> --mode playbook --provider <PROV
     [--step-up-timeout-seconds <N>] [--slug <SLUG>] [--server <NAME|URL>] [--json]
 ah credentials email-forwarding status [<ACCOUNT>] [--server <NAME|URL>]
 ah credentials email-forwarding rotate <ACCOUNT> [--server <NAME|URL>]
+ah credentials email-forwarding verify <ACCOUNT> [--account-email <EMAIL>]
+    [--sender-profile <NAME>]... [--probe-timeout-seconds <N>] [--negative-window-seconds <N>]
+    [--imap-read [--vault-passphrase <P>]] [--server <NAME|URL>] [--json]
 ah credentials email-forwarding revoke <ACCOUNT> [--server <NAME|URL>]
 ah credentials email-forwarding receive <ACCOUNT> --profile <NAME> [--timeout-seconds <N>] [--reveal] [--server <NAME|URL>]
 
@@ -468,13 +537,50 @@ DESCRIPTION
   session `ah login` stored); without it `setup` uses the platform session's server, and the other
   commands use the server `setup` recorded in the account's metadata (`login-mailbox-server`).
 
-  setup    The account must exist in the local registry. Prints the address once, with the filter
-           to create (`from:` the provider's sender domains); `--json` includes the address. The
-           address is stored nowhere client-side; an owner who loses it rotates.
+  setup    The account must exist in the local registry. Prints the address once, alone on its
+           line; `--json` includes the address. The address is stored nowhere client-side; an
+           owner who loses it rotates.
+           `--mode manual` (M23 part T2C; Email-Login-Link-Forwarding.md § 6, "Manual forwarding
+           with a copyable address and sender filter") prints after the address the recipe for
+           the rule: the provider's settings page, the condition and action in that provider's
+           labels (taken from its playbook's label table) and numbered steps, ending with "Do not
+           forward all mail to this address."; then the `verify` command.
+           --provider <P>  gmail, google-workspace, outlook, yahoo, fastmail, proton or other
+                          (the default: a generic "sender contains @<domain>" rule that
+                          redirects the original message). `other` has no playbook.
+           --sender-profile <NAME>
+                          The login sender profiles whose domains the rule matches (repeatable;
+                          default `claude`); a forwarding-confirmation profile is refused.
+           --copy         Also put the address on the clipboard with the terminal's OSC 52
+                          sequence, only when stdout is a terminal (otherwise nothing is
+                          written and stderr says so); after 60 seconds, or Enter, it is cleared
+                          unless the terminal reports other contents. Never the platform
+                          clipboard.
+           --json         Adds a `filter` object: `provider`, `senderDomains`, `filterText`,
+                          `actionText`, `steps`, `settingsUrl` (null for `other`).
+           Manual registrations stay `active` (they are not gated; § 6, open decision 4).
+           `--mode imap-read --accept-whole-mailbox-read` (part T2C; § 6, "Opt-in IMAP read") is
+           NOT least privilege: the app password can read the whole mailbox. Without the flag it
+           is refused before anything is stored; at a terminal the risks are printed and the
+           operator types the account name. The password is read from --imap-password-file
+           (never an argument, never echoed), checked with one LOGIN / LOGOUT and sealed under
+           the vault passphrase (--vault-passphrase → AH_VAULT_PASSPHRASE → prompt) as the
+           account's local-only factor `imap-app-password` (not synced). --imap-tls implicit
+           (the default; port 993) or none (port 143, refused unless --imap-host is a loopback
+           address). --imap-folder adds up to two folders besides INBOX. The channel stays
+           pending verification until `verify <ACCOUNT> --imap-read`; Agent Harbor then reads
+           only while a pending login is open: EXAMINE, `UID SEARCH SINCE … FROM "<domain>"`,
+           at most three BODY.PEEK[] fetches per read, DKIM/DMARC and correlation checked, no
+           flag changed, an audit of counts only (`imap-read-audit.jsonl`).
            `--mode playbook --provider <PROVIDER>` then configures the sender-scoped rule with a
            shipped playbook (options and status in Email-Login-Link-Forwarding.md § 4, "Tier-1
-           Playbook Contract"). `--mode auto` and `--mode agent-interactive` exit non-zero with
-           "not implemented yet (CM5)".
+           Playbook Contract"). `--mode agent-interactive --webmail-url <URL>` (M23 Tier 2 part
+           T2A; Email-Login-Link-Forwarding.md § 5, "Tier-2 Interactive Setup Agent Contract")
+           validates its options (`--surface desktop` is refused), resolves the setup agent's
+           model on the deployment's LLM API proxy (`AH_DEFAULT_LLM_PROVIDER_URL`, the model
+           `--llm-model` names or `AH_DEFAULT_LLM_PROVIDER_MODEL`; part T2B) and stops with
+           `no-llm-endpoint` before anything is created when no proxy is configured.
+           `--mode auto` exits non-zero with "not implemented yet (CM5)".
            --via api      The provider's settings API (Gmail API; Workspace delegation;
                           Microsoft Graph). Yahoo, Fastmail and Proton Mail have none.
            --via browser  The default. The settings UI in a visible browser window: a headed
@@ -552,7 +658,21 @@ DESCRIPTION
   status   Metadata only (slug, registered and rotated times, the open pending login).
   rotate   Registers a fresh address, unregisters the old one and closes any open pending login;
            prints the new address once.
-  revoke   Unregisters the address, closes the pending login and deletes the mailbox.
+  verify   (Part T2C; § 6.) Checks a forwarding rule by delivery, after the operator confirms
+           at the terminal that the rule forwards only mail from the profile domains (there is
+           no read-back): a sign-in mail the operator requests must reach the login mailbox (its
+           link is wiped, never followed), and a check mail from another sender must not
+           (Tier 2's probes). A `pending-verification` mailbox is then activated (record mode
+           `verify`); an `active` one is re-verified without an activation and is not demoted
+           when a probe fails. Needs a terminal. --sender-profile (default `claude`),
+           --account-email (the check mail's recipient), --probe-timeout-seconds (60-900,
+           default 600), --negative-window-seconds (30-1800, default 300). With --imap-read:
+           the IMAP read channel's positive probe (the negative probe does not apply), which
+           marks it verified. --json prints one document with a `gate` object.
+  revoke   Unregisters the address, closes the pending login and deletes the mailbox. Also
+           deletes the `imap-app-password` factor of `--mode imap-read` and tells the operator to
+           revoke the app password at the provider; an account with only that factor needs no
+           server.
   receive  Opens a pending login with a sender profile (`claude`, `openai`, `cursor`,
            `google-forwarding-confirmation`, `yahoo-forwarding-confirmation`,
            `proton-forwarding-confirmation`, or one the server defines), prints its nonce and
@@ -614,9 +734,58 @@ DESCRIPTION
   [ah credentials email-forwarding](#ah-credentials-email-forwarding). `--mode playbook` with
   `--via api` (M23 part A) and `--via browser` with `--browser-profile` (M23 part A2) for Gmail
   and Google Workspace are implemented, tested against hermetic mocks; the M23 live verification
-  against a real account is pending. `--mode auto`, `--mode agent-interactive` and
-  `--all-claude` remain planned
+  against a real account is pending. `--mode agent-interactive` (Tier 2) is implemented: the
+  harness, the gate and the activation (part T2A) and the LLM policy on the deployment's LLM API
+  proxy (part T2B), tested hermetically; the live-model evaluation and a run against a real
+  web-mail are pending. `--mode auto` and `--all-claude` remain planned
   ([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
+- ☐ **Single-holder custody for the remote LLM proxy (`ah credentials hold`, Q18):**
+
+  ```text
+  ah credentials hold <ACCOUNT> [--on <DEVICE_ID>] [--server <NAME|URL>]
+
+  DESCRIPTION
+    Make one vault device the only holder of a rotating subscription login
+    (a Codex ChatGPT login or a `grok login` OIDC login), so the remote LLM
+    proxy on that device refreshes and injects it for every device.
+
+    Without --on (or with this device's id), run on the proxy host: take
+    custody of <ACCOUNT> from this host's registry (after `add` or `import`)
+    or from a handover object addressed to this device. Retires every other
+    copy on this host, records the holder in the account entry, replaces the
+    account's vault object with a secret-free tombstone, and refreshes the
+    login once so a dead login fails here.
+
+    With --on <DEVICE_ID> naming another device (an id from `ah credentials
+    device list`), run on the device that has the login: refuses while an
+    Agent Harbor session using the account is running, retires every copy on
+    this device, seals the login to that device alone and uploads it. Run
+    on the current holder, this moves custody to another proxy host.
+
+    Refuses an encrypted account (the proxy cannot open one; decrypt it
+    first) and any login other than the two shapes above.
+
+    Copies Agent Harbor owns are renamed and marked `retired` (removed later
+    with `ah credentials remove`). Copies in the agent's own files
+    (~/.codex/auth.json, ~/.grok/auth.json, $CODEX_HOME, $GROK_HOME) are
+    moved aside only after a per-file confirmation on the terminal; without a
+    terminal, or when one is declined, nothing is changed and the command
+    exits non-zero listing them. Never retire a Codex copy with `codex
+    logout`: it revokes the login at the provider.
+
+  OPTIONS
+    --on <DEVICE_ID>             The vault device that will hold the login (default: this device).
+    --server <NAME|URL>          Server for the vault relay and the proxy registration (as `push`).
+  ```
+
+  Other commands change with it: `push` never uploads a held or retired
+  account and refuses one the server's proxy registration lists as held
+  (`credential_held_by_llm_proxy`); `pull` retires local copies of a held
+  account; `list` shows `held` (with the state of its last refresh) and
+  `retired` accounts; `status` shows a held login's state in the CREDENTIAL
+  column; `remove` deletes a retired account's renamed files
+  ([Remote-LLM-Proxy.md § Planned Changes](../Remote-LLM-Proxy.md#planned-changes)).
+
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
   and `ah credentials import <FILE.ahc> [--overwrite]`

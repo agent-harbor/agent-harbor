@@ -315,8 +315,16 @@ pub struct ReconcileFleetResponse {
 
 /// [`MintUiCredentialRequest::kind`]: a single-use WebUI login code.
 pub const UI_CREDENTIAL_LOGIN_CODE: u8 = 1;
-/// [`MintUiCredentialRequest::kind`]: the Electron GUI's bearer token.
+/// [`MintUiCredentialRequest::kind`]: the Electron GUI's bearer token. It
+/// outlives the connection that minted it (12 hours), because the GUI obtains
+/// it through a short-lived `ah webui --gui-token` child.
 pub const UI_CREDENTIAL_GUI_TOKEN: u8 = 2;
+/// [`MintUiCredentialRequest::kind`]: a GUI token bound to the control-socket
+/// connection that minted it. The daemon revokes it when that connection
+/// closes, however the client ends (exit, error, Ctrl-C, a kill), so a
+/// short-lived CLI reader (`ah credentials status`) leaves no live token
+/// behind. A daemon that predates it refuses it as an unknown kind.
+pub const UI_CREDENTIAL_CONNECTION_GUI_TOKEN: u8 = 3;
 
 /// SDS5: ask the daemon for a UI credential (`specs/Sensitive-Data-Sources.md`
 /// § "Daemon authentication as implemented"). Loopback HTTP has no route that
@@ -325,7 +333,8 @@ pub const UI_CREDENTIAL_GUI_TOKEN: u8 = 2;
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct MintUiCredentialRequest {
     pub request_id: u64,
-    /// [`UI_CREDENTIAL_LOGIN_CODE`] or [`UI_CREDENTIAL_GUI_TOKEN`].
+    /// [`UI_CREDENTIAL_LOGIN_CODE`], [`UI_CREDENTIAL_GUI_TOKEN`] or
+    /// [`UI_CREDENTIAL_CONNECTION_GUI_TOKEN`].
     pub kind: u8,
 }
 

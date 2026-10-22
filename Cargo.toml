@@ -32,6 +32,9 @@ members = [
   "crates/agentharborfs-test-helper",
   "crates/agentharborfs-winfsp-host",
   "crates/ah-access-pointd",
+  # Account limits dashboard pure model (Account-Limits-Dashboard.md, AL1).
+  # It must never depend on ah-credentials, which holds the login drivers.
+  "crates/ah-account-limits",
   "crates/ah-acp-bridge",
   "crates/ah-activation-store",
   # Active Proxy provider-neutral logical items and the item-scoped JSON/SSE
@@ -101,6 +104,10 @@ members = [
   "crates/ah-delegated-agent-session",
   # Workspace template materialization for delegated agents (Phase F.3)
   "crates/ah-delegated-agent-workspace",
+  # GuiAssert desktop substrate binding: drives the `guiassert` CLI and
+  # `guiassert serve` over their frozen JSON contract
+  # (specs/Computer-Use/GuiAssert-Substrate.md).
+  "crates/ah-desktop-guiassert",
   "crates/ah-devcontainer",
   # Fleet Connect M0: stable per-host device identity (Executor-Enrollment.md §2.4.3).
   # Deliberately its own crate rather than a module of ah-domain-types: that crate
@@ -234,6 +241,9 @@ members = [
   "crates/ah-remote-session-daemon",
   "crates/ah-repo",
   "crates/ah-repo-providers",
+  # ReproOS agent integration protocol, provider side: canonical records,
+  # identities, grants and the integration-host client.
+  "crates/ah-reproos-protocol",
   # REST API and TUI
   "crates/ah-rest-api-contract",
   "crates/ah-rest-client",
@@ -432,6 +442,7 @@ agentharborfs-proto = { path = "./crates/agentharborfs-proto" }
 agentharborfs-test-helper = { path = "./crates/agentharborfs-test-helper" }
 agentharborfs-winfsp-host = { path = "./crates/agentharborfs-winfsp-host" }
 ah-access-pointd = { path = "./crates/ah-access-pointd" }
+ah-account-limits = { path = "./crates/ah-account-limits" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
 ah-active-proxy = { path = "./crates/ah-active-proxy" }
@@ -474,6 +485,7 @@ ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
 ah-db-migrations = { path = "./crates/ah-db-migrations" }
 ah-delegated-agent-session = { path = "./crates/ah-delegated-agent-session" }
 ah-delegated-agent-workspace = { path = "./crates/ah-delegated-agent-workspace" }
+ah-desktop-guiassert = { path = "./crates/ah-desktop-guiassert" }
 ah-devcontainer = { path = "./crates/ah-devcontainer" }
 ah-device-id = { path = "./crates/ah-device-id" }
 ah-domain-types = { path = "./crates/ah-domain-types" }

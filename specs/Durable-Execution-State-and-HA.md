@@ -1006,7 +1006,16 @@ SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations))
   is enqueued `idempotent = false` and runs behind the executor's command
   journal like `ExecuteAgent`, so a redelivery returns the first delivery's
-  result instead of appending twice or failing its own compare-and-set.
+  result instead of appending twice or failing its own compare-and-set. So are
+  a removal, a snapshot deletion and a fork discard (Batch E2).
+- **A pending task-state merge is durable (Batch E2).** A hosted session placed
+  on another executor than its task's has its task state merged back when its
+  agent run ends
+  ([Hosted-Tenant-Isolation.md §Task state on more than one executor](Hosted-Tenant-Isolation.md#task-state-on-more-than-one-executor)).
+  Its placement (`hosted_executor_assignments`) stays `merging`, an incomplete
+  status, until the merge has landed: every replica resumes it after a restart
+  with the other incomplete placements, and a merge that cannot reach an
+  executor is retried with backoff, never dropped.
 - **Cancellation vs delivery.** Cancel is a state transition that races
   delivery: cancelling a `queued`/`claimed` command stops it; a command
   already `sent` is cancelled by a follow-up command, never by mutating the

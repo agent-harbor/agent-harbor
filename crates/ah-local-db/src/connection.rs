@@ -120,6 +120,58 @@ pub fn sqlite_url_from_path(path: &Path) -> crate::Result<String> {
         .to_string())
 }
 
+/// Open an existing SQLite database **read-only**, without migrating it.
+///
+/// For a reader that must not change a database another process owns: `ah
+/// credentials status` reads the daemon's account limits store this way when
+/// no daemon can be reached (`specs/Account-Limits-Dashboard.md` § CLI). The
+/// file is opened with `SQLITE_OPEN_READONLY` (`mode=ro`,
+/// <https://www.sqlite.org/uri.html#urimode>) and every connection also sets
+/// `PRAGMA query_only` (<https://www.sqlite.org/pragma.html#pragma_query_only>),
+/// so no statement can write. A missing file is an error, never created.
+/// The schema is whatever the owner last migrated it to; callers read only
+/// tables they know exist in it.
+pub async fn open_sqlite_read_only(path: &Path) -> crate::Result<AnyPool> {
+    if path.as_os_str().is_empty() || path.to_str().is_none() {
+        return Err(crate::Error::generic(
+            "SQLite filename must be nonempty UTF-8",
+        ));
+    }
+    if !path.is_file() {
+        return Err(crate::Error::generic(format!(
+            "no SQLite database at {}",
+            path.display()
+        )));
+    }
+    ensure_drivers_installed();
+    let url = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .create_if_missing(false)
+        .to_url_lossy()
+        .to_string();
+    let options = AnyConnectOptions::from_str(&url)
+        .map_err(|error| crate::Error::generic(format!("invalid SQLite URL: {error}")))?
+        .disable_statement_logging();
+    AnyPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                use sqlx::Executor as _;
+                // Wait out a writer's checkpoint rather than failing at once.
+                conn.execute("PRAGMA busy_timeout = 5000").await?;
+                conn.execute("PRAGMA query_only = ON").await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .map_err(|error| {
+            crate::Error::generic(format!("open {} read-only: {error}", path.display()))
+        })
+}
+
 /// Parse a SQLite URL into the connect options SQLx will open.
 ///
 /// This is the single place a SQLite URL becomes `SqliteConnectOptions`: the
@@ -913,6 +965,9 @@ pub struct Database {
     /// This is necessary because SQLite's shared memory mode only works
     /// while at least one connection remains open.
     _sqlite_pool_keeper: Option<SqlitePool>,
+    /// Change notification for the account limits tables, shared by the
+    /// clones of this handle (`crate::account_limit_changes`).
+    account_limit_changes: Arc<crate::account_limit_changes::AccountLimitChanges>,
 }
 
 impl Database {
@@ -1233,6 +1288,7 @@ impl Database {
                 reader_pool: None,
                 tenant_transaction_context: None,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
+                account_limit_changes: Default::default(),
             })
         })
     }
@@ -1308,6 +1364,7 @@ impl Database {
             reader_pool: None,
             tenant_transaction_context: None,
             _sqlite_pool_keeper: None,
+            account_limit_changes: Default::default(),
         })
     }
 
@@ -1343,6 +1400,24 @@ impl Database {
     /// configured.
     pub fn pool(&self) -> &AnyPool {
         &self.pool
+    }
+
+    /// The account limits tables' change notification of this database
+    /// (`specs/Account-Limits-Dashboard.md` § REST API, "Change detection for
+    /// SSE"). Writers in this process announce through it
+    /// ([`crate::AccountLimitStore::for_database`]).
+    pub fn account_limit_changes(&self) -> &Arc<crate::AccountLimitChanges> {
+        &self.account_limit_changes
+    }
+
+    /// Subscribe to every change of the account limits tables: this
+    /// process's notifying writes at once, and any other connection's or
+    /// process's within about a second, through a watcher that runs while
+    /// anyone subscribes.
+    pub fn watch_account_limit_changes(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::AccountLimitChange> {
+        self.account_limit_changes.watch(&self.pool, self.backend)
     }
 
     /// Attach a read-replica (reader endpoint) pool to this `Database`.
@@ -1611,6 +1686,7 @@ impl Database {
             reader_pool: None,
             tenant_transaction_context: None,
             _sqlite_pool_keeper: None,
+            account_limit_changes: Default::default(),
         })
     }
 
@@ -2135,6 +2211,53 @@ mod tests {
         .await;
         log.record(format!("result={result:#?}"));
         result.expect("native SQLite persistence failed; inspect unique log");
+    }
+
+    /// `open_sqlite_read_only` (Account Limits AL4's offline reader) opens the
+    /// named file itself, even with URL-significant characters in its name,
+    /// reads it, refuses every write, and never creates a missing file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sqlite_read_only_open_reads_the_file_and_refuses_writes() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().canonicalize().expect("canonical tempdir");
+        let path = root.join("state\tread #1 ?.sqlite");
+        let db = Database::open_sqlite_path(&path, &PoolConfig::default())
+            .await
+            .expect("create and migrate");
+        sqlx::query("CREATE TABLE al4_probe (value TEXT)")
+            .execute(db.pool())
+            .await
+            .expect("create a probe table");
+        sqlx::query("INSERT INTO al4_probe (value) VALUES ('stored')")
+            .execute(db.pool())
+            .await
+            .expect("insert a probe row");
+
+        let reader = open_sqlite_read_only(&path).await.expect("open read-only");
+        let (_, _, opened) = sqlx::query_as::<_, (i64, String, String)>("PRAGMA database_list")
+            .fetch_one(&reader)
+            .await
+            .expect("database_list");
+        assert_eq!(Path::new(&opened), path, "the reader opened the named file");
+        let (value,) = sqlx::query_as::<_, (String,)>("SELECT value FROM al4_probe")
+            .fetch_one(&reader)
+            .await
+            .expect("read the probe row");
+        assert_eq!(value, "stored");
+        assert!(
+            sqlx::query("INSERT INTO al4_probe (value) VALUES ('written')")
+                .execute(&reader)
+                .await
+                .is_err(),
+            "a read-only reader refuses writes"
+        );
+        reader.close().await;
+        db.close().await;
+
+        let missing = root.join("absent.sqlite");
+        assert!(open_sqlite_read_only(&missing).await.is_err());
+        assert!(!missing.exists(), "a missing database is not created");
     }
 
     /// `AnyConnectOptions::from_str` runs the URL through the WHATWG URL

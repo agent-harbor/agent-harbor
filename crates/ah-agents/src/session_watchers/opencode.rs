@@ -104,7 +104,7 @@ use uuid::Uuid;
 
 use super::{
     DEFAULT_POLL_INTERVAL, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult,
+    SessionWatcherError, SessionWatcherResult, SqliteStoreSession,
 };
 
 // ============================================================================
@@ -366,6 +366,10 @@ pub struct OpenCodeSessionWatcher {
     running: Arc<AtomicBool>,
     /// Progress counters shared with the spawned watch loop.
     progress: WatchProgress,
+    /// Whether the store is read once as a complete source
+    /// ([`SessionFileWatcher::prepare_complete_read`]): a SQLite scan that
+    /// fails then ends the read instead of being retried on the next poll.
+    complete_read: bool,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -397,6 +401,18 @@ struct WatchProgress {
     /// the source has been consumed, and claiming otherwise would let a caller
     /// stop the watcher before it had read anything.
     caught_up: Arc<AtomicBool>,
+    /// Whether the most recently completed scan pass found nothing new to
+    /// emit, records it deferred aside. Backs
+    /// [`SessionFileWatcher::has_read_to_end`]: a deferred record (a part
+    /// OpenCode never finished writing) never completes once the session has
+    /// ended, so a consumer ending the watch stops here instead of waiting for
+    /// `caught_up`.
+    ///
+    /// It describes the LATEST pass, like `caught_up`, and is not sticky: live
+    /// consumers (the recorder, the in-VM replay) end a watch on it while the
+    /// store may still have grown since an earlier empty pass, and a pass that
+    /// emitted rows has not shown that nothing follows them.
+    reached_end: Arc<AtomicBool>,
 }
 
 impl WatchProgress {
@@ -427,7 +443,21 @@ impl WatchProgress {
     /// assistant message it is waiting for is still mid-stream.
     fn scan_completed(&self, emitted: usize, deferred: usize) {
         self.caught_up.store(emitted == 0 && deferred == 0, Ordering::Relaxed);
+        self.reached_end.store(emitted == 0, Ordering::Relaxed);
     }
+
+    fn has_reached_end(&self) -> bool {
+        self.reached_end.load(Ordering::Relaxed)
+    }
+}
+
+/// How the SQLite watch loop reads the store: whether it skips what is
+/// already there, and whether the store is complete
+/// ([`OpenCodeSessionWatcher::complete_read`]).
+#[derive(Debug, Clone, Copy)]
+struct SqliteWatchMode {
+    start_from_end: bool,
+    complete_read: bool,
 }
 
 /// The outcome of one scan of the OpenCode SQLite store.
@@ -439,20 +469,45 @@ struct SqliteScan {
     deferred: usize,
 }
 
-/// The durable events one mutable OpenCode tool-part row can produce.
+/// The durable events one mutable OpenCode tool part can produce.
 ///
-/// OpenCode updates one `part` row as a tool call moves from `pending` to
-/// `running` and finally to `completed` or `error`. Those updates describe one
-/// logical call, not a new call on every write. Keep a monotonic high-water
-/// mark per row so live ingestion emits one use and one result while still
-/// preserving consecutive calls that happen to use the same tool. The retained
-/// identity combines the SQLite row id with OpenCode's callID so a defensive
-/// import that reuses a row id cannot inherit an earlier call's lifecycle.
+/// OpenCode updates one part (a SQLite `part` row, or a 1.1.x part file) as a
+/// tool call moves from `pending` to `running` and finally to `completed` or
+/// `error`. Those updates describe one logical call, not a new call on every
+/// write. Keep a monotonic high-water mark per part so live ingestion emits
+/// one use and one result while still preserving consecutive calls that
+/// happen to use the same tool. In SQLite the retained identity combines the
+/// row id with OpenCode's callID so a defensive import that reuses a row id
+/// cannot inherit an earlier call's lifecycle.
+///
+/// The use and the result both carry the part's callID as their tool ID, so
+/// a consumer pairs them (FSA2 class 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum SqliteToolLifecycle {
+enum ToolLifecycle {
     Pending,
     Use,
     Result,
+}
+
+impl ToolLifecycle {
+    /// The stage a tool part's `state.status` names; `None` for a status
+    /// OpenCode does not write.
+    fn of_status(status: &str) -> Option<Self> {
+        match status {
+            "pending" => Some(Self::Pending),
+            "running" => Some(Self::Use),
+            "completed" | "error" => Some(Self::Result),
+            _ => None,
+        }
+    }
+}
+
+/// What a 1.1.x watcher has done with one part file.
+#[derive(Debug, Clone, Copy)]
+struct SeenJsonPart {
+    /// The furthest tool stage seen; `None` for a part that is not a call.
+    tool_lifecycle: Option<ToolLifecycle>,
+    tool_use_emitted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -464,7 +519,7 @@ enum SqlitePartIdentity {
 #[derive(Debug, Clone)]
 struct SeenSqlitePart {
     data: String,
-    tool_lifecycle: Option<SqliteToolLifecycle>,
+    tool_lifecycle: Option<ToolLifecycle>,
     tool_use_emitted: bool,
 }
 
@@ -483,6 +538,24 @@ pub struct OpenCodeSqliteSession {
     pub directory: Option<String>,
     /// How many sessions the store holds.
     pub session_count: usize,
+}
+
+/// One `session` row of an OpenCode SQLite store, as a reader covering
+/// every session of the store lists it
+/// ([`OpenCodeSessionWatcher::list_sqlite_session_rows`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCodeSqliteSessionRow {
+    /// The session's `id` (`ses_…`).
+    pub id: String,
+    /// The `directory` column, when the store has it and it is not blank.
+    pub cwd: Option<String>,
+    /// The `version` column (the OpenCode version that created the session),
+    /// when the store has it and it is not blank.
+    pub version: Option<String>,
+    /// The `time_updated` column (milliseconds since the Unix epoch).
+    pub time_updated: Option<i64>,
+    /// How many `message` rows the store holds for the session.
+    pub message_count: u64,
 }
 
 impl OpenCodeSessionWatcher {
@@ -539,6 +612,7 @@ impl OpenCodeSessionWatcher {
             session_id,
             running: Arc::new(AtomicBool::new(false)),
             progress: WatchProgress::default(),
+            complete_read: false,
             shutdown_tx: None,
         }
     }
@@ -628,121 +702,6 @@ impl OpenCodeSessionWatcher {
         parts
     }
 
-    /// Convert an OpenCode 1.1.x part to a SessionFileEvent.
-    #[allow(dead_code)]
-    fn part_to_event(
-        &self,
-        message: &OpenCode11xMessage,
-        part: &OpenCode11xPart,
-        index: u64,
-    ) -> Option<SessionFileEvent> {
-        let entry_type = match part.part_type.as_str() {
-            "text" => {
-                let content = part.text.clone().unwrap_or_default();
-                if content.is_empty() {
-                    return None;
-                }
-                match message.role.as_str() {
-                    "user" => SessionEntryType::UserMessage { content },
-                    "assistant" => SessionEntryType::AgentMessage {
-                        content,
-                        is_thinking: false,
-                    },
-                    _ => SessionEntryType::Unknown {
-                        description: format!("Unknown role: {}", message.role),
-                    },
-                }
-            }
-
-            "reasoning" => {
-                let content =
-                    part.reasoning.clone().or_else(|| part.text.clone()).unwrap_or_default();
-                if content.is_empty() {
-                    return None;
-                }
-                SessionEntryType::AgentMessage {
-                    content,
-                    is_thinking: true,
-                }
-            }
-
-            "tool" => {
-                let tool_name = part.tool.clone().unwrap_or_else(|| "unknown".to_string());
-                let call_id = part.call_id.clone().unwrap_or_default();
-
-                // Detect sub-agent tool calls: "Task" or "dispatch_agent" spawn sub-agents.
-                let is_sub_agent_tool = tool_name == "Task" || tool_name == "dispatch_agent";
-
-                if let Some(state) = &part.state {
-                    // Check if this is a completed tool call with output
-                    if state.status == "completed" || state.output.is_some() {
-                        // Emit as ToolResult (tool call with result)
-                        let output = state.output.clone().unwrap_or_default();
-                        let is_error = state.status == "error";
-
-                        let mut event = SessionFileEvent::new(
-                            format!("opencode-{}-{}", part.id, Uuid::new_v4()),
-                            SessionEntryType::ToolResult {
-                                tool_id: format!("{}:{}", tool_name, call_id),
-                                content: output,
-                                is_error,
-                            },
-                            index,
-                            AgentType::OpenCode,
-                        );
-
-                        if is_sub_agent_tool && !call_id.is_empty() {
-                            event.sub_agent_id = Some(call_id);
-                        }
-
-                        return Some(event);
-                    } else {
-                        // Tool call without result yet
-                        let args = state.input.clone().unwrap_or(serde_json::Value::Null);
-                        let entry_type = SessionEntryType::ToolUse {
-                            tool_name: tool_name.clone(),
-                            tool_id: Some(call_id.clone()),
-                            args,
-                        };
-
-                        if is_sub_agent_tool && !call_id.is_empty() {
-                            let event_id = format!("opencode-{}-{}", part.id, Uuid::new_v4());
-                            let mut event = SessionFileEvent::new(
-                                event_id,
-                                entry_type,
-                                index,
-                                AgentType::OpenCode,
-                            );
-                            event.sub_agent_id = Some(call_id);
-                            return Some(event);
-                        }
-
-                        entry_type
-                    }
-                } else {
-                    return None;
-                }
-            }
-
-            other if Self::is_known_non_event_part_type(other) => return None,
-
-            other => {
-                trace!("Unknown part type: {}", other);
-                SessionEntryType::Unknown {
-                    description: format!("Unknown OpenCode part type: {other}"),
-                }
-            }
-        };
-
-        let event_id = format!("opencode-{}-{}", part.id, Uuid::new_v4());
-        Some(SessionFileEvent::new(
-            event_id,
-            entry_type,
-            index,
-            AgentType::OpenCode,
-        ))
-    }
-
     /// Main watch loop for 1.1.x multi-file format.
     async fn watch_loop_11x(
         session_path: PathBuf,
@@ -781,9 +740,11 @@ impl OpenCodeSessionWatcher {
         let msg_dir = storage_base.join("message").join(&session_id);
         let part_base = storage_base.join("part");
 
-        // Track which messages and parts we've already processed
+        // Track which messages and parts we've already processed. A tool part
+        // file is rewritten as its call runs and completes, so for a part the
+        // furthest stage handled is kept, not only that it was seen.
         let mut seen_messages: HashSet<String> = HashSet::new();
-        let mut seen_parts: HashSet<String> = HashSet::new();
+        let mut seen_parts: HashMap<String, SeenJsonPart> = HashMap::new();
 
         // If starting from end, mark all existing content as seen
         if start_from_end {
@@ -810,7 +771,18 @@ impl OpenCodeSessionWatcher {
                                                         &part_content,
                                                     )
                                                 {
-                                                    seen_parts.insert(part.id.clone());
+                                                    // A call still in flight
+                                                    // gets its use recovered
+                                                    // with its result, as in
+                                                    // SQLite.
+                                                    seen_parts.insert(
+                                                        part.id.clone(),
+                                                        SeenJsonPart {
+                                                            tool_lifecycle:
+                                                                Self::json_tool_lifecycle(&part),
+                                                            tool_use_emitted: false,
+                                                        },
+                                                    );
                                                 }
                                             }
                                         }
@@ -885,15 +857,11 @@ impl OpenCodeSessionWatcher {
                     }
                 }
 
-                // Process new parts
+                // Process new parts, and tool parts that moved on
                 for part in parts {
-                    if seen_parts.contains(&part.id) {
-                        continue;
-                    }
-
-                    seen_parts.insert(part.id.clone());
-
-                    if let Some(event) = Self::part_to_event_static(message, &part, event_index) {
+                    let events =
+                        Self::json_part_events(message, &part, &mut seen_parts, event_index);
+                    for event in events {
                         if event_tx.send(event).await.is_err() {
                             debug!("OpenCodeSessionWatcher: Event channel closed");
                             running.store(false, Ordering::Relaxed);
@@ -954,59 +922,24 @@ impl OpenCodeSessionWatcher {
             }
 
             "tool" => {
-                let tool_name = part.tool.clone().unwrap_or_else(|| "unknown".to_string());
-                let call_id = part.call_id.clone().unwrap_or_default();
-
-                // Detect sub-agent tool calls: OpenCode shares the same tool protocol
-                // as Claude Code, where "Task" or "dispatch_agent" tools spawn sub-agents.
-                let is_sub_agent_tool = tool_name == "Task" || tool_name == "dispatch_agent";
-
-                if let Some(state) = &part.state {
-                    if state.status == "completed" || state.output.is_some() {
-                        let output = state.output.clone().unwrap_or_default();
-                        let is_error = state.status == "error";
-
-                        let mut event = SessionFileEvent::new(
-                            format!("opencode-{}-{}", part.id, Uuid::new_v4()),
+                return match Self::json_tool_lifecycle(part)? {
+                    ToolLifecycle::Pending => None,
+                    ToolLifecycle::Use => Self::json_tool_use_event(part, index),
+                    ToolLifecycle::Result => {
+                        let state = part.state.as_ref()?;
+                        Some(Self::json_tool_event(
+                            part,
                             SessionEntryType::ToolResult {
-                                tool_id: format!("{}:{}", tool_name, call_id),
-                                content: output,
-                                is_error,
+                                // The call's own ID, as its `ToolUse` carries
+                                // it, so the two pair (FSA2 class 8).
+                                tool_id: part.call_id.clone().unwrap_or_default(),
+                                content: state.output.clone().unwrap_or_default(),
+                                is_error: state.status == "error",
                             },
                             index,
-                            AgentType::OpenCode,
-                        );
-
-                        if is_sub_agent_tool && !call_id.is_empty() {
-                            event.sub_agent_id = Some(call_id);
-                        }
-
-                        return Some(event);
-                    } else {
-                        let args = state.input.clone().unwrap_or(serde_json::Value::Null);
-                        let entry_type = SessionEntryType::ToolUse {
-                            tool_name: tool_name.clone(),
-                            tool_id: Some(call_id.clone()),
-                            args,
-                        };
-
-                        if is_sub_agent_tool && !call_id.is_empty() {
-                            let event_id = format!("opencode-{}-{}", part.id, Uuid::new_v4());
-                            let mut event = SessionFileEvent::new(
-                                event_id,
-                                entry_type,
-                                index,
-                                AgentType::OpenCode,
-                            );
-                            event.sub_agent_id = Some(call_id);
-                            return Some(event);
-                        }
-
-                        entry_type
+                        ))
                     }
-                } else {
-                    return None;
-                }
+                };
             }
 
             other if Self::is_known_non_event_part_type(other) => return None,
@@ -1026,6 +959,99 @@ impl OpenCodeSessionWatcher {
             index,
             AgentType::OpenCode,
         ))
+    }
+
+    /// The events one pass of the 1.1.x watcher emits for `part`, given what
+    /// `seen` records of it, which it updates.
+    ///
+    /// A part that is not a tool call is emitted once. A tool part is emitted
+    /// again whenever its stage advances: the call when it runs, the result
+    /// when it completes, and both when the first pass to see it finds it
+    /// already finished, so the result never goes without its call.
+    fn json_part_events(
+        message: &OpenCode11xMessage,
+        part: &OpenCode11xPart,
+        seen: &mut HashMap<String, SeenJsonPart>,
+        first_index: u64,
+    ) -> Vec<SessionFileEvent> {
+        let lifecycle = Self::json_tool_lifecycle(part);
+        let previous = seen.get(&part.id).copied();
+        if let Some(previous) = previous {
+            let advances = match (lifecycle, previous.tool_lifecycle) {
+                (Some(current), Some(handled)) => current > handled,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if !advances {
+                return Vec::new();
+            }
+        }
+        let mut tool_use_emitted = previous.is_some_and(|seen| seen.tool_use_emitted);
+        let mut events = Vec::new();
+        if lifecycle == Some(ToolLifecycle::Result) && !tool_use_emitted {
+            events.extend(Self::json_tool_use_event(part, first_index));
+        }
+        let index = first_index + events.len() as u64;
+        events.extend(Self::part_to_event_static(message, part, index));
+        tool_use_emitted |= events
+            .iter()
+            .any(|event| matches!(event.entry_type, SessionEntryType::ToolUse { .. }));
+        seen.insert(
+            part.id.clone(),
+            SeenJsonPart {
+                tool_lifecycle: lifecycle.max(previous.and_then(|seen| seen.tool_lifecycle)),
+                tool_use_emitted,
+            },
+        );
+        events
+    }
+
+    /// The lifecycle stage of a 1.1.x `tool` part; `None` for any other part,
+    /// a tool part without a state, or a status OpenCode does not write.
+    fn json_tool_lifecycle(part: &OpenCode11xPart) -> Option<ToolLifecycle> {
+        if part.part_type != "tool" {
+            return None;
+        }
+        ToolLifecycle::of_status(&part.state.as_ref()?.status)
+    }
+
+    /// The call of a 1.1.x `tool` part. A completed or failed part keeps its
+    /// call's input, so the call is recovered from it when the watcher first
+    /// sees the part finished (a one-shot read always does).
+    fn json_tool_use_event(part: &OpenCode11xPart, index: u64) -> Option<SessionFileEvent> {
+        let state = part.state.as_ref()?;
+        Some(Self::json_tool_event(
+            part,
+            SessionEntryType::ToolUse {
+                tool_name: part.tool.clone().unwrap_or_else(|| "unknown".to_string()),
+                tool_id: Some(part.call_id.clone().unwrap_or_default()),
+                args: state.input.clone().unwrap_or(serde_json::Value::Null),
+            },
+            index,
+        ))
+    }
+
+    /// An event of a 1.1.x `tool` part. A call of OpenCode's sub-agent tools
+    /// (`Task`, `dispatch_agent`, the same protocol as Claude Code's) and its
+    /// result are tagged with the callID as their sub-agent.
+    fn json_tool_event(
+        part: &OpenCode11xPart,
+        entry_type: SessionEntryType,
+        index: u64,
+    ) -> SessionFileEvent {
+        let mut event = SessionFileEvent::new(
+            format!("opencode-{}-{}", part.id, Uuid::new_v4()),
+            entry_type,
+            index,
+            AgentType::OpenCode,
+        );
+        let is_sub_agent_tool = matches!(part.tool.as_deref(), Some("Task" | "dispatch_agent"));
+        if let Some(call_id) = part.call_id.as_ref().filter(|id| !id.is_empty()) {
+            if is_sub_agent_tool {
+                event.sub_agent_id = Some(call_id.clone());
+            }
+        }
+        event
     }
 
     fn sqlite_part_json_to_event(
@@ -1070,18 +1096,19 @@ impl OpenCodeSessionWatcher {
             }
             "tool" => {
                 let lifecycle = Self::sqlite_tool_lifecycle(part_json)?;
-                let tool_name = Self::sqlite_tool_name(part_json)?;
                 let call_id = Self::sqlite_tool_call_id(part_json)?;
                 let state = &part_json["state"];
                 let status = state["status"].as_str().unwrap_or_default();
 
-                if lifecycle == SqliteToolLifecycle::Pending {
+                if lifecycle == ToolLifecycle::Pending {
                     return None;
                 }
-                if lifecycle == SqliteToolLifecycle::Result {
+                if lifecycle == ToolLifecycle::Result {
                     let content = state["output"].as_str().unwrap_or_default().to_string();
                     SessionEntryType::ToolResult {
-                        tool_id: format!("{tool_name}:{call_id}"),
+                        // The call's own ID, as its `ToolUse` carries it, so
+                        // the two pair (FSA2 class 8).
+                        tool_id: call_id.to_string(),
                         content,
                         is_error: status == "error",
                     }
@@ -1125,19 +1152,14 @@ impl OpenCodeSessionWatcher {
         })
     }
 
-    fn sqlite_tool_lifecycle(part_json: &serde_json::Value) -> Option<SqliteToolLifecycle> {
+    fn sqlite_tool_lifecycle(part_json: &serde_json::Value) -> Option<ToolLifecycle> {
         if part_json["type"].as_str() != Some("tool") {
             return None;
         }
         Self::sqlite_tool_name(part_json)?;
         Self::sqlite_tool_call_id(part_json)?;
 
-        match part_json["state"]["status"].as_str()? {
-            "pending" => Some(SqliteToolLifecycle::Pending),
-            "running" => Some(SqliteToolLifecycle::Use),
-            "completed" | "error" => Some(SqliteToolLifecycle::Result),
-            _ => None,
-        }
+        ToolLifecycle::of_status(part_json["state"]["status"].as_str()?)
     }
 
     fn sqlite_part_identity(part_id: &str, part_json: &serde_json::Value) -> SqlitePartIdentity {
@@ -1198,6 +1220,103 @@ impl OpenCodeSessionWatcher {
     pub fn select_sqlite_session(
         db_path: &Path,
     ) -> SessionWatcherResult<Option<OpenCodeSqliteSession>> {
+        Ok(Self::query_sqlite_sessions(db_path, None)?.into_iter().next())
+    }
+
+    /// The `session` row of `session_id` in the SQLite store `db_path`, for
+    /// a reader that reads one named session of a store holding many (`ah
+    /// session-file audit`, `specs/Fleet-Session-Archive.md` §6). `None`
+    /// when the store has no such session.
+    pub fn sqlite_session_by_id(
+        db_path: &Path,
+        session_id: &str,
+    ) -> SessionWatcherResult<Option<OpenCodeSqliteSession>> {
+        Ok(Self::query_sqlite_sessions(db_path, Some(session_id))?.into_iter().next())
+    }
+
+    /// Every session of the SQLite store `db_path`, most recently updated
+    /// first, with its working directory and how many messages it holds.
+    ///
+    /// A reader that covers the whole store, such as `ah session-file audit`
+    /// (`specs/Fleet-Session-Archive.md` §6), reads each one through a watcher
+    /// pinned to its id ([`Self::new_pinned`]). A reader that covers a whole
+    /// OpenCode data directory reads it through
+    /// [`OpenCodeSessionIndex`](super::opencode_index::OpenCodeSessionIndex)
+    /// instead, which also drops the copies of a session that OpenCode's
+    /// JSON-to-SQLite migration left in the legacy JSON storage.
+    pub fn list_sqlite_sessions(db_path: &Path) -> SessionWatcherResult<Vec<SqliteStoreSession>> {
+        Ok(Self::list_sqlite_session_rows(db_path)?
+            .into_iter()
+            .map(|row| SqliteStoreSession {
+                id: row.id,
+                cwd: row.cwd,
+                message_count: row.message_count,
+            })
+            .collect())
+    }
+
+    /// Every `session` row of the SQLite store `db_path`, most recently
+    /// updated first, with what a reader needs to choose between copies of
+    /// one session held by several stores: its message count, its update
+    /// time and the OpenCode version that wrote it. A column older stores
+    /// lack (`directory`, `version`) reads as `None`.
+    pub fn list_sqlite_session_rows(
+        db_path: &Path,
+    ) -> SessionWatcherResult<Vec<OpenCodeSqliteSessionRow>> {
+        let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
+        // OpenCode's store is a foreign file; a one-shot read gets the full
+        // untrusted-database hardening, `quick_check` included.
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        let directory_column = Self::sqlite_directory_column(&conn)?;
+        let version_column = Self::sqlite_session_column_or_null(&conn, "version")?;
+        let query = format!(
+            "SELECT id, {directory_column}, {version_column}, time_updated, \
+             (SELECT COUNT(*) FROM message WHERE message.session_id = session.id) \
+             FROM session {SQLITE_SESSION_RECENCY_ORDER}"
+        );
+        let mut stmt = conn.prepare(&query).map_err(sqlite_error)?;
+        let non_blank = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(OpenCodeSqliteSessionRow {
+                    id: row.get(0)?,
+                    cwd: non_blank(row.get::<_, Option<String>>(1)?),
+                    version: non_blank(row.get::<_, Option<String>>(2)?),
+                    time_updated: row.get::<_, Option<i64>>(3)?,
+                    message_count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
+                })
+            })
+            .map_err(sqlite_error)?;
+        rows.map(|row| row.map_err(sqlite_error)).collect()
+    }
+
+    /// `column` when the store's `session` table has it, else `NULL`, so a
+    /// query reads stores written by OpenCode versions without that column.
+    /// `column` is one of this module's literals, never input.
+    fn sqlite_session_column_or_null(
+        conn: &rusqlite::Connection,
+        column: &'static str,
+    ) -> SessionWatcherResult<&'static str> {
+        let present = conn
+            .prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = ?1")
+            .and_then(|mut stmt| stmt.exists([column]))
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        Ok(if present { column } else { "NULL" })
+    }
+
+    /// `directory` when the store's `session` table has that column, else
+    /// `NULL` (older stores).
+    fn sqlite_directory_column(conn: &rusqlite::Connection) -> SessionWatcherResult<&'static str> {
+        Self::sqlite_session_column_or_null(conn, "directory")
+    }
+
+    /// The `session` rows of `db_path` in recency order: the most recent
+    /// one, or the one named `session_id`.
+    fn query_sqlite_sessions(
+        db_path: &Path,
+        session_id: Option<&str>,
+    ) -> SessionWatcherResult<Vec<OpenCodeSqliteSession>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // OpenCode's store is a foreign file; a one-shot read gets the full
         // untrusted-database hardening, `quick_check` included.
@@ -1206,27 +1325,31 @@ impl OpenCodeSessionWatcher {
         let session_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
             .map_err(sqlite_error)?;
-        let has_directory = conn
-            .prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = 'directory'")
-            .and_then(|mut stmt| stmt.exists([]))
-            .map_err(sqlite_error)?;
-        let query = if has_directory {
-            format!("SELECT id, directory FROM session {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1")
-        } else {
-            format!("SELECT id, NULL FROM session {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1")
-        };
-        let row = conn.query_row(&query, [], |row| {
+        let session_count = usize::try_from(session_count).unwrap_or(usize::MAX);
+        let directory_column = Self::sqlite_directory_column(&conn)?;
+        let select = format!("SELECT id, {directory_column} FROM session");
+        let mut stmt = match session_id {
+            Some(_) => conn.prepare(&format!("{select} WHERE id = ?1")),
+            None => conn.prepare(&format!("{select} {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1")),
+        }
+        .map_err(sqlite_error)?;
+        let row = |row: &rusqlite::Row<'_>| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        });
-        match row {
-            Ok((id, directory)) => Ok(Some(OpenCodeSqliteSession {
+        };
+        let rows = match session_id {
+            Some(id) => stmt.query_map([id], row),
+            None => stmt.query_map([], row),
+        }
+        .map_err(sqlite_error)?;
+        rows.map(|row| {
+            let (id, directory) = row.map_err(sqlite_error)?;
+            Ok(OpenCodeSqliteSession {
                 id,
                 directory: directory.filter(|directory| !directory.trim().is_empty()),
-                session_count: usize::try_from(session_count).unwrap_or(usize::MAX),
-            })),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(sqlite_error(e)),
-        }
+                session_count,
+            })
+        })
+        .collect()
     }
 
     fn read_latest_sqlite_events(
@@ -1379,7 +1502,7 @@ impl OpenCodeSessionWatcher {
                     }
                     None => true,
                 };
-                let missed_tool_use = current_tool_lifecycle == Some(SqliteToolLifecycle::Result)
+                let missed_tool_use = current_tool_lifecycle == Some(ToolLifecycle::Result)
                     && advances_tool_lifecycle
                     && !previous_tool_use_emitted;
                 let mut tool_use_emitted = previous_tool_use_emitted;
@@ -1434,8 +1557,12 @@ impl OpenCodeSessionWatcher {
         progress: WatchProgress,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
+        mode: SqliteWatchMode,
     ) {
+        let SqliteWatchMode {
+            start_from_end,
+            complete_read,
+        } = mode;
         // Logical row/call identity -> the exact payload, highest lifecycle,
         // and whether this watcher actually emitted the call's ToolUse.
         let mut seen_parts: HashMap<SqlitePartIdentity, SeenSqlitePart> = HashMap::new();
@@ -1456,6 +1583,16 @@ impl OpenCodeSessionWatcher {
             }
 
             if !db_path.exists() {
+                if complete_read {
+                    // A complete store that is gone cannot be read to its
+                    // end; closing the channel tells the reader so.
+                    warn!(
+                        path = %db_path.display(),
+                        "OpenCodeSessionWatcher: SQLite store vanished during a complete read"
+                    );
+                    running.store(false, Ordering::Relaxed);
+                    return;
+                }
                 // Nothing to consume yet, and nothing learned about whether we
                 // are caught up — leave the flag as it stands.
                 tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
@@ -1486,6 +1623,17 @@ impl OpenCodeSessionWatcher {
                         progress.set_events_seen(event_index);
                     }
                     progress.scan_completed(emitted, scan.deferred);
+                }
+                Err(e) if complete_read => {
+                    // Nobody writes a complete store, so a failed scan will
+                    // fail again: end the read, which the reader reports as
+                    // incomplete, rather than retry it forever.
+                    warn!(
+                        path = %db_path.display(),
+                        "OpenCodeSessionWatcher: SQLite read failed during a complete read: {e}"
+                    );
+                    running.store(false, Ordering::Relaxed);
+                    return;
                 }
                 Err(e) => {
                     // A single failed read is normal (the store is written
@@ -1767,6 +1915,14 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
+/// Dropping a running watcher ends its watch task; see
+/// [`super::signal_watch_task_stop`].
+impl Drop for OpenCodeSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
+    }
+}
+
 #[async_trait]
 impl SessionFileWatcher for OpenCodeSessionWatcher {
     fn agent_type(&self) -> AgentType {
@@ -1799,6 +1955,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         let session_id = self.session_id.clone();
         let running = self.running.clone();
         let progress = self.progress.clone();
+        let complete_read = self.complete_read;
 
         // Detect format: 1.2.x uses SQLite DBs; 1.1.x uses
         // storage/session/{projectID}/ses_*.json path structure.
@@ -1820,7 +1977,10 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                     progress,
                     event_tx,
                     shutdown_rx,
-                    start_from_end,
+                    SqliteWatchMode {
+                        start_from_end,
+                        complete_read,
+                    },
                 )
                 .await;
             });
@@ -1904,6 +2064,17 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
     fn is_caught_up(&self) -> bool {
         self.progress.is_caught_up()
     }
+
+    fn prepare_complete_read(&mut self) {
+        self.complete_read = true;
+    }
+
+    /// The latest completed scan found nothing new, even if it deferred a part
+    /// that is still streaming: once the session has ended (a complete store,
+    /// or a live one whose agent has exited) that part will never finish.
+    fn has_read_to_end(&self) -> bool {
+        self.progress.has_reached_end()
+    }
 }
 
 #[cfg(test)]
@@ -1913,6 +2084,32 @@ mod tests {
     use tempfile::TempDir;
     use tokio::fs;
     use tokio::time::{Duration, timeout};
+
+    /// `has_read_to_end` reports the latest completed pass, not any earlier
+    /// one. A live consumer ends the watch on it once the session is over
+    /// (FSA2 round A2): if an empty pass early in the session left it set for
+    /// good, a watcher starved after the agent's last write would be stopped
+    /// before any pass had read those rows, and they would be lost.
+    #[test]
+    fn reached_end_describes_the_latest_scan_pass() {
+        let progress = WatchProgress::default();
+        assert!(!progress.has_reached_end(), "no pass has completed yet");
+
+        progress.scan_completed(0, 0);
+        assert!(progress.has_reached_end(), "an empty pass reached the end");
+
+        progress.scan_completed(3, 0);
+        assert!(
+            !progress.has_reached_end(),
+            "a pass that emitted rows has not shown that nothing follows them"
+        );
+
+        progress.scan_completed(0, 1);
+        assert!(
+            progress.has_reached_end() && !progress.is_caught_up(),
+            "a pass that only deferred a streaming part reached the end, but is not caught up"
+        );
+    }
 
     // ========================================================================
     // Test Helpers for 1.1.x Format
@@ -2089,6 +2286,28 @@ mod tests {
         tool_name: &str,
         output: &str,
     ) {
+        write_tool_part(
+            temp_dir,
+            session_id,
+            msg_id,
+            tool_name,
+            "completed",
+            Some(output),
+        )
+        .await;
+    }
+
+    /// Write (or rewrite) an assistant message `msg_id` holding one `tool`
+    /// part, callID `call_123`, in `status`: OpenCode 1.1.x rewrites a part
+    /// file in place as its call runs and completes.
+    async fn write_tool_part(
+        temp_dir: &TempDir,
+        session_id: &str,
+        msg_id: &str,
+        tool_name: &str,
+        status: &str,
+        output: Option<&str>,
+    ) {
         let storage = temp_dir.path().join("storage");
         let msg_dir = storage.join("message").join(session_id);
         let part_dir = storage.join("part").join(msg_id);
@@ -2126,9 +2345,9 @@ mod tests {
             call_id: Some("call_123".to_string()),
             tool: Some(tool_name.to_string()),
             state: Some(OpenCode11xToolState {
-                status: "completed".to_string(),
+                status: status.to_string(),
                 input: Some(serde_json::json!({"command": "ls -la"})),
-                output: Some(output.to_string()),
+                output: output.map(str::to_string),
                 title: None,
                 metadata: None,
                 time: None,
@@ -2387,24 +2606,130 @@ mod tests {
         )
         .await;
 
-        let event = timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .expect("Timeout")
-            .expect("Channel closed");
-
-        assert!(matches!(
-            event.entry_type,
-            SessionEntryType::ToolResult { .. }
-        ));
-
-        if let SessionEntryType::ToolResult {
-            content, is_error, ..
-        } = &event.entry_type
-        {
-            assert!(content.contains("file1.txt"));
-            assert!(!is_error);
+        // A part first seen completed still yields its call before its result.
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            let event = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("Timeout")
+                .expect("Channel closed");
+            events.push(event.entry_type);
         }
 
+        assert!(
+            matches!(&events[0], SessionEntryType::ToolUse { tool_name, tool_id: Some(id), .. }
+                if tool_name == "bash" && id == "call_123"),
+            "{events:#?}"
+        );
+        assert!(
+            matches!(&events[1], SessionEntryType::ToolResult { tool_id, content, is_error }
+                if tool_id == "call_123" && content.contains("file1.txt") && !is_error),
+            "{events:#?}"
+        );
+
+        watcher.stop().await.expect("Failed to stop");
+    }
+
+    /// The `(call ID, call, result)` triples of a read, in event order: each
+    /// result is listed under the call it names.
+    fn tool_pairs(events: &[SessionFileEvent]) -> Vec<(String, bool, bool)> {
+        let mut pairs: Vec<(String, bool, bool)> = Vec::new();
+        for event in events {
+            match &event.entry_type {
+                SessionEntryType::ToolUse {
+                    tool_id: Some(id), ..
+                } => pairs.push((id.clone(), true, false)),
+                SessionEntryType::ToolResult { tool_id, .. } => {
+                    match pairs.iter_mut().find(|(id, _, result)| id == tool_id && !*result) {
+                        Some(pair) => pair.2 = true,
+                        None => pairs.push((tool_id.clone(), false, true)),
+                    }
+                }
+                _ => {}
+            }
+        }
+        pairs
+    }
+
+    /// FSA1 class 8 (OpenCode): a tool result names the call it completes by
+    /// the call's own ID. Before the fix the reader named the result
+    /// `<tool>:<callID>` and its call `<callID>`, so the converter paired
+    /// neither and dropped the output. Both store layouts, one-shot reads.
+    #[tokio::test]
+    async fn class8_tool_result_carries_its_calls_id_in_both_layouts() {
+        let log = create_test_log("class8_tool_result_carries_its_calls_id");
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        let mut watcher = OpenCodeSessionWatcher::new_pinned(db_path, "ses_sqlite".to_string());
+        let sqlite = crate::session_watchers::read_complete_session_file(&mut watcher)
+            .await
+            .expect("read the SQLite store");
+        append_test_log(&log, &format!("sqlite={sqlite:#?}"));
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let (session_path, session_id) = setup_11x_storage(&temp_dir).await;
+        add_tool_call(&temp_dir, &session_id, "msg_003", "bash", "out").await;
+        let mut watcher = OpenCodeSessionWatcher::new(session_path);
+        let json = crate::session_watchers::read_complete_session_file(&mut watcher)
+            .await
+            .expect("read the 1.1.x store");
+        append_test_log(&log, &format!("json={json:#?}"));
+
+        for (layout, events) in [("sqlite", &sqlite), ("1.1.x json", &json)] {
+            let pairs = tool_pairs(events);
+            assert!(
+                !pairs.is_empty() && pairs.iter().all(|(_, call, result)| *call && *result),
+                "{layout}: every call is followed by the result that names it: {pairs:?}; log {}",
+                log.display()
+            );
+        }
+    }
+
+    /// FSA1 class 8, live: a 1.1.x watcher that saw a call running delivers
+    /// its result when the part file is rewritten as completed. Before the
+    /// fix it remembered the part as seen after the call, and the result was
+    /// never read.
+    #[tokio::test]
+    async fn class8_live_11x_watcher_delivers_the_result_of_a_running_call() {
+        let log = create_test_log("class8_live_11x_watcher_delivers_the_result");
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let (session_path, session_id) = setup_11x_storage(&temp_dir).await;
+
+        let mut watcher = OpenCodeSessionWatcher::new(session_path);
+        let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+        write_tool_part(&temp_dir, &session_id, "msg_003", "bash", "running", None).await;
+        let call = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the call arrives")
+            .expect("Channel closed");
+        append_test_log(&log, &format!("call={call:#?}"));
+        assert!(
+            matches!(&call.entry_type, SessionEntryType::ToolUse { tool_id: Some(id), .. } if id == "call_123"),
+            "log {}",
+            log.display()
+        );
+
+        write_tool_part(
+            &temp_dir,
+            &session_id,
+            "msg_003",
+            "bash",
+            "completed",
+            Some("done"),
+        )
+        .await;
+        let result = timeout(Duration::from_secs(5), rx.recv()).await;
+        append_test_log(&log, &format!("result={result:#?}"));
+        let result = result
+            .unwrap_or_else(|_| panic!("the result never arrived; log {}", log.display()))
+            .expect("Channel closed");
+        assert!(
+            matches!(&result.entry_type, SessionEntryType::ToolResult { tool_id, content, .. }
+                if tool_id == "call_123" && content == "done"),
+            "log {}",
+            log.display()
+        );
         watcher.stop().await.expect("Failed to stop");
     }
 
@@ -2752,7 +3077,7 @@ mod tests {
         );
         assert_eq!(
             tool_event_labels(&completed),
-            ["result:edit:call_same"],
+            ["result:call_same"],
             "{}",
             h.hint()
         );
@@ -2821,7 +3146,7 @@ mod tests {
             );
             assert_eq!(
                 tool_event_labels(&result_scan),
-                [format!("result:read:{call_id}")],
+                [format!("result:{call_id}")],
                 "{}",
                 h.hint()
             );
@@ -2840,7 +3165,7 @@ mod tests {
         );
         assert_eq!(
             tool_event_labels(&scan),
-            ["use:bash:call_fast", "result:bash:call_fast"],
+            ["use:bash:call_fast", "result:call_fast"],
             "{}",
             h.hint()
         );
@@ -2936,9 +3261,9 @@ mod tests {
         assert_eq!(
             tool_event_labels(&completed),
             [
-                "result:edit:call_pending",
+                "result:call_pending",
                 "use:bash:call_running",
-                "result:bash:call_running",
+                "result:call_running",
             ],
             "in-flight baseline call produced a dangling result; {}",
             h.hint()
@@ -3063,6 +3388,47 @@ mod tests {
         watcher.stop().await.expect("Failed to stop");
     }
 
+    /// A one-shot read of a complete store returns even when the store holds
+    /// a part OpenCode never finished writing (a text part without
+    /// `time.end`): the watcher defers it, so it never reports itself caught
+    /// up, but it has read the store to its end.
+    #[tokio::test]
+    async fn complete_read_returns_when_a_part_never_finished_streaming() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        let unfinished = serde_json::json!({
+            "id": "prt_unfinished", "sessionID": "ses_sqlite", "messageID": "msg_tool",
+            "type": "text", "text": "partial", "time": {"start": 3, "end": null}
+        });
+        conn.execute(
+            "INSERT INTO part (id, session_id, message_id, data, time_created) \
+             VALUES ('prt_unfinished', 'ses_sqlite', 'msg_tool', ?1, 3)",
+            rusqlite::params![unfinished.to_string()],
+        )
+        .expect("insert unfinished part");
+        drop(conn);
+
+        let mut watcher = OpenCodeSessionWatcher::new_pinned(db_path, "ses_sqlite".to_string());
+        let events = timeout(
+            Duration::from_secs(60),
+            crate::session_watchers::read_complete_session_file(&mut watcher),
+        )
+        .await
+        .expect("a complete read must not wait for a part that will never finish")
+        .expect("read");
+
+        assert_eq!(
+            events.len(),
+            3,
+            "the finished parts: the user text, and the tool part as call and result: {events:#?}"
+        );
+        assert!(
+            !watcher.is_caught_up(),
+            "the deferred part still keeps a live drain waiting"
+        );
+    }
+
     /// Regression: `is_caught_up` must be answerable for a watcher whose
     /// progress is not a byte offset.
     ///
@@ -3175,6 +3541,63 @@ mod tests {
             .expect("create empty schema");
         assert_eq!(
             OpenCodeSessionWatcher::select_sqlite_session(&empty).expect("select"),
+            None
+        );
+    }
+
+    /// A store-wide reader lists every session, most recent first, with its
+    /// directory and message count (an empty session has nothing to
+    /// convert), and looks one up by id; an unknown id is `None`.
+    #[test]
+    fn test_list_sqlite_sessions_and_lookup_by_id() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        conn.execute_batch("ALTER TABLE session ADD COLUMN directory TEXT")
+            .expect("add directory column");
+        conn.execute(
+            "INSERT INTO session (id, time_created, time_updated, directory) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["ses_empty", 5_i64, 50_i64, "/work/empty"],
+        )
+        .expect("insert empty session");
+        drop(conn);
+        let messages_of_first = {
+            let conn = Connection::open(&db_path).expect("open sqlite db");
+            conn.query_row(
+                "SELECT COUNT(*) FROM message WHERE session_id = 'ses_sqlite'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("count messages")
+        };
+        assert!(messages_of_first > 0, "the fixture session has messages");
+
+        let sessions = OpenCodeSessionWatcher::list_sqlite_sessions(&db_path).expect("list");
+        assert_eq!(
+            sessions,
+            vec![
+                SqliteStoreSession {
+                    id: "ses_empty".to_string(),
+                    cwd: Some("/work/empty".to_string()),
+                    message_count: 0,
+                },
+                SqliteStoreSession {
+                    id: "ses_sqlite".to_string(),
+                    cwd: None,
+                    message_count: messages_of_first as u64,
+                },
+            ]
+        );
+        assert_eq!(
+            OpenCodeSessionWatcher::sqlite_session_by_id(&db_path, "ses_sqlite").expect("lookup"),
+            Some(OpenCodeSqliteSession {
+                id: "ses_sqlite".to_string(),
+                directory: None,
+                session_count: 2,
+            })
+        );
+        assert_eq!(
+            OpenCodeSessionWatcher::sqlite_session_by_id(&db_path, "ses_missing").expect("lookup"),
             None
         );
     }

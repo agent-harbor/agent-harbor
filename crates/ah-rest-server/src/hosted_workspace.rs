@@ -105,6 +105,7 @@ pub fn served_by_executors(state: &AppState) -> bool {
 }
 
 /// A hosted workspace on the executor that holds it.
+#[derive(Clone)]
 pub struct HostedWorkspace {
     executor_id: String,
     executor_session_id: String,
@@ -163,14 +164,8 @@ impl HostedWorkspace {
                 "Task {task_id} has no workspace path configured"
             )));
         }
-        let mut sessions = crate::handlers::sdk::task_sessions(state, tenant, task_id).await?;
-        sessions.sort_by(|left, right| {
-            left.created_at.cmp(&right.created_at).then_with(|| left.id.cmp(&right.id))
-        });
-        for session in &sessions {
-            if let Some(route) = route_for_tenant(state, tenant, &session.id).await {
-                return Self::from_route(state, tenant, route, root).await;
-            }
+        if let Some(route) = task_route(state, tenant, task_id).await? {
+            return Self::from_route(state, tenant, route, root).await;
         }
         Err(ServerError::ExecutorUnavailable {
             executor_id: String::new(),
@@ -448,6 +443,56 @@ impl HostedWorkspace {
         }
     }
 
+    /// The entries below the directory `path`, `max_depth` levels deep, each
+    /// regular file with its BLAKE3 (none for a file over the read limit), and
+    /// whether the listing was truncated at `max_entries`; `None` when the
+    /// directory does not exist.
+    pub async fn list_hashed(
+        &self,
+        scope: WorkspaceScope,
+        path: &str,
+        max_depth: u32,
+        max_entries: u32,
+    ) -> ServerResult<Option<(Vec<WorkspaceEntry>, bool)>> {
+        validate(path, scope)?;
+        match self
+            .call(WorkspaceOp::ListHashed {
+                scope,
+                path: path.to_string(),
+                max_depth,
+                max_entries,
+            })
+            .await
+        {
+            Ok(WorkspaceResult::Listing { entries, truncated }) => Ok(Some((entries, truncated))),
+            Ok(WorkspaceResult::Missing { .. }) => Ok(None),
+            Ok(other) => Err(self.unexpected("list_hashed", &other)),
+            Err(ServerError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Remove the `.ah/` file at `path`, compare-and-set against `expect`
+    /// (`None` removes whatever regular file is there). A file already absent
+    /// is not an error unless `expect` names content.
+    pub async fn remove(
+        &self,
+        path: &str,
+        expect: Option<WorkspaceExpectation>,
+    ) -> ServerResult<()> {
+        validate(path, WorkspaceScope::TaskState)?;
+        match self
+            .call(WorkspaceOp::Remove {
+                path: path.to_string(),
+                expect,
+            })
+            .await?
+        {
+            WorkspaceResult::Missing { .. } => Ok(()),
+            other => Err(self.unexpected("remove", &other)),
+        }
+    }
+
     /// Run `inspection` on the executor and decode its REST contract body.
     pub async fn inspect<T: serde::de::DeserializeOwned>(
         &self,
@@ -535,6 +580,47 @@ fn validate(path: &str, scope: WorkspaceScope) -> ServerResult<()> {
     validate_relative_path(path, scope)
         .map(|_| ())
         .map_err(|refusal| ServerError::BadRequest(format!("invalid workspace path: {refusal}")))
+}
+
+/// The placement that holds `task_id`'s state: its earliest placed session's,
+/// in `tenant`'s signed transaction (`None` for a task with no placed session).
+async fn task_route(
+    state: &AppState,
+    tenant: &TenantContext,
+    task_id: &str,
+) -> ServerResult<Option<(String, String, Arc<dyn ExecutorPullClient>)>> {
+    let mut sessions = crate::handlers::sdk::task_sessions(state, tenant, task_id).await?;
+    sessions.sort_by(|left, right| {
+        left.created_at.cmp(&right.created_at).then_with(|| left.id.cmp(&right.id))
+    });
+    for session in &sessions {
+        if let Some(route) = route_for_tenant(state, tenant, &session.id).await {
+            return Ok(Some(route));
+        }
+    }
+    Ok(None)
+}
+
+/// The executor that holds `task_id`'s `.ah/` state (the executor its earliest
+/// placed session runs on, [`HostedWorkspace::for_task`]), without asking
+/// whether it is connected; `None` for a task with no placed session.
+///
+/// Each placement is read in `tenant`'s signed transaction, and a read that
+/// fails is an error, never "no placement": the task state sync decides from
+/// this whether a session runs on another executor than its task's, and
+/// skipping a placement it could not read would name a later session's
+/// executor as the task's and silently drop that session's sync.
+pub async fn task_executor_id(
+    state: &AppState,
+    tenant: &TenantContext,
+    task_id: &str,
+) -> ServerResult<Option<String>> {
+    let mut sessions = crate::handlers::sdk::task_sessions(state, tenant, task_id).await?;
+    sessions.sort_by(|left, right| {
+        left.created_at.cmp(&right.created_at).then_with(|| left.id.cmp(&right.id))
+    });
+    let session_ids = sessions.into_iter().map(|session| session.id).collect::<Vec<_>>();
+    crate::hosted_placement::task_executor(state, tenant, &session_ids).await
 }
 
 /// The executor placement of `session_id`, read in `tenant`'s signed

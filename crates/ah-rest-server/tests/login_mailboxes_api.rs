@@ -9,9 +9,9 @@
 //!
 //! Every test runs real servers (`login_mailboxes_support`): the production
 //! router, tenant middleware, handlers, login mailboxes, purpose dispatch and
-//! audit log over a SQLite file — and, for the end-to-end test, also over the
-//! shared PostgreSQL of `scripts/with-ephemeral-postgres.sh` (`DATABASE_URL`,
-//! mandatory). Forwarded login mail goes end to end: a signed
+//! audit log over a SQLite file — and, for the end-to-end test and the Tier-2
+//! channel-state test, also over the shared PostgreSQL of
+//! `scripts/with-ephemeral-postgres.sh` (`DATABASE_URL`, mandatory). Forwarded login mail goes end to end: a signed
 //! `POST /api/v1/inbound-email/messages` over loopback HTTP, the real request
 //! verification, DKIM verifier, queue and dispatcher.
 //!
@@ -37,7 +37,7 @@ use ah_rest_server::config::DeploymentMode;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::inbound_email::InboundEmailSettings;
 use ah_rest_server::recording_upload_auth::{RecordingUploadGrant, RecordingUploadTokens};
-use inbound_email_support::{MAIL_DOMAIN, TestLog};
+use inbound_email_support::{MAIL_DOMAIN, TestLog, dkim_sign, unsigned_message};
 use jsonwebtoken::{EncodingKey, Header, encode};
 use login_mailboxes_support::*;
 use reqwest::{Method, StatusCode};
@@ -975,4 +975,389 @@ async fn test_login_mailbox_secrets_never_logged() {
     for row in &rows {
         assert_secret_free("audit row", &audit_text(row), &secrets);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Channel state and activation (Credential-Automation M23 part T2A)
+// ---------------------------------------------------------------------------
+
+/// A verification record of a gate that passed, with `probe` as the positive
+/// probe's nonce and the negative window starting at `sent_at`.
+fn verification_record(probe: &str, sent_at: chrono::DateTime<chrono::Utc>) -> serde_json::Value {
+    let now = chrono::Utc::now();
+    json!({
+        "mode": "agent-interactive",
+        "senderProfiles": ["claude"],
+        "confirmationSenderDomain": CUSTOM_CONFIRMATION_SENDER,
+        "ruleDigest": "a".repeat(64),
+        "operatorConfirmed": true,
+        "positiveProbe": {
+            "nonce": probe,
+            "outcome": "passed",
+            "openedAt": sent_at - chrono::Duration::seconds(30),
+            "completedAt": sent_at - chrono::Duration::seconds(5),
+        },
+        "negativeProbe": {
+            "checkNonce": "0f3a9c2e7b11",
+            "sentBy": "operator",
+            "sentAt": sent_at,
+            "confirmedAt": sent_at,
+            "windowEndedAt": now,
+            "outcome": "passed",
+        },
+        "startedAt": sent_at - chrono::Duration::seconds(60),
+        "completedAt": now,
+    })
+}
+
+/// The scenario of `test_login_mailbox_channel_state_and_activation` on one
+/// database.
+async fn channel_state_scenario(log: &mut TestLog, shared: &SharedDatabase) {
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let (owner_key, stranger_key) = (
+        format!("lm-t2a-owner-{suffix}"),
+        format!("lm-t2a-other-{suffix}"),
+    );
+    let (owner_user, stranger_user) =
+        (format!("t2a-owner-{suffix}"), format!("t2a-other-{suffix}"));
+    let server = Box::pin(Replica::start(&ServerSetup::single_user(
+        &shared.database_path,
+        &[(&owner_key, &owner_user), (&stranger_key, &stranger_user)],
+    )))
+    .await;
+    let owner = server.api_key(&owner_key);
+    let stranger = server.api_key(&stranger_key);
+
+    // A manual (M3B) registration is active, as before.
+    let m3b = fresh_account("t2a-m3b");
+    owner.setup(&m3b).await.expect(StatusCode::CREATED);
+    assert_eq!(owner.get(&m3b).await.body["channelState"], "active");
+
+    // A Tier-2 registration starts pending verification.
+    owner
+        .call(
+            Method::POST,
+            "",
+            Some(json!({ "account": fresh_account("t2a-bad"), "channelState": "verified" })),
+        )
+        .await
+        .refused(StatusCode::BAD_REQUEST, "invalid-request");
+    let account = fresh_account("t2a");
+    let created = owner
+        .call(
+            Method::POST,
+            "",
+            Some(json!({ "account": account, "channelState": "pending-verification" })),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    let address = created.body["address"].as_str().expect("address").to_string();
+    let view = owner.get(&account).await.expect(StatusCode::OK);
+    assert_eq!(view.body["channelState"], "pending-verification");
+    assert!(view.body.get("activatedAt").is_none());
+
+    // No login mail is consumed: a login is refused, probes and forwarding
+    // confirmations are opened.
+    owner
+        .open(&account, "claude")
+        .await
+        .refused(StatusCode::CONFLICT, "channel-not-active");
+    owner
+        .open(&account, "google-forwarding-confirmation")
+        .await
+        .expect(StatusCode::CREATED);
+    for (body, status, code) in [
+        (
+            json!({ "profile": "custom-forwarding-confirmation" }),
+            StatusCode::BAD_REQUEST,
+            "invalid-request",
+        ),
+        (
+            json!({ "profile": "custom-forwarding-confirmation", "confirmationSenderDomain": "anthropic.com" }),
+            StatusCode::BAD_REQUEST,
+            "confirmation-domain-refused",
+        ),
+        (
+            json!({ "profile": "custom-forwarding-confirmation", "confirmationSenderDomain": format!("x.{MAIL_DOMAIN}") }),
+            StatusCode::BAD_REQUEST,
+            "confirmation-domain-refused",
+        ),
+        (
+            json!({ "profile": "claude", "confirmationSenderDomain": CUSTOM_CONFIRMATION_SENDER }),
+            StatusCode::BAD_REQUEST,
+            "invalid-request",
+        ),
+        (
+            json!({ "profile": "google-forwarding-confirmation", "purpose": "probe" }),
+            StatusCode::BAD_REQUEST,
+            "invalid-request",
+        ),
+        (
+            json!({ "profile": "claude", "purpose": "everything" }),
+            StatusCode::BAD_REQUEST,
+            "invalid-request",
+        ),
+    ] {
+        owner.open_with(&account, body).await.refused(status, code);
+    }
+    let custom = owner
+        .open_with(
+            &account,
+            json!({
+                "profile": "custom-forwarding-confirmation",
+                "confirmationSenderDomain": CUSTOM_CONFIRMATION_SENDER.to_uppercase(),
+            }),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    assert_eq!(
+        custom.body["senderDomains"],
+        json!([CUSTOM_CONFIRMATION_SENDER])
+    );
+    // The confirmation code mailed from the custom domain is taken.
+    let code_nonce = custom.body["nonce"].as_str().unwrap().to_string();
+    assert_eq!(
+        server.deliver(&code_mail(CUSTOM_CONFIRMATION_SENDER, "482913"), &address).await,
+        "delivered"
+    );
+    let taken = owner.take(&account, &code_nonce).await.expect(StatusCode::OK);
+    assert_eq!(taken.body["code"], "482913");
+
+    // The positive probe: the link is wiped at the take, never returned.
+    let probe = owner
+        .open_with(&account, json!({ "profile": "claude", "purpose": "probe" }))
+        .await
+        .expect(StatusCode::CREATED);
+    let probe_nonce = probe.body["nonce"].as_str().unwrap().to_string();
+    let link = fresh_link();
+    assert_eq!(
+        server.deliver(&login_mail(CLAUDE_SENDER, &link), &address).await,
+        "delivered"
+    );
+    let wiped = owner.take(&account, &probe_nonce).await.expect(StatusCode::OK);
+    assert!(wiped.body.get("link").is_none() && wiped.body.get("code").is_none());
+    assert!(!wiped.text.contains(&link));
+    assert_eq!(wiped.body["senderDomain"], CLAUDE_SENDER);
+
+    // Activation checks the record and the server's own records.
+    let activate = |body: serde_json::Value| {
+        let owner = &owner;
+        let account = account.clone();
+        async move { owner.call(Method::POST, &format!("/{account}/activate"), Some(body)).await }
+    };
+    let sent_at = chrono::Utc::now();
+    owner
+        .call(
+            Method::POST,
+            &format!("/{account}/activate"),
+            Some(json!({})),
+        )
+        .await
+        .refused(StatusCode::BAD_REQUEST, "invalid-request");
+    for (field, value) in [
+        ("operatorConfirmed", json!(false)),
+        ("mode", json!("manual")),
+        ("ruleDigest", json!("not-hex")),
+        ("senderProfiles", json!(["google-forwarding-confirmation"])),
+        ("senderProfiles", json!([])),
+    ] {
+        let mut record = verification_record(&probe_nonce, sent_at);
+        record[field] = value;
+        activate(record)
+            .await
+            .refused(StatusCode::BAD_REQUEST, "verification-incomplete");
+    }
+    let mut failed_probe = verification_record(&probe_nonce, sent_at);
+    failed_probe["negativeProbe"]["outcome"] = json!("negative-probe-arrived");
+    activate(failed_probe)
+        .await
+        .refused(StatusCode::BAD_REQUEST, "verification-incomplete");
+    let mut failed_positive = verification_record(&probe_nonce, sent_at);
+    failed_positive["positiveProbe"]["outcome"] = json!("delivery-probe-failed");
+    activate(failed_positive)
+        .await
+        .refused(StatusCode::BAD_REQUEST, "verification-incomplete");
+    activate(verification_record(
+        &uuid::Uuid::now_v7().to_string(),
+        sent_at,
+    ))
+    .await
+    .refused(StatusCode::CONFLICT, "verification-failed");
+    // A nonce the server saw taken as a login, not as a probe, proves no
+    // delivery probe.
+    activate(verification_record(&code_nonce, sent_at))
+        .await
+        .refused(StatusCode::CONFLICT, "verification-failed");
+    // A probe that was opened but never taken proves no delivery either.
+    let untaken = owner
+        .open_with(&account, json!({ "profile": "claude", "purpose": "probe" }))
+        .await
+        .expect(StatusCode::CREATED);
+    let untaken_nonce = untaken.body["nonce"].as_str().unwrap().to_string();
+    activate(verification_record(&untaken_nonce, sent_at))
+        .await
+        .refused(StatusCode::CONFLICT, "verification-failed");
+    owner
+        .call(
+            Method::DELETE,
+            &format!("/{account}/pending-logins/{untaken_nonce}"),
+            None,
+        )
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    stranger
+        .call(
+            Method::POST,
+            &format!("/{account}/activate"),
+            Some(verification_record(&probe_nonce, sent_at)),
+        )
+        .await
+        .refused(StatusCode::NOT_FOUND, "login-mailbox-not-found");
+    // Mail from a sender on no requested profile arrived after the check mail
+    // was sent: the forwarding is not sender-scoped.
+    let before_foreign = chrono::Utc::now();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert_eq!(
+        server
+            .deliver(
+                &dkim_sign(
+                    &unsigned_message(
+                        &format!("someone@{CHECK_SENDER}"),
+                        "Agent Harbor forwarding check 1: mail.anthropic.com sign-in",
+                        "It should stay in this inbox.",
+                    ),
+                    CHECK_SENDER,
+                ),
+                &address,
+            )
+            .await,
+        "uncorrelated"
+    );
+    let refused = activate(verification_record(&probe_nonce, before_foreign)).await;
+    refused.refused(StatusCode::CONFLICT, "verification-failed");
+    assert!(refused.safe_text().contains(CHECK_SENDER));
+    assert_eq!(
+        owner.get(&account).await.body["channelState"],
+        "pending-verification"
+    );
+    // The arrival record shows it, metadata only.
+    let arrivals = owner
+        .call(Method::GET, &format!("/{account}/arrivals"), None)
+        .await
+        .expect(StatusCode::OK);
+    log.record(format!("arrivals: {}", arrivals.body));
+    let rows = arrivals.body.as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["senderDomain"] == CHECK_SENDER && r["outcome"] == "uncorrelated")
+    );
+    assert!(!arrivals.text.contains(&link) && !arrivals.text.contains("482913"));
+    owner
+        .call(
+            Method::GET,
+            &format!("/{account}/arrivals?since=yesterday"),
+            None,
+        )
+        .await
+        .refused(StatusCode::BAD_REQUEST, "invalid-request");
+
+    // A record whose window starts after that arrival activates the mailbox.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let activated = activate(verification_record(&probe_nonce, chrono::Utc::now()))
+        .await
+        .expect(StatusCode::OK);
+    assert_eq!(activated.body["channelState"], "active");
+    assert!(activated.body["activatedAt"].is_string());
+    activate(verification_record(&probe_nonce, chrono::Utc::now()))
+        .await
+        .refused(StatusCode::CONFLICT, "login-mailbox-active");
+    owner
+        .call(
+            Method::POST,
+            &format!("/{m3b}/activate"),
+            Some(verification_record(&probe_nonce, chrono::Utc::now())),
+        )
+        .await
+        .refused(StatusCode::CONFLICT, "login-mailbox-active");
+    // Now login mail is consumed.
+    owner.open(&account, "claude").await.expect(StatusCode::CREATED);
+
+    // M23 part T2C: `ah credentials email-forwarding verify` activates with
+    // record mode `verify`, without a setup-scoped confirmation domain.
+    let verified = fresh_account("t2c-verify");
+    let created = owner
+        .call(
+            Method::POST,
+            "",
+            Some(json!({ "account": verified, "channelState": "pending-verification" })),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    let verified_address = created.body["address"].as_str().expect("address").to_string();
+    let probe = owner
+        .open_with(
+            &verified,
+            json!({ "profile": "claude", "purpose": "probe" }),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    let verify_nonce = probe.body["nonce"].as_str().unwrap().to_string();
+    assert_eq!(
+        server
+            .deliver(&login_mail(CLAUDE_SENDER, &fresh_link()), &verified_address)
+            .await,
+        "delivered"
+    );
+    owner.take(&verified, &verify_nonce).await.expect(StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let mut record = verification_record(&verify_nonce, chrono::Utc::now());
+    record["mode"] = json!("verify");
+    record["confirmationSenderDomain"] = serde_json::Value::Null;
+    let activated = owner
+        .call(Method::POST, &format!("/{verified}/activate"), Some(record))
+        .await
+        .expect(StatusCode::OK);
+    assert_eq!(activated.body["channelState"], "active");
+
+    // Audited without a secret.
+    let rows = login_audit_rows(&server.db, &TenantContext::default()).await;
+    let keys: Vec<(String, String, String)> = rows.iter().map(audit_key).collect();
+    assert!(
+        keys.iter().any(|(_, op, outcome)| op == "activate" && outcome == "ok"),
+        "{keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|(_, op, outcome)| op == "activate" && outcome == "foreign-arrival")
+    );
+    assert!(keys.iter().any(|(_, op, outcome)| op == "take" && outcome == "probe"));
+    for row in &rows {
+        assert_secret_free(
+            "audit row",
+            &audit_text(row),
+            &[&address, &token_of(&address), &link, "482913"],
+        );
+    }
+}
+
+/// M23 part T2A (`specs/Email-Login-Link-Forwarding.md` § 5, "Activation"
+/// and "Arrival record"): a Tier-2 mailbox starts `pending-verification`; a
+/// `purpose: login` open is `409 channel-not-active` while probes and
+/// forwarding confirmations (including the setup-scoped custom profile, whose
+/// domain may not overlap a login sender or the mail domain) are opened; a
+/// probe's link is wiped at the take; `activate` refuses an incomplete record
+/// (`400`), another owner (`404`), a probe nonce the server did not see taken
+/// or a foreign arrival in the negative window (`409 verification-failed`),
+/// and an active mailbox (`409 login-mailbox-active`); an M3B registration is
+/// active; a record of mode `verify` (part T2C, no confirmation domain)
+/// activates a mailbox too. SQLite and PostgreSQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_login_mailbox_channel_state_and_activation() {
+    let mut log = TestLog::new("login-mailbox-channel-state-and-activation");
+    Box::pin(channel_state_scenario(&mut log, &SharedDatabase::sqlite())).await;
+    Box::pin(channel_state_scenario(
+        &mut log,
+        &SharedDatabase::postgres(),
+    ))
+    .await;
 }

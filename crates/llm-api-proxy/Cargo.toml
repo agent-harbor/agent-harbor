@@ -11,6 +11,9 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The shared limit-header table and model of the account limits dashboard
+# (passive recording of provider limit headers, `src/account_limits.rs`).
+ah-account-limits = { workspace = true }
 
 # Additional utilities
 # Reusable amp RivetKit / thread-actor protocol server core (bootstrap +
@@ -125,6 +128,10 @@ x509-parser = "0.16"
 # skip end to end. ah-agents depends on this crate only as a dev-dependency,
 # so its normal build carries no second copy of llm-api-proxy.
 ah-agents = { workspace = true }
+# Account Limits Dashboard AL2: the inference fixture that answers with the
+# Anthropic unified and Codex limit-header families
+# (`tests/account_limits_recording.rs`).
+ah-cred-test-server = { path = "../ah-cred-test-server" }
 # M3 (remote LLM proxy): the server-introspection tests run the real Agent
 # Harbor server in-process (`test_harness::rest_harness::RestHarness`).
 ah-rest-server = { workspace = true }

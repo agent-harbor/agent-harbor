@@ -1846,4 +1846,42 @@ mod tests {
         assert_eq!(code, 13);
         assert!(!agent.is_running().await);
     }
+
+    /// Stopping the adapter (or replacing its watcher) aborts the task that
+    /// forwards the attached watcher's events, which drops the watcher without
+    /// stopping it. The watcher's own polling task must end with it: before
+    /// watchers stopped their task on drop, it kept polling the session file
+    /// for as long as the process lived. Observed through the runtime's count
+    /// of live tasks, which returns to what it was before the attach.
+    #[tokio::test]
+    async fn stopping_the_adapter_ends_the_attached_watchers_task() {
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let session = dir.path().join("session.jsonl");
+        std::fs::write(&session, "").expect("write session file");
+        let (agent, _reader) = make_agent("pty-watcher-drop");
+        let before = metrics.num_alive_tasks();
+
+        agent
+            .attach_watcher(
+                Box::new(crate::session_watchers::ClaudeCodeSessionWatcher::new(
+                    session,
+                )),
+                false,
+            )
+            .await
+            .expect("attach watcher");
+        // The watch loop and the forwarder.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(metrics.num_alive_tasks(), before + 2);
+
+        agent.stop().await.expect("stop");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while metrics.num_alive_tasks() > before {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the watcher's polling task outlived the adapter's stop");
+    }
 }

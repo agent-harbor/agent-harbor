@@ -185,6 +185,13 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah agent kill",
         argv: &["agent", "kill"],
     },
+    // Account Limits AL4. Pinned so the documented read-only flags are the
+    // ones the binary accepts, and the block's NOT IMPLEMENTED `--refresh`
+    // (AL11) and `--history` (AL18) stay refused until those milestones land.
+    DocumentedCommand {
+        heading: "ah credentials status",
+        argv: &["credentials", "status"],
+    },
 ];
 
 /// Flags every clap command carries; documenting them per command would be

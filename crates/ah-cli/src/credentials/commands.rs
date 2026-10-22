@@ -207,6 +207,30 @@ pub enum CredentialCommands {
         #[arg(long)]
         services: bool,
     },
+    /// Show usage-limit windows, reset times, availability and credential
+    /// expiry for every account (or one), from the daemon's account limits
+    /// store. Never prints a secret. With no daemon reachable it reads the
+    /// stored observations (`specs/Account-Limits-Dashboard.md` § CLI).
+    Status {
+        /// One account: `<agent>:<name>`, a registry name or an alias.
+        account: Option<String>,
+        /// Only accounts of this limit provider (`anthropic`, `openai-chatgpt`, …).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Only accounts of this agent (`claude`, `codex`, …).
+        #[arg(long)]
+        agent: Option<String>,
+        /// The order of the accounts.
+        #[arg(long, value_enum, default_value_t = crate::credentials::status::StatusSort::Provider)]
+        sort: crate::credentials::status::StatusSort,
+        /// Machine-readable output (the REST list shape); with `--watch`, one
+        /// JSON event per line (NDJSON).
+        #[arg(long)]
+        json: bool,
+        /// Keep the view live over the daemon's event stream until Ctrl-C.
+        #[arg(long)]
+        watch: bool,
+    },
     /// Remove an account and its credentials, or (with `--service`) a named
     /// service credential from the vault. An account whose login mailbox was
     /// set up with `email-forwarding setup` has it revoked on its server
@@ -907,6 +931,27 @@ impl CredentialsArgs {
                 } else {
                     list_accounts(&credentials_config, self.json, self.compact).await
                 }
+            }
+            CredentialCommands::Status {
+                account,
+                provider,
+                agent,
+                sort,
+                json,
+                watch,
+            } => {
+                crate::credentials::status::run_status(
+                    &credentials_config,
+                    crate::credentials::status::StatusOptions {
+                        account,
+                        provider,
+                        agent,
+                        sort,
+                        json: json || self.json,
+                        watch,
+                    },
+                )
+                .await
             }
             CredentialCommands::Remove {
                 account,

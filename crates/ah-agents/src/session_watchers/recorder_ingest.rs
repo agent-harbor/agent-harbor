@@ -41,6 +41,7 @@ use crate::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
     OpenCodeSessionWatcher, QwenSessionWatcher, SessionFileEvent, SessionFileWatcher,
+    stop_and_drain,
 };
 
 /// Poll interval while waiting for the agent's native session file to appear.
@@ -51,12 +52,14 @@ const DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// immediately replace that initial inode before appending the real transcript.
 const SOURCE_STABILITY_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Maximum time to let a watcher consume source data flushed at child exit.
+/// Maximum time to let a watcher consume source data flushed at child exit
+/// before it is stopped. Stopping then still drains whatever it has read
+/// ([`stop_and_drain`]).
 const WATCHER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Delay before accepting a caught-up signal after child exit. This guarantees
-/// that polling watchers complete at least one post-exit scan instead of
-/// reusing a stale caught-up result from immediately before the final write.
+/// Delay before accepting a read-to-end signal after child exit. This
+/// guarantees that polling watchers complete at least one post-exit scan
+/// instead of reusing a stale result from immediately before the final write.
 const WATCHER_DRAIN_MINIMUM: Duration = Duration::from_millis(500);
 
 /// Maximum accepted native/host clock skew. A future timestamp must not be an
@@ -3143,6 +3146,17 @@ struct NativeSessionForwardContext {
     fail_closed: Arc<AtomicBool>,
 }
 
+/// How a forwarder's read loop ended.
+enum ForwardEnd {
+    /// The recording was stopped and the watcher has read its source to the
+    /// end, or ran out of time doing so: stop it and forward what it still
+    /// yields.
+    Drain,
+    /// The watcher's channel closed, the recorder's receiver is gone, or the
+    /// source failed closed: nothing more may or can be forwarded.
+    Abandon,
+}
+
 async fn forward_events(
     mut watcher: Box<dyn SessionFileWatcher>,
     mut rx: mpsc::Receiver<SessionFileEvent>,
@@ -3150,48 +3164,33 @@ async fn forward_events(
     context: NativeSessionForwardContext,
 ) {
     let mut drain_started_at = None;
-    loop {
+    let end = loop {
         tokio::select! {
             event = rx.recv() => {
                 match event {
                     Some(ev) => {
-                        if context.fail_closed.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if !context.source_proof.still_matches(
-                            &context.session_file,
-                            &context.agent,
-                            &context.expected_cwd,
-                            context.launch_started_at,
-                        ) {
-                            warn!(
-                                agent = ?context.agent,
-                                session_file = %context.session_file.display(),
-                                "recorder session watcher: source ownership changed; stopping forwarder"
-                            );
-                            context.fail_closed.store(true, Ordering::Relaxed);
-                            context.stop.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        if context.fail_closed.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if tx.send(ev).await.is_err() {
-                            break;
+                        if !forward_event(&tx, &context, ev).await {
+                            break ForwardEnd::Abandon;
                         }
                     }
-                    None => break,
+                    None => break ForwardEnd::Abandon,
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(50)) => {
                 if context.fail_closed.load(Ordering::Relaxed) || tx.is_closed() {
-                    break;
+                    break ForwardEnd::Abandon;
                 }
                 if context.stop.load(Ordering::Relaxed) {
                     let started = *drain_started_at.get_or_insert_with(tokio::time::Instant::now);
                     let elapsed = started.elapsed();
-                    if elapsed >= WATCHER_DRAIN_MINIMUM && watcher.is_caught_up() {
-                        break;
+                    // The end of the input, not `is_caught_up`: the records
+                    // Claude Code's causal gate still holds are released by
+                    // stopping the watcher, below, not by waiting for its
+                    // clock, and a record the agent never completed (a last
+                    // line without its newline, an unfinished OpenCode part)
+                    // will not complete now that the session has ended.
+                    if elapsed >= WATCHER_DRAIN_MINIMUM && watcher.has_read_to_end() {
+                        break ForwardEnd::Drain;
                     }
                     if elapsed >= WATCHER_DRAIN_TIMEOUT {
                         warn!(
@@ -3199,15 +3198,67 @@ async fn forward_events(
                             session_file = %context.session_file.display(),
                             "recorder session watcher timed out draining native source"
                         );
-                        break;
+                        break ForwardEnd::Drain;
                     }
                 }
             }
         }
-    }
+    };
     // Keep the exclusive source leases alive until the watcher is stopped.
     let _ownership_locks = &context.ownership_locks;
-    let _ = watcher.stop().await;
+    match end {
+        ForwardEnd::Drain => match stop_and_drain(watcher.as_mut(), &mut rx).await {
+            Ok(released) => {
+                for ev in released {
+                    if !forward_event(&tx, &context, ev).await {
+                        break;
+                    }
+                }
+            }
+            Err(error) => warn!(
+                agent = ?context.agent,
+                session_file = %context.session_file.display(),
+                %error,
+                "recorder session watcher failed to stop; its held records are lost"
+            ),
+        },
+        ForwardEnd::Abandon => {
+            let _ = watcher.stop().await;
+        }
+    }
+}
+
+/// Forward one watcher event to the recorder, after checking that the source
+/// still belongs to this launch. Returns `false` when forwarding must end: the
+/// source failed closed (here or in another forwarder), or the recorder's
+/// receiver is gone.
+async fn forward_event(
+    tx: &mpsc::Sender<SessionFileEvent>,
+    context: &NativeSessionForwardContext,
+    ev: SessionFileEvent,
+) -> bool {
+    if context.fail_closed.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !context.source_proof.still_matches(
+        &context.session_file,
+        &context.agent,
+        &context.expected_cwd,
+        context.launch_started_at,
+    ) {
+        warn!(
+            agent = ?context.agent,
+            session_file = %context.session_file.display(),
+            "recorder session watcher: source ownership changed; stopping forwarder"
+        );
+        context.fail_closed.store(true, Ordering::Relaxed);
+        context.stop.store(true, Ordering::Relaxed);
+        return false;
+    }
+    if context.fail_closed.load(Ordering::Relaxed) {
+        return false;
+    }
+    tx.send(ev).await.is_ok()
 }
 
 #[cfg(test)]
@@ -6419,14 +6470,21 @@ mod tests {
         // after it has been spawned and started up, which takes far longer
         // than one tick. Were it to happen anyway, the rollout would be
         // skipped (not recorded), never a pre-spawn file adopted.
-        let current = sessions.join("rollout-current.jsonl");
+        //
+        // Each attempt writes a file of a new name: NTFS "tunnels" a deleted
+        // file's creation time to a file created under the same name in the
+        // same directory within 15 seconds, so recreating one name would
+        // hand every retry the tied birth time of the first attempt
+        // (<https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/file-system-tunneling-capabilities>).
+        // Codex names every rollout uniquely, so a launch never meets that.
         let mut attempts = 0;
-        let current_metadata = loop {
+        let (current, current_metadata) = loop {
+            let current = sessions.join(format!("rollout-current-{attempts}.jsonl"));
             std::fs::write(&current, codex_session(&workspace, "current recording"))
                 .context("write current rollout")?;
             let metadata = std::fs::symlink_metadata(&current).context("stat current")?;
             if metadata.created().ok() != deleted_created {
-                break metadata;
+                break (current, metadata);
             }
             attempts += 1;
             anyhow::ensure!(
@@ -7156,6 +7214,101 @@ mod tests {
         anyhow::ensure!(
             rendered.contains("FINAL_DRAIN_FIRST") && rendered.contains("FINAL_DRAIN_SECOND"),
             "final discovery lost post-exit native events; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// FSA2 round A2: a record the Claude Code causal gate still holds when
+    /// the session ends reaches the recording.
+    ///
+    /// The transcript's last record names a `parentUuid` the file does not
+    /// hold, as the root of a resumed, forked or compacted chain does, so the
+    /// live gate holds it for [`super::super::CAUSAL_HOLD_LIMIT`] of wall-clock
+    /// time. The recorder is stopped right after the write. Only stopping the
+    /// watcher releases the record before that clock runs out, and it is
+    /// released into the watcher's channel, after `stop`.
+    ///
+    /// Tokio's clock is paused, so the forwarder's drain deadline (tokio time)
+    /// passes as soon as the runtime is idle, while the gate's hold (the
+    /// system clock) does not expire during the test. That is the slow host
+    /// on which the drain deadline wins the race, made deterministic: a
+    /// forwarder that stops reading when it stops the watcher loses the
+    /// record every time, and one that drains the channel until it closes
+    /// keeps it.
+    #[tokio::test(start_paused = true)]
+    async fn stop_delivers_records_the_causal_gate_still_holds() -> Result<()> {
+        let log = RecorderIngestTestLog::new("stop-delivers-records-the-causal-gate-still-holds")?;
+        let temp = tempfile::TempDir::new().context("create held-record fixture")?;
+        let workspace = temp.path().join("workspace");
+        let claude_config = temp.path().join("claude-config");
+        std::fs::create_dir_all(&workspace).context("create held-record workspace")?;
+        let watcher_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            claude_config.to_str().context("UTF-8 Claude config")?,
+        )]);
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?;
+        let session_path = plan.roots[0].join("held-session.jsonl");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events =
+            spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, Arc::clone(&stop))
+                .context("Claude recorder watcher unavailable")?;
+
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let record = |uuid: &str, parent: Option<&str>, content: &str| {
+            serde_json::json!({
+                "parentUuid": parent,
+                "isSidechain": false,
+                "userType": "external",
+                "cwd": workspace,
+                "sessionId": session_id,
+                "version": "test",
+                "type": "user",
+                "message": { "role": "user", "content": content },
+                "uuid": uuid,
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+            })
+            .to_string()
+                + "\n"
+        };
+        std::fs::write(
+            &session_path,
+            format!(
+                "{}{}",
+                record("00000000-0000-4000-8000-0000000000a1", None, "HELD_ROOT"),
+                // The parent is in another file: the gate holds this record.
+                record(
+                    "00000000-0000-4000-8000-0000000000a2",
+                    Some("00000000-0000-4000-8000-0000000000ff"),
+                    "HELD_UNDER_MISSING_PARENT"
+                ),
+            ),
+        )
+        .context("write held-record Claude transcript")?;
+        stop.store(true, Ordering::Relaxed);
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while let Some(event) = events.recv().await {
+                seen.push(format!("{:?}", event.entry_type));
+            }
+        })
+        .await
+        .with_context(|| format!("recorder did not close its stream; {}", log.failure_hint()))?;
+        log.append(format!("events={seen:?}"))?;
+        let position = |marker: &str| seen.iter().position(|event| event.contains(marker));
+        let root = position("HELD_ROOT");
+        let held = position("HELD_UNDER_MISSING_PARENT");
+        anyhow::ensure!(
+            root.is_some() && held.is_some(),
+            "the recording lost a record released at stop (root={root:?}, held={held:?}); {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            root < held,
+            "the released record was not delivered after its predecessor in the file; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

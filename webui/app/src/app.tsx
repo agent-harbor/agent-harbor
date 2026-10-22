@@ -9,6 +9,7 @@ import { MetaProvider, Title, Meta } from '@solidjs/meta';
 import { isServer, getRequestEvent } from 'solid-js/web';
 import { Suspense, onMount } from 'solid-js';
 
+import { AppErrorBoundary } from './components/common/AppErrorBoundary';
 import { PlatformProvider } from './contexts/PlatformContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { SessionProvider } from './contexts/SessionContext';
@@ -48,28 +49,36 @@ export default function App() {
       <Title>Agent Harbor</Title>
       <Meta name="description" content="Create and manage AI agent coding sessions" />
       <Meta name="viewport" content="width=device-width, initial-scale=1.0" />
-      <PlatformProvider>
-        <ThemeProvider>
-          <ToastProvider>
-            <SessionProvider>
-              <DraftProvider>
-                <FocusProvider>
-                  <BreadcrumbProvider>
-                    <TokenUsageProvider>
-                      <Router
-                        {...(initialUrl ? { url: initialUrl } : {})}
-                        root={props => <Suspense>{props.children}</Suspense>}
-                      >
-                        <FileRoutes />
-                      </Router>
-                    </TokenUsageProvider>
-                  </BreadcrumbProvider>
-                </FocusProvider>
-              </DraftProvider>
-            </SessionProvider>
-          </ToastProvider>
-        </ThemeProvider>
-      </PlatformProvider>
+      {/*
+        Outermost application boundary. It wraps the providers too, not just the
+        router: a provider that reads the API during setup can throw as readily
+        as a route can, and an error that escapes here reaches SolidStart's own
+        boundary, whose whole output is "Error | Uncaught Client Exception".
+      */}
+      <AppErrorBoundary>
+        <PlatformProvider>
+          <ThemeProvider>
+            <ToastProvider>
+              <SessionProvider>
+                <DraftProvider>
+                  <FocusProvider>
+                    <BreadcrumbProvider>
+                      <TokenUsageProvider>
+                        <Router
+                          {...(initialUrl ? { url: initialUrl } : {})}
+                          root={props => <Suspense>{props.children}</Suspense>}
+                        >
+                          <FileRoutes />
+                        </Router>
+                      </TokenUsageProvider>
+                    </BreadcrumbProvider>
+                  </FocusProvider>
+                </DraftProvider>
+              </SessionProvider>
+            </ToastProvider>
+          </ThemeProvider>
+        </PlatformProvider>
+      </AppErrorBoundary>
     </MetaProvider>
   );
 }

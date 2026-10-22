@@ -1552,6 +1552,139 @@ fn test_r2_non_json_input_and_empty_parses_are_refused() {
     );
 }
 
+/// A Claude Code transcript holding only the agent's own non-conversational
+/// records (FSA2 failure class 2: `mode`, `permission-mode`, `cost-state`,
+/// `last-prompt`, `file-history-snapshot`, `system/informational`) has nothing
+/// to convert, which is not a failure: it reads as an empty session. A file
+/// whose records Claude Code does not write (class 9's non-transcript JSONL)
+/// is still refused as R2 demands.
+#[test]
+fn test_r2_metadata_only_claude_transcript_is_an_empty_session() {
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "r2-metadata-only");
+    let session = "00000000-0000-4000-8000-0000000000aa";
+    let metadata_only = env.root.join(format!("{session}.jsonl"));
+    let records = [
+        format!(r#"{{"type":"mode","mode":"default","sessionId":"{session}"}}"#),
+        format!(r#"{{"type":"permission-mode","permissionMode":"default","sessionId":"{session}"}}"#),
+        r#"{"type":"file-history-snapshot","messageId":"m1","snapshot":{},"isSnapshotUpdate":false}"#
+            .to_string(),
+        format!(
+            r#"{{"type":"system","subtype":"informational","content":"note","parentUuid":null,"uuid":"10000000-0000-4000-8000-000000000001","sessionId":"{session}","timestamp":"2026-10-01T10:00:00.000Z"}}"#
+        ),
+        format!(r#"{{"type":"cost-state","costUSD":0,"sessionId":"{session}"}}"#),
+        format!(r#"{{"type":"last-prompt","lastPrompt":"p","sessionId":"{session}"}}"#),
+    ];
+    std::fs::write(&metadata_only, records.join("\n") + "\n").expect("write");
+    let output = env.ah(
+        &mut log,
+        "metadata-only",
+        &[
+            "--json",
+            "session-file",
+            "inspect",
+            "--agent",
+            "claude-code",
+            path_str(&metadata_only),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "a metadata-only transcript is an empty session, not a refusal: {}",
+        combined(&output)
+    );
+    let summary: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("inspect --json prints a summary");
+    assert_eq!(summary["event_count"], records.len(), "every record read");
+    assert_eq!(summary["parsed_event_count"], 0, "nothing to convert");
+    assert_eq!(summary["session_id"], session);
+
+    let foreign = env.root.join("non-transcript.jsonl");
+    std::fs::write(
+        &foreign,
+        "{\"type\":\"launched\",\"agentId\":\"a1\",\"key\":\"k\",\"label\":\"l\"}\n\
+         {\"type\":\"result\",\"agentId\":\"a1\",\"phase\":\"p\",\"result\":{}}\n",
+    )
+    .expect("write");
+    let output = env.ah(
+        &mut log,
+        "non-transcript",
+        &[
+            "session-file",
+            "inspect",
+            "--agent",
+            "claude-code",
+            path_str(&foreign),
+        ],
+    );
+    assert!(
+        !output.status.success() && combined(&output).contains("parsed no events"),
+        "records Claude Code does not write are still refused"
+    );
+}
+
+/// R2 for Codex record types the reader does not know (FSA2 round B): a
+/// record in the Codex envelope of an unknown type is handed on as an unknown
+/// entry, not a parse failure, but it is no conversation either. A file of
+/// only such records is still refused with "parsed no events", and the same
+/// records next to a prompt read without a parse failure.
+#[test]
+fn test_r2_codex_file_of_only_unknown_record_types_is_refused() {
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "r2-codex-unknown-only");
+    let unknown = [
+        r#"{"timestamp":"2026-10-01T10:00:00.000Z","type":"a_future_record_type","payload":{"x":1}}"#,
+        r#"{"timestamp":"2026-10-01T10:00:01.000Z","type":"another_future_record_type","payload":{}}"#,
+    ];
+    let unknown_only = env.root.join("rollout-unknown-only.jsonl");
+    std::fs::write(&unknown_only, unknown.join("\n") + "\n").expect("write");
+    let output = env.ah(
+        &mut log,
+        "unknown-only",
+        &[
+            "session-file",
+            "inspect",
+            "--agent",
+            "codex",
+            path_str(&unknown_only),
+        ],
+    );
+    assert!(
+        !output.status.success() && combined(&output).contains("parsed no events"),
+        "a Codex file of only unknown record types is refused: {}",
+        combined(&output)
+    );
+
+    let with_prompt = env.root.join("rollout-unknown-and-prompt.jsonl");
+    let prompt = r#"{"timestamp":"2026-10-01T10:00:02.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"List the files."}]}}"#;
+    std::fs::write(&with_prompt, format!("{}\n{prompt}\n", unknown.join("\n"))).expect("write");
+    let output = env.ah(
+        &mut log,
+        "unknown-and-prompt",
+        &[
+            "--json",
+            "session-file",
+            "inspect",
+            "--agent",
+            "codex",
+            path_str(&with_prompt),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "unknown record types beside a prompt read: {}",
+        combined(&output)
+    );
+    let summary: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("inspect --json prints a summary");
+    assert_eq!(
+        summary["skipped_line_count"], 0,
+        "no record failed to parse"
+    );
+    assert_eq!(summary["event_count"], 3, "every record is handed on");
+    assert_eq!(summary["parsed_event_count"], 1, "the prompt converts");
+}
+
 /// OpenCode's native store is SQLite, so its parser is exempt from the SQLite
 /// refusal that every JSONL parser applies.
 #[test]

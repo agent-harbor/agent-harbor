@@ -10,6 +10,7 @@
 //! - Validation routines for account names and agent types
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
+pub mod account_limits;
 pub mod claude;
 pub mod config;
 pub mod crypto;
@@ -88,7 +89,9 @@ pub use login_driver::{
     store_shared_setup_token,
 };
 pub use login_mail_channel::{
-    EmailLoginRequest, LoginMailChannel, LoginMailChannelError, PendingLogin, drive_email_login,
+    ChannelState, EmailLoginRequest, LoginMailChannel, LoginMailChannelError, MailArrival,
+    NegativeProbeRecord, OpenRequest, PendingLogin, PendingLoginPurpose, ProbeRecord,
+    VerificationRecord, drive_email_login,
 };
 pub use login_mailboxes::{HeldLogin, LoginDeliveryError, LoginMailboxError, LoginMailboxes};
 pub use login_sender_profiles::{

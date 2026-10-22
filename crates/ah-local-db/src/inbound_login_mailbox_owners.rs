@@ -67,8 +67,16 @@ pub const LOGIN_MAILBOX_OWNERS_TABLE: &str = "inbound_login_mailbox_owners";
 const CREATE_LOCK_NAMESPACE: &str = "ah:inbound_login_mailbox_owners:create:";
 
 /// The columns of an owner row, in [`owner_row`]'s order.
-const OWNER_COLUMNS: &str =
-    "mailbox_id, org_id, user_id, account, slug, created_at, rotated_at, pending_profile";
+const OWNER_COLUMNS: &str = "mailbox_id, org_id, user_id, account, slug, created_at, rotated_at, \
+     pending_profile, channel_state, pending_purpose, probe_taken_nonce, activated_at";
+
+/// A mailbox whose login mail is consumed (M3B registrations, and Tier-2
+/// ones after the gate activated them).
+pub const CHANNEL_STATE_ACTIVE: &str = "active";
+/// A Tier-2 registration that has not passed the scope and delivery gate:
+/// only probes and forwarding confirmations are opened
+/// (`specs/Email-Login-Link-Forwarding.md` § 5, "Activation").
+pub const CHANNEL_STATE_PENDING_VERIFICATION: &str = "pending-verification";
 
 /// One login mailbox, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +101,15 @@ pub struct LoginMailboxOwnerRow {
     /// opened since the last rotation (meaningful only while that login
     /// exists).
     pub pending_profile: Option<String>,
+    /// [`CHANNEL_STATE_ACTIVE`] or [`CHANNEL_STATE_PENDING_VERIFICATION`].
+    pub channel_state: String,
+    /// Why the open pending login was opened (`login` or `probe`; `None` for
+    /// one opened before the channel state existed, which is a login).
+    pub pending_purpose: Option<String>,
+    /// The nonce of the last probe login taken.
+    pub probe_taken_nonce: Option<String>,
+    /// When a Tier-2 mailbox was activated, Unix milliseconds.
+    pub activated_at: Option<i64>,
 }
 
 fn owner_row(row: &sqlx::any::AnyRow) -> Result<LoginMailboxOwnerRow> {
@@ -105,6 +122,10 @@ fn owner_row(row: &sqlx::any::AnyRow) -> Result<LoginMailboxOwnerRow> {
         created_at: row.try_get("created_at")?,
         rotated_at: row.try_get("rotated_at")?,
         pending_profile: row.try_get("pending_profile")?,
+        channel_state: row.try_get("channel_state")?,
+        pending_purpose: row.try_get("pending_purpose")?,
+        probe_taken_nonce: row.try_get("probe_taken_nonce")?,
+        activated_at: row.try_get("activated_at")?,
     })
 }
 
@@ -127,13 +148,17 @@ pub struct NewLoginMailbox<'a> {
     pub created_at: i64,
     /// The owner's mailbox cap (`inbound-email.max-login-mailboxes-per-user`).
     pub max_per_user: u64,
+    /// The channel state it starts in: [`CHANNEL_STATE_ACTIVE`] (manual and
+    /// playbook registrations) or [`CHANNEL_STATE_PENDING_VERIFICATION`]
+    /// (Tier 2).
+    pub channel_state: &'a str,
 }
 
 /// Outcome of [`InboundLoginMailboxOwners::create`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginMailboxCreateOutcome {
     /// The mailbox exists now and its address is registered.
-    Created(LoginMailboxOwnerRow),
+    Created(Box<LoginMailboxOwnerRow>),
     /// The owner already has a mailbox for the account. Nothing was written.
     Exists,
     /// The owner is at the cap. Nothing was written.
@@ -158,6 +183,21 @@ pub struct NewPendingLogin<'a> {
     pub issued_at: i64,
     /// When its window ends, Unix milliseconds.
     pub expires_at: i64,
+}
+
+/// One row of a mailbox's arrival record (metadata only: no subject, body,
+/// address, link or code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginArrivalRow {
+    /// When the message arrived, Unix milliseconds.
+    pub arrived_at: i64,
+    /// The authenticated sender domain, or the `From:` domain when it did
+    /// not authenticate.
+    pub sender_domain: String,
+    /// Whether it authenticated.
+    pub authenticated: bool,
+    /// The dispatch outcome.
+    pub outcome: String,
 }
 
 /// Outcome of [`InboundLoginMailboxOwners::close_pending`].
@@ -243,8 +283,8 @@ impl InboundLoginMailboxOwners {
         let insert = portable_conn(
             conn,
             "INSERT INTO inbound_login_mailbox_owners \
-               (mailbox_id, org_id, user_id, account, slug, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+               (mailbox_id, org_id, user_id, account, slug, created_at, channel_state) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         );
         let inserted = sqlx::query(&insert)
             .bind(new.mailbox_id)
@@ -253,6 +293,7 @@ impl InboundLoginMailboxOwners {
             .bind(new.account)
             .bind(new.slug)
             .bind(new.created_at)
+            .bind(new.channel_state)
             .execute(&mut *conn)
             .await;
         match inserted {
@@ -276,7 +317,7 @@ impl InboundLoginMailboxOwners {
         let owner = Self::get(conn, new.org_id, new.user_id, new.account)
             .await?
             .ok_or_else(|| crate::Error::generic("a created login mailbox is not readable"))?;
-        Ok(LoginMailboxCreateOutcome::Created(owner))
+        Ok(LoginMailboxCreateOutcome::Created(Box::new(owner)))
     }
 
     /// The owner's mailbox for `account`, if any.
@@ -437,15 +478,32 @@ impl InboundLoginMailboxOwners {
         login: &NewPendingLogin<'_>,
         profile: &str,
     ) -> Result<Option<(LoginMailboxOwnerRow, Vec<String>)>> {
+        Self::open_pending_with_purpose(conn, org_id, user_id, account, login, profile, "login")
+            .await
+    }
+
+    /// [`Self::open_pending`], recording why the login is opened: `login`, or
+    /// `probe` (the Tier-2 gate's positive delivery probe, whose link or code
+    /// the take wipes).
+    pub async fn open_pending_with_purpose(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        user_id: &str,
+        account: &str,
+        login: &NewPendingLogin<'_>,
+        profile: &str,
+        purpose: &str,
+    ) -> Result<Option<(LoginMailboxOwnerRow, Vec<String>)>> {
         // The owner row first: its update takes the row lock, so two opens of
         // one mailbox serialize and exactly one login stays open.
         let update = portable_conn(
             conn,
-            "UPDATE inbound_login_mailbox_owners SET pending_profile = ? \
+            "UPDATE inbound_login_mailbox_owners SET pending_profile = ?, pending_purpose = ? \
              WHERE org_id = ? AND user_id = ? AND account = ?",
         );
         let updated = sqlx::query(&update)
             .bind(profile)
+            .bind(purpose)
             .bind(org_id)
             .bind(user_id)
             .bind(account)
@@ -526,6 +584,84 @@ impl InboundLoginMailboxOwners {
             Some(owner) if closed => ClosePendingOutcome::Closed(owner),
             Some(owner) => ClosePendingOutcome::NotOpen(owner),
         })
+    }
+
+    /// Record that the probe login `nonce` of the mailbox `mailbox_id` was
+    /// taken (Tier 2: an activation's record must name it). The caller found
+    /// `mailbox_id` through an owner-scoped read.
+    pub async fn record_probe_taken(
+        conn: &mut sqlx::AnyConnection,
+        mailbox_id: &str,
+        nonce: &str,
+    ) -> Result<()> {
+        let sql = portable_conn(
+            conn,
+            "UPDATE inbound_login_mailbox_owners SET probe_taken_nonce = ? WHERE mailbox_id = ?",
+        );
+        sqlx::query(&sql).bind(nonce).bind(mailbox_id).execute(&mut *conn).await?;
+        Ok(())
+    }
+
+    /// Move the owner's mailbox for `account` from
+    /// [`CHANNEL_STATE_PENDING_VERIFICATION`] to [`CHANNEL_STATE_ACTIVE`],
+    /// storing the verification `record` (JSON, secret-free) and the time.
+    /// `None` when the owner has no such mailbox in that state; the caller
+    /// checked the record first.
+    pub async fn activate(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        user_id: &str,
+        account: &str,
+        record: &str,
+        now: i64,
+    ) -> Result<Option<LoginMailboxOwnerRow>> {
+        let sql = portable_conn(
+            conn,
+            "UPDATE inbound_login_mailbox_owners \
+             SET channel_state = ?, verification_record = ?, activated_at = ? \
+             WHERE org_id = ? AND user_id = ? AND account = ? AND channel_state = ?",
+        );
+        let updated = sqlx::query(&sql)
+            .bind(CHANNEL_STATE_ACTIVE)
+            .bind(record)
+            .bind(now)
+            .bind(org_id)
+            .bind(user_id)
+            .bind(account)
+            .bind(CHANNEL_STATE_PENDING_VERIFICATION)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+        if updated == 0 {
+            return Ok(None);
+        }
+        Self::get(conn, org_id, user_id, account).await
+    }
+
+    /// The arrival record of the mailbox `mailbox_id` since `since` (Unix
+    /// milliseconds), oldest first. The caller found `mailbox_id` through an
+    /// owner-scoped read.
+    pub async fn arrivals(
+        conn: &mut sqlx::AnyConnection,
+        mailbox_id: &str,
+        since: i64,
+    ) -> Result<Vec<LoginArrivalRow>> {
+        let sql = portable_conn(
+            conn,
+            "SELECT arrived_at, sender_domain, authenticated, outcome FROM inbound_login_arrivals \
+             WHERE mailbox_id = ? AND arrived_at >= ? ORDER BY arrived_at, id",
+        );
+        let rows = sqlx::query(&sql).bind(mailbox_id).bind(since).fetch_all(&mut *conn).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(LoginArrivalRow {
+                    arrived_at: row.try_get("arrived_at")?,
+                    sender_domain: row.try_get("sender_domain")?,
+                    authenticated: row.try_get::<i64, _>("authenticated")? != 0,
+                    outcome: row.try_get("outcome")?,
+                })
+            })
+            .collect()
     }
 
     /// How many addresses are registered for a mailbox (diagnostics and
@@ -651,6 +787,7 @@ mod tests {
             token_sha256: token,
             created_at: 1_000,
             max_per_user: 2,
+            channel_state: CHANNEL_STATE_ACTIVE,
         }
     }
 

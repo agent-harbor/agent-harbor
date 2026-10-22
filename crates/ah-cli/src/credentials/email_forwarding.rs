@@ -34,11 +34,13 @@ use std::time::Duration;
 
 use ah_credentials::email_link::ResolvedLink;
 use ah_credentials::{
-    AccountRegistry, CredentialsConfig, LoginMailChannel, LoginMailChannelError, PendingLogin,
+    AccountRegistry, ChannelState, CredentialsConfig, LoginMailChannel, LoginMailChannelError,
+    MailArrival, OpenRequest, PendingLogin, VerificationRecord,
 };
 use ah_rest_api_contract::{
-    CreateLoginMailboxRequest, LoginMailboxAddressResponse, LoginMailboxView,
-    OpenPendingLoginRequest, OpenPendingLoginResponse, ProblemDetails, TakePendingLoginResponse,
+    ActivateLoginMailboxRequest, CreateLoginMailboxRequest, LoginMailboxAddressResponse,
+    LoginMailboxArrival, LoginMailboxView, OpenPendingLoginRequest, OpenPendingLoginResponse,
+    ProblemDetails, TakePendingLoginResponse,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -48,12 +50,34 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use uuid::Uuid;
 
+use super::email_forwarding_agent::{
+    AgentInteractiveOptions, ApproveArg, OperatorTerminal, ProbeTriggerArg, StdioTerminal,
+    SurfaceArg, TerminalOperator, plan_agent_interactive, resolve_policy, run_agent_session,
+    write_agent_result,
+};
+use super::email_forwarding_imap::{
+    FileImapReadAudit, IMAP_READ_RISKS, IMAP_REVOKE_HINT, ImapLoginLinkInbox, ImapReadOptions,
+    ImapRevoke, ImapTlsArg, confirm_consent, load_factor, plan_imap_read, production_tls,
+    revoke_imap_read, setup_imap_read, verify_imap_read,
+};
+use super::email_forwarding_manual::{
+    CLIPBOARD_CLEAR_AFTER, ClearOutcome, CopyOutcome, StdoutClipboard, VerifyPlan,
+    clear_if_unchanged, copy_address, manual_recipe_for, plan_verify, run_verify,
+    write_verify_result,
+};
 use super::email_forwarding_playbook::{
     MicrosoftAccountArg, PlaybookOptions, ProviderArg, ViaArg, finish_setup_window,
     open_setup_window, plan_playbook, pre_setup_notice, run_playbook, setup_document,
 };
+use super::setup_browser::{
+    AgentSetupBrowserOptions, ElectronSetupBrowser, SetupDisplay, SetupProfile,
+};
+use super::vault_unlock::resolve_vault_passphrase;
 use crate::config::ConfigResult;
 use crate::login::session::SessionStore;
+use ah_credentials::forwarding_setup::PlaybookTarget;
+use ah_credentials::forwarding_setup::{ManualRecipe, SetupCancel};
+use ah_credentials::two_factor::VaultTwoFactorStore;
 
 /// How often `receive` polls `take`.
 pub const RECEIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -180,7 +204,20 @@ impl LoginMailboxClient {
         segments: &[&str],
         body: Option<serde_json::Value>,
     ) -> ClientResult<reqwest::Response> {
-        let url = self.url(segments)?;
+        self.send_with_query(method, segments, &[], body).await
+    }
+
+    async fn send_with_query(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+    ) -> ClientResult<reqwest::Response> {
+        let mut url = self.url(segments)?;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
         let mut request = self.http.request(method, url);
         request = match &self.auth {
             ServerAuth::ApiKey(key) => request.header("Authorization", format!("ApiKey {key}")),
@@ -219,9 +256,21 @@ impl LoginMailboxClient {
         account: &str,
         slug: Option<&str>,
     ) -> ClientResult<LoginMailboxAddressResponse> {
+        self.create_in_state(account, slug, None).await
+    }
+
+    /// [`Self::create`] in `channel_state` (`pending-verification` for a
+    /// Tier-2 setup; the server's `active` when `None`).
+    pub async fn create_in_state(
+        &self,
+        account: &str,
+        slug: Option<&str>,
+        channel_state: Option<&str>,
+    ) -> ClientResult<LoginMailboxAddressResponse> {
         let body = serde_json::to_value(CreateLoginMailboxRequest {
             account: account.to_string(),
             slug: slug.map(str::to_string),
+            channel_state: channel_state.map(str::to_string),
         })
         .map_err(|error| LoginMailboxClientError::Transport(error.to_string()))?;
         Self::json(self.send(Method::POST, &[], Some(body)).await?).await
@@ -263,12 +312,57 @@ impl LoginMailboxClient {
         profile: &str,
         ttl_seconds: Option<u64>,
     ) -> ClientResult<OpenPendingLoginResponse> {
-        let body = serde_json::to_value(OpenPendingLoginRequest {
-            profile: profile.to_string(),
-            ttl_seconds,
-        })
-        .map_err(|error| LoginMailboxClientError::Transport(error.to_string()))?;
+        self.open_request(
+            account,
+            &OpenPendingLoginRequest {
+                profile: profile.to_string(),
+                ttl_seconds,
+                purpose: None,
+                confirmation_sender_domain: None,
+            },
+        )
+        .await
+    }
+
+    /// Open a pending login described by `request` (a Tier-2 probe or a
+    /// setup-scoped forwarding confirmation).
+    pub async fn open_request(
+        &self,
+        account: &str,
+        request: &OpenPendingLoginRequest,
+    ) -> ClientResult<OpenPendingLoginResponse> {
+        let body = serde_json::to_value(request)
+            .map_err(|error| LoginMailboxClientError::Transport(error.to_string()))?;
         Self::json(self.send(Method::POST, &[account, "pending-logins"], Some(body)).await?).await
+    }
+
+    /// The mailbox's arrival record since `since` (metadata only).
+    pub async fn arrivals(
+        &self,
+        account: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> ClientResult<Vec<LoginMailboxArrival>> {
+        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let response = self
+            .send_with_query(
+                Method::GET,
+                &[account, "arrivals"],
+                &[("since", &since)],
+                None,
+            )
+            .await?;
+        Self::json(response).await
+    }
+
+    /// Activate a `pending-verification` mailbox with the gate's record.
+    pub async fn activate(
+        &self,
+        account: &str,
+        record: &ActivateLoginMailboxRequest,
+    ) -> ClientResult<LoginMailboxView> {
+        let body = serde_json::to_value(record)
+            .map_err(|error| LoginMailboxClientError::Transport(error.to_string()))?;
+        Self::json(self.send(Method::POST, &[account, "activate"], Some(body)).await?).await
     }
 
     /// Take the login's link or code: `None` while nothing is held (`204`).
@@ -397,6 +491,83 @@ impl LoginMailChannel for RestLoginMailChannel {
     async fn close(&self, nonce: Uuid) -> std::result::Result<bool, LoginMailChannelError> {
         self.client.close(&self.account, nonce).await.map_err(channel_error)
     }
+
+    async fn open_with(
+        &self,
+        request: &OpenRequest<'_>,
+    ) -> std::result::Result<PendingLogin, LoginMailChannelError> {
+        let opened = self
+            .client
+            .open_request(
+                &self.account,
+                &OpenPendingLoginRequest {
+                    profile: request.profile.to_string(),
+                    ttl_seconds: request.ttl.map(|ttl| ttl.as_secs()),
+                    purpose: Some(request.purpose.as_str().to_string()),
+                    confirmation_sender_domain: request
+                        .confirmation_sender_domain
+                        .map(str::to_string),
+                },
+            )
+            .await
+            .map_err(channel_error)?;
+        Ok(PendingLogin {
+            nonce: opened.nonce,
+            profile: opened.profile,
+            sender_domains: opened.sender_domains,
+            expires_at: opened.expires_at,
+        })
+    }
+
+    async fn arrivals(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> std::result::Result<Vec<MailArrival>, LoginMailChannelError> {
+        let arrivals = self.client.arrivals(&self.account, since).await.map_err(channel_error)?;
+        Ok(arrivals
+            .into_iter()
+            .map(|a| MailArrival {
+                arrived_at: a.arrived_at,
+                sender_domain: a.sender_domain,
+                authenticated: a.authenticated,
+                outcome: a.outcome,
+            })
+            .collect())
+    }
+
+    async fn activate(
+        &self,
+        record: &VerificationRecord,
+    ) -> std::result::Result<ChannelState, LoginMailChannelError> {
+        let request = ActivateLoginMailboxRequest {
+            mode: record.mode.clone(),
+            sender_profiles: record.sender_profiles.clone(),
+            confirmation_sender_domain: record.confirmation_sender_domain.clone(),
+            rule_digest: record.rule_digest.clone(),
+            operator_confirmed: record.operator_confirmed,
+            positive_probe: ah_rest_api_contract::PositiveProbeRecord {
+                nonce: record.positive_probe.nonce,
+                outcome: record.positive_probe.outcome.clone(),
+                opened_at: record.positive_probe.opened_at,
+                completed_at: record.positive_probe.completed_at,
+            },
+            negative_probe: ah_rest_api_contract::NegativeProbeRecord {
+                check_nonce: record.negative_probe.check_nonce.clone(),
+                sent_by: record.negative_probe.sent_by.clone(),
+                sent_at: record.negative_probe.sent_at,
+                confirmed_at: record.negative_probe.confirmed_at,
+                window_ended_at: record.negative_probe.window_ended_at,
+                outcome: record.negative_probe.outcome.clone(),
+            },
+            started_at: record.started_at,
+            completed_at: record.completed_at,
+        };
+        let view = self.client.activate(&self.account, &request).await.map_err(channel_error)?;
+        Ok(match view.channel_state.as_str() {
+            "active" => ChannelState::Active,
+            _ => ChannelState::PendingVerification,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -446,11 +617,108 @@ pub enum ForwardingSetupMode {
     /// A shipped deterministic playbook (`--provider`; see
     /// [`super::email_forwarding_playbook`]).
     Playbook,
-    /// Agent-driven interactive setup (CM5, not implemented).
+    /// The Tier-2 interactive setup agent on a web-mail without a playbook
+    /// (`--webmail-url`; [`super::email_forwarding_agent`]).
     AgentInteractive,
+    /// The opt-in IMAP-read fallback: Agent Harbor reads the login mail over
+    /// IMAP with an app password (not least privilege;
+    /// [`super::email_forwarding_imap`]).
+    ImapRead,
+}
+
+/// The `setup --mode agent-interactive` options
+/// (`specs/Email-Login-Link-Forwarding.md` § 5, "Tier-2 CLI").
+#[derive(Debug, Clone, clap::Args)]
+pub struct AgentSetupArgs {
+    /// `--mode agent-interactive`: the web-mail settings page the setup
+    /// agent starts on (https).
+    #[arg(long)]
+    pub webmail_url: Option<String>,
+    /// `--mode agent-interactive`: another origin the agent may act on
+    /// (a separate settings host; repeatable).
+    #[arg(long = "extra-origin")]
+    pub extra_origins: Vec<String>,
+    /// `--mode agent-interactive`: the domain the web-mail's
+    /// forwarding confirmation comes from (default: the web-mail's
+    /// registrable domain). Refused when it overlaps a login sender domain.
+    #[arg(long)]
+    pub confirmation_sender_domain: Option<String>,
+    /// `--mode agent-interactive`: the account's own address, which the
+    /// negative delivery check mail is sent to.
+    #[arg(long)]
+    pub account_email: Option<String>,
+    /// `--mode agent-interactive`: the model the setup agent uses (the
+    /// deployment's default when omitted).
+    #[arg(long)]
+    pub llm_model: Option<String>,
+    /// `--mode agent-interactive`: the tool-call budget (10-200; default 80).
+    #[arg(long)]
+    pub agent_max_steps: Option<u32>,
+    /// `--mode agent-interactive`: which actions you approve.
+    #[arg(long, value_enum, default_value_t = ApproveArg::Commits)]
+    pub approve: ApproveArg,
+    /// `--mode agent-interactive`: who requests the delivery probe's
+    /// sign-in mail.
+    #[arg(long, value_enum, default_value_t = ProbeTriggerArg::Operator)]
+    pub probe_trigger: ProbeTriggerArg,
+    /// `--mode agent-interactive`: how long the delivery probe waits
+    /// (60-900 seconds; default 600).
+    #[arg(long)]
+    pub probe_timeout_seconds: Option<u64>,
+    /// `--mode agent-interactive`: how long the negative check watches the
+    /// login mailbox (30-1800 seconds; default 300).
+    #[arg(long)]
+    pub negative_window_seconds: Option<u64>,
+    /// `--mode agent-interactive`: where the agent acts (web-mail only).
+    #[arg(long, value_enum, default_value_t = SurfaceArg::Browser)]
+    pub surface: SurfaceArg,
+    /// `--mode agent-interactive`: allow the web-mail's page content (the
+    /// login address and codes removed) to be sent to the model without
+    /// asking at the terminal.
+    #[arg(long)]
+    pub allow_page_content_to_model: bool,
+}
+
+/// The `setup --mode imap-read` options
+/// (`specs/Email-Login-Link-Forwarding.md` § 6, "Opt-in IMAP read").
+#[derive(Debug, Clone, clap::Args)]
+pub struct ImapSetupArgs {
+    /// `--mode imap-read` (required): accept that the app password can read
+    /// the whole mailbox (it is not least privilege).
+    #[arg(long)]
+    pub accept_whole_mailbox_read: bool,
+    /// `--mode imap-read`: the IMAP server.
+    #[arg(long)]
+    pub imap_host: Option<String>,
+    /// `--mode imap-read`: its port (default 993; 143 with `--imap-tls none`).
+    #[arg(long)]
+    pub imap_port: Option<u16>,
+    /// `--mode imap-read`: the IMAP login user.
+    #[arg(long)]
+    pub imap_user: Option<String>,
+    /// `--mode imap-read`: a file holding the app password (never an
+    /// argument; never echoed).
+    #[arg(long)]
+    pub imap_password_file: Option<std::path::PathBuf>,
+    /// `--mode imap-read`: a folder searched besides INBOX (at most two, for
+    /// example a spam folder).
+    #[arg(long = "imap-folder")]
+    pub imap_folders: Vec<String>,
+    /// `--mode imap-read`: implicit TLS (the default), or `none` for a
+    /// loopback server only.
+    #[arg(long, value_enum, default_value_t = ImapTlsArg::Implicit)]
+    pub imap_tls: ImapTlsArg,
+    /// `--mode imap-read`: the vault passphrase the app password is sealed
+    /// under (flag → AH_VAULT_PASSPHRASE → prompt).
+    #[arg(long)]
+    pub vault_passphrase: Option<String>,
 }
 
 /// `ah credentials email-forwarding …`.
+// `Setup`'s `PathBuf` options make it large enough on Windows (wider
+// `PathBuf`s) for clippy's `large_enum_variant` to fail `-D warnings` there
+// only; the value is parsed once per invocation.
+#[cfg_attr(windows, allow(clippy::large_enum_variant))]
 #[derive(Debug, Clone, Subcommand)]
 pub enum EmailForwardingCommands {
     /// Set up the login mailbox of a local account on a server and print its
@@ -513,6 +781,18 @@ pub enum EmailForwardingCommands {
         /// How long to wait for you at a step-up prompt (30-3600 seconds).
         #[arg(long)]
         step_up_timeout_seconds: Option<u64>,
+        /// The `--mode agent-interactive` options (boxed: they make the variant
+        /// large).
+        #[command(flatten)]
+        agent: Box<AgentSetupArgs>,
+        /// The `--mode imap-read` options (boxed, as the agent's).
+        #[command(flatten)]
+        imap: Box<ImapSetupArgs>,
+        /// `--mode manual`: also put the address on the clipboard through the
+        /// terminal (OSC 52; only when stdout is a terminal), cleared after 60
+        /// seconds if unchanged.
+        #[arg(long)]
+        copy: bool,
         /// The user slug of the address (defaults to the account name).
         #[arg(long)]
         slug: Option<String>,
@@ -537,7 +817,41 @@ pub enum EmailForwardingCommands {
         #[arg(long)]
         server: Option<String>,
     },
-    /// Revoke a mailbox: its address stops routing.
+    /// Verify a forwarding rule you made (or fixed) by delivery: a sign-in
+    /// mail must reach the login mailbox and a check mail from another
+    /// sender must not; a pending-verification mailbox is then activated.
+    /// With `--imap-read`, the IMAP read channel's positive probe.
+    Verify {
+        /// Account name.
+        account: String,
+        /// The account's own address, which the negative check mail is sent
+        /// to.
+        #[arg(long)]
+        account_email: Option<String>,
+        /// A sender profile the rule forwards (repeatable; default `claude`).
+        #[arg(long = "sender-profile")]
+        sender_profiles: Vec<String>,
+        /// How long the delivery probe waits (60-900 seconds; default 600).
+        #[arg(long)]
+        probe_timeout_seconds: Option<u64>,
+        /// How long the negative check watches the login mailbox (30-1800
+        /// seconds; default 300).
+        #[arg(long)]
+        negative_window_seconds: Option<u64>,
+        /// Verify the IMAP read channel (`setup --mode imap-read`) instead
+        /// of the login mailbox.
+        #[arg(long)]
+        imap_read: bool,
+        /// `--imap-read`: the vault passphrase (flag → AH_VAULT_PASSPHRASE →
+        /// prompt).
+        #[arg(long)]
+        vault_passphrase: Option<String>,
+        /// Server (NAME or URL); defaults to the account's recorded server.
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Revoke a mailbox: its address stops routing. Also deletes the IMAP
+    /// read factor of `--mode imap-read`.
     Revoke {
         /// Account name.
         account: String,
@@ -607,24 +921,88 @@ fn address_value(response: &LoginMailboxAddressResponse, action: &str) -> serde_
     })
 }
 
-fn print_address(response: &LoginMailboxAddressResponse, action: &str, json: bool) -> Result<()> {
+/// Print the address once, alone on its line, and (`--mode manual`) the
+/// provider's recipe after it; with `json` one document whose `filter` is
+/// the recipe.
+fn print_address(
+    response: &LoginMailboxAddressResponse,
+    action: &str,
+    json: bool,
+    recipe: Option<&ManualRecipe>,
+) -> Result<()> {
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&address_value(response, action))?
-        );
-    } else {
-        println!("Login mailbox for account '{}' {action}.", response.account);
-        println!("Forwarding address (shown once; the server keeps only its hash):");
-        println!("  {}", response.address);
-        println!(
+        let mut value = address_value(response, action);
+        if let Some(recipe) = recipe {
+            value["filter"] = serde_json::to_value(recipe)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    println!("Login mailbox for account '{}' {action}.", response.account);
+    println!("Forwarding address (shown once; the server keeps only its hash):");
+    println!("  {}", response.address);
+    match recipe {
+        Some(recipe) => {
+            print!("{}", recipe.render());
+            println!(
+                "Then check the rule by delivery: `ah credentials email-forwarding verify {}`. \
+                 An address that is lost is rotated: `ah credentials email-forwarding rotate {}`.",
+                response.account, response.account
+            );
+        }
+        None => println!(
             "Create a filter in your mail provider that forwards only the provider's login mail \
              to it, for example `from:mail.anthropic.com` for Claude. An address that is lost is \
              rotated: `ah credentials email-forwarding rotate {}`.",
             response.account
-        );
+        ),
     }
     Ok(())
+}
+
+/// `--copy`: the address on the clipboard through OSC 52 when stdout is a
+/// terminal, then (at a terminal) wait up to [`CLIPBOARD_CLEAR_AFTER`] —
+/// Enter ends the wait early — and clear it if it is unchanged. The address
+/// goes to stdout only; notes go to stderr.
+async fn copy_to_clipboard(address: &str, json: bool) {
+    let mut terminal = StdoutClipboard;
+    match copy_address(&mut terminal, address) {
+        CopyOutcome::NotATerminal => {
+            eprintln!("--copy: stdout is not a terminal, so nothing was copied.");
+        }
+        CopyOutcome::Copied => {
+            if !json {
+                eprintln!(
+                    "Copied the address to the clipboard (OSC 52; the terminal must allow it). \
+                     It is cleared in {} seconds; press Enter to clear it now.",
+                    CLIPBOARD_CLEAR_AFTER.as_secs()
+                );
+            }
+            // A detached thread, not the blocking pool: the runtime's
+            // shutdown would wait for a read nobody answers.
+            let (entered, enter) = tokio::sync::oneshot::channel::<()>();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                let _ = entered.send(());
+            });
+            tokio::select! {
+                _ = tokio::time::sleep(CLIPBOARD_CLEAR_AFTER) => {}
+                _ = enter => {}
+            }
+            let address = zeroize::Zeroizing::new(address.to_string());
+            let outcome = tokio::task::spawn_blocking(move || {
+                clear_if_unchanged(&mut StdoutClipboard, &address)
+            })
+            .await
+            .unwrap_or(ClearOutcome::ClearedUnread);
+            if outcome == ClearOutcome::Changed {
+                eprintln!("The clipboard changed since; it was left as it is.");
+            } else {
+                eprintln!("Cleared the clipboard.");
+            }
+        }
+    }
 }
 
 fn print_views(views: &[LoginMailboxView], json: bool) -> Result<()> {
@@ -679,9 +1057,134 @@ pub async fn run_email_forwarding(
             graph_client_id,
             proton_accept_e2ee_off,
             step_up_timeout_seconds,
+            agent,
+            imap,
+            copy,
             slug,
             server,
         } => {
+            let ImapSetupArgs {
+                accept_whole_mailbox_read,
+                imap_host,
+                imap_port,
+                imap_user,
+                imap_password_file,
+                imap_folders,
+                imap_tls,
+                vault_passphrase,
+            } = *imap;
+            let imap_options = ImapReadOptions {
+                accept_whole_mailbox_read,
+                host: imap_host,
+                port: imap_port,
+                user: imap_user,
+                password_file: imap_password_file,
+                folders: imap_folders,
+                tls: imap_tls,
+                sender_profiles: sender_profiles.clone(),
+            };
+            if copy && mode != ForwardingSetupMode::Manual {
+                bail!("--copy needs --mode manual");
+            }
+            if mode == ForwardingSetupMode::ImapRead {
+                let playbook_only = provider.is_some()
+                    || via != ViaArg::Browser
+                    || browser_profile.is_some()
+                    || gmail_access_token_file.is_some()
+                    || service_account_key.is_some()
+                    || workspace_user.is_some()
+                    || microsoft_account.is_some()
+                    || graph_access_token_file.is_some()
+                    || graph_device_code
+                    || graph_client_id.is_some()
+                    || proton_accept_e2ee_off
+                    || step_up_timeout_seconds.is_some()
+                    || agent.webmail_url.is_some()
+                    || slug.is_some()
+                    // IMAP read talks to the mail provider only; no
+                    // login mailbox, so no Agent Harbor server.
+                    || server.is_some();
+                if playbook_only {
+                    bail!(
+                        "--mode imap-read takes only --accept-whole-mailbox-read, the --imap-* \
+                         options, --sender-profile and --vault-passphrase"
+                    );
+                }
+                return run_imap_read_command(
+                    credentials_config,
+                    &account,
+                    &imap_options,
+                    vault_passphrase,
+                    json,
+                )
+                .await;
+            }
+            if imap_options.any() || vault_passphrase.is_some() {
+                bail!("--accept-whole-mailbox-read and the --imap-* options need --mode imap-read");
+            }
+            let AgentSetupArgs {
+                webmail_url,
+                extra_origins,
+                confirmation_sender_domain,
+                account_email,
+                llm_model,
+                agent_max_steps,
+                approve,
+                probe_trigger,
+                probe_timeout_seconds,
+                negative_window_seconds,
+                surface,
+                allow_page_content_to_model,
+            } = *agent;
+            let agent_options = AgentInteractiveOptions {
+                webmail_url,
+                extra_origins,
+                confirmation_sender_domain,
+                account_email,
+                sender_profiles: sender_profiles.clone(),
+                llm_model,
+                agent_max_steps,
+                approve,
+                probe_trigger,
+                probe_timeout_seconds,
+                negative_window_seconds,
+                step_up_timeout_seconds,
+                surface,
+                allow_page_content_to_model,
+            };
+            let agent_flags = agent_options.webmail_url.is_some()
+                || !agent_options.extra_origins.is_empty()
+                || agent_options.confirmation_sender_domain.is_some()
+                || agent_options.account_email.is_some()
+                || agent_options.llm_model.is_some()
+                || agent_options.agent_max_steps.is_some()
+                || agent_options.approve != ApproveArg::Commits
+                || agent_options.probe_trigger != ProbeTriggerArg::Operator
+                || agent_options.probe_timeout_seconds.is_some()
+                || agent_options.negative_window_seconds.is_some()
+                || agent_options.surface != SurfaceArg::Browser
+                || agent_options.allow_page_content_to_model;
+            if mode == ForwardingSetupMode::AgentInteractive {
+                if provider.is_some() || via != ViaArg::Browser || proton_accept_e2ee_off {
+                    bail!("--provider, --via and the playbook options need --mode playbook");
+                }
+                return run_agent_interactive_command(
+                    config,
+                    credentials_config,
+                    &account,
+                    &agent_options,
+                    browser_profile,
+                    slug.as_deref(),
+                    server.as_deref(),
+                    json,
+                )
+                .await;
+            }
+            if agent_flags {
+                bail!(
+                    "--webmail-url and the other setup-agent options need --mode agent-interactive"
+                );
+            }
             let options = PlaybookOptions {
                 provider,
                 via,
@@ -699,14 +1202,32 @@ pub async fn run_email_forwarding(
             };
             // Validate everything before the mailbox exists, so a request
             // that cannot run leaves nothing behind.
+            // `--mode manual` takes `--provider` and `--sender-profile` (the
+            // recipe's provider and domains, part T2C); the other playbook
+            // options belong to `--mode playbook`.
+            let recipe = match mode {
+                ForwardingSetupMode::Manual => Some(manual_recipe_for(
+                    options.provider,
+                    &options.sender_profiles,
+                )?),
+                _ => None,
+            };
             let plan = match mode {
-                ForwardingSetupMode::Manual if options.any() => {
-                    bail!("--provider and the other playbook options need --mode playbook")
+                ForwardingSetupMode::Manual
+                    if PlaybookOptions {
+                        provider: None,
+                        sender_profiles: Vec::new(),
+                        ..options.clone()
+                    }
+                    .any() =>
+                {
+                    bail!("--via and the other playbook options need --mode playbook")
                 }
                 ForwardingSetupMode::Manual => None,
                 ForwardingSetupMode::Playbook => Some(plan_playbook(&options)?),
                 other => bail!(
-                    "--mode {} is not implemented yet (CM5); use --mode manual or --mode playbook",
+                    "--mode {} is not implemented yet (CM5); use --mode manual, --mode playbook or \
+                     --mode agent-interactive",
                     other.to_possible_value().map(|v| v.get_name().to_string()).unwrap_or_default()
                 ),
             };
@@ -744,12 +1265,17 @@ pub async fn run_email_forwarding(
                 .await?;
             registry.save().await?;
             let Some(plan) = plan else {
-                return print_address(&created, "set up", json);
+                let recipe = recipe.as_ref();
+                print_address(&created, "set up", json, recipe)?;
+                if copy {
+                    copy_to_clipboard(&created.address, json).await;
+                }
+                return Ok(());
             };
             // `--mode playbook --json` prints ONE document, after the run:
             // the address fields with the playbook report nested.
             if !json {
-                print_address(&created, "set up", false)?;
+                print_address(&created, "set up", false, None)?;
             }
             let outcome = {
                 let mut stdout = std::io::stdout();
@@ -803,10 +1329,79 @@ pub async fn run_email_forwarding(
                 .rotate(&account)
                 .await
                 .with_context(|| format!("rotate the login mailbox on {}", client.base_url()))?;
-            print_address(&rotated, "rotated", json)
+            print_address(&rotated, "rotated", json, None)
+        }
+        EmailForwardingCommands::Verify {
+            account,
+            account_email,
+            sender_profiles,
+            probe_timeout_seconds,
+            negative_window_seconds,
+            imap_read,
+            vault_passphrase,
+            server,
+        } => {
+            let plan = plan_verify(
+                &sender_profiles,
+                account_email,
+                probe_timeout_seconds,
+                negative_window_seconds,
+            )?;
+            if !imap_read && vault_passphrase.is_some() {
+                bail!("--vault-passphrase needs --imap-read");
+            }
+            // The operator confirms the rule and requests the probe mail.
+            let operator = TerminalOperator::default();
+            if !operator.is_interactive() {
+                bail!(
+                    "verify needs a terminal: you confirm the rule and request the sign-in mail \
+                     the delivery check waits for"
+                );
+            }
+            if imap_read {
+                return run_imap_verify_command(
+                    credentials_config,
+                    &account,
+                    &plan,
+                    vault_passphrase,
+                    &operator,
+                    json,
+                )
+                .await;
+            }
+            let server = server_for(credentials_config, &account, server).await;
+            let client = resolve_client(server.as_deref(), config, credentials_config)?;
+            let outcome =
+                run_verify(&plan, &client, &account, &operator, &SetupCancel::new()).await?;
+            write_verify_result(&mut std::io::stdout().lock(), &outcome, &account, json)?;
+            outcome.error.map_or(Ok(()), Err)
         }
         EmailForwardingCommands::Revoke { account, server } => {
-            let server = server_for(credentials_config, &account, server).await;
+            // The IMAP read factor first: it needs no server.
+            let imap = revoke_imap_read(credentials_config, &account).await?;
+            if imap == ImapRevoke::Deleted {
+                eprintln!(
+                    "Deleted the IMAP app password of account '{account}' from this machine. \
+                     {IMAP_REVOKE_HINT}"
+                );
+            }
+            let recorded = server_for(credentials_config, &account, server.clone()).await;
+            if imap == ImapRevoke::Deleted && recorded.is_none() {
+                // IMAP read only: no login mailbox was set up from here.
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "action": "revoked",
+                            "account": account,
+                            "existed": false,
+                            "imapFactorDeleted": true,
+                        }))?
+                    );
+                }
+                return Ok(());
+            }
+            let server = recorded;
             let client = resolve_client(server.as_deref(), config, credentials_config)?;
             let outcome = client
                 .revoke(&account)
@@ -820,6 +1415,7 @@ pub async fn run_email_forwarding(
                         "action": "revoked",
                         "account": account,
                         "existed": outcome == RevokeOutcome::Revoked,
+                        "imapFactorDeleted": imap == ImapRevoke::Deleted,
                     }))?
                 );
             } else if outcome == RevokeOutcome::Revoked {
@@ -844,6 +1440,173 @@ pub async fn run_email_forwarding(
             receive(&client, &account, &profile, timeout_seconds, reveal, json).await
         }
     }
+}
+
+/// `setup --mode agent-interactive` (Tier 2; [`super::email_forwarding_agent`]):
+/// validate, resolve the model, confirm the origins and the data egress at
+/// the terminal, open the visible window, then create the mailbox and run the
+/// agent and the gate. Every refusal comes before the mailbox exists.
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_interactive_command(
+    config: &ConfigResult,
+    credentials_config: &CredentialsConfig,
+    account: &str,
+    options: &AgentInteractiveOptions,
+    browser_profile: Option<String>,
+    slug: Option<&str>,
+    server: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let mut planned =
+        plan_agent_interactive(options, false).map_err(|e| anyhow!("{e} ({})", e.code()))?;
+    // The model: the deployment's LLM API proxy; without one nothing is
+    // created.
+    let policy = resolve_policy(
+        &mut planned,
+        &|name| std::env::var(name).ok(),
+        config.config.llm_provider(),
+    )
+    .map_err(|e| anyhow!("{e} ({})", e.code()))?;
+    let operator = TerminalOperator::default();
+    let (registry, local) = local_account(credentials_config, account).await?;
+    let client = resolve_client(server, config, credentials_config)?;
+    let origins = planned.validated.origins.clone();
+    let start_url = planned.validated.start_url.clone();
+    let open_window = async move {
+        if let Some(name) = &browser_profile {
+            eprintln!(
+                "{}",
+                super::email_forwarding_playbook::browser_profile_warning(name)
+            );
+        }
+        ElectronSetupBrowser::open_for_origins(AgentSetupBrowserOptions {
+            settings_origins: origins,
+            target: PlaybookTarget::Production,
+            start_url,
+            profile: browser_profile.map_or(SetupProfile::Throwaway, SetupProfile::Managed),
+            display: SetupDisplay::Operator,
+        })
+        .await
+        .context("open the setup window")
+    };
+    let (outcome, browser) = run_agent_session(
+        &planned,
+        &policy,
+        &operator,
+        open_window,
+        &client,
+        &local.name,
+        slug,
+        PlaybookTarget::Production,
+    )
+    .await?;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let _ = browser.close().await;
+            return Err(error);
+        }
+    };
+    registry
+        .set_login_mailbox_server(
+            &local.name,
+            &local.agent,
+            Some(client.base_url().to_string()),
+        )
+        .await?;
+    registry.save().await?;
+    finish_setup_window(
+        browser,
+        outcome.error.is_some(),
+        planned.config.step_up_timeout,
+        json,
+    )
+    .await;
+    write_agent_result(&mut std::io::stdout().lock(), &outcome, &local.name, json)?;
+    outcome.error.map_or(Ok(()), Err)
+}
+
+/// `setup --mode imap-read` ([`super::email_forwarding_imap`]): validate
+/// (the consent flag first), confirm at a terminal, check the credential
+/// and seal it. Every refusal comes before anything is stored.
+async fn run_imap_read_command(
+    credentials_config: &CredentialsConfig,
+    account: &str,
+    options: &ImapReadOptions,
+    vault_passphrase: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let plan = plan_imap_read(options)?;
+    let (_, local) = local_account(credentials_config, account).await?;
+    let terminal = StdioTerminal;
+    if terminal.interactive() {
+        confirm_consent(&terminal, &local.name)?;
+    } else {
+        // `--accept-whole-mailbox-read` is the consent; the risks are
+        // printed all the same.
+        eprintln!("{IMAP_READ_RISKS}");
+    }
+    let passphrase = resolve_vault_passphrase(vault_passphrase)?;
+    let store = VaultTwoFactorStore::new(credentials_config.clone(), passphrase);
+    let tls = (plan.factor.settings.tls == ImapTlsArg::Implicit).then(production_tls);
+    let value = setup_imap_read(plan, &local.name, &store, tls).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!(
+            "IMAP read set up for account '{}': the app password is sealed on this machine (not \
+             synced). The channel is pending verification: run `ah credentials email-forwarding \
+             verify {} --imap-read`, which waits for a sign-in mail you request.",
+            local.name, local.name
+        );
+    }
+    Ok(())
+}
+
+/// `verify --imap-read`: the IMAP read channel's positive probe (the
+/// negative probe does not apply), then the factor is marked verified.
+async fn run_imap_verify_command(
+    credentials_config: &CredentialsConfig,
+    account: &str,
+    plan: &VerifyPlan,
+    vault_passphrase: Option<String>,
+    operator: &TerminalOperator,
+    json: bool,
+) -> Result<()> {
+    let passphrase = resolve_vault_passphrase(vault_passphrase)?;
+    let store = VaultTwoFactorStore::new(credentials_config.clone(), passphrase);
+    let (factor, _) = load_factor(&store, account).await?;
+    let (_, sender_domains) = super::email_forwarding_playbook::resolve_sender_profiles(
+        &factor.settings.sender_profiles,
+    )?;
+    let tls = (factor.settings.tls == ImapTlsArg::Implicit).then(production_tls);
+    let authenticator =
+        ah_bot_manager::adapters::email::authentication::InboundMailAuthenticator::with_system_dns(
+        )
+        .map_err(|e| anyhow!("DNS for the DKIM check: {e}"))?;
+    let credentials_dir = credentials_config
+        .storage_dir()
+        .map_err(|e| anyhow!("resolve credentials storage dir: {e}"))?;
+    let audit = std::sync::Arc::new(FileImapReadAudit::in_dir(&credentials_dir));
+    let inbox = ImapLoginLinkInbox::new(account, factor, tls, authenticator, audit, false);
+    let value = verify_imap_read(
+        &inbox,
+        &store,
+        account,
+        &sender_domains,
+        operator,
+        &plan.probes,
+        plan.account_email.as_deref(),
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!(
+            "The login mail reached the IMAP read channel of account '{account}'; it is active."
+        );
+    }
+    Ok(())
 }
 
 /// Drop the recorded server of a revoked mailbox, best effort.

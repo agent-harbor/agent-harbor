@@ -559,6 +559,44 @@ pub(crate) fn correlate<'r>(
         .ok_or(EmailLinkError::Uncorrelated)
 }
 
+/// How much earlier than its pending login was opened a message may have
+/// arrived and still be that login's mail ([`accept_for_request`]): the
+/// clock skew between Agent Harbor and a mail server's arrival time.
+pub const ARRIVAL_CLOCK_SKEW_SECS: i64 = 60;
+
+/// Accept `email` for the one open `request` at `now`, by the same rules the
+/// login mailboxes apply at their door (module documentation): an
+/// authenticated sender on the request's allowlist, the subject shape, the
+/// window, and extractable one-time material. A reader that fetches mail
+/// itself rather than receiving it as it arrives (the opt-in IMAP-read
+/// fallback, `specs/Email-Login-Link-Forwarding.md` § 6) also needs the
+/// message to have **arrived** inside the window: mail that arrived before
+/// the login was opened (less [`ARRIVAL_CLOCK_SKEW_SECS`]) is not its mail,
+/// so `email.received_at` must be the mail server's arrival time.
+///
+/// Nothing is consumed here: the caller drops the request on success
+/// (single use).
+pub fn accept_for_request(
+    request: &PendingLinkRequest,
+    email: &InboundEmail,
+    now: DateTime<Utc>,
+) -> std::result::Result<ResolvedLink, EmailLinkError> {
+    let domain = email.authenticated_domain.as_deref().ok_or(EmailLinkError::Unauthenticated)?;
+    let nonce = correlate(
+        std::iter::once(request),
+        Some(&request.account),
+        domain,
+        email,
+    )?;
+    if now > request.expires_at || email.received_at > request.expires_at {
+        return Err(EmailLinkError::Expired);
+    }
+    if email.received_at < request.issued_at - chrono::Duration::seconds(ARRIVAL_CLOCK_SKEW_SECS) {
+        return Err(EmailLinkError::Uncorrelated);
+    }
+    extract_resolved(nonce, domain, email)
+}
+
 /// Why a [`LoginLinkInbox`] produced no link.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InboxError {
@@ -886,6 +924,60 @@ mod tests {
         assert_eq!(
             store.consume_matching_for_account("bob", &mail(), now).map(|r| r.nonce),
             Ok(bob_nonce)
+        );
+    }
+
+    /// `accept_for_request` applies the door's rules and the arrival window:
+    /// mail that arrived before the login was opened is not its mail.
+    #[test]
+    fn accept_for_request_checks_sender_window_and_arrival() {
+        let now = Utc::now();
+        let request = PendingLinkRequest {
+            nonce: Uuid::now_v7(),
+            account: "alice".into(),
+            allowed_sender_domains: vec!["mail.anthropic.com".into()],
+            subject_contains: None,
+            issued_at: now,
+            expires_at: now + Duration::minutes(10),
+        };
+        let mail = |domain: Option<&str>, received_at| InboundEmail {
+            authenticated_domain: domain.map(str::to_string),
+            from: "no-reply@mail.anthropic.com".into(),
+            subject: "Sign in".into(),
+            body: "Open https://claude.example.test/magic-link#x".into(),
+            received_at,
+        };
+        let accepted = accept_for_request(&request, &mail(Some("mail.anthropic.com"), now), now)
+            .expect("accepted");
+        assert_eq!(accepted.nonce, request.nonce);
+        for (email, at, expected) in [
+            (mail(None, now), now, EmailLinkError::Unauthenticated),
+            (
+                mail(Some("evil.example.test"), now),
+                now,
+                EmailLinkError::SenderNotAllowed,
+            ),
+            (
+                mail(Some("mail.anthropic.com"), now - Duration::minutes(5)),
+                now,
+                EmailLinkError::Uncorrelated,
+            ),
+            (
+                mail(Some("mail.anthropic.com"), now),
+                now + Duration::minutes(11),
+                EmailLinkError::Expired,
+            ),
+        ] {
+            assert_eq!(accept_for_request(&request, &email, at), Err(expected));
+        }
+        // Within the clock skew is still the login's mail.
+        assert!(
+            accept_for_request(
+                &request,
+                &mail(Some("mail.anthropic.com"), now - Duration::seconds(30)),
+                now
+            )
+            .is_ok()
         );
     }
 

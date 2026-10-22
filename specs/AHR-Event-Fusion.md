@@ -521,14 +521,37 @@ For such formats the **session watcher** restores the causal order before it
 forwards anything: it holds a record whose parent it has not yet seen and
 releases it, with its descendants, as soon as the parent arrives. The hold is
 **bounded** (`ParentChainGate::CAUSAL_HOLD_LIMIT`, equal to the fusion
-correlation timeout and below the watcher drain budget), so a record whose
-parent lives in another file — a resumed or forked session, or a compaction
-root — is released in byte order rather than held forever, with a warning
-naming the missing parent. A watcher that is still holding records is **not
-caught up**, so a drain must not stop it. Released events are re-stamped so
-their detection timestamps never run backwards. Conformance: a transcript whose
-child batch physically precedes its parent batch, delivered in a single write,
-MUST be forwarded parent-batch-first.
+correlation timeout), so a record whose parent lives in another file — a
+resumed or forked session, a compaction root, or a sub-agent transcript's
+first record — is released in byte order rather than held forever, with a
+warning naming the missing parent. A watcher that is still holding records is
+**not caught up**. Released events are re-stamped so their detection
+timestamps never run backwards. Conformance: a transcript whose child batch
+physically precedes its parent batch, delivered in a single write, MUST be
+forwarded parent-batch-first.
+
+**Ending a watch: stop, then drain until the channel closes.** The bounded
+hold is for a session that is still running. When a consumer ends a watch —
+the recorder after the recorded process exits, the in-VM recording's final
+replay — it does not wait for the hold to expire. It waits until the watcher
+has read its source to the end (`has_read_to_end`, which ignores held
+records and is computed from the watcher's latest read, never from an earlier
+one), and then stops the watcher. The recorder also stops it when its drain
+deadline passes; the final replay instead fails that file's replay, as one
+that never reached the end of its source. Stopping releases every record the
+causal gate still holds into the event channel, in file order. A record the
+agent never completed (a last line without its newline, an OpenCode part still
+streaming) is not waited for and not forwarded. The consumer keeps reading
+the channel until the watcher closes it, and forwards those records like any
+other (`session_watchers::stop_and_drain`). Every watcher closes its channel when
+stopped, so the drain always ends. A watcher dropped without being stopped
+ends its task too, so no caller leaks a task that polls its source, but
+nothing it held is delivered. A consumer that stopped reading at `stop`
+would lose the held records whenever its deadline came before the hold's
+clock, which is a race a loaded host loses. Conformance: a transcript whose
+last record names a parent the file does not hold, written just before the
+session ends, MUST reach the recording after its predecessor in the file,
+however the hold's clock compares with the drain deadline.
 
 #### Outbound Secret Shielding Events
 

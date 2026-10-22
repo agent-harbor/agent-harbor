@@ -1,0 +1,365 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Test pollution in real native session stores.
+//!
+//! Agent Harbor's own tests sometimes run a real agent CLI against the
+//! operator's real `$HOME`, so their sessions land in the real stores
+//! (`~/.codex/sessions`, `~/.claude/projects`, …) next to the operator's work.
+//! They are not the operator's history: the corpus audit
+//! (`ah session-file audit`) counts them separately instead of counting their
+//! failures, and the import leaves them out
+//! (`specs/Fleet-Session-Archive.md` §3 "Exclusions", §6).
+//!
+//! A session is test pollution when, in this order of precedence:
+//!
+//! 1. it is a Codex rollout whose `session_meta` names one of
+//!    [`MOCK_ORIGINATORS`] as its `originator`: Agent Harbor's scenario mock
+//!    agent (`tests/tools/mock-agent/src/session_io.py`) or its mock API
+//!    server (`server.py`);
+//! 2. its working directory is inside a **test dataset**: a path with an
+//!    `AH_test_zfs` or `AH_test_apfs` component, or under
+//!    `.cache/agent-harbor/btrfs_mount` or `.cache/agent-harbor/fskit_mount`
+//!    (the filesystems `just create-test-filesystems` provisions,
+//!    `specs/Test-Filesystem.md`);
+//! 3. its working directory is inside a **temporary root**: `/tmp`,
+//!    `/var/tmp`, `/dev/shm`, macOS's per-user `/var/folders` (and their
+//!    `/private/…` forms), the auditing process's own temporary directory
+//!    ([`std::env::temp_dir`]), or a Windows `…\AppData\Local\Temp` or
+//!    `C:\Windows\Temp`.
+//!
+//! The working directory is the first one the session records, the directory
+//! the agent was started in; a session that later `cd`s into `/tmp` is not
+//! pollution. Paths are compared lexically (no file system access), with `\`
+//! read as `/` so that a store copied from a Windows host classifies the same.
+//!
+//! The filter only ever reads record structure: the originator and the
+//! working directory. It returns a reason, never a path.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// The Codex `originator`s of rollouts written by Agent Harbor's scenario
+/// mock agent and its mock API server.
+pub const MOCK_ORIGINATORS: &[&str] = &["mock-agent", "mock-api-server"];
+
+/// Where each native format records the session's originator. Only Codex
+/// records one: `session_meta.payload.originator`, nested under `meta` in
+/// some releases.
+const ORIGINATOR_POINTERS: &[&str] = &["/payload/originator", "/payload/meta/originator"];
+
+/// Where each native format records the session's working directory:
+/// Claude Code and Qwen on every record (`cwd`), Codex in `session_meta` and
+/// `turn_context` (`payload.cwd`, `payload.meta.cwd`), Copilot in
+/// `session.start` (`data.context.cwd`), Gemini CLI in its metadata line
+/// (`projectRoot`), OpenCode in its session JSON (`directory`). Formats
+/// that keep it elsewhere (an AntiGravity conversation database, an OpenCode
+/// SQLite `session` row) add it through [`PollutionFacts::add_cwd`] once
+/// their converter has read it.
+const CWD_POINTERS: &[&str] = &[
+    "/cwd",
+    "/payload/cwd",
+    "/payload/meta/cwd",
+    "/data/context/cwd",
+    "/projectRoot",
+    "/directory",
+];
+
+/// Why a session is test pollution, in order of precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TestPollution {
+    /// A Codex rollout whose `originator` is one of [`MOCK_ORIGINATORS`].
+    MockAgentOriginator,
+    /// The working directory is inside a test dataset.
+    TestDatasetCwd,
+    /// The working directory is inside a temporary root.
+    TemporaryCwd,
+}
+
+impl TestPollution {
+    /// The stable name used in reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MockAgentOriginator => "mock-agent-originator",
+            Self::TestDatasetCwd => "test-dataset-cwd",
+            Self::TemporaryCwd => "temporary-cwd",
+        }
+    }
+}
+
+/// What a session's records say about where it came from: its originators and
+/// its first recorded working directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PollutionFacts {
+    /// Every distinct originator recorded.
+    pub originators: Vec<String>,
+    /// The first working directory recorded.
+    pub cwd: Option<String>,
+}
+
+impl PollutionFacts {
+    /// Take the originator and working directory from one native record, a
+    /// JSON object of any supported format.
+    pub fn observe_record(&mut self, record: &serde_json::Value) {
+        for pointer in ORIGINATOR_POINTERS {
+            if let Some(originator) = record.pointer(pointer).and_then(serde_json::Value::as_str) {
+                if !self.originators.iter().any(|known| known == originator) {
+                    self.originators.push(originator.to_string());
+                }
+            }
+        }
+        if self.cwd.is_none() {
+            let cwd = CWD_POINTERS
+                .iter()
+                .filter_map(|pointer| record.pointer(pointer).and_then(serde_json::Value::as_str))
+                .find(|cwd| !cwd.trim().is_empty());
+            if let Some(cwd) = cwd {
+                self.cwd = Some(cwd.to_string());
+            }
+        }
+    }
+
+    /// Use `cwd` as the working directory when no record named one (the
+    /// converter's own reading of a store, e.g. an OpenCode `session` row).
+    pub fn add_cwd(&mut self, cwd: &Path) {
+        if self.cwd.is_none() {
+            let cwd = cwd.to_string_lossy();
+            if !cwd.trim().is_empty() {
+                self.cwd = Some(cwd.into_owned());
+            }
+        }
+    }
+}
+
+/// The temporary roots a working directory is checked against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollutionRoots {
+    /// Normalized (`/`-separated, no trailing `/`) roots.
+    temporary: Vec<String>,
+}
+
+/// The temporary roots of every POSIX host the fleet runs (`/var/folders` is
+/// macOS's per-user `$TMPDIR` parent; `/private/…` is how macOS resolves the
+/// others).
+const POSIX_TEMPORARY_ROOTS: &[&str] = &[
+    "/tmp",
+    "/var/tmp",
+    "/dev/shm",
+    "/var/folders",
+    "/private/tmp",
+    "/private/var/tmp",
+    "/private/var/folders",
+];
+
+impl PollutionRoots {
+    /// The fixed roots plus this process's temporary directory.
+    pub fn for_current_host() -> Self {
+        Self::with_extra_temporary_roots([std::env::temp_dir()])
+    }
+
+    /// The fixed roots plus `extra` (an extra root of `/` is ignored: it
+    /// would make every session pollution).
+    pub fn with_extra_temporary_roots(extra: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut temporary: Vec<String> =
+            POSIX_TEMPORARY_ROOTS.iter().map(|root| (*root).to_string()).collect();
+        for root in extra {
+            let root = normalize(&root.to_string_lossy());
+            if !root.is_empty() && !temporary.contains(&root) {
+                temporary.push(root);
+            }
+        }
+        Self { temporary }
+    }
+
+    /// Whether, and why, a session with these facts is test pollution.
+    pub fn classify(&self, facts: &PollutionFacts) -> Option<TestPollution> {
+        if facts
+            .originators
+            .iter()
+            .any(|originator| MOCK_ORIGINATORS.contains(&originator.as_str()))
+        {
+            return Some(TestPollution::MockAgentOriginator);
+        }
+        let cwd = normalize(facts.cwd.as_deref()?);
+        if is_test_dataset_path(&cwd) {
+            return Some(TestPollution::TestDatasetCwd);
+        }
+        if self.is_temporary_path(&cwd) {
+            return Some(TestPollution::TemporaryCwd);
+        }
+        None
+    }
+
+    fn is_temporary_path(&self, cwd: &str) -> bool {
+        if self.temporary.iter().any(|root| is_under(cwd, root)) {
+            return true;
+        }
+        // Windows: %TEMP% (`C:\Users\<user>\AppData\Local\Temp`) and the
+        // system temporary directory, case-insensitively.
+        let lower = cwd.to_ascii_lowercase();
+        let after_drive = lower
+            .split_once(':')
+            .filter(|(drive, _)| drive.len() == 1)
+            .map(|(_, rest)| rest)
+            .unwrap_or(&lower);
+        lower.contains("/appdata/local/temp/")
+            || lower.ends_with("/appdata/local/temp")
+            || is_under(after_drive, "/windows/temp")
+    }
+}
+
+/// A path inside one of the test filesystems of `specs/Test-Filesystem.md`.
+fn is_test_dataset_path(cwd: &str) -> bool {
+    let components: Vec<&str> = cwd.split('/').filter(|part| !part.is_empty()).collect();
+    if components.iter().any(|part| matches!(*part, "AH_test_zfs" | "AH_test_apfs")) {
+        return true;
+    }
+    components.windows(3).any(|window| {
+        window[0] == ".cache"
+            && window[1] == "agent-harbor"
+            && matches!(window[2], "btrfs_mount" | "fskit_mount")
+    })
+}
+
+/// `/`-separated, without a trailing `/` (except for the root itself, which
+/// becomes empty and so matches nothing).
+fn normalize(path: &str) -> String {
+    let path = path.trim().replace('\\', "/");
+    path.trim_end_matches('/').to_string()
+}
+
+/// `path` is `root` or inside it.
+fn is_under(path: &str, root: &str) -> bool {
+    !root.is_empty()
+        && path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn roots() -> PollutionRoots {
+        PollutionRoots::with_extra_temporary_roots([PathBuf::from("/run/user/1000/tmp/")])
+    }
+
+    fn facts_for(records: &[serde_json::Value]) -> PollutionFacts {
+        let mut facts = PollutionFacts::default();
+        for record in records {
+            facts.observe_record(record);
+        }
+        facts
+    }
+
+    #[test]
+    fn codex_mock_agent_originator_is_pollution_wherever_it_ran() {
+        let facts = facts_for(&[json!({
+            "type": "session_meta",
+            "payload": {"id": "s", "cwd": "/home/u/project", "originator": "mock-agent"}
+        })]);
+        assert_eq!(
+            roots().classify(&facts),
+            Some(TestPollution::MockAgentOriginator)
+        );
+    }
+
+    #[test]
+    fn nested_meta_originator_is_read() {
+        let facts = facts_for(&[json!({
+            "type": "session_meta",
+            "payload": {"meta": {"originator": "mock-api-server", "cwd": "/home/u/p"}}
+        })]);
+        assert_eq!(
+            roots().classify(&facts),
+            Some(TestPollution::MockAgentOriginator)
+        );
+    }
+
+    #[test]
+    fn real_codex_originator_in_a_project_is_not_pollution() {
+        let facts = facts_for(&[json!({
+            "type": "session_meta",
+            "payload": {"cwd": "/home/u/project", "originator": "codex_cli_rs"}
+        })]);
+        assert_eq!(roots().classify(&facts), None);
+    }
+
+    #[test]
+    fn temporary_roots_are_matched_by_component_not_by_prefix_text() {
+        for cwd in [
+            "/tmp",
+            "/tmp/ah-test-123/repo",
+            "/var/tmp/x",
+            "/private/var/folders/ab/cd/T/tmp.1",
+            "/run/user/1000/tmp/case",
+            "C:\\Users\\eli\\AppData\\Local\\Temp\\ah-1",
+            "c:/windows/temp/x",
+        ] {
+            let facts = facts_for(&[json!({"type": "user", "cwd": cwd})]);
+            assert_eq!(
+                roots().classify(&facts),
+                Some(TestPollution::TemporaryCwd),
+                "{cwd}"
+            );
+        }
+        for cwd in [
+            "/tmpfoo/project",
+            "/home/u/tmp/project",
+            "/home/u/var/tmp",
+            "D:\\ah\\temp\\work",
+        ] {
+            let facts = facts_for(&[json!({"type": "user", "cwd": cwd})]);
+            assert_eq!(roots().classify(&facts), None, "{cwd}");
+        }
+    }
+
+    #[test]
+    fn test_dataset_cwds_are_pollution() {
+        for cwd in [
+            "/AH_test_zfs/test_dataset/repo",
+            "/rpool/AH_test_zfs/test_dataset",
+            "/Volumes/AH_test_apfs/x",
+            "/home/u/.cache/agent-harbor/btrfs_mount/test_subvol/repo",
+        ] {
+            let facts = facts_for(&[json!({"cwd": cwd})]);
+            assert_eq!(
+                roots().classify(&facts),
+                Some(TestPollution::TestDatasetCwd),
+                "{cwd}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_recorded_cwd_decides() {
+        let facts = facts_for(&[
+            json!({"type": "user", "cwd": "/home/u/project"}),
+            json!({"type": "user", "cwd": "/tmp/scratch"}),
+        ]);
+        assert_eq!(facts.cwd.as_deref(), Some("/home/u/project"));
+        assert_eq!(roots().classify(&facts), None);
+    }
+
+    #[test]
+    fn a_converter_cwd_fills_in_when_records_name_none() {
+        let mut facts = facts_for(&[json!({"type": "USER_INPUT"})]);
+        facts.add_cwd(Path::new("/tmp/agy-workspace"));
+        assert_eq!(roots().classify(&facts), Some(TestPollution::TemporaryCwd));
+    }
+
+    #[test]
+    fn root_as_an_extra_temporary_root_matches_nothing() {
+        let roots = PollutionRoots::with_extra_temporary_roots([PathBuf::from("/")]);
+        let facts = facts_for(&[json!({"cwd": "/home/u/project"})]);
+        assert_eq!(roots.classify(&facts), None);
+    }
+
+    #[test]
+    fn a_session_without_facts_is_not_pollution() {
+        assert_eq!(roots().classify(&PollutionFacts::default()), None);
+    }
+}

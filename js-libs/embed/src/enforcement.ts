@@ -35,6 +35,11 @@
  * without being traversed twice.
  */
 
+// A VALUE import, not `import type`: the constructor calls
+// `ConsentAgreement.holds` at run time, because the parameter's type alone
+// stops only TypeScript callers (M27 residual 3).
+import { ConsentAgreement } from './consent-agreement.js';
+
 /** The primitive types a tool parameter may declare. */
 export type ToolParameterType = 'string' | 'number' | 'boolean' | 'object' | 'array';
 
@@ -363,18 +368,48 @@ export type Clock = () => number;
 /**
  * The site's enforcement layer.
  *
- * Constructed from a {@link FrozenToolManifest} and nothing else, so every
- * decision is taken from state the site froze.
+ * Constructed from a {@link FrozenToolManifest} and a {@link ConsentAgreement},
+ * so every decision is taken from state the site froze **and** that state has
+ * been compared against the manifest consent displayed.
+ *
+ * The agreement argument is the M14-residual-1 fix (TPWI M27). M13's
+ * constructor took the frozen manifest and nothing else, which made the
+ * comparison `@agent-harbor/embed-protocol` ships something a site could choose
+ * to run. A `ConsentAgreement` has no public constructor and is minted only by
+ * {@link initSiteEnforcement}, so the choice no longer exists: there is no way
+ * to obtain this class without the agreement having held.
  */
 export class SiteEnforcementLayer {
   readonly #frozen: FrozenToolManifest;
+  readonly #agreement: ConsentAgreement;
   readonly #clock: Clock;
   readonly #tools: Map<string, ToolDescriptor>;
   readonly #calls = new Map<string, number[]>();
   readonly #log: InvocationRecord[] = [];
 
-  constructor(frozen: FrozenToolManifest, clock: Clock = () => Date.now()) {
+  constructor(
+    frozen: FrozenToolManifest,
+    agreement: ConsentAgreement,
+    clock: Clock = () => Date.now(),
+  ) {
+    // The run-time half of the agreement requirement. The parameter TYPE stops
+    // a TypeScript caller, but a plain-JavaScript site has no types to stop it
+    // and used to receive a fully working layer from any object at all —
+    // measured, `invoke` answered `{allowed: true}`. That is M14 residual 1's
+    // own defect (an agreement check some sites simply do not run) reappearing
+    // one language down, so it is refused here rather than documented.
+    //
+    // `ConsentAgreement.holds` is a private-field presence test, which cannot
+    // be satisfied by a literal, a forged prototype or a Proxy.
+    if (!ConsentAgreement.holds(agreement)) {
+      throw new TypeError(
+        'SiteEnforcementLayer requires a ConsentAgreement minted by initSiteEnforcement(): ' +
+          'the consented manifest document and the site’s declaration must be reconciled before ' +
+          'enforcement begins. Call initSiteEnforcement() instead of constructing a layer.',
+      );
+    }
     this.#frozen = frozen;
+    this.#agreement = agreement;
     this.#clock = clock;
     this.#tools = new Map(frozen.manifest.tools.map(tool => [tool.name, tool]));
   }
@@ -382,6 +417,17 @@ export class SiteEnforcementLayer {
   /** The manifest hash this layer initialized with. */
   get manifestHash(): string {
     return this.#frozen.hash;
+  }
+
+  /**
+   * The canonical bytes of the consented manifest this layer agreed with — the
+   * value `tool_manifest_hash` is taken over.
+   *
+   * Exposed so a site can log the exact document its enforcement was reconciled
+   * to, rather than re-deriving it and comparing two derivations.
+   */
+  get consentedManifestCanonicalJson(): string {
+    return this.#agreement.canonicalJson;
   }
 
   /** The site's invocation log, oldest first. */

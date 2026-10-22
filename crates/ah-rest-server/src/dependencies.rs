@@ -83,8 +83,10 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// request role only reads it and gets nothing on its id sequence.
 /// `login_requests` is never deleted, and its inserts draw from the owned
 /// `login_requests_id_seq`. `fs_snapshots` (the REST timeline's snapshot
-/// metadata) is only read and inserted, and its inserts need only USAGE on
-/// `fs_snapshots_id_seq`. Only the local daemon writes `cloud_image_intents`
+/// metadata and the registry of executor-held snapshots) is read, inserted and
+/// deleted (an executor-held snapshot's entry, once its executor deleted it),
+/// never updated, and its inserts need only USAGE on `fs_snapshots_id_seq`.
+/// Only the local daemon writes `cloud_image_intents`
 /// and `image_gc_reconciliation_runs`; hosted serving only reads them for the
 /// starting-point image-GC status. No hosted path writes `org_executor_policies`, so
 /// the request role only reads it (a tenant request must not lift its own
@@ -115,7 +117,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
     ("execution_profile_binding_revisions", "INSERT,SELECT", ""),
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
-    ("fs_snapshots", "INSERT,SELECT", "USAGE"),
+    ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
     ("image_gc_reconciliation_runs", "SELECT", ""),
     (
         "inbound_login_mailbox_owners",
@@ -138,11 +140,13 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
 /// keeps only its gated SELECT. The workspace event feed's checkpoints (EP17)
 /// are here too: no hosted subscriber runs yet. So are the remote LLM proxy's
 /// tokens, device revocations and registrations: their routes are mounted on
-/// the open server only (`handlers::llm_proxy`). The feed log itself has hosted
+/// the open server only (`handlers::llm_proxy`). So are the account limits
+/// dashboard's tables (`20261021000100_account_limits`), which only the local
+/// daemon and the open server use. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 11] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 17] = [
     "agents",
     "runtimes",
     "operations",
@@ -154,6 +158,12 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 11] = [
     "llm_proxy_tokens",
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
+    "account_limit_windows",
+    "account_limit_observations",
+    "account_credential_facts",
+    "account_limit_collector_state",
+    "account_limit_sync_cursors",
+    "account_limit_sync_devices",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and

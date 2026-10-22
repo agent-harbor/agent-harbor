@@ -750,6 +750,8 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
             format!("{} exists and is not a directory", dir.display()),
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Only the Unix arm below sets a mode.
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {

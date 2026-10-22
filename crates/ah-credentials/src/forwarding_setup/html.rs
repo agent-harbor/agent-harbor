@@ -147,6 +147,20 @@ impl Locator {
         &self.kind
     }
 
+    /// The text a person sees on the element this locator names: the
+    /// accessible name of a role locator, or the label text of a label
+    /// locator; `None` for an unnamed role or a CSS locator. The manual
+    /// forwarding recipes (§ 6 of `specs/Email-Login-Link-Forwarding.md`)
+    /// quote the playbooks' labels through it, so a label the live
+    /// verification corrects is corrected in both.
+    pub fn accessible_name(&self) -> Option<&str> {
+        match &self.kind {
+            LocatorKind::Role { name, .. } => name.as_deref(),
+            LocatorKind::Label(text) => Some(text),
+            LocatorKind::Css { .. } => None,
+        }
+    }
+
     pub(crate) fn scope(&self) -> Option<&Locator> {
         self.within.as_deref()
     }
@@ -444,6 +458,10 @@ pub struct FormEdits {
     pub values: Vec<(String, String)>,
     /// `name → value` of the radio or checkbox the user checked.
     pub checked: Vec<(String, String)>,
+    /// `name → value` of the checkbox the user unchecked (Tier 2: a
+    /// `check(ref, false)`). An uncheck after a check of the same box wins,
+    /// and the other way round ([`Self::set_checkbox`]).
+    pub unchecked: Vec<(String, String)>,
 }
 
 impl FormEdits {
@@ -453,6 +471,22 @@ impl FormEdits {
 
     fn checked_value_of(&self, name: &str) -> Option<&str> {
         self.checked.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    fn is_unchecked(&self, name: &str, value: &str) -> bool {
+        self.unchecked.iter().any(|(n, v)| n == name && v == value)
+    }
+
+    /// Record that the checkbox `name` / `value` was set to `checked`.
+    pub fn set_checkbox(&mut self, name: &str, value: &str, checked: bool) {
+        let entry = (name.to_string(), value.to_string());
+        self.checked.retain(|e| e != &entry);
+        self.unchecked.retain(|e| e != &entry);
+        if checked {
+            self.checked.push(entry);
+        } else {
+            self.unchecked.push(entry);
+        }
     }
 }
 
@@ -517,6 +551,7 @@ pub fn form_submission(
                             // A radio group has one checked member; an edit
                             // replaces the default.
                             Some(chosen) if kind == "radio" => chosen == value,
+                            _ if edits.is_unchecked(name, value) => false,
                             Some(chosen) => chosen == value || control.has_attr("checked"),
                             None => control.has_attr("checked"),
                         };
@@ -690,6 +725,7 @@ mod tests {
                 ("to".into(), "a@example.org".into()),
             ],
             checked: vec![("mode".into(), "1".into()), ("forward".into(), "1".into())],
+            unchecked: Vec::new(),
         };
         let edited = form_submission(PAGE, &url, save, &edits).unwrap();
         assert!(edited.fields.contains(&("address".into(), "x@example.org".into())));

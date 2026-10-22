@@ -29,6 +29,11 @@ ah-passthrough-protocol = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 # Workspace dependencies
 anyhow = { workspace = true }
+# `src/agent_shell.rs` asks this crate, rather than a second probe of its
+# own, whether a shell can take the command-trace shim at all (macOS: dyld
+# kills an incompatible image and silently drops the insertion for a
+# SIP-restricted one).
+exec-image-compat = { workspace = true }
 
 # Recording-specific dependencies
 brotli = "7.0"
