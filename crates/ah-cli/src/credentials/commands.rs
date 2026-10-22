@@ -83,6 +83,24 @@ pub enum CredentialCommands {
         #[arg(long)]
         browser_cmd: Option<String>,
     },
+    /// Survey this machine's personal browser profiles (read-only): per
+    /// profile, its directory, display name, signed-in email, and the
+    /// AI-provider and web-mail sessions it holds. Never reads cookie values,
+    /// never unlocks the OS keystore, never opens saved-password stores. See
+    /// `specs/Credential-Minting-and-Sync.md` § "Browser Scan".
+    Scan {
+        /// Scan installed personal browsers (the only scan source today).
+        #[arg(long)]
+        browsers: bool,
+        /// Resolve browser locations under this directory instead of the
+        /// user's home (env: `AH_PERSONAL_BROWSER_HOME`; the flag wins).
+        #[arg(long, value_name = "DIR")]
+        browser_home: Option<PathBuf>,
+        /// Emit the `ah-browser-scan/v1` JSON document. Accepted here as well
+        /// as before the subcommand, like `resolve --json`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Acquire and store credentials for an agent, or (with `--service`) seal a
     /// named service credential — a secret beyond the agent logins, e.g. a Figma
     /// PAT — into the vault, keyed by `(--credential, --service)`.
@@ -763,6 +781,15 @@ impl CredentialsArgs {
                 .await?;
                 Ok(())
             }
+            CredentialCommands::Scan {
+                browsers,
+                browser_home,
+                json,
+            } => crate::credentials::scan::run_scan(crate::credentials::scan::ScanArgs {
+                browsers,
+                browser_home,
+                json: self.json || json,
+            }),
             CredentialCommands::Add {
                 agent,
                 name,

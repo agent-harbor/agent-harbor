@@ -53,6 +53,89 @@ OPTIONS
   --browser-cmd <CMD>           Browser command for the provider login (passed as $BROWSER).
 ```
 
+### ah credentials scan
+
+```text
+ah credentials scan --browsers [--json] [--browser-home <DIR>]
+
+DESCRIPTION
+  Survey the personal browser profiles on this machine (read-only) and report, per profile,
+  its directory, display name and signed-in email, and which AI-provider and web-mail
+  sessions it holds. Reads Chromium `Local State` / `Preferences` / cookie metadata and
+  Firefox `profiles.ini` / `prefs.js` / cookie metadata. Never reads cookie values, never
+  unlocks the OS keystore, never opens saved-password stores (`Login Data`, `logins.json`,
+  `key4.db`), never writes into a browser directory. Detection rules, browser locations
+  and the never-list: Credential-Minting-and-Sync.md § Browser Scan.
+
+OPTIONS
+  --browsers                 Scan installed personal browsers (required: the only scan source today).
+  --json                     Emit the `ah-browser-scan/v1` JSON document instead of the table
+                             (also accepted before the subcommand: `ah credentials --json scan`).
+  --browser-home <DIR>       Resolve browser locations under <DIR> instead of the user's home
+                             (env: AH_PERSONAL_BROWSER_HOME; the flag wins). <DIR> must exist.
+
+EXIT STATUS
+  0 when the scan ran (finding nothing is not an error; unreadable or malformed browser files
+  are reported as issues). Non-zero when `--browsers` is missing or <DIR> does not exist.
+```
+
+Human output prints one row per detected `(browser, profile, service)` and one `(none)` row per
+profile without sessions, then the issues:
+
+```text
+BROWSER         PROFILE               NAME        EMAIL                SERVICE   CATEGORY     STATE    MIGRATABILITY
+Google Chrome   Default *             Personal    alice@example.test   claude    ai-provider  active   migratable
+Google Chrome   Default *             Personal    alice@example.test   gmail     webmail      active   device-bound
+Google Chrome   Profile 1             Work        bob@example.test     chatgpt   ai-provider  expired  migratable
+Firefox         abcd1234.default *    default-release  -               (none)
+issues:
+  Google Chrome / Profile 2: Preferences is not valid JSON (expected value at line 1 column 1)
+```
+
+`*` marks the default profile; `-` marks an unknown field. The JSON document has the shape below;
+`email` is the primary signed-in email and `accountEmails` lists every distinct one, `expiresAt` is
+the latest explicit expiry among the matching cookies (`null` when only browser-session cookies
+match), and `issues` hold human-readable notes (never secret material):
+
+```json
+{
+  "schema": "ah-browser-scan/v1",
+  "browserHome": "/path/given/with/--browser-home or null",
+  "browsers": [
+    {
+      "id": "chrome",
+      "name": "Google Chrome",
+      "family": "chromium",
+      "dataDir": "/home/alice/.config/google-chrome",
+      "issues": [],
+      "profiles": [
+        {
+          "dir": "Default",
+          "path": "/home/alice/.config/google-chrome/Default",
+          "displayName": "Personal",
+          "email": "alice@example.test",
+          "accountEmails": ["alice@example.test"],
+          "isDefault": true,
+          "issues": [],
+          "sessions": [
+            {
+              "service": "claude",
+              "category": "ai-provider",
+              "state": "active",
+              "confidence": "session-cookie",
+              "cookieNames": ["sessionKey"],
+              "hosts": [".claude.ai"],
+              "expiresAt": "2027-01-01T00:00:00Z",
+              "migratability": "migratable"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
 ### ah credentials add / import
 
 ```text
@@ -487,16 +570,9 @@ DESCRIPTION
 
 ## Planned Changes
 
-- ☐ **Multi-profile personal browser discovery (`ah credentials scan --browsers`, M20):**
-  ```text
-  ah credentials scan --browsers [--json]
-  ```
-  Enumerates installed personal browser profiles (`Default`, `Profile 1`, … across Chrome,
-  Chromium, Brave, Edge, Arc, Firefox) with human display names (`Local State` / `Preferences` /
-  `profiles.ini`), signed-in browser emails, detected active AI provider sessions (`claude`,
-  `chatgpt`, `cursor`, `grok`, `gemini`), and co-located web-mail sessions (`gmail`, `outlook`,
-  `fastmail`, `proton`, …)
-  ([Browser-Session-Migration.md § Multi-Profile Personal Browser Discovery](../Browser-Session-Migration.md#multi-profile-personal-browser-discovery)).
+- ☐ **Safari in `ah credentials scan --browsers`:** parse `Cookies.binarycookies` (needs Full
+  Disk Access) so Safari profiles appear in the scan; implemented today: Chromium family and
+  Firefox family ([ah credentials scan](#ah-credentials-scan)).
 - ☐ **Multi-profile browser import and batch onboarding (`ah credentials import --from-browser`, M20):**
   ```text
   ah credentials import --from-browser [<BROWSER:PROFILE> | --all-profiles]

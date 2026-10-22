@@ -11,6 +11,7 @@ pub mod mint;
 pub mod refresh;
 pub mod refresh_adapter;
 pub mod remote_refresh;
+pub mod scan;
 pub mod service_credentials;
 pub mod setup_browser;
 pub mod share;
