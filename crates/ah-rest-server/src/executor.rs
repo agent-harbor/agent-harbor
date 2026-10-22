@@ -15308,6 +15308,19 @@ mod tests {
         Ok(())
     }
 
+    /// Parse `argv` with the real `ah` CLI on the stack `ah` itself parses
+    /// on. `ah`'s `main` runs everything, Clap included, on
+    /// [`ah_core::async_entrypoint::run_on_entrypoint_stack`]'s enlarged
+    /// stack; building and matching the whole `ah` command tree in a debug
+    /// build needs more than a test thread's 2 MiB, under a test's own async
+    /// frames.
+    fn parse_ah_cli(argv: Vec<String>) -> Result<ah_cli::Cli, clap::Error> {
+        ah_core::async_entrypoint::run_on_entrypoint_stack("ah-cli-parse", move || {
+            ah_cli::Cli::try_parse_from(argv)
+        })
+        .expect("spawn the ah CLI parse thread")
+    }
+
     /// What [`parse_codex_launch`] reads back from a launch command line.
     struct ParsedCodexLaunch {
         prompt: Option<String>,
@@ -15341,7 +15354,7 @@ mod tests {
         }
         argv.extend(["--cwd".to_string(), "/workspace/resumed".to_string()]);
         argv.extend(extra_cli_args.iter().cloned());
-        let parsed = ah_cli::Cli::try_parse_from(&argv)
+        let parsed = parse_ah_cli(argv.clone())
             .map_err(|error| anyhow::anyhow!("{argv:?} is refused: {error}"))?;
         let Some(ah_cli::Commands::Codex(args)) = parsed.command else {
             anyhow::bail!("{argv:?} is not a codex launch");
@@ -15884,7 +15897,7 @@ mod tests {
             "disable".to_string(),
         ]);
 
-        let parsed = ah_cli::Cli::try_parse_from(cli_args)?;
+        let parsed = parse_ah_cli(cli_args)?;
         let Some(ah_cli::Commands::Acp(acp_args)) = parsed.command else {
             panic!("expected ACP command");
         };
