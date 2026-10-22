@@ -330,7 +330,9 @@ DESCRIPTION
 ARGUMENTS
   [ACCOUNT]                     One account: <agent>:<name>, a registry name or an
                                 alias (a name several agents share selects each).
-                                No match is an error.
+                                No match is an error. Without --json, ACCOUNT
+                                prints the single-account view (below) rather
+                                than the table.
 
 OPTIONS
   --provider <P>                Filter by limit provider (anthropic, openai-chatgpt, ...)
@@ -343,29 +345,143 @@ OPTIONS
                                 "data": <payload>}, starting with "snapshot",
                                 then "window_updated" and "credentials_updated"
   --watch                       Keep the view live over the daemon's SSE stream
-                                until Ctrl-C (exit status 0). The table is
-                                redrawn on every event and re-read every 30 s;
-                                offline, the database is re-read every 2 s
+                                until Ctrl-C (exit status 0). The table (or the
+                                single-account view) is redrawn on every event
+                                and re-read every 30 s; offline, the database is
+                                re-read every 2 s
 
   NOT IMPLEMENTED yet: `--refresh` (milestone AL11) and `--history` (AL18), see
   Account-Limits-Dashboard.md § CLI.
 
 OUTPUT
-  One row per account. 5H and WEEKLY are the account-wide windows as
-  "72% ↺1h12m" (used share, time until reset); a window whose reset passed
-  since it was last observed prints "reset 14:05 (not observed since)" and
-  counts as 0 %. OTHER is any other window ("opus 88% ↺3d4h", "2 windows
-  ≤35%"), a credits balance ("credits 50.00", "credits 12.50 usd", "credits
-  unlimited"; a balance, never a percentage) or "no limit source". AVAILABLE is "now", "in 22m" (a
-  held limit), "signed out", "invalid", "limited" (limited with no reset
-  time) or "unknown". CREDENTIAL is the newest device's expiry ("access ok,
-  6h", "access expired", "session 9d", "refresh: not stated"). AGE is the
-  newest observation's age and source ("3m proxy"), with "(stale)" when it is
-  older than its freshness budget. Off a terminal the table is unstyled and
-  never truncated.
+  The table (no ACCOUNT argument) has one row per account. Invented example:
+
+    ACCOUNT                        PLAN  5H          WEEKLY     OTHER            AVAILABLE    CREDENTIAL               SESSION · 2FA      AGE
+    claude:work-a                  max   72% ↺1h12m  41% ↺3d4h  -                now          setup token · 355d left  9d · TOTP+passkey  3m proxy
+    claude:fresh-b                 -     —           —          —                no data yet  setup token · 364d left  none · TOTP        —
+    claude:ci-key (anthropic-api)  -     —           —          —                no data yet  API key · no expiry      -                  —
+    codex:team-1                   -     12% ↺4h40m  97% ↺18h   -                now          OAuth access · 6h left   -                  28m api
+    grok:web                       -     —           —          —                no data yet  session · 9d left        9d · none          —
+    amp:main                       -     -           -          no limit source  unknown      -                        -                  -
+    — no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh` once AL11 lands
+
+  ACCOUNT is <agent>:<name>. There is no PROVIDER column: the agent prefix
+  implies the limit provider (claude: anthropic, codex: openai-chatgpt,
+  gemini and agy: google-code-assist, ...). When an account's limit provider
+  is not the one its agent implies, it follows in parentheses
+  ("claude:ci-key (anthropic-api)"). --json keeps limit_provider and
+  --provider filters on it.
+
+  PLAN is the plan tier. The column is printed only when at least one listed
+  account has one; a row without one then prints "-". Where the tier comes
+  from is in Account-Limits-Dashboard.md § CLI.
+
+  5H and WEEKLY are the account-wide windows as "72% ↺1h12m" (used share,
+  time until reset); a window whose reset passed since it was last observed
+  prints "reset 14:05 (not observed since)" and counts as 0 %. OTHER is any
+  other window ("opus 88% ↺3d4h", "2 windows ≤35%") or a credits balance
+  ("credits 50.00", "credits 12.50 usd", "credits unlimited"; a balance,
+  never a percentage). A window the account does not have prints "-".
+
+  No data yet is not unknown. An account whose limit provider has a readable
+  source but that has no observation yet prints "—" under 5H, WEEKLY, OTHER
+  and AGE and "no data yet" under AVAILABLE, and the table ends with the
+  footer shown above. An account whose provider exposes no limits (a Gemini
+  API key, an agent with no known provider) prints "no limit source" under
+  OTHER and "unknown" under AVAILABLE; that is not an error and adds no
+  footer. Both rest on one rule, LimitProvider::has_limit_source, served as
+  no_limit_source.
+
+  AVAILABLE is "now", "in 22m" (a held limit), "signed out", "invalid",
+  "limited" (limited with no reset time), "no data yet" or "unknown".
+
+  CREDENTIAL is the coding agent's credential on the newest device: its kind,
+  then the expiry that decides whether it still works, rounded down to one
+  unit ("355d", "6h", "45m", "<1m"):
+    setup token · 355d left       a Claude setup token (long-lived issued token)
+    issued token · 80d left       another agent's long-lived issued token
+    OAuth access · 6h left        an OAuth login with a valid access token
+    OAuth refresh · 30d left      access token expired; the refresh token's
+                                  stated expiry (the agent renews with it)
+    OAuth · refresh not stated    access token expired; no refresh expiry stated
+    session · 9d left             a browser-session credential ("session" alone
+                                  when no expiry is stated)
+    API key · no expiry           a static API key (an expiry if one is recorded)
+    setup token · expired         the deciding expiry has passed
+    issued token · >1y left       more than 365 days ahead (see below)
+    OAuth access · expiry implausible
+                                  an access token "expiring" more than 365 days
+                                  ahead (see below)
+    signed out, invalid           the signed-in state, when nothing has expired
+  OAuth covers both refresh-token kinds (rotating, and Google's reusable
+  logins). No expiry more than 365 days ahead is counted down: a Claude
+  setup token, the longest-lived credential named here, lasts a year and a
+  browser cookie at most 400 days (RFC 6265bis § 5.6.1). Beyond that a
+  badge says ">1y"; an access token lives hours to days, so one "expiring"
+  beyond it is a placeholder or a timestamp in the wrong unit and reads
+  "expiry implausible", never a countdown such as "26733d left". The
+  single-account view prints the stored time either way. A held login prints its custody state instead ("held, access ok
+  52m"; Remote-LLM-Proxy.md).
+
+  SESSION · 2FA is the soft browser session and the hard credentials
+  (Credential-Automation.md § The Soft and Hard Credential Model), the two
+  halves named once by the header: the session's time left ("9d", ">1y",
+  "expired", "no expiry" when held with no stated expiry, "none"), a middle
+  dot, and the enrolled second factors ("TOTP+passkey", "email", "none"):
+  "9d · TOTP+passkey", "none · TOTP", "9d · none". An account with neither
+  prints "-", and the column is printed only when at least one listed
+  account has a session or a factor.
+
+  AGE is the newest observation's age and source ("3m proxy"), with
+  "(stale)" when it is older than its freshness budget.
+
+  Width: with PLAN hidden, no inline provider and no stale reading, a table
+  like the one above, with one extra window under OTHER, fits 120 columns. On a terminal the table is fitted to
+  its width; off a terminal it is unstyled and never truncated.
+
+  The single-account view (an ACCOUNT argument, without --json) prints one
+  block per selected account. Invented example:
+
+    claude:work-a
+      Limit provider     anthropic
+      Plan               max (from the stored credential or registry telemetry)
+      Signed in          signed in
+      Available          now
+      Agent credential   setup token · 355d left
+        kind             setup token (long-lived-issued-token)
+        device           dev-laptop
+        access token     -
+        refresh token    -
+        issued token     in 355d15h (2028-01-05 23:00 UTC)
+        last verified    2h ago (success)
+        refresh urgency  none
+      Soft credential    browser session, expires in 9d2h (2027-01-24 10:00 UTC), device dev-laptop
+      Hard credentials   TOTP+passkey enrolled
+        passkey          "desk-key", enrolled 2026-09-01
+        TOTP             "phone", enrolled 2026-09-01
+      Windows
+        5h               72% ↺1h12m  (proxy, 3m ago)
+        weekly           41% ↺3d4h  (proxy, 3m ago)
+
+  The agent credential's expiries are the newest device's ("refresh token
+  not stated" for OAuth with no stated refresh expiry); the soft session is
+  the newest device's that holds one; the hard credentials are every factor
+  enrolled on any device, by kind and label, never a seed or code. The plan
+  names the source that reported it, or "not reported yet". An account with
+  no data yet prints "Windows  no data yet" and the footer; one with no
+  limit source says so. "Devices N (newest: ...)" follows when more than one
+  device reported facts. Times in this view are UTC.
+
+  --json is the REST list shape; every existing field is unchanged. Each
+  account also carries the optional credential_summary
+  ({agent_credential {kind, label, device_id}, soft {present,
+  expires_at_ms, device_id}, hard {factor_kinds, factor_count},
+  plan_tier_source}), which is what the two badges render
+  (Account-Limits-Dashboard.md § REST API).
 
 EXAMPLES
   ah credentials status
+  ah credentials status claude:work-a
   ah credentials status claude:work-a --json
   ah credentials status --agent codex --sort availability --watch
 ```
@@ -669,6 +785,10 @@ ah credentials email-forwarding verify <ACCOUNT> [--account-email <EMAIL>]
     [--imap-read [--vault-passphrase <P>]] [--server <NAME|URL>] [--json]
 ah credentials email-forwarding revoke <ACCOUNT> [--server <NAME|URL>]
 ah credentials email-forwarding receive <ACCOUNT> --profile <NAME> [--timeout-seconds <N>] [--reveal] [--server <NAME|URL>]
+ah credentials email-forwarding login <ACCOUNT> [--browser-profile <NAME>] [--account-email <EMAIL>]
+    [--channel <auto|login-mailbox|imap-read>] [--window-seconds <N>] [--attempts <N>]
+    [--step-up-timeout-seconds <N>] [--sign-in-url <URL>] [--vault-passphrase <P>]
+    [--server <NAME|URL>] [--json]
 
 DESCRIPTION
   Manage the login mailbox of a credential account: the secret `{slug}.login-<token>` inbound
@@ -822,6 +942,19 @@ DESCRIPTION
            Ctrl-C. On success prints `consumed` with the sender domain and nonce; the link or code
            only with `--reveal`, and only to stdout. This is the operator path and the manual
            relay for a code-shaped mail or Gmail's forwarding confirmation.
+  login    The live Claude email-login driver (M23 / CM5; Email-Login-Link-Forwarding.md § "Claude
+           Email-Login Driver (CM5)"): signs the account's Agent Browser Profile (--browser-profile,
+           else the account's recorded profile; never a throw-away one) in to claude.ai in a visible
+           window. It opens a pending login on the channel (--channel: the login mailbox, or the
+           verified IMAP-read inbox; auto picks the one the account has), requests Claude's
+           sign-in mail for --account-email (else the profile's login expectation), takes it, opens
+           the link in the same browser or enters the code on the requesting page, and confirms
+           the signed-in page. A human check pauses for you (--step-up-timeout-seconds); Agent
+           Harbor never solves one. --attempts (1-3, default 2) bounds the resends;
+           --window-seconds (60-900, default 300) each login's window. --sign-in-url names another
+           https origin. The session stays in the profile; its metadata records the authenticated
+           origin. Never prints the address, the link, the code or a cookie; --json prints the
+           report (account, outcome, shape, nonce, senderDomain, attempts, stepUps, channel).
 ```
 
 ### Operational Notes

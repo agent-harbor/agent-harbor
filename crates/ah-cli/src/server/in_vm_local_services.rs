@@ -6537,7 +6537,7 @@ const IN_VM_CAPTURE_BASE_URL_ONLY_HOSTS: &[&str] =
 /// The hosts the in-VM capture MITM (`spawn_session_mitm_proxy`)
 /// terminates TLS for.
 ///
-/// Derived from `ah_domain_types::remote_proxy_intercept_hosts`, the shared
+/// Derived from `ah_domain_types::remote_proxy_provider_hosts`, the shared
 /// table the launcher and the remote proxy also use, so this service can no
 /// longer drift from it. It used to hard-code its own list, which had
 /// drifted both ways:
@@ -6557,7 +6557,7 @@ const IN_VM_CAPTURE_BASE_URL_ONLY_HOSTS: &[&str] =
 /// are not in the shared set and stay tunnelled, as they always were here:
 /// this service never captured login exchanges.
 pub(crate) fn in_vm_capture_route_hosts() -> Vec<&'static str> {
-    let mut hosts = ah_domain_types::remote_proxy_intercept_hosts();
+    let mut hosts = ah_domain_types::remote_proxy_provider_hosts();
     for host in IN_VM_CAPTURE_BASE_URL_ONLY_HOSTS {
         if !hosts.contains(host) {
             hosts.push(host);
@@ -12879,7 +12879,7 @@ diff --git a/y b/y
     #[test]
     fn in_vm_capture_route_hosts_follow_shared_provider_table() {
         let hosts = super::in_vm_capture_route_hosts();
-        let shared = ah_domain_types::remote_proxy_intercept_hosts();
+        let shared = ah_domain_types::remote_proxy_provider_hosts();
         assert!(!shared.is_empty());
         for host in &shared {
             assert!(hosts.contains(host), "shared host {host} must be routed");

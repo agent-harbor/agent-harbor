@@ -232,6 +232,212 @@ pub struct AccountLimits {
     /// The provider exposes no limits at all (for example a Gemini API key);
     /// shown as "no limit source", which is not an error.
     pub no_limit_source: bool,
+    /// What kind of credential the account holds, soft and hard
+    /// ([`AccountCredentialSummary::of`]; milestone AL4b). Optional: a server
+    /// that predates it omits the field, and a client then reads `credentials`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_summary: Option<AccountCredentialSummary>,
+}
+
+/// One account's credentials at a glance (milestone AL4b;
+/// `specs/Account-Limits-Dashboard.md` § "Credential summary"): the coding
+/// agent's credential, the soft browser session and the hard factors, in the
+/// terms of `specs/Credential-Automation.md` § "The Soft and Hard Credential
+/// Model". Computed by [`AccountCredentialSummary::of`] from the account's
+/// [`AccountCredentialFacts`], so the CLI, the WebUI and any REST client name
+/// a credential the same way. Holds kinds, labels, device ids and
+/// timestamps only: never a token, cookie or seed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountCredentialSummary {
+    /// The credential the coding agent uses.
+    pub agent_credential: AgentCredentialSummary,
+    /// The soft browser session, if any device holds one.
+    pub soft: SoftCredentialSummary,
+    /// The hard credentials (second factors) enrolled for the account.
+    pub hard: HardCredentialSummary,
+    /// The `source` of the credential facts that supplied `plan_tier`
+    /// (`credential_metadata`, `legacy_accounts_toml`, a collector's source
+    /// such as `provider_api`); `null` when no facts state a plan.
+    pub plan_tier_source: Option<String>,
+}
+
+/// The coding agent's credential, from the newest device's facts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AgentCredentialSummary {
+    /// `api_key`, `setup_token`, `issued_token`, `oauth`, `oauth_reusable`
+    /// or `browser_session`; `null` when the facts state no kind.
+    pub kind: Option<String>,
+    /// The plain name of `kind`: `API key`, `setup token`, `issued token`,
+    /// `OAuth` (both OAuth kinds) or `browser session`.
+    pub label: Option<String>,
+    /// The device whose facts these are; `null` when there are none.
+    pub device_id: Option<String>,
+}
+
+/// The soft browser session (cookies) of the account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SoftCredentialSummary {
+    /// Whether any device holds a browser session for the account.
+    pub present: bool,
+    /// The session's earliest relevant cookie expiry (Unix milliseconds);
+    /// `null` when absent or not stated.
+    pub expires_at_ms: Option<i64>,
+    /// The device whose session this is (the newest that holds one).
+    pub device_id: Option<String>,
+}
+
+/// The hard credentials (second factors) enrolled for the account, on any
+/// device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct HardCredentialSummary {
+    /// The distinct factor kinds, in the order `totp`, `passkey`, `email`,
+    /// then any other kind alphabetically. An IMAP app password (the email
+    /// login channel's fallback) counts as `email`.
+    pub factor_kinds: Vec<String>,
+    /// The number of distinct factors (by kind and label).
+    pub factor_count: u32,
+}
+
+/// The `kind` of an [`AgentCredentialSummary`].
+pub mod agent_credential_kind {
+    /// A static API key (`static-key`).
+    pub const API_KEY: &str = "api_key";
+    /// A Claude `setup-token` (a `long-lived-issued-token` of `claude`).
+    pub const SETUP_TOKEN: &str = "setup_token";
+    /// Any other agent's long-lived issued token (a Cursor key, a Copilot
+    /// PAT, a Codex `CODEX_ACCESS_TOKEN`).
+    pub const ISSUED_TOKEN: &str = "issued_token";
+    /// An OAuth login whose refresh token rotates (`rotating-token`).
+    pub const OAUTH: &str = "oauth";
+    /// An OAuth login whose refresh token is reused unchanged (Google's agy
+    /// and Gemini CLI logins): a `long-lived-issued-token` that states an
+    /// access-token expiry and no issued-token expiry.
+    pub const OAUTH_REUSABLE: &str = "oauth_reusable";
+    /// A browser cookie session (`browser-session`).
+    pub const BROWSER_SESSION: &str = "browser_session";
+}
+
+impl AccountCredentialSummary {
+    /// The summary of an account of `agent` with these per-device `facts`.
+    ///
+    /// - The agent credential is the newest device's (`observed_at_ms`),
+    ///   as the CLI's CREDENTIAL column has always shown it.
+    /// - The soft session is the newest device's that states a session
+    ///   expiry or holds a `browser-session` credential, as `plan_tier` is
+    ///   the newest that states a plan.
+    /// - The hard factors are the union over every device: factors are
+    ///   synced fleet-wide, and a device that has not materialized them
+    ///   must not hide them.
+    pub fn of(agent: &str, facts: &[AccountCredentialFacts]) -> Self {
+        let newest = facts.iter().max_by_key(|facts| facts.observed_at_ms);
+        let kind = newest.and_then(|facts| agent_credential_kind_of(agent, facts));
+        let soft = facts
+            .iter()
+            .filter(|facts| {
+                facts.session_expires_at_ms.is_some()
+                    || facts.credential_kind.as_deref() == Some("browser-session")
+            })
+            .max_by_key(|facts| facts.observed_at_ms);
+        let mut factors: Vec<(String, &str)> = facts
+            .iter()
+            .flat_map(|facts| facts.factors.iter())
+            .map(|factor| (normalized_factor_kind(&factor.kind), factor.label.as_str()))
+            .collect();
+        factors.sort();
+        factors.dedup();
+        let mut factor_kinds: Vec<String> = factors.iter().map(|(kind, _)| kind.clone()).collect();
+        factor_kinds.sort_by_key(|kind| (factor_kind_rank(kind), kind.clone()));
+        factor_kinds.dedup();
+        let plan_source = facts
+            .iter()
+            .filter(|facts| facts.plan_tier.is_some())
+            .max_by_key(|facts| facts.observed_at_ms)
+            .map(|facts| facts.source.clone());
+        Self {
+            agent_credential: AgentCredentialSummary {
+                label: kind.map(|kind| agent_credential_label(kind).to_string()),
+                kind: kind.map(str::to_string),
+                device_id: newest.map(|facts| facts.device_id.clone()),
+            },
+            soft: SoftCredentialSummary {
+                present: soft.is_some(),
+                expires_at_ms: soft.and_then(|facts| facts.session_expires_at_ms),
+                device_id: soft.map(|facts| facts.device_id.clone()),
+            },
+            hard: HardCredentialSummary {
+                factor_kinds,
+                factor_count: u32::try_from(factors.len()).unwrap_or(u32::MAX),
+            },
+            plan_tier_source: plan_source,
+        }
+    }
+}
+
+/// The [`AgentCredentialSummary::kind`] of `facts` for `agent`: the registry's
+/// `credential_kind`, refined by the agent and the expiries the facts state
+/// (`specs/Credential-Automation.md` § "Credential Kinds and Multi-Executor
+/// Sync Strategy"). `None` for no kind or a kind this version does not know.
+pub fn agent_credential_kind_of(
+    agent: &str,
+    facts: &AccountCredentialFacts,
+) -> Option<&'static str> {
+    use agent_credential_kind as kind;
+    Some(match facts.credential_kind.as_deref()? {
+        "static-key" => kind::API_KEY,
+        "rotating-token" => kind::OAUTH,
+        "browser-session" => kind::BROWSER_SESSION,
+        "long-lived-issued-token" if agent == "claude" => kind::SETUP_TOKEN,
+        // A Google OAuth login (agy, Gemini CLI) is classified long-lived
+        // because its refresh token is reusable; what it states is the
+        // hour-long access token's expiry, never an issued-token expiry
+        // (`ah_credentials::account_limits::facts`, `place_telemetry_expiry`).
+        "long-lived-issued-token"
+            if facts.issued_token_expires_at_ms.is_none()
+                && facts.access_expires_at_ms.is_some() =>
+        {
+            kind::OAUTH_REUSABLE
+        }
+        "long-lived-issued-token" => kind::ISSUED_TOKEN,
+        _ => return None,
+    })
+}
+
+/// The plain name of an [`AgentCredentialSummary::kind`].
+pub fn agent_credential_label(kind: &str) -> &'static str {
+    use agent_credential_kind as k;
+    match kind {
+        k::API_KEY => "API key",
+        k::SETUP_TOKEN => "setup token",
+        k::ISSUED_TOKEN => "issued token",
+        k::OAUTH | k::OAUTH_REUSABLE => "OAuth",
+        k::BROWSER_SESSION => "browser session",
+        _ => "credential",
+    }
+}
+
+/// A factor's kind as the summary names it: `totp`, `passkey`, `email` (an
+/// email login channel, including the IMAP app password of its fallback),
+/// or the stored kind, lowercased.
+fn normalized_factor_kind(kind: &str) -> String {
+    let kind = kind.trim().to_ascii_lowercase();
+    if kind.contains("email") || kind.contains("imap") {
+        "email".to_string()
+    } else {
+        kind
+    }
+}
+
+fn factor_kind_rank(kind: &str) -> u8 {
+    match kind {
+        "totp" => 0,
+        "passkey" => 1,
+        "email" => 2,
+        _ => 3,
+    }
 }
 
 /// `GET /account-limits` and the SSE `snapshot` event.
@@ -273,6 +479,10 @@ pub struct AccountCredentialsUpdated {
     pub availability: AccountAvailability,
     /// Every device's facts, as now stored.
     pub credentials: Vec<AccountCredentialFacts>,
+    /// The account's credential summary after the change (AL4b); omitted by
+    /// a server that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_summary: Option<AccountCredentialSummary>,
     /// The server time of the event (Unix milliseconds).
     pub now_ms: i64,
 }
@@ -280,6 +490,159 @@ pub struct AccountCredentialsUpdated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn facts(device: &str, kind: Option<&str>, observed_at_ms: i64) -> AccountCredentialFacts {
+        AccountCredentialFacts {
+            device_id: device.into(),
+            signed_in: "signed_in".into(),
+            credential_kind: kind.map(str::to_string),
+            access_expires_at_ms: None,
+            refresh_expires_at_ms: None,
+            issued_token_expires_at_ms: None,
+            session_expires_at_ms: None,
+            plan_tier: None,
+            last_verified_at_ms: None,
+            last_verify_result: None,
+            refresh_urgency: None,
+            factors: Vec::new(),
+            observed_at_ms,
+            source: "credential_metadata".into(),
+        }
+    }
+
+    fn factor(kind: &str, label: &str) -> AccountCredentialFactor {
+        AccountCredentialFactor {
+            kind: kind.into(),
+            label: label.into(),
+            enrolled_at: 1,
+        }
+    }
+
+    /// Each registry kind maps to one plain kind and label; a Claude
+    /// long-lived token is a setup token, and a long-lived token that states
+    /// only an access expiry is a Google OAuth login.
+    #[test]
+    fn agent_credential_kinds_follow_the_registry_kind_the_agent_and_the_expiries() {
+        let kind = |agent: &str, facts: &AccountCredentialFacts| {
+            let summary = AccountCredentialSummary::of(agent, std::slice::from_ref(facts));
+            (
+                summary.agent_credential.kind,
+                summary.agent_credential.label,
+            )
+        };
+        let some = |kind: &str, label: &str| (Some(kind.to_string()), Some(label.to_string()));
+        assert_eq!(
+            kind("claude", &facts("d", Some("static-key"), 1)),
+            some("api_key", "API key")
+        );
+        assert_eq!(
+            kind("claude", &facts("d", Some("long-lived-issued-token"), 1)),
+            some("setup_token", "setup token")
+        );
+        assert_eq!(
+            kind("cursor", &facts("d", Some("long-lived-issued-token"), 1)),
+            some("issued_token", "issued token")
+        );
+        let mut google = facts("d", Some("long-lived-issued-token"), 1);
+        google.access_expires_at_ms = Some(5);
+        assert_eq!(kind("agy", &google), some("oauth_reusable", "OAuth"));
+        google.issued_token_expires_at_ms = Some(9);
+        assert_eq!(kind("agy", &google), some("issued_token", "issued token"));
+        assert_eq!(
+            kind("codex", &facts("d", Some("rotating-token"), 1)),
+            some("oauth", "OAuth")
+        );
+        assert_eq!(
+            kind("grok", &facts("d", Some("browser-session"), 1)),
+            some("browser_session", "browser session")
+        );
+        assert_eq!(kind("claude", &facts("d", None, 1)), (None, None));
+        assert_eq!(
+            kind("claude", &facts("d", Some("future-kind"), 1)),
+            (None, None)
+        );
+        let empty = AccountCredentialSummary::of("claude", &[]);
+        assert_eq!(empty.agent_credential.device_id, None);
+        assert!(!empty.soft.present);
+        assert!(empty.hard.factor_kinds.is_empty());
+        assert_eq!(empty.plan_tier_source, None);
+    }
+
+    /// The agent credential is the newest device's; the soft session is the
+    /// newest that holds one; the hard factors are the union of every
+    /// device's, deduplicated and in a fixed order; the plan's source is the
+    /// newest facts that state a plan.
+    #[test]
+    fn the_summary_picks_newest_credential_newest_session_and_every_factor() {
+        let mut laptop = facts("dev-laptop", Some("long-lived-issued-token"), 10);
+        laptop.session_expires_at_ms = Some(900);
+        laptop.plan_tier = Some("max".into());
+        laptop.source = "legacy_accounts_toml".into();
+        laptop.factors = vec![
+            factor("passkey", "desk"),
+            factor("totp", "phone"),
+            factor("imap-app-password", "imap-app-password"),
+        ];
+        let mut server = facts("dev-server", Some("rotating-token"), 20);
+        server.factors = vec![factor("totp", "phone"), factor("hardware-key", "hk")];
+        let summary = AccountCredentialSummary::of("claude", &[laptop.clone(), server]);
+        assert_eq!(summary.agent_credential.kind.as_deref(), Some("oauth"));
+        assert_eq!(
+            summary.agent_credential.device_id.as_deref(),
+            Some("dev-server")
+        );
+        assert_eq!(
+            summary.soft,
+            SoftCredentialSummary {
+                present: true,
+                expires_at_ms: Some(900),
+                device_id: Some("dev-laptop".into()),
+            }
+        );
+        assert_eq!(
+            summary.hard.factor_kinds,
+            ["totp", "passkey", "email", "hardware-key"]
+        );
+        assert_eq!(summary.hard.factor_count, 4, "the shared TOTP counts once");
+        assert_eq!(
+            summary.plan_tier_source.as_deref(),
+            Some("legacy_accounts_toml")
+        );
+
+        // A browser-session credential is a soft session even without a
+        // stated expiry.
+        let browser = facts("dev-b", Some("browser-session"), 1);
+        let summary = AccountCredentialSummary::of("grok", &[browser]);
+        assert!(summary.soft.present);
+        assert_eq!(summary.soft.expires_at_ms, None);
+        assert_eq!(summary.hard.factor_count, 0);
+    }
+
+    /// The summary is an optional addition: a list from a server that
+    /// predates it still parses, and an account without one serializes
+    /// exactly as before (no `credential_summary` key).
+    #[test]
+    fn the_credential_summary_is_optional_on_the_wire() {
+        let account = serde_json::json!({
+            "account_id": "claude:work-a", "agent": "claude", "name": "work-a",
+            "limit_provider": "anthropic", "plan_tier": null, "signed_in": "unknown",
+            "availability": {"state": "unknown", "available_at_ms": null,
+                             "reason": "no_source", "stale": false},
+            "windows": [], "credentials": [], "collectors": [],
+            "no_limit_source": false
+        });
+        let parsed: AccountLimits = serde_json::from_value(account.clone()).expect("old shape");
+        assert_eq!(parsed.credential_summary, None);
+        assert_eq!(serde_json::to_value(&parsed).expect("serialize"), account);
+        let update: AccountCredentialsUpdated = serde_json::from_value(serde_json::json!({
+            "account_id": "claude:work-a", "signed_in": "unknown", "plan_tier": null,
+            "availability": {"state": "unknown", "available_at_ms": null,
+                             "reason": null, "stale": false},
+            "credentials": [], "now_ms": 1
+        }))
+        .expect("old event shape");
+        assert_eq!(update.credential_summary, None);
+    }
 
     #[test]
     fn the_query_parses_its_documented_spellings_and_ignores_routing_hints() {

@@ -90,13 +90,50 @@ Agent Harbor never reads it, and the audit counts it as
 
 ### Entry types
 
-| `type`        | Purpose                          |
-| ------------- | -------------------------------- |
-| `system`      | System prompt (line 1)           |
-| `user`        | User messages (text blocks)      |
-| `reasoning`   | Thinking blocks                  |
-| `assistant`   | Model text + optional tool_calls |
-| `tool_result` | Tool output                      |
+| `type`              | Purpose                                      |
+| ------------------- | -------------------------------------------- |
+| `system`            | System prompt (line 1)                       |
+| `user`              | User messages (text blocks)                  |
+| `reasoning`         | Thinking blocks                              |
+| `assistant`         | Model text + optional tool_calls             |
+| `tool_result`       | Tool output                                  |
+| `backend_tool_call` | A tool the xAI API ran itself (`web_search`) |
+
+Agent Harbor's reader (`GrokSessionWatcher`) converts `user`, `reasoning`
+with summary text, `assistant`, `tool_result` and `backend_tool_call`. It
+converts the rest to no event, each for a reason that the import audit
+counts it under as `ignored` (`GrokSessionWatcher::no_event_reason`):
+`system` is `instructions`, a `reasoning` record with no summary text (only
+`encrypted_content`) is `unreadable-reasoning`, and a `user` record without
+text is `empty-content`. Any other type is handed on as `Unknown`.
+
+### Backend tool call structure
+
+Grok 1.0.52 writes one record when a server-side tool has finished; FSA1
+found two, both web searches, on gpu-server-002:
+
+```json
+{
+  "type": "backend_tool_call",
+  "kind": {
+    "tool_type": "web_search",
+    "id": "ws_…",
+    "status": "completed",
+    "action": {
+      "type": "search",
+      "query": "…",
+      "sources": [{ "type": "url", "url": "https://…" }]
+    }
+  }
+}
+```
+
+The record is both the call and its completion, so it converts to both, as
+Codex's hosted `web_search_call` does: a `ToolUse` of `tool_type` with the
+`kind.id` (or `grok-backend-<offset>`) and the action without its
+`sources` as arguments, and its `ToolResult`, the sources' URLs one per
+line, or the status when there are none (an error when it is `failed` or
+`error`). Until FSA2 round E it was `Unknown`.
 
 ### Tool call structure
 

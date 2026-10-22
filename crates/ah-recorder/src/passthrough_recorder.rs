@@ -4159,6 +4159,10 @@ mod tests {
         let human = "shim-file-write:/workspace/out.txt:12";
         let label = ah_rest_api_contract::encode_fs_snapshot_moment_label(fs_id, Some(human));
 
+        // The recorder appends every PTY data event to this buffer in the same
+        // step that feeds it to the AHR pipeline, so seeing the line here
+        // proves the pipeline's byte anchor has moved past it.
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
         let config = PassthroughRecorderConfig {
             command: "sh".to_string(),
             args: vec![
@@ -4166,6 +4170,7 @@ mod tests {
                 "printf 'line one\\r\\n'; sleep 30".to_string(),
             ],
             out_file: Some(ahr.clone()),
+            output_buffer: Some(Arc::clone(&output)),
             session_socket_grace_period_ms: 0,
             pty_cols: 80,
             pty_rows: 24,
@@ -4183,9 +4188,29 @@ mod tests {
                 let shutdown = recorder.shutdown_handle();
                 let task = tokio::task::spawn_local(async move { recorder.run().await });
 
-                // Let the `printf` output flow through the pipeline so the moment
-                // anchors past byte 0 (deterministic: the command sleeps 30s).
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                // Wait until the `printf` output has flowed through the pipeline
+                // so the moment anchors past byte 0. A fixed 400 ms sleep here
+                // lost the race whenever the full suite was starting dozens of
+                // other PTY children at the same moment: the moment was written
+                // before the child's first byte, at offset 0. The command sleeps
+                // 30 s after printing, so nothing else moves the anchor; the
+                // bound only turns a hang into a failure.
+                let started = std::time::Instant::now();
+                loop {
+                    if output
+                        .lock()
+                        .expect("output buffer lock")
+                        .windows(b"line one".len())
+                        .any(|window| window == b"line one")
+                    {
+                        break;
+                    }
+                    assert!(
+                        started.elapsed() < Duration::from_secs(20),
+                        "the child's output never reached the recorder"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 tx.send(RecorderSnapshotMoment {
                     label: injected_label,
                     ts_ns: Some(123_456),

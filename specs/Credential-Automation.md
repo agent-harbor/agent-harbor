@@ -256,7 +256,7 @@ interactive login or `grok login`):**
   consumer), minting/importing on a vault-enrolled device or passing `--include-rotating` on
   `ah credentials push` / `sync` seals and transfers the credential while emitting an explicit
   refresh-token reuse warning.
-- ☐ **Held by a remote LLM proxy (single holder).** A Codex ChatGPT or `grok login` login can
+- ✓ **Held by a remote LLM proxy (single holder).** A Codex ChatGPT or `grok login` login can
   instead be taken into custody by the remote LLM proxy host (`ah credentials add` or `import` on
   the proxy's credential store, or `push` from a device and `pull` on that host): that host's
   credential store becomes the only holder, the proxy refreshes the login itself (serialized, with
@@ -600,7 +600,7 @@ Serves: CRED-AREQ7.
 
 ## Planned Changes
 
-- ☐ **Single-holder ownership of rotating logins through the remote LLM proxy** (Codex ChatGPT,
+- ✓ **Single-holder ownership of rotating logins through the remote LLM proxy** (Codex ChatGPT,
   `grok login`): custody through the existing `add`/`import`/`push`/`pull` on the proxy's
   credential store, proxy-side refresh with a write-ahead journal, retirement
   of every other copy, holder tombstones in the vault and `held_accounts` in the proxy

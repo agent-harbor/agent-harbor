@@ -502,3 +502,98 @@ async fn consent_page_issues_a_token_that_names_the_accounts_organization() {
     assert_eq!(page.matches("data-testid=\"consent-approve\"").count(), 2);
     handle.abort();
 }
+
+/// Account Limits Dashboard AL8: the usage fixtures answer their default
+/// bodies to a bearer credential and 401 without one, answer a scripted
+/// drifted, throttled or gzip-encoded reply, and count calls per endpoint.
+#[tokio::test]
+async fn usage_fixtures_serve_scripted_usage_bodies() {
+    use ah_cred_test_server::usage::{
+        UsageFixture, UsageReply, UsageScript, anthropic_usage_body, chatgpt_usage_body,
+        gemini_quota_body,
+    };
+    use std::io::Read as _;
+
+    let (base, handle) = start(ServerConfig::default()).await;
+    // No automatic decompression: the gzip leg reads the encoded bytes.
+    let client = reqwest::Client::builder().no_gzip().build().expect("client");
+    let call = |fixture: UsageFixture, bearer: bool| {
+        let request = match fixture {
+            UsageFixture::Anthropic => client.get(format!("{base}/api/oauth/usage")),
+            UsageFixture::Chatgpt => client.get(format!("{base}/backend-api/wham/usage")),
+            UsageFixture::Gemini => client
+                .post(format!("{base}/v1internal:retrieveUserQuota"))
+                .json(&serde_json::json!({"project": "fixture-project"})),
+        };
+        let request = if bearer {
+            request.bearer_auth("invented-usage-credential")
+        } else {
+            request
+        };
+        async move { request.send().await.expect("usage request") }
+    };
+
+    for (fixture, expected) in [
+        (UsageFixture::Anthropic, anthropic_usage_body()),
+        (UsageFixture::Chatgpt, chatgpt_usage_body()),
+        (UsageFixture::Gemini, gemini_quota_body()),
+    ] {
+        let response = call(fixture, true).await;
+        assert_eq!(response.status(), 200, "{fixture:?}");
+        let body: serde_json::Value = response.json().await.expect("usage body");
+        assert_eq!(body, expected, "{fixture:?}");
+        assert_eq!(call(fixture, false).await.status(), 401, "{fixture:?}");
+    }
+
+    let script = UsageScript::default()
+        .with(UsageFixture::Anthropic, UsageReply::drifted())
+        .with(UsageFixture::Chatgpt, UsageReply::throttled(120))
+        .with(
+            UsageFixture::Gemini,
+            UsageReply::json(gemini_quota_body()).gzipped(),
+        );
+    let response = client
+        .post(format!("{base}/api/usage/script"))
+        .json(&script)
+        .send()
+        .await
+        .expect("script");
+    assert_eq!(response.status(), 204);
+
+    let drifted: serde_json::Value =
+        call(UsageFixture::Anthropic, true).await.json().await.expect("drifted body");
+    assert!(drifted.get("five_hour").is_none());
+    let throttled = call(UsageFixture::Chatgpt, true).await;
+    assert_eq!(throttled.status(), 429);
+    assert_eq!(throttled.headers()["retry-after"], "120");
+    let gzipped = call(UsageFixture::Gemini, true).await;
+    assert_eq!(gzipped.headers()["content-encoding"], "gzip");
+    let encoded = gzipped.bytes().await.expect("gzip body");
+    let mut decoded = String::new();
+    flate2::read::GzDecoder::new(&encoded[..])
+        .read_to_string(&mut decoded)
+        .expect("a gzip body");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&decoded).expect("json"),
+        gemini_quota_body()
+    );
+
+    // Setting the script resets the counts.
+    let calls: std::collections::BTreeMap<String, u64> = client
+        .get(format!("{base}/api/usage/calls"))
+        .send()
+        .await
+        .expect("calls")
+        .json()
+        .await
+        .expect("calls body");
+    assert_eq!(
+        calls,
+        std::collections::BTreeMap::from([
+            ("anthropic".to_string(), 1),
+            ("chatgpt".to_string(), 1),
+            ("gemini".to_string(), 1),
+        ])
+    );
+    handle.abort();
+}

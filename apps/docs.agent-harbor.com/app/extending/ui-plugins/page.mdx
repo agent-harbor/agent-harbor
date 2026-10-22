@@ -1,0 +1,276 @@
+---
+title: Workspace & Task UI Plugins
+description: Build custom WebUI HTML panels, TUI ANSI frames, actionable Smart Inbox items, and composable service interfaces using the Agent Harbor Plugin Framework.
+---
+
+import { Callout } from 'nextra/components';
+
+# Workspace & Task UI Plugins (`ah-plugin.json`)
+
+The **Plugin Framework** lets human developers and AI agents extend Agent Harbor's surfaces—starting with the Analytics screen, dashboard Smart Inbox, and workspace panels—by shipping installable UI and service plugins.
+
+A plugin declares typed **contributions** to host-defined **extension points**, renders live content for host-allocated layout regions (**boxes**)—**HTML fragments** on the WebUI and **ANSI terminal frames** on the TUI—and composes with other plugins through versioned **service interfaces** (`forge.provider`, `ci.provider`).
+
+<Callout type="warning">
+  **Experimental Feature Gate (`experimental.plugins`)**: The Plugin Framework ships **off by
+  default** behind the `experimental.plugins` configuration flag (`crates/config-core`). While the
+  **v1 wire contract** (`1.0`, pinned in `fixtures/v1-baseline/contract-v1.json`) is frozen with an
+  additive backward-compatibility guarantee across `1.x` minor versions, only deployments that opt
+  into `experimental.plugins` load plugins.
+</Callout>
+
+---
+
+## Packaging: Connecting `extension.toml` to `ah-plugin.json`
+
+UI plugins are distributed inside an [Extension](/extending/extensions) via the `[[ui_plugins]]` table in `extension.toml`. Each `[[ui_plugins]]` entry points to a package-relative directory containing an `ah-plugin.json` manifest:
+
+```toml
+# extension.toml
+name        = "repo-stats"
+title       = "Repository Stats"
+version     = "1.0.0"
+description = "Per-repo throughput, review latency, and CI health."
+
+[[ui_plugins]]
+path = "ui/repo-stats"   # Directory containing ah-plugin.json
+```
+
+Enabling the Extension (`extensions.repo-stats.enabled = true` or `ah extensions add repo-stats --from ./repo-stats`) enables both its agent-affecting parts and its `[[ui_plugins]]` under a single configuration key.
+
+---
+
+## Complete `ah-plugin.json` Manifest Examples
+
+A plugin manifest is a static declaration of the surfaces it supports (`web`, `tui`), the service interfaces it `consumes` or `provides`, the UI `contributes` it registers, and the `capabilities` (`data`, `timeseries`, `network`, `secrets`, `webhook`) it requests from the host.
+
+### 1. Aggregator UI Plugin (`repo-stats`)
+
+`repo-stats` is platform-agnostic: it owns **no secrets** and no GitHub/GitLab network code. Instead, it consumes `forge.provider` and `ci.provider` services and contributes an OSS `panel` and actionable `inboxItems`:
+
+```json
+{
+  "id": "repo-stats",
+  "version": "0.3.0",
+  "experimental": true,
+  "surfaces": ["web", "tui"],
+  "consumes": [
+    { "interface": "forge.provider", "version": "^1", "cardinality": "many" },
+    { "interface": "ci.provider", "version": "^1", "cardinality": "many" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "repo-overview",
+        "title": "Repository Stats",
+        "minSize": { "w": 40, "h": 12 }
+      }
+    ],
+    "inboxItems": [
+      {
+        "id": "review-waiting",
+        "kinds": ["pr.review-requested", "ci.broken"]
+      }
+    ]
+  },
+  "capabilities": {
+    "data": ["read"],
+    "timeseries": true
+  }
+}
+```
+
+### 2. Service Provider Plugin (`github`)
+
+A provider plugin holds the credentials, network egress allowlist, and webhook capability, and exposes a typed service interface (`forge.provider`) to any consumer plugin:
+
+```json
+{
+  "id": "github",
+  "version": "1.2.0",
+  "provides": [
+    {
+      "interface": "forge.provider",
+      "version": "1.2",
+      "impl": "GithubForge"
+    }
+  ],
+  "capabilities": {
+    "network": ["api.github.com"],
+    "secrets": ["github_token"],
+    "webhook": true
+  }
+}
+```
+
+### 3. Commercial Activity-Feed Plugin (`work-activity`)
+
+Plugins that contribute to commercial-tier extension points (such as `activityFeed`) are loaded only on commercial platform deployments:
+
+```json
+{
+  "id": "work-activity",
+  "version": "0.1.0",
+  "experimental": true,
+  "surfaces": ["web"],
+  "consumes": [{ "interface": "forge.provider", "version": "^1", "cardinality": "many" }],
+  "contributes": {
+    "activityFeed": [
+      {
+        "id": "user-activity",
+        "kinds": ["review.performed", "issue.created"]
+      }
+    ]
+  }
+}
+```
+
+---
+
+## Catalog of Extension Points
+
+The v1 contract freezes four extension points:
+
+| Extension Point     | Manifest Key               | Tier       | Layout & Ownership                                                                                                                                                                                   |
+| :------------------ | :------------------------- | :--------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`panel`**         | `contributes.panels`       | OSS Core   | Large free-rendered box laid out in a responsive grid on the WebUI and stacked/tabbed `Rect` panes in `ah-tui`. The host owns the scope tab strip (`session` / `project` / `global`) and time range. |
+| **`inbox-item`**    | `contributes.inboxItems`   | OSS Core   | Actionable attention cards (`actions[]`: open, approve, snooze, dismiss; `state`: pending, done, dismissed) added to the dashboard **Input-Required inbox** alongside agent sessions needing input.  |
+| **`slot`**          | `contributes.slots`        | OSS Core   | Compact inline status box embedded in a host-managed header or toolbar location.                                                                                                                     |
+| **`activity-feed`** | `contributes.activityFeed` | Commercial | Informational per-user activity items (`review.performed`, `issue.created`) rendered in the per-user activity feed with host-enforced sanitization.                                                  |
+
+---
+
+## Dual-Surface Frame Protocol (WebUI HTML + TUI ANSI)
+
+Agent Harbor uses a single live **Frame Protocol** across both graphical and terminal interfaces while preserving surface-native fidelity:
+
+### WebUI Surface (`panel/web/frame`)
+
+1. The plugin runs out-of-process in the Plugin Host and emits an HTML fragment whenever its state updates.
+2. The WebUI client runtime **morphs** the HTML fragment into the contribution's allocated box (`morph: "outer" | "inner"` via DOM morphing, preserving focus, form inputs, and scroll position).
+3. **Declarative Event Round-Trip**: HTML elements use `data-ah-action` and `data-ah-model` attributes (similar to Phoenix LiveView):
+   ```html
+   <div class="ah-panel-card">
+     <header>
+       <h4>Repository Throughput</h4>
+       <select data-ah-model="range">
+         <option value="7d">Last 7 days</option>
+         <option value="30d" selected>Last 30 days</option>
+       </select>
+       <button data-ah-action="refresh">Refresh</button>
+     </header>
+     <table>
+       <tr>
+         <td>Merged PRs</td>
+         <td>42</td>
+       </tr>
+       <tr>
+         <td>CI Pass Rate</td>
+         <td>98.4%</td>
+       </tr>
+     </table>
+   </div>
+   ```
+4. **Strict Browser Trust Boundary**: Plugin JavaScript **never** runs in the browser context. The browser receives only sanitized HTML fragments and delegates `data-ah-action` / `data-ah-model` events back to the plugin over the host channel.
+
+### Terminal TUI Surface (`panel/tui/frame`)
+
+1. `ah-tui` allocates each visible contribution a ratatui `Rect` and sends `contribution/open` (and `contribution/resize` when terminal dimensions change) with `box: { w, h }`.
+2. The plugin renders an **ANSI terminal frame** (`ansi` byte stream or structured `cells` buffer) sized to `{ w, h }`.
+3. `ah-tui` runs a virtual terminal (VT) parser over the output and composites the resulting cell grid into the `Rect`—guaranteeing a plugin can never draw outside its allocated box.
+4. When a user focuses the pane in `ah-tui`, key events are forwarded to the plugin via `contribution/event`.
+
+---
+
+## Plugin Wire Protocol Reference (JSON-RPC v1.0)
+
+Communication between the Plugin Host and the Rust core runs over stdio or WebSocket and is negotiated at `hello`:
+
+```text
+Host → Core
+  hello                 { protocol: "1", plugins: [{ id, version, contributes, consumes, provides, capabilities }] }
+  panel/web/frame       { contributionId, viewer, html, morph: "outer" | "inner" }
+  panel/tui/frame       { contributionId, viewer, ansi | cells, cursor? }
+  activity/item         { contributionId, item: { kind, sortKey, ts, title, body, links, frame? } }
+  inbox/upsert          { contributionId, item: { kind, title, body, urgency, actions, state, links, ts } }
+  inbox/retract         { contributionId, itemId }
+  data/subscribe        { scope: "session" | "project" | "global", id?, metrics: [...] }
+  data/query            { ... }                          // One-shot rollup read
+  timeseries/append     { series, points: [{ labels, value, unit?, ts }] }
+  timeseries/query      { series, scope, range, rollup }
+
+Core → Host
+  contribution/open     { contributionId, surface, viewer, box: { w, h }, scope, timeRange, theme }
+  contribution/event    { contributionId, surface, event: { type: "action" | "input" | "key", name, value } }
+  contribution/resize   { contributionId, box }
+  contribution/close    { contributionId }
+  data/sample           { ... }                          // Streamed metric samples
+  service/invoke        { requestId, interface, method, args }   // Broker → provider
+  service/result        { requestId, value | error }
+```
+
+### Example Wire Exchange
+
+When a user opens a panel in the WebUI and clicks a `data-ah-action="refresh"` button:
+
+```json
+// 1. Core → Host: open contribution box
+{
+  "method": "contribution/open",
+  "params": {
+    "contributionId": "repo-stats:repo-overview",
+    "surface": "web",
+    "viewer": "user_01J9Z",
+    "box": { "w": 80, "h": 24 },
+    "scope": "project",
+    "timeRange": "30d",
+    "theme": "dark"
+  }
+}
+
+// 2. Host → Core: emit initial HTML frame
+{
+  "method": "panel/web/frame",
+  "params": {
+    "contributionId": "repo-stats:repo-overview",
+    "viewer": "user_01J9Z",
+    "morph": "inner",
+    "html": "<div class=\"p-4\"><h3>CI Pass Rate: 98.4%</h3><button data-ah-action=\"refresh\">Refresh</button></div>"
+  }
+}
+
+// 3. Core → Host: forward user interaction
+{
+  "method": "contribution/event",
+  "params": {
+    "contributionId": "repo-stats:repo-overview",
+    "surface": "web",
+    "event": { "type": "action", "name": "refresh", "value": null }
+  }
+}
+```
+
+---
+
+## CI Custom Metrics & Agent-Authored Verification Panels
+
+Agents and CI jobs can feed per-file custom time-series metrics directly into UI panels without shipping a separate database by writing JSONL records to `.ah/metrics/*.jsonl`:
+
+```json
+{ "metric": "coverage.line", "value": 87.4, "unit": "percent", "file": "src/router.rs", "labels": { "project": "core" }, "ts": "2026-07-17T10:03:00Z" }
+{ "metric": "bundle.bytes", "value": 148213, "unit": "bytes", "file": "webui/app/dist/index.js", "labels": { "project": "webui" } }
+```
+
+### Step-by-Step: How an Agent Builds a Custom Verification Panel
+
+When an agent is optimizing performance or tracking test coverage on a task, it can create and register a custom panel in three steps:
+
+1. **Create the Extension and UI Plugin Manifests**:
+   Create `extensions/perf-panel/extension.toml` with a `[[ui_plugins]]` entry pointing to `ui/perf-panel/ah-plugin.json` declaring `contributes.panels` and `capabilities = { "timeseries": true }`.
+2. **Emit Metric Artifacts to `.ah/metrics/`**:
+   Have the benchmark script write per-file latency or bundle-size records to `.ah/metrics/bench.jsonl`, which the collector ingests into the host `timeseries` store keyed by `(plugin, project, file, metric)`.
+3. **Register the Extension in the Workspace**:
+   ```bash
+   ah extensions add perf-panel --from ./extensions/perf-panel
+   ```
+   Both the WebUI (`GET /api/v1/plugin/frames`) and `ah-tui` (`GET /api/v1/plugin/tui-frames`) immediately stream the live frames for the active tenant/workspace.

@@ -1790,6 +1790,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "dirs 5.0.1",
+ "flate2",
  "hmac",
  "jsonwebtoken 10.4.0",
  "p256",
@@ -11927,6 +11928,8 @@ dependencies = [
  "async-openai",
  "axum 0.8.9",
  "base64 0.22.1",
+ "brotli 8.0.3",
+ "brotli-decompressor 5.0.1",
  "bytes",
  "chrono",
  "ci-skip-tracker",
@@ -11970,6 +11973,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "x509-parser 0.16.0",
+ "zstd",
 ]
 
 [[package]]

@@ -54,9 +54,9 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
-    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
-    reopen_session_file_if_size_changed,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
+    SessionWatcherResult, reopen_session_file_if_size_changed,
 };
 
 // Re-export Codex session entry types for parsing
@@ -64,6 +64,11 @@ use crate::codex_session::{
     CodexContentBlock, CodexMessagePayload, CodexRolloutItem, CodexRolloutLine,
 };
 use serde::Deserialize as _;
+
+/// The description of the `Unknown` event a `<turn_aborted>` user-message
+/// fragment becomes; [`CodexSessionWatcher::carried_reason`] recognises it
+/// by this.
+const TURN_ABORTED_DESCRIPTION: &str = "Codex turn_aborted";
 
 /// Why a Codex rollout record deliberately projects to no event.
 ///
@@ -490,7 +495,7 @@ impl InjectedFragment {
                 }],
             },
             Self::TurnAborted => vec![SessionEntryType::Unknown {
-                description: "Codex turn_aborted".into(),
+                description: TURN_ABORTED_DESCRIPTION.into(),
             }],
             Self::SubagentNotification => vec![Self::subagent_notification(text).map_or_else(
                 || SessionEntryType::Unknown {
@@ -659,6 +664,49 @@ impl CodexSessionWatcher {
         match Self::project_value(0, "", record) {
             Ok(projected) if projected.events.is_empty() => projected.no_event_reason,
             Ok(_) | Err(_) => None,
+        }
+    }
+
+    /// Why `record`, one parsed rollout line that this reader hands on only
+    /// as `Unknown` events, is not converted, or `None` when it converts,
+    /// projects to no event ([`Self::no_event_reason`]), or is of a type
+    /// the reader does not know.
+    ///
+    /// These are the records `docs/research/Codex-Session-File-Format.md`
+    /// keeps as `Unknown` with their raw line on purpose ("Event messages",
+    /// "Injected user messages"): `event_msg/task_complete` and a
+    /// `<turn_aborted>` fragment end a turn ([`IgnoredRecordReason::TurnBoundary`]),
+    /// `event_msg/thread_rolled_back` undoes turns
+    /// ([`IgnoredRecordReason::Rollback`]), and `event_msg/error` is an error
+    /// Codex showed ([`IgnoredRecordReason::ErrorNotice`]). The import audit
+    /// counts them as `ignored` under that reason, so that `unknown` is only
+    /// what the reader does not recognise.
+    pub fn carried_reason(record: &serde_json::Value) -> Option<IgnoredRecordReason> {
+        let projected = Self::project_value(0, "", record).ok()?;
+        let unknown_only = !projected.events.is_empty()
+            && projected
+                .events
+                .iter()
+                .all(|event| matches!(event.entry_type, SessionEntryType::Unknown { .. }));
+        if !unknown_only {
+            return None;
+        }
+        let payload_type = record.pointer("/payload/type").and_then(serde_json::Value::as_str);
+        match (
+            record.get("type").and_then(serde_json::Value::as_str),
+            payload_type,
+        ) {
+            (Some("event_msg"), Some("task_complete")) => Some(IgnoredRecordReason::TurnBoundary),
+            (Some("event_msg"), Some("thread_rolled_back")) => Some(IgnoredRecordReason::Rollback),
+            (Some("event_msg"), Some("error")) => Some(IgnoredRecordReason::ErrorNotice),
+            _ if projected.events.iter().all(|event| {
+                matches!(&event.entry_type, SessionEntryType::Unknown { description }
+                    if description == TURN_ABORTED_DESCRIPTION)
+            }) =>
+            {
+                Some(IgnoredRecordReason::TurnBoundary)
+            }
+            _ => None,
         }
     }
 
@@ -1792,7 +1840,9 @@ impl CodexSessionWatcher {
                         running.store(false, Ordering::Relaxed);
                         return;
                     }
-                    match reopen_session_file_if_size_changed(&session_path, current_offset).await {
+                    match reopen_session_file_if_size_changed(&session_path, &file, current_offset)
+                        .await
+                    {
                         Ok(Some((reopened, resume_offset))) => {
                             file = reopened;
                             offset.store(resume_offset, Ordering::Relaxed);
@@ -2182,6 +2232,54 @@ mod tests {
             let events = watcher.parse_entry(0, &json).expect("Should parse");
             assert!(events.is_empty(), "{record_type} should not emit evidence");
         }
+    }
+
+    /// FSA2 round E (FSA1 class 10): the records this reader keeps as
+    /// `Unknown` on purpose name their reason, so the import audit counts
+    /// them as `ignored` and `unknown` stays "not recognised". A record that
+    /// converts, one that projects to no event (which has its own
+    /// `no_event_reason`) and one of a type the reader does not know name
+    /// none.
+    #[test]
+    fn class10_turn_rollback_and_error_markers_name_their_reason() {
+        let reason = |line: &str| {
+            CodexSessionWatcher::carried_reason(&serde_json::from_str(line).expect("JSON"))
+                .map(IgnoredRecordReason::as_str)
+        };
+        let user = |text: &str| {
+            serde_json::json!({"type": "response_item", "payload": {"type": "message",
+                "role": "user", "content": [{"type": "input_text", "text": text}]}})
+            .to_string()
+        };
+        assert_eq!(
+            reason(
+                r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"a"}}"#
+            ),
+            Some("turn-boundary")
+        );
+        assert_eq!(
+            reason(r#"{"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}"#),
+            Some("rollback")
+        );
+        assert_eq!(
+            reason(r#"{"type":"event_msg","payload":{"type":"error","message":"a"}}"#),
+            Some("error-notice")
+        );
+        assert_eq!(
+            reason(&user("<turn_aborted>\nstop\n</turn_aborted>")),
+            Some("turn-boundary")
+        );
+        assert_eq!(reason(&user("a prompt")), None, "a prompt converts");
+        assert_eq!(
+            reason(r#"{"type":"turn_context","payload":{"cwd":"/w"}}"#),
+            None,
+            "no event: CodexNoEventReason names it"
+        );
+        assert_eq!(
+            reason(r#"{"type":"arbitrary_runtime_record","payload":{"opaque":true}}"#),
+            None,
+            "a type the reader does not know stays unknown"
+        );
     }
 
     /// Codex 0.153.3 writes token accounting after model responses. It must not

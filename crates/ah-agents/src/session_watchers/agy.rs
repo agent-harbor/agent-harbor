@@ -76,6 +76,7 @@ use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
     SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
 };
+use crate::agy_session::TOOL_RESULT_TYPES;
 use crate::agy_session::overlay::{OverlayStats, TranscriptOverlay};
 use crate::agy_session::source::database_of_transcript;
 use crate::agy_session::trajectory::{self, AgyStoreKind};
@@ -136,42 +137,23 @@ fn decode_tool_args(args: Option<&Value>) -> Value {
     Value::Object(decoded)
 }
 
-/// The step types `agy` writes for the result of a tool call. `agy` names
-/// them after the tool that ran rather than tagging them with a shared
-/// "result" type, so the set is closed and kept in sync with the research
-/// doc. A trajectory store also names the call a step answers
-/// (`tool_call`), which makes any step type a result; see
-/// [`AntiGravitySessionWatcher`].
-const TOOL_RESULT_TYPES: &[&str] = &[
-    "VIEW_FILE",
-    "RUN_COMMAND",
-    "GREP_SEARCH",
-    "CODE_ACTION",
-    "LIST_DIRECTORY",
-    "FIND",
-    "SEARCH_WEB",
-    "READ_URL_CONTENT",
-    "INVOKE_SUBAGENT",
-    "GENERIC",
-];
-
 /// Why the converter deliberately projects an AntiGravity step to no event.
 ///
 /// Each is a documented skip, so `ah session-file audit` can tell a record
 /// skipped by design from a lost one
 /// (`docs/research/AntiGravity-Session-File-Format.md`, "Steps that convert
-/// to no event"). `SYSTEM_MESSAGE`, `CHECKPOINT` and `ERROR_MESSAGE` also
-/// project to nothing; their decision belongs to FSA2's class 10 and they
-/// are not named here yet.
+/// to no event"). `SYSTEM_MESSAGE`, `CHECKPOINT` and `ERROR_MESSAGE` were
+/// decided in FSA2 round E (FSA1 class 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AntiGravityNoEventReason {
     /// `CONVERSATION_HISTORY`: the digest of *other*, earlier conversations
     /// `agy` injects as context. It is not a turn of this conversation, and
     /// indexing it would make this session match the other sessions' text.
     PriorConversationDigest,
-    /// `EPHEMERAL_MESSAGE`, `KNOWLEDGE_ARTIFACTS`, `DIRECTORY_RULES`: context
-    /// the harness injects for one model call (reminders, knowledge items,
-    /// rule files), not a turn.
+    /// `SYSTEM_MESSAGE`, `EPHEMERAL_MESSAGE`, `KNOWLEDGE_ARTIFACTS`,
+    /// `DIRECTORY_RULES`: prompt scaffolding and context the harness injects
+    /// for one model call (reminders, knowledge items, rule files), not a
+    /// turn.
     InjectedContext,
     /// A user, planner or question step with no text and no calls: a step
     /// whose content was cleared (`status` `CLEARED`) or never generated.
@@ -179,6 +161,14 @@ pub enum AntiGravityNoEventReason {
     /// `CODE_ACKNOWLEDGEMENT` without written feedback: the user accepted or
     /// rejected an edit in the IDE; the decision has no text to convert.
     CodeAcknowledgement,
+    /// `CHECKPOINT`: the summary `agy` writes when it truncates the context,
+    /// a model-written digest of earlier steps of this same conversation,
+    /// which the transcript holds in full.
+    CompactionSummary,
+    /// `ERROR_MESSAGE` that answers no call: an internal model-retry
+    /// diagnostic (`error`), neither the user's nor the model's message. One
+    /// that names its call is that call's failed result and converts.
+    ErrorNotice,
 }
 
 impl AntiGravityNoEventReason {
@@ -189,6 +179,8 @@ impl AntiGravityNoEventReason {
             Self::InjectedContext => "injected-context",
             Self::EmptyStep => "empty-step",
             Self::CodeAcknowledgement => "code-acknowledgement",
+            Self::CompactionSummary => "compaction-summary",
+            Self::ErrorNotice => "error-notice",
         }
     }
 }
@@ -344,9 +336,11 @@ impl AntiGravitySessionWatcher {
         }
         match kind {
             "CONVERSATION_HISTORY" => Some(AntiGravityNoEventReason::PriorConversationDigest),
-            "EPHEMERAL_MESSAGE" | "KNOWLEDGE_ARTIFACTS" | "DIRECTORY_RULES" => {
+            "SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE" | "KNOWLEDGE_ARTIFACTS" | "DIRECTORY_RULES" => {
                 Some(AntiGravityNoEventReason::InjectedContext)
             }
+            "CHECKPOINT" => Some(AntiGravityNoEventReason::CompactionSummary),
+            "ERROR_MESSAGE" => Some(AntiGravityNoEventReason::ErrorNotice),
             "CODE_ACKNOWLEDGEMENT" if text_field(record, "content").is_none() => {
                 Some(AntiGravityNoEventReason::CodeAcknowledgement)
             }
@@ -1425,6 +1419,46 @@ mod tests {
         );
     }
 
+    /// FSA2 round E (FSA1 class 10): the system steps that FSA1 found
+    /// converting to nothing without a reason now name one, so the audit
+    /// counts them as `ignored`. An `ERROR_MESSAGE` that answers a call is
+    /// the call's failed result, and names none.
+    #[test]
+    fn class10_system_checkpoint_and_error_steps_name_their_reason() {
+        let reason = |line: &str| {
+            AntiGravitySessionWatcher::no_event_reason(&serde_json::from_str(line).unwrap())
+                .map(AntiGravityNoEventReason::as_str)
+        };
+        let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
+        for (line, expected) in [
+            (
+                r#"{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"x"}"#,
+                "injected-context",
+            ),
+            (
+                r#"{"step_index":2,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","content":"x"}"#,
+                "compaction-summary",
+            ),
+            (
+                r#"{"step_index":3,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"x"}"#,
+                "error-notice",
+            ),
+        ] {
+            assert_eq!(reason(line), Some(expected), "{line}");
+            assert!(
+                watcher.parse_entry_for_test(0, line).expect("parses").is_empty(),
+                "a step with a reason converts to nothing: {line}"
+            );
+        }
+        assert_eq!(
+            reason(
+                r#"{"step_index":4,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"x","tool_call":{"id":"c1","name":"run_command"}}"#
+            ),
+            None,
+            "a failed result converts"
+        );
+    }
+
     /// A planner step with two calls: its results take the calls in order,
     /// each under its own positional ID.
     #[test]
@@ -1809,6 +1843,137 @@ mod tests {
         assert!(
             raw(5).contains(r#""record_origin":"transcript""#),
             "{}",
+            log.hint()
+        );
+    }
+
+    /// FSA2m residual (failed before the fix: only the store's own data
+    /// root was searched for its transcript, so the cleared prompt, thinking
+    /// and file content were lost): a store in the IDE's root is filled from
+    /// the lossy transcript the CLI wrote in its own root.
+    #[tokio::test]
+    async fn a_store_is_filled_from_the_transcript_in_another_root() {
+        let log = TestLog::new("store-filled-across-roots");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = "d2111111-2222-4333-8444-555555555555";
+        write_lossy_transcript(
+            &dir.path().join("antigravity-cli"),
+            id,
+            CLEARED_STORE_TRANSCRIPT,
+        );
+        let db = dir
+            .path()
+            .join("antigravity-ide")
+            .join("conversations")
+            .join(format!("{id}.db"));
+        store_fixture::write_database(&db, id, &cleared_store_steps());
+
+        let events = read_all(&db).await;
+        let summary: Vec<String> = events.iter().map(|e| summarize(&e.entry_type)).collect();
+        log.note(format!("{summary:#?}"));
+        assert_eq!(
+            summary,
+            vec![
+                "user:Show the notes",
+                "thinking:Reading the notes.",
+                "call:view_file:call-view",
+                "result:call-view:notes, cut:ok",
+                "agent:Done.",
+                "agent:A step the store lags behind.",
+            ],
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// FSA2m residual (failed before the fix: a recorded call that matched
+    /// neither its executing step, its arguments nor a unique tool name
+    /// accounted for no transcript call, so both calls were regained and the
+    /// recorded one was announced a third time by its own step): a cleared
+    /// planner step made two `run_command` calls, the transcript lags the
+    /// store by the second call's step (so position says nothing), and the
+    /// store records the second call with arguments rendered unlike the
+    /// transcript's. The recorded call accounts for one of the two, so each
+    /// call is announced exactly once.
+    #[tokio::test]
+    async fn a_call_matched_by_nothing_exact_is_still_announced_once() {
+        let log = TestLog::new("store-call-announced-once");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("antigravity");
+        let id = "d3111111-2222-4333-8444-555555555555";
+        write_lossy_transcript(
+            &root,
+            id,
+            concat!(
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRun both\n</USER_REQUEST>"}"#,
+                "\n",
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"a\""}},{"name":"run_command","args":{"CommandLine":"\"b\""}}]}"#,
+                "\n",
+                r#"{"step_index":2,"source":"MODEL","type":"RUN_COMMAND","status":"DONE","content":"a out"}"#,
+                "\n",
+            ),
+        );
+        let step = |step_type: i32, status: i32, source: i32, offset: i64| FixtureStep {
+            step_type,
+            status,
+            source,
+            created_at: 1_700_000_000 + offset,
+            ..FixtureStep::default()
+        };
+        let db = root.join("conversations").join(format!("{id}.db"));
+        store_fixture::write_database(
+            &db,
+            id,
+            &[
+                step(
+                    step_type::USER_INPUT,
+                    status::CLEARED,
+                    source::USER_EXPLICIT,
+                    0,
+                ),
+                step(
+                    step_type::PLANNER_RESPONSE,
+                    status::CLEARED,
+                    source::MODEL,
+                    1,
+                ),
+                step(step_type::RUN_COMMAND, status::CLEARED, source::MODEL, 2),
+                FixtureStep {
+                    answers: Some((
+                        "call-b".to_string(),
+                        "run_command".to_string(),
+                        r#"{"CommandLine":"\"b\"","Cwd":"\"/w\""}"#.to_string(),
+                    )),
+                    ..step(step_type::RUN_COMMAND, status::CLEARED, source::MODEL, 3)
+                },
+            ],
+        );
+
+        let events = read_all(&db).await;
+        let summary: Vec<String> = events.iter().map(|e| summarize(&e.entry_type)).collect();
+        log.note(format!("{summary:#?}"));
+        assert_eq!(
+            summary,
+            vec![
+                "user:Run both",
+                "call:run_command:agy:1:0",
+                "result:agy:1:0:a out:ok",
+                "call:run_command:call-b",
+                "result:call-b::ok",
+            ],
+            "{}",
+            log.hint()
+        );
+        // The regained call is the one the store does not record, `a`
+        // (counting by name alone regained `b` and paired it with `a`'s
+        // result).
+        assert!(
+            matches!(
+                &events[1].entry_type,
+                SessionEntryType::ToolUse { args, .. } if args["CommandLine"] == "a"
+            ),
+            "{:?}; {}",
+            events[1].entry_type,
             log.hint()
         );
     }

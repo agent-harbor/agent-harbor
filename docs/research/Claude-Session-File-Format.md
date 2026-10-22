@@ -447,13 +447,15 @@ conversation in the shape Claude Code 2.1 writes.
 
 ## Non-message records
 
-<!-- cspell:ignore atis -->
+<!-- cspell:ignore atis ultrathink -->
 
-Only `user` and `assistant` records carry conversation. Claude Code also
-writes session metadata into the transcript under other top-level `type`
-values. Agent Harbor reads them, forwards them as non-conversational events,
-and recognizes them as Claude Code's own (`CLAUDE_RECORD_TYPES` in
-`crates/ah-agents/src/session_watchers/claude_code.rs`).
+Only `user` and `assistant` records, and the `queued_command` attachment,
+carry conversation. Claude Code also writes session metadata into the
+transcript under other top-level `type` values. Agent Harbor reads them,
+forwards them as non-conversational events, and recognizes them as Claude
+Code's own (`CLAUDE_RECORD_TYPES` in
+`crates/ah-agents/src/session_watchers/claude_code.rs`). Why each is not
+converted is under "Records not converted by design" below.
 
 The list below is what the import audit found in Claude Code 2.1.170 to
 2.1.300 transcripts (record types only, no content), plus `summary` from
@@ -483,6 +485,88 @@ A transcript can hold nothing but such records, for example `mode`,
 malformed file (Native-Session-Migration.md R2). A `type` missing from the
 list makes such a transcript a refused read, which the audit reports with
 the record's signature. The type is then added to the list.
+
+### Records not converted by design
+
+Claude Code 2.1 sorts every record type it writes when it loads a transcript
+(the table is in the 2.1.300 bundle, next to `linkSessionToPR`): `user`,
+`assistant`, `system` and `attachment` records are the transcript, and are
+threaded by `parentUuid`. Every other type is session state that the last
+record of its type overrides ("last wins": titles, modes, cost, the
+session's PR link, the last prompt), or a log kept beside the thread
+(`file-history-*`, `api-request*`, `queue-operation`). None of those has a
+place in the thread Claude Code replays on resume, so none is a turn of the
+conversation.
+
+Agent Harbor's reader (`ClaudeCodeSessionWatcher`) converts `user` and
+`assistant` records and the `queued_command` attachment, and turns a
+`pr-link` record into session metadata (see below). It hands every other
+record on as an `Unknown` event that keeps its raw line, and names
+the reason it does not convert it (`ClaudeCodeSessionWatcher::ignored_reason`,
+`IgnoredRecordReason`). The import audit counts these records as `ignored`
+under that reason. A type, `system` subtype or attachment kind that is not
+listed here gets no reason and stays `unknown` until it is decided.
+
+| Records                                                                                                                                                                                                                                                                            | Reason             | Why                                                                                                                                                                                                                                                                                                                                                                   |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `summary`, `ai-title`, `agent-name`, `mode`, `permission-mode`, `cost-state`, `atis-latch`, `bridge-session`, `history-suppression`, `fork-context-ref`, `last-prompt`, a `pr-link` without `prUrl`                                                                                | `session-metadata` | Session state, outside the thread. `last-prompt` is a copy of the last prompt, truncated (on nixos-ci-bare-002 the first 40 characters of every one of 3,860 are in a converted prompt). `fork-context-ref` (`agentId`, `contextLength`, `parentLastUuid`, `parentSessionId`) names a forked transcript's parent session, which the import's parent link takes (FSA3) |
+| `file-history-snapshot`, `file-history-delta`                                                                                                                                                                                                                                      | `file-history`     | Backups of edited files for undo, keyed by message                                                                                                                                                                                                                                                                                                                    |
+| `api-request`, `api-request-blob`, `api-request-shape`                                                                                                                                                                                                                             | `api-request-log`  | The requests sent to the model: a digest, the message blobs (the transcript's own messages and the system prompt) and the request's shape                                                                                                                                                                                                                             |
+| `queue-operation`                                                                                                                                                                                                                                                                  | `queue-log`        | The input queue's log (`enqueue`, `dequeue`, `remove` with `reason` `absorbed_mid_turn` or `delivered_to_agent`). What is delivered is a `user` record or a `queued_command` attachment: on nixos-ci-bare-002 every queued prompt the user typed (282) is also a converted prompt                                                                                     |
+| `system` of subtypes `informational`, `local_command`, `turn_duration`, `stop_hook_summary`, `api_error`, `scheduled_task_fire`, `away_summary`, `agents_killed`, `bridge_status`, `compact_boundary`                                                                              | `ui-notice`        | Status lines of the UI. A scheduled task's fired prompt is also a `user` record (184 of 184 on nixos-ci-bare-002); the compacted summary is the `user` record after the boundary                                                                                                                                                                                      |
+| `attachment` of kinds `instructions`, `nested_memory`, `skill_listing`, `invoked_skills`, `dynamic_skill`, `deferred_tools_delta`, `deferred_tools_record`, `mcp_instructions_delta`, `agent_listing_delta`, `command_permissions`                                                 | `instructions`     | Memory files and tool, skill, MCP and agent listings for the model                                                                                                                                                                                                                                                                                                    |
+| `attachment` of kinds `file`, `compact_file_reference`, `edited_text_file`, `hook_additional_context`, `hook_system_message`, `hook_success`, `hook_cancelled`, `hook_non_blocking_error`, `task_status`, `task_reminder`, `goal_status`, `read_truncation_notice`                 | `injected-context` | Context rendered for the model next to a turn: an @-mentioned file, an externally edited file's snippet, hook output, background task and goal status                                                                                                                                                                                                                 |
+| `attachment` of kinds `date`, `date_change`, `environment`, `session_context`, `model`, `auto_mode`, `credential_org`, `remote_session_change`, `silent_turn_reminder`, `total_tokens_reminder`, `thinking_drop`, `prompt_snapshot`, `batching_reminder_sent`, `ultrathink_effort` | `runtime-state`    | Runtime state and reminders. `remote_session_change`'s `commit` and `pr` are the attribution texts Claude Code appends to a commit message and a PR body (on nixos-ci-bare-002, all 392 have that shape), not a reference to a PR                                                                                                                                     |
+| a `user` record of image blocks only; a `queued_command` without text                                                                                                                                                                                                              | `empty-content`    | No text to convert                                                                                                                                                                                                                                                                                                                                                    |
+
+**`queued_command`** is input that reached the model while a turn was
+running, recorded as an attachment of the running turn instead of a `user`
+record: `attachment.prompt` (a string, or content blocks), `commandMode`
+(`prompt`, `task-notification`), `origin.kind` (`human`,
+`task-notification`, `coordinator`, `auto-continuation`) and
+`source_uuid`. It converts to a user message, the text of its prompt, at
+its place in the thread, as a task notification delivered as a `user`
+record does. Until FSA2 round E it was `Unknown`, and the prompt was lost.
+On nixos-ci-bare-002 none of the 2,281 such prompts is also a `user`
+record.
+
+**`pr-link`** (`prNumber`, `prUrl`, `prRepository`, `sessionId`,
+`timestamp`) is written by `linkSessionToPR` when Claude Code links the
+session to a pull request, and written again as the session goes on ("last
+wins"; 423 records in 25 transcripts on nixos-ci-bare-002). It is session
+metadata, not a turn, but it is often the only place the transcript names
+the PR: on nixos-ci-bare-002, 24 of 25 linked PR URLs occur in no other
+record of their transcript (sub-agent transcripts included). Finding the
+session behind a PR is what the archive's index is for
+(Fleet-Session-Archive.md, Goal 2, §4), so since the FSA2 round E review a
+`pr-link` with a `prUrl` converts to a `SessionHeader` that carries only
+metadata: an empty session ID and cwd, and `pr_url`, `pr_number` and
+`pr_repository` (`ah_core::SESSION_INFO_PR_URL` and its siblings). The AHR
+keeps it as a `SessionInfo` event, beside the `SessionInfo` that names the
+session (the AHR writer adds that one whenever no event names the session,
+`ObservedEventKind::names_session`), and the index text holds the URL. No
+native writer writes a `SessionInfo`, so converting the session to a native
+transcript again, Claude Code's included, does not carry the link. A
+`pr-link` without `prUrl` stays `Unknown`, as `session-metadata`.
+
+**Queued task notifications.** A background task's `<task-notification>`
+(`task-id`, `status`, `summary`, and for an agent its `result`) is
+enqueued (`queue-operation` `enqueue`), then delivered as a `user` record
+(`dequeue`, or `remove` with `delivered_to_agent`), as a `queued_command`,
+or, when it is absorbed into a running turn (`remove` with
+`absorbed_mid_turn`), as an attachment of that turn's request that Claude
+Code does not write to the transcript. On nixos-ci-bare-002, of 2,901
+enqueued notification task IDs, 383 are in a `user` record, 97 in a
+`queued_command`, and 2,421 only in `queue-operation` records. They stay
+`queue-log`, not converted: Claude Code's transcript loader keeps
+`queue-operation` as "last-wins" session state (the 2.1.300 bundle's
+table), so it never replays one as a message and a resumed Claude Code
+session does not see these notifications either; and an `enqueue` is not a
+delivery (a notification enqueued and then delivered as a `user` record
+would be converted twice). The converted conversation is therefore the one
+Claude Code itself resumes. A sub-agent's result is also the last message
+of its own transcript, which the import keeps as a session of its own
+(FSA3).
 
 ## Git Integration
 

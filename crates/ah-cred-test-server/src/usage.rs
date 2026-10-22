@@ -1,0 +1,325 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Usage-endpoint fixtures (`specs/Account-Limits-Dashboard.md` § Tests and
+//! fixtures; milestone AL8 of
+//! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
+//!
+//! The providers' usage endpoints, answered with invented values in the real
+//! response shapes:
+//!
+//! * `GET /api/oauth/usage` (Anthropic; the layout Claude Code 2.1.300
+//!   validates) — [`anthropic_usage_body`];
+//! * `GET /backend-api/wham/usage` (ChatGPT; `RateLimitStatusPayload` in
+//!   `third-party/codex/codex-rs/codex-backend-openapi-models`) —
+//!   [`chatgpt_usage_body`];
+//! * `POST /v1internal:retrieveUserQuota` (Gemini Code Assist;
+//!   `RetrieveUserQuotaResponse` in
+//!   `third-party/gemini-cli/packages/core/src/code_assist/types.ts`) —
+//!   [`gemini_quota_body`].
+//!
+//! A request without a bearer credential is answered 401, as the providers
+//! answer it. Otherwise each endpoint answers its scripted [`UsageReply`]
+//! (`POST /api/usage/script`, or [`crate::AppState::set_usage_script`] in
+//! process), else its default fixture body: a test can script a drifted body,
+//! a 401, a 429 with `Retry-After`, or a gzip-encoded answer. Each endpoint's
+//! calls are counted (`GET /api/usage/calls`), so tests can assert pacing.
+//! Presented credentials are only checked for presence, never stored, logged
+//! or echoed.
+//!
+//! The fixture bodies carry invented identifiers ([`USAGE_BODY_MARKERS`]) in
+//! members a parser must never keep, so a recording test can prove that no
+//! body text reaches the store.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::AppState;
+
+/// One of the usage endpoints this fixture serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageFixture {
+    /// `GET /api/oauth/usage`.
+    Anthropic,
+    /// `GET /backend-api/wham/usage`.
+    Chatgpt,
+    /// `POST /v1internal:retrieveUserQuota`.
+    Gemini,
+}
+
+impl UsageFixture {
+    /// The key its calls are counted under.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UsageFixture::Anthropic => "anthropic",
+            UsageFixture::Chatgpt => "chatgpt",
+            UsageFixture::Gemini => "gemini",
+        }
+    }
+
+    /// The default answer: 200 with the fixture body.
+    pub fn default_reply(self) -> UsageReply {
+        UsageReply::json(match self {
+            UsageFixture::Anthropic => anthropic_usage_body(),
+            UsageFixture::Chatgpt => chatgpt_usage_body(),
+            UsageFixture::Gemini => gemini_quota_body(),
+        })
+    }
+}
+
+/// One scripted answer of a usage endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageReply {
+    /// The HTTP status.
+    pub status: u16,
+    /// Extra response headers, in order.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    /// The body text.
+    pub body: String,
+    /// The body's `Content-Type`.
+    #[serde(default = "json_content_type")]
+    pub content_type: String,
+    /// Send the body gzip-encoded with `Content-Encoding: gzip`, as a
+    /// provider answers a client that accepts it.
+    #[serde(default)]
+    pub gzip: bool,
+}
+
+fn json_content_type() -> String {
+    "application/json".to_string()
+}
+
+impl UsageReply {
+    /// A 200 answer with the JSON `body`.
+    pub fn json(body: Value) -> Self {
+        Self {
+            status: 200,
+            headers: Vec::new(),
+            body: body.to_string(),
+            content_type: json_content_type(),
+            gzip: false,
+        }
+    }
+
+    /// A 200 answer whose JSON body is not the endpoint's shape.
+    pub fn drifted() -> Self {
+        Self::json(json!({"usage_v2": {"windows": [{"name": "session", "pct": "42%"}]}}))
+    }
+
+    /// The provider's answer to a revoked or expired credential.
+    pub fn unauthorized() -> Self {
+        Self {
+            status: 401,
+            ..Self::json(json!({"error": {"type": "authentication_error",
+                "message": "Fixture credential rejected."}}))
+        }
+    }
+
+    /// A 429 answer with `Retry-After: <seconds>`.
+    pub fn throttled(retry_after_secs: u64) -> Self {
+        Self {
+            status: 429,
+            headers: vec![("retry-after".to_string(), retry_after_secs.to_string())],
+            ..Self::json(json!({"error": {"type": "rate_limit_error",
+                "message": "Fixture usage endpoint throttled."}}))
+        }
+    }
+
+    /// This reply, gzip-encoded.
+    pub fn gzipped(mut self) -> Self {
+        self.gzip = true;
+        self
+    }
+}
+
+/// What the usage endpoints answer; an unset endpoint answers its
+/// [`UsageFixture::default_reply`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageScript {
+    /// The answer per endpoint.
+    #[serde(default)]
+    pub replies: BTreeMap<UsageFixture, UsageReply>,
+}
+
+impl UsageScript {
+    /// This script with `fixture` answering `reply`.
+    pub fn with(mut self, fixture: UsageFixture, reply: UsageReply) -> Self {
+        self.replies.insert(fixture, reply);
+        self
+    }
+}
+
+/// The usage fixtures' state: the script and the call counts per endpoint.
+#[derive(Debug, Default)]
+pub(crate) struct UsageState {
+    pub(crate) script: UsageScript,
+    pub(crate) calls: BTreeMap<String, u64>,
+}
+
+/// Invented identifiers the fixture bodies carry in members no parser keeps
+/// (an organization id, a user and account id, an email, a project). None of
+/// them may appear in a store a body was recorded into.
+pub const USAGE_BODY_MARKERS: &[&str] = &[
+    "fixture-org-al8-0001",
+    "user-fixture-al8-0001",
+    "account-fixture-al8-0001",
+    "work-a@example.com",
+    "fixture-project-al8",
+];
+
+/// An invented `/api/oauth/usage` body: utilization percentages, ISO 8601
+/// resets, the per-model weekly windows, `limits[]` and `extra_usage` in
+/// minor currency units.
+pub fn anthropic_usage_body() -> Value {
+    json!({
+        "five_hour": {"utilization": 31.0, "resets_at": "2026-10-22T15:00:00.000000+00:00"},
+        "seven_day": {"utilization": 58.0, "resets_at": "2026-10-27T09:00:00.000000+00:00"},
+        "seven_day_oauth_apps": null,
+        "seven_day_opus": {"utilization": 12.0, "resets_at": "2026-10-27T09:00:00.000000+00:00"},
+        "seven_day_sonnet": {"utilization": 44.0, "resets_at": "2026-10-27T09:00:00.000000+00:00"},
+        "extra_usage": {
+            "is_enabled": true,
+            "monthly_limit": 2000,
+            "used_credits": 500,
+            "utilization": 25.0,
+            "currency": "USD",
+            "disabled_reason": null
+        },
+        "limits": [],
+        "organization_uuid": "fixture-org-al8-0001"
+    })
+}
+
+/// An invented `/backend-api/wham/usage` body: the plan windows, an
+/// additional limit and the credits balance.
+pub fn chatgpt_usage_body() -> Value {
+    json!({
+        "plan_type": "pro",
+        "user_id": "user-fixture-al8-0001",
+        "account_id": "account-fixture-al8-0001",
+        "email": "work-a@example.com",
+        "rate_limit": {
+            "allowed": true,
+            "limit_reached": false,
+            "primary_window": {"used_percent": 23, "limit_window_seconds": 18000,
+                               "reset_after_seconds": 3600, "reset_at": 1_793_000_000},
+            "secondary_window": {"used_percent": 47, "limit_window_seconds": 604800,
+                                 "reset_after_seconds": 259200, "reset_at": 1_793_259_200}
+        },
+        "credits": {"has_credits": true, "unlimited": false, "balance": "12.5",
+                    "approx_local_messages": [4, 9], "approx_cloud_messages": [2, 5]},
+        "spend_control": null,
+        "additional_rate_limits": [{
+            "limit_name": "Codex Other",
+            "metered_feature": "codex_other",
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": {"used_percent": 8, "limit_window_seconds": 18000,
+                                   "reset_after_seconds": 7200, "reset_at": 1_793_003_600},
+                "secondary_window": null
+            }
+        }],
+        "rate_limit_reached_type": null
+    })
+}
+
+/// An invented `retrieveUserQuota` body: one bucket per model and token type.
+pub fn gemini_quota_body() -> Value {
+    json!({
+        "buckets": [
+            {"modelId": "gemini-2.5-pro", "tokenType": "REQUESTS",
+             "remainingFraction": 0.8, "remainingAmount": "80",
+             "resetTime": "2026-10-23T00:00:00Z"},
+            {"modelId": "gemini-2.5-flash", "tokenType": "REQUESTS",
+             "remainingFraction": 0.35, "resetTime": "2026-10-23T00:00:00Z"}
+        ],
+        "project": "fixture-project-al8"
+    })
+}
+
+fn has_bearer(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|credential| !credential.trim().is_empty())
+}
+
+fn gzip(body: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(body)?;
+    encoder.finish()
+}
+
+fn respond(state: &AppState, fixture: UsageFixture, headers: &HeaderMap) -> Response {
+    let reply = state.with_usage(|usage| {
+        *usage.calls.entry(fixture.as_str().to_string()).or_default() += 1;
+        usage.script.replies.get(&fixture).cloned()
+    });
+    let reply = if has_bearer(headers) {
+        reply.unwrap_or_else(|| fixture.default_reply())
+    } else {
+        UsageReply::unauthorized()
+    };
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let (body, encoded) = if reply.gzip {
+        match gzip(reply.body.as_bytes()) {
+            Ok(body) => (body, true),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        (reply.body.into_bytes(), false)
+    };
+    let mut response = (status, body).into_response();
+    let response_headers = response.headers_mut();
+    if let Ok(content_type) = HeaderValue::from_str(&reply.content_type) {
+        response_headers.insert(header::CONTENT_TYPE, content_type);
+    }
+    if encoded {
+        response_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    for (name, value) in &reply.headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            response_headers.append(name, value);
+        }
+    }
+    response
+}
+
+pub(crate) async fn anthropic_usage(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    respond(&state, UsageFixture::Anthropic, &headers)
+}
+
+pub(crate) async fn chatgpt_usage(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    respond(&state, UsageFixture::Chatgpt, &headers)
+}
+
+pub(crate) async fn gemini_quota(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    respond(&state, UsageFixture::Gemini, &headers)
+}
+
+pub(crate) async fn set_script(
+    State(state): State<AppState>,
+    axum::Json(script): axum::Json<UsageScript>,
+) -> StatusCode {
+    state.set_usage_script(script);
+    StatusCode::NO_CONTENT
+}
+
+pub(crate) async fn calls(State(state): State<AppState>) -> axum::Json<BTreeMap<String, u64>> {
+    axum::Json(state.usage_calls())
+}

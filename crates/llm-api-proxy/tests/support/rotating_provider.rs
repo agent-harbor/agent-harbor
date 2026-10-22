@@ -20,7 +20,9 @@
 //! - **Inference**: every other path is a model request (`/backend-api/...`
 //!   is Codex's ChatGPT backend, anything else Grok's API). It answers `200`
 //!   only for an access token the simulator issued, whose family is not
-//!   revoked and whose `exp` has not passed; else `401`.
+//!   revoked and whose `exp` has not passed; else `401`. A `POST` to a
+//!   `.../responses` endpoint gets a minimal Responses SSE stream, so the
+//!   real Codex and grok CLIs can complete a turn against it.
 //!
 //! Every refresh retires the presented token and issues a new pair; presenting
 //! a retired one revokes the whole family, as the real providers do
@@ -50,8 +52,10 @@ use crate::support::*;
 pub const REFRESH_WINDOW_SECS: i64 = 300;
 /// Codex's OAuth client id, which the Codex-style endpoint requires.
 pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-/// The client id of the simulated Grok logins.
-pub const GROK_CLIENT_ID: &str = "fake-grok-client";
+/// The client id of the simulated Grok logins: grok 1.0.52's own public OAuth
+/// client id (its default `grok login` sends it to `auth.x.ai`), because grok
+/// uses only the `auth.json` entry keyed `https://auth.x.ai::<its client id>`.
+pub const GROK_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 /// The ChatGPT account id of the simulated Codex logins.
 pub const CHATGPT_ACCOUNT_ID: &str = "fake-chatgpt-account-id";
 
@@ -100,6 +104,9 @@ pub struct InferenceRecord {
     /// The access token's generation within its family, and the family's
     /// newest generation when the request arrived.
     pub generation: Option<(usize, usize)>,
+    /// The request method and path (without the query).
+    pub method: String,
+    pub path: String,
 }
 
 /// A login as the simulator issued it (the proxy host stores it).
@@ -134,6 +141,7 @@ impl IssuedLogin {
         serde_json::json!({
             format!("https://auth.x.ai::{GROK_CLIENT_ID}"): {
                 "auth_mode": "oidc",
+                "user_id": "fake-grok-user-id",
                 "key": self.access_token,
                 "refresh_token": self.refresh_token,
                 "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -353,10 +361,16 @@ impl RotatingProviderSim {
     /// The `--route` arguments sending the Codex and Grok hosts (inference
     /// and token endpoints) here.
     pub fn route_args(&self) -> Vec<String> {
-        ["chatgpt.com", "api.x.ai", "auth.openai.com", "auth.x.ai"]
-            .iter()
-            .map(|host| format!("{host}=https://localhost:{}", self.addr.port()))
-            .collect()
+        [
+            "chatgpt.com",
+            "api.x.ai",
+            "cli-chat-proxy.grok.com",
+            "auth.openai.com",
+            "auth.x.ai",
+        ]
+        .iter()
+        .map(|host| format!("{host}=https://localhost:{}", self.addr.port()))
+        .collect()
     }
 
     /// A new login family of `style` (what `codex login` / `grok login` on
@@ -452,10 +466,28 @@ impl RotatingProviderSim {
         let (status, answer) = match (method.as_str(), path.as_str()) {
             ("GET", "/.well-known/openid-configuration") => (
                 200,
+                // The fields of `auth.x.ai`'s own document an OpenID client
+                // requires (OpenID Connect Discovery 1.0 §3), so grok's
+                // client accepts it.
                 serde_json::json!({
                     "issuer": "https://auth.x.ai",
+                    "authorization_endpoint": "https://auth.x.ai/oauth2/authorize",
+                    "device_authorization_endpoint": "https://auth.x.ai/oauth2/device/code",
                     "token_endpoint": "https://auth.x.ai/oauth2/token",
+                    "userinfo_endpoint": "https://auth.x.ai/oauth2/userinfo",
+                    "revocation_endpoint": "https://auth.x.ai/oauth2/revoke",
                     "jwks_uri": "https://auth.x.ai/.well-known/jwks.json",
+                    "response_types_supported": ["code"],
+                    "subject_types_supported": ["public"],
+                    "id_token_signing_alg_values_supported": ["ES256"],
+                    "scopes_supported": ["openid", "profile", "email", "offline_access"],
+                    "token_endpoint_auth_methods_supported": ["none"],
+                    "grant_types_supported": [
+                        "authorization_code",
+                        "refresh_token",
+                        "urn:ietf:params:oauth:grant-type:device_code",
+                    ],
+                    "code_challenge_methods_supported": ["S256"],
                 }),
             ),
             ("POST", "/oauth/token") => {
@@ -485,7 +517,16 @@ impl RotatingProviderSim {
                     }
                 }
             }
-            _ => Self::inference(state, &observed, &path),
+            _ => {
+                let (status, content_type, body) = Self::inference(state, &observed, &path);
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
         };
         let body = answer.to_string();
         let response = format!(
@@ -567,18 +608,31 @@ impl RotatingProviderSim {
         }
     }
 
+    /// Answer a model request: `200` only for a current access token the
+    /// simulator issued (and not forced to `401`). A `POST` to a
+    /// `.../responses` endpoint is answered with a minimal OpenAI Responses
+    /// SSE stream (one assistant message), as Codex's ChatGPT backend and
+    /// grok's chat proxy answer it, so real agent CLIs can complete a turn;
+    /// a `GET` of a model list with a one-model list; anything else with a
+    /// small JSON object. A WebSocket upgrade is refused with `426`, which
+    /// makes Codex fall back to HTTP. Returns status, content type and body.
     fn inference(
         state: &Arc<Mutex<State>>,
         request: &ObservedRequest,
         path: &str,
-    ) -> (u16, serde_json::Value) {
+    ) -> (u16, &'static str, String) {
         let style = if path.starts_with("/backend-api/") {
             Style::Codex
         } else {
             Style::Grok
         };
+        let method = request.request_line().split_whitespace().next().unwrap_or("").to_string();
         let authorization = request.header_values("authorization").join(",");
         let token = authorization.strip_prefix("Bearer ").unwrap_or("").to_string();
+        let upgrade = request
+            .header_values("upgrade")
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case("websocket"));
         let mut state = State::lock(state);
         let now = chrono::Utc::now().timestamp();
         let mut generation = None;
@@ -589,29 +643,141 @@ impl RotatingProviderSim {
                 valid = !family.revoked && *exp > now;
             }
         }
-        let forced = state.force_401.get_mut(&style).filter(|count| **count > 0).map(|count| {
-            *count -= 1;
-        });
-        let status = if valid && forced.is_none() { 200 } else { 401 };
+        // A forced 401 answers the next model request (a POST to a
+        // responses or chat completions endpoint), never a background
+        // request (a model list, analytics, a connector).
+        let model_request = method == "POST"
+            && !upgrade
+            && (path.ends_with("/responses") || path.ends_with("/chat/completions"));
+        let forced = model_request
+            .then(|| {
+                state.force_401.get_mut(&style).filter(|count| **count > 0).map(|count| {
+                    *count -= 1;
+                })
+            })
+            .flatten();
+        let status = if upgrade {
+            426
+        } else if valid && forced.is_none() {
+            200
+        } else {
+            401
+        };
         state.inferences.push(InferenceRecord {
             style,
             authorization,
             chatgpt_account_id: request.header_values("chatgpt-account-id").into_iter().next(),
             status,
             generation,
+            method: method.clone(),
+            path: path.to_string(),
         });
-        if status == 200 {
-            (
+        match status {
+            200 if method == "POST" && path.ends_with("/responses") => {
+                state.serial += 1;
+                (200, "text/event-stream", responses_sse(state.serial))
+            }
+            // Codex's workspace routing discovery: the accounts of the access
+            // token's user, as ChatGPT's backend lists them.
+            200 if method == "GET" && path.ends_with("/accounts/check") => (
                 200,
-                serde_json::json!({ "ok": true, "source": "rotating-provider" }),
-            )
-        } else {
-            (
+                "application/json",
+                serde_json::json!({
+                    "accounts": [{
+                        "id": CHATGPT_ACCOUNT_ID,
+                        "plan_type": "plus",
+                        "workspace_backend_origin": "https://chatgpt.com",
+                        "account_routing_override": "NO_CONSTRAINT",
+                        "structure": "personal",
+                    }],
+                    "account_ordering": [CHATGPT_ACCOUNT_ID],
+                    "default_account_id": CHATGPT_ACCOUNT_ID,
+                })
+                .to_string(),
+            ),
+            200 if method == "GET" && path.ends_with("/models") => (
+                200,
+                "application/json",
+                serde_json::json!({
+                    "object": "list",
+                    "data": [{ "id": "sim-model", "object": "model", "owned_by": "simulator" }],
+                    "models": [],
+                })
+                .to_string(),
+            ),
+            200 => (
+                200,
+                "application/json",
+                serde_json::json!({ "ok": true, "source": "rotating-provider" }).to_string(),
+            ),
+            426 => (
+                426,
+                "application/json",
+                serde_json::json!({ "error": "websocket_not_supported" }).to_string(),
+            ),
+            _ => (
                 401,
-                serde_json::json!({ "error": { "code": "token_expired" } }),
-            )
+                "application/json",
+                serde_json::json!({ "error": { "code": "token_expired" } }).to_string(),
+            ),
         }
     }
+}
+
+/// The text every simulated model answer carries.
+pub const SIM_ANSWER_TEXT: &str = "simulated answer from the rotating provider";
+
+/// A minimal OpenAI Responses SSE stream for response number `serial`: the
+/// response is created, one assistant message is streamed and completed
+/// (<https://platform.openai.com/docs/api-reference/responses-streaming>).
+fn responses_sse(serial: usize) -> String {
+    let id = format!("resp_sim_{serial}");
+    let item_id = format!("msg_sim_{serial}");
+    let message = serde_json::json!({
+        "type": "message",
+        "id": item_id,
+        "status": "completed",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": SIM_ANSWER_TEXT, "annotations": [] }],
+    });
+    let usage = serde_json::json!({
+        "input_tokens": 1,
+        "input_tokens_details": { "cached_tokens": 0 },
+        "output_tokens": 1,
+        "output_tokens_details": { "reasoning_tokens": 0 },
+        "total_tokens": 2,
+    });
+    let response = |status: &str, output: serde_json::Value| {
+        serde_json::json!({
+            "id": id,
+            "object": "response",
+            "created_at": chrono::Utc::now().timestamp(),
+            "status": status,
+            "model": "sim-model",
+            "output": output,
+            "usage": if status == "completed" { usage.clone() } else { serde_json::Value::Null },
+        })
+    };
+    let events = [
+        serde_json::json!({ "type": "response.created", "sequence_number": 0, "response": response("in_progress", serde_json::json!([])) }),
+        serde_json::json!({ "type": "response.in_progress", "sequence_number": 1, "response": response("in_progress", serde_json::json!([])) }),
+        serde_json::json!({ "type": "response.output_item.added", "sequence_number": 2, "output_index": 0,
+            "item": { "type": "message", "id": item_id, "status": "in_progress", "role": "assistant", "content": [] } }),
+        serde_json::json!({ "type": "response.content_part.added", "sequence_number": 3, "item_id": item_id, "output_index": 0, "content_index": 0,
+            "part": { "type": "output_text", "text": "", "annotations": [] } }),
+        serde_json::json!({ "type": "response.output_text.delta", "sequence_number": 4, "item_id": item_id, "output_index": 0, "content_index": 0, "delta": SIM_ANSWER_TEXT }),
+        serde_json::json!({ "type": "response.output_text.done", "sequence_number": 5, "item_id": item_id, "output_index": 0, "content_index": 0, "text": SIM_ANSWER_TEXT }),
+        serde_json::json!({ "type": "response.content_part.done", "sequence_number": 6, "item_id": item_id, "output_index": 0, "content_index": 0,
+            "part": { "type": "output_text", "text": SIM_ANSWER_TEXT, "annotations": [] } }),
+        serde_json::json!({ "type": "response.output_item.done", "sequence_number": 7, "output_index": 0, "item": message }),
+        serde_json::json!({ "type": "response.completed", "sequence_number": 8, "response": response("completed", serde_json::json!([message])) }),
+    ];
+    let mut out = String::new();
+    for event in events {
+        let kind = event["type"].as_str().unwrap_or("message").to_string();
+        out.push_str(&format!("event: {kind}\ndata: {event}\n\n"));
+    }
+    out
 }
 
 /// Decode an `application/x-www-form-urlencoded` body.

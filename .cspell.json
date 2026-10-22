@@ -3182,6 +3182,7 @@
     "useradd",
     "userclient",
     "userfaultfd",
+    "userinfo",
     "userland",
     "userlist",
     "Userlist",

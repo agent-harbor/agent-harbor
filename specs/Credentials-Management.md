@@ -501,7 +501,7 @@ precedence above therefore changes in remote mode:
    the proxy has no single-holder design for OAuth logins yet, so it keeps
    the conservative check.
 
-   ☐ **Planned: held logins.** A Codex ChatGPT or `grok login` OIDC login
+   ✓ **Held logins.** A Codex ChatGPT or `grok login` OIDC login
    that the proxy host has taken into custody (`ah credentials add` or `import`
    on the proxy's credential store, or `pull` of a login another device
    handed over with `push`) carries
@@ -538,11 +538,13 @@ On the device, a remote-mode launch holds only a placeholder
 - The agent adapter is given the placeholder `ah-proxy-managed` instead of a
   credential and copies none, so the session home is seeded neither from the
   developer's own agent login nor from a stored account of the device's
-  registry. ☐ For a held login the placeholder is a login in the agent's own
+  registry. ✓ For a held login the placeholder is a login in the agent's own
   format (a ChatGPT-mode Codex `auth.json`, a Grok OIDC entry) with a
   far-future expiry and the placeholder refresh token, written to a
-  session-scoped config directory
+  session-scoped config directory, and the agent is given no API key at all
   ([Remote-LLM-Proxy.md § What the device's agent sees](Remote-LLM-Proxy.md#what-the-devices-agent-sees)).
+  The placeholder is never imported or re-imported (`ah credentials import`
+  refuses it; the managed-home and host-file re-imports skip it).
 - `--account NAME` is the capture session's account name (item 2 above). It
   is not resolved against the device's registry, so an account that exists
   only on the proxy host can be selected, and one the proxy host does not
@@ -551,7 +553,7 @@ On the device, a remote-mode launch holds only a placeholder
   policy restricts providers or accounts is refused in remote mode.
 - Every provider credential variable the operator exported is removed from
   the agent's environment, for every agent, and the agent's own credential
-  variables are set to the placeholder. This deliberately departs from step 2
+  variables are set to the placeholder (for a held login they stay unset). This deliberately departs from step 2
   of the precedence above: in remote mode the proxy host's account is the
   only credential that can reach the provider, so an exported device
   credential would serve no purpose and would only be exposed to the agent.

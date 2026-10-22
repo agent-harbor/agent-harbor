@@ -2723,6 +2723,19 @@ async fn import_account(
         }
     };
 
+    // A remote-proxy placeholder login carries no credential: the proxy host
+    // holds the real one (`specs/Remote-LLM-Proxy.md` § What the device's
+    // agent sees, "The placeholder is never imported").
+    if ah_credentials::held_placeholder::is_placeholder_login(agent_software, &credentials) {
+        anyhow::bail!(
+            "the {} login found on this system is a remote LLM proxy placeholder \
+             (refresh token `{}`), not a credential: the proxy host holds the real login. Import \
+             the login on the proxy host instead.",
+            agent_software.cli_arg(),
+            ah_credentials::held_placeholder::PLACEHOLDER_REFRESH_TOKEN
+        );
+    }
+
     // Create account metadata
     let mut account = Account::new(account_name.clone(), agent_software);
     account.encrypted = encrypted;

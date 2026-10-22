@@ -1,7 +1,7 @@
 ---
 title: Credential Minting & Sync (authenticated-browser → vault → remote server)
 status: Draft
-last_updated: 2026-10-16
+last_updated: 2026-10-22
 related:
   - Credential-Automation.md
   - Hard-Credential-Enrollment-and-Transfer.md
@@ -420,7 +420,7 @@ Two local stores hold credentials on a device:
 | `Totp`, `SoftTokenCredential`, `InboundAddress`        | Soft/Hard | **Synced by default (when enrolled)** | Hard renewal factors (`SecretTier::TwoFactor`) enabling any authorized executor to re-authenticate and mint a fresh soft credential unattended when the active soft credential expires.                                         |
 | `BrowserSession` (`SessionBundle`, `DeviceBound`)      | Soft      | **Structurally excluded (refused)**   | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                                 |
 
-**Held logins (☐ Planned).** A rotating login that a remote LLM proxy host holds
+**Held logins (✓).** A rotating login that a remote LLM proxy host holds
 (taken into custody by `add`/`import` on the proxy's credential store, or handed over by `push`
 and taken by `pull` there) is never synced: `push` skips it with or without `--include-rotating`
 and refuses an account the server's proxy registration lists in `held_accounts` (matched within
@@ -547,7 +547,12 @@ When a developer opts into unattended renewal (`LoginAutonomy::StoredFactors` / 
 Anthropic account, the hard credential is the **email magic-link channel**
 (`email_link::InboundAddress`): when the ~1-year `setup-token` or browser session expires, Agent
 Harbor drives the Claude login and consumes the magic-link or one-time code delivered to that
-channel ([Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md)).
+channel ([Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md)). The driver that does
+this, signing the account's Agent Browser Profile in to claude.ai through the login mailbox or the
+IMAP-read inbox (`ah credentials email-forwarding login`, and the login-acquisition orchestrator's
+unattended email step), is specified in
+[Email-Login-Link-Forwarding.md § Claude Email-Login Driver (CM5)](Email-Login-Link-Forwarding.md#claude-email-login-driver-cm5)
+(◐ hermetic, 2026-10-22; the run against claude.ai is pending).
 
 ### Least-Privilege Mail Ingress and Two-Tier Automated Setup
 
