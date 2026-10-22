@@ -394,3 +394,111 @@ async fn inference_fixture_scripts_limit_headers_per_credential() {
     assert!(!calls_text.contains("invented-credential"), "{calls_text}");
     handle.abort();
 }
+
+/// M20 CM3: the consent page, the approval and the organization-naming probe,
+/// over plain HTTP (the browser-driven proof is `credentials_mint_cdp.rs`).
+#[tokio::test]
+async fn consent_page_issues_a_token_that_names_the_accounts_organization() {
+    use ah_cred_test_server::consent::{ConsentScript, ConsentVariant};
+    use ah_cred_test_server::soft_probe::{AcceptedCookie, SoftCredentialAcceptance};
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let state = AppState::new(ServerConfig::default());
+    let (local, handle) = serve(addr, state.clone()).await.expect("serve");
+    let base = format!("http://{local}");
+    state.set_soft_credentials(SoftCredentialAcceptance {
+        bearer: Default::default(),
+        cookies: vec![AcceptedCookie {
+            name: "sessionKey".into(),
+            value: "alice-cookie".into(),
+            account: "alice@example.test".into(),
+        }],
+    });
+    state.set_consent_script(ConsentScript {
+        orgs: [("alice@example.test".to_string(), "org-alice".to_string())].into(),
+        variant: ConsentVariant::Normal,
+    });
+    let client = reqwest::Client::new();
+
+    // Signed out: a login-required page, and an approval issues nothing.
+    let body = client
+        .get(format!("{base}/consent/token"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("consent-login-required") && !body.contains("consent-approve"));
+    let body = client
+        .post(format!("{base}/consent/token"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("consent-login-required") && !body.contains("issued-token"));
+    assert!(state.consent_report().issued.is_empty());
+
+    // Signed in: the page carries the contract hooks; the approval shows a token.
+    let page = client
+        .get(format!("{base}/consent/token"))
+        .header("cookie", "sessionKey=alice-cookie")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("consent-account") && page.matches("consent-approve").count() == 1);
+    let issued = client
+        .post(format!("{base}/consent/token"))
+        .header("cookie", "sessionKey=alice-cookie")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let start = issued.find("sk-ant-oat01-mock-").expect("a token is shown");
+    let token: String = issued[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+
+    // The probe answers the issued token with its account's organization, and
+    // an unknown token without one.
+    let probe = client
+        .post(format!("{base}/v1/messages"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), 200);
+    assert_eq!(probe.headers()["anthropic-organization-id"], "org-alice");
+    let unknown = client
+        .post(format!("{base}/v1/messages"))
+        .bearer_auth("sk-ant-oat01-mock-unknown")
+        .send()
+        .await
+        .unwrap();
+    assert!(unknown.headers().get("anthropic-organization-id").is_none());
+
+    // Variants misbehave as scripted.
+    state.set_consent_script(ConsentScript {
+        orgs: Default::default(),
+        variant: ConsentVariant::AmbiguousApprove,
+    });
+    let page = client
+        .get(format!("{base}/consent/token"))
+        .header("cookie", "sessionKey=alice-cookie")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(page.matches("data-testid=\"consent-approve\"").count(), 2);
+    handle.abort();
+}

@@ -48,6 +48,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde_json::Value;
 
+use crate::credentials::cdp_consent::{CdpMintSettings, ProfileSource, mint_in_profile};
 use crate::credentials::vault_bridge;
 use crate::credentials::vault_unlock::resolve_vault_passphrase;
 
@@ -219,6 +220,18 @@ pub struct MintArgs {
     pub encrypted: bool,
     /// Browser command handed to the provider login as `$BROWSER`.
     pub browser_cmd: Option<String>,
+    /// Mint by attaching to a signed-in browser profile over CDP and driving
+    /// the provider's consent page (CM3) instead of running the provider CLI.
+    pub cdp: Option<CdpMintRequest>,
+}
+
+/// The profile and settings of a CDP-attached mint.
+#[derive(Debug, Clone)]
+pub struct CdpMintRequest {
+    /// The signed-in profile to attach to.
+    pub source: ProfileSource,
+    /// Consent page, probe, browser and window settings.
+    pub settings: CdpMintSettings,
 }
 
 /// How long an interactive codex/gemini login may take before it is abandoned.
@@ -234,6 +247,18 @@ const INTERACTIVE_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// is the recovery action for an expired or revoked token.
 pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> {
     let provider = MintProvider::parse(&args.provider)?;
+    if args.cdp.is_some() {
+        if provider != MintProvider::Claude {
+            bail!(
+                "the CDP-attached consent mint (--browser-profile / --profile-dir) supports --provider claude only"
+            );
+        }
+        if args.from_stdin || args.from_file.is_some() {
+            bail!(
+                "--browser-profile / --profile-dir drive the consent page; they cannot be combined with --from-stdin or --from-file"
+            );
+        }
+    }
     if args.from_stdin && args.from_file.is_some() {
         bail!("--from-stdin and --from-file are mutually exclusive");
     }
@@ -265,6 +290,7 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
         &credential,
         args.encrypted,
         vault_passphrase.as_deref(),
+        None,
     )
     .await?;
 
@@ -301,7 +327,20 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
 
 /// Claude: a setup-token from stdin, a file, or `claude setup-token`.
 async fn mint_claude(args: &MintArgs) -> Result<Value> {
-    let token = if args.from_stdin {
+    let token = if let Some(cdp) = &args.cdp {
+        writeln!(
+            std::io::stderr(),
+            "Attaching to the signed-in browser profile and approving the CLI-token consent \
+             (no paste needed)…"
+        )?;
+        let minted = mint_in_profile(&cdp.source, &cdp.settings).await?;
+        writeln!(
+            std::io::stderr(),
+            "  The token works (organization fingerprint {}).",
+            minted.organization
+        )?;
+        minted.token.expose().to_string()
+    } else if args.from_stdin {
         writeln!(
             std::io::stderr(),
             "Reading a pre-minted setup token from stdin…"
@@ -341,6 +380,12 @@ async fn mint_claude(args: &MintArgs) -> Result<Value> {
         bail!("no Claude setup token was provided or captured");
     }
 
+    Ok(claude_token_credential(token))
+}
+
+/// The registry credential JSON for a Claude setup-token (a shared
+/// `LongLivedIssuedToken`), with the approximate expiry stamped.
+pub(crate) fn claude_token_credential(token: String) -> Value {
     let expires_at = (Utc::now() + chrono::Duration::days(CLAUDE_SETUP_TOKEN_APPROX_DAYS))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let captured = CapturedCredential {
@@ -349,7 +394,7 @@ async fn mint_claude(args: &MintArgs) -> Result<Value> {
         expires_at: Some(expires_at),
         mint_count: None,
     };
-    Ok(setup_token_credential_json(&captured))
+    setup_token_credential_json(&captured)
 }
 
 /// Codex / Gemini: the provider's own login, run in an isolated temporary HOME
@@ -495,13 +540,14 @@ fn normalize_provider_credential(provider: MintProvider, value: Value) -> Result
 
 /// Create or update the registry account for a minted credential and write its
 /// key file. Returns the stored account and the key-file path.
-async fn store_minted_account(
+pub(crate) async fn store_minted_account(
     config: &CredentialsConfig,
     provider: MintProvider,
     account_name: &str,
     credential: &Value,
     encrypted: bool,
     passphrase: Option<&str>,
+    browser_profile: Option<&str>,
 ) -> Result<(Account, PathBuf)> {
     let agent = provider.agent();
     let mut registry = load_registry(config).await.context("load the credential registry")?;
@@ -521,6 +567,10 @@ async fn store_minted_account(
     account.last_used = Utc::now();
     if provider == MintProvider::Claude {
         account.credential_kind = Some(CredentialKind::LongLivedIssuedToken);
+    }
+    if let Some(profile) = browser_profile {
+        // Links the token account to the managed profile it was minted in.
+        account.browser_profile = Some(profile.to_string());
     }
     if account.encrypted && passphrase.is_none() {
         bail!("account '{account_name}' is encrypted at rest; a vault passphrase is required");
