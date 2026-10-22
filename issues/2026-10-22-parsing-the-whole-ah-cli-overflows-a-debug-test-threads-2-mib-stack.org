@@ -33,6 +33,12 @@
      Summary [   0.211s] 1 test run: 1 passed, 3134 skipped
   #+end_example
 
+  After merging =agents= @ 72c1ab9817 into =account-limits= (=db5601225a=), a
+  second full-CLI parse test aborts the same way:
+  =task::tests::parse_task_agent_grok_selection= ("has overflowed its stack").
+  It has not been run on a clean =agents= checkout, but =crates/ah-cli/src/task*=
+  is identical there.
+
   The test passed when Grok-Build-Integration landed it
   (=milestones/Grok-Build-Integration.milestones.org=, its review status line).
   So building and walking the clap command tree of the whole =ah= CLI has grown
