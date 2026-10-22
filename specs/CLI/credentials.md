@@ -721,8 +721,24 @@ DESCRIPTION
   sealing failure. When any profile is skipped, the objects that could be sealed are still
   uploaded, the skipped profiles are listed again on stderr, and the command exits non-zero.
 
+  **Per-credential outcomes.** Every credential a `push`, `pull` or `sync` pass looked at is
+  accounted for with its tier, what happened and why. Text output prints a `per-credential
+  outcomes:` block, one line per credential (`synced`, `unchanged`, `materialized`, `kept-local`,
+  `skipped` with the reason, `REFUSED` followed by its dropped items). With `--json` the same data is
+  `registry.outcomes[]`, each `{label, tier, status, reason?, dropped?[]}` (`label` is `name/agent`,
+  `<profile>/browser-profile`, `<account>/2fa:<label>` or the object id of a service credential;
+  `status` is `synced|unchanged|materialized|kept-local|skipped|refused`; `dropped` items are
+  `{kind, what, reason}` naming a cookie or origin, never a value), and `registry.refused[]` lists the
+  refusals as `label: reason`. A refusal is the policy working, not a failure: it does not make the
+  command exit non-zero (a `skipped` browser profile or an unreadable factor store still does).
   Shareable soft credentials (`LongLivedIssuedToken`, `StaticKey`, `Migratable`
-  `SessionBundle`) and enrolled hard factors sync by default. Rotating OAuth tokens
+  `SessionBundle`) and enrolled hard factors sync by default. A device-bound
+  (DBSC) browser session -- a managed profile whose cookies are on a Google or Microsoft login host
+  or carry a DBSC marker -- is refused by `push` and `pull` unconditionally, with or without
+  `--include-rotating`. Enrolled hard factors (`ah credentials 2fa`) travel as
+  `acct/<account>/2fa-<label>` objects; they need the passphrase (`--passphrase`,
+  `AH_VAULT_PASSPHRASE`) because the factor store is encrypted under it, and a `local_only` factor is
+  never exported. Rotating OAuth tokens
   (`RotatingToken`) are sealed only when opted in (`mint`/`add` on a device with a
   vault, or `--include-rotating`) and emit a concurrent-use warning when sealed by
   `mint`, `add` or `push`. `import` never opts in: an imported login that carries a rotating
