@@ -46,18 +46,20 @@ are specified in [CLI/credentials.md](CLI/credentials.md).
 
 ## Implementation Status
 
-| Component                                                                     | Status | Notes                                                                                                                                                                                                                                 |
-| ----------------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah credentials mint --provider claude\|codex\|gemini` (provider CLI)         | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs): wraps `claude setup-token`, `codex login`, and Gemini OAuth in an isolated temp HOME; supports `--from-stdin`/`--from-file`                                                    |
-| Registry ⇄ vault envelope bridge (`ah-registry-credential/v1`)                | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs)                                                                                            |
-| Open-server blind relay (`/api/v1/vault/objects*`) and `push` / `pull`        | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                                                                   |
-| Launch projection for minted Claude `setup-token` and Gemini OAuth            | ✓      | Projects `CLAUDE_CODE_OAUTH_TOKEN` (with `ANTHROPIC_API_KEY` blanked) and `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json`                                                                                                 |
-| Portable `SessionBundle` vault sealing and cross-executor injection           | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs) (M7); verify-failure discard e2e pending                                                                                                                       |
-| Multi-profile personal browser discovery (`ah credentials scan --browsers`)   | ✓      | [`scan.rs`](../crates/browser-credentials-migration/src/scan.rs): read-only Chromium-family + Firefox-family survey (M20); Safari planned                                                                                             |
-| 1:1 multi-profile `SessionBundle` import & batch mint                         | ☐      | Planned (M20 / CM3; see [Browser-Session-Migration.md](Browser-Session-Migration.md))                                                                                                                                                 |
-| Daemon background sync materialization and encrypted-at-rest launch read      | ☐      | Planned (AH-M14 in [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md))                                                                                                                                                                      |
-| Email-Channel inbound bridge + two-tier automated magic-link forwarding setup | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound bridge (✓, CM4); login-mailbox broker wiring (✓, CM5 / Inbound Email M3B); Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM5) |
-| `LoginRequest` overdue `expiresAt` sweeper and resume guard                   | ☐      | Planned (M24 / CM6)                                                                                                                                                                                                                   |
+| Component                                                                                     | Status | Notes                                                                                                                                                                                                                                                                                        |
+| --------------------------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah credentials mint --provider claude\|codex\|gemini` (provider CLI)                         | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs): wraps `claude setup-token`, `codex login`, and Gemini OAuth in an isolated temp HOME; supports `--from-stdin`/`--from-file`                                                                                                           |
+| Registry ⇄ vault envelope bridge (`ah-registry-credential/v1`)                                | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs)                                                                                                                                                   |
+| Open-server blind relay (`/api/v1/vault/objects*`) and `push` / `pull`                        | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                                                                                                                          |
+| Launch projection for minted Claude `setup-token` and Gemini OAuth                            | ✓      | Projects `CLAUDE_CODE_OAUTH_TOKEN` (with `ANTHROPIC_API_KEY` blanked) and `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json`                                                                                                                                                        |
+| Portable `SessionBundle` vault sealing and cross-executor injection                           | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs) (M7); verify-failure discard e2e pending                                                                                                                                                                              |
+| Multi-profile personal browser discovery (`ah credentials scan --browsers`)                   | ✓      | [`scan.rs`](../crates/browser-credentials-migration/src/scan.rs): read-only Chromium-family + Firefox-family survey (M20); Safari planned                                                                                                                                                    |
+| 1:1 multi-profile browser import (`import --from-browser`)                                    | ✓      | M20 chunks 2-3: [`import_browser.rs`](../crates/ah-cli/src/credentials/import_browser.rs); vault object is the managed-profile `browser-profile` object carrying the session cookies; a separate `browser-session` SessionBundle object is not produced (see Sync Policy by Credential Tier) |
+| Sync policy by tier: device-bound refusal, enrolled hard-factor sync, per-credential outcomes | ✓      | M21: [`sync_policy.rs`](../crates/ah-cli/src/credentials/sync_policy.rs); tests `credentials_sync_policy_m21.rs`, `vault_objects_relay.rs`                                                                                                                                                   |
+| CDP-attached consent mint (`mint --browser-profile`, `import --mint-tokens`)                  | ◐      | [`cdp_mint.rs`](../crates/ah-credentials/src/cdp_mint.rs): hermetic against the mock provider; live consent page unverified (operator step)                                                                                                                                                  |
+| Daemon background sync materialization and encrypted-at-rest launch read                      | ☐      | Planned (AH-M14 in [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md))                                                                                                                                                                                                                             |
+| Email-Channel inbound bridge + two-tier automated magic-link forwarding setup                 | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound bridge (✓, CM4); login-mailbox broker wiring (✓, CM5 / Inbound Email M3B); Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM5)                                                        |
+| `LoginRequest` overdue `expiresAt` sweeper and resume guard                                   | ☐      | Planned (M24 / CM6)                                                                                                                                                                                                                                                                          |
 
 ## Soft-Credential Minting and Capture
 
@@ -75,7 +77,7 @@ DOM sequences, and email-forwarding setup playbooks) reside in the **open, non-c
   `HOME` so the developer's personal configuration is untouched, captures the emitted credential,
   writes it to the credential registry, and seals it into the local vault when a vault is
   initialized on the device.
-- **BYO-profile and AH-driven CDP minting (☐ Planned, M20):** When the developer is already signed
+- **BYO-profile and AH-driven CDP minting (◐ M20 chunk 3, see [CDP-Attached Consent Mint](#cdp-attached-consent-mint-cm3)):** When the developer is already signed
   in to the provider in a daily browser profile (`--from-browser` / `--profile-dir`) or an
   AH-managed browser profile, Agent Harbor drives the OAuth consent or token-mint DOM in that
   authenticated profile without a fresh login ceremony, and captures the resulting
@@ -90,13 +92,130 @@ DOM sequences, and email-forwarding setup playbooks) reside in the **open, non-c
    Agent Harbor's CDP consent driver) approves the OAuth consent once and Agent Harbor captures the
    emitted `CLAUDE_CODE_OAUTH_TOKEN` (`sk-ant-...`) and expiry metadata.
 3. **Register and seal:** write the account to the local credential registry (`accounts.toml` +
-   `keys/{account}/claude.{json,enc}`) as `CredentialKind::LongLivedIssuedToken` and seal it into
+   `keys/{account}/claude.json`) as `CredentialKind::LongLivedIssuedToken` and seal it into
    the local vault via `vault_bridge::seal_account`.
+
+   **Seal convergence (M20; wider convergence is M22 in
+   [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md)).** The only
+   encrypted copy a mint creates (any provider, any path: provider CLI, `--from-stdin`, CDP,
+   `import --mint-tokens`) is the `ah-vault` object: the credential sealed under a fresh DEK with the
+   committing XChaCha20-Poly1305 AEAD of `ah-vault-crypto`, the DEK wrapped under the UMK (protected
+   by the passphrase and the Secret Key, 2SKD). A mint never writes the legacy passphrase-only
+   `keys/{account}/{agent}.enc` envelope of `ah-credentials/crypto.rs`:
+   - `mint --encrypted` is **refused** before anything is minted, with an error naming the vault as
+     the encrypted store. Falling back to the legacy envelope would silently write a weaker,
+     passphrase-only file, and no vault-sealed registry file format exists yet for the launch path to
+     read (Self-Hosted-Fleet.md AH-M14).
+   - Re-minting into an account the registry records as encrypted at rest (a legacy `.enc`) is
+     **refused** with the remedy (`ah credentials decrypt <account>` to move it to the plaintext
+     launch file by explicit user action, or mint under a new name). A mint never rewrites or
+     removes the legacy file.
+   - **No vault on the device:** the mint still succeeds, because the registry launch file is what
+     `ah agent start --account` reads. The token is then held only in the plaintext
+     `keys/{account}/claude.json` (mode 0600, as `add` does without `--encrypted`), and stderr says
+     that nothing was sealed and that `ah credentials init` creates the vault. No weaker _envelope_
+     is ever written.
+   - Legacy `.enc` credentials already on disk keep reading. Migrating them on first read onto the
+     vault stack is M22 (`test_credentials_are_stored_through_the_ah_vault_stack`).
+
 4. **Launch projection:** when `ah agent start --account` launches Claude Code with a setup-token
    account, Agent Harbor exports `CLAUDE_CODE_OAUTH_TOKEN` and explicitly blanks `ANTHROPIC_API_KEY`
    so a host environment variable cannot shadow the subscription token. For Gemini OAuth accounts,
    Agent Harbor materializes `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json` in the
    managed home.
+
+### CDP-Attached Consent Mint (CM3)
+
+Serves: CRED-AREQ2, CRED-AREQ3.
+
+This is the case where the account owner, present at their own machine, already has a signed-in
+browser profile and wants a `LongLivedIssuedToken` without copying a token by hand. Agent Harbor
+attaches to that profile over the
+[Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) and clicks through
+the provider's own CLI-token consent page for the user's own account. It adds no sign-in, no
+credential entry and no bypass of any step-up the provider asks for.
+The driver is `ah_credentials::cdp_mint`, an open module.
+
+**Inputs.** An authenticated profile, one of:
+
+- `--browser-profile <NAME>`: a managed Agent Browser Profile, for example one created by
+  `ah credentials import --from-browser`. Its `browsers/chromium` directory is the browser's
+  user-data directory, and the profile's `.ah-browser.lock` is held for the run.
+- `--profile-dir <DIR>`: a Chromium-family user-data directory. A directory with a live
+  `SingletonLock` (a running browser owns it) is refused rather than shared.
+
+and the consent page's address: `--consent-url <URL>` (env `AH_MINT_CONSENT_URL`). No built-in
+default exists for a real provider until its consent page has been verified live (see
+[Live Verification](#cm3-live-verification)), so a mint without one fails closed.
+
+**Attach.** Agent Harbor starts the Chromium-family browser on that user-data directory with
+`--remote-debugging-port=0` (an ephemeral port that Chromium binds on loopback only; Agent Harbor
+never passes `--remote-debugging-address`), with background networking, sync, component updates and default apps disabled so the browser does nothing but the consent, reads the port and browser endpoint from the
+`DevToolsActivePort` file Chromium writes in the user-data directory (a stale file from an earlier
+run is removed first), and opens one WebSocket to that endpoint. It takes the tab the browser opened itself (`Target.getTargets`; `Target.createTarget` only if there
+is none), attaches with `Target.attachToTarget` (`flatten: true`) and from then on uses only
+`Page.bringToFront`, `Page.navigate`, `Runtime.evaluate` and `Input.dispatchMouseEvent`. It never calls a
+cookie, storage, password or network-inspection method, never reads `Login Data`, and never
+exports a passkey. The browser's stdin, stdout and stderr are null, so a run never touches the
+terminal's modes, and the browser is terminated (`Browser.close`, then kill after a grace period)
+whatever the outcome.
+
+**Drive.** The consent page is driven through a fixed contract of `data-testid` hooks, evaluated
+by one read-only script per poll:
+
+| Hook                     | Meaning                                                                   |
+| ------------------------ | ------------------------------------------------------------------------- |
+| `consent-login-required` | The profile is not signed in (the provider asks for a login).             |
+| `consent-account`        | The page shows a signed-in account (presence only; its text is not read). |
+| `consent-approve`        | The one button that approves the CLI-token grant.                         |
+| `consent-error`          | The provider refused the grant.                                           |
+| `issued-token`           | The element whose text is the issued token.                               |
+
+Steps: navigate to the consent URL; wait until the page is `complete` and is in a recognised
+state; require the final origin to equal the consent URL's origin; require exactly one
+`consent-approve` and at least one `consent-account`; click the approve button's centre with real
+mouse events (`isTrusted`); wait for `issued-token` (or `consent-error`); read that element's text
+only; check it has the provider's token shape (`sk-ant-` followed by at least 13 token characters
+for Claude). The token is held in a redacted, zeroing wrapper, is never logged and never appears
+in an error.
+
+**Fail closed.** Agent Harbor never guesses. Each of these stops the run with a distinct error that
+ends with a manual-paste fallback hint (`ah credentials mint --provider claude --token-stdin`,
+or the CM1 `claude setup-token` flow):
+
+| Condition                                                                                                                 | Error                |
+| ------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `consent-login-required` shown, or the page left the consent origin                                                       | `NotSignedIn`        |
+| neither a login nor a single approve button plus an account within the timeout, or a token already shown before any click | `UnexpectedPage`     |
+| `consent-error` shown after the click                                                                                     | `ConsentRefused`     |
+| no `issued-token` within the timeout                                                                                      | `NoTokenIssued`      |
+| the token text does not have the provider's token shape                                                                   | `MalformedToken`     |
+| the browser did not start, exited, or the DevTools endpoint did not answer                                                | `Browser`/`Protocol` |
+
+**Capture and seal.** The token is stored exactly as in CM1: a registry account whose credential is
+`CredentialKind::LongLivedIssuedToken` (`keys/{account}/claude.{json,enc}`), then sealed into the
+vault when this device has one.
+
+**Account-uniqueness probe.** Before the token is stored, one request is made with it:
+`POST {probe-base}/v1/messages` (`--probe-url`, env `AH_MINT_PROBE_BASE_URL`; default
+`https://api.anthropic.com`) with `Authorization: Bearer <token>`, `anthropic-version`,
+`anthropic-beta: oauth-2025-04-20` and a one-token Haiku request body. A `200` whose
+`anthropic-organization-id` response header is present proves the token works and names its
+organization. Any other outcome is `ProbeFailed` and the token is not stored. The token is only
+sent to a probe base that is `https`, or `http` on a loopback address. The probe base is
+fixed by the operator's flag or environment alone: nothing the consent page shows can choose it,
+and redirects are not followed (a redirect would carry the `Authorization` header elsewhere).
+Reports show a short
+SHA-256 fingerprint of the organization identifier, never the identifier itself.
+
+#### CM3 live verification
+
+The hermetic mock provider (`ah-cred-test-server`) serves `GET /consent/token` and
+`POST /consent/token` with exactly the hooks above, and answers the probe with the organization of
+the account the token was issued to. That proves the driver, the fail-closed paths and the sealing
+against real Chromium, not the live provider's page. The real consent page's address and DOM are
+verified by the operator on their workstation (the steps are in the M20 milestone) before a real
+provider adapter ships a default consent URL.
 
 ### Syncing Existing Browser Profiles and Batch Multi-Account Onboarding
 
@@ -123,8 +242,10 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
      `metadata.json`). Multiple profiles are never merged into a single `default` profile.
    - Agent Harbor unlocks the browser installation's OS keystore key **once** (e.g., a single
      `"Chrome Safe Storage"` Keychain lookup on macOS) and batch-decrypts cookies + `localStorage`
-     across all selected profiles into portable `SessionBundle`s, sealing each into the vault under
-     `acct/<account>/<provider>:browser-session`.
+     across all selected profiles into portable `SessionBundle`s, sealing each into the vault.
+     _As implemented (M20, confirmed by M21):_ the Safe Storage key is resolved once per process (tested for two profiles of one installation) and the cookies are sealed as
+     the managed profile's `acct/<account>/browser-profile` object; see
+     [Browser-Session-Migration.md](Browser-Session-Migration.md) Path B1.
 3. **Path 2 — Batch Profile-Driven CLI Token Minting (`--mint-tokens`):**
    - A browser session warms web/chat automations immediately, whereas CLI coding agents (`claude`,
      `codex`) run best with a native CLI token (`LongLivedIssuedToken` or `RotatingToken`).
@@ -147,6 +268,26 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
      (`profile.info_cache`) email with a 1-token Haiku inference probe and records the returned
      `anthropic-organization-id` response header to confirm that each profile minted a distinct,
      working subscription token before sealing it into the vault alongside the `SessionBundle`.
+   - **As implemented (M20 chunk 3).** `--mint-tokens` runs the
+     [CDP-attached consent mint](#cdp-attached-consent-mint-cm3) once per newly imported
+     `(profile, provider)` pair, strictly one after another, each in that pair's own managed Agent
+     Browser Profile (one browser process per profile, ended before the next starts; no profile's
+     cookies, tab or lock is ever shared). It covers `claude`. A `chatgpt`/`codex` pair is reported
+     `skipped` (`codex login` has no verified consent contract yet; run `ah credentials mint
+--provider codex`). The minted token becomes its own registry account `<slug>-token` (agent
+     `claude`, `LongLivedIssuedToken`, `browser_profile` linking to the profile), so the imported
+     `BrowserSession` account `<slug>` is never overwritten. Tokens are sealed in one vault unlock
+     after the batch.
+   - **Probe and duplicates.** Each token is probed before it is stored (see the probe above). If
+     two pairs of the same provider in one run report the same organization, the later one is
+     `duplicate-org`: its token is discarded, not stored, and the outcome names the first account
+     (`duplicateOf`). Two profiles signed into the same subscription therefore yield one token
+     account, not two. A pair whose consent page is in an unexpected state, whose profile is not
+     signed in, or whose probe fails is `failed` with the CM3 error and its manual fallback; the
+     other pairs still run.
+   - **Terminal state.** The CDP path starts no interactive CLI and allocates no PTY, and the
+     browser's standard streams are null, so no terminal mode (including CSI-u keyboard mode) can be
+     left changed. The `claude setup-token` PTY path of CM1 keeps its own handling.
 4. **Path 3 — Batch Hard-Credential Enrollment (`--setup-email-forwarding`):**
    - When a profile also holds an active web-mail session for that account, Agent Harbor can chain
      directly into automated email magic-link forwarding setup across all selected profiles (see
@@ -305,6 +446,54 @@ Two local stores hold credentials on a device:
 | `RotatingToken` (Codex `auth.json`, Claude/Grok OAuth) | Soft      | **Opt-in (`--include-rotating`)**     | Synced when minted/added on a vault-enrolled device or pushed with `--include-rotating`; never by `import` (below). `mint`/`push` print `rotating_credential_warning` (single-executor use); `add` prints it when it seals one. |
 | `Totp`, `SoftTokenCredential`, `InboundAddress`        | Soft/Hard | **Synced by default (when enrolled)** | Hard renewal factors (`SecretTier::TwoFactor`) enabling any authorized executor to re-authenticate and mint a fresh soft credential unattended when the active soft credential expires.                                         |
 | `BrowserSession` (`SessionBundle`, `DeviceBound`)      | Soft      | **Structurally excluded (refused)**   | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                                 |
+
+**Enforcement and reporting (M21, ✓).** The table is enforced in code
+([`sync_policy.rs`](../crates/ah-cli/src/credentials/sync_policy.rs),
+[`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs)), not left to the caller:
+
+- **Device-bound sessions are refused structurally, on both sides.** A managed browser profile
+  (the `acct/<name>/browser-profile` object that `import --from-browser` seals, or any profile an
+  operator or agent built) whose cookies fall under the device-bound rule — the same rule the
+  scan, the import planner and `plan_migration` apply (`detect_migratability` with the default
+  `DeviceBoundPolicy`: Google hosts and `login.microsoftonline.com` are DBSC default-on, and any
+  cookie carrying a DBSC / device-bound marker) — is **not sealed** by `push` and is **not
+  materialized** by `pull`, whatever objects a relay or an older device delivers. No flag lifts
+  it (`--include-rotating` does not). The jar is refused as a whole, because a bound session
+  cannot authenticate on another host and shipping the rest of it would make the target browser
+  fail in confusing ways instead of asking for a sign-in. Consequence: a profile signed in to a provider through Google or Microsoft
+  single sign-on holds device-bound cookies and does not sync at all; dropping only those cookies
+  would leave a session the provider rejects, and `plan_migration` already refuses a bound bundle
+  whole. The operator is told so (the message names the first bound cookie and the remedy: sign in
+  on the target, or use a provider-issued token from `ah credentials mint`). A registry login of kind
+  `browser-session` whose payload carries a device-bound cookie jar is refused the same way. The
+  refusal records the dropped items (`kind`, cookie name or origin, reason; never a value; at most
+  20, then a summary item) and is reported as `refused`, not `skipped`: it is the policy working,
+  so it does not make `push` exit non-zero.
+- **Rotating tokens** keep the opt-in described above; every skip names its reason, and the
+  concurrent-use warning is printed by `mint` / `add` when they seal, by `push` when it newly seals
+  one (`--include-rotating`), and by `pull` when it materializes one.
+- **Enrolled hard factors sync by default** (`ah credentials 2fa add-totp|add-passkey`): each
+  factor of an account is sealed as its own `ah-factor-credential/v1` object
+  `acct/<account>/2fa-<label>` carrying the factor's metadata and its decrypted secret (a TOTP
+  seed or the soft-passkey private key) under the UMK, and `pull` re-encrypts it into the target's
+  factor store (`keys/<account>/two-factor/`) under the target's passphrase. The factor store is
+  encrypted under the passphrase itself, so an OS-keystore unlock cannot read it: without a
+  passphrase the factors are reported `skipped` with that reason. A `local_only` factor (the
+  IMAP-read app password) is never exported. A pulled factor replaces a local one of the same
+  label only when it was enrolled later; a local `local_only` factor is never replaced. Every
+  decryption on the push side emits the mandatory `two_factor_secret_decrypted` audit event
+  (target `ah_audit`).
+- **One outcome per credential.** A `push` / `pull` pass reports, for every credential it
+  looked at, its tier (`long-lived-issued-token`, `rotating-token`, `browser-session`,
+  `hard-factor:<kind>`, `static-key`, ...), what happened (`synced`, `unchanged`, `materialized`,
+  `kept-local`, `skipped`, `refused`) and why, plus the dropped items of a refusal — see
+  [CLI/credentials.md](CLI/credentials.md#ah-credentials-sync--push--pull).
+- **Browser sessions travel inside the managed-profile object.** The dedicated
+  `acct/<account>/<provider>:browser-session` `SessionBundle` object that earlier drafts named is
+  **not** produced: the managed-profile object already carries the decrypted session cookies, is
+  already reconciled by `push` / `pull` and gives the target an Agent Browser Profile it can launch
+  with. `localStorage` / fingerprint capture, if it lands, extends that object's envelope
+  (`ah-browser-profile-session/v1`) rather than adding a second object per pair.
 
 **Held logins (✓).** A rotating login that a remote LLM proxy host holds
 (taken into custody by `add`/`import` on the proxy's credential store, or handed over by `push`

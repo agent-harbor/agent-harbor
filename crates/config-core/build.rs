@@ -546,6 +546,9 @@ mod schema {
         /// its DER encoding); it must agree with the fingerprint the server reports.
         #[schemars(regex(pattern = r"^[0-9A-Fa-f]{64}$"))]
         pub ca_sha256: Option<String>,
+        /// Allow requesting a device or service proxy token from a server whose
+        /// URL is plain http:// to a non-loopback host (default false).
+        pub allow_plain_http: Option<bool>,
     }
 
     /// The root configuration schema

@@ -29,8 +29,14 @@
 //! misreport what happened.
 //!
 //! **Output.** The default table has one row per account (columns ACCOUNT,
-//! PROVIDER, PLAN, 5H, WEEKLY, OTHER, AVAILABLE, CREDENTIAL, AGE). `--json`
-//! prints the REST list shape ([`AccountLimitsList`]). `--watch` keeps the view
+//! PLAN, 5H, WEEKLY, OTHER, AVAILABLE, CREDENTIAL, SESSION · 2FA, AGE; PLAN and
+//! SESSION · 2FA only when some account has a value, and the limit provider only
+//! inside ACCOUNT when the agent does not imply it: milestone AL4b). An
+//! ACCOUNT argument prints the single-account view instead: the full
+//! credential breakdown (agent credential, soft browser session, hard
+//! factors, plan and its source) and every window. `--json` prints the REST
+//! list shape ([`AccountLimitsList`]), whose optional `credential_summary`
+//! is what the CREDENTIAL and SESSION · 2FA badges render. `--watch` keeps the view
 //! live over SSE: it redraws the table on every event (and re-reads the list
 //! every 30 s so countdowns, presumed resets and staleness stay true), or with
 //! `--json` prints one `{"event": …, "data": …}` object per line (NDJSON),
@@ -49,9 +55,10 @@ use ah_core::control_plane_wire::UI_CREDENTIAL_CONNECTION_GUI_TOKEN;
 use ah_credentials::CredentialsConfig;
 use ah_rest_api_contract::{
     ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
-    ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialFacts, AccountCredentialsUpdated,
-    AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits, AccountLimitsList,
-    AccountLimitsQuery, AccountLimitsSort,
+    ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialFactor, AccountCredentialFacts,
+    AccountCredentialSummary, AccountCredentialsUpdated, AccountLimitWindow,
+    AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
+    AccountLimitsSort,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum;
@@ -151,7 +158,7 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
             } else {
                 let list = connection.list(&query).await?;
                 let list = select_accounts(list, selection.as_ref())?;
-                print_list(&mut out, &list, &held, options.json)
+                print_list(&mut out, &list, &held, options.json, selection.is_some())
             }
         }
         Err(ConnectError::Unreachable(reason)) => {
@@ -170,7 +177,7 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
                 .await
             } else {
                 let list = select_accounts(store.list(&query).await?, selection.as_ref())?;
-                print_list(&mut out, &list, &held, options.json)
+                print_list(&mut out, &list, &held, options.json, selection.is_some())
             }
         }
         Err(ConnectError::Refused(error)) => Err(error),
@@ -537,7 +544,7 @@ impl WatchOutput {
         write!(
             out,
             "{}",
-            render_table_with(list, self.terminal, &self.held)
+            render_view(list, self.terminal, &self.held, self.selection.is_some())
         )
         .context("writing to stdout")?;
         let updated = chrono::Local::now().format("%H:%M:%S");
@@ -775,6 +782,9 @@ fn apply_credentials_update(
     account.plan_tier = update.plan_tier.clone();
     account.availability = update.availability.clone();
     account.credentials = update.credentials.clone();
+    // A server that predates AL4b sends no summary: the renderer then
+    // recomputes it from the facts, rather than keeping a stale one.
+    account.credential_summary = update.credential_summary.clone();
     list.now_ms = update.now_ms;
     true
 }
@@ -893,6 +903,7 @@ fn print_list(
     list: &AccountLimitsList,
     held: &HeldCells,
     json: bool,
+    single_account: bool,
 ) -> Result<()> {
     if json {
         let text = serde_json::to_string_pretty(list).context("encoding the list")?;
@@ -901,7 +912,7 @@ fn print_list(
         write!(
             out,
             "{}",
-            render_table_with(list, std::io::stdout().is_terminal(), held)
+            render_view(list, std::io::stdout().is_terminal(), held, single_account)
         )
         .context("writing to stdout")?;
     }
@@ -974,6 +985,36 @@ impl HeldCells {
     }
 }
 
+/// The placeholder of a window, AVAILABLE-adjacent or AGE cell of an account
+/// that has a readable limit source but no observation yet (AL4b). It is not
+/// `-`, which means "this account has no such window", nor "unknown", which
+/// is reserved for accounts with no limit source.
+pub const NO_DATA_CELL: &str = "—";
+
+/// The AVAILABLE cell of an account with no observation yet.
+pub const NO_DATA_AVAILABLE: &str = "no data yet";
+
+/// The footer printed under a table that has an account with no observation
+/// yet, so that empty cells do not read as a bug (AL4b; operator note 1).
+/// AL11 rewords it when `--refresh` exists.
+pub const NO_DATA_FOOTER: &str = "— no data yet: run a prompt with the account to populate it, \
+                                  or `ah credentials status --refresh` once AL11 lands";
+
+/// The table, or with `single_account` (an ACCOUNT argument) the
+/// single-account view of every selected account (spec § CLI, AL4b).
+pub fn render_view(
+    list: &AccountLimitsList,
+    terminal: bool,
+    held: &HeldCells,
+    single_account: bool,
+) -> String {
+    if single_account && !list.accounts.is_empty() {
+        render_details(list, held)
+    } else {
+        render_table_with(list, terminal, held)
+    }
+}
+
 /// The table of spec § CLI. `terminal` fits it to the terminal and bolds the
 /// header; otherwise every cell is printed whole and unstyled.
 pub fn render_table(list: &AccountLimitsList, terminal: bool) -> String {
@@ -982,58 +1023,190 @@ pub fn render_table(list: &AccountLimitsList, terminal: bool) -> String {
 
 /// [`render_table`] with the CREDENTIAL cell of held logins taken from
 /// `held`.
+///
+/// The columns are ACCOUNT, PLAN, 5H, WEEKLY, OTHER, AVAILABLE, CREDENTIAL,
+/// SESSION · 2FA and AGE. PLAN is left out when no listed account has a plan
+/// tier, and SESSION · 2FA when none has a browser session or an enrolled
+/// factor, so the table stays within 120 columns in the common case.
 pub fn render_table_with(list: &AccountLimitsList, terminal: bool, held: &HeldCells) -> String {
     if list.accounts.is_empty() {
         return "No accounts.\n".to_string();
     }
-    let mut table = GridTable::new().compact(true).fit_to_terminal(terminal).headers([
-        "ACCOUNT",
-        "PROVIDER",
-        "PLAN",
-        "5H",
-        "WEEKLY",
-        "OTHER",
-        "AVAILABLE",
-        "CREDENTIAL",
-        "AGE",
-    ]);
+    let rows: Vec<AccountCells> = list
+        .accounts
+        .iter()
+        .map(|account| {
+            let mut cells = AccountCells::of(account, list.now_ms);
+            if let Some(cell) = held.cell(&account.account_id, list.now_ms) {
+                cells.credential = cell;
+            }
+            cells
+        })
+        .collect();
+    let layout = TableLayout {
+        plan: list.accounts.iter().any(|account| account.plan_tier.is_some()),
+        soft_hard: rows.iter().any(|cells| cells.soft_hard.is_some()),
+    };
+    let mut table = GridTable::new()
+        .compact(true)
+        .fit_to_terminal(terminal)
+        .headers(layout.headers());
     if !terminal {
         table = table.header_style(ratatui::style::Style::default());
     }
-    for account in &list.accounts {
-        let mut row = account_row(account, list.now_ms);
-        if let Some(cell) = held.cell(&account.account_id, list.now_ms) {
-            // Index 7 is the CREDENTIAL column of the headers above.
-            row[7] = cell;
-        }
-        table = table.row(row);
+    for cells in rows {
+        table = table.row(layout.row(cells));
     }
-    table.render()
+    // The grid pads every cell, the last one too; trailing blanks are noise
+    // in a pipe and in a terminal alike.
+    let mut text: String =
+        table.render().lines().map(|line| format!("{}\n", line.trim_end())).collect();
+    if list.accounts.iter().any(awaits_first_observation) {
+        text.push_str(NO_DATA_FOOTER);
+        text.push('\n');
+    }
+    text
 }
 
-/// The cells of one account's row at `now_ms`.
-fn account_row(account: &AccountLimits, now_ms: i64) -> Vec<String> {
-    let common = |kind: &str| {
-        account
-            .windows
-            .iter()
-            .find(|window| window.window_kind == kind && window.scope.is_empty())
-            .map_or_else(|| "-".to_string(), |window| window_cell(window, now_ms))
-    };
-    vec![
-        account.account_id.clone(),
-        account.limit_provider.clone(),
-        account.plan_tier.clone().unwrap_or_else(|| "-".to_string()),
-        common("rolling_5h"),
-        common("weekly"),
-        other_cell(account, now_ms),
-        availability_cell(account, now_ms),
-        credential_cell(
-            account.credentials.iter().max_by_key(|facts| facts.observed_at_ms),
-            now_ms,
-        ),
-        age_cell(account, now_ms),
-    ]
+/// The header of the soft/hard column, in plain words: the soft credential
+/// is the browser session, the hard credentials are the enrolled second
+/// factors (`specs/Credential-Automation.md` § "The Soft and Hard Credential
+/// Model"). Each cell has the same two halves (`9d · TOTP+passkey`), so the
+/// header names what each half is; the nouns are not repeated per row,
+/// which keeps a typical table within 120 columns.
+pub const SOFT_HARD_HEADER: &str = "SESSION · 2FA";
+
+/// How far ahead a credential expiry is still counted down: 365 days. A
+/// Claude setup token, the longest-lived credential the badges name, lasts
+/// one year; a browser cookie at most 400 days (RFC 6265bis § 5.6.1, the
+/// cap Chromium applies). Beyond it a badge says `>1y` rather than a precise
+/// count of days, and an access-token expiry is called implausible: OAuth
+/// access tokens live hours to days, so one more than a year ahead is a
+/// placeholder or a timestamp in the wrong unit (spec § CLI, AL4b).
+const COUNTDOWN_HORIZON_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+
+/// Which optional columns a table has.
+#[derive(Debug, Clone, Copy)]
+struct TableLayout {
+    plan: bool,
+    soft_hard: bool,
+}
+
+impl TableLayout {
+    fn headers(self) -> Vec<&'static str> {
+        let mut headers = vec!["ACCOUNT"];
+        if self.plan {
+            headers.push("PLAN");
+        }
+        headers.extend(["5H", "WEEKLY", "OTHER", "AVAILABLE", "CREDENTIAL"]);
+        if self.soft_hard {
+            headers.push(SOFT_HARD_HEADER);
+        }
+        headers.push("AGE");
+        headers
+    }
+
+    fn row(self, cells: AccountCells) -> Vec<String> {
+        let mut row = vec![cells.account];
+        if self.plan {
+            row.push(cells.plan);
+        }
+        row.extend([
+            cells.five_hour,
+            cells.weekly,
+            cells.other,
+            cells.available,
+            cells.credential,
+        ]);
+        if self.soft_hard {
+            row.push(cells.soft_hard.unwrap_or_else(|| "-".to_string()));
+        }
+        row.push(cells.age);
+        row
+    }
+}
+
+/// The cells of one account's row, by column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AccountCells {
+    account: String,
+    plan: String,
+    five_hour: String,
+    weekly: String,
+    other: String,
+    available: String,
+    credential: String,
+    /// `None` when the account has neither a browser session nor a factor.
+    soft_hard: Option<String>,
+    age: String,
+}
+
+impl AccountCells {
+    /// The cells of `account` at `now_ms`.
+    fn of(account: &AccountLimits, now_ms: i64) -> Self {
+        let summary = credential_summary(account);
+        let common = |kind: &str| {
+            if awaits_first_observation(account) {
+                return NO_DATA_CELL.to_string();
+            }
+            account
+                .windows
+                .iter()
+                .find(|window| window.window_kind == kind && window.scope.is_empty())
+                .map_or_else(|| "-".to_string(), |window| window_cell(window, now_ms))
+        };
+        Self {
+            account: account_cell(account),
+            plan: account.plan_tier.clone().unwrap_or_else(|| "-".to_string()),
+            five_hour: common("rolling_5h"),
+            weekly: common("weekly"),
+            other: other_cell(account, now_ms),
+            available: availability_cell(account, now_ms),
+            credential: credential_cell(&summary, newest_facts(account), now_ms),
+            soft_hard: soft_hard_cell(&summary, now_ms),
+            age: age_cell(account, now_ms),
+        }
+    }
+}
+
+/// The account's credential summary: the server's, or (from a server that
+/// predates AL4b) the same rule applied here.
+fn credential_summary(account: &AccountLimits) -> AccountCredentialSummary {
+    account
+        .credential_summary
+        .clone()
+        .unwrap_or_else(|| AccountCredentialSummary::of(&account.agent, &account.credentials))
+}
+
+/// The newest device's facts: the ones the CREDENTIAL badge describes.
+fn newest_facts(account: &AccountLimits) -> Option<&AccountCredentialFacts> {
+    account.credentials.iter().max_by_key(|facts| facts.observed_at_ms)
+}
+
+/// Whether the account has a readable limit source but no observation yet:
+/// "no data yet", which is not "unknown". `no_limit_source` is the server's
+/// `!LimitProvider::has_limit_source()`, the one rule every surface uses.
+fn awaits_first_observation(account: &AccountLimits) -> bool {
+    !account.no_limit_source && account.windows.is_empty()
+}
+
+/// `<agent>:<name>`, with the limit provider appended in parentheses when it
+/// is not the one the agent implies (an API key of a subscription agent,
+/// say): `claude:ci-key (anthropic-api)`. The common case needs no PROVIDER
+/// column, because the agent prefix names the provider (operator note 1).
+fn account_cell(account: &AccountLimits) -> String {
+    let implied = account
+        .agent
+        .parse::<ah_domain_types::AgentSoftware>()
+        .ok()
+        .map_or(ah_account_limits::LimitProvider::Unknown, |agent| {
+            ah_account_limits::limit_provider_for(agent, None)
+        });
+    if account.limit_provider == implied.as_str() {
+        account.account_id.clone()
+    } else {
+        format!("{} ({})", account.account_id, account.limit_provider)
+    }
 }
 
 /// A window as `72% ↺1h12m`, or `reset 14:05 (not observed since)` when it
@@ -1044,6 +1217,9 @@ fn window_cell(window: &AccountLimitWindow, now_ms: i64) -> String {
             Some(reset) => format!("reset {} (not observed since)", local_clock(reset, now_ms)),
             None => "reset (not observed since)".to_string(),
         };
+    }
+    if window.window_kind == "credits" {
+        return credits_cell(window);
     }
     let mut cell = match window.used_percent {
         Some(percent) => format!("{percent:.0}%"),
@@ -1061,26 +1237,18 @@ fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
     if account.no_limit_source {
         return "no limit source".to_string();
     }
-    let others: Vec<&AccountLimitWindow> = account
-        .windows
-        .iter()
-        .filter(|window| {
-            !(window.scope.is_empty()
-                && (window.window_kind == "rolling_5h" || window.window_kind == "weekly"))
-        })
-        .collect();
+    if awaits_first_observation(account) {
+        return NO_DATA_CELL.to_string();
+    }
+    let others: Vec<&AccountLimitWindow> =
+        account.windows.iter().filter(|window| !is_common_window(window)).collect();
     match others.as_slice() {
         [] => "-".to_string(),
         [window] => {
             if window.window_kind == "credits" {
                 credits_cell(window)
             } else {
-                let name = if !window.scope.is_empty() {
-                    window.scope.as_str()
-                } else {
-                    window.label.as_deref().unwrap_or(window.window_kind.as_str())
-                };
-                format!("{name} {}", window_cell(window, now_ms))
+                format!("{} {}", window_name(window), window_cell(window, now_ms))
             }
         }
         several => {
@@ -1099,6 +1267,22 @@ fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
                 None => format!("{} windows", several.len()),
             }
         }
+    }
+}
+
+/// The account-wide 5-hour and weekly windows, which have columns of their
+/// own.
+fn is_common_window(window: &AccountLimitWindow) -> bool {
+    window.scope.is_empty()
+        && (window.window_kind == "rolling_5h" || window.window_kind == "weekly")
+}
+
+/// A window's name: its scope, else the provider's label, else its kind.
+fn window_name(window: &AccountLimitWindow) -> &str {
+    if !window.scope.is_empty() {
+        window.scope.as_str()
+    } else {
+        window.label.as_deref().unwrap_or(window.window_kind.as_str())
     }
 }
 
@@ -1130,48 +1314,145 @@ fn availability_cell(account: &AccountLimits, now_ms: i64) -> String {
             Some("signed_out") => "signed out".to_string(),
             Some("invalid") => "invalid".to_string(),
             Some("limited_reset_unknown") => "limited".to_string(),
+            _ if awaits_first_observation(account) => NO_DATA_AVAILABLE.to_string(),
             _ => "unknown".to_string(),
         },
     }
 }
 
-/// The newest device's credential expiry, as `access ok, 6h`.
-fn credential_cell(facts: Option<&AccountCredentialFacts>, now_ms: i64) -> String {
+/// The expiry a credential badge shows: which one, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeadlineExpiry {
+    /// The word the badge uses for it after the kind (`access`, `refresh`)
+    /// or, with no kind, alone (`access`, `token`, `session`, `refresh`).
+    role: &'static str,
+    at_ms: i64,
+}
+
+/// The expiry that decides whether the agent credential still works, by
+/// kind (spec § CLI, AL4b):
+///
+/// - OAuth: the access token while it is valid; after that the refresh
+///   token's stated expiry (the agent renews the access token with it), or
+///   none ("refresh not stated").
+/// - A setup token or another issued token: the issued token's.
+/// - A browser session: the session's.
+/// - An API key: an expiry only if the registry states one.
+/// - No kind: the first stated of access, issued token, session, refresh.
+fn headline_expiry(
+    kind: Option<&str>,
+    facts: &AccountCredentialFacts,
+    now_ms: i64,
+) -> Option<HeadlineExpiry> {
+    use ah_rest_api_contract::agent_credential_kind as k;
+    let expiry =
+        |role: &'static str, at: Option<i64>| at.map(|at_ms| HeadlineExpiry { role, at_ms });
+    match kind {
+        Some(k::OAUTH | k::OAUTH_REUSABLE) => expiry("access", facts.access_expires_at_ms)
+            .filter(|access| access.at_ms > now_ms)
+            .or_else(|| expiry("refresh", facts.refresh_expires_at_ms)),
+        Some(k::SETUP_TOKEN | k::ISSUED_TOKEN) => expiry("token", facts.issued_token_expires_at_ms)
+            .or_else(|| expiry("access", facts.access_expires_at_ms)),
+        Some(k::BROWSER_SESSION) => expiry("session", facts.session_expires_at_ms),
+        Some(k::API_KEY) => expiry("token", facts.issued_token_expires_at_ms),
+        _ => expiry("access", facts.access_expires_at_ms)
+            .or_else(|| expiry("token", facts.issued_token_expires_at_ms))
+            .or_else(|| expiry("session", facts.session_expires_at_ms))
+            .or_else(|| expiry("refresh", facts.refresh_expires_at_ms)),
+    }
+}
+
+/// The CREDENTIAL badge: the agent credential's kind and its headline expiry
+/// rounded down to one unit (operator note 1): `setup token · 355d left`,
+/// `OAuth access · 6h left`, `OAuth refresh · 30d left`,
+/// `OAuth · refresh not stated`, `session · 9d left`, `API key · no expiry`,
+/// `setup token · expired`; `issued token · >1y left` past the countdown
+/// horizon and `OAuth access · expiry implausible` for an access token
+/// expiring beyond it ([`COUNTDOWN_HORIZON_MS`]); `signed out` and `invalid`
+/// from the signed-in state; `-` with no facts.
+fn credential_cell(
+    summary: &AccountCredentialSummary,
+    facts: Option<&AccountCredentialFacts>,
+    now_ms: i64,
+) -> String {
+    use ah_rest_api_contract::agent_credential_kind as k;
     let Some(facts) = facts else {
         return "-".to_string();
     };
+    let kind = summary.agent_credential.kind.as_deref();
+    // The badge's short name of the kind; a browser session is "session"
+    // so that the cell stays short.
+    let name = match kind {
+        Some(k::BROWSER_SESSION) => Some("session"),
+        Some(kind) => Some(ah_rest_api_contract::agent_credential_label(kind)),
+        None => None,
+    };
+    let headline = headline_expiry(kind, facts, now_ms);
+    let named = |role: &str| match (name, kind) {
+        (Some(name), Some(k::OAUTH | k::OAUTH_REUSABLE)) => format!("{name} {role}"),
+        (Some(name), _) => name.to_string(),
+        (None, _) => role.to_string(),
+    };
+    if let Some(expiry) = headline.filter(|expiry| expiry.at_ms <= now_ms) {
+        return format!("{} · expired", named(expiry.role));
+    }
+    if let Some(expiry) =
+        headline.filter(|expiry| implausible_expiry(expiry.role, expiry.at_ms, now_ms))
+    {
+        return format!("{} · expiry implausible", named(expiry.role));
+    }
     match facts.signed_in.as_str() {
         "signed_out" => return "signed out".to_string(),
         "invalid" => return "invalid".to_string(),
         _ => {}
     }
-    let expiry = |what: &str, at: i64| {
-        if at > now_ms {
-            format!("{what} ok, {}", short_duration(at - now_ms))
-        } else {
-            format!("{what} expired")
-        }
+    match (headline, kind) {
+        (Some(expiry), _) => format!(
+            "{} · {} left",
+            named(expiry.role),
+            badge_duration(expiry.at_ms - now_ms)
+        ),
+        (None, Some(k::OAUTH | k::OAUTH_REUSABLE)) => "OAuth · refresh not stated".to_string(),
+        (None, Some(k::API_KEY)) => "API key · no expiry".to_string(),
+        (None, _) => name.map_or_else(|| "-".to_string(), str::to_string),
+    }
+}
+
+/// The SESSION · 2FA badge (operator note 2; `specs/Credential-Automation.md`
+/// § "The Soft and Hard Credential Model"), under [`SOFT_HARD_HEADER`]: the
+/// soft browser session's time left (`9d`, `>1y`, `expired`, `no expiry`
+/// when held without a stated expiry, `none`), a middle dot, and the enrolled
+/// hard factors (`TOTP+passkey`, `none`): `9d · TOTP+passkey`,
+/// `none · TOTP`, `9d · none`. `None` when the account has neither.
+fn soft_hard_cell(summary: &AccountCredentialSummary, now_ms: i64) -> Option<String> {
+    if !summary.soft.present && summary.hard.factor_kinds.is_empty() {
+        return None;
+    }
+    let soft = match (summary.soft.present, summary.soft.expires_at_ms) {
+        (false, _) => "none".to_string(),
+        (true, Some(at)) if at > now_ms => badge_duration(at - now_ms),
+        (true, Some(_)) => "expired".to_string(),
+        (true, None) => "no expiry".to_string(),
     };
-    if let Some(at) = facts.access_expires_at_ms {
-        return expiry("access", at);
+    Some(format!(
+        "{soft} · {}",
+        hard_factors_badge(&summary.hard.factor_kinds)
+    ))
+}
+
+/// `TOTP+passkey+email`, or `none`.
+fn hard_factors_badge(kinds: &[String]) -> String {
+    if kinds.is_empty() {
+        return "none".to_string();
     }
-    if let Some(at) = facts.issued_token_expires_at_ms {
-        return expiry("token", at);
-    }
-    if let Some(at) = facts.session_expires_at_ms {
-        return if at > now_ms {
-            format!("session {}", short_duration(at - now_ms))
-        } else {
-            "session expired".to_string()
-        };
-    }
-    if let Some(at) = facts.refresh_expires_at_ms {
-        return expiry("refresh", at);
-    }
-    match facts.credential_kind.as_deref() {
-        Some("rotating-token") => "refresh: not stated".to_string(),
-        Some(kind) => kind.to_string(),
-        None => "-".to_string(),
+    kinds.iter().map(|kind| factor_kind_name(kind)).collect::<Vec<_>>().join("+")
+}
+
+/// A factor kind as people say it.
+fn factor_kind_name(kind: &str) -> &str {
+    match kind {
+        "totp" => "TOTP",
+        other => other,
     }
 }
 
@@ -1179,25 +1460,299 @@ fn credential_cell(facts: Option<&AccountCredentialFacts>, now_ms: i64) -> Strin
 /// when it is older than its freshness budget.
 fn age_cell(account: &AccountLimits, now_ms: i64) -> String {
     let Some(newest) = account.windows.iter().max_by_key(|window| window.observed_at_ms) else {
-        return "-".to_string();
-    };
-    let source = match newest.source.as_str() {
-        "proxy_header" | "proxy_body" => "proxy",
-        "provider_api" => "api",
-        "browser_page" => "browser",
-        "agent_output" => "agent",
-        "legacy_accounts_toml" => "legacy",
-        other => other,
+        return if awaits_first_observation(account) {
+            NO_DATA_CELL.to_string()
+        } else {
+            "-".to_string()
+        };
     };
     let mut cell = format!(
-        "{} {source}",
-        short_duration(now_ms.saturating_sub(newest.observed_at_ms))
+        "{} {}",
+        short_duration(now_ms.saturating_sub(newest.observed_at_ms)),
+        source_name(&newest.source)
     );
     if newest.freshness == "stale" {
         cell.push_str(" (stale)");
     }
     cell
 }
+
+/// A window source's short name.
+fn source_name(source: &str) -> &str {
+    match source {
+        "proxy_header" | "proxy_body" => "proxy",
+        "provider_api" => "api",
+        "browser_page" => "browser",
+        "agent_output" => "agent",
+        "legacy_accounts_toml" => "legacy",
+        other => other,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The single-account view
+// ---------------------------------------------------------------------------
+
+/// Where a plan tier came from, by the `source` of the facts that state it.
+fn plan_source_name(source: &str) -> &str {
+    match source {
+        "credential_metadata" => "the stored credential or registry telemetry",
+        "legacy_accounts_toml" => "the accounts.toml snapshot",
+        "provider_api" => "the provider API",
+        "browser_page" => "a provider page",
+        "proxy_header" | "proxy_body" => "the proxy",
+        "agent_output" => "agent output",
+        other => other,
+    }
+}
+
+/// `signed_in` as words.
+fn signed_in_name(signed_in: &str) -> &str {
+    match signed_in {
+        "signed_in" => "signed in",
+        "signed_out" => "signed out",
+        "invalid" => "invalid (the provider refused the credential)",
+        "unknown" => "unknown",
+        other => other,
+    }
+}
+
+/// `in 6h (2026-10-22 18:00 UTC)` or `expired (2026-10-22 18:00 UTC)`;
+/// past the countdown horizon `in >1y (2100-01-01 00:00 UTC)`, or for an
+/// access token `implausible: 2100-01-01 00:00 UTC (over a year ahead)`
+/// ([`COUNTDOWN_HORIZON_MS`]). `role` is the [`HeadlineExpiry`] role.
+fn expiry_phrase(role: &str, at_ms: i64, now_ms: i64) -> String {
+    let when = utc_clock(at_ms);
+    if implausible_expiry(role, at_ms, now_ms) {
+        format!("implausible: {when} (over a year ahead)")
+    } else if at_ms - now_ms > COUNTDOWN_HORIZON_MS {
+        format!("in >1y ({when})")
+    } else if at_ms > now_ms {
+        format!("in {} ({when})", short_duration(at_ms - now_ms))
+    } else {
+        format!("expired ({when})")
+    }
+}
+
+/// `at_ms` as `2026-10-22 18:00 UTC`: absolute and the same on every host.
+fn utc_clock(at_ms: i64) -> String {
+    use chrono::TimeZone as _;
+    chrono::Utc.timestamp_millis_opt(at_ms).single().map_or_else(
+        || "?".to_string(),
+        |at| at.format("%Y-%m-%d %H:%M UTC").to_string(),
+    )
+}
+
+/// One `key  value` line of the single-account view, at `indent`.
+fn detail_line(text: &mut String, indent: usize, key: &str, value: &str) {
+    const KEY_WIDTH: usize = 20;
+    let width = KEY_WIDTH.saturating_sub(indent);
+    let line = format!("{:indent$}{key:<width$} {value}", "");
+    text.push_str(line.trim_end());
+    text.push('\n');
+}
+
+/// The single-account view (spec § CLI, AL4b): for each selected account,
+/// the limit state and the full credential breakdown the table's badges
+/// summarize.
+fn render_details(list: &AccountLimitsList, held: &HeldCells) -> String {
+    let mut text = String::new();
+    for (index, account) in list.accounts.iter().enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        render_account_details(&mut text, account, list.now_ms, held);
+    }
+    text
+}
+
+fn render_account_details(
+    text: &mut String,
+    account: &AccountLimits,
+    now_ms: i64,
+    held: &HeldCells,
+) {
+    let summary = credential_summary(account);
+    let newest = newest_facts(account);
+    text.push_str(&account.account_id);
+    text.push('\n');
+    detail_line(text, 2, "Limit provider", &account.limit_provider);
+    let plan = match (&account.plan_tier, &summary.plan_tier_source) {
+        (Some(plan), Some(source)) => format!("{plan} (from {})", plan_source_name(source)),
+        (Some(plan), None) => plan.clone(),
+        (None, _) => "not reported yet".to_string(),
+    };
+    detail_line(text, 2, "Plan", &plan);
+    detail_line(text, 2, "Signed in", signed_in_name(&account.signed_in));
+    detail_line(text, 2, "Available", &availability_cell(account, now_ms));
+
+    // The coding agent's credential.
+    let badge = held
+        .cell(&account.account_id, now_ms)
+        .unwrap_or_else(|| credential_cell(&summary, newest, now_ms));
+    detail_line(text, 2, "Agent credential", &badge);
+    if let Some(facts) = newest {
+        let kind = match (&summary.agent_credential.label, &facts.credential_kind) {
+            (Some(label), Some(stored)) => format!("{label} ({stored})"),
+            (None, Some(stored)) => stored.clone(),
+            (_, None) => "not recorded".to_string(),
+        };
+        detail_line(text, 4, "kind", &kind);
+        detail_line(text, 4, "device", &facts.device_id);
+        let optional = |role: &str, at: Option<i64>| {
+            at.map_or_else(|| "-".to_string(), |at| expiry_phrase(role, at, now_ms))
+        };
+        detail_line(
+            text,
+            4,
+            "access token",
+            &optional("access", facts.access_expires_at_ms),
+        );
+        let refresh = match facts.refresh_expires_at_ms {
+            Some(at) => expiry_phrase("refresh", at, now_ms),
+            None if matches!(
+                summary.agent_credential.kind.as_deref(),
+                Some(ah_rest_api_contract::agent_credential_kind::OAUTH)
+                    | Some(ah_rest_api_contract::agent_credential_kind::OAUTH_REUSABLE)
+            ) =>
+            {
+                "not stated".to_string()
+            }
+            None => "-".to_string(),
+        };
+        detail_line(text, 4, "refresh token", &refresh);
+        detail_line(
+            text,
+            4,
+            "issued token",
+            &optional("token", facts.issued_token_expires_at_ms),
+        );
+        let verified = match (facts.last_verified_at_ms, &facts.last_verify_result) {
+            (Some(at), result) => format!(
+                "{} ago{}",
+                short_duration(now_ms.saturating_sub(at)),
+                result.as_ref().map_or_else(String::new, |result| format!(" ({result})"))
+            ),
+            (None, _) => "never".to_string(),
+        };
+        detail_line(text, 4, "last verified", &verified);
+        detail_line(
+            text,
+            4,
+            "refresh urgency",
+            facts.refresh_urgency.as_deref().unwrap_or("-"),
+        );
+    }
+
+    // The soft browser session.
+    let soft = if summary.soft.present {
+        let expiry = summary.soft.expires_at_ms.map_or_else(
+            || "expiry not stated".to_string(),
+            |at| format!("expires {}", expiry_phrase("session", at, now_ms)),
+        );
+        match &summary.soft.device_id {
+            Some(device) => format!("browser session, {expiry}, device {device}"),
+            None => format!("browser session, {expiry}"),
+        }
+    } else {
+        "no browser session".to_string()
+    };
+    detail_line(text, 2, "Soft credential", &soft);
+
+    // The hard credentials: every enrolled factor, with its label.
+    let mut factors: Vec<&AccountCredentialFactor> =
+        account.credentials.iter().flat_map(|facts| facts.factors.iter()).collect();
+    factors.sort_by(|a, b| {
+        (a.kind.as_str(), a.label.as_str()).cmp(&(b.kind.as_str(), b.label.as_str()))
+    });
+    factors.dedup_by(|a, b| a.kind == b.kind && a.label == b.label);
+    if factors.is_empty() {
+        detail_line(text, 2, "Hard credentials", "none enrolled");
+    } else {
+        detail_line(
+            text,
+            2,
+            "Hard credentials",
+            &format!(
+                "{} enrolled",
+                hard_factors_badge(&summary.hard.factor_kinds)
+            ),
+        );
+        for factor in factors {
+            detail_line(
+                text,
+                4,
+                factor_kind_name(&factor.kind),
+                &format!(
+                    "{:?}, enrolled {}",
+                    factor.label,
+                    utc_clock(factor.enrolled_at).split(' ').next().unwrap_or("?")
+                ),
+            );
+        }
+    }
+
+    // The windows.
+    if account.no_limit_source {
+        detail_line(
+            text,
+            2,
+            "Windows",
+            "no limit source (the provider exposes no usage limits)",
+        );
+    } else if account.windows.is_empty() {
+        detail_line(text, 2, "Windows", NO_DATA_AVAILABLE);
+        text.push_str(&format!("    {NO_DATA_FOOTER}\n"));
+    } else {
+        detail_line(text, 2, "Windows", "");
+        let mut windows: Vec<&AccountLimitWindow> = account.windows.iter().collect();
+        windows.sort_by_key(|window| {
+            (
+                !is_common_window(window),
+                window.window_kind != "rolling_5h",
+            )
+        });
+        for window in windows {
+            // The table's column names for the common windows.
+            let kind = match window.window_kind.as_str() {
+                "rolling_5h" => "5h",
+                other => other,
+            };
+            let name = if window.scope.is_empty() {
+                window.label.clone().unwrap_or_else(|| kind.to_string())
+            } else {
+                format!("{kind} {}", window.scope)
+            };
+            let mut value = format!(
+                "{}  ({}, {} ago",
+                window_cell(window, now_ms),
+                source_name(&window.source),
+                short_duration(now_ms.saturating_sub(window.observed_at_ms))
+            );
+            if window.freshness == "stale" {
+                value.push_str(", stale");
+            }
+            value.push(')');
+            detail_line(text, 4, &name, &value);
+        }
+    }
+    if account.credentials.len() > 1 {
+        detail_line(
+            text,
+            2,
+            "Devices",
+            &format!(
+                "{} (newest: {})",
+                account.credentials.len(),
+                newest.map_or("?", |facts| facts.device_id.as_str())
+            ),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Durations and clocks
+// ---------------------------------------------------------------------------
 
 /// A duration as its two largest units, truncated: `3d4h`, `1h12m`, `22m`;
 /// `<1m` under a minute.
@@ -1215,6 +1770,38 @@ fn short_duration(ms: i64) -> String {
         (days, 0, _) => format!("{days}d"),
         (days, hours, _) => format!("{days}d{hours}h"),
     }
+}
+
+/// A duration as its largest unit only, rounded down: `355d`, `6h`, `45m`;
+/// `<1m` under a minute. The credential badges use it (operator note 1: one
+/// short cell, "355d" rather than "355d15h").
+fn one_unit_duration(ms: i64) -> String {
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    match ms {
+        ms if ms >= DAY => format!("{}d", ms / DAY),
+        ms if ms >= HOUR => format!("{}h", ms / HOUR),
+        ms if ms >= MINUTE => format!("{}m", ms / MINUTE),
+        _ => "<1m".to_string(),
+    }
+}
+
+/// A badge's time left: [`one_unit_duration`] up to the countdown horizon,
+/// `>1y` beyond it ([`COUNTDOWN_HORIZON_MS`]).
+fn badge_duration(ms: i64) -> String {
+    if ms > COUNTDOWN_HORIZON_MS {
+        ">1y".to_string()
+    } else {
+        one_unit_duration(ms)
+    }
+}
+
+/// Whether an expiry of `role` at `at_ms` is too far ahead to be real: an
+/// access token (hours to days in practice) expiring beyond the countdown
+/// horizon ([`COUNTDOWN_HORIZON_MS`]).
+fn implausible_expiry(role: &str, at_ms: i64, now_ms: i64) -> bool {
+    role == "access" && at_ms.saturating_sub(now_ms) > COUNTDOWN_HORIZON_MS
 }
 
 /// `at` as a local wall-clock time: `14:05` on the day of `now_ms`, else
@@ -1239,9 +1826,11 @@ mod tests {
     use super::*;
     use ah_rest_api_contract::AccountAvailability;
 
+    /// 2027-01-15 08:00 UTC.
     const NOW: i64 = 1_800_000_000_000;
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
 
     fn window(kind: &str, scope: &str, freshness: &str) -> AccountLimitWindow {
         AccountLimitWindow {
@@ -1281,7 +1870,62 @@ mod tests {
             credentials: Vec::new(),
             collectors: Vec::new(),
             no_limit_source: false,
+            credential_summary: None,
         }
+    }
+
+    /// An account of `agent` named `name`, with no window, no plan and an
+    /// availability that is unknown for want of a source, as the server
+    /// serves an account nothing observed yet.
+    fn bare(agent: &str, name: &str, provider: &str) -> AccountLimits {
+        AccountLimits {
+            account_id: format!("{agent}:{name}"),
+            agent: agent.into(),
+            name: name.into(),
+            limit_provider: provider.into(),
+            plan_tier: None,
+            availability: AccountAvailability {
+                state: "unknown".into(),
+                available_at_ms: None,
+                reason: Some("no_source".into()),
+                stale: false,
+            },
+            ..account(Vec::new())
+        }
+    }
+
+    fn facts(kind: Option<&str>) -> AccountCredentialFacts {
+        AccountCredentialFacts {
+            device_id: "dev-invented".into(),
+            signed_in: "signed_in".into(),
+            credential_kind: kind.map(str::to_string),
+            access_expires_at_ms: None,
+            refresh_expires_at_ms: None,
+            issued_token_expires_at_ms: None,
+            session_expires_at_ms: None,
+            plan_tier: None,
+            last_verified_at_ms: None,
+            last_verify_result: None,
+            refresh_urgency: None,
+            factors: Vec::new(),
+            observed_at_ms: NOW,
+            source: "credential_metadata".into(),
+        }
+    }
+
+    fn factor(kind: &str, label: &str) -> AccountCredentialFactor {
+        AccountCredentialFactor {
+            kind: kind.into(),
+            label: label.into(),
+            // 2026-09-01 00:00 UTC.
+            enrolled_at: 1_788_220_800_000,
+        }
+    }
+
+    /// The CREDENTIAL badge of an account of `agent` holding `facts`.
+    fn badge(agent: &str, facts: &AccountCredentialFacts) -> String {
+        let summary = AccountCredentialSummary::of(agent, std::slice::from_ref(facts));
+        credential_cell(&summary, Some(facts), NOW)
     }
 
     #[test]
@@ -1291,11 +1935,97 @@ mod tests {
         assert_eq!(short_duration(22 * MINUTE), "22m");
         assert_eq!(short_duration(HOUR + 12 * MINUTE), "1h12m");
         assert_eq!(short_duration(2 * HOUR), "2h");
+        assert_eq!(short_duration(3 * DAY + 4 * HOUR + 5 * MINUTE), "3d4h");
+        assert_eq!(short_duration(9 * DAY), "9d");
+    }
+
+    /// The credential badges round down to their largest unit (operator note
+    /// 1: "355d", not "355d15h").
+    #[test]
+    fn credential_durations_round_down_to_one_unit() {
+        assert_eq!(one_unit_duration(-5), "<1m");
+        assert_eq!(one_unit_duration(0), "<1m");
+        assert_eq!(one_unit_duration(59_999), "<1m");
+        assert_eq!(one_unit_duration(MINUTE), "1m");
+        assert_eq!(one_unit_duration(59 * MINUTE + 59_999), "59m");
+        assert_eq!(one_unit_duration(HOUR), "1h");
+        assert_eq!(one_unit_duration(6 * HOUR + 59 * MINUTE), "6h");
+        assert_eq!(one_unit_duration(23 * HOUR + 59 * MINUTE), "23h");
+        assert_eq!(one_unit_duration(DAY), "1d");
+        assert_eq!(one_unit_duration(355 * DAY + 15 * HOUR), "355d");
+    }
+
+    /// An expiry more than a year ahead is not counted down: `>1y`, and an
+    /// OAuth access token (which lives hours) that far ahead is called
+    /// implausible rather than shown as "26733d left" (a placeholder or a
+    /// timestamp in the wrong unit). The single-account view still prints
+    /// the stored time, so the odd value can be inspected.
+    #[test]
+    fn expiries_beyond_a_year_are_not_counted_down() {
+        assert_eq!(badge_duration(365 * DAY), "365d");
+        assert_eq!(badge_duration(365 * DAY + 1), ">1y");
+
+        // 2100-01-01 00:00 UTC, the far-future expiry of a fixture.
+        const YEAR_2100_MS: i64 = 4_102_444_800_000;
+        let mut oauth = facts(Some("rotating-token"));
+        oauth.access_expires_at_ms = Some(YEAR_2100_MS);
+        assert_eq!(badge("claude", &oauth), "OAuth access · expiry implausible");
+        oauth.access_expires_at_ms = Some(NOW + 365 * DAY);
+        assert_eq!(badge("claude", &oauth), "OAuth access · 365d left");
+        // An epoch-milliseconds expiry read as seconds lands ~50,000 years
+        // ahead: implausible, never a countdown.
+        oauth.access_expires_at_ms = Some((NOW + 6 * HOUR).saturating_mul(1000));
+        assert_eq!(badge("claude", &oauth), "OAuth access · expiry implausible");
+
+        // Long-lived kinds may legitimately last longer: `>1y left`.
+        let mut issued = facts(Some("long-lived-issued-token"));
+        issued.issued_token_expires_at_ms = Some(NOW + 2 * 365 * DAY);
+        assert_eq!(badge("copilot", &issued), "issued token · >1y left");
+        let mut session = facts(Some("browser-session"));
+        session.session_expires_at_ms = Some(NOW + 399 * DAY);
+        assert_eq!(badge("grok", &session), "session · >1y left");
+
+        // The single-account view prints the stored time either way.
         assert_eq!(
-            short_duration(3 * 24 * HOUR + 4 * HOUR + 5 * MINUTE),
-            "3d4h"
+            expiry_phrase("access", YEAR_2100_MS, NOW),
+            "implausible: 2100-01-01 00:00 UTC (over a year ahead)"
         );
-        assert_eq!(short_duration(9 * 24 * HOUR), "9d");
+        assert_eq!(
+            expiry_phrase("token", YEAR_2100_MS, NOW),
+            "in >1y (2100-01-01 00:00 UTC)"
+        );
+        assert_eq!(
+            expiry_phrase("access", NOW + 6 * HOUR, NOW),
+            "in 6h (2027-01-15 14:00 UTC)"
+        );
+    }
+
+    /// A Claude Code OAuth login as `~/.claude/.credentials.json` stores it
+    /// (`claudeAiOauth.expiresAt` in epoch milliseconds, a few hours ahead),
+    /// through AL6's real fact derivation: "OAuth access · 6h left".
+    #[test]
+    fn a_realistic_claude_oauth_login_shows_hours_left() {
+        use ah_credentials::account_limits::facts::StoredCredentialMetadata;
+        let expires_at_ms = NOW + 6 * HOUR + 30 * MINUTE;
+        let payload = serde_json::json!({ "claudeAiOauth": {
+            "accessToken": "invented-access",
+            "refreshToken": "invented-refresh",
+            "expiresAt": expires_at_ms,
+            "scopes": ["user:inference"],
+            "subscriptionType": "max"
+        }});
+        let stored = StoredCredentialMetadata::from_payload(
+            ah_domain_types::AgentSoftware::Claude,
+            &payload,
+        );
+        let mut oauth = facts(Some("rotating-token"));
+        oauth.access_expires_at_ms = stored.access_expires_at.map(|at| at.timestamp_millis());
+        assert_eq!(
+            oauth.access_expires_at_ms,
+            Some(expires_at_ms),
+            "milliseconds"
+        );
+        assert_eq!(badge("claude", &oauth), "OAuth access · 6h left");
     }
 
     #[test]
@@ -1311,20 +2041,19 @@ mod tests {
             reason: None,
             stale: false,
         };
-        let row = account_row(&account, NOW);
         assert_eq!(
-            row,
-            vec![
-                "claude:work-a",
-                "anthropic",
-                "max",
-                "72% ↺1h12m",
-                "100% ↺22m",
-                "-",
-                "in 22m",
-                "-",
-                "3m proxy",
-            ]
+            AccountCells::of(&account, NOW),
+            AccountCells {
+                account: "claude:work-a".into(),
+                plan: "max".into(),
+                five_hour: "72% ↺1h12m".into(),
+                weekly: "100% ↺22m".into(),
+                other: "-".into(),
+                available: "in 22m".into(),
+                credential: "-".into(),
+                soft_hard: None,
+                age: "3m proxy".into(),
+            }
         );
     }
 
@@ -1363,6 +2092,7 @@ mod tests {
             other_cell(&account(vec![credits.clone()]), NOW),
             "credits 50.00"
         );
+        assert_eq!(window_cell(&credits, NOW), "credits 50.00");
         credits.unit = Some("usd".into());
         credits.limit_value = Some(12.5);
         assert_eq!(credits_cell(&credits), "credits 12.50 usd");
@@ -1384,43 +2114,381 @@ mod tests {
         assert_eq!(other_cell(&none, NOW), "no limit source");
     }
 
+    /// The badge names the agent credential's kind and phrases its expiry
+    /// plainly (operator notes 1 and 2), for every kind the registry knows.
     #[test]
-    fn credential_cell_prefers_access_then_token_then_session() {
-        let mut facts = AccountCredentialFacts {
-            device_id: "dev-invented".into(),
-            signed_in: "signed_in".into(),
-            credential_kind: Some("rotating-token".into()),
-            access_expires_at_ms: Some(NOW + 6 * HOUR),
-            refresh_expires_at_ms: None,
-            issued_token_expires_at_ms: None,
-            session_expires_at_ms: None,
-            plan_tier: None,
-            last_verified_at_ms: None,
-            last_verify_result: None,
-            refresh_urgency: None,
-            factors: Vec::new(),
-            observed_at_ms: NOW,
-            source: "provider_api".into(),
-        };
-        assert_eq!(credential_cell(Some(&facts), NOW), "access ok, 6h");
-        facts.access_expires_at_ms = Some(NOW - 1);
-        assert_eq!(credential_cell(Some(&facts), NOW), "access expired");
-        facts.access_expires_at_ms = None;
-        assert_eq!(credential_cell(Some(&facts), NOW), "refresh: not stated");
-        facts.session_expires_at_ms = Some(NOW + 9 * 24 * HOUR);
-        assert_eq!(credential_cell(Some(&facts), NOW), "session 9d");
-        facts.signed_in = "signed_out".into();
-        assert_eq!(credential_cell(Some(&facts), NOW), "signed out");
-        assert_eq!(credential_cell(None, NOW), "-");
+    fn the_credential_badge_names_the_kind_and_its_expiry() {
+        // A Claude setup token: the issued token's expiry, one unit.
+        let mut setup = facts(Some("long-lived-issued-token"));
+        setup.issued_token_expires_at_ms = Some(NOW + 355 * DAY + 15 * HOUR);
+        assert_eq!(badge("claude", &setup), "setup token · 355d left");
+        // Another agent's long-lived token.
+        assert_eq!(badge("cursor", &setup), "issued token · 355d left");
+        // Expired: the kind, then "expired", ahead of the signed-out state
+        // the expiry also causes.
+        setup.issued_token_expires_at_ms = Some(NOW - MINUTE);
+        setup.signed_in = "signed_out".into();
+        assert_eq!(badge("claude", &setup), "setup token · expired");
+
+        // OAuth: the access token while it is valid, whether or not the
+        // refresh token's expiry is stated.
+        let mut oauth = facts(Some("rotating-token"));
+        oauth.access_expires_at_ms = Some(NOW + 6 * HOUR + 12 * MINUTE);
+        assert_eq!(badge("codex", &oauth), "OAuth access · 6h left");
+        oauth.refresh_expires_at_ms = Some(NOW + 30 * DAY + HOUR);
+        assert_eq!(badge("codex", &oauth), "OAuth access · 6h left");
+        // The access token expired: the agent renews it with the refresh
+        // token, whose stated expiry is what matters now.
+        oauth.access_expires_at_ms = Some(NOW - HOUR);
+        assert_eq!(badge("codex", &oauth), "OAuth refresh · 30d left");
+        oauth.refresh_expires_at_ms = Some(NOW - MINUTE);
+        assert_eq!(badge("codex", &oauth), "OAuth refresh · expired");
+        // No refresh expiry stated.
+        oauth.refresh_expires_at_ms = None;
+        assert_eq!(badge("codex", &oauth), "OAuth · refresh not stated");
+        oauth.access_expires_at_ms = None;
+        assert_eq!(badge("codex", &oauth), "OAuth · refresh not stated");
+
+        // A Google OAuth login (reusable refresh token).
+        let mut google = facts(Some("long-lived-issued-token"));
+        google.access_expires_at_ms = Some(NOW + 45 * MINUTE);
+        assert_eq!(badge("agy", &google), "OAuth access · 45m left");
+        google.access_expires_at_ms = Some(NOW - MINUTE);
+        assert_eq!(badge("agy", &google), "OAuth · refresh not stated");
+
+        // A browser session.
+        let mut session = facts(Some("browser-session"));
+        session.session_expires_at_ms = Some(NOW + 9 * DAY + 23 * HOUR);
+        assert_eq!(badge("grok", &session), "session · 9d left");
+        session.session_expires_at_ms = Some(NOW);
+        assert_eq!(badge("grok", &session), "session · expired");
+        session.session_expires_at_ms = None;
+        assert_eq!(badge("grok", &session), "session");
+
+        // An API key states no expiry, unless the registry records one.
+        let mut key = facts(Some("static-key"));
+        assert_eq!(badge("claude", &key), "API key · no expiry");
+        key.issued_token_expires_at_ms = Some(NOW + 80 * DAY);
+        assert_eq!(badge("claude", &key), "API key · 80d left");
+
+        // The signed-in state when no expiry has passed.
+        let mut refused = facts(Some("static-key"));
+        refused.signed_in = "invalid".into();
+        assert_eq!(badge("claude", &refused), "invalid");
+        refused.signed_in = "signed_out".into();
+        assert_eq!(badge("claude", &refused), "signed out");
+
+        // No kind: the expiry's own name.
+        let mut unknown = facts(None);
+        unknown.access_expires_at_ms = Some(NOW + 2 * HOUR);
+        assert_eq!(badge("claude", &unknown), "access · 2h left");
+        unknown.access_expires_at_ms = None;
+        assert_eq!(badge("claude", &unknown), "-");
+        assert_eq!(
+            credential_cell(&AccountCredentialSummary::of("claude", &[]), None, NOW),
+            "-"
+        );
     }
 
+    /// The SESSION · 2FA badge: the browser session's expiry and the enrolled
+    /// factor kinds; nothing when the account has neither.
     #[test]
-    fn a_stale_observation_is_marked_in_the_age_column() {
-        let mut stale = window("rolling_5h", "", "stale");
-        stale.observed_at_ms = NOW - 2 * HOUR;
-        stale.source = "provider_api".into();
-        assert_eq!(age_cell(&account(vec![stale]), NOW), "2h api (stale)");
-        assert_eq!(age_cell(&account(Vec::new()), NOW), "-");
+    fn the_soft_hard_badge_summarizes_the_session_and_the_factors() {
+        let cell = |facts: &AccountCredentialFacts| {
+            soft_hard_cell(
+                &AccountCredentialSummary::of("claude", std::slice::from_ref(facts)),
+                NOW,
+            )
+        };
+        let mut both = facts(Some("long-lived-issued-token"));
+        both.session_expires_at_ms = Some(NOW + 9 * DAY + 4 * HOUR);
+        both.factors = vec![factor("passkey", "desk"), factor("totp", "phone")];
+        assert_eq!(cell(&both).as_deref(), Some("9d · TOTP+passkey"));
+        both.factors.push(factor("imap-app-password", "imap-app-password"));
+        assert_eq!(cell(&both).as_deref(), Some("9d · TOTP+passkey+email"));
+        both.session_expires_at_ms = Some(NOW - 1);
+        assert_eq!(cell(&both).as_deref(), Some("expired · TOTP+passkey+email"));
+        // A cookie past the countdown horizon is not counted in days.
+        both.session_expires_at_ms = Some(NOW + 2 * 365 * DAY);
+        assert_eq!(cell(&both).as_deref(), Some(">1y · TOTP+passkey+email"));
+
+        let mut hard_only = facts(Some("rotating-token"));
+        hard_only.factors = vec![factor("totp", "phone")];
+        assert_eq!(cell(&hard_only).as_deref(), Some("none · TOTP"));
+
+        let mut soft_only = facts(Some("browser-session"));
+        assert_eq!(cell(&soft_only).as_deref(), Some("no expiry · none"));
+        soft_only.session_expires_at_ms = Some(NOW + 3 * HOUR);
+        assert_eq!(cell(&soft_only).as_deref(), Some("3h · none"));
+
+        assert_eq!(cell(&facts(Some("rotating-token"))), None);
+    }
+
+    /// "No data yet" (a readable source, nothing observed) is not
+    /// "unknown"/"no limit source" (no readable source), and only the first
+    /// gets the footer (operator note 3).
+    #[test]
+    fn no_data_yet_is_distinct_from_no_limit_source() {
+        let waiting = bare("claude", "fresh", "anthropic");
+        let cells = AccountCells::of(&waiting, NOW);
+        assert_eq!(
+            (
+                cells.five_hour.as_str(),
+                cells.weekly.as_str(),
+                cells.other.as_str(),
+                cells.available.as_str(),
+                cells.age.as_str()
+            ),
+            ("—", "—", "—", "no data yet", "—")
+        );
+        let table = render_table(
+            &AccountLimitsList {
+                now_ms: NOW,
+                accounts: vec![waiting.clone()],
+            },
+            false,
+        );
+        assert!(table.ends_with(&format!("{NO_DATA_FOOTER}\n")), "{table}");
+        assert!(!table.contains("unknown"), "{table}");
+
+        let mut sourceless = bare("gemini", "key", "google-api");
+        sourceless.no_limit_source = true;
+        let cells = AccountCells::of(&sourceless, NOW);
+        assert_eq!(
+            (
+                cells.five_hour.as_str(),
+                cells.weekly.as_str(),
+                cells.other.as_str(),
+                cells.available.as_str(),
+                cells.age.as_str()
+            ),
+            ("-", "-", "no limit source", "unknown", "-")
+        );
+        let table = render_table(
+            &AccountLimitsList {
+                now_ms: NOW,
+                accounts: vec![sourceless],
+            },
+            false,
+        );
+        assert!(!table.contains(NO_DATA_FOOTER), "{table}");
+        assert!(!table.contains('—'), "{table}");
+
+        // A signed-out account with nothing observed says signed out.
+        let mut signed_out = waiting;
+        signed_out.availability.reason = Some("signed_out".into());
+        assert_eq!(AccountCells::of(&signed_out, NOW).available, "signed out");
+    }
+
+    /// The limit provider is shown only when the agent does not imply it.
+    #[test]
+    fn the_account_cell_names_a_provider_only_when_it_differs_from_the_agents() {
+        assert_eq!(
+            account_cell(&bare("claude", "work-a", "anthropic")),
+            "claude:work-a"
+        );
+        assert_eq!(
+            account_cell(&bare("codex", "team-1", "openai-chatgpt")),
+            "codex:team-1"
+        );
+        assert_eq!(
+            account_cell(&bare("agy", "alt", "google-code-assist")),
+            "agy:alt"
+        );
+        assert_eq!(
+            account_cell(&bare("claude", "ci-key", "anthropic-api")),
+            "claude:ci-key (anthropic-api)"
+        );
+        assert_eq!(
+            account_cell(&bare("gemini", "key", "google-api")),
+            "gemini:key (google-api)"
+        );
+        // An agent with no known provider, or one this version cannot parse.
+        assert_eq!(account_cell(&bare("amp", "main", "unknown")), "amp:main");
+        assert_eq!(
+            account_cell(&bare("future-agent", "x", "unknown")),
+            "future-agent:x"
+        );
+    }
+
+    /// PLAN is printed only when some account has a plan tier, and SESSION · 2FA
+    /// only when some account has a session or a factor (operator notes 2
+    /// and 4); PROVIDER is never a column (note 1).
+    #[test]
+    fn optional_columns_appear_only_when_some_row_has_a_value() {
+        let header = |accounts: Vec<AccountLimits>| {
+            let table = render_table(
+                &AccountLimitsList {
+                    now_ms: NOW,
+                    accounts,
+                },
+                false,
+            );
+            table
+                .lines()
+                .next()
+                .expect("header")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let without = header(vec![
+            bare("claude", "a", "anthropic"),
+            bare("codex", "b", "openai-chatgpt"),
+        ]);
+        assert_eq!(
+            without,
+            [
+                "ACCOUNT",
+                "5H",
+                "WEEKLY",
+                "OTHER",
+                "AVAILABLE",
+                "CREDENTIAL",
+                "AGE"
+            ]
+        );
+        let mut planned = bare("codex", "b", "openai-chatgpt");
+        planned.plan_tier = Some("plus".into());
+        let mut factored = bare("claude", "a", "anthropic");
+        let mut with_factor = facts(Some("rotating-token"));
+        with_factor.factors = vec![factor("totp", "phone")];
+        factored.credentials = vec![with_factor];
+        assert_eq!(
+            header(vec![factored, planned]),
+            [
+                "ACCOUNT",
+                "PLAN",
+                "5H",
+                "WEEKLY",
+                "OTHER",
+                "AVAILABLE",
+                "CREDENTIAL",
+                "SESSION",
+                "·",
+                "2FA",
+                "AGE"
+            ]
+        );
+    }
+
+    /// The fixture of the table golden and the spec's sample: one account of
+    /// each credential kind, invented.
+    fn sample_list() -> AccountLimitsList {
+        let mut work_a = account(vec![
+            window("rolling_5h", "", "fresh"),
+            AccountLimitWindow {
+                used_percent: Some(41.0),
+                reset_at_ms: Some(NOW + 3 * DAY + 4 * HOUR),
+                ..window("weekly", "", "fresh")
+            },
+        ]);
+        let mut setup = facts(Some("long-lived-issued-token"));
+        setup.device_id = "dev-laptop".into();
+        setup.issued_token_expires_at_ms = Some(NOW + 355 * DAY + 15 * HOUR);
+        setup.session_expires_at_ms = Some(NOW + 9 * DAY + 2 * HOUR);
+        setup.plan_tier = Some("max".into());
+        setup.last_verified_at_ms = Some(NOW - 2 * HOUR);
+        setup.last_verify_result = Some("success".into());
+        setup.refresh_urgency = Some("none".into());
+        setup.factors = vec![factor("passkey", "desk-key"), factor("totp", "phone")];
+        work_a.credentials = vec![setup];
+
+        let mut team = account(vec![
+            AccountLimitWindow {
+                used_percent: Some(12.0),
+                reset_at_ms: Some(NOW + 4 * HOUR + 40 * MINUTE),
+                source: "provider_api".into(),
+                observed_at_ms: NOW - 28 * MINUTE,
+                ..window("rolling_5h", "", "fresh")
+            },
+            AccountLimitWindow {
+                used_percent: Some(97.0),
+                reset_at_ms: Some(NOW + 18 * HOUR),
+                source: "provider_api".into(),
+                observed_at_ms: NOW - 28 * MINUTE,
+                ..window("weekly", "", "fresh")
+            },
+        ]);
+        team.account_id = "codex:team-1".into();
+        team.agent = "codex".into();
+        team.name = "team-1".into();
+        team.limit_provider = "openai-chatgpt".into();
+        team.plan_tier = None;
+        let mut oauth = facts(Some("rotating-token"));
+        oauth.access_expires_at_ms = Some(NOW + 6 * HOUR + 20 * MINUTE);
+        team.credentials = vec![oauth];
+
+        let mut fresh = bare("claude", "fresh-b", "anthropic");
+        let mut fresh_setup = facts(Some("long-lived-issued-token"));
+        fresh_setup.issued_token_expires_at_ms = Some(NOW + 364 * DAY);
+        fresh_setup.factors = vec![factor("totp", "phone")];
+        fresh.credentials = vec![fresh_setup];
+
+        let mut ci = bare("claude", "ci-key", "anthropic-api");
+        ci.credentials = vec![facts(Some("static-key"))];
+
+        let mut grok = bare("grok", "web", "xai");
+        let mut session = facts(Some("browser-session"));
+        session.session_expires_at_ms = Some(NOW + 9 * DAY + 5 * HOUR);
+        grok.credentials = vec![session];
+
+        // An agent no source can read.
+        let mut amp = bare("amp", "main", "unknown");
+        amp.no_limit_source = true;
+
+        AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![work_a, fresh, ci, team, grok, amp],
+        }
+    }
+
+    /// The whole table, as printed off a terminal: the AL4b columns, badges
+    /// and footer, within 120 columns.
+    #[test]
+    fn the_table_matches_its_golden() {
+        let table = render_table(&sample_list(), false);
+        let expected = "\
+ACCOUNT                        PLAN  5H          WEEKLY     OTHER            AVAILABLE    CREDENTIAL               SESSION · 2FA      AGE
+claude:work-a                  max   72% ↺1h12m  41% ↺3d4h  -                now          setup token · 355d left  9d · TOTP+passkey  3m proxy
+claude:fresh-b                 -     —           —          —                no data yet  setup token · 364d left  none · TOTP        —
+claude:ci-key (anthropic-api)  -     —           —          —                no data yet  API key · no expiry      -                  —
+codex:team-1                   -     12% ↺4h40m  97% ↺18h   -                now          OAuth access · 6h left   -                  28m api
+grok:web                       -     —           —          —                no data yet  session · 9d left        9d · none          —
+amp:main                       -     -           -          no limit source  unknown      -                        -                  -
+— no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh` once AL11 lands
+";
+        assert_eq!(table, expected, "\n{table}");
+    }
+
+    /// The operator's common case fits 120 columns (operator note 2: "keep
+    /// the table scannable at 100–120 cols"): setup tokens with no plan tier
+    /// (so no PLAN column), OAuth logins, a session and factors, an "other"
+    /// window, an account with no data yet, no inline provider and no stale
+    /// reading. Each of those adds width; a terminal fits the table anyway.
+    #[test]
+    fn a_typical_table_fits_within_120_columns() {
+        let mut list = sample_list();
+        // Without the API-key account (inline provider) and the plan.
+        list.accounts.retain(|account| account.account_id != "claude:ci-key");
+        list.accounts.retain(|account| account.account_id != "amp:main");
+        for account in &mut list.accounts {
+            account.plan_tier = None;
+        }
+        let mut opus = window("weekly", "opus", "fresh");
+        opus.used_percent = Some(88.0);
+        opus.reset_at_ms = Some(NOW + 3 * DAY + 4 * HOUR);
+        list.accounts[0].windows.push(opus);
+        let table = render_table(&list, false);
+        let header = table.lines().next().unwrap_or_default();
+        assert!(
+            header.contains(SOFT_HARD_HEADER) && !header.contains("PLAN"),
+            "{header}"
+        );
+        for line in table.lines().filter(|line| !line.starts_with('—')) {
+            let width = line.trim_end().chars().count();
+            assert!(width <= 120, "{width} columns: {line}\n{table}");
+        }
     }
 
     #[test]
@@ -1438,7 +2506,6 @@ mod tests {
         let header = table.lines().next().expect("header");
         for column in [
             "ACCOUNT",
-            "PROVIDER",
             "PLAN",
             "5H",
             "WEEKLY",
@@ -1449,6 +2516,7 @@ mod tests {
         ] {
             assert!(header.contains(column), "{header}");
         }
+        assert!(!header.contains("PROVIDER"), "{header}");
         assert_eq!(
             render_table(
                 &AccountLimitsList {
@@ -1458,6 +2526,86 @@ mod tests {
                 false
             ),
             "No accounts.\n"
+        );
+    }
+
+    /// The single-account view: the full breakdown of the agent credential,
+    /// the soft session, the hard factors, the plan and its source, and the
+    /// windows (operator note 2).
+    #[test]
+    fn the_single_account_view_breaks_the_credentials_down() {
+        let list = sample_list();
+        let one = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![list.accounts[0].clone()],
+        };
+        let view = render_view(&one, false, &HeldCells::default(), true);
+        let expected = "\
+claude:work-a
+  Limit provider     anthropic
+  Plan               max (from the stored credential or registry telemetry)
+  Signed in          signed in
+  Available          now
+  Agent credential   setup token · 355d left
+    kind             setup token (long-lived-issued-token)
+    device           dev-laptop
+    access token     -
+    refresh token    -
+    issued token     in 355d15h (2028-01-05 23:00 UTC)
+    last verified    2h ago (success)
+    refresh urgency  none
+  Soft credential    browser session, expires in 9d2h (2027-01-24 10:00 UTC), device dev-laptop
+  Hard credentials   TOTP+passkey enrolled
+    passkey          \"desk-key\", enrolled 2026-09-01
+    TOTP             \"phone\", enrolled 2026-09-01
+  Windows
+    5h               72% ↺1h12m  (proxy, 3m ago)
+    weekly           41% ↺3d4h  (proxy, 3m ago)
+";
+        assert_eq!(view, expected, "\n{view}");
+
+        // An OAuth account without a stated refresh expiry, nothing observed.
+        let mut fresh = bare("codex", "new", "openai-chatgpt");
+        let mut oauth = facts(Some("rotating-token"));
+        oauth.access_expires_at_ms = Some(NOW + 6 * HOUR);
+        fresh.credentials = vec![oauth];
+        let view = render_view(
+            &AccountLimitsList {
+                now_ms: NOW,
+                accounts: vec![fresh],
+            },
+            false,
+            &HeldCells::default(),
+            true,
+        );
+        assert!(
+            view.contains("Plan               not reported yet\n"),
+            "{view}"
+        );
+        assert!(
+            view.contains("Agent credential   OAuth access · 6h left\n"),
+            "{view}"
+        );
+        assert!(view.contains("refresh token    not stated\n"), "{view}");
+        assert!(
+            view.contains("Soft credential    no browser session\n"),
+            "{view}"
+        );
+        assert!(
+            view.contains("Hard credentials   none enrolled\n"),
+            "{view}"
+        );
+        assert!(view.contains("Windows            no data yet\n"), "{view}");
+        assert!(view.contains(NO_DATA_FOOTER), "{view}");
+
+        // Several selected accounts (a shared name) each get a block; no
+        // ACCOUNT argument keeps the table.
+        let both = render_view(&list, false, &HeldCells::default(), true);
+        assert!(both.contains("\nclaude:ci-key\n"), "{both}");
+        assert!(both.contains("no limit source (the provider exposes no usage limits)"));
+        assert_eq!(
+            render_view(&list, false, &HeldCells::default(), false),
+            render_table(&list, false)
         );
     }
 
@@ -1475,6 +2623,11 @@ mod tests {
         held.cells.insert(id.clone(), HeldCell::Access(Some(NOW + HOUR)));
         let table = render_table_with(&list, false, &held);
         assert!(table.contains("held, access ok 1h"), "{table}");
+        let view = render_view(&list, false, &held, true);
+        assert!(
+            view.contains("Agent credential   held, access ok 1h\n"),
+            "{view}"
+        );
         held.cells.insert(
             id.clone(),
             HeldCell::Label("held: needs login (reuse detected)".into()),
@@ -1491,6 +2644,43 @@ mod tests {
             render_table_with(&list, false, &HeldCells::default()),
             render_table(&list, false)
         );
+    }
+
+    /// A `credentials_updated` event carries the server's summary; the
+    /// table follows it, and an event without one (an older server) makes
+    /// the renderer recompute it from the facts rather than keep a stale one.
+    #[test]
+    fn a_credentials_update_replaces_the_summary() {
+        let mut list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+        };
+        let mut session = facts(Some("browser-session"));
+        session.session_expires_at_ms = Some(NOW + 2 * DAY);
+        list.accounts[0].credential_summary =
+            Some(AccountCredentialSummary::of("claude", &[session]));
+        let mut key = facts(Some("static-key"));
+        key.factors = vec![factor("totp", "phone")];
+        let update = AccountCredentialsUpdated {
+            account_id: "claude:work-a".into(),
+            signed_in: "signed_in".into(),
+            plan_tier: None,
+            availability: list.accounts[0].availability.clone(),
+            credentials: vec![key.clone()],
+            credential_summary: None,
+            now_ms: NOW,
+        };
+        assert!(apply_credentials_update(&mut list, &update));
+        assert_eq!(list.accounts[0].credential_summary, None);
+        let cells = AccountCells::of(&list.accounts[0], NOW);
+        assert_eq!(cells.credential, "API key · no expiry");
+        assert_eq!(cells.soft_hard.as_deref(), Some("none · TOTP"));
+        let update = AccountCredentialsUpdated {
+            credential_summary: Some(AccountCredentialSummary::of("claude", &[key])),
+            ..update
+        };
+        assert!(apply_credentials_update(&mut list, &update));
+        assert!(list.accounts[0].credential_summary.is_some());
     }
 
     /// The parser follows the WHATWG event-stream rules: CR, LF and CR LF end

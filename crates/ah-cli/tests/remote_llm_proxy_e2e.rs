@@ -835,6 +835,37 @@ struct LaunchOptions {
     account: Option<&'static str>,
 }
 
+/// `ah` as the device runs it: free of the test runner's own session,
+/// credentials and proxy variables, with the device's homes, configuration
+/// and proxy state (token store, verified CA) and its working copy as the
+/// current directory.
+fn device_ah(device: &Device) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+    for (name, _) in std::env::vars_os() {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let ambient = ["AH_", "_AH_", "ANTHROPIC_", "CLAUDE", "XDG_", "OPENAI_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || name.to_ascii_lowercase().ends_with("_proxy")
+            || name == "LLM_API_PROXY";
+        if ambient && !["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"].contains(&name) {
+            command.env_remove(name);
+        }
+    }
+    command
+        .current_dir(&device.work)
+        .env("HOME", &device.home)
+        .env("XDG_CONFIG_HOME", device.home.join(".config"))
+        .env("XDG_DATA_HOME", device.home.join(".local/share"))
+        .env("XDG_CACHE_HOME", device.home.join(".cache"))
+        // The device's proxy state (token, verified CA) outside the agent's home.
+        .env("XDG_STATE_HOME", &device.state)
+        .env("AH_HOME", &device.ah_home);
+    command
+}
+
 /// Run `ah agent start --agent claude` on `device` with the probe agent.
 async fn launch(
     device: &mut Device,
@@ -880,21 +911,7 @@ async fn launch(
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     }
 
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
-    // Free the launch from the test runner's own session and credentials.
-    for (name, _) in std::env::vars_os() {
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let ambient = ["AH_", "_AH_", "ANTHROPIC_", "CLAUDE", "XDG_", "OPENAI_"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-            || name.to_ascii_lowercase().ends_with("_proxy")
-            || name == "LLM_API_PROXY";
-        if ambient && !["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"].contains(&name) {
-            command.env_remove(name);
-        }
-    }
+    let mut command = device_ah(device);
     // Before any positional prompt.
     let account_args: Vec<&str> =
         options.account.map(|account| vec!["--account", account]).unwrap_or_default();
@@ -958,14 +975,6 @@ async fn launch(
         }
     }
     command
-        .current_dir(&device.work)
-        .env("HOME", &device.home)
-        .env("XDG_CONFIG_HOME", device.home.join(".config"))
-        .env("XDG_DATA_HOME", device.home.join(".local/share"))
-        .env("XDG_CACHE_HOME", device.home.join(".cache"))
-        // The device's proxy state (token, verified CA) outside the agent's home.
-        .env("XDG_STATE_HOME", &device.state)
-        .env("AH_HOME", &device.ah_home)
         .env("AH_CLAUDE_BINARY", &claude)
         .env(
             "AH_LLM_API_PROXY_BIN",
@@ -2030,4 +2039,151 @@ async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
             ),
         );
     }
+}
+
+/// Run `ah --json servers proxy register` on `device` (no `--server`: the
+/// `[llm-proxy] server` the launches use) and return its exit status and
+/// parsed JSON output.
+async fn register(device: &Device, log: &mut TestLog) -> (std::process::ExitStatus, Value) {
+    let output = timeout(
+        STEP_TIMEOUT,
+        device_ah(device)
+            .args(["--json", "servers", "proxy", "register"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("ah servers proxy register finished")
+    .expect("run ah servers proxy register");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    log.line(format!(
+        "register: {}\nstdout:\n{stdout}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    (
+        output.status,
+        serde_json::from_str(&stdout).unwrap_or(Value::Null),
+    )
+}
+
+/// Decision Q28 end to end with the real binaries: `ah servers proxy
+/// register` stores the device's token where launches read it; a launch then
+/// uses exactly that token and mints none; revoking it makes every launch
+/// fail with a diagnostic (no second token is minted); registering again
+/// heals the device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_launch_uses_registered_token_and_revocation_holds() {
+    let mut log =
+        TestLog::new("e2e_remote_proxy_launch_uses_registered_token_and_revocation_holds");
+    let (_work, server, provider, _proxy, mut device) = topology(&mut log).await;
+
+    // ---- register ----
+    let (status, registered) = register(&device, &mut log).await;
+    log.check(status.success(), "ah servers proxy register succeeds");
+    let token_id = registered["token_id"].as_str().unwrap_or_default().to_string();
+    log.check(!token_id.is_empty(), "register reports the token id");
+    log.check(
+        registered.get("token").is_none(),
+        "register does not print the token value",
+    );
+    let stored = device.cached_token().unwrap_or_default();
+    log.check(
+        stored.starts_with("ahpx_"),
+        "the token is in the device token store",
+    );
+    let tokens = server.device_tokens().await;
+    log.check(
+        tokens.len() == 1 && tokens[0]["token_id"] == token_id.as_str(),
+        format!(
+            "the server issued exactly the registered token: {} rows",
+            tokens.len()
+        ),
+    );
+
+    // ---- launches use it and mint nothing ----
+    for round in 1..=2 {
+        let run = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+        log.check(
+            run.status.success() && run.report()["request"]["status"] == 200,
+            format!("launch {round} succeeds: {}", run.describe()),
+        );
+        let tokens = server.device_tokens().await;
+        log.check(
+            tokens.len() == 1 && tokens[0]["token_id"] == token_id.as_str(),
+            format!("launch {round} minted no token: {} rows", tokens.len()),
+        );
+        log.check(
+            device.cached_token().as_deref() == Some(stored.as_str()),
+            format!("launch {round} kept the registered token in the store"),
+        );
+        log.check(
+            !run.stdout.contains(&stored) && !run.stderr.contains(&stored),
+            format!("launch {round} does not print the token"),
+        );
+    }
+    let accepted = provider.accepted();
+
+    // ---- revoked: launches fail with a diagnostic, nothing is minted ----
+    let (status, body) = server
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/tokens/{token_id}"),
+            None,
+        )
+        .await;
+    log.check(status == 200, format!("revoke: {body}"));
+    for round in 1..=2 {
+        let refused = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+        log.check(
+            !refused.status.success(),
+            format!(
+                "launch {round} after the revocation fails: {}",
+                refused.describe()
+            ),
+        );
+        log.check(
+            refused.stderr.contains(&token_id)
+                && refused.stderr.contains("ah servers proxy register"),
+            format!("launch {round}'s diagnostic names the token and the remedy"),
+        );
+        log.check(
+            refused.report.is_none(),
+            format!("launch {round}: the agent never started"),
+        );
+        log.check(
+            server.device_tokens().await.len() == 1,
+            format!("launch {round} minted no second token"),
+        );
+    }
+    log.check(
+        provider.accepted() == accepted,
+        "the refused launches caused no provider connection",
+    );
+
+    // ---- registering again heals the device ----
+    let (status, again) = register(&device, &mut log).await;
+    log.check(status.success(), "registering again succeeds");
+    log.check(
+        again["replaced"]["token_id"] == token_id.as_str(),
+        format!("it reports the replaced token: {}", again["replaced"]),
+    );
+    let healed = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+    log.check(
+        healed.status.success() && healed.report()["request"]["status"] == 200,
+        format!(
+            "the launch after registering succeeds: {}",
+            healed.describe()
+        ),
+    );
+    let tokens = server.device_tokens().await;
+    let active: Vec<&Value> = tokens.iter().filter(|token| token["active"] == true).collect();
+    log.check(
+        tokens.len() == 2 && active.len() == 1 && active[0]["token_id"] == again["token_id"],
+        format!(
+            "two tokens issued in all, only the new one active: {} rows",
+            tokens.len()
+        ),
+    );
 }

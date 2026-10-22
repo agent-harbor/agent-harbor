@@ -1,7 +1,7 @@
 ---
 title: Fleet Session Archive — Importing Native Sessions into the Central Server
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-10-22
 ---
 
 # Fleet Session Archive: Importing Native Sessions into the Central Server
@@ -37,17 +37,17 @@ so the body is in the session that opened the PR.
 
 ## Implementation Status
 
-| Component                                                              | Status | Notes                                         |
-| ---------------------------------------------------------------------- | ------ | --------------------------------------------- |
-| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21 |
-| Converter fixes found by importing real stores                         | ☐      | Planned (FSA2, FSA2m, FSA2w)                  |
-| Faithful import: provenance metadata, sub-agents, original timestamps  | ☐      | Planned (FSA3)                                |
-| Server: imported-session registration + recording upload               | ☐      | Planned (FSA4)                                |
-| Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                |
-| Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                |
-| Resume an archived session on any executor (`resume-ahr`)              | ☐      | Planned (FSA7)                                |
-| Resume a native session in place on the executor that holds it         | ☐      | Planned (FSA7b)                               |
-| Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                |
+| Component                                                              | Status | Notes                                                       |
+| ---------------------------------------------------------------------- | ------ | ----------------------------------------------------------- |
+| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21               |
+| Converter fixes found by importing real stores                         | ☐      | FSA2 (Linux) completed 2026-10-22; FSA2m, FSA2w in progress |
+| Faithful import: provenance metadata, sub-agents, original timestamps  | ☐      | Planned (FSA3)                                              |
+| Server: imported-session registration + recording upload               | ☐      | Planned (FSA4)                                              |
+| Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                              |
+| Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                              |
+| Resume an archived session on any executor (`resume-ahr`)              | ☐      | Planned (FSA7)                                              |
+| Resume a native session in place on the executor that holds it         | ☐      | Planned (FSA7b)                                             |
+| Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                              |
 
 Plan: [2026-10-21-Fleet-Session-Archive.milestones.org](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
 
@@ -377,7 +377,11 @@ session.
 
 - **Text indexed:** user and assistant messages, tool names and inputs,
   tool output truncated per call, session metadata (title, cwd, repo,
-  branch, agent, model, origin), and URLs found anywhere in the session.
+  branch, agent, model, origin, and the pull request the session is linked
+  to: a `SessionInfo` event's `pr_url`, which a Claude Code `pr-link` record
+  converts to, Native-Session-Migration.md R2), and URLs found anywhere in
+  the session. The linked PR matters most: on the hosts audited, a Claude
+  Code transcript's `pr-link` is usually the only record that names its PR.
 - **Source.** The indexer reads `{recordings_dir}/{id}/events.ahr` through
   the server's `SessionEvent` readers, so it treats an imported and a live
   recording alike. Re-indexing a session replaces its entry
@@ -470,18 +474,30 @@ still the best way to find their bugs, so:
        where present;
     3. AHR conversion: the timeline is written as AHR and read back; a write
        or read failure, or a read-back event count that differs from the
-       timeline's, is a failure;
+       timeline's, is a failure. The import writes a complete timeline in
+       ordinary size-bounded blocks and syncs the file once, at the end. The
+       writer adds a `SessionInfo` naming the
+       session (its ID and cwd) when no event of the timeline names it; a
+       metadata-only `SessionInfo`, such as a Claude Code PR link, does not;
     4. index text (§4): the §4 text of the timeline fed to the chat-history
        index builder (`build_session_blind_index`, under a throw-away key);
        text that yields no index entries is a failure.
   - **Records.** Each native record is `converted`, `unknown` (only
-    `Unknown` events), `no-event`, `orphan-tool-result` (a tool result whose
+    `Unknown` events), `no-event`, `ignored` (a record the converter knows
+    and deliberately does not convert, for a documented reason),
+    `orphan-tool-result` (a tool result whose
     call no record of the session converted to), `rejected` (valid JSON the
     converter refused), `malformed`, `not-an-object`, `unterminated` (the
     last line, without a newline), or `unread` (in a session the read
     refused). `rejected`, `malformed`, `not-an-object` and `unterminated` are
     record-level parse failures; `unknown` and `no-event` are the event-count
-    mismatches, the records the AHR does not account for. An
+    mismatches, the records the AHR does not account for. An `ignored`
+    record is accounted for: not converting it is a decision, documented
+    with its reason in the format's research doc and in
+    Native-Session-Migration.md R2 ("Records not converted by design"), and
+    the import still carries its raw line (FSA3). So `unknown` means a
+    record no converter recognises, and `no-event` one that may have been
+    lost. An
     `orphan-tool-result` reaches the AHR as a tool result without its call
     (Native-Session-Migration.md R2) and is counted apart, because its call
     must be found in another file. Records are matched to events by their
@@ -493,8 +509,8 @@ still the best way to find their bugs, so:
     sibling that converted; otherwise `converted` when any of them
     converted, and `unknown` when all of them are `Unknown`.
   - **Report.** Per agent and agent version: sessions (empty ones apart),
-    files, bytes, records and the counts above; then each failure or
-    unaccounted class with its structural signature. A record's signature is
+    files, bytes, records and the counts above; then each failure,
+    unaccounted or ignored class with its structural signature. A record's signature is
     the values of its `type`, `subtype`, `role` and `kind` fields down to
     three object levels (`message.content[].type=text|tool_use
 type=assistant`), plus its key paths down to two levels; tool payloads
@@ -506,19 +522,27 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     `parentUuid` chain reaches a record the file does not hold, and
     `position=after-last-read` when it lies after the last record the
     converter read. An orphan tool result says `call=already-paired` when a
-    call with its ID converted and took another result (a duplicate
-    result), `call=absent` when no record that produced a call holds its
+    call with its ID converted and took another result (only AntiGravity,
+    whose positional IDs repeat across calls: elsewhere such a result is a
+    further output of its call and converts, Native-Session-Migration.md
+    R2, FSA2 round F), `call=absent` when no record that produced a call holds its
     call ID (the call is in another file), and `call=unread-block` when one
     does (the reader skipped the block that carries it; since every block
     converts, FSA2 round C2, this marks a reader defect), plus
-    `parentUuid-chain=broken` as above. A `no-event` record that the
-    converter skips by design says `reason=<name>`, the converter's fixed
-    name for the decision
-    (Codex: `CodexNoEventReason`, documented in the Codex research doc
-    under "Records that convert to no event"). A Codex prompt's UI copy
-    (`reason=user-message-event`) also says `paired=yes` when a converted
-    user prompt came after the previous one, and `paired=no` otherwise,
-    which would be a lost prompt. A failure class is an error class (`read:<refusal>`,
+    `parentUuid-chain=broken` as above. A record that the converter does
+    not convert by design is `ignored`, and its signature says
+    `reason=<name>`, the converter's fixed name for the decision, whether
+    the record projects to no event (Codex: `CodexNoEventReason`;
+    AntiGravity: `AntiGravityNoEventReason`; Grok and Copilot) or only to
+    `Unknown` events that keep its raw line (Claude Code, and Codex's turn,
+    rollback and error markers: `IgnoredRecordReason`). A record with a
+    reason is `ignored` even when it also carries one of the markers above,
+    which stay in its signature: a read that lost it would have had nothing
+    to convert, and the records such a loss costs are `no-event` without a
+    reason. A Codex prompt's UI copy (`reason=user-message-event`) also says
+    `paired=yes` when a converted user prompt came after the previous one,
+    and `paired=no` otherwise. A `paired=no` copy stays `no-event`, because
+    it says a prompt was lost. A failure class is an error class (`read:<refusal>`,
     `io:<kind>`, `watcher:<variant>`) or a panic's source location, never a
     message. An agent version is kept only when it is version-shaped: a
     numeric dotted core, then at most a suffix of numbers, short hex hashes
@@ -536,15 +560,19 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     reason; files written within 60 seconds are left out as `active`; a
     session that discovery found in more than one copy (an OpenCode
     session in its JSON storage and a store, an AntiGravity conversation
-    as a transcript and a store or in several data roots) is audited once
-    and every other copy counted as `duplicate-copy`. The
+    as a transcript and a store or in several data roots, a legacy Goose
+    JSONL session that Goose 1.10+ imported into `sessions.db`, a pre-0.4x
+    Gemini CLI `session-*.json` migrated to the `.jsonl` beside it) is
+    audited once and every other copy counted as `duplicate-copy`. The
     audit does not yet apply the "recorded by Agent Harbor" rules, which
     FSA6 builds with the upload.
   - **Store files that are no sessions** (Federated-Session-Search.md §4)
     are never read as sessions and never counted as failures. Each is
     counted with the files left out, under the reason
     `not-a-session:<kind>`. The kinds are `workflow-journal` (Claude
-    Code), `search-index` (Grok) and `project-root-marker` (Gemini CLI).
+    Code), `search-index` (Grok), and `project-root-marker`, `prompt-log`
+    (`logs.json`) and `chat-checkpoint` (`checkpoint-<tag>.json`) (Gemini
+    CLI; specs/3rd-Party-Agents/Gemini-CLI.md, "Session store layout").
     A Grok session directory that holds a `summary.json` and no transcript
     is a session, and the audit reads its summary. When the summary's message counts (`num_messages`,
     `num_chat_messages`) are zero, the session is `empty`, and its working

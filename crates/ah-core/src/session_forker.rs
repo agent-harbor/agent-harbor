@@ -1768,10 +1768,16 @@ impl SessionForker {
                 // first launch). The filename MUST be exactly `opencode.db`.
                 //
                 // Keep in sync with `ah_agents::opencode_session::OpenCodeSessionWriter`:
-                // `file_extension()` == "db" and `storage_pattern()` ==
-                // `~/.local/share/opencode`. See the Goose note above for why these
-                // are mirrored rather than derived from the writer trait.
-                base.join(".local").join("share").join("opencode").join("opencode.db")
+                // `file_extension()` == "db" and `storage_pattern()` == OpenCode's
+                // data dir. The fork is written in the workspace's spelling of a
+                // home, at the home-relative default of `crate::agent_paths`
+                // (OpenCode's data dir when `XDG_DATA_HOME` is unset, on every
+                // platform); the launcher then hands it to `opencode import`
+                // (`ah_agents::resumed_session`), which takes it into the store
+                // of the home the agent runs with. See the Goose note above for
+                // why the stem is mirrored rather than derived from the writer
+                // trait.
+                base.join(crate::agent_paths::opencode_data_dir_relative()).join("opencode.db")
             }
             AgentType::Grok => {
                 let session_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
@@ -4057,11 +4063,17 @@ mod account_affinity_tests {
         }
     }
 
-    /// A Claude account with `remaining` of 100 requests left this week.
-    fn claude_account(name: &str, remaining: u64) -> ah_credentials::Account {
-        let mut account =
+    /// A Claude account with `remaining` of 100 requests left this week, its
+    /// usage seeded into `limits` as the weekly and rolling 5-hour windows
+    /// (one merged snapshot fed both before the account limits store, AL9).
+    fn claude_account(
+        name: &str,
+        remaining: u64,
+        limits: &mut ah_credentials::InMemoryLimitSnapshots,
+    ) -> ah_credentials::Account {
+        let account =
             ah_credentials::Account::new(name.to_string(), ah_credentials::AgentSoftware::Claude);
-        account.telemetry.rate_limits = Some(ah_credentials::RateLimitInfo {
+        let reading = ah_credentials::RateLimitInfo {
             requests_used: Some(100 - remaining),
             requests_limit: Some(100),
             requests_remaining: Some(remaining),
@@ -4071,7 +4083,13 @@ mod account_affinity_tests {
             usage_percent: Some(u8::try_from(100 - remaining).unwrap_or(100)),
             available_resets: 0,
             reset_expiries: Vec::new(),
-        });
+        };
+        for kind in [
+            ah_credentials::account_limits::WindowKind::Weekly,
+            ah_credentials::account_limits::WindowKind::Rolling5h,
+        ] {
+            limits.insert(account.agent, name, kind, "", reading.clone());
+        }
         account
     }
 
@@ -4111,14 +4129,16 @@ mod account_affinity_tests {
 
         // Non-vacuity: corp-account-b has far more unused quota, so stateless
         // selection would move the child off the parent's warm cache.
+        let mut limits = ah_credentials::InMemoryLimitSnapshots::new();
         let accounts = [
-            claude_account("corp-account-a", 5),
-            claude_account("corp-account-b", 95),
+            claude_account("corp-account-a", 5, &mut limits),
+            claude_account("corp-account-b", 95, &mut limits),
         ];
         let unconstrained = ah_credentials::select_assignments(
             &ah_credentials::candidates_with_live_counts(
                 &accounts,
                 &ah_credentials::LiveSessionCounts::new(),
+                &limits,
             ),
             1,
             &ah_credentials::PolicyWeights::default(),

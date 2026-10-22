@@ -197,16 +197,49 @@ bounded time. The caller decides whether the store may ask the user:
 
 - When the store may not ask, the loader turns the Keychain's user interface
   off for the call (`SecKeychainSetUserInteractionAllowed(false)`, reference
-  counted so that concurrent calls do not turn it back on early). A read that
-  needs approval then fails at once with `errSecInteractionNotAllowed`, as
-  does a read of a locked keychain, which would otherwise ask for the login
-  password; the error names both causes. The 10-second bound covers a store that waits anyway, such as a locked Secret
-  Service collection.
-- A refusal (`errSecInteractionNotAllowed`) or a denial (`errSecAuthFailed`,
+  counted so that concurrent calls do not turn it back on early). No dialog
+  can then appear for that read. With the switch off, the legacy keychain
+  sends the read with null item credentials instead of the "prompt"
+  credentials (`Globals::itemCredentials` in Apple's
+  [`libsecurity_keychain`](https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/Globals.cpp),
+  reached from `SecKeychainFindGenericPassword` through
+  `ItemImpl::getContent`). `securityd` asks `SecurityAgent` only while it
+  validates the access list's keychain-prompt subject against a prompt
+  sample
+  ([`KeychainPromptAclSubject::validate`](https://github.com/apple-oss-distributions/securityd/blob/main/src/acl_keychain.cpp)).
+  Without the sample the access list does not match and the read fails at
+  once with `errSecAuthFailed` (-25293). That status is therefore the
+  ordinary answer to an unapproved build that may not ask. It is not
+  evidence that anybody chose "Deny", and no dialog was queued.
+  `errSecInteractionNotAllowed` (-25308) is the answer of a session without a
+  window server (SSH) and of a locked keychain, which would otherwise ask for
+  the login password. The 10-second bound covers a store that waits anyway,
+  such as a locked Secret Service collection or a `securityd` that does not
+  answer.
+- A refusal (`errSecInteractionNotAllowed`, `errSecAuthFailed`,
   `errSecUserCanceled`) is reported as `KeyUnavailable`. The message names the
   entry and the remedy: run `ah chat-history status` in a terminal and choose
   "Always Allow". It is never treated as a missing key: no new key is
   provisioned and no key file is used, because either would split the history.
+- The message says "denied" only on evidence that a person refused: an
+  `errSecAuthFailed` or `errSecUserCanceled` that follows a dialog the caller
+  let the store show (`KeystoreRefusal::is_explicit_denial`). For a caller
+  that may not ask, every refusal is reported as "did not grant this build of
+  ah access … no one has approved this build yet, the keychain is locked, or
+  the request was refused … so no dialog was shown". For a caller that may ask
+  but gets `errSecInteractionNotAllowed`, the message says the Keychain could
+  not ask in this session or is locked. A timeout never says "denied" either.
+- `EncryptedChatHistoryStore::open_default_daemon` loads the key before it
+  opens the daemon database. Opening the database can wait on other
+  processes: the migration lock, SQLite's 60-second busy timeout while the
+  daemon writes, and the first-open migrations of a new build. A caller whose
+  key is not released learns it within the key loader's bound, not after
+  those waits. Both steps log their duration at debug level
+  (`ah --log-level debug chat-history status`).
+- The store call runs on a plain detached thread, not on the async runtime's
+  blocking pool. `ah` drops its tokio runtime before it exits, and that drop
+  waits for every blocking task. Only the bounded wait runs on the pool, so
+  neither the command nor its exit waits for a stuck Keychain call.
 - A wait that reaches its bound is reported the same way. The store call
   keeps running, because a blocked Security-framework call cannot be
   cancelled. Later loads through the same loader wait on that call rather
@@ -216,6 +249,33 @@ bounded time. The caller decides whether the store may ask the user:
   again.
 - The daemon's history endpoints answer `503 history-unavailable` with that
   reason (§7.1) instead of holding the request.
+
+**Field report: a refusal that took 51 seconds.** On a Mac with a desktop
+session, the first non-interactive `ah chat-history status` of a newly
+built, never-approved `ah` (standard input from `/dev/null`, standard error
+a pipe) took 51 seconds. It reported the denial wording that this section
+has since replaced. The next two identical runs took 0.1 seconds each. An
+older `ah` had a Keychain dialog open at the time. Analysis:
+
+- The refusal was `errSecAuthFailed` with no dialog, as described above.
+  That accounts for the 0.1-second runs and for the wrong word "denied".
+  Since no prompt sample reaches `securityd`, the read does not wait for
+  `SecurityAgent`, so the other program's open dialog cannot hold it in a
+  queue.
+- The 51 seconds were not spent in the bounded key load. The loader's wait
+  ends after 10 seconds whatever the store does. Had the read still been
+  blocked then, the command would have reported "did not answer within 10
+  seconds", not a refusal. The refusal message shows that the read finished,
+  and finished with `errSecAuthFailed`. The time was spent outside the
+  loader, and only on the first run of the new build. The candidates, in
+  order of likelihood: the system's first-launch assessment of a new,
+  large, ad-hoc-signed executable (a malware scan of the binary before it
+  runs, unless the terminal has the "Developer Tools" permission), the
+  database open (first-open migrations of a new build, the migration lock,
+  or the busy timeout while the daemon writes), and process start-up before
+  the command runs. The key-first order and the debug timings above
+  separate these on the next occurrence. The re-check recipe is in the issue
+  file.
 
 **Decision: the item stays bound to the approved builds.** Six alternatives
 were weighed against the goal of stopping the prompt at a pin bump:

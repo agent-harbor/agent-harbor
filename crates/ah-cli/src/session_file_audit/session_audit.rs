@@ -47,8 +47,8 @@ use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
     CodexNoEventReason, SessionEntryType, SessionFileEvent, SessionWatcherError,
+    is_legacy_session_document, legacy_session_document_records,
 };
-use ah_core::ObservedEventKind;
 use ah_recorder::AhrEvent;
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +92,10 @@ pub(crate) enum RecordKind {
     Converted,
     Unknown,
     NoEvent,
+    /// A record the converter knows and deliberately does not convert, for
+    /// a documented reason (`reason=<name>` in its signature): it projects
+    /// to no event, or only to `Unknown` events that keep its raw line.
+    Ignored,
     OrphanToolResult,
     Rejected,
     Malformed,
@@ -107,6 +111,7 @@ impl RecordKind {
             Self::Converted => "converted",
             Self::Unknown => "unknown",
             Self::NoEvent => "no-event",
+            Self::Ignored => "ignored",
             Self::OrphanToolResult => "orphan-tool-result",
             Self::Rejected => "rejected",
             Self::Malformed => "malformed",
@@ -125,7 +130,8 @@ impl RecordKind {
     }
 
     /// A record the AHR timeline does not account for. An orphan tool result
-    /// is not one: the timeline keeps it as a result without its call.
+    /// is not one: the timeline keeps it as a result without its call. Nor
+    /// is an ignored record: not converting it is a documented decision.
     pub(crate) fn is_unaccounted(self) -> bool {
         matches!(self, Self::Unknown | Self::NoEvent)
     }
@@ -241,18 +247,21 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
         // accounted for by signature.
         let (read, _) = agy_overlay::read_store_filled(&job.path)
             .map_err(|error| format!("store:{}", agy_store_error_class(&error)))?;
-        let mut text = String::new();
-        for record in &read.records {
-            text.push_str(&record.json);
-            text.push('\n');
-        }
-        let structure = scan_jsonl(job.agent, text.as_bytes()).map_err(|error| io_class(&error))?;
-        return Ok(ScannedSession {
-            version: structure.version.clone(),
-            pollution: structure.pollution.clone(),
-            provenance: structure.provenance.clone(),
-            structure: Some(structure),
-        });
+        return scan_rendered_records(job.agent, read.records.iter().map(|record| &record.json));
+    }
+    if job.agent == SessionFileAgent::Gemini && is_legacy_session_document(&job.path) {
+        // A pre-0.4x Gemini CLI session document: its records are rendered as
+        // the JSONL lines that replaced it, which the converter reads, so
+        // every message is accounted for by signature (FSA2m class M11).
+        let bytes = std::fs::read(&job.path).map_err(|error| io_class(&error))?;
+        let records = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|document| legacy_session_document_records(&document));
+        return match records {
+            Some(records) => scan_rendered_records(job.agent, records.iter()),
+            // Left for the converter, which reports it as its own failure.
+            None => Ok(ScannedSession::default()),
+        };
     }
     if job.sqlite_session_id.is_some() || is_sqlite_store(&job.path) {
         // A SQLite store has no lines; its records are rows the converter
@@ -283,6 +292,27 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
             Err(_) => return Ok(ScannedSession::default()),
         }
     };
+    Ok(ScannedSession {
+        version: structure.version.clone(),
+        pollution: structure.pollution.clone(),
+        provenance: structure.provenance.clone(),
+        structure: Some(structure),
+    })
+}
+
+/// The structure of a session whose records the audit renders as JSONL
+/// lines, as its converter reads them (an AntiGravity trajectory store's
+/// steps, a legacy Gemini CLI document's messages).
+fn scan_rendered_records<'a>(
+    agent: SessionFileAgent,
+    records: impl Iterator<Item = &'a String>,
+) -> Result<ScannedSession, String> {
+    let mut text = String::new();
+    for record in records {
+        text.push_str(record);
+        text.push('\n');
+    }
+    let structure = scan_jsonl(agent, text.as_bytes()).map_err(|error| io_class(&error))?;
     Ok(ScannedSession {
         version: structure.version.clone(),
         pollution: structure.pollution.clone(),
@@ -443,17 +473,16 @@ pub(crate) async fn audit_session(
 
 /// Write the session's timeline as AHR and read it back. Returns the number
 /// of events the timeline should yield (its events, plus the `SessionInfo`
-/// the writer adds when the timeline has none) and the number read back.
+/// the writer adds when none of them names the session) and the number read
+/// back.
 fn convert_to_ahr(session: &NativeSessionRead, scratch: &Path) -> anyhow::Result<(u64, u64)> {
     let output = scratch.join("audit.ahr");
     // A leftover from a session that died mid-conversion.
     let _ = std::fs::remove_file(&output);
-    let has_session_info = session
-        .timeline
-        .events
-        .iter()
-        .any(|event| matches!(event.kind, ObservedEventKind::SessionInfo { .. }));
-    let expected = session.timeline.events.len() as u64 + u64::from(!has_session_info);
+    let expected = session.timeline.events.len() as u64
+        + u64::from(!crate::session_file_cmd::timeline_names_session(
+            &session.timeline,
+        ));
     let written = write_timeline_to_ahr(&session.timeline, &output);
     let read_back = written.and_then(|_| read_ahr_events(&output));
     let _ = std::fs::remove_file(&output);
@@ -594,6 +623,7 @@ pub(crate) fn account_records(
                                 });
                             }
                         }
+                        let mut kind = kind;
                         if kind == RecordKind::NoEvent {
                             if broken[index] {
                                 context.push_str(" parentUuid-chain=broken");
@@ -601,17 +631,34 @@ pub(crate) fn account_records(
                             if last_read.is_some_and(|last| index > last) {
                                 context.push_str(" position=after-last-read");
                             }
-                            if let Some(reason) = line.no_event_reason {
-                                context.push_str(" reason=");
-                                context.push_str(reason);
-                                if reason == CodexNoEventReason::UserMessageEvent.as_str() {
-                                    context.push_str(if prompt_since_prompt_event {
-                                        " paired=yes"
-                                    } else {
-                                        " paired=no"
-                                    });
-                                    prompt_since_prompt_event = false;
-                                }
+                        }
+                        // A record the converter does not convert by design
+                        // is `ignored`, under its reason, whatever the
+                        // markers above say: had the read lost it, it would
+                        // have nothing to convert anyway, and the records a
+                        // loss would cost show up as `no-event` without a
+                        // reason. The one exception is a prompt's UI copy
+                        // that no converted prompt came before (`paired=no`):
+                        // the copy is fine, but it says that a prompt was
+                        // lost, so it stays `no-event`.
+                        if let Some(reason) = line
+                            .ignored_reason
+                            .filter(|_| matches!(kind, RecordKind::NoEvent | RecordKind::Unknown))
+                        {
+                            context.push_str(" reason=");
+                            context.push_str(reason);
+                            let mut unpaired = false;
+                            if reason == CodexNoEventReason::UserMessageEvent.as_str() {
+                                unpaired = !prompt_since_prompt_event;
+                                context.push_str(if unpaired {
+                                    " paired=no"
+                                } else {
+                                    " paired=yes"
+                                });
+                                prompt_since_prompt_event = false;
+                            }
+                            if !unpaired {
+                                kind = RecordKind::Ignored;
                             }
                         }
                         if !context.is_empty() {
@@ -853,16 +900,17 @@ mod tests {
     #[test]
     fn every_line_lands_in_exactly_one_kind() {
         let user = r#"{"type":"user","content":"a"}"#;
-        let system = r#"{"type":"system","content":"s"}"#;
+        let lost = r#"{"type":"lost_kind","content":"s"}"#;
         let odd = r#"{"type":"odd"}"#;
         let result = r#"{"type":"tool_result","tool_call_id":"x"}"#;
+        let system = r#"{"type":"system","content":"s"}"#;
         let rejected = r#"{"type":"assistant","tool_calls":5}"#;
         let input = format!(
-            "{user}\n{system}\n{odd}\n{result}\n{rejected}\nnot json\n[1]\n{{\"type\":\"user\""
+            "{user}\n{lost}\n{system}\n{odd}\n{result}\n{rejected}\nnot json\n[1]\n{{\"type\":\"user\""
         );
         let structure =
             scan_jsonl(SessionFileAgent::Grok, input.as_bytes()).expect("scan synthetic input");
-        let rejected_offset = structure.lines[4].offset;
+        let rejected_offset = structure.lines[5].offset;
         let session = session(
             vec![
                 event(
@@ -894,6 +942,7 @@ mod tests {
             (RecordKind::Converted, 1),
             (RecordKind::NoEvent, 1),
             (RecordKind::Unknown, 1),
+            (RecordKind::Ignored, 1),
             (RecordKind::OrphanToolResult, 1),
             (RecordKind::Rejected, 1),
             (RecordKind::Malformed, 1),
@@ -907,11 +956,16 @@ mod tests {
             .iter()
             .find(|class| class.kind == RecordKind::NoEvent)
             .expect("no-event class");
-        assert_eq!(no_event.signature, "type=system");
+        assert_eq!(no_event.signature, "type=lost_kind");
         assert_eq!(
             no_event.fields,
             vec!["content".to_string(), "type".to_string()]
         );
+        let ignored = classes
+            .iter()
+            .find(|class| class.kind == RecordKind::Ignored)
+            .expect("ignored class");
+        assert_eq!(ignored.signature, "type=system reason=instructions");
     }
 
     #[test]
@@ -1191,19 +1245,100 @@ mod tests {
         );
         let (counts, classes) = account_records(Some(&structure), &session);
         assert_eq!(counts.get(&RecordKind::Converted), Some(&2));
-        assert_eq!(counts.get(&RecordKind::NoEvent), Some(&4));
-        let mut signatures: Vec<&str> =
-            classes.iter().map(|class| class.signature.as_str()).collect();
+        // Skipped by design: `ignored`. The prompt copy that no converted
+        // prompt came before may be a lost prompt, and stays `no-event`.
+        assert_eq!(counts.get(&RecordKind::Ignored), Some(&3));
+        assert_eq!(counts.get(&RecordKind::NoEvent), Some(&1));
+        let mut signatures: Vec<(&str, &str)> = classes
+            .iter()
+            .map(|class| (class.kind.as_str(), class.signature.as_str()))
+            .collect();
         signatures.sort_unstable();
         assert_eq!(
             signatures,
             vec![
-                "payload.content[].type=input_text payload.role=user payload.type=message \
-                 type=response_item reason=environment-context",
-                "payload.type=user_message type=event_msg reason=user-message-event paired=no",
-                "payload.type=user_message type=event_msg reason=user-message-event paired=yes",
-                "type=inter_agent_communication_metadata reason=inter-agent-metadata",
+                (
+                    "ignored",
+                    "payload.content[].type=input_text payload.role=user payload.type=message \
+                     type=response_item reason=environment-context"
+                ),
+                (
+                    "ignored",
+                    "payload.type=user_message type=event_msg reason=user-message-event paired=yes"
+                ),
+                (
+                    "ignored",
+                    "type=inter_agent_communication_metadata reason=inter-agent-metadata"
+                ),
+                (
+                    "no-event",
+                    "payload.type=user_message type=event_msg reason=user-message-event paired=no"
+                ),
             ]
+        );
+    }
+
+    /// FSA2 round E, FSA1 class 10: a Claude Code record the reader knows and
+    /// does not convert (handed on as an `Unknown` event that keeps its raw
+    /// line) is `ignored` under the reader's reason; a record type, a system
+    /// subtype or an attachment kind the reader does not know stays
+    /// `unknown`. A Codex turn marker carried as `Unknown` is `ignored` too.
+    #[test]
+    fn class10_records_not_converted_by_design_are_ignored_not_unknown() {
+        let unknown = |raw: &str| {
+            event(
+                SessionEntryType::Unknown {
+                    description: "x".into(),
+                },
+                raw,
+            )
+        };
+        let claude = [
+            r#"{"type":"ai-title","aiTitle":"t","sessionId":"s"}"#,
+            r#"{"type":"queue-operation","operation":"enqueue","content":"c"}"#,
+            r#"{"type":"system","subtype":"turn_duration","durationMs":1,"uuid":"s"}"#,
+            r#"{"type":"attachment","attachment":{"type":"total_tokens_reminder"},"uuid":"t"}"#,
+            r#"{"type":"future-record"}"#,
+            r#"{"type":"system","subtype":"future_subtype","uuid":"f"}"#,
+            r#"{"type":"attachment","attachment":{"type":"future_kind"},"uuid":"k"}"#,
+        ];
+        let input: String = claude.iter().map(|line| format!("{line}\n")).collect();
+        let structure = scan_jsonl(SessionFileAgent::ClaudeCode, input.as_bytes())
+            .expect("scan synthetic input");
+        let claude_session = session(
+            claude.iter().map(|raw| unknown(raw)).collect(),
+            vec![],
+            vec![],
+        );
+        let (counts, classes) = account_records(Some(&structure), &claude_session);
+        assert_eq!(counts.get(&RecordKind::Ignored), Some(&4), "{classes:?}");
+        assert_eq!(counts.get(&RecordKind::Unknown), Some(&3), "{classes:?}");
+        let mut ignored: Vec<&str> = classes
+            .iter()
+            .filter(|class| class.kind == RecordKind::Ignored)
+            .map(|class| class.signature.as_str())
+            .collect();
+        ignored.sort_unstable();
+        assert_eq!(
+            ignored,
+            vec![
+                "attachment.type=total_tokens_reminder type=attachment reason=runtime-state",
+                "subtype=turn_duration type=system reason=ui-notice",
+                "type=ai-title reason=session-metadata",
+                "type=queue-operation reason=queue-log",
+            ]
+        );
+
+        let codex =
+            r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"x"}}"#;
+        let structure = scan_jsonl(SessionFileAgent::Codex, format!("{codex}\n").as_bytes())
+            .expect("scan synthetic input");
+        let session = session(vec![unknown(codex)], vec![], vec![]);
+        let (counts, classes) = account_records(Some(&structure), &session);
+        assert_eq!(counts.get(&RecordKind::Ignored), Some(&1), "{classes:?}");
+        assert_eq!(
+            classes[0].signature,
+            "payload.type=task_complete type=event_msg reason=turn-boundary"
         );
     }
 

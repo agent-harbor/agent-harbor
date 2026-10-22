@@ -31,6 +31,7 @@ use crate::config::ConfigResult;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::credentials::custody;
+use crate::credentials::sync_policy;
 use crate::credentials::vault_bridge;
 use crate::credentials::vault_unlock;
 use crate::login::session::SessionStore;
@@ -135,6 +136,8 @@ pub async fn run_sync_command(
     // the rest of the bridge report, and make the command fail once the objects
     // that could be sealed have been uploaded.
     let mut skipped_profiles: Vec<String> = Vec::new();
+    // Same for the enrolled hard factors the factor store could not be read for.
+    let mut skipped_factors: Vec<String> = Vec::new();
     if pushes {
         if vault.is_unlocked() {
             let (skip, handed_over) = hand_over_held_logins(
@@ -173,6 +176,23 @@ pub async fn run_sync_command(
                     bridge.skipped.push(reason);
                 }
             }
+            // Enrolled hard factors sync by default (they are what lets another
+            // executor renew the soft credential unattended). A factor-store
+            // failure is unexpected, so it fails the push like a skipped profile.
+            match sync_policy::reconcile_factors_into_vault(
+                &mut vault,
+                credentials_config,
+                passphrase.as_deref(),
+            )
+            .await
+            {
+                Ok(factor_report) => bridge.merge(factor_report),
+                Err(e) => {
+                    let reason = format!("hard factors: {e:#}");
+                    skipped_factors.push(reason.clone());
+                    bridge.skipped.push(reason);
+                }
+            }
         } else {
             bridge.warnings.push(
                 "vault is locked, so credentials added or refreshed since they were last sealed \
@@ -192,6 +212,26 @@ pub async fn run_sync_command(
     };
 
     let report = client.sync_once(&mut vault, direction).await?;
+
+    // Service credentials (static keys) are sealed when they are added and are
+    // read from the vault at launch, so the registry bridge never sees them;
+    // record what the pass did with each so the report accounts for them too.
+    for id in report.pushed.iter().filter(|id| id.starts_with("svc_")) {
+        bridge.note(
+            id.clone(),
+            "static-key",
+            sync_policy::OutcomeStatus::Synced,
+            None,
+        );
+    }
+    for id in report.pulled.iter().filter(|id| id.starts_with("svc_")) {
+        bridge.note(
+            id.clone(),
+            "static-key",
+            sync_policy::OutcomeStatus::Materialized,
+            Some("held in the vault; read at launch".to_string()),
+        );
+    }
 
     if pulls && vault.is_unlocked() {
         let mut to_materialize = report.pulled.clone();
@@ -217,6 +257,8 @@ pub async fn run_sync_command(
         bridge.materialized = materialized.materialized;
         bridge.kept_local = materialized.kept_local;
         bridge.skipped.extend(materialized.skipped);
+        bridge.refused.extend(materialized.refused);
+        bridge.outcomes.extend(materialized.outcomes);
         bridge.warnings.extend(materialized.warnings);
         bridge.unchanged.extend(materialized.unchanged);
 
@@ -234,7 +276,14 @@ pub async fn run_sync_command(
     vault.lock();
 
     print_report(&report, Some(&bridge), &server, args.json, "sync")?;
-    ensure_no_skipped_profiles(&skipped_profiles)
+    ensure_no_skipped_profiles(&skipped_profiles)?;
+    if !skipped_factors.is_empty() {
+        anyhow::bail!(
+            "hard factors were not pushed:\n  {}",
+            skipped_factors.join("\n  ")
+        );
+    }
+    Ok(())
 }
 
 /// The push side of single-holder custody (`specs/Remote-LLM-Proxy.md`
@@ -583,6 +632,27 @@ fn print_report(
                     println!("  {label}: {}", items.join(", "));
                 }
             }
+            if !bridge.outcomes.is_empty() {
+                println!("  per-credential outcomes:");
+                for outcome in &bridge.outcomes {
+                    print!(
+                        "    {:<12} {} [{}]",
+                        status_word(outcome.status),
+                        outcome.label,
+                        outcome.tier
+                    );
+                    if let Some(reason) = &outcome.reason {
+                        print!(" - {reason}");
+                    }
+                    println!();
+                    for dropped in &outcome.dropped {
+                        println!(
+                            "                 dropped {} {}: {}",
+                            dropped.kind, dropped.what, dropped.reason
+                        );
+                    }
+                }
+            }
             for skipped in &bridge.skipped {
                 eprintln!("  skipped {skipped}");
             }
@@ -592,4 +662,18 @@ fn print_report(
         }
     }
     Ok(())
+}
+
+/// The word the text report prints for an outcome (the JSON uses the
+/// kebab-case serde name of the same status).
+fn status_word(status: sync_policy::OutcomeStatus) -> &'static str {
+    use sync_policy::OutcomeStatus::*;
+    match status {
+        Synced => "synced",
+        Unchanged => "unchanged",
+        Materialized => "materialized",
+        KeptLocal => "kept-local",
+        Skipped => "skipped",
+        Refused => "REFUSED",
+    }
 }

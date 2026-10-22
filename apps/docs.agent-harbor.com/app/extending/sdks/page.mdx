@@ -1,0 +1,251 @@
+---
+title: Orchestration & Embed SDKs
+description: Programmatically orchestrate sub-sessions and task graphs with TaskOrchestrationSDK, automate the control plane with AgentHarborSDK, or embed live sessions with @agent-harbor/embed.
+---
+
+import { Callout } from 'nextra/components';
+
+# Orchestration & Embed SDKs
+
+Agent Harbor provides three programmatic SDK layers depending on whether you are writing **in-task orchestration logic** (as a Manager Agent), **external control-plane automation** (CI/CD, custom triggers), or **third-party web integrations**:
+
+| SDK / Package                                                                            | Scope                                                                                                                                                                                               | Target Audience                                                             |
+| :--------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------- |
+| **`TaskOrchestrationSDK`** (`@agent-harbor/sdk` in TypeScript, `agent_harbor` in Python) | Task-scoped orchestration subset: spawn sub-sessions by role, submit declarative `TaskGraph` pipelines, request human feedback, manage `.milestones.org` & loop state, and read/write Agent Memory. | Manager Agents and custom loop drivers running inside an Agent Harbor task  |
+| **`AgentHarborSDK`** (`@agent-harbor/rest-client` in TypeScript)                         | Full REST API surface (`/api/v1/*`): create tasks, configure sandboxes, select fleets and agents, manage extensions, and stream session events.                                                     | External integrators, CI/CD pipelines, CLI tools, and custom control planes |
+| **Web Embed SDK** (`@agent-harbor/embed` & `@agent-harbor/embed-protocol`)               | SRI-pinned browser SDK and `SiteEnforcementLayer` for embedding bring-your-own-subscription Agent Harbor sessions into external web applications.                                                   | Web platform teams embedding interactive Agent Harbor sessions              |
+
+---
+
+## 1. `TaskOrchestrationSDK` (Manager Agent SDK)
+
+When Agent Harbor launches a Manager Agent, the server provisions a task-scoped credential and wires the **`TaskOrchestrationSDK`**. Infrastructure decisions—such as the sandbox profile, provisioned executor fleet, allowed models (`agents[]`), runtime type, and delivery mode—are fixed at task creation by the user and filled in automatically by the server on every SDK call.
+
+The Manager Agent focuses purely on **orchestration decisions**: choosing execution strategies, expressing hardware/OS capability requirements (`requires`) and model tiers (`tier`), scheduling sub-session graphs, asking for human feedback, and curating Agent Memory.
+
+### Capability Surface & REST Mapping
+
+| SDK Method                                                                               | Underlying REST Endpoint                            | Purpose                                                                                                                 |
+| :--------------------------------------------------------------------------------------- | :-------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------- |
+| `sdk.spawnSession({ role, prompt, requires?, tier?, outputSchema? })`                    | `POST /api/v1/tasks/{taskId}/sub-sessions`          | Spawn an `implementation`, `reviewer`, `research`, `planning`, `coordinator`, or `supervisor` sub-session.              |
+| `sdk.subscribeEvents(sessionId)`                                                         | `GET /api/v1/sessions/{id}/events`                  | Async iterator over real-time SSE session events (`turn_complete`, tool calls, output).                                 |
+| `sdk.readSession(sessionId)`                                                             | `GET /api/v1/sessions/{id}`                         | Read the authoritative persisted status of a sub-session after its event stream closes.                                 |
+| `sdk.branchSession({ moment_id, prompt, role? })`                                        | `POST /api/v1/sessions/{id}/branch`                 | Fork a session from a specific timeline moment, inheriting its snapshot and executor.                                   |
+| `sdk.putGraph(graph)` / `sdk.readGraph()`                                                | `PUT` / `GET /api/v1/tasks/{taskId}/graph`          | Submit or inspect a declarative, server-scheduled acyclic `TaskGraph` with `If-Match` concurrency.                      |
+| `sdk.submitResult(value)`                                                                | Sub-session result endpoint                         | Called inside a sub-session to validate and record its structured output against `outputSchema`.                        |
+| `sdk.feedback.ask(req)` / `queue(req)` / `get(id)` / `withdraw(id)` / `explore(id, exp)` | `/api/v1/tasks/{taskId}/feedback/*`                 | Request blocking or non-blocking human input via the Smart Inbox (or record speculative exploration).                   |
+| `sdk.appendMilestoneEntry({ type, milestoneId, payload })`                               | `POST /api/v1/tasks/{taskId}/milestones/append`     | Append `deliverable_marked_done`, `milestone_started`, `milestone_completed`, `manager_note`, or `supervisor_decision`. |
+| `sdk.readLoopState()` / `sdk.writeLoopState(json)`                                       | `GET` / `PUT /api/v1/tasks/{taskId}/loop-state`     | Read/write `.ah/loop-state/loop-state.json` with `If-Match` optimistic concurrency.                                     |
+| `sdk.contextFiles.{list,get,put,append,delete}`                                          | `/api/v1/tasks/{taskId}/context-files/*`            | Manage task context files (curated backlog, learned context cache, instruction inbox).                                  |
+| `sdk.memory.{search,read,write,append}`                                                  | `/api/v1/tasks/{taskId}/memory/*`                   | Semantic search and atomic read/write/append on `.ah/memory/*.md` (1 MiB per file, 50 MiB per workspace).               |
+| `sdk.channels.notify({ category, urgency, title, body, links? })`                        | `POST /api/v1/manager/notifications`                | Send a notification through the user's active communication channel (Slack, Telegram, etc.).                            |
+| `sdk.ask({ prompt, providers, modality, schema? })`                                      | `POST /api/v1/tasks/{taskId}/ask`                   | Fan out a query to web LLM chat sessions / agent CLIs with optional server-validated JSON `schema`.                     |
+| `sdk.budget()` / `sdk.contextBudget()` / `sdk.requestCompaction(reason)`                 | `GET /api/v1/tasks/{taskId}/budget` + local helpers | Inspect remaining task spend budget, check current context window usage, or trigger session compaction.                 |
+
+### TypeScript Example: Sequential Sub-Session, Feedback & Memory
+
+```typescript
+import { sdk } from '@agent-harbor/sdk';
+
+// 1. Spawn an implementation sub-session with hardware/OS capability requirements
+const impl = await sdk.spawnSession({
+  role: 'implementation',
+  prompt: 'Complete milestone M2: implement OAuth2 refresh-token rotation.',
+  requires: [{ feature: 'os.linux' }],
+  tier: 'heavy',
+});
+
+// 2. Stream events until the final turn completes
+for await (const event of sdk.subscribeEvents(impl.id)) {
+  if (event.type === 'turn_complete' && event.final) break;
+}
+
+// 3. Request human confirmation via the Smart Inbox before marking M2 complete
+const { confirmed } = await sdk.feedback.ask({
+  type: 'confirmation',
+  question: 'Merge M2? Diff attached.',
+  attachments: [{ type: 'url', src: `/sessions/${impl.id}/diff` }],
+});
+
+// 4. Append a typed entry to the .milestones.org file
+await sdk.appendMilestoneEntry({
+  type: 'milestone_completed',
+  milestoneId: 'M2',
+  payload: { mergedBy: 'manager', userApproved: confirmed },
+});
+
+// 5. Persist architectural context in Agent Memory (.ah/memory/decisions.md)
+await sdk.memory.append(
+  'decisions.md',
+  '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n',
+);
+```
+
+### TypeScript Example: Declarative `TaskGraph` Pipeline
+
+Because Manager Agents are stateless across wake-ups, complex multi-stage workflows should be submitted as a declarative `TaskGraph` (`sdk.pipeline` + `sdk.putGraph`) so the server schedules dependencies and validates structured outputs automatically:
+
+```typescript
+import { sdk } from '@agent-harbor/sdk';
+
+const Findings = {
+  type: 'object',
+  required: ['findings'],
+  properties: {
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['file', 'summary', 'severity'],
+        properties: {
+          file: { type: 'string' },
+          summary: { type: 'string' },
+          severity: { enum: ['low', 'medium', 'high'] },
+        },
+      },
+    },
+  },
+} as const;
+
+// Build an implementation → review pipeline across milestones
+const graph = sdk.pipeline(
+  milestones,
+  m => ({
+    id: `impl-${m.id}`,
+    role: 'implementation',
+    prompt: `Complete milestone ${m.id}: ${m.title}`,
+    onFailure: 'retry',
+    maxAttempts: 2,
+  }),
+  (prev, m) => ({
+    id: `review-${m.id}`,
+    role: 'reviewer',
+    prompt: `Review ${prev.id}'s changes for correctness.`,
+    outputSchema: Findings,
+  }),
+);
+
+await sdk.putGraph(graph);
+
+// On the next Manager wake-up, inspect validated node results:
+const { nodes } = await sdk.readGraph();
+const clean = nodes.filter(
+  n => n.role === 'reviewer' && n.status === 'succeeded' && n.result.findings.length === 0,
+);
+```
+
+### Python Example (`agent_harbor`)
+
+The Python package (`python-libs/agent-harbor-sdk`) exposes the identical contract with `snake_case` async methods:
+
+```python
+from agent_harbor import sdk
+
+impl = await sdk.spawn_session(
+    role="implementation",
+    prompt="Complete milestone M2: implement OAuth2 refresh-token rotation.",
+)
+
+async for event in sdk.subscribe_events(impl["id"]):
+    if event["type"] == "turn_complete" and event.get("final"):
+        break
+
+confirmation = await sdk.feedback.ask(
+    type="confirmation",
+    question="Merge M2? Diff attached.",
+    attachments=[{"type": "url", "src": f"/sessions/{impl['id']}/diff"}],
+)
+
+await sdk.append_milestone_entry(
+    type="milestone_completed",
+    milestone_id="M2",
+    payload={"mergedBy": "manager", "userApproved": confirmation["confirmed"]},
+)
+
+await sdk.memory.append(
+    "decisions.md",
+    "\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n",
+)
+```
+
+---
+
+## 2. `AgentHarborSDK` (`@agent-harbor/rest-client`)
+
+For external tools, CI/CD pipelines, and custom portals that create top-level tasks and configure infrastructure envelopes, use `@agent-harbor/rest-client` (`js-libs/rest-client`):
+
+```typescript
+import { createApiClient, ApiClientError } from '@agent-harbor/rest-client';
+
+const client = createApiClient('http://localhost:8080/api/v1');
+
+try {
+  const response = await client.createTask({
+    prompt: 'Implement OAuth2 refresh-token rotation and verify on Linux',
+    repo: { mode: 'git', url: 'https://github.com/example/repo' },
+    runtime: { type: 'devcontainer' },
+    agent: { type: 'claude-code', version: 'latest' },
+    output: { format: 'stream-json', flavor: 'ah' },
+  });
+  console.log('Created sessions:', response.session_ids);
+} catch (error) {
+  if (error instanceof ApiClientError) {
+    console.error('API error:', error.message);
+  }
+}
+```
+
+---
+
+## 3. Web Embed SDK (`@agent-harbor/embed`)
+
+Web applications can embed bring-your-own-subscription Agent Harbor sessions while keeping cryptographic verification and local tool-channel enforcement under the embedding site's control (`js-libs/embed` and `@agent-harbor/embed-protocol`).
+
+### Subresource Integrity (SRI) & Self-Hosting Verification
+
+Production client registrations require an immutable, content-addressed or self-hosted SDK release pinned via `integrity="sha384-..."` (`latest` in any URL path segment and mutable version tags are refused):
+
+```html
+<script
+  src="https://static.agent-harbor.com/sdk/ah-embed.<64-char-sha256>.js"
+  integrity="sha384-..."
+  crossorigin="anonymous"
+></script>
+```
+
+You can validate your pinned URL and SRI attribute in your own CI build using `@agent-harbor/embed`:
+
+```typescript
+import { checkIntegrityAttribute, checkPinnedSdkUrl } from '@agent-harbor/embed';
+
+const defects = [...checkPinnedSdkUrl(url, 'self_hosted'), ...checkIntegrityAttribute(integrity)];
+if (defects.length > 0) {
+  throw new Error(JSON.stringify(defects));
+}
+```
+
+### Enforcing the Exposed Tool Channel (`SiteEnforcementLayer`)
+
+When an embedded session invokes tools exposed by the host web page (Mode B), `@agent-harbor/embed` verifies that the site's tool manifest matches the user-consented manifest (`initSiteEnforcement`) and enforces schema validation, depth/size bounds, and per-tool rate limits on every call:
+
+```typescript
+import { freezeToolManifest, SiteEnforcementLayer } from '@agent-harbor/embed';
+
+const frozen = freezeToolManifest({
+  rateLimitWindowMs: 60_000,
+  tools: [
+    {
+      name: 'read_document',
+      parameters: [{ name: 'id', type: 'string', required: true }],
+      maxCallsPerWindow: 30,
+    },
+  ],
+});
+if (!frozen.ok) {
+  throw new Error(JSON.stringify(frozen.defects));
+}
+
+const enforcement = new SiteEnforcementLayer(frozen.frozen);
+// Every tool invocation from the embedded iframe passes through SiteEnforcementLayer:
+const decision = enforcement.invoke(call);
+```

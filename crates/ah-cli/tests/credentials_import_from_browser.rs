@@ -40,6 +40,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
+#[path = "common/chromium_v10_fixture.rs"]
+mod chromium_v10_fixture;
+
 /// The plaintext session-cookie value planted in the source profiles. It must
 /// reach the managed profile's cookie store, and must never appear in stdout.
 const COOKIE_VALUE: &str = "import-session-value";
@@ -424,6 +427,187 @@ fn e2e_import_selector_and_refresh_round_trip() {
     );
 }
 
+/// Read `(creation_utc, last_access_utc)` of a `(host, name)` cookie from a
+/// managed store, in Chromium's microseconds since 1601.
+fn read_cookie_times(store: &Path, host: &str, name: &str) -> Option<(i64, i64)> {
+    let conn = Connection::open(store).ok()?;
+    conn.query_row(
+        "SELECT creation_utc, last_access_utc FROM cookies WHERE host_key = ?1 AND name = ?2",
+        rusqlite::params![host, name],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )
+    .ok()
+}
+
+/// Regression for `issues/2026-10-22-imported-browser-cookies-carry-a-null-
+/// creation-time-and-restart-chromiums-network-service.org`: the source cookies
+/// here carry `creation_utc = 0` (as a capture without a creation time does),
+/// and a real Chromium restarts its network service on such a cookie. The import
+/// and the refresh must therefore write an import-time stamp, never zero. Fails
+/// if `bundle_cookies` goes back to `created: 0`.
+#[test]
+fn e2e_imported_and_refreshed_cookies_carry_a_nonzero_creation_time() {
+    let fixture = TempDir::new().unwrap();
+    let decoy = TempDir::new().unwrap();
+    let ah_home = TempDir::new().unwrap();
+    let profiles = TempDir::new().unwrap();
+    build_two_claude_profiles(fixture.path());
+
+    // The fixture really has the null creation time the bug needs.
+    let source = chrome_dir(fixture.path()).join("Default/Network/Cookies");
+    assert_eq!(
+        read_cookie_times(&source, ".claude.ai", "sessionKey"),
+        Some((0, 0))
+    );
+
+    let before = (chrono::Utc::now().timestamp() + CHROMIUM_EPOCH_OFFSET) * 1_000_000;
+    let output = ah(decoy.path(), ah_home.path(), profiles.path())
+        .args([
+            "credentials",
+            "import",
+            "--from-browser",
+            "Chrome:Default",
+            "--browser-home",
+        ])
+        .arg(fixture.path())
+        .output()
+        .expect("run ah");
+    let _log = FailureLog::write("creation-time-import", &output);
+    assert!(
+        output.status.success(),
+        "import failed: {:?}",
+        output.status
+    );
+    let store = profile_cookie_store(profiles.path(), "claude-personal").unwrap();
+    let assert_stamped = |phase: &str| {
+        let (created, accessed) = read_cookie_times(&store, ".claude.ai", "sessionKey")
+            .unwrap_or_else(|| panic!("{phase}: cookie missing"));
+        let after = (chrono::Utc::now().timestamp() + CHROMIUM_EPOCH_OFFSET) * 1_000_000;
+        for (label, value) in [("creation_utc", created), ("last_access_utc", accessed)] {
+            assert!(
+                (before - 1_000_000..=after + 1_000_000).contains(&value),
+                "{phase}: {label} {value} is not an import-time stamp in [{before}, {after}]"
+            );
+        }
+    };
+    assert_stamped("import");
+
+    let output = ah(decoy.path(), ah_home.path(), profiles.path())
+        .args(["credentials", "import", "--from-browser", "--refresh"])
+        .output()
+        .expect("run ah");
+    let _log2 = FailureLog::write("creation-time-refresh", &output);
+    assert!(
+        output.status.success(),
+        "refresh failed: {:?}",
+        output.status
+    );
+    assert_stamped("refresh");
+}
+
+/// Copy a directory tree (the test's way to clone a managed profile).
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Regression for the chunk-2 review fix: `--refresh` matched a refreshed
+/// profile directory to its outcome with `dir.ends_with(slug)`, so the profile
+/// `work` was attributed the sealed object of `claude-work` (its directory sorts
+/// first and also ends with `work`). The directory's final path component must
+/// equal the slug. Both profiles exist here, both are refreshed and sealed, and
+/// each outcome must name ITS OWN object. Fails with the old suffix matching.
+#[test]
+fn e2e_refresh_attributes_each_sealed_object_to_its_own_profile_not_a_suffix_match() {
+    const PASSPHRASE: &str = "correct horse battery staple";
+    let fixture = TempDir::new().unwrap();
+    let decoy = TempDir::new().unwrap();
+    let ah_home = TempDir::new().unwrap();
+    let profiles = TempDir::new().unwrap();
+    build_two_claude_profiles(fixture.path());
+    let creds_dir = ah_home.path().join("credentials");
+    std::fs::create_dir_all(&creds_dir).unwrap();
+    ah_vault::Vault::open(&creds_dir)
+        .create_first_device(PASSPHRASE, "refresh-test-device")
+        .expect("create hermetic vault");
+
+    let output = ah(decoy.path(), ah_home.path(), profiles.path())
+        .args([
+            "credentials",
+            "import",
+            "--from-browser",
+            "Chrome:Profile 1",
+            "--browser-home",
+        ])
+        .arg(fixture.path())
+        .output()
+        .expect("run ah");
+    let _log = FailureLog::write("suffix-import", &output);
+    assert!(
+        output.status.success(),
+        "import failed: {:?}",
+        output.status
+    );
+
+    // A second managed profile whose NAME is a proper suffix of the first's:
+    // `work` next to `claude-work`, same recorded source.
+    copy_dir(
+        &profiles.path().join("claude-work"),
+        &profiles.path().join("work"),
+    );
+    let metadata_path = profiles.path().join("work/metadata.json");
+    let mut metadata: Value =
+        serde_json::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
+    metadata["profileName"] = json!("work");
+    std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    let output = ah(decoy.path(), ah_home.path(), profiles.path())
+        .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
+        .args([
+            "credentials",
+            "import",
+            "--from-browser",
+            "--refresh",
+            "--json",
+        ])
+        .output()
+        .expect("run ah");
+    let _log2 = FailureLog::write("suffix-refresh", &output);
+    assert!(
+        output.status.success(),
+        "refresh failed: {:?}",
+        output.status
+    );
+    let doc: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    let refreshed: Vec<&Value> = doc["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["status"] == "refreshed")
+        .collect();
+    let accounts: Vec<&str> = refreshed.iter().filter_map(|r| r["account"].as_str()).collect();
+    assert_eq!(accounts.len(), 2, "both profiles must be refreshed: {doc}");
+    for slug in ["claude-work", "work"] {
+        let result = refreshed
+            .iter()
+            .find(|r| r["account"] == slug)
+            .unwrap_or_else(|| panic!("{slug} not refreshed: {doc}"));
+        assert_eq!(
+            result["vaultObject"],
+            json!(ah_vault::object_id(slug, "browser-profile")),
+            "{slug} was attributed another profile's sealed object: {doc}"
+        );
+    }
+}
+
 #[test]
 fn e2e_import_without_selection_errors() {
     let decoy = TempDir::new().unwrap();
@@ -442,5 +626,123 @@ fn e2e_import_without_selection_errors() {
     assert!(
         stderr.contains("nothing selected") || stderr.contains("--all-profiles"),
         "stderr: {stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Names, emails and the single keystore unlock (M20 test
+// `test_multi_profile_browser_import_seals_distinct_session_bundles_and_mints_tokens`)
+// ---------------------------------------------------------------------------
+
+/// Like [`chromium_cookies_plaintext`] but every value is stored only as an
+/// encrypted `v10` blob (empty `value` column), as a real Chrome does, so the
+/// import must resolve the keystore key to read it.
+fn chromium_cookies_encrypted(db_path: &Path, cookies: &[(&str, &str, &str)]) {
+    chromium_cookies_plaintext(db_path, &[]);
+    let expires_utc = (year_ahead() + CHROMIUM_EPOCH_OFFSET) * 1_000_000;
+    chromium_v10_fixture::insert_encrypted_cookies(db_path, expires_utc, cookies);
+}
+
+#[test]
+fn e2e_import_resolves_names_emails_and_unlocks_the_keystore_once() {
+    // Closes two clauses of the M20 milestone test that the other tests here do
+    // not assert: (a) the import report carries each Chromium profile's human
+    // name and signed-in email, resolved from `Local State`, and (b) the OS
+    // browser keystore is unlocked once for the whole installation, not once per
+    // profile. Both profiles hold ONLY encrypted cookies, each under its own
+    // value, so the import cannot succeed without resolving the key, and the
+    // moved value proves each profile was decrypted and routed to its own
+    // managed profile.
+    const PERSONAL_VALUE: &str = "personal-session-value";
+    const WORK_VALUE: &str = "work-session-value";
+
+    let fixture = TempDir::new().unwrap();
+    let decoy = TempDir::new().unwrap();
+    let ah_home = TempDir::new().unwrap();
+    let profiles = TempDir::new().unwrap();
+    build_two_claude_profiles(fixture.path());
+    let chrome = chrome_dir(fixture.path());
+    chromium_cookies_encrypted(
+        &chrome.join("Default/Network/Cookies"),
+        &[(".claude.ai", "sessionKey", PERSONAL_VALUE)],
+    );
+    chromium_cookies_encrypted(
+        &chrome.join("Profile 1/Network/Cookies"),
+        &[(".claude.ai", "sessionKey", WORK_VALUE)],
+    );
+
+    let output = ah(decoy.path(), ah_home.path(), profiles.path())
+        .env(
+            chromium_v10_fixture::SAFE_STORAGE_PASSWORD_ENV,
+            chromium_v10_fixture::SAFE_STORAGE_PASSWORD,
+        )
+        .args([
+            "credentials",
+            "import",
+            "--from-browser",
+            "--all-profiles",
+            "--json",
+            "--browser-home",
+        ])
+        .arg(fixture.path())
+        .output()
+        .expect("run ah");
+    let _log = FailureLog::write("names-keystore", &output);
+    assert!(output.status.success(), "ah failed: {:?}", output.status);
+
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    for secret in [PERSONAL_VALUE, WORK_VALUE] {
+        assert!(!stdout.contains(secret), "a cookie value leaked to stdout");
+    }
+    let doc: Value = serde_json::from_str(&stdout).expect("JSON report");
+
+    // (b) Two profiles were decrypted, the key was resolved exactly once.
+    assert_eq!(
+        doc["keystoreUnlocks"],
+        json!(1),
+        "the keystore must be unlocked once per run, not once per profile: {stdout}"
+    );
+
+    // (a) Each outcome row names its own profile and signed-in account.
+    let results = doc["results"].as_array().expect("results array");
+    for (slug, dir, name, email, value) in [
+        (
+            "claude-personal",
+            "Default",
+            "Personal",
+            "alice@example.test",
+            PERSONAL_VALUE,
+        ),
+        (
+            "claude-work",
+            "Profile 1",
+            "Work",
+            "bob@example.test",
+            WORK_VALUE,
+        ),
+    ] {
+        let row = results
+            .iter()
+            .find(|r| r["account"] == slug)
+            .unwrap_or_else(|| panic!("no outcome row for {slug}: {stdout}"));
+        assert_eq!(row["status"], "imported", "{slug}: {stdout}");
+        assert_eq!(row["profile"], dir, "{slug} source directory: {stdout}");
+        assert_eq!(
+            row["profileName"], name,
+            "{slug} human profile name: {stdout}"
+        );
+        assert_eq!(row["email"], email, "{slug} signed-in email: {stdout}");
+
+        let store = profile_cookie_store(profiles.path(), slug)
+            .unwrap_or_else(|| panic!("no cookie store for {slug}"));
+        assert_eq!(
+            read_cookie_value(&store, ".claude.ai", "sessionKey").as_deref(),
+            Some(value),
+            "{slug} did not get its own decrypted session cookie"
+        );
+    }
+    assert!(
+        !profiles.path().join("default").exists(),
+        "the default profile must never be created by a bulk import"
     );
 }

@@ -20,12 +20,21 @@
 //! conversation is audited once ([`keep_one_copy_per_agy_conversation`]);
 //! every other copy is counted as `duplicate-copy`.
 //!
+//! Goose 1.10+ imports each legacy `sessions/<id>.jsonl` into `sessions.db`
+//! and leaves the file in place; a file whose every message the store's
+//! session holds is counted as `duplicate-copy` and the store's session is
+//! audited ([`is_imported_goose_legacy_session`]).
+//!
 //! OpenCode keeps a session in its legacy JSON storage, in a SQLite store,
 //! or in both (its JSON-to-SQLite migration copies the JSON storage and
 //! leaves it in place), and in more than one store when builds of several
 //! release channels ran. Its files are planned together through
 //! [`OpenCodeSessionIndex`], which keeps one copy per session; every other
 //! copy is counted as `duplicate-copy`, never audited a second time.
+//!
+//! A pre-0.4x Gemini CLI `session-*.json` that a later Gemini CLI migrated to
+//! the `.jsonl` beside it is counted as `duplicate-copy` too
+//! ([`is_migrated_legacy_session_document`]).
 //!
 //! A store file that is, by its name and place, no session (Claude Code's
 //! workflow journal, Grok's search index, Gemini CLI's project marker; see
@@ -36,6 +45,7 @@
 //! otherwise.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -43,7 +53,7 @@ use ah_agents::agy_session::source::{AgyDataRoots, AgyResolveOptions};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
     GooseSessionWatcher, OpenCodeSessionCopy, OpenCodeSessionIndex,
-    grok_sessions_without_transcript, non_session_store_file,
+    grok_sessions_without_transcript, is_migrated_legacy_session_document, non_session_store_file,
 };
 
 use super::session_audit::{AuditJob, SessionAudit, SessionOutcome};
@@ -62,32 +72,43 @@ pub(crate) struct StoreLocations {
     /// The home directory the stores are under.
     pub(crate) home: PathBuf,
     /// Honor the agents' store-relocating variables (`CLAUDE_CONFIG_DIR`,
-    /// `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_DIR`) and running `agy`
+    /// `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_DIR`, and OpenCode's
+    /// `XDG_DATA_HOME` and, on Windows, `LOCALAPPDATA`) and running `agy`
     /// processes' data roots. Off for `--root`, which names a home to read
-    /// exactly.
+    /// exactly: every variable then reads as unset, so a Windows per-user
+    /// directory takes its default place under the home (`%LOCALAPPDATA%` is
+    /// `<root>\AppData\Local`, `%APPDATA%` is `<root>\AppData\Roaming`).
     pub(crate) honor_environment: bool,
 }
 
 impl StoreLocations {
-    fn env_dir(&self, variable: &str) -> Option<PathBuf> {
-        self.honor_environment
-            .then(|| std::env::var_os(variable))
-            .flatten()
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
+    /// `variable` from the process environment, when it is honored.
+    fn env_var(&self, variable: &str) -> Option<OsString> {
+        self.honor_environment.then(|| std::env::var_os(variable)).flatten()
     }
 
     /// The directories holding `agent`'s sessions.
     pub(crate) fn store_dirs(&self, agent: SessionFileAgent) -> Vec<PathBuf> {
+        self.store_dirs_with_env(agent, &|variable| self.env_var(variable))
+    }
+
+    /// [`Self::store_dirs`], with the store-relocating variables looked up
+    /// in `env` (tests pass a fixed environment).
+    fn store_dirs_with_env(
+        &self,
+        agent: SessionFileAgent,
+        env: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Vec<PathBuf> {
+        let env_dir =
+            |variable: &str| env(variable).filter(|value| !value.is_empty()).map(PathBuf::from);
         let home = &self.home;
         match agent {
             SessionFileAgent::ClaudeCode => {
-                let config =
-                    self.env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
+                let config = env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
                 vec![config.join("projects")]
             }
             SessionFileAgent::Codex => {
-                let codex_home = self.env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+                let codex_home = env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
                 // Codex moves archived threads out of `sessions/`.
                 vec![
                     codex_home.join("sessions"),
@@ -95,15 +116,20 @@ impl StoreLocations {
                 ]
             }
             SessionFileAgent::Goose => vec![ah_core::agent_paths::goose_sessions_dir(home)],
-            SessionFileAgent::Opencode => vec![home.join(".local/share/opencode")],
+            // OpenCode honours `XDG_DATA_HOME` on every platform; its default
+            // directory, and on Windows `%LOCALAPPDATA%\opencode`, are read as
+            // well (`ah_core::agent_paths`).
+            SessionFileAgent::Opencode => {
+                ah_core::agent_paths::opencode_data_dir_candidates(home, env)
+            }
             SessionFileAgent::Grok => vec![home.join(".grok/sessions")],
             SessionFileAgent::Gemini => {
-                let gemini = self.env_dir("GEMINI_DIR").unwrap_or_else(|| home.join(".gemini"));
+                let gemini = env_dir("GEMINI_DIR").unwrap_or_else(|| home.join(".gemini"));
                 vec![gemini.join("tmp")]
             }
             SessionFileAgent::Qwen => vec![home.join(".qwen/projects")],
             SessionFileAgent::Copilot => {
-                let copilot = self.env_dir("COPILOT_HOME").unwrap_or_else(|| home.join(".copilot"));
+                let copilot = env_dir("COPILOT_HOME").unwrap_or_else(|| home.join(".copilot"));
                 vec![copilot.join("session-state")]
             }
             // A conversation's transcript is under `brain/`, its trajectory
@@ -211,10 +237,7 @@ pub(crate) fn plan(
         let mut opencode_files: Vec<PathBuf> = Vec::new();
         // AntiGravity's, kept one per conversation across its data roots.
         let mut agy_files: Vec<DiscoveredSessionFile> = Vec::new();
-        for dir in locations.store_dirs(agent) {
-            if !dir.is_dir() {
-                continue;
-            }
+        for dir in distinct_existing_dirs(locations.store_dirs(agent)) {
             *plan.store_dirs_present.entry(agent).or_default() += 1;
             census_store_files(&mut plan, agent, &dir);
             if agent == SessionFileAgent::Grok {
@@ -241,12 +264,23 @@ pub(crate) fn plan(
                 if !seen.insert(key) {
                     continue;
                 }
+                if agent == SessionFileAgent::Gemini
+                    && is_migrated_legacy_session_document(&file.path)
+                {
+                    plan.skip(agent, "duplicate-copy");
+                    continue;
+                }
                 if agent == SessionFileAgent::Opencode {
                     opencode_files.push(file.path);
                     continue;
                 }
                 if agent == SessionFileAgent::AntiGravity {
                     agy_files.push(file);
+                    continue;
+                }
+                if agent == SessionFileAgent::Goose && is_imported_goose_legacy_session(&file.path)
+                {
+                    plan.skip(agent, "duplicate-copy");
                     continue;
                 }
                 plan_file(
@@ -405,6 +439,17 @@ fn plan_opencode(plan: &mut Plan, files: Vec<PathBuf>, context: &PlanContext<'_>
     for _ in &left_active {
         plan.skip(agent, "active");
     }
+}
+
+/// Whether `path` is a legacy Goose JSONL session that Goose 1.10+ imported
+/// into the `sessions.db` beside it, every message of it: that store's
+/// session is audited, and the file is a `duplicate-copy`
+/// ([`GooseSessionWatcher::sqlite_store_holds_legacy_session`]). A file that
+/// holds more than the store's session, or a store that cannot be read,
+/// leaves the file to be audited on its own.
+fn is_imported_goose_legacy_session(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "jsonl")
+        && GooseSessionWatcher::sqlite_store_holds_legacy_session(path).unwrap_or(false)
 }
 
 fn is_sqlite_store(path: &Path) -> bool {
@@ -573,6 +618,19 @@ fn plan_grok_transcriptless(plan: &mut Plan, sessions_root: &Path, context: &Pla
     }
 }
 
+/// The directories of `dirs` that exist, each once: two spellings of one
+/// directory (a link, a junction, `..`, a different letter case on Windows)
+/// would otherwise have its files counted and its sessions planned twice.
+/// OpenCode's candidate directories coincide that way when `XDG_DATA_HOME`
+/// is `%LOCALAPPDATA%` in another spelling, or a link joins the two.
+fn distinct_existing_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    dirs.into_iter()
+        .filter(|dir| dir.is_dir())
+        .filter(|dir| seen.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone())))
+        .collect()
+}
+
 /// Count the files under `dir` by extension (lower-cased; `<none>`; an
 /// extension not in the known list is `<other>`, see
 /// [`file_extension`]), without following symlinks, and show each file's
@@ -694,6 +752,89 @@ mod tests {
         })
         .collect();
         assert_eq!(agy, expected);
+    }
+
+    /// Write `text` to this test's own log under
+    /// `target/test-logs/session-file-audit-discovery/`, returning its path
+    /// for a failure message.
+    fn test_log(name: &str, text: &str) -> String {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/session-file-audit-discovery")
+            .join(uuid::Uuid::new_v4().to_string())
+            .join(format!("{name}.log"));
+        let written = std::fs::create_dir_all(path.parent().expect("log dir"))
+            .and_then(|()| std::fs::write(&path, text));
+        format!(
+            "log: {} ({} bytes, written: {written:?})",
+            path.display(),
+            text.len()
+        )
+    }
+
+    /// An absolute path on this platform (`C:\…` on Windows).
+    fn rooted(tail: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!(r"C:\{}", tail.replace('/', r"\")))
+        } else {
+            PathBuf::from(format!("/{tail}"))
+        }
+    }
+
+    /// FSA2w W1: OpenCode's stores are read where OpenCode keeps them. Under
+    /// `--root` no variable is honored and `%LOCALAPPDATA%` is
+    /// `<root>\AppData\Local` on Windows (only there); with the environment
+    /// honored, `XDG_DATA_HOME` comes first and the default is still read.
+    /// Before the fix the audit read `<home>/.local/share/opencode` alone.
+    #[test]
+    fn opencode_store_dirs_follow_where_opencode_keeps_its_data() {
+        let home = rooted("synthetic/home");
+        let root_mode = locations(&home).store_dirs(SessionFileAgent::Opencode);
+        let data_home = rooted("synthetic/xdg-data");
+        let honored = StoreLocations {
+            home: home.clone(),
+            honor_environment: true,
+        };
+        let env_mode = honored.store_dirs_with_env(SessionFileAgent::Opencode, &|variable| {
+            (variable == "XDG_DATA_HOME").then(|| data_home.clone().into_os_string())
+        });
+        let hint = test_log(
+            "opencode_store_dirs_follow_where_opencode_keeps_its_data",
+            &format!("root mode: {root_mode:?}\nenv mode: {env_mode:?}\n"),
+        );
+        let xdg_default = home.join(".local/share/opencode");
+        let local_app_data = home.join("AppData/Local/opencode");
+        let mut expected_root = vec![xdg_default.clone()];
+        if cfg!(windows) {
+            expected_root.push(local_app_data.clone());
+        }
+        assert_eq!(root_mode, expected_root, "{hint}");
+        let mut expected_env = vec![data_home.join("opencode"), xdg_default];
+        if cfg!(windows) {
+            // LOCALAPPDATA is unset in this environment: its default.
+            expected_env.push(local_app_data);
+        }
+        assert_eq!(env_mode, expected_env, "{hint}");
+    }
+
+    /// One directory reached through two spellings (here `..`; on a real
+    /// host a junction, or `XDG_DATA_HOME` naming `%LOCALAPPDATA%` in another
+    /// letter case) is read once, and a missing one not at all.
+    #[test]
+    fn a_store_directory_reached_twice_is_read_once() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let store = home.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&store).expect("store dir");
+        let dirs = vec![
+            store.clone(),
+            home.path().join(".local/share/../share/opencode"),
+            home.path().join("AppData/Local/opencode"),
+        ];
+        let distinct = distinct_existing_dirs(dirs.clone());
+        let hint = test_log(
+            "a_store_directory_reached_twice_is_read_once",
+            &format!("candidates: {dirs:?}\ndistinct: {distinct:?}\n"),
+        );
+        assert_eq!(distinct, vec![store], "{hint}");
     }
 
     #[test]

@@ -32,6 +32,7 @@
 //! crate.
 
 pub mod claude_login;
+pub mod consent;
 pub mod enrollment;
 pub mod inference;
 pub mod live_secret;
@@ -142,11 +143,15 @@ struct Inner {
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<Mutex<Inner>>,
+    /// The CLI-token consent fixture (kept apart from `Inner` so its state is
+    /// independent of the login-page toggles).
+    consent: Arc<Mutex<crate::consent::ConsentState>>,
 }
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
         Self {
+            consent: Arc::new(Mutex::new(crate::consent::ConsentState::default())),
             inner: Arc::new(Mutex::new(Inner {
                 config,
                 mint_count: 0,
@@ -159,6 +164,24 @@ impl AppState {
                 enrollment: crate::enrollment::EnrollmentState::default(),
             })),
         }
+    }
+
+    pub(crate) fn with_consent<R>(
+        &self,
+        f: impl FnOnce(&mut crate::consent::ConsentState) -> R,
+    ) -> R {
+        f(&mut self.consent.lock().expect("consent lock"))
+    }
+
+    /// Declare the consent fixture's organizations and page variant (in
+    /// process; the HTTP form is `POST /api/consent/script`).
+    pub fn set_consent_script(&self, script: crate::consent::ConsentScript) {
+        self.with_consent(|consent| consent.set_script(script));
+    }
+
+    /// What the consent fixture served, approved, issued and probed.
+    pub fn consent_report(&self) -> crate::consent::ConsentReport {
+        self.with_consent(|consent| consent.report_snapshot())
     }
 
     fn config(&self) -> ServerConfig {
@@ -337,6 +360,13 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/inference/script", post(inference::set_script))
         .route("/api/inference/calls", get(inference::calls))
+        // CLI-token consent page + organization-identifying probe (M20 CM3).
+        .route(
+            "/consent/token",
+            get(consent::consent_get).post(consent::consent_post),
+        )
+        .route("/api/consent/script", post(consent::set_script))
+        .route("/api/consent/state", get(consent::report))
         // Provider usage endpoints with invented bodies in the real shapes
         // (Account Limits Dashboard AL8).
         .route("/api/oauth/usage", get(usage::anthropic_usage))

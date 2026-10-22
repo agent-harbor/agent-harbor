@@ -67,6 +67,9 @@ const CODEX_VERSION: &str = "0.153.3";
 const QWEN_VERSION: &str = "0.19.9";
 const COPILOT_VERSION: &str = "1.0.40";
 
+/// The Claude Code session converted into the SQLite stores.
+const SOURCE_SESSION: &str = "0b0e2f8e-9999-4999-8999-000000000009";
+
 const PANIC_TRIGGER: &str = "AUDITPANICTRIGGER";
 const ABORT_TRIGGER: &str = "AUDITABORTTRIGGER";
 
@@ -169,21 +172,28 @@ impl Fixture {
     }
 
     fn audit_json(&self, log: &mut FailureLog, fault: Option<&str>) -> (Output, Value) {
+        self.audit_json_with(log, &[], fault)
+    }
+
+    /// `audit --json` with `extra` arguments.
+    fn audit_json_with(
+        &self,
+        log: &mut FailureLog,
+        extra: &[&str],
+        fault: Option<&str>,
+    ) -> (Output, Value) {
         let root = self.root.to_string_lossy().into_owned();
-        let output = self.ah(
-            log,
-            "audit --json",
-            &[
-                "session-file",
-                "audit",
-                "--root",
-                &root,
-                "--jobs",
-                "2",
-                "--json",
-            ],
-            fault,
-        );
+        let mut args = vec![
+            "session-file",
+            "audit",
+            "--root",
+            &root,
+            "--jobs",
+            "2",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let output = self.ah(log, "audit --json", &args, fault);
         assert!(
             output.status.success(),
             "audit --json failed; see the test log"
@@ -295,13 +305,12 @@ impl Fixture {
         // round trip through each writer and reader keeps the call and its
         // result paired (FSA2 class 8: OpenCode's reader used to name a
         // result `<tool>:<call id>` and its call `<call id>`).
-        let source = self.write_source_session();
-        self.convert_into(
-            log,
-            &source,
-            "goose",
-            ".local/share/goose/sessions/sessions.db",
-        );
+        let source = self.write_source_session(SOURCE_SESSION);
+        // Goose's store is platform-specific (`%APPDATA%\Block\goose\data`
+        // on Windows), and `--root` maps `%APPDATA%` to `<root>\AppData\Roaming`.
+        let goose_store = ah_core::agent_paths::goose_sessions_dir_relative()
+            .join(ah_core::agent_paths::GOOSE_SESSIONS_DB_FILE);
+        self.convert_into(log, &source, "goose", &goose_store.to_string_lossy());
         self.convert_into(
             log,
             &source,
@@ -359,13 +368,20 @@ impl Fixture {
         self.write("claude-code", relative, &content)
     }
 
-    /// A Claude Code session of a prompt and an answer, outside the audited
-    /// home, to convert into the SQLite formats.
-    fn write_source_session(&self) -> PathBuf {
-        let session = "0b0e2f8e-9999-4999-8999-000000000009";
+    /// A Claude Code session `session` of a prompt and an answer, outside
+    /// the audited home, to convert into the SQLite formats. Its working
+    /// directory is absolute on this platform (`C:\work\proj` on Windows,
+    /// where `/work/proj` is not), since OpenCode keys sessions by it and
+    /// `convert --to opencode` refuses a relative one.
+    fn write_source_session(&self, session: &str) -> PathBuf {
+        let cwd = if cfg!(windows) {
+            r"C:\work\proj"
+        } else {
+            "/work/proj"
+        };
         let record = |uuid: &str, parent: Option<&str>, kind: &str, message: Value| {
             json!({"parentUuid": parent, "isSidechain": false, "userType": "external",
-                   "cwd": "/work/proj", "sessionId": session, "version": CLAUDE_VERSION,
+                   "cwd": cwd, "sessionId": session, "version": CLAUDE_VERSION,
                    "type": kind, "message": message, "uuid": uuid,
                    "timestamp": "2026-10-01T00:00:00.000Z"})
         };
@@ -682,20 +698,129 @@ fn clean_store_reports_every_format_and_no_failures() {
     );
 }
 
+/// The XDG-default OpenCode store, relative to a home.
+const OPENCODE_XDG_STORE: &str = ".local/share/opencode/opencode.db";
+
+/// The OpenCode store of a Windows host whose `XDG_DATA_HOME` is
+/// `%LOCALAPPDATA%`, relative to a home (`--root` maps `%LOCALAPPDATA%` to
+/// `<root>\AppData\Local`).
+const OPENCODE_LOCAL_APP_DATA_STORE: &str = "AppData/Local/opencode/opencode.db";
+
+/// What one `audit --agents opencode` saw: sessions, `.db` files counted in
+/// the store census, store directories found.
+fn opencode_census(report: &Value) -> (u64, u64, u64) {
+    (
+        agent_counts(report, "opencode")["sessions"].as_u64().unwrap_or(0),
+        report["store_files"]["opencode"]["db"].as_u64().unwrap_or(0),
+        report["store_dirs_present"]["opencode"].as_u64().unwrap_or(0),
+    )
+}
+
+/// FSA2w W1: OpenCode's Windows store was never discovered. OpenCode keeps
+/// its data in `$XDG_DATA_HOME/opencode` on every platform (default
+/// `~/.local/share/opencode`); a Windows host that sets `XDG_DATA_HOME` to
+/// `%LOCALAPPDATA%` (eli-pc: 1,129 sessions) keeps `opencode.db` in
+/// `%LOCALAPPDATA%\opencode`, and may still hold an older store in the XDG
+/// default. The audit read only the XDG default.
+///
+/// A `--root` home holding both stores, each with its own session: on
+/// Windows both are audited (two sessions, two store directories, two
+/// `.db` files), with no failure. Elsewhere `AppData/Local` means nothing
+/// and only the XDG store is read, which keeps the mapping platform-correct.
+/// Then, on Windows, the `%LOCALAPPDATA%` directory is made a junction to
+/// the XDG one: one store reached twice is audited once.
+#[test]
+fn opencode_stores_are_read_where_opencode_keeps_them() {
+    let mut log = FailureLog::new("session_file_audit", "opencode_store_locations");
+    let mut fixture = Fixture::new();
+    let xdg_source = fixture.write_source_session(SOURCE_SESSION);
+    fixture.convert_into(&mut log, &xdg_source, "opencode", OPENCODE_XDG_STORE);
+    let windows_source = fixture.write_source_session("0b0e2f8e-aaaa-4aaa-8aaa-00000000000a");
+    let windows_store = fixture.root.join(OPENCODE_LOCAL_APP_DATA_STORE);
+    std::fs::create_dir_all(windows_store.parent().expect("store dir")).expect("create store dir");
+    // Not through `convert_into`, which would count it as expected on every
+    // platform.
+    let converted = fixture.ah(
+        &mut log,
+        "convert to the Windows-layout opencode store",
+        &[
+            "session-file",
+            "convert",
+            &windows_source.to_string_lossy(),
+            "--from",
+            "claude-code",
+            "--to",
+            "opencode",
+            "--allow-missing-cwd",
+            "--output",
+            &windows_store.to_string_lossy(),
+        ],
+        None,
+    );
+    assert!(
+        converted.status.success(),
+        "convert into the Windows-layout store failed; see the test log"
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json_with(&mut log, &["--agents", "opencode"], None);
+    assert_no_content(&output, "audit --agents opencode --json", &fixture.root);
+    assert_eq!(report["failures"], 0, "both stores audit without failures");
+    let expected = if cfg!(windows) { (2, 2, 2) } else { (1, 1, 1) };
+    assert_eq!(
+        opencode_census(&report),
+        expected,
+        "(sessions, store .db files, store directories) of the two OpenCode layouts; \
+         see the test log"
+    );
+
+    #[cfg(windows)]
+    {
+        // One store, reached through both candidate directories.
+        let local_app_data_dir = windows_store.parent().expect("store dir").to_path_buf();
+        std::fs::remove_dir_all(&local_app_data_dir).expect("remove the Windows-layout store");
+        let xdg_dir = fixture.root.join(OPENCODE_XDG_STORE);
+        let xdg_dir = xdg_dir.parent().expect("store dir");
+        // `cmd` reads a `/` as the start of a switch.
+        let backslashed = |path: &Path| path.to_string_lossy().replace('/', "\\");
+        let junction = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(backslashed(&local_app_data_dir))
+            .arg(backslashed(xdg_dir))
+            .output()
+            .expect("run mklink /J");
+        log.output("mklink /J", &junction);
+        assert!(
+            junction.status.success(),
+            "mklink /J failed; see the test log"
+        );
+        let (output, report) = fixture.audit_json_with(&mut log, &["--agents", "opencode"], None);
+        assert_no_content(&output, "audit through a junction", &fixture.root);
+        assert_eq!(
+            opencode_census(&report),
+            (1, 1, 1),
+            "one store reached through two directories is audited once; see the test log"
+        );
+    }
+}
+
 #[test]
 fn planted_faults_are_counted_per_file_and_never_leak_content() {
     let mut log = FailureLog::new("session_file_audit", "planted_faults");
     let mut fixture = Fixture::new();
     fixture.add_clean_sessions(&mut log);
-    // A malformed record and an unknown record type in an otherwise good
-    // session, in a project directory named after a secret working directory.
+    // A malformed record, a record the converter ignores by design and an
+    // unknown record type in an otherwise good session, in a project
+    // directory named after a secret working directory.
     let summary = json!({"type": "summary", "summary": SECRET, "leafUuid": "c4"}).to_string();
+    let future = json!({"type": "a-future-record", "note": SECRET}).to_string();
     fixture.add_claude(
         &format!(".claude/projects/-work-{SECRET}/0b0e2f8e-1111-4111-8111-000000000011.jsonl"),
         &format!("/work/{SECRET}"),
         &[
             format!("{{\"type\":\"user\",\"message\":\"{SECRET} torn"),
             summary,
+            future,
         ],
     );
     // A record type the AntiGravity converter does not know, carrying the
@@ -828,7 +953,11 @@ fn planted_faults_are_counted_per_file_and_never_leak_content() {
     );
     assert_eq!(
         claude["unknown_records"], 1,
-        "the summary record is unknown"
+        "the record of a type Claude Code does not write is unknown"
+    );
+    assert_eq!(
+        claude["ignored_records"], 1,
+        "the summary record is ignored by design"
     );
     assert_eq!(report["failures"], 3, "panic + abort + malformed record");
     let codex = agent_counts(&report, "codex");
@@ -865,9 +994,16 @@ fn planted_faults_are_counted_per_file_and_never_leak_content() {
             .unwrap_or_else(|| panic!("an unknown-record class for {agent}"))
     };
     let unknown = unknown_of("claude-code");
-    assert_eq!(unknown["signature"], "type=summary");
-    assert_eq!(unknown["fields"], json!(["leafUuid", "summary", "type"]));
+    assert_eq!(unknown["signature"], "type=a-future-record");
+    assert_eq!(unknown["fields"], json!(["note", "type"]));
     assert_eq!(unknown["failure"], false);
+    let ignored = classes
+        .iter()
+        .find(|class| class["kind"] == "ignored" && class["agent"] == "claude-code")
+        .expect("an ignored class for claude-code");
+    assert_eq!(ignored["signature"], "type=summary reason=session-metadata");
+    assert_eq!(ignored["fields"], json!(["leafUuid", "summary", "type"]));
+    assert_eq!(ignored["failure"], false);
     let agy_unknown = unknown_of("anti-gravity");
     assert_eq!(agy_unknown["signature"], "type=NEW_STEP_KIND");
     assert_eq!(
@@ -999,7 +1135,10 @@ fn codex_record_shapes_from_the_fleet_read_without_parse_failures() {
     // The header, both prompts and the answer.
     assert_eq!(codex["converted_records"], 4);
     assert_eq!(codex["unknown_records"], 1);
-    assert_eq!(codex["no_event_records"], 6);
+    // Skipped by design: `ignored`, with the converter's reason. Only the
+    // prompt copy without its prompt may be a lost record: `no-event`.
+    assert_eq!(codex["ignored_records"], 5);
+    assert_eq!(codex["no_event_records"], 1);
 
     let classes = report["classes"].as_array().expect("classes");
     let mut signatures: Vec<(String, String, bool)> = classes
@@ -1020,30 +1159,30 @@ fn codex_record_shapes_from_the_fleet_read_without_parse_failures() {
         signatures,
         vec![
             (
-                "no-event".to_string(),
+                "ignored".to_string(),
                 format!("{user_message} reason=empty-content"),
                 false
             ),
             (
-                "no-event".to_string(),
+                "ignored".to_string(),
                 format!("{user_message} reason=environment-context"),
+                false
+            ),
+            (
+                "ignored".to_string(),
+                "payload.type=user_message type=event_msg reason=user-message-event paired=yes"
+                    .to_string(),
+                false
+            ),
+            (
+                "ignored".to_string(),
+                "type=inter_agent_communication_metadata reason=inter-agent-metadata".to_string(),
                 false
             ),
             (
                 "no-event".to_string(),
                 "payload.type=user_message type=event_msg reason=user-message-event paired=no"
                     .to_string(),
-                false
-            ),
-            (
-                "no-event".to_string(),
-                "payload.type=user_message type=event_msg reason=user-message-event paired=yes"
-                    .to_string(),
-                false
-            ),
-            (
-                "no-event".to_string(),
-                "type=inter_agent_communication_metadata reason=inter-agent-metadata".to_string(),
                 false
             ),
             (
@@ -1139,7 +1278,8 @@ fn codex_freeform_and_hosted_tool_items_convert_and_pair() {
     assert_eq!(codex["converted_records"], 8, "{report:#}");
     assert_eq!(codex["unknown_records"], 0, "{report:#}");
     assert_eq!(codex["orphan_tool_results"], 0, "{report:#}");
-    assert_eq!(codex["no_event_records"], 1, "{report:#}");
+    assert_eq!(codex["no_event_records"], 0, "{report:#}");
+    assert_eq!(codex["ignored_records"], 1, "{report:#}");
     let signatures: Vec<&str> = report["classes"]
         .as_array()
         .expect("classes")
@@ -1150,6 +1290,74 @@ fn codex_freeform_and_hosted_tool_items_convert_and_pair() {
     assert_eq!(
         signatures,
         vec!["payload.type=ghost_snapshot type=response_item reason=ghost-snapshot"],
+        "{report:#}"
+    );
+}
+
+/// FSA2 round F: Codex's code mode (0.156 on) writes each later output of a
+/// running `exec` cell, its `notify`, as one more `custom_tool_call_output`
+/// with the cell's call ID and `name: "exec"`. The fleet re-run found them
+/// as `orphan-tool-result ... call=already-paired` (Codex 0.159.2 and
+/// 0.162.1). Their call converted, so each is a further output of it and
+/// converts; only a result whose call is in no record stays an orphan.
+#[test]
+fn codex_code_mode_exec_notifications_are_outputs_of_their_call() {
+    let mut log = FailureLog::new("session_file_audit", "codex_exec_notifications");
+    let mut fixture = Fixture::new();
+    let id = "0b0e2f8e-2222-4222-8222-0000000000f0";
+    let item = |payload: Value| json!({"timestamp": "2026-10-01T00:00:02Z", "type": "response_item", "payload": payload});
+    let output = |text: String| {
+        item(
+            json!({"type": "custom_tool_call_output", "call_id": "call_cell", "name": "exec",
+                    "output": [{"type": "input_text", "text": text}]}),
+        )
+    };
+    fixture.write(
+        "codex",
+        &format!(".codex/sessions/2026/10/01/rollout-2026-10-01T00-00-00-{id}.jsonl"),
+        &jsonl(&[
+            json!({"timestamp": "2026-10-01T00:00:00Z", "type": "session_meta",
+                   "payload": {"id": id, "cwd": "/work/proj", "originator": "codex_cli_rs",
+                               "cli_version": CODEX_VERSION, "timestamp": "2026-10-01T00:00:00Z"}}),
+            item(json!({"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": format!("run {SECRET}")}]})),
+            item(json!({"type": "custom_tool_call", "status": "completed",
+                        "call_id": "call_cell", "name": "exec",
+                        "input": format!("notify({SECRET})")})),
+            output(format!("started {SECRET}")),
+            item(json!({"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": format!("waiting {SECRET}")}]})),
+            output(format!("progress {SECRET}")),
+            output(format!("finished {SECRET}")),
+            item(json!({"type": "custom_tool_call_output", "call_id": "call_other_file",
+                        "output": [{"type": "input_text", "text": format!("lost {SECRET}")}]})),
+        ]),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of Codex exec notifications",
+        &fixture.root,
+    );
+    let codex = agent_counts(&report, "codex");
+    assert_eq!(codex["records"], 8);
+    assert_eq!(report["failures"], 0, "{report:#}");
+    // Header, prompt, call, its three outputs and the answer.
+    assert_eq!(codex["converted_records"], 7, "{report:#}");
+    assert_eq!(codex["orphan_tool_results"], 1, "{report:#}");
+    assert_eq!(codex["ahr_count_mismatches"], 0, "{report:#}");
+    let orphans: Vec<&str> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["kind"] == "orphan-tool-result")
+        .filter_map(|class| class["signature"].as_str())
+        .collect();
+    assert_eq!(
+        orphans,
+        vec!["payload.type=custom_tool_call_output type=response_item call=absent"],
         "{report:#}"
     );
 }
@@ -1286,7 +1494,10 @@ fn antigravity_trajectory_stores_are_discovered_once_and_convert() {
     // A: 4 steps, B: 3, C: 3 transcript lines.
     assert_eq!(agy["records"], 10, "{report:#}");
     assert_eq!(agy["converted_records"], 8, "{report:#}");
-    assert_eq!(agy["no_event_records"], 2, "{report:#}");
+    // The cleared planner step and the prior-conversation digest: skipped
+    // by design, with their reasons (FSA2 round E counts them as ignored).
+    assert_eq!(agy["ignored_records"], 2, "{report:#}");
+    assert_eq!(agy["no_event_records"], 0, "{report:#}");
     assert_eq!(agy["unknown_records"], 0, "{report:#}");
     assert_eq!(agy["orphan_tool_results"], 0, "{report:#}");
     assert_eq!(agy["sessions_without_timestamps"], 0, "{report:#}");
@@ -1333,6 +1544,187 @@ fn antigravity_trajectory_stores_are_discovered_once_and_convert() {
         "{signatures:?}"
     );
     assert_eq!(report["store_files"]["anti-gravity"]["pb"], 4, "{report:#}");
+}
+
+/// The legacy Goose JSONL session (Goose 1.0-1.9, `sessions/<stem>.jsonl`) of
+/// FSA2m class M8: a `SessionMetadata` header with no session id, and
+/// messages whose tool request and response are wrapped in Goose's
+/// `{"status","value"|"error"}` envelope, one of them the error variant.
+fn goose_legacy_jsonl() -> String {
+    jsonl(&[
+        json!({"working_dir": format!("/work/{SECRET}"), "description": format!("legacy {SECRET}"),
+               "schedule_id": null, "message_count": 5, "total_tokens": 120, "input_tokens": 100,
+               "output_tokens": 20, "accumulated_total_tokens": 120,
+               "accumulated_input_tokens": 100, "accumulated_output_tokens": 20}),
+        json!({"role": "user", "created": 1_740_823_000,
+               "content": [{"type": "text", "text": format!("show it {SECRET}")}]}),
+        json!({"role": "assistant", "created": 1_740_823_001, "content": [
+            {"type": "toolRequest", "id": "toolu_read", "toolCall": {"status": "success",
+             "value": {"name": "developer__text_editor", "arguments": {"path": SECRET}}}}]}),
+        json!({"role": "user", "created": 1_740_823_002, "content": [
+            {"type": "toolResponse", "id": "toolu_read", "toolResult": {"status": "success",
+             "value": [{"type": "text", "text": SECRET, "annotations": {"audience": ["assistant"]}},
+                       {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png",
+                        "annotations": {"priority": 0.0}}]}}]}),
+        json!({"role": "assistant", "created": 1_740_823_003, "content": [
+            {"type": "toolRequest", "id": "toolu_bad",
+             "toolCall": {"status": "error", "error": format!("bad call {SECRET}")}}]}),
+        json!({"role": "user", "created": 1_740_823_004, "content": [
+            {"type": "toolResponse", "id": "toolu_bad",
+             "toolResult": {"status": "error", "error": format!("no tool {SECRET}")}}]}),
+        json!({"role": "assistant", "created": 1_740_823_005,
+               "content": [{"type": "text", "text": format!("done {SECRET}")}]}),
+    ])
+}
+
+/// FSA2m class M8: every record of a legacy Goose JSONL session converts
+/// (before the fix the header and the tool request were rejected), and a
+/// legacy file that Goose 1.10+ also imported into the `sessions.db` beside
+/// it is audited once, from the store, the file counted as `duplicate-copy`.
+#[test]
+fn goose_legacy_jsonl_sessions_convert_and_are_audited_once() {
+    let mut log = FailureLog::new("session_file_audit", "goose_legacy_jsonl");
+    let stem = "20250301_101500";
+    // Goose's store is platform-specific (`%APPDATA%\Block\goose\data` on
+    // Windows); the legacy files lie beside `sessions.db`.
+    let sessions_dir = ah_core::agent_paths::goose_sessions_dir_relative();
+    let mut fixture = Fixture::new();
+    let session_file = fixture.write(
+        "goose",
+        &sessions_dir.join(format!("{stem}.jsonl")).to_string_lossy(),
+        &goose_legacy_jsonl(),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of a legacy Goose session",
+        &fixture.root,
+    );
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let goose = agent_counts(&report, "goose");
+    assert_eq!(goose["sessions"], 1, "{report:#}");
+    assert_eq!(goose["records"], 7, "{report:#}");
+    assert_eq!(
+        goose["converted_records"], 7,
+        "every record converts: {report:#}"
+    );
+    assert_eq!(goose["record_parse_failures"], 0, "{report:#}");
+    assert_eq!(goose["no_event_records"], 0, "{report:#}");
+    assert_eq!(goose["unknown_records"], 0, "{report:#}");
+    assert_eq!(
+        goose["orphan_tool_results"], 0,
+        "both calls pair: {report:#}"
+    );
+    assert_eq!(goose["provenance_failures"], 0, "{report:#}");
+
+    // Goose 1.10+ imported it into `sessions.db` under its stem: a store of
+    // Goose's schema (written by the Goose converter), whose session of that
+    // id then holds one row per message line, of the line's role and
+    // creation time, as `SessionStorage::import_legacy` writes them.
+    let source = fixture.write_source_session(SOURCE_SESSION);
+    let store = fixture
+        .root
+        .join(&sessions_dir)
+        .join(ah_core::agent_paths::GOOSE_SESSIONS_DB_FILE);
+    let run = fixture.ah(
+        &mut log,
+        "convert to goose under the legacy id",
+        &[
+            "session-file",
+            "convert",
+            &source.to_string_lossy(),
+            "--from",
+            "claude-code",
+            "--to",
+            "goose",
+            "--allow-missing-cwd",
+            "--session-id",
+            stem,
+            "--output",
+            &store.to_string_lossy(),
+        ],
+        None,
+    );
+    assert!(
+        run.status.success(),
+        "convert to goose failed; see the test log"
+    );
+    let import_legacy_messages = || {
+        let conn = rusqlite::Connection::open(&store).expect("open the Goose store");
+        conn.execute("DELETE FROM messages WHERE session_id = ?1", [stem])
+            .expect("clear the converted messages");
+        let text = std::fs::read_to_string(&session_file).expect("read the legacy file");
+        for line in text.lines().skip(1) {
+            let message: Value = serde_json::from_str(line).expect("legacy message");
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content_json, created_timestamp) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    stem,
+                    message["role"].as_str().expect("role"),
+                    message["content"].to_string(),
+                    message["created"].as_i64().expect("created"),
+                ],
+            )
+            .expect("import a legacy message");
+        }
+    };
+    import_legacy_messages();
+    fixture.settle();
+
+    let skipped_rows = |report: &Value| -> Vec<(String, String, u64)> {
+        report["skipped"]
+            .as_array()
+            .expect("skipped")
+            .iter()
+            .filter(|row| row["agent"] == "goose")
+            .map(|row| {
+                (
+                    row["agent"].as_str().unwrap_or_default().to_string(),
+                    row["reason"].as_str().unwrap_or_default().to_string(),
+                    row["files"].as_u64().unwrap_or_default(),
+                )
+            })
+            .collect()
+    };
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of an imported legacy Goose session",
+        &fixture.root,
+    );
+    let goose = agent_counts(&report, "goose");
+    assert_eq!(goose["sessions"], 1, "the store's copy only: {report:#}");
+    assert_eq!(goose["parse_failures"], 0, "{report:#}");
+    assert_eq!(
+        skipped_rows(&report),
+        vec![("goose".to_string(), "duplicate-copy".to_string(), 1)],
+        "the legacy file is counted as a copy: {report:#}"
+    );
+
+    // A Goose 1.9 or older that kept writing to the file after the import
+    // appended a message the store does not hold: the file is a session of
+    // its own again, so that message is not left unread.
+    let mut text = std::fs::read_to_string(&session_file).expect("read the legacy file");
+    text.push_str(&jsonl(&[json!({"role": "user", "created": 1_740_823_100,
+        "content": [{"type": "text", "text": format!("later {SECRET}")}]})]));
+    std::fs::write(&session_file, text).expect("append to the legacy file");
+    fixture.settle();
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of a legacy Goose session written after its import",
+        &fixture.root,
+    );
+    let goose = agent_counts(&report, "goose");
+    assert_eq!(
+        goose["sessions"], 2,
+        "the store's session and the file, which holds more: {report:#}"
+    );
+    assert_eq!(goose["parse_failures"], 0, "{report:#}");
+    assert_eq!(skipped_rows(&report), Vec::new(), "{report:#}");
 }
 
 /// FSA2 round D, FSA1 classes 9 and 11 (Fleet-Session-Archive milestones,
@@ -1475,6 +1867,206 @@ fn store_files_that_are_not_sessions_are_classified_not_failed() {
     );
 }
 
+/// FSA2m class M11: a Gemini CLI 0.6x session file's bookkeeping records
+/// (`$set` metadata updates, which the fleet audit reported as a "hash-keyed"
+/// object, a `$patch` history rewrite, a `$rewindTo`), its notices
+/// (`info`, `warning`, `error`) and a message appended again under its id
+/// each convert to no event for a documented reason (counted `ignored`), and
+/// the appended message's tool call converts once. A pre-0.4x `session-*.json` document is
+/// a session too, one that a later Gemini CLI migrated to the `.jsonl` beside
+/// it is a `duplicate-copy`, and the project's prompt log and saved chat are
+/// classified as no sessions.
+#[test]
+fn gemini_bookkeeping_records_legacy_documents_and_project_files_are_settled() {
+    let mut log = FailureLog::new("session_file_audit", "gemini_records_and_layout");
+    let mut fixture = Fixture::new();
+    let header = |id: &str| {
+        json!({"sessionId": id, "projectHash": "0b0e2f8e", "startTime": "2026-05-13T18:59:00.000Z",
+               "lastUpdated": "2026-05-13T18:59:00.000Z", "kind": "main"})
+    };
+    let set = || json!({"$set": {"lastUpdated": "2026-05-13T19:00:00.000Z"}});
+    let call = json!({"id": "call_1", "name": "run_shell_command", "args": {"command": SECRET},
+                      "result": [{"text": SECRET}], "status": "success",
+                      "timestamp": "2026-05-13T18:59:03.000Z"});
+    let answer = json!({"id": "m2", "timestamp": "2026-05-13T18:59:02.000Z", "type": "gemini",
+                        "content": format!("on it {SECRET}"), "thoughts": [], "model": "gemini-x"});
+    let mut answer_with_call = answer.clone();
+    answer_with_call["toolCalls"] = json!([call]);
+    let mut answer_with_tokens = answer_with_call.clone();
+    answer_with_tokens["tokens"] =
+        json!({"input": 1, "output": 1, "cached": 0, "thoughts": 0, "tool": 0, "total": 2});
+    let notice = |kind: &str| {
+        json!({"id": format!("n-{kind}"), "timestamp": "2026-05-13T18:59:05.000Z", "type": kind,
+               "content": format!("{kind} {SECRET}")})
+    };
+    fixture.write(
+        "gemini",
+        ".gemini/tmp/0b0e2f8e/chats/session-2026-05-13T18-59-0b0e2f8e.jsonl",
+        &jsonl(&[
+            header("0b0e2f8e-1111-4111-8111-0000000000e1"),
+            json!({"id": "m1", "timestamp": "2026-05-13T18:59:01.000Z", "type": "user",
+                   "content": [{"text": format!("list {SECRET}")}]}),
+            set(),
+            answer,
+            answer_with_call,
+            answer_with_tokens,
+            set(),
+            notice("info"),
+            notice("warning"),
+            notice("error"),
+            json!({"$patch": {"updates": [{"id": "m2", "content": "masked"}]}}),
+            json!({"$rewindTo": "m2"}),
+        ]),
+    );
+    // A pre-0.4x session: one document.
+    let legacy = json!({
+    "sessionId": "0b0e2f8e-1111-4111-8111-0000000000e2", "projectHash": "0b0e2f8f",
+    "startTime": "2025-11-26T13:00:00.000Z", "lastUpdated": "2025-11-26T13:00:09.000Z",
+    "messages": [
+        {"id": "u1", "timestamp": "2025-11-26T13:00:01.000Z", "type": "user",
+         "content": format!("hello {SECRET}")},
+        {"id": "g1", "timestamp": "2025-11-26T13:00:02.000Z", "type": "gemini",
+         "content": format!("hi {SECRET}"), "toolCalls": [call],
+         "thoughts": [{"subject": "s", "description": SECRET,
+                       "timestamp": "2025-11-26T13:00:02.000Z"}],
+         "tokens": {"input": 1, "output": 1, "cached": 0, "thoughts": 0, "tool": 0, "total": 2},
+         "model": "gemini-x"}
+    ]});
+    let legacy_text = serde_json::to_string_pretty(&legacy).expect("render legacy document");
+    fixture.write(
+        "gemini",
+        ".gemini/tmp/0b0e2f8f/chats/session-2025-11-26T13-00-0b0e2f8e.json",
+        &legacy_text,
+    );
+    // A legacy document a later Gemini CLI migrated to the JSONL beside it.
+    let root = fixture.root.clone();
+    let raw = |relative: &str, content: &str| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, content).expect("write store file");
+    };
+    raw(
+        ".gemini/tmp/0b0e2f8f/chats/session-2025-11-27T15-51-0b0e2f8f.json",
+        &legacy_text,
+    );
+    fixture.write(
+        "gemini",
+        ".gemini/tmp/0b0e2f8f/chats/session-2025-11-27T15-51-0b0e2f8f.jsonl",
+        &jsonl(&[
+            header("0b0e2f8e-1111-4111-8111-0000000000e3"),
+            json!({"id": "u1", "timestamp": "2025-11-27T15:51:01.000Z", "type": "user",
+                   "content": format!("hello {SECRET}")}),
+        ]),
+    );
+    raw(
+        ".gemini/tmp/0b0e2f8f/logs.json",
+        &json!([{"sessionId": "0b0e2f8e-1111-4111-8111-0000000000e2", "messageId": 0,
+                 "type": "user", "message": SECRET, "timestamp": "2025-11-26T13:00:01.000Z"}])
+        .to_string(),
+    );
+    raw(
+        ".gemini/tmp/0b0e2f8f/checkpoint-review.json",
+        &json!([{"role": "user", "parts": [{"text": SECRET}]}]).to_string(),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(&output, "audit --json of Gemini CLI stores", &fixture.root);
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let gemini = agent_counts(&report, "gemini");
+    assert_eq!(
+        gemini["sessions"], 3,
+        "the 0.6x file, the legacy document and the migrated file: {report:#}"
+    );
+    assert_eq!(gemini["parse_failures"], 0, "{report:#}");
+    assert_eq!(gemini["unknown_records"], 0, "{report:#}");
+    assert_eq!(gemini["orphan_tool_results"], 0, "{report:#}");
+    assert_eq!(
+        gemini["no_event_records"], 0,
+        "every record not converted is ignored for a reason: {report:#}"
+    );
+    assert_eq!(gemini["ignored_records"], 8, "{report:#}");
+    // 0.6x file: header, user, the answer's first and second records;
+    // legacy document: header and two messages; migrated file: 2.
+    assert_eq!(gemini["converted_records"], 9, "{report:#}");
+    let mut no_event: Vec<(String, u64)> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["agent"] == "gemini" && class["kind"] == "ignored")
+        .map(|class| {
+            (
+                class["signature"].as_str().unwrap_or_default().to_string(),
+                class["records"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    no_event.sort();
+    let reasons: Vec<(String, u64)> = no_event
+        .iter()
+        .map(|(signature, records)| {
+            let reason = signature
+                .split_whitespace()
+                .find_map(|part| part.strip_prefix("reason="))
+                .unwrap_or("<none>")
+                .to_string();
+            (reason, *records)
+        })
+        .fold(
+            Vec::new(),
+            |mut sums: Vec<(String, u64)>, (reason, records)| {
+                match sums.iter_mut().find(|(known, _)| *known == reason) {
+                    Some((_, sum)) => *sum += records,
+                    None => sums.push((reason, records)),
+                }
+                sums
+            },
+        );
+    let mut reasons = reasons;
+    reasons.sort();
+    assert_eq!(
+        reasons,
+        vec![
+            ("history-rewrite".to_string(), 1),
+            ("message-update".to_string(), 1),
+            ("metadata-update".to_string(), 2),
+            ("notice".to_string(), 3),
+            ("rewind".to_string(), 1),
+        ],
+        "every ignored record has its documented reason: {no_event:?} {report:#}"
+    );
+    let mut skipped: Vec<(String, String, u64)> = report["skipped"]
+        .as_array()
+        .expect("skipped")
+        .iter()
+        .map(|row| {
+            (
+                row["agent"].as_str().unwrap_or_default().to_string(),
+                row["reason"].as_str().unwrap_or_default().to_string(),
+                row["files"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    skipped.sort();
+    assert_eq!(
+        skipped,
+        vec![
+            ("gemini".to_string(), "duplicate-copy".to_string(), 1),
+            (
+                "gemini".to_string(),
+                "not-a-session:chat-checkpoint".to_string(),
+                1
+            ),
+            (
+                "gemini".to_string(),
+                "not-a-session:prompt-log".to_string(),
+                1
+            ),
+        ],
+        "{report:#}"
+    );
+}
+
 /// FSA2m residual: a conversation with only the lossy `transcript.jsonl`
 /// and a trajectory store is read from the store, which the reader fills
 /// from that transcript where `agy` cleared it, so it is no lossy input;
@@ -1568,4 +2160,235 @@ fn antigravity_lossy_transcript_yields_to_its_store() {
     assert_eq!(agy["orphan_tool_results"], 0, "{report:#}");
     assert_eq!(agy["sessions_without_timestamps"], 0, "{report:#}");
     assert_eq!(report["store_files"]["anti-gravity"]["db"], 1, "{report:#}");
+}
+
+/// FSA2 round E (FSA1 class 10), through the real audit: records each
+/// reader knows and deliberately does not convert are counted as `ignored`,
+/// each class under the reader's documented reason, and not as `unknown` or
+/// `no-event`; a record type, `system` subtype or attachment kind the reader
+/// does not know stays `unknown`. The shapes this round converts (a Claude
+/// Code `queued_command` prompt and `pr-link`, a Grok server-side web
+/// search) are `converted`. Every planted value, the secret marker included, stays out
+/// of the report.
+#[test]
+fn class10_records_not_converted_by_design_are_ignored_by_reason() {
+    let mut log = FailureLog::new("session_file_audit", "class10_ignored");
+    let mut fixture = Fixture::new();
+    let attachment = |kind: &str, extra: Value| {
+        let mut body = json!({"type": kind, "content": SECRET});
+        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            body.extend(extra.clone());
+        }
+        json!({"type": "attachment", "attachment": body, "uuid": format!("a-{kind}"),
+               "parentUuid": "c4", "timestamp": "2026-10-01T00:00:05.000Z"})
+        .to_string()
+    };
+    fixture.add_claude(
+        ".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-0000000000e1.jsonl",
+        "/work/proj",
+        &[
+            json!({"type": "pr-link", "prNumber": 7, "prUrl": format!("https://example.invalid/{SECRET}/pull/7"),
+                   "prRepository": SECRET, "sessionId": "s"})
+            .to_string(),
+            json!({"type": "queue-operation", "operation": "enqueue", "content": SECRET}).to_string(),
+            json!({"type": "last-prompt", "lastPrompt": SECRET}).to_string(),
+            json!({"type": "system", "subtype": "turn_duration", "durationMs": 1, "uuid": "s1",
+                   "parentUuid": "c4"})
+            .to_string(),
+            attachment("total_tokens_reminder", json!({})),
+            attachment("hook_success", json!({"stdout": SECRET})),
+            attachment("queued_command", json!({"prompt": format!("queued {SECRET}"),
+                                                "commandMode": "prompt", "origin": {"kind": "human"}})),
+            json!({"type": "a-future-record", "note": SECRET}).to_string(),
+            attachment("a_future_attachment", json!({})),
+        ],
+    );
+    fixture.write(
+        "grok",
+        ".grok/sessions/%2Fwork%2Fproj/0b0e2f8e-5555-4555-8555-0000000000e5/chat_history.jsonl",
+        &jsonl(&[
+            json!({"type": "system", "content": SECRET}),
+            json!({"type": "user", "content": [{"type": "text", "text": format!("search {SECRET}")}]}),
+            json!({"type": "backend_tool_call", "kind": {"tool_type": "web_search", "id": "ws_1",
+                   "status": "completed", "action": {"type": "search", "query": SECRET,
+                   "sources": [{"type": "url", "url": format!("https://example.invalid/{SECRET}")}]}}}),
+            json!({"type": "assistant", "content": format!("found {SECRET}")}),
+        ]),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(&output, "audit --json of class 10 records", &fixture.root);
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let claude = agent_counts(&report, "claude-code");
+    // The base session's four records, the queued prompt and the PR link
+    // (a metadata-only `SessionInfo`, whose URL is the session's one URL in
+    // the index text).
+    assert_eq!(claude["converted_records"], 6, "{report:#}");
+    assert_eq!(claude["ignored_records"], 5, "{report:#}");
+    assert_eq!(claude["index_urls"], 1, "{report:#}");
+    assert_eq!(claude["ahr_count_mismatches"], 0, "{report:#}");
+    assert_eq!(claude["unknown_records"], 2, "{report:#}");
+    assert_eq!(claude["no_event_records"], 0, "{report:#}");
+    let grok = agent_counts(&report, "grok");
+    assert_eq!(grok["converted_records"], 3, "{report:#}");
+    assert_eq!(grok["ignored_records"], 1, "{report:#}");
+    assert_eq!(grok["unknown_records"], 0, "{report:#}");
+    assert_eq!(grok["orphan_tool_results"], 0, "{report:#}");
+
+    let mut classes: Vec<(String, String, String)> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .map(|class| {
+            (
+                class["agent"].as_str().unwrap_or_default().to_string(),
+                class["kind"].as_str().unwrap_or_default().to_string(),
+                class["signature"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    classes.sort();
+    let class = |agent: &str, kind: &str, signature: &str| {
+        (agent.to_string(), kind.to_string(), signature.to_string())
+    };
+    assert_eq!(
+        classes,
+        vec![
+            class(
+                "claude-code",
+                "ignored",
+                "attachment.type=hook_success type=attachment reason=injected-context"
+            ),
+            class(
+                "claude-code",
+                "ignored",
+                "attachment.type=total_tokens_reminder type=attachment reason=runtime-state"
+            ),
+            class(
+                "claude-code",
+                "ignored",
+                "subtype=turn_duration type=system reason=ui-notice"
+            ),
+            class(
+                "claude-code",
+                "ignored",
+                "type=last-prompt reason=session-metadata"
+            ),
+            class(
+                "claude-code",
+                "ignored",
+                "type=queue-operation reason=queue-log"
+            ),
+            class(
+                "claude-code",
+                "unknown",
+                "attachment.type=a_future_attachment type=attachment"
+            ),
+            class("claude-code", "unknown", "type=a-future-record"),
+            class("grok", "ignored", "type=system reason=instructions"),
+        ],
+        "{report:#}"
+    );
+
+    let text = fixture.audit_text(&mut log, None);
+    assert_no_content(&text, "audit of class 10 records", &fixture.root);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("Records not converted by design (ignored), by reason:")
+            && text.contains("reason=queue-log"),
+        "the text report lists the ignored classes apart"
+    );
+}
+
+/// FSA2m, OpenCode `type=file` (1.0.105, reported `unknown`): a prompt that
+/// mentions a file holds its text part, the `file` part (the attachment) and
+/// the two `synthetic` text parts that carry the file's content. Every part
+/// converts; the attachment becomes a reference to the file, without the
+/// bytes of a pasted image's `data:` URL.
+#[test]
+fn opencode_file_parts_convert_as_attachments() {
+    let mut log = FailureLog::new("session_file_audit", "opencode_file_parts");
+    let fixture = Fixture::new();
+    let storage = ".local/share/opencode/storage";
+    let session = "ses_0b0e2f8e0000file";
+    let raw = |relative: &str, value: Value| {
+        let path = fixture.root.join(format!("{storage}/{relative}"));
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, value.to_string()).expect("write storage file");
+    };
+    raw(
+        &format!("session/0b0e2f8e/{session}.json"),
+        json!({"id": session, "version": "1.0.105", "projectID": "0b0e2f8e",
+               "directory": "/work/proj", "title": "t",
+               "time": {"created": 1_770_000_000_000_u64, "updated": 1_770_000_001_000_u64}}),
+    );
+    let message = |id: &str, role: &str, created: u64| {
+        raw(
+            &format!("message/{session}/{id}.json"),
+            json!({"id": id, "sessionID": session, "role": role, "time": {"created": created}}),
+        );
+    };
+    message("msg_0001", "user", 1_770_000_000_100);
+    message("msg_0002", "assistant", 1_770_000_000_200);
+    let part = |message: &str, id: &str, value: Value| {
+        let mut value = value;
+        value["id"] = json!(id);
+        value["sessionID"] = json!(session);
+        value["messageID"] = json!(message);
+        raw(&format!("part/{message}/{id}.json"), value);
+    };
+    part(
+        "msg_0001",
+        "prt_0001",
+        json!({"type": "text", "text": format!("explain @README {SECRET}")}),
+    );
+    part(
+        "msg_0001",
+        "prt_0002",
+        json!({"type": "file", "mime": "text/plain", "filename": "README",
+               "url": format!("file:///work/{SECRET}/README"),
+               "source": {"type": "file", "path": format!("/work/{SECRET}/README"),
+                          "text": {"value": "@README", "start": 8, "end": 15}}}),
+    );
+    part(
+        "msg_0001",
+        "prt_0003",
+        json!({"type": "text", "synthetic": true,
+               "text": "Called the Read tool with the following input: {\"filePath\":\"README\"}"}),
+    );
+    part(
+        "msg_0001",
+        "prt_0004",
+        json!({"type": "text", "synthetic": true, "text": format!("readme {SECRET}")}),
+    );
+    part(
+        "msg_0001",
+        "prt_0005",
+        json!({"type": "file", "mime": "image/png", "filename": "shot.png",
+               "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}),
+    );
+    part(
+        "msg_0002",
+        "prt_0006",
+        json!({"type": "text", "text": format!("it says {SECRET}")}),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of OpenCode file parts",
+        &fixture.root,
+    );
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let opencode = agent_counts(&report, "opencode");
+    assert_eq!(opencode["sessions"], 1, "{report:#}");
+    assert_eq!(opencode["parse_failures"], 0, "{report:#}");
+    assert_eq!(
+        opencode["unknown_records"], 0,
+        "the file parts convert: {report:#}"
+    );
+    assert_eq!(opencode["records"], 6, "{report:#}");
+    assert_eq!(opencode["converted_records"], 6, "{report:#}");
 }

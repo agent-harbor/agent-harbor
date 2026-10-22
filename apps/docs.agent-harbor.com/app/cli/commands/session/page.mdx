@@ -69,3 +69,25 @@ cd '/path/to/workspace' && ah claude --resume 3fa31519-9046-4507-bdb3-244210a985
 | `ah session branches <id>`                                                 | Lists all sessions forked from `<id>` via `ah session branch`.                                                                                   |
 | `ah session children <id>`                                                 | Lists all cross-client or remote child subagent sessions spawned from inside session `<id>`.                                                     |
 | `ah session tree [<id>]`                                                   | Renders the complete parent/child and fork hierarchy tree of sessions and CoW branches across your fleet.                                        |
+
+---
+
+## Cache-Efficient Self-Forking & Cross-Computer Session Migration
+
+### Cheaply Forking a Session to Fix Discovered Issues
+
+When an agent discovers an orthogonal bug, flaky test, or prerequisite refactoring while working on a larger objective, it does not need to pollute its main context window or start a cold session from scratch. Using `ah session branch`, an agent (or operator) can cheaply fork the current session:
+
+- **Token-Cache Efficient**: Because the forked session preserves the exact conversation prefix up to the branch point, LLM providers serve the shared history directly from the **prompt cache** rather than re-prefilling tokens from scratch.
+- **Instant Copy-on-Write Workspace**: The forked session gets an instant writable CoW snapshot of the filesystem with warm build artifacts (`target/`, `node_modules/`) intact.
+
+### Migrating a Session to Another Computer (`ah agent command switch-os`)
+
+An agent can also migrate its live session to a different computer in your fleet — for example, moving from a Linux workstation to a Windows or macOS executor to reproduce and fix an OS-specific failure — with a single command that transports **both the session files and the filesystem state**:
+
+```bash
+# Invoked by an agent inside its session (or by an operator) to continue on another machine
+ah agent command switch-os windows
+```
+
+When invoked, Agent Harbor flushes the active `.ahr` session transcript and native agent session state, transfers the content-addressed workspace filesystem snapshot/delta to the target machine (skipping blocks already present on synced fleet followers), and seamlessly resumes the agent on the destination computer.

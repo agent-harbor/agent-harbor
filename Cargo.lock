@@ -1300,6 +1300,7 @@ dependencies = [
  "ah-tui",
  "ah-tui-multiplexer",
  "ah-vault",
+ "ah-vault-crypto",
  "ah-vault-sync-client",
  "ah-vm",
  "ah-vm-recipe",
@@ -1551,6 +1552,7 @@ dependencies = [
  "ah-credentials",
  "ah-ipc",
  "ah-llm-cost",
+ "ah-local-db",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-test-paths",
@@ -1843,6 +1845,7 @@ dependencies = [
  "data-encoding",
  "dirs 5.0.1",
  "fs2",
+ "futures-util",
  "hex",
  "jsonschema 0.17.1",
  "jsonwebtoken 10.4.0",
@@ -1859,7 +1862,9 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-tungstenite 0.24.0",
  "toml 0.8.2",
+ "toml_edit 0.20.2",
  "tracing",
  "url",
  "uuid",
@@ -13707,8 +13712,7 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 [[package]]
 name = "openssl-src"
 version = "300.6.1+3.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46eb8fb9fb3b61ce1c0f8a026c4c1a0714d3a9e138e7fbde78753ce2babc3846"
+source = "git+https://github.com/agent-harbor/openssl-src-no-apps-windows-patch?rev=c506342c65ad0c77722627347cf707f7d1f522c8#c506342c65ad0c77722627347cf707f7d1f522c8"
 dependencies = [
  "cc",
 ]

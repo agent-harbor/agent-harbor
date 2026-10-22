@@ -40,6 +40,9 @@ export default {
   guides: {
     title: 'Guides',
   },
+  extending: {
+    title: 'Extending Agent Harbor',
+  },
   development: {
     title: 'Development',
     display: 'hidden',

@@ -156,6 +156,13 @@ pub struct ClaudeSessionEntry {
     /// Request ID for tracking API requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+
+    /// The payload of an `attachment` record (`{"type": ..., ...}`): context
+    /// Claude Code attaches to the thread, such as a prompt queued while a
+    /// turn ran (`queued_command`). Absent from the messages this writer
+    /// writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<serde_json::Value>,
 }
 
 impl ClaudeSessionEntry {
@@ -201,6 +208,7 @@ impl ClaudeSessionEntry {
             timestamp: format_timestamp(Utc::now()),
             tool_use_result: None,
             request_id: None,
+            attachment: None,
         }
     }
 
@@ -249,6 +257,7 @@ impl ClaudeSessionEntry {
             timestamp: format_timestamp(Utc::now()),
             tool_use_result: None,
             request_id: None,
+            attachment: None,
         }
     }
 
@@ -306,6 +315,7 @@ impl ClaudeSessionEntry {
             timestamp: format_timestamp(Utc::now()),
             tool_use_result: None,
             request_id: None,
+            attachment: None,
         }
     }
 
@@ -360,6 +370,7 @@ impl ClaudeSessionEntry {
             timestamp: format_timestamp(Utc::now()),
             tool_use_result: None,
             request_id: None,
+            attachment: None,
         }
     }
 }

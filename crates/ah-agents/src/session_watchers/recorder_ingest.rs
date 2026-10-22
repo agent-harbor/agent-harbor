@@ -20,6 +20,7 @@
 //! [`SessionFileEvent`]: crate::session_watchers::SessionFileEvent
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{self, BufRead as _, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -28,8 +29,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use ah_core::agent_paths::{
-    GOOSE_PATH_ROOT_ENV_VAR, goose_data_home_env_var, goose_sessions_dir,
-    goose_sessions_dir_under_data_home, goose_sessions_dir_under_path_root,
+    GOOSE_PATH_ROOT_ENV_VAR, OPENCODE_DATA_HOME_ENV_VAR, goose_data_home_env_var,
+    goose_sessions_dir, goose_sessions_dir_under_data_home, goose_sessions_dir_under_path_root,
+    opencode_data_dir, opencode_data_dir_under_data_home, rooted_env_dir,
 };
 use ah_core::observed_events::AgentType;
 use fs2::FileExt as _;
@@ -548,20 +550,27 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
             }
         }
         AgentType::OpenCode => {
-            if let Some(data_home) = child_env_lookup(env, "XDG_DATA_HOME").map(PathBuf::from) {
-                push(&mut roots, Some(data_home.join("opencode")));
+            // OpenCode honours `XDG_DATA_HOME` on every platform, Windows
+            // included, and otherwise uses `$HOME/.local/share/opencode`
+            // (`ah_core::agent_paths`, which also decides that an empty or
+            // relative value is no data home).
+            let data_home = child_env_lookup(env, OPENCODE_DATA_HOME_ENV_VAR);
+            if let Some(data_home) = rooted_env_dir(data_home.as_deref().map(OsStr::new)) {
+                push(
+                    &mut roots,
+                    Some(opencode_data_dir_under_data_home(&data_home)),
+                );
             } else if let Some(home) = explicit_child_home(env) {
-                push(&mut roots, Some(home.join(".local/share/opencode")));
+                push(&mut roots, Some(opencode_data_dir(&home, None)));
             }
             push(
                 &mut roots,
-                explicit_ah_managed_native_home(agent, env)
-                    .map(|h| h.join(".local/share/opencode")),
+                explicit_ah_managed_native_home(agent, env).map(|h| opencode_data_dir(&h, None)),
             );
             if roots.is_empty() {
                 push(
                     &mut roots,
-                    ah_managed_native_home(agent, env).map(|h| h.join(".local/share/opencode")),
+                    ah_managed_native_home(agent, env).map(|h| opencode_data_dir(&h, None)),
                 );
             }
         }
@@ -3652,6 +3661,46 @@ mod tests {
             roots.contains(&PathBuf::from("/w/.codex/sessions")),
             "roots={roots:?}"
         );
+    }
+
+    /// OpenCode's watch root follows the child's `XDG_DATA_HOME` (on every
+    /// platform, Windows included: OpenCode has no Windows data directory of
+    /// its own), and a relative value, which OpenCode would resolve against
+    /// its own working directory, falls back to the child's HOME instead of
+    /// becoming a root relative to the recorder's working directory.
+    #[test]
+    fn opencode_watch_root_follows_a_rooted_xdg_data_home_only() -> Result<()> {
+        let log = RecorderIngestTestLog::new("opencode-watch-root-xdg-data-home")?;
+        let local_app_data = r"C:\Users\u\AppData\Local";
+        let overridden = native_session_watch_roots(
+            &AgentType::OpenCode,
+            &env(&[("HOME", "/home/u"), ("XDG_DATA_HOME", local_app_data)]),
+        );
+        log.append(format!("overridden roots={overridden:?}"))?;
+        // `C:\…` is rooted on Windows only; elsewhere it is a relative name.
+        let expected = if cfg!(windows) {
+            PathBuf::from(local_app_data).join("opencode")
+        } else {
+            PathBuf::from("/home/u/.local/share/opencode")
+        };
+        anyhow::ensure!(
+            overridden.first() == Some(&expected),
+            "XDG_DATA_HOME root: roots={overridden:?}; {}",
+            log.failure_hint()
+        );
+        let relative = native_session_watch_roots(
+            &AgentType::OpenCode,
+            &env(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "relative/data")]),
+        );
+        log.append(format!("relative roots={relative:?}"))?;
+        anyhow::ensure!(
+            relative.first() == Some(&PathBuf::from("/home/u/.local/share/opencode"))
+                && !relative.iter().any(|root| root.starts_with("relative")),
+            "a relative XDG_DATA_HOME became a root: roots={relative:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
     }
 
     #[test]

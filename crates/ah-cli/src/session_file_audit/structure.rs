@@ -31,7 +31,9 @@ use std::io::BufRead;
 use super::phases::RecordProvenance;
 use ah_agents::session_pollution::PollutionFacts;
 use ah_agents::session_watchers::{
-    AntiGravityNoEventReason, AntiGravitySessionWatcher, CodexNoEventReason, CodexSessionWatcher,
+    AntiGravityNoEventReason, AntiGravitySessionWatcher, ClaudeCodeSessionWatcher,
+    CodexNoEventReason, CodexSessionWatcher, CopilotSessionWatcher, GeminiNoEventReason,
+    GeminiRecordReader, GeminiSessionWatcher, GrokSessionWatcher, IgnoredRecordReason,
 };
 use serde_json::Value;
 
@@ -83,22 +85,26 @@ const OVERFLOW_SIGNATURE: &str = "<too-many-signatures>";
 /// a letter or `_`, then letters, digits and `_ . : / -`, with at most four
 /// digits, and not shaped like a generated ID (16 or more characters mixing
 /// digits, upper- and lower-case letters, as `toolu_01AbCd…` tool-use IDs
-/// that some formats use as object keys are). A token or an ID is
-/// [`REDACTED`], as is anything else.
+/// that some formats use as object keys are). One leading `$` is allowed
+/// before the first letter: Gemini CLI's bookkeeping records are keyed
+/// `$set`, `$patch` and `$rewindTo` (FSA2m class M11, which the audit could
+/// not name while it redacted them). A token or an ID is [`REDACTED`], as is
+/// anything else.
 pub(crate) fn identifier(value: &str) -> &str {
-    let mut chars = value.chars();
+    let body = value.strip_prefix('$').unwrap_or(value);
+    let mut chars = body.chars();
     let starts_well = chars.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_');
-    let has = |test: fn(&char) -> bool| value.chars().any(|c| test(&c));
+    let has = |test: fn(&char) -> bool| body.chars().any(|c| test(&c));
     let looks_generated = value.len() >= 16
         && has(char::is_ascii_digit)
         && has(char::is_ascii_uppercase)
         && has(char::is_ascii_lowercase);
     let well_formed = starts_well
         && value.len() <= 64
-        && value
+        && body
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '/' | '-'))
-        && value.chars().filter(char::is_ascii_digit).count() <= 4
+        && body.chars().filter(char::is_ascii_digit).count() <= 4
         && !looks_generated;
     if well_formed { value } else { REDACTED }
 }
@@ -383,26 +389,66 @@ pub(crate) struct LineRecord {
     /// Code, Qwen Code): hashes of its `uuid` and `parentUuid`, never the
     /// values.
     pub(crate) thread: Option<ThreadLink>,
-    /// Why the converter projects this record to no event, when it is a
-    /// documented skip ([`no_event_reason`]). A fixed name, never content.
-    pub(crate) no_event_reason: Option<&'static str>,
+    /// Why the converter does not convert this record, when that is a
+    /// documented decision ([`ignored_reason`]). A fixed name, never content.
+    pub(crate) ignored_reason: Option<&'static str>,
 }
 
-/// Why `agent`'s converter deliberately projects `record` to no event, as a
+/// Why `agent`'s converter deliberately does not convert `record`, as a
 /// fixed kebab-case name, or `None` when it converts the record or does not
-/// say. The Codex converter ([`CodexNoEventReason`]) and the AntiGravity
-/// converter ([`AntiGravityNoEventReason`]) name their reasons; with them
-/// the audit tells a record skipped by design from a lost one (FSA2 classes
-/// 1, 6 and 7, FSA2m class M9).
-pub(crate) fn no_event_reason(agent: SessionFileAgent, record: &Value) -> Option<&'static str> {
+/// know it. The record either projects to no event (Codex:
+/// [`CodexNoEventReason`]; AntiGravity: [`AntiGravityNoEventReason`]; Grok
+/// and Copilot) or is handed on only as `Unknown` events that keep its raw
+/// line (Claude Code, and Codex's turn, rollback and error markers:
+/// [`IgnoredRecordReason`]). With the reason, the audit counts the record as
+/// `ignored` rather than `unknown` or `no-event`, so that those two keep
+/// meaning "not recognised" and "lost" (FSA2 classes 1, 6, 7 and 10, FSA2m
+/// class M9).
+pub(crate) fn ignored_reason(agent: SessionFileAgent, record: &Value) -> Option<&'static str> {
     match agent {
-        SessionFileAgent::Codex => {
-            CodexSessionWatcher::no_event_reason(record).map(CodexNoEventReason::as_str)
-        }
+        SessionFileAgent::Codex => CodexSessionWatcher::no_event_reason(record)
+            .map(CodexNoEventReason::as_str)
+            .or_else(|| {
+                CodexSessionWatcher::carried_reason(record).map(IgnoredRecordReason::as_str)
+            }),
         SessionFileAgent::AntiGravity => {
             AntiGravitySessionWatcher::no_event_reason(record).map(AntiGravityNoEventReason::as_str)
         }
+        SessionFileAgent::ClaudeCode => {
+            ClaudeCodeSessionWatcher::ignored_reason(record).map(IgnoredRecordReason::as_str)
+        }
+        SessionFileAgent::Grok => {
+            GrokSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
+        }
+        SessionFileAgent::Copilot => {
+            CopilotSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
+        }
         _ => None,
+    }
+}
+
+/// [`ignored_reason`] for a file's records, record by record in file order.
+///
+/// The Gemini CLI converter ([`GeminiNoEventReason`]) needs the records
+/// before a record to name its reason, since a message Gemini CLI appended
+/// again converts only once, so this keeps a [`GeminiRecordReader`] across
+/// the file's records (FSA2m class M11); every other agent's reason comes
+/// from the record alone.
+#[derive(Debug, Default)]
+pub(crate) struct IgnoredReasons {
+    gemini: GeminiRecordReader,
+}
+
+impl IgnoredReasons {
+    /// The reason for the file's next record, `record`.
+    pub(crate) fn next(&mut self, agent: SessionFileAgent, record: &Value) -> Option<&'static str> {
+        match agent {
+            SessionFileAgent::Gemini => {
+                GeminiSessionWatcher::no_event_reason(&mut self.gemini, record)
+                    .map(GeminiNoEventReason::as_str)
+            }
+            _ => ignored_reason(agent, record),
+        }
     }
 }
 
@@ -454,6 +500,7 @@ pub(crate) fn scan_jsonl(
     mut reader: impl BufRead,
 ) -> std::io::Result<JsonlStructure> {
     let mut structure = JsonlStructure::default();
+    let mut reasons = IgnoredReasons::default();
     let mut interned: HashMap<String, usize> = HashMap::new();
     let mut offset = 0u64;
     let mut line = Vec::new();
@@ -476,7 +523,7 @@ pub(crate) fn scan_jsonl(
         let kind = match serde_json::from_str::<Value>(trimmed) {
             Ok(record) if record.is_object() => {
                 thread = ThreadLink::of(&record);
-                skip_reason = no_event_reason(agent, &record);
+                skip_reason = reasons.next(agent, &record);
                 if structure.version.is_none() {
                     structure.version = agent_version(agent, &record);
                 }
@@ -495,7 +542,7 @@ pub(crate) fn scan_jsonl(
             kind,
             unterminated,
             thread,
-            no_event_reason: skip_reason,
+            ignored_reason: skip_reason,
         });
     }
     Ok(structure)
@@ -576,6 +623,8 @@ mod tests {
             "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
             "v1",
             "totalAPIDurationWithoutRetries",
+            "$set",
+            "$rewindTo",
         ] {
             assert_eq!(identifier(kept), kept);
         }
@@ -587,6 +636,9 @@ mod tests {
             "ghp_0123456789abcdef",
             "toolu_011BtZrJJsWjJLHoUFym",
             "0start",
+            "$",
+            "$$set",
+            "$0",
             &"x".repeat(65),
         ] {
             assert_eq!(identifier(redacted), REDACTED, "{redacted}");

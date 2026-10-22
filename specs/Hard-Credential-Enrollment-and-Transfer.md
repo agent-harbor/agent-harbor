@@ -37,16 +37,16 @@ This specification defines two user-facing workflows in the credential-automatio
 
 ## Implementation Status
 
-| Component                                                                      | Status | Notes                                                                                                                                                                  |
-| ------------------------------------------------------------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/v1/login-capabilities/{provider}` and per-provider table             | ✓      | [`enrollment.rs`](../crates/ah-credentials/src/enrollment.rs), [`handlers/login.rs`](../crates/ah-rest-server/src/handlers/login.rs) (M16)                             |
-| `CreateLoginRequest` contract (`purpose`, `autonomy`, `enroll`)                | ✓      | [`ah-rest-api-contract`](../crates/ah-rest-api-contract), persisted per login request (M16)                                                                            |
-| WebUI Add-account consent step and progressive method picker                   | ✓      | Benefit headline, keep-signed-in toggle, Advanced method picker, transparency expander, Google DBSC notice (M16)                                                       |
-| Vault-bridge `ah credentials push` / `pull` / `sync`                           | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                           |
-| Post-login hard-credential enrollment drivers (`Passkey`, `Totp`, email)       | ◐      | M17: `ah credentials enroll` runs the passkey, TOTP and email drivers, verified hermetically ([§ 1.5.1](#151-m17-implementation-notes)); `setup-token` mint awaits M20 |
-| Multi-profile personal browser discovery, 1:1 vault sealing & batch token mint | ☐      | Planned (M20): `Local State` / `Preferences` metadata, 1:1 account + `SessionBundle` vault seal, batch `--mint-tokens`                                                 |
-| Automated email magic-link forwarding setup (Tier-1 playbooks + Tier-2 agent)  | ☐      | Planned (M23): `ForwardingSetupSession` auto-confirmation, shipped Gmail/M365/Fastmail/Proton playbooks, interactive `ah browser`/`desktop` agent                      |
-| Standalone `.ahc` bundle `export` / `import` and WebUI "Push to platform"      | ☐      | Planned (H4)                                                                                                                                                           |
+| Component                                                                      | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------ | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/login-capabilities/{provider}` and per-provider table             | ✓      | [`enrollment.rs`](../crates/ah-credentials/src/enrollment.rs), [`handlers/login.rs`](../crates/ah-rest-server/src/handlers/login.rs) (M16)                                                                                                                                                                                                                                             |
+| `CreateLoginRequest` contract (`purpose`, `autonomy`, `enroll`)                | ✓      | [`ah-rest-api-contract`](../crates/ah-rest-api-contract), persisted per login request (M16)                                                                                                                                                                                                                                                                                            |
+| WebUI Add-account consent step and progressive method picker                   | ✓      | Benefit headline, keep-signed-in toggle, Advanced method picker, transparency expander, Google DBSC notice (M16)                                                                                                                                                                                                                                                                       |
+| Vault-bridge `ah credentials push` / `pull` / `sync`                           | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs); M21 adds the tier policy ([`sync_policy.rs`](../crates/ah-cli/src/credentials/sync_policy.rs)): DBSC refusal, enrolled hard-factor objects, per-credential outcomes. `--dry-run` still previews object versions only, not the per-credential plan of 2.4 |
+| Post-login hard-credential enrollment drivers (`Passkey`, `Totp`, email)       | ◐      | M17: `ah credentials enroll` runs the passkey, TOTP and email drivers, verified hermetically ([§ 1.5.1](#151-m17-implementation-notes)); `setup-token` mint awaits M20                                                                                                                                                                                                                 |
+| Multi-profile personal browser discovery, 1:1 vault sealing & batch token mint | ☐      | Planned (M20): `Local State` / `Preferences` metadata, 1:1 account + `SessionBundle` vault seal, batch `--mint-tokens`                                                                                                                                                                                                                                                                 |
+| Automated email magic-link forwarding setup (Tier-1 playbooks + Tier-2 agent)  | ☐      | Planned (M23): `ForwardingSetupSession` auto-confirmation, shipped Gmail/M365/Fastmail/Proton playbooks, interactive `ah browser`/`desktop` agent                                                                                                                                                                                                                                      |
+| Standalone `.ahc` bundle `export` / `import` and WebUI "Push to platform"      | ☐      | Planned (H4)                                                                                                                                                                                                                                                                                                                                                                           |
 
 ---
 
@@ -370,8 +370,10 @@ start sessions immediately without running a cold-start login ceremony.
 Transfer uses sealed, versioned vault envelopes (never plaintext on the wire):
 
 - **Blind-relay sync (`ah credentials push` / `pull` / `sync`):** seals each registry entry into a
-  `RegistryVaultPayload` (`ah-registry-credential/v1`) and `SessionBundle` (`browser-session`)
-  under the vault's DEK/UMK and uploads ciphertext via `PUT /api/v1/vault/objects/{id}`
+  `RegistryVaultPayload` (`ah-registry-credential/v1`), each managed browser profile's session
+  cookies into the profile object (`ah-browser-profile-session/v1`; there is no separate
+  `browser-session` object) and each enrolled hard factor into an `ah-factor-credential/v1` object
+  (`acct/<account>/2fa-<label>`), all under the vault's DEK/UMK and uploads ciphertext via `PUT /api/v1/vault/objects/{id}`
   ([Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md#registry--vault-bridge-and-cross-executor-sync)).
 - **Standalone transfer bundle (`.ahc`, ☐ Planned H4):** a single sealed file
   `{schemaVersion, source, items[]}` re-encrypted under a transfer key where each item carries
@@ -410,7 +412,10 @@ plus a bulk **"Push accounts to platform"** button:
 - Envelopes are sealed end-to-end; neither the blind relay nor a `.ahc` bundle ever exposes
   plaintext credentials on the wire.
 - Every export, push, and import emits an audit event recording the actor, accounts, credential
-  kinds, and outcome.
+  kinds, and outcome. _As implemented (M21):_ the per-credential outcome report is the push/pull record,
+  and every decryption of an enrolled factor for sealing emits the `two_factor_secret_decrypted`
+  event (target `ah_audit`: provider, factor kind, account, response id; never the secret). A
+  per-push summary event naming the actor is not yet emitted.
 - `DeviceBound` (DBSC) browser sessions are **structurally excluded** — the export/migration path
   refuses them and records the `DroppedItem` reason.
 - `RotatingToken` credentials are excluded from default bulk sync and require explicit opt-in
@@ -488,3 +493,12 @@ Tracked in
 - [`crates/browser-credentials-migration/tests/session_migration.rs`](../crates/browser-credentials-migration/tests/session_migration.rs):
   verifies `Migratable` `SessionBundle` transfer across executors and structural refusal of
   `DeviceBound` (DBSC) sessions.
+- [`crates/ah-cli/tests/credentials_sync_policy_m21.rs`](../crates/ah-cli/tests/credentials_sync_policy_m21.rs):
+  M21 tier policy through the real `ah-rest-server` relay -- an issued token, a static key, an
+  `import --from-browser` session and an enrolled TOTP factor round-trip push to pull into the
+  target registry, vault, Agent Browser Profile and factor store; device-bound sessions are
+  refused on push and on pull with recorded dropped items; imported rotating logins stay local
+  until `--include-rotating`.
+- [`crates/ah-rest-server/tests/vault_objects_relay.rs`](../crates/ah-rest-server/tests/vault_objects_relay.rs):
+  the open server relays vault objects blind (verbatim opaque ciphertext, owner scoping, optimistic
+  concurrency).

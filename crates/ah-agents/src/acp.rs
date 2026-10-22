@@ -445,7 +445,9 @@ impl AgentExecutor for AcpAgent {
         }
 
         // opencode: Set up OpenCode data directory in session home
-        // OpenCode uses XDG directories, so it will automatically use $HOME/.local/share/opencode/
+        // OpenCode uses XDG directories on every platform, so with the session
+        // home as HOME (and XDG_DATA_HOME unset or pinned below it) it uses
+        // $HOME/.local/share/opencode/ (`ah_core::agent_paths`).
         if binary_name == "opencode" {
             if let Err(e) = crate::opencode::prepare_session_opencode_home(
                 &config.home_dir,

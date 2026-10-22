@@ -8,13 +8,41 @@ OpenCode stores session data for conversation resumption. The format is less doc
 
 ## Session Storage Location
 
-OpenCode uses platform-specific configuration directories:
+OpenCode keeps its sessions in its data directory, which follows the XDG base
+directories on **every** platform, Windows and macOS included (verified in the
+embedded bundles of the released binaries 1.14.51 to 1.18.31, and in the
+current source,
+[`packages/util/src/global-roots.ts`](https://github.com/anomalyco/opencode/blob/dev/packages/util/src/global-roots.ts),
+formerly `packages/opencode/src/global/index.ts` with the
+[`xdg-basedir`](https://github.com/sindresorhus/xdg-basedir/blob/main/index.js)
+package):
 
-| Platform | Location                                            |
-| -------- | --------------------------------------------------- |
-| Linux    | `~/.config/opencode/` or `~/.local/share/opencode/` |
-| macOS    | `~/Library/Application Support/opencode/`           |
-| Windows  | `%APPDATA%\opencode\` or `%LOCALAPPDATA%\opencode\` |
+```ts
+const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+// data dir: path.join(data, "opencode"); config: $XDG_CONFIG_HOME/opencode, …
+```
+
+| Directory | Location (all platforms)                                                       |
+| --------- | ------------------------------------------------------------------------------ |
+| Data      | `$XDG_DATA_HOME/opencode/` (default `~/.local/share/opencode/`)                |
+| Config    | `$XDG_CONFIG_HOME/opencode/` (default `~/.config/opencode/`)                   |
+| State     | `$XDG_STATE_HOME/opencode/` (default `~/.local/state/opencode/`)               |
+| Cache     | `$XDG_CACHE_HOME/opencode/` (default `~/.cache/opencode/`; `bin/` lives there) |
+
+An empty `XDG_DATA_HOME` counts as unset; a relative one is joined to
+OpenCode's working directory. There is no `~/Library/Application Support` or
+`%APPDATA%` default. On Windows `XDG_DATA_HOME` is commonly set to
+`%LOCALAPPDATA%` (eli-pc sets `XDG_DATA_HOME` and `XDG_CACHE_HOME` to
+`%LOCALAPPDATA%` and `XDG_CONFIG_HOME` to `%APPDATA%`), which puts the store at
+`%LOCALAPPDATA%\opencode\`; Agent Harbor's readers therefore read that
+directory on Windows as well as `$XDG_DATA_HOME/opencode` and
+`~/.local/share/opencode` (`opencode_data_dir_candidates` in
+`crates/ah-core/src/agent_paths.rs`).
+
+The data directory holds `opencode.db` (or `opencode-<channel>.db` for builds
+of a channel other than `latest`/`beta`/`prod`, unless
+`OPENCODE_DISABLE_CHANNEL_DB` is set; `OPENCODE_DB` names the file outright),
+the pre-SQLite `storage/` tree, `snapshot/`, `repos/`, `log/` and `auth.json`.
 
 ## Log Files
 
@@ -228,6 +256,44 @@ audit reported them as `orphan-tool-result` (80 on one host), and a round
 trip through Agent Harbor's own OpenCode writer reproduced it. The 1.1.x
 watcher also remembered a part as seen once its call was emitted, so a live
 watcher never delivered the result of a call it had seen running.
+
+### File parts
+
+A prompt's attachment is a part of `type: "file"` (`MessageV2.FilePart` in
+[`message-v2.ts`](https://github.com/sst/opencode/blob/v1.0.105/packages/opencode/src/session/message-v2.ts)):
+`mime`, an optional `filename`, a `url`, and, for an `@` mention, a `source`
+of `{type: "file", path, text: {value, start, end}}` or a `symbol` source
+(`path`, `range`, `name`, `kind`, `text`):
+
+```json
+{
+  "type": "file",
+  "mime": "text/plain",
+  "filename": "README",
+  "url": "file:///work/project/README",
+  "source": {
+    "type": "file",
+    "path": "/work/project/README",
+    "text": { "value": "@README", "start": 8, "end": 15 }
+  }
+}
+```
+
+The attachment's content is not in the part. When the prompt is sent,
+OpenCode expands a `file:` text file or directory into `synthetic` text
+parts written beside the file part: "Called the Read tool with the
+following input: {…}" and the tool's output (`SessionPrompt.prompt` in
+[`prompt.ts`](https://github.com/sst/opencode/blob/v1.0.105/packages/opencode/src/session/prompt.ts));
+those convert as the prompt's text. An image or a PDF keeps its bytes in the
+part, as a `data:<mime>;base64,…` `url`.
+
+Both readers convert a file part to a message of its message's role whose
+text is a reference to the attachment, `[attached file: <filename>, <mime>,
+<path>]`; the path is `source.path`, else the `file:` URL's path, and a
+`data:` URL becomes `inline data`, so an attachment's bytes never reach the
+AHR text or the index (the raw part keeps them). Until FSA2m both readers
+made it an `Unknown` entry: the fleet audit reported one on m4 (OpenCode
+1.0.105, `source.type=file type=file`).
 
 ## Storage Migration: JSON Storage and SQLite Stores
 

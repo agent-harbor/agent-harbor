@@ -759,7 +759,7 @@
 
 ** M7: Credentials on every executor
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M5
    :complexity: large
    :requires: os.linux

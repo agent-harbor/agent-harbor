@@ -6961,98 +6961,105 @@ pub(crate) fn windows_fd_open(
     let open_target = {
         let daemon_guard = daemon.lock().unwrap();
         let core_guard = daemon_guard.core.lock().unwrap();
-        core_guard.fd_open_windows_resolve_target_with_attributes(
+        // A file the open creates is left for this daemon's own open below
+        // to make, so the handle the program writes through is the one that
+        // created it, as on the host (`create_pending`).
+        core_guard.fd_open_windows_resolve_target_for_open(
             caller_pid,
             &host_path,
             flags,
             windows_open.map_or(0, |open| open.file_attributes),
         )
     };
-    let (backstore_path, reparse_tag, file_index, overlay_created) = match open_target {
-        Ok(target) => (
-            target.path,
-            target.reparse_tag,
-            target.file_index,
-            target.created,
-        ),
-        Err(e) => {
-            use agentharborfs_core::error::FsError;
-            // A missing directory on the way — not a missing last
-            // component — is a missing path on Windows
-            // (`STATUS_OBJECT_PATH_NOT_FOUND`); see `path_error_to_errno`.
-            let errno = {
-                let daemon_guard = daemon.lock().unwrap();
-                let core_guard = daemon_guard.core.lock().unwrap();
-                path_error_to_errno(&core_guard, &PID::new(caller_pid), &e, &host_path)
-            };
-            if errno == agentharborfs_proto::PATH_NOT_FOUND_ERRNO {
-                return Response::error(
-                    format!(
-                        "fd_open(windows): a directory on the way to '{}' is missing",
-                        path_str
+    let (backstore_path, reparse_tag, file_index, overlay_created, create_pending) =
+        match open_target {
+            Ok(target) => (
+                target.path,
+                target.reparse_tag,
+                target.file_index,
+                target.created,
+                target.create_pending,
+            ),
+            Err(e) => {
+                use agentharborfs_core::error::FsError;
+                // A missing directory on the way — not a missing last
+                // component — is a missing path on Windows
+                // (`STATUS_OBJECT_PATH_NOT_FOUND`); see `path_error_to_errno`.
+                let errno = {
+                    let daemon_guard = daemon.lock().unwrap();
+                    let core_guard = daemon_guard.core.lock().unwrap();
+                    path_error_to_errno(&core_guard, &PID::new(caller_pid), &e, &host_path)
+                };
+                if errno == agentharborfs_proto::PATH_NOT_FOUND_ERRNO {
+                    return Response::error(
+                        format!(
+                            "fd_open(windows): a directory on the way to '{}' is missing",
+                            path_str
+                        ),
+                        Some(errno),
+                    );
+                }
+                // Translate the structured FsError into the same POSIX errno the
+                // Unix flow uses on the wire.  The shim translates from POSIX
+                // errno to Win32 GetLastError on its end.
+                let (msg, errno) = match e {
+                    FsError::AccessDenied => (
+                        format!("fd_open(windows): access denied for path '{}'", path_str),
+                        13u32,
                     ),
-                    Some(errno),
-                );
-            }
-            // Translate the structured FsError into the same POSIX errno the
-            // Unix flow uses on the wire.  The shim translates from POSIX
-            // errno to Win32 GetLastError on its end.
-            let (msg, errno) = match e {
-                FsError::AccessDenied => (
-                    format!("fd_open(windows): access denied for path '{}'", path_str),
-                    13u32,
-                ),
-                FsError::NotFound => (format!("fd_open(windows): not found '{}'", path_str), 2u32),
-                FsError::ReadOnlyFilesystem => (
-                    format!("fd_open(windows): read-only filesystem for '{}'", path_str),
-                    30u32,
-                ),
-                FsError::AlreadyExists => (
-                    format!("fd_open(windows): already exists '{}'", path_str),
-                    17u32,
-                ),
-                FsError::NameTooLong => (
-                    format!("fd_open(windows): name too long '{}'", path_str),
-                    36u32,
-                ),
-                FsError::Unsupported => (
-                    format!("fd_open(windows): unsupported open of '{}'", path_str),
-                    posix_errno::EIO,
-                ),
-                // `FORWARDING_UNAVAILABLE`, the last rung of the copy-up
-                // ladder in `AgentHarborFS-Core.md` § "Interpose / FD
-                // forwarding control-plane".  This is a *negotiation
-                // outcome*, not a failure: the shim is expected to open
-                // this one file through the mounted AgentHarborFS volume
-                // (KBP) instead — see `AgentHarborFS-Core.md:54` and
-                // `AgentHarborFS-Core-Testing.md` T8.  It therefore gets
-                // its own wire errno, distinct from the `EIO` that
-                // `Unsupported` carries; collapsing the two is what made
-                // a >`max_copy_bytes` first open a hard `EIO` on Windows
-                // and T8 unimplementable there.
-                FsError::ForwardingUnavailable => (
-                    format!(
-                        "fd_open(windows): FORWARDING_UNAVAILABLE for '{}' \
+                    FsError::NotFound => {
+                        (format!("fd_open(windows): not found '{}'", path_str), 2u32)
+                    }
+                    FsError::ReadOnlyFilesystem => (
+                        format!("fd_open(windows): read-only filesystem for '{}'", path_str),
+                        30u32,
+                    ),
+                    FsError::AlreadyExists => (
+                        format!("fd_open(windows): already exists '{}'", path_str),
+                        17u32,
+                    ),
+                    FsError::NameTooLong => (
+                        format!("fd_open(windows): name too long '{}'", path_str),
+                        36u32,
+                    ),
+                    FsError::Unsupported => (
+                        format!("fd_open(windows): unsupported open of '{}'", path_str),
+                        posix_errno::EIO,
+                    ),
+                    // `FORWARDING_UNAVAILABLE`, the last rung of the copy-up
+                    // ladder in `AgentHarborFS-Core.md` § "Interpose / FD
+                    // forwarding control-plane".  This is a *negotiation
+                    // outcome*, not a failure: the shim is expected to open
+                    // this one file through the mounted AgentHarborFS volume
+                    // (KBP) instead — see `AgentHarborFS-Core.md:54` and
+                    // `AgentHarborFS-Core-Testing.md` T8.  It therefore gets
+                    // its own wire errno, distinct from the `EIO` that
+                    // `Unsupported` carries; collapsing the two is what made
+                    // a >`max_copy_bytes` first open a hard `EIO` on Windows
+                    // and T8 unimplementable there.
+                    FsError::ForwardingUnavailable => (
+                        format!(
+                            "fd_open(windows): FORWARDING_UNAVAILABLE for '{}' \
                          (over interpose.max_copy_bytes with no clone-capable \
                          backstore); the shim should fall back to the mounted \
                          AgentHarborFS volume for this file",
-                        path_str
+                            path_str
+                        ),
+                        agentharborfs_core::error::FORWARDING_UNAVAILABLE_ERRNO,
                     ),
-                    agentharborfs_core::error::FORWARDING_UNAVAILABLE_ERRNO,
-                ),
-                // Every other variant keeps its own errno (`ENOTDIR` for a
-                // file in the middle of a path, `ELOOP` for a link cycle,
-                // …) rather than collapsing to `EIO`, which the shim can
-                // only report as `ERROR_IO_DEVICE` — the M1 symptom of
-                // Windows-Sandbox-Transparency M1 (symbolic links in the workspace).
-                _ => (
-                    format!("fd_open(windows): {:?} for '{}'", e, path_str),
-                    fs_error_to_errno(&e),
-                ),
-            };
-            return Response::error(msg, Some(errno));
-        }
-    };
+                    // Every other variant keeps its own errno (`ENOTDIR` for a
+                    // file in the middle of a path, `ELOOP` for a link cycle,
+                    // …) rather than collapsing to `EIO`, which the shim can
+                    // only report as `ERROR_IO_DEVICE` — the M1 symptom of
+                    // Windows-Sandbox-Transparency M1 (symbolic links in the workspace).
+                    _ => (
+                        format!("fd_open(windows): {:?} for '{}'", e, path_str),
+                        fs_error_to_errno(&e),
+                    ),
+                };
+                return Response::error(msg, Some(errno));
+            }
+        };
 
     // 3. Build a CreateFileW invocation matching the access intent the shim
     //    requested, in the share modes (RWS) that interpose mode requires
@@ -7105,8 +7112,17 @@ pub(crate) fn windows_fd_open(
         }
     }
     let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // A file the overlay left for this open to make (`create_pending`) is
+    // made by it — `CREATE_NEW` for an exclusive create, `CREATE_ALWAYS` /
+    // `OPEN_ALWAYS` otherwise, each of which creates a missing file — so the
+    // handle the program gets is the creating one. Between the resolver's
+    // answer and this open the overlay already has the name and the
+    // backstore not yet the file; another process's open in that window
+    // sees what the host shows a racing open: the name not there yet
+    // (`ERROR_FILE_NOT_FOUND`), or, if it makes the file first, this
+    // exclusive create colliding.
     let creation_disposition = if create && excl {
-        if overlay_created.is_some() {
+        if overlay_created.is_some() && !create_pending {
             // The overlay decided the exclusive create — a workspace or an
             // overlay-backed cache object: it failed `AlreadyExists` for an
             // object either layer has and made a missing one at

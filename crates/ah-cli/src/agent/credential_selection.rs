@@ -14,8 +14,8 @@
 
 use ah_credentials::config::{ConfiguredAccount, EffectiveRepoLlmPolicy};
 use ah_credentials::{
-    Account, AccountCandidate, AccountRegistry, AgentSoftware, CredentialsConfig,
-    LiveSessionCounts, PolicyWeights, RateLimitInfo, SelectionStrategy, advance_and_save,
+    Account, AccountCandidate, AccountLimits, AccountRegistry, AgentSoftware, CredentialsConfig,
+    LimitSnapshotSource, LiveSessionCounts, PolicyWeights, SelectionStrategy, advance_and_save,
     candidates_with_live_counts, filter_candidates_by_repo_policy, load_rotation_state,
     select_assignments, select_assignments_with_repo_policy,
 };
@@ -105,6 +105,8 @@ impl std::fmt::Display for SelectionReason {
 /// * `config` - Credentials configuration containing the strategy setting
 /// * `agent` - The agent type to select credentials for
 /// * `active_accounts` - List of active accounts for this agent (pre-filtered)
+/// * `limits` - The accounts' usage windows (the account limits store in
+///   production; `specs/Account-Limits-Dashboard.md`, milestone AL9)
 ///
 /// # Returns
 /// The selected credential and the reason for selection.
@@ -112,8 +114,9 @@ pub async fn select_credential(
     config: &CredentialsConfig,
     agent: &AgentSoftware,
     active_accounts: &[Account],
+    limits: &dyn LimitSnapshotSource,
 ) -> Result<SelectedCredential> {
-    select_credential_with_repo_policy(config, agent, active_accounts, None).await
+    select_credential_with_repo_policy(config, agent, active_accounts, None, limits).await
 }
 
 /// [`select_credential`] constrained by the session's repository LLM policy
@@ -138,6 +141,7 @@ pub async fn select_credential_with_repo_policy(
     agent: &AgentSoftware,
     active_accounts: &[Account],
     repo_policy: Option<&EffectiveRepoLlmPolicy>,
+    limits: &dyn LimitSnapshotSource,
 ) -> Result<SelectedCredential> {
     select_credential_with_load(
         config,
@@ -145,6 +149,7 @@ pub async fn select_credential_with_repo_policy(
         active_accounts,
         repo_policy,
         &LiveSessionCounts::new(),
+        limits,
     )
     .await
 }
@@ -153,13 +158,15 @@ pub async fn select_credential_with_repo_policy(
 /// counts of the daemon session registry (`RAR4`): the scored strategy
 /// (`SelectionStrategy::Auto`) weighs each candidate by its real load — the
 /// rolling-cap risk term and the per-account concurrency cap — instead of
-/// assuming no other session runs on it.
+/// assuming no other session runs on it. `limits` gives the accounts' usage
+/// windows, which the scored and highest-limit strategies read.
 pub async fn select_credential_with_load(
     config: &CredentialsConfig,
     agent: &AgentSoftware,
     active_accounts: &[Account],
     repo_policy: Option<&EffectiveRepoLlmPolicy>,
     live_session_counts: &LiveSessionCounts,
+    limits: &dyn LimitSnapshotSource,
 ) -> Result<SelectedCredential> {
     if active_accounts.is_empty() {
         anyhow::bail!("No active accounts available for {:?}", agent);
@@ -170,6 +177,8 @@ pub async fn select_credential_with_load(
                 .iter()
                 .map(|account| AccountCandidate {
                     account: account.clone(),
+                    // Only the policy filter reads these candidates.
+                    limits: AccountLimits::default(),
                     concurrent_sessions: 0,
                 })
                 .collect();
@@ -206,13 +215,23 @@ pub async fn select_credential_with_load(
     // the best preferred tier present.
     match config.selection_strategy {
         SelectionStrategy::Auto => {
-            select_via_policy(config, agent, &permitted, repo_policy, live_session_counts).await
+            select_via_policy(
+                config,
+                agent,
+                &permitted,
+                repo_policy,
+                live_session_counts,
+                limits,
+            )
+            .await
         }
         strategy => {
             let tier = best_preferred_tier(&permitted, repo_policy);
             match strategy {
                 SelectionStrategy::RoundRobin => select_round_robin(config, agent, &tier).await,
-                SelectionStrategy::HighestLimit => select_highest_limit(config, agent, &tier).await,
+                SelectionStrategy::HighestLimit => {
+                    select_highest_limit(config, agent, &tier, limits).await
+                }
                 SelectionStrategy::Default | SelectionStrategy::Auto => {
                     select_most_recently_used(&tier)
                 }
@@ -253,13 +272,14 @@ async fn select_via_policy(
     active_accounts: &[Account],
     repo_policy: Option<&EffectiveRepoLlmPolicy>,
     live_session_counts: &LiveSessionCounts,
+    limits: &dyn LimitSnapshotSource,
 ) -> Result<SelectedCredential> {
     let weights = PolicyWeights::default();
     let rotation = load_rotation_state(config)
         .await
         .context("Failed to load rotation state for scored-policy selection")?;
     let candidates: Vec<AccountCandidate> =
-        candidates_with_live_counts(active_accounts, live_session_counts);
+        candidates_with_live_counts(active_accounts, live_session_counts, limits);
     let now = Utc::now();
     let assignments = match repo_policy {
         Some(policy) => select_assignments_with_repo_policy(
@@ -400,17 +420,19 @@ async fn select_round_robin(
 
 /// Select account with the highest remaining quota.
 ///
-/// Uses cached telemetry data from M6 auto-verification. When no limit data
-/// is available for any account, falls back to round-robin.
+/// Reads each account's usage window from `limits` (the account limits
+/// store in production). When no limit data is available for any account,
+/// falls back to round-robin.
 async fn select_highest_limit(
     config: &CredentialsConfig,
     agent: &AgentSoftware,
     accounts: &[Account],
+    limits: &dyn LimitSnapshotSource,
 ) -> Result<SelectedCredential> {
     // Collect accounts with their remaining quota
     let mut accounts_with_limits: Vec<(&Account, Option<u64>)> = accounts
         .iter()
-        .map(|a| (a, compute_remaining_quota(&a.telemetry.rate_limits)))
+        .map(|a| (a, compute_remaining_quota(&limits.account_limits(a))))
         .collect();
 
     // Check if any account has limit data
@@ -421,7 +443,7 @@ async fn select_highest_limit(
         warn!(
             agent = %agent.cli_arg(),
             "No limit data available for any account, falling back to round-robin. \
-             Run 'ah credentials verify' to populate usage data."
+             Run 'ah credentials refresh-usage' to populate usage data."
         );
         let count = accounts.len();
         let index = advance_and_save(config, agent, count)
@@ -480,11 +502,11 @@ async fn select_highest_limit(
     })
 }
 
-/// Compute remaining quota from rate limit info.
-///
-/// Returns `requests_remaining` if available.
-fn compute_remaining_quota(rate_limits: &Option<RateLimitInfo>) -> Option<u64> {
-    rate_limits.as_ref().and_then(|rl| rl.requests_remaining)
+/// Compute an account's remaining quota: `requests_remaining` of its usage
+/// window ([`AccountLimits::usage_window`]: the weekly window, else the rolling
+/// 5-hour one), if available.
+fn compute_remaining_quota(limits: &AccountLimits) -> Option<u64> {
+    limits.usage_window().and_then(|rl| rl.requests_remaining)
 }
 
 /// Mark an account as used after selection.
@@ -520,8 +542,9 @@ pub async fn peek_round_robin_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_credentials::{AccountStatus, RateLimitInfo};
-    use chrono::Utc;
+    use ah_credentials::account_limits::WindowKind;
+    use ah_credentials::{AccountStatus, InMemoryLimitSnapshots, RateLimitInfo};
+    use chrono::{DateTime, Utc};
     use tempfile::TempDir;
 
     fn make_test_config(temp_dir: &TempDir) -> CredentialsConfig {
@@ -537,15 +560,34 @@ mod tests {
         account
     }
 
-    fn make_account_with_limit(name: &str, agent: AgentSoftware, remaining: u64) -> Account {
-        let mut account = make_account(name, agent);
-        account.telemetry.rate_limits = Some(RateLimitInfo {
+    /// No account has an observed usage window.
+    fn no_usage() -> InMemoryLimitSnapshots {
+        InMemoryLimitSnapshots::new()
+    }
+
+    /// An active account with `remaining` of 1000 requests left, resetting at
+    /// `reset_at`, its usage seeded into `limits` as the weekly and rolling
+    /// 5-hour windows. Before the account limits store (AL9) one merged
+    /// `telemetry.rate_limits` snapshot fed both, so every expected choice
+    /// below is unchanged.
+    fn make_account_with_limit(
+        limits: &mut InMemoryLimitSnapshots,
+        name: &str,
+        agent: AgentSoftware,
+        remaining: u64,
+        reset_at: Option<DateTime<Utc>>,
+    ) -> Account {
+        let account = make_account(name, agent);
+        let reading = RateLimitInfo {
             requests_limit: Some(1000),
             requests_remaining: Some(remaining),
-            reset_at: None,
+            reset_at,
             usage_percent: None,
             ..RateLimitInfo::default()
-        });
+        };
+        for kind in [WindowKind::Weekly, WindowKind::Rolling5h] {
+            limits.insert(agent, name, kind, "", reading.clone());
+        }
         account
     }
 
@@ -568,6 +610,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
+        let limits = no_usage();
         config.selection_strategy = SelectionStrategy::RoundRobin;
 
         let accounts = vec![
@@ -577,19 +620,27 @@ mod tests {
         ];
 
         // First selection: should get account-1 (index 0)
-        let sel1 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let sel1 = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert_eq!(sel1.account.name, "account-1");
 
         // Second selection: should get account-2 (index 1)
-        let sel2 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let sel2 = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert_eq!(sel2.account.name, "account-2");
 
         // Third selection: should get account-3 (index 2)
-        let sel3 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let sel3 = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert_eq!(sel3.account.name, "account-3");
 
         // Fourth selection: should wrap to account-1 (index 0)
-        let sel4 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let sel4 = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert_eq!(sel4.account.name, "account-1");
     }
 
@@ -602,6 +653,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
+        let limits = no_usage();
         config.selection_strategy = SelectionStrategy::RoundRobin;
 
         // Only active accounts passed in
@@ -611,9 +663,15 @@ mod tests {
         ];
 
         // Should cycle between the two active accounts only
-        let sel1 = select_credential(&config, &AgentSoftware::Codex, &accounts).await.unwrap();
-        let sel2 = select_credential(&config, &AgentSoftware::Codex, &accounts).await.unwrap();
-        let sel3 = select_credential(&config, &AgentSoftware::Codex, &accounts).await.unwrap();
+        let sel1 = select_credential(&config, &AgentSoftware::Codex, &accounts, &limits)
+            .await
+            .unwrap();
+        let sel2 = select_credential(&config, &AgentSoftware::Codex, &accounts, &limits)
+            .await
+            .unwrap();
+        let sel3 = select_credential(&config, &AgentSoftware::Codex, &accounts, &limits)
+            .await
+            .unwrap();
 
         assert_eq!(sel1.account.name, "active-1");
         assert_eq!(sel2.account.name, "active-2");
@@ -626,12 +684,14 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
+        let limits = no_usage();
         config.selection_strategy = SelectionStrategy::RoundRobin;
 
         let accounts = vec![make_account("only-one", AgentSoftware::Claude)];
 
-        let selection =
-            select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let selection = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
 
         assert_eq!(selection.account.name, "only-one");
         assert!(matches!(selection.reason, SelectionReason::OnlyAccount));
@@ -650,16 +710,18 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
+        let mut limits = no_usage();
         config.selection_strategy = SelectionStrategy::HighestLimit;
 
         let accounts = vec![
-            make_account_with_limit("low", AgentSoftware::Claude, 100),
-            make_account_with_limit("high", AgentSoftware::Claude, 900),
-            make_account_with_limit("medium", AgentSoftware::Claude, 500),
+            make_account_with_limit(&mut limits, "low", AgentSoftware::Claude, 100, None),
+            make_account_with_limit(&mut limits, "high", AgentSoftware::Claude, 900, None),
+            make_account_with_limit(&mut limits, "medium", AgentSoftware::Claude, 500, None),
         ];
 
-        let selection =
-            select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let selection = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
 
         assert_eq!(selection.account.name, "high");
         assert!(matches!(
@@ -678,11 +740,12 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
+        let mut limits = no_usage();
         config.selection_strategy = SelectionStrategy::HighestLimit;
 
         let mut accounts = vec![
-            make_account_with_limit("recent", AgentSoftware::Codex, 500),
-            make_account_with_limit("older", AgentSoftware::Codex, 500),
+            make_account_with_limit(&mut limits, "recent", AgentSoftware::Codex, 500, None),
+            make_account_with_limit(&mut limits, "older", AgentSoftware::Codex, 500, None),
         ];
 
         // Make "older" have an older last_used time
@@ -692,7 +755,9 @@ mod tests {
         accounts[0].created = accounts[0].last_used - chrono::Duration::hours(1);
         accounts[1].created = accounts[1].last_used - chrono::Duration::hours(1);
 
-        let selection = select_credential(&config, &AgentSoftware::Codex, &accounts).await.unwrap();
+        let selection = select_credential(&config, &AgentSoftware::Codex, &accounts, &limits)
+            .await
+            .unwrap();
 
         // Should pick "older" because it was used less recently
         assert_eq!(selection.account.name, "older");
@@ -708,6 +773,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
+        let limits = no_usage();
         config.selection_strategy = SelectionStrategy::HighestLimit;
 
         // Accounts without any limit data
@@ -718,15 +784,21 @@ mod tests {
         ];
 
         // First selection - fallback to round-robin
-        let sel1 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let sel1 = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert!(matches!(
             sel1.reason,
             SelectionReason::FallbackRoundRobin { .. }
         ));
 
         // Should cycle through accounts
-        let sel2 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
-        let sel3 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let sel2 = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
+        let sel3 = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
 
         // Verify cycling (exact order depends on starting index)
         let names: Vec<_> = [sel1, sel2, sel3].iter().map(|s| s.account.name.clone()).collect();
@@ -741,15 +813,17 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
+        let mut limits = no_usage();
         config.selection_strategy = SelectionStrategy::HighestLimit;
 
         let accounts = vec![
             make_account("no-data", AgentSoftware::Claude),
-            make_account_with_limit("has-data", AgentSoftware::Claude, 100),
+            make_account_with_limit(&mut limits, "has-data", AgentSoftware::Claude, 100, None),
         ];
 
-        let selection =
-            select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let selection = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
 
         // Should prefer account with limit data even if remaining is low
         assert_eq!(selection.account.name, "has-data");
@@ -765,6 +839,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let config = make_test_config(&temp_dir);
+        let limits = no_usage();
         // selection_strategy defaults to Default
 
         let mut accounts = vec![
@@ -781,8 +856,9 @@ mod tests {
         // Sort by last_used descending (as active_accounts_for_agent would)
         accounts.sort_by(|a, b| b.last_used.cmp(&a.last_used));
 
-        let selection =
-            select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let selection = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
 
         assert_eq!(selection.account.name, "newer");
         assert!(matches!(
@@ -801,10 +877,11 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let config = make_test_config(&temp_dir);
+        let limits = no_usage();
 
         let accounts: Vec<Account> = vec![];
 
-        let result = select_credential(&config, &AgentSoftware::Claude, &accounts).await;
+        let result = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits).await;
         assert!(result.is_err());
     }
 
@@ -847,6 +924,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
+        let limits = no_usage();
         config.selection_strategy = SelectionStrategy::Auto;
 
         let accounts = vec![
@@ -854,7 +932,9 @@ mod tests {
             make_account("b", AgentSoftware::Claude),
             make_account("c", AgentSoftware::Claude),
         ];
-        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert!(
             ["a", "b", "c"].contains(&selected.account.name.as_str()),
             "Auto must pick one of the active accounts; got {:?}",
@@ -887,17 +967,29 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
+        let mut limits = no_usage();
         config.selection_strategy = SelectionStrategy::Auto;
 
-        let mut low = make_account_with_limit("low-headroom", AgentSoftware::Claude, 10);
-        low.telemetry.rate_limits.as_mut().unwrap().reset_at =
-            Some(Utc::now() + chrono::Duration::hours(5));
-        let mut high = make_account_with_limit("high-headroom", AgentSoftware::Claude, 900);
-        high.telemetry.rate_limits.as_mut().unwrap().reset_at =
-            Some(Utc::now() + chrono::Duration::hours(5));
+        let reset_at = Some(Utc::now() + chrono::Duration::hours(5));
+        let low = make_account_with_limit(
+            &mut limits,
+            "low-headroom",
+            AgentSoftware::Claude,
+            10,
+            reset_at,
+        );
+        let high = make_account_with_limit(
+            &mut limits,
+            "high-headroom",
+            AgentSoftware::Claude,
+            900,
+            reset_at,
+        );
 
         let accounts = vec![low, high];
-        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert_eq!(
             selected.account.name, "high-headroom",
             "Auto must prefer the higher-headroom account when telemetry is present; got {:?}",
@@ -914,6 +1006,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
+        let limits = no_usage();
         config.selection_strategy = SelectionStrategy::Auto;
 
         let future = Utc::now() + chrono::Duration::hours(1);
@@ -923,7 +1016,9 @@ mod tests {
         b.telemetry.next_verify_after = Some(future);
 
         let accounts = vec![a, b];
-        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert!(
             matches!(
                 selected.reason,
@@ -943,10 +1038,13 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
+        let limits = no_usage();
         config.selection_strategy = SelectionStrategy::Auto;
 
         let accounts = vec![make_account("solo", AgentSoftware::Claude)];
-        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert_eq!(selected.account.name, "solo");
         assert!(matches!(selected.reason, SelectionReason::OnlyAccount));
     }
@@ -1031,11 +1129,9 @@ mod tests {
             .expect("an unconstrained repository permits every account")
         }
 
-        fn healthy(name: &str, remaining: u64) -> Account {
-            let mut account = make_account_with_limit(name, AgentSoftware::Claude, remaining);
-            account.telemetry.rate_limits.as_mut().unwrap().reset_at =
-                Some(Utc::now() + chrono::Duration::hours(5));
-            account
+        fn healthy(limits: &mut InMemoryLimitSnapshots, name: &str, remaining: u64) -> Account {
+            let reset_at = Some(Utc::now() + chrono::Duration::hours(5));
+            make_account_with_limit(limits, name, AgentSoftware::Claude, remaining, reset_at)
         }
 
         fn cooling_down(mut account: Account, last_used_hours_ago: i64) -> Account {
@@ -1045,14 +1141,11 @@ mod tests {
             account
         }
 
-        fn candidates(accounts: &[Account]) -> Vec<AccountCandidate> {
-            accounts
-                .iter()
-                .map(|account| AccountCandidate {
-                    account: account.clone(),
-                    concurrent_sessions: 0,
-                })
-                .collect()
+        fn candidates(
+            accounts: &[Account],
+            limits: &InMemoryLimitSnapshots,
+        ) -> Vec<AccountCandidate> {
+            candidates_with_live_counts(accounts, &LiveSessionCounts::new(), limits)
         }
 
         fn names(assignments: &[ah_credentials::AccountAssignment]) -> Vec<&str> {
@@ -1077,7 +1170,10 @@ mod tests {
             registry.save().await.unwrap();
         }
 
-        fn resolution(policy: &EffectiveRepoLlmPolicy) -> AccountResolutionConfig {
+        fn resolution(
+            policy: &EffectiveRepoLlmPolicy,
+            limits: &InMemoryLimitSnapshots,
+        ) -> AccountResolutionConfig {
             AccountResolutionConfig {
                 explicit_account: None,
                 agent: AgentSoftware::Claude,
@@ -1085,6 +1181,7 @@ mod tests {
                 task_account_hint: None,
                 repo_policy: Some(policy.clone()),
                 live_session_counts: Default::default(),
+                limit_snapshots: std::sync::Arc::new(limits.clone()),
                 persisted_affinity: None,
             }
         }
@@ -1112,9 +1209,10 @@ mod tests {
             let now = Utc::now();
 
             // personal-claude has far more headroom than corp-claude.
-            let personal = healthy("personal-claude", 900);
-            let corp = healthy("corp-claude", 100);
-            let corp_2 = healthy("corp-claude-2", 100);
+            let mut limits = InMemoryLimitSnapshots::new();
+            let personal = healthy(&mut limits, "personal-claude", 900);
+            let corp = healthy(&mut limits, "corp-claude", 100);
+            let corp_2 = healthy(&mut limits, "corp-claude-2", 100);
             let all = [&personal, &corp, &corp_2];
             let policy = corporate_policy(&all, None);
             assert_eq!(
@@ -1133,10 +1231,15 @@ mod tests {
             let mut config = make_test_config(&temp_dir);
             config.selection_strategy = SelectionStrategy::Auto;
             let only_personal = vec![personal.clone()];
-            let error =
-                select_credential_with_repo_policy(&config, &agent, &only_personal, Some(&policy))
-                    .await
-                    .expect_err("a lone personal account is refused for the corporate repository");
+            let error = select_credential_with_repo_policy(
+                &config,
+                &agent,
+                &only_personal,
+                Some(&policy),
+                &limits,
+            )
+            .await
+            .expect_err("a lone personal account is refused for the corporate repository");
             log.append(format!("(1) select_credential: {error:#}"));
             assert_eq!(refusal(&error).candidates, vec!["personal-claude"]);
             assert_eq!(
@@ -1145,7 +1248,7 @@ mod tests {
             );
             assert_eq!(refusal(&error).governed_repositories, vec![CORPORATE_REPO]);
             let error = select_assignments_with_repo_policy(
-                &candidates(&only_personal),
+                &candidates(&only_personal, &limits),
                 1,
                 &weights,
                 &rotation,
@@ -1158,7 +1261,7 @@ mod tests {
             // Through the launch resolver, with the account on disk: refused,
             // and no fallback to ambient environment credentials.
             registry_with(&config, &only_personal).await;
-            let error = resolve_account(&config, &resolution(&policy))
+            let error = resolve_account(&config, &resolution(&policy, &limits))
                 .await
                 .expect_err("resolve_account fails closed");
             log.append(format!("(1) resolve_account: {error:#}"));
@@ -1166,7 +1269,7 @@ mod tests {
             // An explicit --account personal-claude is refused as well.
             let explicit = AccountResolutionConfig {
                 explicit_account: Some("personal-claude".to_string()),
-                ..resolution(&policy)
+                ..resolution(&policy, &limits)
             };
             let error = resolve_account(&config, &explicit)
                 .await
@@ -1187,7 +1290,7 @@ mod tests {
             // Unconstrained selection would hand the session to personal-claude.
             assert_eq!(
                 names(&select_assignments(
-                    &candidates(&cooling),
+                    &candidates(&cooling, &limits),
                     1,
                     &weights,
                     &rotation,
@@ -1198,7 +1301,7 @@ mod tests {
             );
             assert!(
                 select_assignments_with_repo_policy(
-                    &candidates(&cooling),
+                    &candidates(&cooling, &limits),
                     1,
                     &weights,
                     &rotation,
@@ -1214,10 +1317,15 @@ mod tests {
             setup_storage(&temp_dir).await;
             let mut config = make_test_config(&temp_dir);
             config.selection_strategy = SelectionStrategy::Auto;
-            let selected =
-                select_credential_with_repo_policy(&config, &agent, &cooling, Some(&policy))
-                    .await
-                    .expect("falls back within the permitted accounts");
+            let selected = select_credential_with_repo_policy(
+                &config,
+                &agent,
+                &cooling,
+                Some(&policy),
+                &limits,
+            )
+            .await
+            .expect("falls back within the permitted accounts");
             log.append(format!(
                 "(2) select_credential: {} ({})",
                 selected.account.name, selected.reason
@@ -1232,7 +1340,7 @@ mod tests {
                 selected.reason
             );
             registry_with(&config, &cooling).await;
-            match resolve_account(&config, &resolution(&policy)).await.expect("resolves") {
+            match resolve_account(&config, &resolution(&policy, &limits)).await.expect("resolves") {
                 ResolvedCredentials::Account(account) => assert_eq!(account.name, "corp-claude"),
                 ResolvedCredentials::EnvironmentFallback => panic!("expected corp-claude"),
             }
@@ -1243,7 +1351,7 @@ mod tests {
             assert_eq!(
                 names(
                     &select_assignments_with_repo_policy(
-                        &candidates(&pair),
+                        &candidates(&pair, &limits),
                         1,
                         &weights,
                         &rotation,
@@ -1260,12 +1368,12 @@ mod tests {
             let mut config = make_test_config(&temp_dir);
             config.selection_strategy = SelectionStrategy::Auto;
             let selected =
-                select_credential_with_repo_policy(&config, &agent, &pair, Some(&policy))
+                select_credential_with_repo_policy(&config, &agent, &pair, Some(&policy), &limits)
                     .await
                     .expect("selects");
             assert_eq!(selected.account.name, "corp-claude");
             registry_with(&config, &pair).await;
-            match resolve_account(&config, &resolution(&policy)).await.expect("resolves") {
+            match resolve_account(&config, &resolution(&policy, &limits)).await.expect("resolves") {
                 ResolvedCredentials::Account(account) => assert_eq!(account.name, "corp-claude"),
                 ResolvedCredentials::EnvironmentFallback => panic!("expected corp-claude"),
             }
@@ -1273,7 +1381,9 @@ mod tests {
             // `preferred-accounts`: with two permitted corporate accounts, the
             // preferred corp-claude-2 wins although corp-claude has more
             // headroom and personal-claude the most.
-            let mut roomy_corp = healthy("corp-claude", 600);
+            // corp-claude's usage differs in this scenario only.
+            let mut three_limits = limits.clone();
+            let mut roomy_corp = healthy(&mut three_limits, "corp-claude", 600);
             roomy_corp.last_used = Utc::now();
             let three = vec![personal.clone(), roomy_corp, corp_2.clone()];
             let preferring = corporate_policy(&all, Some("corp-claude-2"));
@@ -1281,7 +1391,7 @@ mod tests {
             assert_eq!(
                 names(
                     &select_assignments_with_repo_policy(
-                        &candidates(&three),
+                        &candidates(&three, &three_limits),
                         1,
                         &weights,
                         &rotation,
@@ -1303,10 +1413,15 @@ mod tests {
                 setup_storage(&temp_dir).await;
                 let mut config = make_test_config(&temp_dir);
                 config.selection_strategy = strategy;
-                let selected =
-                    select_credential_with_repo_policy(&config, &agent, &three, Some(&preferring))
-                        .await
-                        .expect("selects");
+                let selected = select_credential_with_repo_policy(
+                    &config,
+                    &agent,
+                    &three,
+                    Some(&preferring),
+                    &three_limits,
+                )
+                .await
+                .expect("selects");
                 assert_eq!(selected.account.name, "corp-claude-2", "{strategy:?}");
             }
             // Without a preference the scored policy picks the roomier
@@ -1314,7 +1429,7 @@ mod tests {
             assert_eq!(
                 names(
                     &select_assignments_with_repo_policy(
-                        &candidates(&three),
+                        &candidates(&three, &three_limits),
                         1,
                         &weights,
                         &rotation,
@@ -1334,7 +1449,7 @@ mod tests {
             assert_eq!(
                 names(
                     &select_assignments_with_repo_policy(
-                        &candidates(&pair),
+                        &candidates(&pair, &limits),
                         1,
                         &weights,
                         &rotation,
@@ -1350,19 +1465,25 @@ mod tests {
             setup_storage(&temp_dir).await;
             let mut config = make_test_config(&temp_dir);
             config.selection_strategy = SelectionStrategy::Auto;
-            let selected = select_credential_with_repo_policy(&config, &agent, &pair, Some(&open))
-                .await
-                .expect("selects");
+            let selected =
+                select_credential_with_repo_policy(&config, &agent, &pair, Some(&open), &limits)
+                    .await
+                    .expect("selects");
             log.append(format!(
                 "negative control: {} ({})",
                 selected.account.name, selected.reason
             ));
             assert_eq!(selected.account.name, "personal-claude");
             assert!(matches!(selected.reason, SelectionReason::Policy { .. }));
-            let selected =
-                select_credential_with_repo_policy(&config, &agent, &only_personal, Some(&open))
-                    .await
-                    .expect("the lone account is permitted");
+            let selected = select_credential_with_repo_policy(
+                &config,
+                &agent,
+                &only_personal,
+                Some(&open),
+                &limits,
+            )
+            .await
+            .expect("the lone account is permitted");
             assert!(matches!(selected.reason, SelectionReason::OnlyAccount));
         }
     }

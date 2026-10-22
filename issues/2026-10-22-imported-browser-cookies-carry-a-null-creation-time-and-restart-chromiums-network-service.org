@@ -1,0 +1,41 @@
+#+TITLE: Imported browser cookies carry a null creation time, which makes Chromium's network service restart and stall requests
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (fixed in the same Credential-Automation M20 chunk-3 change that found it)
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor on branch =credential-acquisition=, Nix dev-shell Chromium 147, found by the first real-browser run of the CDP consent mint
+  :area: crates/ah-cli/src/credentials/import_browser.rs (=bundle_cookies=)
+  :END:
+
+* Observed
+
+=bundle_cookies= wrote every imported cookie with =created: 0= and
+=last_accessed: 0=. When a real Chromium (with a DevTools client attached) later
+sent such a cookie, its log showed =Invalid message:
+VALIDATION_ERROR_DESERIALIZATION_FAILED ... network.mojom.CookieAccessObserver=
+followed by =Network service crashed or was terminated, restarting service.=
+After the restart, in-flight and following requests (a form POST, a =fetch=)
+stalled until the browser was closed. The first navigation succeeded, so the
+failure looked random.
+
+* Expected
+
+An imported managed profile must be usable by a real browser: =specs/Browser-Session-Migration.md=
+§ "Collector B" has the browser read the moved cookies natively. A cookie with
+no creation time is not a valid Chromium cookie.
+
+* Evidence
+
+- The Chromium verbose log (=--enable-logging --v=1=) of a failing run.
+- After stamping the import time as the creation and last-access time, the
+  real-Chromium tests in =crates/ah-cli/tests/credentials_mint_cdp.rs= pass
+  repeatedly; before it they failed about three runs in four.
+
+* Resolution
+
+=bundle_cookies= stamps =Utc::now()= as =created= and =last_accessed=. The
+fixture cookies written by the new test also carry real times.
+
+Regression test: =e2e_imported_and_refreshed_cookies_carry_a_nonzero_creation_time=
+in =crates/ah-cli/tests/credentials_import_from_browser.rs= (fails with =created: 0=).

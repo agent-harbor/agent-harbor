@@ -64,3 +64,16 @@
   =overage= row of a real account, which settles the live header shape. Add
   a classifier fixture with a rejected =5h= and a rejected =overage= whose
   reset is a month away, asserting the 5-hour reset.
+
+* Note (2026-10-22, AL9)
+
+  Not fixed by AL9: the fix needs the spec decision above and the live
+  overage row from AL2's NEEDS-LIVE step. AL9 added a third reader with the
+  same rule: when a 429 carries no reset, the proxy's cached reset fallback
+  takes the window whose limit holds longest in the account limits store
+  (=AccountLimitRecorder::exhausted_window= in
+  =crates/llm-api-proxy/src/account_limits.rs=). It and =availability()= both
+  go through =ah_account_limits::latest_held_window=
+  (=crates/ah-account-limits/src/freshness.rs=), so a fix there corrects both;
+  =classify_upstream_fault='s header path (=exhausted_windows= in
+  =crates/ah-credentials/src/limit_reset.rs=) must be changed alongside.

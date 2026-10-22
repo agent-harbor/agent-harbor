@@ -590,11 +590,14 @@ Each is a documented skip; `ah session-file audit` reports it with
 | `EPHEMERAL_MESSAGE`, `KNOWLEDGE_ARTIFACTS`, `DIRECTORY_RULES`              | `injected-context`          | Context the harness injects for one model call (reminders, knowledge items, rule files), not a turn.                                                                                                                            |
 | `PLANNER_RESPONSE`, `USER_INPUT`, `ASK_QUESTION` with no text and no calls | `empty-step`                | A step whose content was cleared (`status` `CLEARED`) or never generated. It used to convert to `Unknown`, and the result of the call it had made was orphaned.                                                                 |
 | `CODE_ACKNOWLEDGEMENT` without feedback                                    | `code-acknowledgement`      | The user accepted or rejected an edit in the IDE; the decision has no text. Written feedback converts to a user message.                                                                                                        |
+| `SYSTEM_MESSAGE`                                                           | `injected-context`          | Prompt scaffolding the harness injects (60% of a transcript's steps), not a turn.                                                                                                                                               |
+| `CHECKPOINT`                                                               | `compaction-summary`        | The summary `agy` writes when it truncates the context: a model-written digest of earlier steps of this conversation, which the transcript holds in full.                                                                       |
+| `ERROR_MESSAGE` that answers no call                                       | `error-notice`              | An internal model-retry diagnostic (`error`), neither the user's nor the model's message.                                                                                                                                       |
 
-`SYSTEM_MESSAGE`, `CHECKPOINT` and `ERROR_MESSAGE` also convert to no event;
-their decision is FSA2's class 10 and they carry no reason name yet. In a
-store, an `ERROR_MESSAGE` whose `metadata.tool_call` names a call is that
-call's failed result.
+The last three were decided in FSA2 round E (FSA1 class 10); FSA1 found them
+on four Linux hosts without a reason. In a store, an `ERROR_MESSAGE` whose
+`metadata.tool_call` names a call is that call's failed result, and
+converts. The import audit counts every step in this table as `ignored`.
 
 ### Pairing calls with their results
 

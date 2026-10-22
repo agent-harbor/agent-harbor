@@ -40,7 +40,7 @@
 //! | GitHub Copilot | `<COPILOT_HOME or ~/.copilot>/session-state/<session-id>/events.jsonl` |
 //! | Goose | `<goose sessions dir>/sessions.db` (current, shared SQLite/WAL) or legacy `YYYYMMDD_HHMMSS.jsonl` (platform-specific directory; see `ah_core::agent_paths`) |
 //! | Grok Build | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
-//! | OpenCode 1.1.x | `~/.local/share/opencode/storage/session/{projectID}/ses_*.json` |
+//! | OpenCode | `<data>/opencode.db` (current) or `<data>/storage/session/{projectID}/ses_*.json` (1.1.x), `<data>` = `$XDG_DATA_HOME/opencode` on every platform (default `~/.local/share/opencode`; see `ah_core::agent_paths`) |
 //! | AntiGravity (`agy`) | `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` (complete) or `transcript.jsonl` (lossy: long fields elided); `<root>` is `antigravity-cli` by default, else the `--app_data_dir` value (`antigravity-cli/brain/<id>` is then a symlink into it) |
 //!
 //! Note: OpenCode 1.1.x uses a multi-file format where session files only contain
@@ -81,6 +81,7 @@ pub mod copilot;
 pub mod gemini;
 pub mod goose;
 pub mod grok;
+pub mod ignored;
 pub mod one_shot;
 #[cfg(test)]
 mod one_shot_tests;
@@ -108,9 +109,13 @@ pub use agy::{AntiGravityNoEventReason, AntiGravitySessionWatcher};
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::{CodexNoEventReason, CodexSessionWatcher};
 pub use copilot::CopilotSessionWatcher;
-pub use gemini::GeminiSessionWatcher;
+pub use gemini::{
+    GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher, is_legacy_session_document,
+    is_migrated_legacy_session_document, legacy_session_document_records,
+};
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
+pub use ignored::IgnoredRecordReason;
 pub use one_shot::{holds_recognized_records, read_complete_session_file};
 pub use opencode::{OpenCodeSessionWatcher, OpenCodeSqliteSession, OpenCodeSqliteSessionRow};
 pub use opencode_index::{
@@ -997,6 +1002,45 @@ impl ParentChainGate {
     }
 }
 
+/// Whether `path_str` (with `/` separators) is a session file in an OpenCode
+/// data directory, wherever that directory is.
+///
+/// OpenCode's data directory is `$XDG_DATA_HOME/opencode` on every platform
+/// (`~/.local/share/opencode` by default, `%LOCALAPPDATA%\opencode` on a
+/// Windows host that sets `XDG_DATA_HOME` to `%LOCALAPPDATA%`; see
+/// `ah_core::agent_paths`), so its location is arbitrary and only its name
+/// and inner layout identify it. Accepted, under a directory named exactly
+/// `opencode`:
+///
+/// - `opencode.db`, or `opencode-<channel>.db` of another release channel's
+///   builds (the SQLite store of OpenCode >= 1.2;
+///   [`opencode_index::is_opencode_sqlite_store_name`]);
+/// - `storage/session/<projectID>/ses_*.json` (OpenCode 1.1.x);
+/// - `sessions/<session-id>.json` (older OpenCode).
+fn is_opencode_store_path(path_str: &str) -> bool {
+    let data_dir = format!("/{}/", ah_core::agent_paths::OPENCODE_APP_DIR_NAME);
+    // A leading `/` lets a relative path that starts at the data directory
+    // match as well.
+    let rooted = if path_str.starts_with('/') {
+        std::borrow::Cow::Borrowed(path_str)
+    } else {
+        std::borrow::Cow::Owned(format!("/{path_str}"))
+    };
+    let Some((before_name, file_name)) = rooted.rsplit_once('/') else {
+        return false;
+    };
+    if opencode_index::is_opencode_sqlite_store_name(file_name) {
+        return format!("{before_name}/").ends_with(&data_dir);
+    }
+    file_name.ends_with(".json")
+        && [
+            format!("{data_dir}storage/session/"),
+            format!("{data_dir}sessions/"),
+        ]
+        .iter()
+        .any(|layout| rooted.contains(layout.as_str()))
+}
+
 /// Infer the agent type from a session file path.
 ///
 /// This function examines the file path to determine which agent created
@@ -1108,28 +1152,12 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Goose;
     }
 
-    // OpenCode SQLite stores: ~/.local/share/opencode/opencode.db, or
-    // opencode-<channel>.db for a build of another release channel
-    // (opencode-stable.db, opencode-local.db, …); see
-    // `opencode_index::is_opencode_sqlite_store_name`.
-    if path_str.contains(".local/share/opencode/")
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(opencode_index::is_opencode_sqlite_store_name)
-    {
-        return AgentType::OpenCode;
-    }
-
-    // OpenCode 1.1.x: ~/.local/share/opencode/storage/session/{projectID}/ses_*.json
-    // The session files are named with a "ses_" prefix.
-    if path_str.contains(".local/share/opencode/storage/session/") && path_str.ends_with(".json") {
-        return AgentType::OpenCode;
-    }
-
-    // OpenCode (legacy): ~/.local/share/opencode/sessions/<session-id>.json
-    // Keep for backwards compatibility with older OpenCode versions.
-    if path_str.contains(".local/share/opencode/sessions/") && path_str.ends_with(".json") {
+    // OpenCode: its SQLite stores (`opencode.db`, or `opencode-<channel>.db`
+    // for a build of another release channel; see
+    // `opencode_index::is_opencode_sqlite_store_name`) and session JSON files
+    // under any data directory named `opencode` (`~/.local/share/opencode`,
+    // `$XDG_DATA_HOME/opencode`, `%LOCALAPPDATA%\opencode`).
+    if is_opencode_store_path(&path_str) {
         return AgentType::OpenCode;
     }
 
@@ -1469,6 +1497,64 @@ mod tests {
             let result = infer_agent_type_from_path(Path::new(path));
             assert_eq!(result, AgentType::OpenCode, "Failed for path: {}", path);
         }
+    }
+
+    /// OpenCode stores outside `~/.local/share` (FSA2w W1): on Windows a host
+    /// that sets `XDG_DATA_HOME=%LOCALAPPDATA%` keeps OpenCode's store at
+    /// `%LOCALAPPDATA%\opencode`, and any `XDG_DATA_HOME` moves it on every
+    /// platform. The audit's discovery recognizes OpenCode files by this
+    /// inference alone, so before the fix such a store was never discovered.
+    /// Windows separators are classified on every host (paths may come from
+    /// another machine), and look-alikes that are not an OpenCode data
+    /// directory stay unknown.
+    #[test]
+    fn test_infer_agent_type_opencode_outside_the_xdg_default() {
+        let log_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/session-watchers")
+            .join(uuid::Uuid::new_v4().to_string())
+            .join("infer_agent_type_opencode_outside_the_xdg_default.log");
+        let opencode = [
+            r"C:\Users\dev\AppData\Local\opencode\opencode.db",
+            r"C:\Users\dev\AppData\Local\opencode\opencode-stable.db",
+            r"C:\Users\dev\AppData\Local\opencode\opencode-local.db",
+            r"C:\Users\dev\AppData\Local\opencode\storage\session\global\ses_123.json",
+            r"C:\Users\dev\AppData\Local\opencode\sessions\session-123.json",
+            "C:/Users/dev/AppData/Local/opencode/opencode.db",
+            "/srv/xdg-data/opencode/opencode.db",
+            "/srv/xdg-data/opencode/storage/session/0123abcd/ses_456.json",
+            "opencode/opencode.db",
+        ];
+        let not_opencode = [
+            // The store's name, outside a data directory named `opencode`.
+            r"C:\Users\dev\AppData\Local\notopencode\opencode.db",
+            "/srv/data/opencode.db",
+            "/srv/data/opencode-old/opencode.db",
+            // Other files of the data directory.
+            r"C:\Users\dev\AppData\Local\opencode\storage\message\ses_1\msg_1.json",
+            r"C:\Users\dev\AppData\Local\opencode\storage\part\msg_1\prt_1.json",
+            r"C:\Users\dev\AppData\Local\opencode\storage\session_diff\ses_1.json",
+            r"C:\Users\dev\AppData\Local\opencode\models.json",
+            r"C:\Users\dev\AppData\Local\opencode\other.db",
+        ];
+        let mut log = String::new();
+        let mut misclassified = Vec::new();
+        for (paths, expect_opencode) in [(&opencode[..], true), (&not_opencode[..], false)] {
+            for path in paths {
+                let result = infer_agent_type_from_path(Path::new(path));
+                log.push_str(&format!("{path} => {result:?}\n"));
+                if (result == AgentType::OpenCode) != expect_opencode {
+                    misclassified.push(*path);
+                }
+            }
+        }
+        let written = std::fs::create_dir_all(log_path.parent().expect("log dir"))
+            .and_then(|()| std::fs::write(&log_path, &log));
+        assert!(
+            misclassified.is_empty(),
+            "misclassified {misclassified:?}; log: {} ({} bytes, written: {written:?})",
+            log_path.display(),
+            log.len()
+        );
     }
 
     #[test]

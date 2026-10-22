@@ -362,6 +362,27 @@ function AccountCard(props: { card: AccountCardModel; focused: boolean }) {
       </For>
 
       <section class="border-t border-bdr pt-3" aria-label="Credential">
+        {/* The CLI's CREDENTIAL kind and SOFT/HARD badge, in words (AL4b). */}
+        <Show when={props.card.credentialSummary}>
+          {summary => (
+            <p
+              class="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-secondary"
+              data-testid={`account-limits-credential-summary-${testId()}`}
+            >
+              <Show when={summary().agentLabel}>
+                <span
+                  class="font-medium text-primary"
+                  data-testid={`account-limits-agent-credential-${testId()}`}
+                >
+                  {summary().agentLabel}
+                </span>
+              </Show>
+              <span data-testid={`account-limits-soft-hard-${testId()}`}>
+                Soft: {summary().softLabel} · Hard: {summary().hardLabel}
+              </span>
+            </p>
+          )}
+        </Show>
         <Show
           when={props.card.credential}
           fallback={

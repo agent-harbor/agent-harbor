@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA2 (nixos-ci-bare-002): a synthetic fixture, a failing test and a fix for each of FSA1's classes 1–11 (class 12 is FSA6's), then re-run the audit (high-mem-server included); FSA2m (m4) and FSA2w (eli-pc) can start; FSA3 continues on gpu-server-002
-:last_updated: 2026-10-21
-:current_milestone: FSA2
+:next_steps: FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m (m4) and FSA2w (eli-pc) continue elsewhere; FSA3 continues on gpu-server-002; this host (nixos-ci-bare-002) continues with FSA7 and FSA7b, which depend on FSA3 and FSA4
+:last_updated: 2026-10-22
+:current_milestone: FSA3
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
 :END:
 
@@ -650,20 +650,34 @@ hosts.
 
 ** FSA2: Converter fixes from the Linux stores
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: FSA1
 :complexity: large
 :END:
 
 *** Deliverables
-- [ ] For every failure class in FSA1's reports:
+- [x] For every failure class in FSA1's reports:
   - a minimal, anonymised synthetic fixture reproducing its essence;
   - a test that fails on it;
   - the fix, in =ah-agents= / =ah-cli=.
-- [ ] Unknown record types are converted, or carried as raw AHR records with
+
+  Done in rounds A–F. Classes 6 and 7 needed no fix: their tests pin the
+  decision, and the fleet re-run shows no =paired=no= prompt copy. Class 12
+  is FSA6's (FSA1). Round F added the three classes its first pass found.
+- [x] Unknown record types are converted, or carried as raw AHR records with
   the reason documented in Native-Session-Migration.md or the format's
   research doc. They are never silently dropped.
-- [ ] A re-run of the audit shows zero parse failures, panics and conversion
+
+  Met. Every unknown type is converted, or ignored under a reason
+  documented in Native-Session-Migration.md R2 ("Records not converted by
+  design") and the format's research doc, and the fleet re-run counts no
+  =unknown= record on any host (round F). Nothing is silently dropped: an
+  ignored record is still handed on live as an =Unknown= event that keeps
+  its raw line. The raw-record kind in the AHR, and the import carrying the
+  ignored records in it, are FSA3's deliverable in the operator's plan
+  (FSA3: "Records the converter does not understand become raw AHR
+  records"; its verification: "the unknown record carried raw").
+- [x] A re-run of the audit shows zero parse failures, panics and conversion
   failures on every Linux host audited in FSA1. The before and after tables
   go in Implementation Details.
 
@@ -671,11 +685,11 @@ hosts.
 - test_name: just test-rust-package-focused ah-agents
   file: Justfile
   description: The new per-signature fixture tests pass; the existing session parser and migration suites stay green
-  status: pending
+  status: passing 2026-10-22; 1663 of 1671 passed after the rebase onto 6cf868af2, the 8 failures the known baseline (6 live_anti_halting, 2 sandbox network)
 - test_name: just test-rust-package-focused ah-cli --test session_migration_cli
   file: Justfile
   description: Native-Session-Migration's trap and requirement tests still pass
-  status: pending
+  status: passing 2026-10-22; 50 passed, 0 failed (after the rebase onto 6cf868af2)
 
 *** Implementation Details
 
@@ -1642,6 +1656,526 @@ to =tests/session_file_audit.rs=; both tests kept): =ah-agents= 1629 of
 binaries 65 of 65, =ah-cli= lib filters 455 of 456 (the 1 known), clippy
 =-D warnings= on =ah-agents= and =ah-cli= clean.
 
+**** Round E (2026-10-22): records not converted by design, class 10
+
+*Inventory.* Aggregates only, from the record signatures of round D's
+report on this host and the FSA1 reports of the seven remote hosts (the
+latter predate FSA2m, so they still hold the Codex items FSA2m converted).
+Every =unknown= class, and every =no-event= class without a reason, falls
+in one of the rows below; none is left over.
+
+| agent | records (type families) | versions | this host (round D) | fleet (FSA1, 7 hosts) | decision |
+|-+-+-+-+-+-|
+| claude-code | =api-request=, =-blob=, =-shape= | 2.1.170–2.1.300 | 63,676 | 187,371 | ignored, =api-request-log= |
+| claude-code | 14 =attachment= kinds of runtime state (=total_tokens_reminder=, =environment=, =date=, …) | 2.1.170–2.1.300 | 40,038 | 441,414 | ignored, =runtime-state= |
+| claude-code | 12 session-state types (=last-prompt=, =mode=, =ai-title=, =pr-link=, …) | 2.1.170–2.1.300 | 19,525 | 221,461 | ignored, =session-metadata=; =pr-link= with a URL *converted* in review: metadata-only =SessionInfo= |
+| claude-code | =queue-operation= | 2.1.170–2.1.300 | 8,739 | 163,839 | ignored, =queue-log= |
+| claude-code | 10 =attachment= kinds of instructions and listings | 2.1.170–2.1.300 | 7,515 | 43,142 | ignored, =instructions= |
+| claude-code | 10 =system= subtypes (=turn_duration=, =stop_hook_summary=, …) | 2.1.170–2.1.300 | 2,708 | 20,569 | ignored, =ui-notice= |
+| claude-code | =attachment/queued_command= | 2.1.170–2.1.300 | 2,281 | 29,338 | *converted*: user message |
+| claude-code | 12 =attachment= kinds of injected context (=hook_*=, =file=, =edited_text_file=, …) | 2.1.170–2.1.300 | 2,211 | 178,783 | ignored, =injected-context= |
+| claude-code | =file-history-snapshot=, =-delta= | 2.1.170–2.1.300 | 411 | 5,693 | ignored, =file-history= |
+| claude-code | =user= with no text block | 2.1.220 | 0 | 3 | ignored, =empty-content=, if its blocks are images only |
+| codex | =event_msg/task_complete= | 0.128.0–0.162.1 | 1 | 6,538 | ignored, =turn-boundary= (kept =Unknown=) |
+| codex | =custom_tool_call*=, =agent_message=, =web_search_call=, =tool_search_*= | 0.137.0–0.162.1 | 0 | 509,825 | converted by FSA2m (=dbb81516f=) |
+| grok | =backend_tool_call= (=web_search=) | unrecorded | 0 | 2 | *converted*: call and result |
+| grok | =system=, =reasoning= without summary (no-event) | unrecorded | 0 | 10 | ignored, =instructions=, =unreadable-reasoning= |
+| anti-gravity | =SYSTEM_MESSAGE=, =CHECKPOINT=, =ERROR_MESSAGE= (no-event) | unrecorded | 0 | 559 | ignored, =injected-context=, =compaction-summary=, =error-notice= |
+| copilot | =system.message=, =assistant.turn_*=, =session.model_change=, =session.shutdown=, =session.error= (no-event) | 1.0.40 | 0 | 34 | ignored, =instructions=, =ui-event=, =runtime-state=, =error-notice= |
+
+*How the decisions were made.* Structure was surveyed read-only: key paths
+and value types through =jq=, enum-like values (=operation=, =reason=,
+=origin.kind=) only when identifier-shaped, and counts of whether a
+record's text also occurs in a converted record of the same file, computed
+in place. No value was printed. Grok's two records were surveyed over SSH
+on gpu-server-002 (key paths and types only, a throw-away =known_hosts=).
+Claude Code 2.1.300's bundle classifies every record type when it loads a
+transcript (=user=, =assistant=, =system=, =attachment= are the transcript;
+the rest are "last wins" session state or logs); that table, next to
+=linkSessionToPR=, is the basis for =session-metadata= and the logs.
+- =queued_command= is input that reached the model while a turn ran (a
+  typed prompt, a background task's notification, a continuation). None of
+  the 2,281 on this host is also a =user= record, so it was a lost prompt.
+- =queue-operation= is the queue's log. Every queued typed prompt (282) is
+  also a converted prompt. About 2,200 of 3,300 task notifications appear
+  only there: they were delivered through an attachment Claude Code does
+  not write, so a resumed Claude Code session does not see them either.
+  Decided as =queue-log=; *flagged for review* below.
+- =last-prompt= is a truncated copy (the first 40 characters of all 3,860
+  are in a converted prompt).
+- =pr-link= (=prNumber=, =prUrl=, =prRepository=) is session metadata, and
+  23 of the 24 linked PR URLs on this host appear nowhere else in their
+  transcript. It is not a conversation event, so it is ignored as
+  =session-metadata=; keeping it with the session's provenance from the raw
+  record is FSA3's (Goal 3), and the PR search (FSA5, FSA9) depends on it.
+- Grok =backend_tool_call= (=kind.tool_type=, =id=, =status=,
+  =action.{type,query,sources[].url}=) is a server-side web search, done as
+  Codex's hosted =web_search_call=.
+
+*Fix.*
+- =crates/ah-agents/src/session_watchers/ignored.rs= (new):
+  =IgnoredRecordReason=, the shared reason names.
+- =claude_code.rs=: the =queued_command= attachment converts to a user
+  message (string prompt, or the text blocks of a block prompt);
+  =ClaudeCodeSessionWatcher::ignored_reason= names the reason of every
+  decided record, from explicit lists, so an undecided type, =system=
+  subtype or attachment kind keeps no reason. Ignored records are still
+  handed on as =Unknown= events with their raw line (no live behaviour
+  change). =ClaudeSessionEntry= gains =attachment=.
+- =codex.rs=: =CodexSessionWatcher::carried_reason= for the records kept as
+  =Unknown= on purpose (=task_complete= and =<turn_aborted>=
+  =turn-boundary=, =thread_rolled_back= =rollback=, =error= =error-notice=).
+- =agy.rs=: =SYSTEM_MESSAGE= =injected-context=, =CHECKPOINT=
+  =compaction-summary=, =ERROR_MESSAGE= answering no call =error-notice=.
+- =grok.rs=: =backend_tool_call= converts to a =ToolUse= (the action without
+  its sources) and its =ToolResult= (the sources' URLs; the status without
+  sources; failed when =failed= or =error=); =no_event_reason= for =system=,
+  encrypted-only =reasoning= and text-less =user=.
+- =copilot.rs=: =no_event_reason= for the six Copilot 1.0.40 types above
+  and text-less messages.
+- The audit (=structure.rs=, =session_audit.rs=, =report.rs=): a record with
+  a reason is the new kind =ignored=, its signature keeping =reason=<name>=
+  (and any loss marker), counted in =ignored_records= and listed in its own
+  text table. It is not unaccounted. A Codex =paired=no= prompt copy stays
+  =no-event=. So =unknown= is what no reader recognises and =no-event= what
+  may have been lost. This also moves Codex's and AntiGravity's reasoned
+  no-event records (rounds B, FSA2m) to =ignored=.
+
+*Fixtures and tests.* Synthetic:
+=crates/ah-agents/tests/fixtures/claude-code/records-not-converted.jsonl=
+(one record of every decided type, subtype and kind, two =queued_command=
+shapes, the two =empty-content= shapes),
+=crates/ah-cli/tests/fixtures/claude-code/queued-command.jsonl= and
+=crates/ah-cli/tests/fixtures/grok/backend-tool-call/chat_history.jsonl=.
+New tests:
+- =ah-agents=: =claude_code::tests::class10_queued_command_attachments_convert_to_user_messages=,
+  =class10_every_record_not_converted_names_its_reason= (and that undecided
+  types, subtypes and kinds name none);
+  =codex::tests::class10_turn_rollback_and_error_markers_name_their_reason=;
+  =agy::tests::class10_system_checkpoint_and_error_steps_name_their_reason=;
+  =grok::tests::class10_backend_tool_call_converts_to_a_call_and_its_result=,
+  =class10_records_without_an_event_name_their_reason=;
+  =copilot::tests::class10_records_without_an_event_name_their_reason=.
+- =ah-cli= lib: =session_audit::tests::class10_records_not_converted_by_design_are_ignored_not_unknown=;
+  =session_file_cmd::tests::class10_a_queued_prompt_converts_and_survives_a_round_trip=
+  and =class10_a_grok_backend_tool_call_converts_and_survives_a_round_trip=
+  (each through Agent Harbor's own writer and back).
+- Integration, through the real =ah=:
+  =session_file_audit::class10_records_not_converted_by_design_are_ignored_by_reason=
+  (ignored by reason, two undecided records still =unknown=, the secret
+  marker absent from text and JSON).
+- Updated to the new kind: =every_line_lands_in_exactly_one_kind=,
+  =codex_records_skipped_by_design_carry_the_converters_reason=,
+  =planted_faults_are_counted_per_file_and_never_leak_content= (its unknown
+  record is now an undecided type; the =summary= record is ignored),
+  =codex_record_shapes_from_the_fleet_read_without_parse_failures=,
+  =codex_freeform_and_hosted_tool_items_convert_and_pair=,
+  =antigravity_trajectory_stores_are_discovered_once_and_convert=.
+
+Failing first: with every fix undone in place at once (the
+=queued_command= arm, the =backend_tool_call= arm, each reason function
+returning nothing, and the audit's =ignored= kind never assigned), all 7
+new =ah-agents= tests failed, and 10 of the =ah-cli= tests above (the 3 new
+lib tests, the new integration test and the 6 updated ones).
+
+*This host (nixos-ci-bare-002).* This round's =ah= (a dev-shell build),
+=nice -n 19 ionice -c3 ah session-file audit --json --jobs 2=, report
+=~/.local/state/fsa-corpus/audit/nixos-ci-bare-002-roundE.json=, against
+round D's. Live Claude Code 2.1.300 transcripts grew in between; 2.1.280's
+82 sessions are unchanged but for 3 records.
+
+| run | sessions | records | converted | failures | unknown | no-event | ignored | unaccounted sessions |
+|-+-+-+-+-+-+-+-+-|
+| round D | 524 | 254052 | 106939 | 0 | 147105 | 8 | — | 366 |
+| round E | 540 | 263706 | 112976 | 0 | 0 | 0 | 150730 | 0 |
+
+Claude Code 2.1.280: converted 33,794 → 35,020 and AHR events 21,987 →
+23,213, the 1,226 =queued_command= prompts it held; =unknown= 26,836 → 0.
+Ignored by reason: =api-request-log= 66,882, =runtime-state= 41,434,
+=session-metadata= 20,101, =queue-log= 8,897, =instructions= 7,963,
+=ui-notice= 2,764, =injected-context= 2,256, =file-history= 424; Codex 9
+(=instructions= 3, =runtime-state= 2, =ui-event= 2, =injected-context= 1,
+=turn-boundary= 1).
+
+Runs on this host (=MemoryMax=31G=), on =origin/agents= =c727f25e1= plus
+this round:
+- =ah-agents= (mock-agent built first): 1644 of 1652 pass. The 8 failures
+  are the known ones (6 =live_anti_halting=, 2 sandbox network).
+- =ah-core=: 808 of 808 pass.
+- =ah-cli= =--test session_file_audit --test session_migration_cli --test
+  fm1_recorder_fusion_e2e --test sc8_in_vm_recording --test
+  direct_session_activity=: 67 of 67 pass.
+- =ah-cli= lib, =session_=, =native_session=, =ahr=, =tool_result=, =c2_=,
+  =class8= to =class11= and =grok_summary=: 458 of 459 pass. The 1 failure
+  is the known =an_account_that_can_read_the_daemons_secrets_is_refused=.
+- clippy (=ah-agents=, =ah-cli=, all targets, =-D warnings=) and =prek= on
+  the changed files are clean.
+
+Specs and docs amended: Native-Session-Migration.md R2 ("Records not
+converted by design", with the table by format);
+Fleet-Session-Archive.md §6 (the =ignored= kind; reasons for every
+format); CLI/session.md (=ah session-file audit=); the research docs of
+Claude Code ("Records not converted by design"), Codex ("Event messages"),
+AntiGravity ("Steps that convert to no event") and Grok ("Entry types",
+"Backend tool call structure").
+
+*Open* (as left by the round; resolved in the review below).
+- =pr-link=: converted in review (=SessionInfo= with =pr_url=).
+  =fork-context-ref= is FSA3's parent link (its deliverable now says so);
+  =remote_session_change.pr= names no PR (attribution text).
+- Queue-only task notifications: kept =queue-log= in review, with the
+  grounds recorded; FSA3's deliverable now says ignored records are
+  carried raw.
+- The 3 Claude Code 2.1.220 =user= records: image-only, per arch's FSA1
+  signature, so =empty-content=.
+- The remote hosts' reports still predate this round; FSA2's final reruns
+  measure them.
+
+*Review (adversarial pass).* Aggregates only; structure read with =jq=
+key paths and character-class skeletons, no value printed.
+- =pr-link= *converted*. 24 of 25 linked PR URLs on this host occur in no
+  other record of their transcript (sub-agent transcripts included), and
+  the AHR has no raw-record kind, so as =ignored= the URL reached neither
+  the AHR nor the index. The AHR already has the fitting carrier:
+  =SessionInfo= (tag 5), whose =metadata= is free-form session metadata,
+  and §4 indexes session metadata. A =pr-link= with =prUrl= now converts
+  to a =SessionHeader= with an empty session ID and cwd and =metadata=
+  =pr_url=, =pr_number=, =pr_repository= (=ah_core::SESSION_INFO_PR_*=);
+  one without =prUrl= stays =Unknown=, =session-metadata=. Two consequent
+  fixes: =write_timeline_to_ahr= wrote its identity =SessionInfo= only
+  when the timeline had none, so a link would have stripped a Claude Code
+  AHR of its session ID and cwd; it now asks whether an event names the
+  session (=ObservedEventKind::names_session=, also used by the audit's
+  expected AHR count). The audit's §4 index text now holds the linked PR
+  URL (=linked_pull_request_url=, a =System= turn). Native writers skip
+  =SessionInfo=, so a native conversion does not carry the link; the AHR
+  does. Live paths (=ah agent record=, the in-VM projector, the PTY
+  bridge, =recorder_ingest=, anti-halting) treat =SessionHeader= exactly
+  as =Unknown=: no live change.
+- =fork-context-ref= (=agentId=, =contextLength=, =parentLastUuid=,
+  =parentSessionId=, 10 here) stays =session-metadata=: it is the parent
+  link, FSA3's; FSA3's deliverable now names it, and the fixture line now
+  has the real key set. =remote_session_change.pr= and =.commit= (392
+  here) are the attribution texts Claude Code appends to PR bodies and
+  commits, not a PR reference; the research doc said otherwise and is
+  fixed.
+- Queue-only task notifications stay =queue-log=. Of 2,901 enqueued
+  notification task IDs here, 383 are in a =user= record, 97 in a
+  =queued_command=, 2,421 only in =queue-operation=. The 2.1.300 bundle's
+  loader table classes =queue-operation= as ="last-wins"= state, so Claude
+  Code never replays one as a message, and an =enqueue= is not a delivery
+  (converting it would duplicate the 383). FSA3's deliverable now says
+  records ignored by design are carried raw, as R2 already claimed.
+- The 3 Claude Code 2.1.220 =user= records are arch's FSA1 class
+  =message.content[].type=image message.role=user type=user=: image-only,
+  hence deterministically =empty-content=; the fixture's image-only
+  record and the =document=-block negative case cover it.
+- The six tests changed from =no-event= to =ignored= are reclassifications,
+  not weakenings: each keeps an unreasoned =no-event= or =unknown= case
+  (=lost_kind=, =a-future-record=, the =paired=no= copy).
+- Failing first, one area at a time, each undone in place and restored
+  (=git diff= identical after each): =queued_command= arm (4 tests fail),
+  =backend_tool_call= arm (3), every reason function returning nothing
+  (10), the audit's =ignored= kind never assigned (8, all six changed
+  tests among them), the =pr-link= arm (5), the writer's identity rule
+  (1: =class10_a_pr_link_reaches_the_ahr_beside_the_sessions_identity=),
+  the index arm (2: =index_text_holds_the_linked_pull_request= and the
+  integration test's =index_urls=).
+- New tests: =claude_code::tests::class10_a_pr_link_converts_to_session_metadata=;
+  =session_file_cmd::tests::class10_a_pr_link_reaches_the_ahr_beside_the_sessions_identity=;
+  =phases::tests::index_text_holds_the_linked_pull_request= (every word
+  of the URL is in the blind index). Updated: the integration test (the
+  link converted, =index_urls= 1, no AHR count mismatch).
+- This host, the review's =ah=, report
+  =~/.local/state/fsa-corpus/audit/nixos-ci-bare-002-roundE-review.json=
+  (stores grew since round E): 555 sessions, 271,345 records, 116,860
+  converted, 0 failures, 0 =unknown=, 0 =no-event=, 154,485 ignored, 0
+  unaccounted sessions, 0 AHR count mismatches. The 423 =pr-link= records
+  =ignored= in round E's run now all convert.
+- Runs (=MemoryMax=31G=): =ah-agents= 1645 of 1653 (the 8 known);
+  =ah-core= 808 of 808; the five =ah-cli= integration binaries 67 of 67;
+  =ah-cli= lib filters (as above, plus =index_text=) 460 of 461 (the 1
+  known); clippy =-D warnings= on =ah-core=, =ah-agents=, =ah-cli=,
+  =ah-tui= clean. After rebasing onto =origin/agents= (=2af87e270=, which
+  touched the Claude Code, Codex and AntiGravity watchers; no conflict):
+  =ah-agents= 1656 of 1664 (the 8 known), =ah-core= 808 of 808,
+  integration 67 of 67, lib filters 460 of 461 (the 1 known), clippy
+  clean.
+- Specs amended: Native-Session-Migration.md R2 (=pr-link= converts;
+  =fork-context-ref= is the parent link); Fleet-Session-Archive.md §4 (the
+  linked PR is indexed session metadata) and §6 (the writer's identity
+  =SessionInfo=); the Claude Code research doc.
+
+**** Round F (2026-10-22): fleet re-run
+
+*How it ran.* =nix build .#ah .#ah-musl= of =agents= =9e0a0c0de= (pass 1),
+then of the same tree with this round's fixes (final). The =ah= closure went
+to each Nix host with =nix copy --no-check-sigs --to ssh-ng://<host>=; arch
+(no Nix) got the static binary in a temporary directory, removed after each
+run. Every host ran =nice -n 19 ionice -c3 ah session-file audit --json=,
+read-only, detached, with =--jobs 2= on the loaded hosts (gpu-server-001/002,
+nixos-ci-bare-002 and, in pass 1, nixos-ci-bare-003) and =--jobs 4=
+elsewhere; the final run added =--file-timeout-secs 3600=. Each JSON report
+was checked on arrival for anything path- or content-shaped (no =/=, =\=,
+=~= or quote in any key or value; every token identifier-shaped, 64
+characters at most apart from the type-value unions of two Codex field
+paths, =payload.guardian_history[].type== and
+=payload.replacement_history[].type==, which list record type names and
+run to 150) and only then fetched to
+=~/.local/state/fsa-corpus/audit/final/<host>.json= (pass 1:
+=<host>-pass1.json=); the remote report was deleted. Free disk stayed at 59
+GB or more on every host during the final run (arch had 14 GB free from
+other use between the runs, and none was used on its disk: its binary and
+scratch files were in its =/tmp= tmpfs). SSH used a throw-away
+=known_hosts= in the session's scratch directory. All eight hosts were
+reached; none was skipped.
+
+*Before and after.* FSA1 is the first audit (its high-mem-server run used an
+earlier build); pass 1 is =9e0a0c0de=; final is this round. The stores grow
+between runs, and the 60-second quiet rule leaves out what is being written
+(=active=). =rec-fail= are rejected or malformed records; =unaccounted= the
+sessions with =unknown= or =no-event= records. Provenance and index-text
+failures are zero in every run. =ignored= did not exist in FSA1, which
+counted those records as =unknown= or =no-event=.
+
+| host | run | sessions | empty | records | converted | ignored | unknown | no-event | orphan | parse-fail | panics | conv-fail | timeouts | rec-fail | ahr-mismatch | unaccounted |
+|-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-|
+| nixos-ci-bare-002 | FSA1 | 369 | 89 | 189375 | 81993 | — | 107375 | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 280 |
+| | pass 1 | 562 | 158 | 277841 | 119500 | 158341 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | final | 568 | 158 | 288208 | 123454 | 164754 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| nixos-ci-bare-001 | FSA1 | 435 | 80 | 217712 | 100626 | — | 114836 | 2130 | 0 | 10 | 0 | 0 | 0 | 0 | 0 | 345 |
+| | pass 1 | 550 | 139 | 277198 | 127794 | 149403 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
+| | final | 557 | 139 | 282629 | 129722 | 152907 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| nixos-ci-bare-003 | FSA1 | 368 | 63 | 190663 | 92406 | — | 98246 | 7 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 304 |
+| | pass 1 | 513 | 106 | 252847 | 118018 | 134829 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | final | 541 | 106 | 266825 | 123197 | 143628 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| nixos-ci-bare-004 | FSA1 | 422 | 43 | 634582 | 150370 | — | 123721 | 350572 | 0 | 0 | 0 | 0 | 0 | 9919 | 0 | 377 |
+| | pass 1 | 1384 | 76 | 964065 | 335686 | 610529 | 0 | 0 | 17850 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | final | 1572 | 76 | 973455 | 356908 | 616547 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| gpu-server-001 | FSA1 | 2640 | 13 | 2154493 | 384723 | — | 286615 | 1460389 | 3 | 2 | 0 | 0 | 0 | 22374 | 0 | 2623 |
+| | pass 1 | 2656 | 24 | 1763380 | 698952 | 1064426 | 0 | 0 | 2 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| | final | 2654 | 24 | 889224 | 444497 | 444727 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| gpu-server-002 | FSA1 | 1917 | 69 | 961811 | 500076 | — | 370650 | 90029 | 14 | 7 | 0 | 0 | 0 | 998 | 0 | 1834 |
+| | pass 1 | 8802 | 6747 | 965446 | 544793 | 420639 | 0 | 0 | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | final | 9383 | 7021 | 975166 | 550160 | 425006 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| arch | FSA1 | 8923 | 11 | 1618142 | 597138 | — | 325428 | 655481 | 84 | 41 | 0 | 0 | 0 | 19099 | 0 | 8864 |
+| | pass 1 | 8941 | 11 | 1629668 | 782737 | 846370 | 0 | 0 | 561 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | final | 8947 | 11 | 1892028 | 872709 | 1019319 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| high-mem-server | FSA1 | 9753 | 52 | 76496038 | 1322971 | — | 488482 | 74680032 | 100 | 5 | 0 | 0 | 0 | 2765 | 0 | 9685 |
+| | pass 1 | 9848 | 52 | 75808028 | 1626602 | 74181329 | 0 | 0 | 97 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| | final | 9854 | 52 | 76575579 | 1992406 | 74583173 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+Notes on the final run:
+- *Every host: zero parse failures, panics, conversion failures, timeouts,
+  record parse failures, AHR count mismatches, =unknown=, =no-event= and
+  orphan tool results.* Every record is converted or ignored under a
+  documented reason. No excluded session (test pollution) had a failure on
+  any host.
+- *gpu-server-001's records halved* between pass 1 and the final run:
+  four Codex 0.159.2 rollouts of 0.86–1.0 GB were being written throughout
+  the final run, so the quiet rule left them out (=codex active 5=). Pass 1
+  had read them, and one of them timed out (below). One of those rollouts
+  (1005 MiB) was imported in place with the final =ah= (=nice=d, =ah session
+  import= to a temporary file, removed): 25 s, against more than 600 s
+  before.
+- *The final run's zero timeouts are under =--file-timeout-secs 3600=*, six
+  times the default, and the report holds no per-session duration. So they
+  show that every session completed, not that each did so within the
+  default 600 s. The evidence for the timeout fix is the timed comparisons:
+  the 1005 MiB rollout above (25 s with the fix), and the synthetic 340 MB
+  rollout of fix 3 below (6 min 41 s before, 9.5 s after).
+- *high-mem-server* read every session in the final run, the Codex 0.144.1
+  rollout that timed out in pass 1 included (no Codex session was =active=
+  there).
+- *gpu-server-002's sessions* grew by Grok summary-only sessions
+  (=empty=, round D), 6,747 of them in pass 1.
+- *Class 9 confirmed* on nixos-ci-bare-001: its 10 workflow journals are
+  =not-a-session:workflow-journal= in both runs, and no other host has one.
+- Left out, final run (=active= and the class 9 and 11 store files apart):
+  test pollution per §3 on every host (e.g. arch: Codex =temporary-cwd=
+  319; gpu-server-001: Codex =temporary-cwd= 437), none with a failure.
+
+*Found by pass 1, and fixed.* Each was reduced to its structural signature
+(record type, field path, agent version; surveyed read-only with =jq=,
+counts only), recreated as a synthetic fixture, failed first, then fixed.
+1. *Codex code-mode =exec= outputs as orphans* (=orphan-tool-result
+   payload.type=custom_tool_call_output type=response_item
+   call=already-paired=; Codex 0.144.1, 0.159.2, 0.162.1;
+   nixos-ci-bare-004 17,850 records in 6 sessions, arch 559, high-mem-server
+   2). Codex's code mode (=tools/code_mode/delegate.rs=, =notify=; seen in 0.144.1–0.162.1) writes each later output of a running =exec= cell as one
+   more =custom_tool_call_output= with the cell's =call_id= and =name:
+   "exec"=. In one store (nixos-ci-bare-004): 120–1,591 calls per rollout,
+   every repeated output an =exec= one, up to ~18 outputs per call. The conversion paired the
+   first output and kept every further one as an orphan named =unknown=.
+   Claude Code's remaining orphans (below) had the same mechanism.
+   - Fix (=session_file_cmd.rs=, =ToolCallPairing::converted_call_name=): a
+     result that finds no call waiting for it, although a call of the read
+     has its ID, is a further output of that call: kept at its place, named
+     after the call's tool, with its ID, and not an orphan. AntiGravity's
+     positional IDs are left out (a repeated ID there is a different call).
+     This matches §6's definition of an orphan (a result whose call no
+     record converted to).
+   - Tests: =session_file_cmd::tests::f_further_results_of_a_converted_call_are_its_outputs=
+     (failed first: the two notifications named =unknown=);
+     =early_results_wait_only_for_calls_still_ahead= now expects the
+     duplicate named =Bash= and no orphan (failed first: =[1]=);
+     =session_file_audit::codex_code_mode_exec_notifications_are_outputs_of_their_call=
+     through the real =ah= (failed first: =converted_records= 5, not 7).
+2. *Claude Code =system/model_refusal_fallback=* (=unknown=; 2.1.300;
+   nixos-ci-bare-001, 1 record). The warning Claude Code shows when the API
+   refused a response and it retried on =fallbackModel=; the 2.1.300 bundle
+   writes it with =content=, =level: "warning"=, =trigger: "refusal"=,
+   =originalModel=, =fallbackModel=, =retractedMessageUuids=. Decision:
+   =ui-notice=, like =api_error=; the retracted response stays in the file
+   and converts as written. Fixture line (the real key set, synthetic
+   values) in =records-not-converted.jsonl=;
+   =class10_every_record_not_converted_names_its_reason= expects 11
+   =ui-notice= (failed first: "no reason for" the record).
+3. *Timeouts on large rollouts* (=timeout=, Codex 0.159.2 on gpu-server-001
+   and 0.144.1 on high-mem-server, one session each, at 600 s). The import
+   wrote every event as a block of its own and synced the file after each
+   (=append_record_sync=); on ZFS that is ~2 ms an event. FSA1 never saw it
+   because its reads stopped early (class 5). A synthetic 340 MB rollout
+   (300,001 records) took 6 min 41 s at 7 % CPU; with the fix, 9.5 s.
+   - Fix (=write_timeline_to_ahr=): ordinary size-bounded blocks and one
+     =finalize= (one sync) at the end.
+   - Test: =session_file_cmd::tests::f_an_imported_timeline_is_written_in_batched_blocks=
+     (failed first on the block bound: one block per event).
+
+*Settled: the Claude Code orphan tool results* (left open since round C).
+No =call=absent= and no =call=unread-block= result remains on the fleet:
+every Claude Code orphan of pass 1 was =call=already-paired=, 113 records
+(2.1.220 and 2.1.280: high-mem-server 95, gpu-server-002 14, gpu-server-001
+2, arch 2).
+On gpu-server-002 (structure only), 17 of its 18 repeated results repeat an
+earlier record whole (same =uuid= and =parentUuid=), appended again
+thousands of lines later, in 4 of them with the call record repeated too;
+one is a success five lines after an error result for the same call. Both
+are further outputs of a converted call and convert since this round
+(final: 0 orphans). That Claude Code re-appends a whole record, which then
+converts twice, is recorded as
+=issues/2026-10-22-a-re-appended-claude-code-record-converts-twice.org= (an
+FSA3 fidelity question; nothing is lost).
+
+*Settled: Codex classes 6 and 7, =paired=no=.* Final run, all hosts: zero
+=paired=no= records. Prompt copies (=reason=user-message-event=, all
+=paired=yes=, =ignored=): high-mem-server 28,003, gpu-server-002 512,
+gpu-server-001 18, arch 5. Class 7's user messages without an event are
+all =ignored= with a reason: =environment-context= (high-mem-server
+20,493, arch 7,709, gpu-server-001 1,934, -004 1,079, gpu-server-002 660)
+and =injected-context= (high-mem-server 7,783, arch 7,810, gpu-server-001
+1,968, -004 1,299, gpu-server-002 784, 1–2 on nixos-ci-bare-001/002/003);
+no =empty-content= one. So no prompt was lost: round B's
+reading of Codex's write order holds on every real rollout.
+
+*Specs and docs amended.*
+- Native-Session-Migration.md R2: a result whose call already took one is
+  a further output of that call, named after it (Codex code-mode =exec=
+  notifications, Claude Code's re-appended or second results; not
+  AntiGravity); the =ui-notice= row adds =model_refusal_fallback=.
+- Fleet-Session-Archive.md §6: phase 3 writes the AHR in ordinary blocks
+  with one sync; =call=already-paired= now arises only from AntiGravity's
+  positional IDs.
+- docs/research/Claude-Session-File-Format.md: =model_refusal_fallback=;
+  what the fleet's orphans were.
+- docs/research/Codex-Session-File-Format.md: further outputs of a
+  =custom_tool_call=.
+
+*Tests* (=MemoryMax=31G=; after fast-forwarding to =origin/agents=
+=72c1ab981=, which changed the audit's discovery and its integration test,
+no conflict):
+- FSA2's verification entries. =just test-rust-package-focused ah-agents=
+  (mock-agent built first): 1656 of 1664 on =9e0a0c0de= before this
+  round's changes, 1658 of 1666 on the final tree; the 8 failures are the
+  known ones (6 =live_anti_halting=, 2 sandbox network), none in a session
+  parser or migration suite. =just test-rust-package-focused ah-cli --test
+  session_migration_cli=: 50 of 50 on =9e0a0c0de= and on the final tree.
+- =ah-core=: 812 of 812.
+- =ah-cli= =--test session_file_audit --test session_migration_cli --test
+  fm1_recorder_fusion_e2e --test sc8_in_vm_recording --test
+  direct_session_activity=: 69 of 69.
+- =ah-cli= lib, =session_=, =native_session=, =ahr=, =tool_result=,
+  =index_text=, =class9_= to =class11_=, =c2_=, =f_= and =early_results=:
+  523 of 524; the 1 failure is the known
+  =an_account_that_can_read_the_daemons_secrets_is_refused=.
+- clippy (=ah-agents=, =ah-cli=, all targets, =-D warnings=) and =prek= on
+  the changed files: clean.
+
+*Status.* The re-run deliverable is met: zero parse failures, panics and
+conversion failures (and zero timeouts, =unknown=, =no-event= and orphans)
+on all eight Linux hosts. The second deliverable is met as well: carrying
+the ignored records as raw AHR records is FSA3's deliverable in the
+operator's plan (manager's decision, 2026-10-22; see the deliverable).
+
+**** Round F review (2026-10-22)
+
+An adversarial review of round F, on the tree rebased onto =origin/agents=
+=6cf868af2= (Gemini, Goose and OpenCode converter fixes from other drivers;
+one conflict, the R2 table of Native-Session-Migration.md, resolved by
+adding =model_refusal_fallback= to the incoming table).
+
+- *Reports.* Every final and pass-1 JSON report was re-read with =jq=: the
+  table above matches them field for field (all 24 rows), =converted= plus
+  =ignored= equals =records= on every final report, and no key or value
+  holds =/=, =\=, =~= or a quote. The "64 characters at most" claim above
+  was corrected: two Codex type-value unions run to 150 characters.
+- *Fix 1.* Correct as far as the IDs go. A further output is recognised only
+  when a call of the same read has the ID, and the call already took a
+  result. Empty IDs (Gemini, Qwen without an =id=) never count, and
+  AntiGravity is left out: its pairing is built without call names, which
+  =early_results_wait_only_for_calls_still_ahead= checks (its AntiGravity
+  case still expects both results as orphans). The other readers' IDs are
+  native (=toolu_*=, =call_*=) or unique by construction (Codex
+  =user-shell-command-<offset>-<n>=), so an unrelated result cannot share
+  one. The change to =early_results_wait_only_for_calls_still_ahead= is not
+  a weakening: its pairing assertions (the duplicate does not take the
+  later call's result) are unchanged; only the duplicate's classification
+  follows the amended R2.
+- *Fix 3.* =finalize= flushes the last block, marks it last and syncs once.
+  Every AHR reader (=ah-recorder= =AhrReader=, =ah-tui= =record::=, the REST
+  server's =ahr_events=, =ah-local-db=) iterates the records of each block,
+  as it must for live recordings, and none reads the last-block flag. On an
+  error the import returns it, and the audit deletes its scratch file. A
+  failed =ah session import= leaves a partial file at the output path. It
+  did so before this change as well, and nothing presents that file as a
+  complete import. No spec asks for an atomic rename.
+- *Failing first, re-checked.* With all three fixes undone in place:
+  =f_further_results_of_a_converted_call_are_its_outputs=,
+  =early_results_wait_only_for_calls_still_ahead= (orphans =[1]=),
+  =codex_code_mode_exec_notifications_are_outputs_of_their_call=
+  (=converted_records= 5, not 7),
+  =f_an_imported_timeline_is_written_in_batched_blocks= (block bound) and
+  =class10_every_record_not_converted_names_its_reason= ("no reason for"
+  the =model_refusal_fallback= record) failed. Restored, the diff matched
+  the original byte for byte. No test was removed, ignored or loosened.
+- *Issue file.* =issues/2026-10-22-a-re-appended-claude-code-record-converts-twice.org=:
+  no earlier issue covers it (pickaxe over =issues/=); its expectation
+  says "Not specified. Proposed:", and it holds aggregates only.
+- *Tests after the rebase* (=MemoryMax=31G=):
+
+| suite | result |
+|-+-|
+| =ah-agents= (mock-agent built first) | 1663 of 1671; the 8 failures are the known baseline (6 =live_anti_halting=, 2 sandbox network) |
+| =ah-cli --test session_migration_cli= | 50 of 50 |
+| =ah-core= | 812 of 812 |
+| =ah-cli --test session_file_audit --test fm1_recorder_fusion_e2e --test sc8_in_vm_recording --test direct_session_activity= | 22 of 22 |
+| =ah-cli= lib (=session_=, =native_session=, =ahr=, =tool_result=, =index_text=, =class9_=–=class11_=, =f_=, =early_results=) | 523 of 524; the 1 failure is the known =an_account_that_can_read_the_daemons_secrets_is_refused= |
+| =ah-tui= lib =record::= | 130 of 130 |
+| clippy =-D warnings= (=ah-core=, =ah-agents=, =ah-cli=, =ah-tui=, all targets) | clean |
+
+FSA2 is completed. FSA2m and FSA2w, the macOS and Windows stores, continue
+as milestones of their own.
+
+*** Key Source Files
+- crates/ah-agents/src/session_watchers/one_shot.rs - the deterministic complete read (round A) and =stop_and_drain= (A2)
+- crates/ah-agents/src/session_watchers/claude_code.rs - every block of a record (C2), =queued_command=, =pr-link= and the reasons of records not converted (E, F)
+- crates/ah-agents/src/session_watchers/codex.rs - Codex record shapes and no-event reasons (B, E)
+- crates/ah-agents/src/session_watchers/store_layout.rs - store files that are no sessions (D)
+- crates/ah-agents/src/session_watchers/ignored.rs - the shared reason names (E)
+- crates/ah-cli/src/session_file_cmd.rs - tool-call pairing (C, F), the AHR writer (F)
+- crates/ah-cli/src/session_file_audit/session_audit.rs - record kinds and their signature markers
+- crates/ah-cli/tests/session_file_audit.rs - the audit's integration tests
+
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
 :status: in_progress
@@ -1702,9 +2236,18 @@ binaries 65 of 65, =ah-cli= lib filters 455 of 456 (the 1 known), clippy
   - the parent session of a sub-agent transcript;
   - origin host, native session id, native path and =converter_version=.
 - [ ] Tool calls and tool results are kept in a form the index can read.
-  Records the converter does not understand become raw AHR records.
+  Records the converter does not understand become raw AHR records, and so
+  do the records it ignores by design (Native-Session-Migration.md R2,
+  "Records not converted by design", says the import carries them; the AHR
+  has no raw-record kind yet). Among them are the Claude Code task
+  notifications found only in =queue-operation= records (FSA2 round E).
+  Claude Code =pr-link= already converts to a =SessionInfo= with =pr_url=
+  (FSA2 round E review); keep it as it is.
 - [ ] Sub-agent transcripts (Claude =subagents/=, Codex forks) are imported
   as their own sessions, linked to the parent through =parent_session_ids=.
+  A forked Claude Code transcript names its parent in a =fork-context-ref=
+  record (=parentSessionId=), which the converter ignores as
+  =session-metadata=; the parent link reads it from the raw record.
 
 *** Verification
 - test_name: just test-rust-package-focused ah-cli --test session_import_fidelity

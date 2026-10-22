@@ -1711,11 +1711,12 @@ The remote LLM API proxy agent launches route through
 `LlmProxyConfig`, `crates/ah-config-types/src/llm_proxy.rs`; `deny_unknown_fields`).
 Any configuration layer may set it.
 
-| Key                   | Type   | Purpose                                                                                                                                                                                             | Default                        |
-| --------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `llm-proxy.url`       | string | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.      | none (remote mode off)         |
-| `llm-proxy.server`    | string | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands. | the server `ah login` resolves |
-| `llm-proxy.ca-sha256` | string | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                | none                           |
+| Key                          | Type    | Purpose                                                                                                                                                                                                                               | Default                        |
+| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `llm-proxy.url`              | string  | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                        | none (remote mode off)         |
+| `llm-proxy.server`           | string  | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                   | the server `ah login` resolves |
+| `llm-proxy.ca-sha256`        | string  | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                  | none                           |
+| `llm-proxy.allow-plain-http` | boolean | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token. | `false`                        |
 
 ```toml
 [llm-proxy]
@@ -1740,8 +1741,31 @@ server = "home"
 - The verified certificate and the device proxy token are cached under
   `$XDG_STATE_HOME/agent-harbor/llm-proxy/` (default `~/.local/state/agent-harbor/llm-proxy/`),
   one owner-only (`0700`) directory per vouching server: `proxy-ca.pem` is fetched again when
-  the report's fingerprint changes, and `device-token.json` (mode `0600`) is issued once and
-  reused until it expires or the proxy refuses it (then exactly one new token is issued).
+  the report's fingerprint changes, and `device-token.json` (mode `0600`) is the device token
+  store: `ah servers proxy register` writes it, and a launch that finds it empty registers the
+  device itself. It is reused until it expires (then renewed); a token the proxy refuses fails
+  the launch and is not replaced until `ah servers proxy register` runs again
+  ([Remote-LLM-Proxy.md § Device authentication](Remote-LLM-Proxy.md#device-authentication)).
+- `llm-proxy.allow-plain-http` is read by `ah servers proxy register`, `ah servers proxy
+service-token mint` and launches, whether or not remote mode is on; setting only this key
+  does not turn remote mode on. The server has its own key of the same name
+  ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)).
+
+### `[llm-proxy]` Section (server)
+
+The REST server's side of the remote LLM proxy rules ([Remote-LLM-Proxy.md § Device
+authentication](Remote-LLM-Proxy.md#device-authentication)). The server reads the section
+from its own TOML file (`ah-rest-server --config`; `TomlLlmProxyConfig`,
+`crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`).
+
+| Key                          | Type    | Purpose                                                                                                                                                                                                          | Default |
+| ---------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `llm-proxy.allow-plain-http` | boolean | Issue device and service proxy tokens to requests that reached the server over plain HTTP from another host (otherwise `403 llm_proxy_plain_http_refused`). Only for a network that protects the traffic itself. | `false` |
+
+```toml
+[llm-proxy]
+allow-plain-http = true   # the hub is reached over an encrypted overlay only
+```
 
 ### `[experimental]` Section
 

@@ -54,7 +54,10 @@ It does **not** make interpose the faster Windows transport overall: every _path
 - `SetFileTime`, `GetFileTime`
 - **NT:** `NtQueryInformationFile`, `NtSetInformationFile` (for the same classes) — a stat class or
   `FileIdInformation` that the AgentHarborFS volume declines on a handle it serves (a carve-out's object)
-  is answered from the host by name (`Local-Sandboxing-on-Windows.md` § 1.2, "The same classes on a handle")
+  is answered from the host for the object the handle is open on, which the WinFsp adapter asks of its own
+  host handle on it through a device control on the program's handle (`agentharborfs_proto::handle_query`),
+  and by name only for an open the adapter holds no host handle for (`Local-Sandboxing-on-Windows.md` § 1.2,
+  "The same classes on a handle")
 
 ## E. Security / ACLs (**Recommended** in enterprise/dev tool scenarios)
 
