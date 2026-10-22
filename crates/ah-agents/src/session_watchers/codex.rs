@@ -84,8 +84,13 @@ pub enum CodexNoEventReason {
     /// `event_msg/user_message`: the UI copy of the prompt that the
     /// preceding `response_item` user message carries and converts.
     UserMessageEvent,
-    /// Any other `event_msg` but `task_complete`: UI events that mirror
-    /// response items.
+    /// Any other `event_msg` but `task_complete` and the
+    /// `CodexSessionWatcher::CARRIED_EVENT_MSG_TYPES`: UI events that mirror
+    /// response items (`agent_message` the assistant `message`,
+    /// `patch_apply_end` the `apply_patch` call's output, `item_completed`
+    /// the item it completes, ...), and turn, thread and token bookkeeping.
+    /// `docs/research/Codex-Session-File-Format.md` § "Event messages" lists
+    /// each type and what mirrors it.
     UiEvent,
     /// A user message whose only fragments are Codex's
     /// `<environment_context>` (`InjectedFragment::EnvironmentContext`).
@@ -105,6 +110,9 @@ pub enum CodexNoEventReason {
     UnreadableReasoning,
     /// A pre-0.32 `{"record_type": "state"}` snapshot.
     StateSnapshot,
+    /// A `ghost_snapshot` response item: the harness's undo checkpoint (a
+    /// git commit of the worktree), not a conversation turn.
+    GhostSnapshot,
     /// A `session_meta` without a session id, or a `response_item` without
     /// a payload.
     Incomplete,
@@ -125,6 +133,7 @@ impl CodexNoEventReason {
             Self::OtherRole => "other-role",
             Self::UnreadableReasoning => "unreadable-reasoning",
             Self::StateSnapshot => "state-snapshot",
+            Self::GhostSnapshot => "ghost-snapshot",
             Self::Incomplete => "incomplete",
         }
     }
@@ -336,7 +345,7 @@ impl From<Vec<SessionFileEvent>> for ProjectedRecord {
 /// | [`Self::Skill`]               | nothing (prompt scaffolding)              |
 /// | [`Self::UserShellCommand`]    | `ToolUse` + `ToolResult`                  |
 /// | [`Self::TurnAborted`]         | `Unknown`, carried raw                    |
-/// | [`Self::SubagentNotification`] | `Unknown`, carried raw                   |
+/// | [`Self::SubagentNotification`] | `AgentMessage` (the sub-agent's report)  |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InjectedFragment {
     /// `<environment_context>`: terminal settings (cwd, shell, sandbox and
@@ -366,10 +375,19 @@ enum InjectedFragment {
     /// turn boundary, so it is carried as an `Unknown` event with its raw
     /// record.
     TurnAborted,
-    /// `<subagent_notification>`: a sub-agent's final status (`{"agent_path",
-    /// "status"}`, `codex-rs/core/src/session_prefix.rs`). The sub-agent's
-    /// own rollout holds its conversation; the notification is carried as an
-    /// `Unknown` event with its raw record, never as the user's prompt.
+    /// `<subagent_notification>`: a sub-agent's final status, which Codex
+    /// delivers to the parent thread when the sub-agent finishes
+    /// (`format_subagent_notification_message`,
+    /// `codex-rs/core/src/session_prefix.rs`, from openai/codex#12152, 0.105).
+    /// Its body is JSON, `{"agent_path", "status"}` (`agent_id` before
+    /// openai/codex#15313, 0.117), where `status` is a serialized
+    /// `AgentStatus`: `{"completed": <final message or null>}`,
+    /// `{"errored": <message>}`, or a bare `"shutdown"`, `"interrupted"`, ...
+    /// The completed status carries the sub-agent's final report, the text
+    /// the parent acts on, so it becomes an `AgentMessage` from that agent,
+    /// like an inter-agent `agent_message` response item, and is indexed;
+    /// never the user's prompt. One this reader cannot read is carried as an
+    /// `Unknown` event with its raw record.
     SubagentNotification,
 }
 
@@ -471,10 +489,60 @@ impl InjectedFragment {
             Self::TurnAborted => vec![SessionEntryType::Unknown {
                 description: "Codex turn_aborted".into(),
             }],
-            Self::SubagentNotification => vec![SessionEntryType::Unknown {
-                description: "Codex subagent_notification".into(),
-            }],
+            Self::SubagentNotification => vec![Self::subagent_notification(text).map_or_else(
+                || SessionEntryType::Unknown {
+                    description: "Codex subagent_notification without an agent and a status".into(),
+                },
+                |content| SessionEntryType::AgentMessage {
+                    content,
+                    is_thinking: false,
+                },
+            )],
         }
+    }
+
+    /// The message a `<subagent_notification>` fragment stands for:
+    /// `Sub-agent <agent> <status>` and, when the status carries one, `:`
+    /// and the sub-agent's final message or error on the following lines
+    /// (the body's shape is [`Self::SubagentNotification`]'s). `None` when
+    /// the body is not that JSON, or its status is of a form this reader
+    /// does not know.
+    fn subagent_notification(text: &str) -> Option<String> {
+        let text = text.trim();
+        // `of` matched the markers ASCII-case-insensitively, so slice by
+        // their lengths rather than strip the exact spellings.
+        let body = text.get(
+            "<subagent_notification>".len()
+                ..text.len().saturating_sub("</subagent_notification>".len()),
+        )?;
+        let body: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+        let agent = ["agent_path", "agent_id"]
+            .iter()
+            .find_map(|key| body.get(*key).and_then(serde_json::Value::as_str))
+            .filter(|agent| !agent.trim().is_empty())?;
+        let (status, detail) = match body.get("status")? {
+            // A unit variant: `pending_init`, `running`, `interrupted`,
+            // `shutdown`, `not_found`.
+            serde_json::Value::String(status) => match status.as_str() {
+                "shutdown" => ("shut down".to_string(), None),
+                other => (other.replace('_', " "), None),
+            },
+            serde_json::Value::Object(variant) if variant.len() == 1 => {
+                let (status, detail) = variant.iter().next()?;
+                match detail {
+                    serde_json::Value::Null => (status.replace('_', " "), None),
+                    serde_json::Value::String(detail) => {
+                        (status.replace('_', " "), Some(detail.as_str()))
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        Some(match detail.filter(|detail| !detail.trim().is_empty()) {
+            Some(detail) => format!("Sub-agent {agent} {status}:\n{detail}"),
+            None => format!("Sub-agent {agent} {status}."),
+        })
     }
 
     /// The command and the result body of a `<user_shell_command>` fragment:
@@ -605,6 +673,21 @@ impl CodexSessionWatcher {
         "function_call_output",
     ];
 
+    /// The `event_msg` types, besides `task_complete`, that no response item
+    /// mirrors and that are carried as an `Unknown` event with their raw
+    /// line (`docs/research/Codex-Session-File-Format.md` § "Event
+    /// messages"):
+    ///
+    /// - `thread_rolled_back` (`{"num_turns"}`): the user rolled the last
+    ///   turns back. Codex leaves those turns in the append-only rollout and
+    ///   drops them when it rebuilds the history, so the marker is what says
+    ///   that the turns before it were undone. No AHR event represents a
+    ///   rollback.
+    /// - `error` (`{"message", "codex_error_info"}`): an error Codex showed
+    ///   the user (a stream failure, a usage limit), often the reason a turn
+    ///   or the session ended. It is in no response item.
+    const CARRIED_EVENT_MSG_TYPES: &'static [&'static str] = &["thread_rolled_back", "error"];
+
     /// Project one parsed rollout record. See [`Self::project_entry`].
     fn project_value(
         line_offset: u64,
@@ -634,6 +717,27 @@ impl CodexSessionWatcher {
                 );
                 event.raw_json = Some(json_line.to_owned());
                 return Ok(vec![event].into());
+            }
+            Some("event_msg") => {
+                if let Some(event_type) = raw_value
+                    .pointer("/payload/type")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|event_type| Self::CARRIED_EVENT_MSG_TYPES.contains(event_type))
+                {
+                    let mut event = SessionFileEvent::new(
+                        format!("codex-{}", Uuid::new_v4()),
+                        SessionEntryType::Unknown {
+                            description: format!("Codex event_msg: {event_type}"),
+                        },
+                        line_offset,
+                        AgentType::Codex,
+                    );
+                    event.raw_json = Some(json_line.to_owned());
+                    return Ok(vec![event].into());
+                }
+                if let Some(reason) = Self::non_conversational_reason("event_msg", raw_value) {
+                    return Ok(ProjectedRecord::no_event(reason));
+                }
             }
             Some("response_item") => {
                 let Some(payload) = raw_value.get("payload") else {
@@ -842,8 +946,8 @@ impl CodexSessionWatcher {
                     let reason = entries.is_empty().then(|| Self::injected_context_reason(payload));
                     (entries, reason)
                 }
-                None => match Self::response_item_entry_type(payload) {
-                    Ok(entry_type) => (vec![entry_type], None),
+                None => match Self::response_item_entries(line_offset, payload) {
+                    Ok(entries) => (entries, None),
                     Err(reason) => (Vec::new(), Some(reason)),
                 },
             };
@@ -1029,45 +1133,88 @@ impl CodexSessionWatcher {
         Some(vec![event].into())
     }
 
-    /// The semantic entry a `response_item` payload carries, or why it
+    /// The semantic entries a `response_item` payload carries, or why it
     /// carries none.
-    fn response_item_entry_type(
+    ///
+    /// Most payloads give one entry. A hosted tool the Responses API ran
+    /// itself (`web_search_call`, `image_generation_call`) is persisted as
+    /// one completed item and gives its `ToolUse` and `ToolResult` together.
+    /// Every `ResponseItem` variant up to Codex 0.163.0
+    /// (`codex-rs/protocol/src/models.rs`) has a decision here, documented in
+    /// `docs/research/Codex-Session-File-Format.md` § "Response items"; a
+    /// payload type this reader does not know is still handed on as an
+    /// `Unknown` event with its raw line.
+    fn response_item_entries(
+        line_offset: u64,
         payload: &serde_json::Value,
-    ) -> Result<SessionEntryType, CodexNoEventReason> {
+    ) -> Result<Vec<SessionEntryType>, CodexNoEventReason> {
         let payload_type = payload.get("type").and_then(|value| value.as_str()).unwrap_or("");
+        let text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str);
+        let call_id = || text("call_id").unwrap_or_default().to_string();
 
-        match payload_type {
-            "message" => Self::convert_response_item_message(payload),
+        let entry = match payload_type {
+            "message" => Self::convert_response_item_message(payload)?,
             "function_call" => {
-                let tool_name =
-                    payload.get("name").and_then(|value| value.as_str()).unwrap_or("unknown");
-                let call_id = payload.get("call_id").and_then(|value| value.as_str()).unwrap_or("");
-                let arguments =
-                    payload.get("arguments").and_then(|value| value.as_str()).unwrap_or("{}");
+                let tool_name = text("name").unwrap_or("unknown");
+                let arguments = text("arguments").unwrap_or("{}");
                 let args = serde_json::from_str(arguments)
                     .unwrap_or_else(|_| serde_json::json!({ "raw": arguments }));
 
-                Ok(SessionEntryType::ToolUse {
+                SessionEntryType::ToolUse {
                     tool_name: tool_name.to_string(),
-                    tool_id: Some(call_id.to_string()),
+                    tool_id: Some(call_id()),
                     args,
-                })
+                }
             }
-            "function_call_output" => {
-                let call_id = payload.get("call_id").and_then(|value| value.as_str()).unwrap_or("");
-                let output =
-                    payload.get("output").and_then(|value| value.as_str()).unwrap_or_default();
-
-                Ok(SessionEntryType::ToolResult {
-                    tool_id: call_id.to_string(),
-                    content: output.to_string(),
-                    is_error: false,
-                })
+            // A freeform tool (`apply_patch`, the 0.144+ `exec`, ...): its
+            // input is free text, not JSON arguments
+            // (`ResponseItem::CustomToolCall`; `apply_patch` from
+            // openai/codex#2576, 2025-08-22).
+            // It is kept whole as `args.input`, so the patch or the script
+            // is what the session's index text holds for the call.
+            "custom_tool_call" => SessionEntryType::ToolUse {
+                tool_name: text("name").unwrap_or("unknown").to_string(),
+                tool_id: Some(call_id()),
+                args: serde_json::json!({ "input": text("input").unwrap_or_default() }),
+            },
+            // Both outputs share `FunctionCallOutputPayload`'s wire form: a
+            // string, or an array of content items.
+            "function_call_output" | "custom_tool_call_output" => SessionEntryType::ToolResult {
+                tool_id: call_id(),
+                content: Self::tool_output_text(payload.get("output")),
+                is_error: false,
+            },
+            // The tool search of Codex 0.115 onwards
+            // (openai/codex#14274): `arguments` (`{"query"}`) and, in the
+            // output, the `tools` it found. Codex pairs the two by
+            // `call_id` (`ensure_call_outputs_present`); a pair without one
+            // cannot be paired, so it is carried raw rather than left as a
+            // call that never completes or a result that completes nothing.
+            "tool_search_call" | "tool_search_output" if text("call_id").is_none() => {
+                SessionEntryType::Unknown {
+                    description: format!("Codex {payload_type} without a call_id"),
+                }
             }
+            "tool_search_call" => SessionEntryType::ToolUse {
+                tool_name: "tool_search".to_string(),
+                tool_id: Some(call_id()),
+                args: payload.get("arguments").cloned().unwrap_or(serde_json::Value::Null),
+            },
+            "tool_search_output" => SessionEntryType::ToolResult {
+                tool_id: call_id(),
+                content: payload.get("tools").map(serde_json::Value::to_string).unwrap_or_default(),
+                is_error: text("status") == Some("failed"),
+            },
+            "web_search_call" | "image_generation_call" => {
+                return Ok(Self::hosted_tool_entries(
+                    line_offset,
+                    payload_type,
+                    payload,
+                ));
+            }
+            "agent_message" => Self::convert_agent_message(payload)?,
             "local_shell_call" => {
-                let call_id = payload.get("call_id").and_then(|value| value.as_str()).unwrap_or("");
-                let status =
-                    payload.get("status").and_then(|value| value.as_str()).unwrap_or_default();
+                let status = text("status").unwrap_or_default();
                 let action = payload.get("action");
                 // Codex's `LocalShellExecAction` records `command` as an argv
                 // array and the directory as `working_directory`
@@ -1086,15 +1233,15 @@ impl CodexSessionWatcher {
                     })
                     .and_then(|value| value.as_str());
 
-                Ok(SessionEntryType::ToolUse {
+                SessionEntryType::ToolUse {
                     tool_name: "Bash".to_string(),
-                    tool_id: Some(call_id.to_string()),
+                    tool_id: Some(call_id()),
                     args: serde_json::json!({
                         "command": command,
                         "cwd": cwd,
                         "status": status,
                     }),
-                })
+                }
             }
             "reasoning" => {
                 let content = payload
@@ -1108,19 +1255,164 @@ impl CodexSessionWatcher {
                 // Reasoning with only `encrypted_content` (opaque, server
                 // encrypted) has no text to convert.
                 if content.is_empty() {
-                    Err(CodexNoEventReason::UnreadableReasoning)
-                } else {
-                    Ok(SessionEntryType::AgentMessage {
-                        content,
-                        is_thinking: true,
-                    })
+                    return Err(CodexNoEventReason::UnreadableReasoning);
+                }
+                SessionEntryType::AgentMessage {
+                    content,
+                    is_thinking: true,
                 }
             }
-            other => Ok(SessionEntryType::Unknown {
+            // The harness's undo checkpoint, a git commit of the worktree
+            // (`ghost_commit`: `id`, `parent`, the untracked files and
+            // directories it left out), written from 0.51 (openai/codex#5618) until 0.126
+            // (openai/codex#19481 removed ghost snapshots, 2026-04-27).
+            "ghost_snapshot" => return Err(CodexNoEventReason::GhostSnapshot),
+            // Tool definitions Codex adds to the model's context mid-thread
+            // (`role: developer`, `tools[]`): instructions, like a
+            // developer message.
+            "additional_tools" => return Err(CodexNoEventReason::Instructions),
+            // Model state: a reasoning-effort change, and the opaque
+            // (server-encrypted) summaries a compaction replaces the history
+            // with. `compaction_summary` is the older name of `compaction`.
+            // `compaction_trigger` is never persisted (`should_persist_response_item`).
+            "configuration_update"
+            | "compaction"
+            | "compaction_summary"
+            | "context_compaction"
+            | "compaction_trigger" => return Err(CodexNoEventReason::RuntimeState),
+            other => SessionEntryType::Unknown {
                 description: format!("Codex response_item type: {other}"),
-            }),
+            },
+        };
+        Ok(vec![entry])
+    }
+
+    /// The text of a `function_call_output` or `custom_tool_call_output`
+    /// `output`, which Codex writes as `FunctionCallOutputPayload`: a plain
+    /// string or an array of content items
+    /// (`FunctionCallOutputBody`, `codex-rs/protocol/src/models.rs`). The
+    /// text items are joined with newlines, as Codex's own
+    /// `FunctionCallOutputBody::to_text` does; an image or audio item has no
+    /// text and stays only in the raw record. Any other shape (an object of
+    /// an older writer, with `content`, or something unforeseen) is kept as
+    /// its `content` or its JSON, never dropped.
+    fn tool_output_text(output: Option<&serde_json::Value>) -> String {
+        match output {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(text)) => text.clone(),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .filter(|item| {
+                    item.get("type").and_then(serde_json::Value::as_str) == Some("input_text")
+                })
+                .filter_map(|item| item.get("text").and_then(serde_json::Value::as_str))
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Some(other) => other
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| other.to_string()),
         }
     }
+
+    /// The `ToolUse` and `ToolResult` of a tool the Responses API runs itself
+    /// (`web_search_call`, `image_generation_call`). Codex persists the item
+    /// once, when the API reports it done (`response.output_item.done`), so
+    /// the one record is both the call and its completion. Neither records a
+    /// `call_id`: the tool id is the item's `id` when it has one and is
+    /// otherwise made from the record's offset, which is unique in the file.
+    ///
+    /// - `web_search_call`: `status` and `action` (`search` with `query`
+    ///   and/or `queries`, `open_page` with `url`, `find_in_page` with `url`
+    ///   and `pattern`; `WebSearchAction`). The action is the call's
+    ///   arguments, so its queries and URLs are indexed. The search results
+    ///   are not persisted; the result is the status.
+    /// - `image_generation_call`: `status`, `revised_prompt` and `result`,
+    ///   the generated image as base64. The prompt is the call's arguments;
+    ///   the image stays only in the raw record, and the result is the
+    ///   status.
+    fn hosted_tool_entries(
+        line_offset: u64,
+        payload_type: &str,
+        payload: &serde_json::Value,
+    ) -> Vec<SessionEntryType> {
+        let tool = payload_type.strip_suffix("_call").unwrap_or(payload_type);
+        let status = payload.get("status").and_then(serde_json::Value::as_str);
+        let args = match payload_type {
+            "image_generation_call" => serde_json::json!({
+                "revised_prompt": payload.get("revised_prompt"),
+            }),
+            _ => payload.get("action").cloned().unwrap_or_else(|| serde_json::json!({})),
+        };
+        let tool_id = payload
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map_or_else(|| format!("codex-{tool}-{line_offset}"), str::to_string);
+        vec![
+            SessionEntryType::ToolUse {
+                tool_name: tool.to_string(),
+                tool_id: Some(tool_id.clone()),
+                args,
+            },
+            SessionEntryType::ToolResult {
+                tool_id,
+                content: status.unwrap_or_default().to_string(),
+                is_error: status == Some("failed"),
+            },
+        ]
+    }
+
+    /// A message between two agents of a Codex multi-agent thread
+    /// (`ResponseItem::AgentMessage`, 0.144 onwards): `author` and
+    /// `recipient` are agent paths (`/root`, `/root/<task>`), and `content`
+    /// is `input_text` items or, in multi-agent v2 (openai/codex#26210), an
+    /// `input_text` header (`Message Type`, `Task name`, `Sender`) followed by
+    /// an `encrypted_content` body only the model can read
+    /// (`InterAgentCommunication::to_model_input_item`).
+    ///
+    /// It becomes an `AgentMessage`, not a `UserMessage`: another agent
+    /// wrote it, not the user, and Codex's own transcript treats it as
+    /// assistant text (`codex-rs/guardian-context/src/transcript.rs`). The
+    /// first line names the sender and the recipient, so both are searchable;
+    /// an encrypted body is marked where it stood, and kept in the raw record.
+    fn convert_agent_message(
+        payload: &serde_json::Value,
+    ) -> Result<SessionEntryType, CodexNoEventReason> {
+        let field = |key: &str| {
+            payload.get(key).and_then(serde_json::Value::as_str).unwrap_or("unknown agent")
+        };
+        let parts: Vec<&str> = payload
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(
+                |item| match item.get("type").and_then(serde_json::Value::as_str) {
+                    Some("encrypted_content") => Some(Self::ENCRYPTED_AGENT_MESSAGE_MARKER),
+                    _ => item.get("text").and_then(serde_json::Value::as_str),
+                },
+            )
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        if parts.is_empty() {
+            return Err(CodexNoEventReason::EmptyContent);
+        }
+        Ok(SessionEntryType::AgentMessage {
+            content: format!(
+                "Message from {} to {}:\n{}",
+                field("author"),
+                field("recipient"),
+                parts.join("\n")
+            ),
+            is_thinking: false,
+        })
+    }
+
+    /// What stands for the encrypted body of a multi-agent v2 message.
+    const ENCRYPTED_AGENT_MESSAGE_MARKER: &'static str = "[encrypted message body]";
 
     fn convert_response_item_message(
         payload: &serde_json::Value,
@@ -1289,9 +1581,12 @@ impl CodexSessionWatcher {
                 }),
             },
 
+            // `project_value` projects every `response_item` line before
+            // this fallback, so this arm only keeps the match total.
             CodexRolloutItem::ResponseItem { payload } => serde_json::to_value(payload)
                 .ok()
-                .and_then(|payload| Self::response_item_entry_type(&payload).ok())
+                .and_then(|payload| Self::response_item_entries(0, &payload).ok())
+                .and_then(|entries| entries.into_iter().next())
                 .unwrap_or_else(|| SessionEntryType::Unknown {
                     description: "Codex response_item without conversation content".into(),
                 }),
@@ -2784,11 +3079,22 @@ mod tests {
             "the prompt converts; {}",
             log.hint()
         );
-        // The inter-agent messages themselves are not refused either.
-        for message_line in [3, 5] {
+        // The inter-agent messages themselves convert (FSA2m class M10), as
+        // assistant messages that name their sender and recipient.
+        for (message_line, sender) in [
+            (3, "Message from /root to /root/child:\n"),
+            (5, "Message from /root/child to /root:\n"),
+        ] {
             anyhow::ensure!(
-                per_line[message_line].len() == 1 && per_line[message_line][0].raw_json.is_some(),
-                "line {} is handed on with its raw record; {}",
+                matches!(
+                    per_line[message_line].as_slice(),
+                    [SessionFileEvent {
+                        entry_type: SessionEntryType::AgentMessage { content, is_thinking: false },
+                        raw_json: Some(_),
+                        ..
+                    }] if content.starts_with(sender)
+                ),
+                "line {} converts as an inter-agent message; {}",
                 message_line + 1,
                 log.hint()
             );
@@ -3169,8 +3475,9 @@ mod tests {
 
     /// The fragments that record what happened in a session are not user
     /// prompts either, and are not dropped: a `<user_shell_command>` is the
-    /// tool execution the user started, `<turn_aborted>` and
-    /// `<subagent_notification>` are carried as `Unknown` events with their
+    /// tool execution the user started, a `<subagent_notification>` is the
+    /// sub-agent's message with its report (an unreadable one is carried
+    /// raw), and `<turn_aborted>` is carried as an `Unknown` event with its
     /// raw record. And a message that mixes a fragment with text the user
     /// typed (Codex never writes one, another writer might) keeps that text
     /// as its prompt.
@@ -3241,24 +3548,77 @@ mod tests {
             log.hint()
         );
 
-        for (marker, body) in [
+        let fragment = |marker: &str, body: &str| {
+            current(serde_json::json!([text(&format!(
+                "<{marker}>\n{body}\n</{marker}>"
+            ))]))
+        };
+        let record = fragment(
+            "turn_aborted",
+            "The user interrupted the previous turn on purpose.",
+        );
+        anyhow::ensure!(
+            matches!(kinds(&project(10, &record)?).as_slice(),
+                [SessionEntryType::Unknown { description }]
+                    if description == "Codex turn_aborted"),
+            "turn_aborted is carried raw, not a prompt; {}",
+            log.hint()
+        );
+
+        // A sub-agent's final status is a message from that agent, carrying
+        // its report, in every `AgentStatus` form Codex writes: the
+        // `agent_path` key of 0.117 onwards and the `agent_id` of 0.105-0.116.
+        for (body, expected) in [
             (
-                "turn_aborted",
-                "The user interrupted the previous turn on purpose.",
+                r#"{"agent_path":"/root/worker","status":{"completed":"Done.\nAll green."}}"#,
+                "Sub-agent /root/worker completed:\nDone.\nAll green.",
             ),
             (
-                "subagent_notification",
-                r#"{"agent_path":"worker","status":{"completed":"Done."}}"#,
+                r#"{"agent_path":"/root/worker","status":{"completed":null}}"#,
+                "Sub-agent /root/worker completed.",
+            ),
+            (
+                r#"{"agent_path":"/root/worker","status":{"errored":"stream failed"}}"#,
+                "Sub-agent /root/worker errored:\nstream failed",
+            ),
+            (
+                r#"{"agent_path":"/root/worker","status":"shutdown"}"#,
+                "Sub-agent /root/worker shut down.",
+            ),
+            (
+                r#"{"agent_path":"/root/worker","status":"not_found"}"#,
+                "Sub-agent /root/worker not found.",
+            ),
+            (
+                r#"{"agent_id":"0199aaaa-0000-7000-8000-000000000001","status":{"completed":"Done."}}"#,
+                "Sub-agent 0199aaaa-0000-7000-8000-000000000001 completed:\nDone.",
             ),
         ] {
-            let record = current(serde_json::json!([text(&format!(
-                "<{marker}>\n{body}\n</{marker}>"
-            ))]));
+            let record = fragment("subagent_notification", body);
+            anyhow::ensure!(
+                kinds(&project(10, &record)?)
+                    == vec![SessionEntryType::AgentMessage {
+                        content: expected.to_string(),
+                        is_thinking: false,
+                    }],
+                "subagent_notification {body} converts to the sub-agent's message; {}",
+                log.hint()
+            );
+        }
+        // A notification this reader cannot read is carried raw, never
+        // dropped and never a prompt.
+        for body in [
+            "not json",
+            r#"{"status":{"completed":"Done."}}"#,
+            r#"{"agent_path":"/root/worker"}"#,
+            r#"{"agent_path":"/root/worker","status":{"a_future_status":1}}"#,
+        ] {
+            let record = fragment("subagent_notification", body);
             anyhow::ensure!(
                 matches!(kinds(&project(10, &record)?).as_slice(),
                     [SessionEntryType::Unknown { description }]
-                        if description == &format!("Codex {marker}")),
-                "{marker} is carried raw, not a prompt; {}",
+                        if description.starts_with("Codex subagent_notification")),
+                "an unreadable subagent_notification {body:?} is carried raw; {}",
                 log.hint()
             );
         }
