@@ -25,6 +25,7 @@ pub mod setup_browser;
 pub mod share;
 pub mod status;
 pub mod sync;
+pub mod sync_policy;
 pub mod usage_refresh;
 pub mod vault_bridge;
 pub mod vault_unlock;
