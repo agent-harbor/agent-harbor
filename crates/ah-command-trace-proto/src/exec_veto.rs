@@ -22,6 +22,13 @@
 //! initiative exists to correct (a string check cannot see what
 //! `rm -rf $EMPTY/*` expands to).
 //!
+//! So do the **argument parsers** the two sides need, for the same reason and
+//! with a sharper one behind it: two walks over one argv drift, and this one
+//! has drifted twice ([`parse_git`], [`parse_find`] — see § "The tools' own
+//! argument languages" below and `specs/Agent-Safety-Prompts.md` § "One
+//! parser per tool, shared"). What does **not** live here is the policy:
+//! nothing in this module knows what a critical path is.
+//!
 //! # The three keys
 //!
 //! The class is keyed on a **name**, and three names are consulted in a fixed
@@ -200,7 +207,10 @@ fn tool_named(name: &[u8]) -> bool {
 /// Classify the command whose own `argv[0]` sits at `index`, given that its
 /// basename is `name`.
 fn classify_tool(name: &[u8], args: &[Vec<u8>], index: usize) -> Option<Classified> {
-    let operands = args.get(index + 1..).unwrap_or(&[]);
+    // The command's own argv, `argv[0]` included: `parse_find` and
+    // `parse_git` read the same slice the server will read, which is the
+    // whole point of them living here.
+    let own_argv = args.get(index..).unwrap_or(&[]);
     let op = match name {
         b"rm" => RemovalOp::Rm,
         b"rmdir" => RemovalOp::Rmdir,
@@ -208,13 +218,13 @@ fn classify_tool(name: &[u8], args: &[Vec<u8>], index: usize) -> Option<Classifi
         b"shred" => RemovalOp::Shred,
         b"mv" => RemovalOp::Mv,
         b"find" | b"bfs" => {
-            return find_removes(operands).then_some(Classified::Removal {
+            return parse_find(own_argv).might_remove().then_some(Classified::Removal {
                 op: RemovalOp::Find,
                 argv_offset: index,
             });
         }
         b"git" => {
-            return git_cleans(operands).then_some(Classified::Removal {
+            return parse_git(own_argv).is_destructive_clean().then_some(Classified::Removal {
                 op: RemovalOp::GitClean,
                 argv_offset: index,
             });
@@ -601,48 +611,615 @@ fn classify_wrapped(wrapper: Wrapper, args: &[Vec<u8>]) -> Option<Classified> {
 /// read. `env nice sudo rm` is three.
 const MAX_WRAPPER_DEPTH: usize = 8;
 
-/// Does this `find` argv remove anything? `-delete`/`-rm`, or an
-/// `-exec`/`-execdir`/`-ok`/`-okdir` whose utility removes — reading through
-/// the wrappers above, so `find X -exec env rm -rf {} \;` is a
-/// `find … -exec rm`.
+// ── The tools' own argument languages ─────────────────────────────────────
+//
+// One parser per tool, **here**, because both sides of the veto have to read
+// the same argv and neither can ask the other: the shim asks "does this
+// remove anything?" and the server asks "what does it remove?". Those are two
+// questions about one command line, and answering them with two walks is a
+// defect generator — it has produced the same bug twice. `git clean -xdf
+// -enode_modules` read the `n` of a *pattern* as a dry-run flag, because the
+// shim's walk did not know `-e` takes a value; and `git clean -xdfe
+// <pattern>` judged the exclusion pattern as a pathspec, because the
+// server's walk did not read a **clustered** `-e`. Both are the same drift,
+// and the fix is structural rather than another patched arm: one parse,
+// producing every fact either side needs, consumed by both.
+//
+// What stays out of here is the **policy**. These types say what the command
+// line *says* — the subcommand, the directories, the operands, whether an
+// action removes. Whether a path is critical, whether the session may write
+// it, and whether a `find` expression can be proved to spare its start point
+// are the server's questions and live in `ah_command_trace_server`.
+
+/// A `git` command line, read once for both sides of the veto.
 ///
-/// `-rm` is bfs's spelling of `-delete` (bfs 4.1.1 `-help`: "-delete / -rm /
-/// Delete any found files"), and the agent's `find` **is** bfs.
-///
-/// Conservative in one place on purpose: an `-exec` running a *shell* that
-/// removes things (`-exec sh -c 'rm -rf "$1"' _ {} \;`) is not recognised
-/// here, because reading it means reading shell text — the thing this whole
-/// classifier refuses to do. The `rm` that shell execs is seen wherever the
-/// shim is loaded, and the policy's own proof already treats **every**
-/// `-exec` as a removing action when it asks whether the start point is
-/// spared.
-fn find_removes(operands: &[Vec<u8>]) -> bool {
-    let mut index = 0;
-    while index < operands.len() {
-        let word = operands[index].as_slice();
-        index += 1;
-        match word {
-            b"-delete" | b"-rm" => return true,
-            b"-exec" | b"-execdir" | b"-ok" | b"-okdir" => {
-                // `UTILITY [arg...] ;` or `UTILITY [arg...] {} +`.
-                let start = index;
-                while index < operands.len() {
-                    let word = operands[index].as_slice();
-                    if word == b";" || word == b"+" {
-                        break;
-                    }
-                    index += 1;
+/// The fields are facts about the argv and nothing more. The shim reads
+/// [`Self::is_destructive_clean`]; the server reads [`Self::directories`] and
+/// [`Self::pathspecs`] to find what the clean would walk and which operands
+/// it names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitInvocation {
+    /// The first word that is not a global option: `clean`, `status`, or
+    /// `None` for a `git` with nothing but options.
+    pub subcommand: Option<Vec<u8>>,
+    /// The directories the command acts in, in the order they apply: every
+    /// `-C` composes with the one before it, and `--work-tree` (in both
+    /// spellings) names the working tree `clean` walks. `--git-dir` is not
+    /// among them: on its own it leaves the working tree where the process
+    /// already is.
+    pub directories: Vec<Vec<u8>>,
+    /// `-x`, `-X`, `-d` or `--directories` on the subcommand: a `clean`
+    /// carrying one of these really removes something.
+    ///
+    /// `git clean` spells `-x`, `-X` and `-d` short only; `--directories` is
+    /// accepted because git has grown long spellings before and a false
+    /// positive costs one round trip while a false negative costs a disk.
+    pub removes: bool,
+    /// `-n` or `--dry-run`, bundled or not. It prints what it *would* remove
+    /// and removes nothing.
+    pub dry_run: bool,
+    /// The `-e`/`--exclude` patterns, in every spelling: `-e PATTERN`,
+    /// `-ePATTERN`, `-xdfe PATTERN` (the value is the rest of the cluster,
+    /// or the next word when the cluster ends at the `e`), `--exclude
+    /// PATTERN` and `--exclude=PATTERN`.
+    ///
+    /// These are **patterns, not paths**, and reading one as either a flag
+    /// cluster or a pathspec is exactly the drift this type exists to stop.
+    pub excludes: Vec<Vec<u8>>,
+    /// The subcommand's operands: for `clean`, the pathspecs it limits the
+    /// removal to. Everything after a `--` is one, whatever it looks like.
+    pub pathspecs: Vec<Vec<u8>>,
+}
+
+impl GitInvocation {
+    /// Is this a `git clean` that really removes something?
+    ///
+    /// A dry run is **not**: it prints what it would remove and removes
+    /// nothing, so asking about it buys nothing and refusing it refuses the
+    /// one spelling a careful session uses to look before it leaps.
+    #[must_use]
+    pub fn is_destructive_clean(&self) -> bool {
+        self.subcommand.as_deref() == Some(b"clean".as_slice()) && self.removes && !self.dry_run
+    }
+}
+
+/// `--work-tree=DIR`, the spelling that carries its value.
+const WORK_TREE_EQUALS: &[u8] = b"--work-tree=";
+/// `--exclude=PATTERN`, likewise.
+const EXCLUDE_EQUALS: &[u8] = b"--exclude=";
+
+/// Read a `git` command line. `args` is the git command's own argv,
+/// `argv[0]` included — `args[argv_offset..]` where a wrapper was stepped
+/// over.
+#[must_use]
+pub fn parse_git(args: &[Vec<u8>]) -> GitInvocation {
+    let mut parsed = GitInvocation::default();
+    let mut words = args.iter().skip(1);
+
+    // ── The global options, up to and including the subcommand ──────────
+    while let Some(word) = words.next() {
+        match word.as_slice() {
+            b"-C" | b"--work-tree" => {
+                if let Some(directory) = words.next() {
+                    parsed.directories.push(directory.clone());
                 }
-                if exec_utility_removes(&operands[start..index]) {
-                    return true;
-                }
-                index = (index + 1).min(operands.len());
             }
-            _ => {}
+            b"-c" | b"--git-dir" | b"--namespace" | b"--exec-path" => {
+                let _ = words.next();
+            }
+            word if word.starts_with(WORK_TREE_EQUALS) => {
+                parsed.directories.push(word[WORK_TREE_EQUALS.len()..].to_vec());
+            }
+            word if word.starts_with(b"-") => {}
+            word => {
+                parsed.subcommand = Some(word.to_vec());
+                break;
+            }
         }
     }
-    false
+    if parsed.subcommand.is_none() {
+        return parsed;
+    }
+
+    // ── The subcommand's own options and operands ───────────────────────
+    let mut only_operands = false;
+    while let Some(word) = words.next() {
+        let word = word.as_slice();
+        if only_operands {
+            parsed.pathspecs.push(word.to_vec());
+            continue;
+        }
+        match word {
+            // Operands follow, and a pathspec is never read as a flag: a
+            // `git clean -xdf -- -n` is a clean of a path called `-n`.
+            b"--" => only_operands = true,
+            b"--directories" => parsed.removes = true,
+            b"--dry-run" => parsed.dry_run = true,
+            b"--exclude" => {
+                if let Some(pattern) = words.next() {
+                    parsed.excludes.push(pattern.clone());
+                }
+            }
+            word if word.starts_with(EXCLUDE_EQUALS) => {
+                parsed.excludes.push(word[EXCLUDE_EQUALS.len()..].to_vec());
+            }
+            word if word.starts_with(b"--") => {}
+            // A short cluster, read left to right. `-e` takes a value — the
+            // rest of the cluster, or the next word — and that value is
+            // neither a flag nor a pathspec: `git clean -xdf -enode_modules`
+            // must not be read as carrying a dry-run `n`, and
+            // `git clean -xdfe <pattern>` must not judge `<pattern>` as a
+            // path the command removes.
+            word if word.len() > 1 && word[0] == b'-' => {
+                let cluster = &word[1..];
+                for (offset, flag) in cluster.iter().enumerate() {
+                    match flag {
+                        b'n' => parsed.dry_run = true,
+                        b'x' | b'X' | b'd' => parsed.removes = true,
+                        b'e' => {
+                            if offset + 1 < cluster.len() {
+                                parsed.excludes.push(cluster[offset + 1..].to_vec());
+                            } else if let Some(pattern) = words.next() {
+                                parsed.excludes.push(pattern.clone());
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // A bare `-`, which is not an option and not a pathspec either.
+            word if word.starts_with(b"-") => {}
+            word => parsed.pathspecs.push(word.to_vec()),
+        }
+    }
+    parsed
 }
+
+/// A `find` command line, split the way `find` itself reads it:
+/// `find [-H|-L|-P] [-D debugopts] [-Olevel] [path...] [expression]`.
+///
+/// "`find` itself" is **bfs 4.1.1** as much as GNU findutils, because the
+/// agent's `find` is bfs (see [`classify`]'s `argv[0]` key). The two argument
+/// languages differ in four places this parser depends on, measured against
+/// bfs 4.1.1 and GNU findutils 4.10.0 on 2026-10-21:
+///
+/// - bfs accepts its own flags among the leading options (`-S STRATEGY`,
+///   `-jN`, `-E`, `-X`, `-d`, `-s`, `-x`, `-f PATH`), and Claude Code's shell
+///   snapshot **always** injects `-S dfs -regextype findutils-default` ahead
+///   of the agent's own words. A parser that stopped at `-S` would take the
+///   start point to be `.` and judge the working directory instead of the
+///   tree the command walks — a fail-open, not a fail-closed one;
+/// - bfs documents that "flags, paths, and expressions may be freely mixed in
+///   any order", so `bfs -delete /etc` is a legal deletion of `/etc` where
+///   GNU `find` answers "paths must precede expression". A path hiding in the
+///   expression is a start point this parser must not miss, so an
+///   unattributable bare word there makes the whole invocation
+///   [`FindInvocation::unparsable`];
+/// - `-rm` is bfs's spelling of `-delete` (recognised here and in the
+///   server's start-point proof);
+/// - `-files0-from FILE` takes its start points from a file, so they are not
+///   in the argv at all — also `unparsable`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FindInvocation {
+    /// `-L` follows every symlink, `-H` follows the ones named on the command
+    /// line, and `-follow` follows all of them from wherever it is written —
+    /// either way a start point that is a symlink names what it points at.
+    ///
+    /// `-follow` is measured, not assumed. On 2026-10-21, GNU findutils
+    /// 4.10.0, macOS `/usr/bin/find` and bfs 4.1.1 all dereference **every**
+    /// start point when `-follow` appears anywhere in the expression,
+    /// including start points written before it and including a `-follow`
+    /// written after `-print`. bfs documents it as "same as -L". So treating
+    /// the whole invocation as following is the tools' own behaviour rather
+    /// than a conservative simplification.
+    pub follows_links: bool,
+    /// The start points. `find` with no start point searches `.`.
+    pub starts: Vec<Vec<u8>>,
+    /// Everything after the start points: the expression.
+    pub expression: Vec<Vec<u8>>,
+    /// Does the expression carry an action that removes? `-delete`/`-rm`, or
+    /// an `-exec`/`-execdir`/`-ok`/`-okdir` whose utility removes — read
+    /// through the wrapper chain, so `find X -exec env rm -rf {} \;` is a
+    /// `find … -exec rm`.
+    ///
+    /// Conservative in one place on purpose: an `-exec` running a *shell*
+    /// that removes things (`-exec sh -c 'rm -rf "$1"' _ {} \;`) is not
+    /// recognised, because reading it means reading shell text — the thing
+    /// this whole classifier refuses to do. The `rm` that shell execs is seen
+    /// wherever the shim is loaded, and the server's own start-point proof
+    /// already treats **every** `-exec` as a removing action.
+    pub removes: bool,
+    /// A `-delete`/`-rm` spelling this parse consumed as something *other*
+    /// than an action: the value of a predicate (`find . -name -delete`), a
+    /// leading option's value (`find -S -delete .`), or a `-f` start point
+    /// (`find -f -delete .`).
+    ///
+    /// On the language's own reading such a word removes nothing, and
+    /// [`Self::removes`] is right to say so. The shim asks a different
+    /// question — "is this exec worth a round trip?" — and answers it with
+    /// [`Self::might_remove`], which counts these too. The cost of counting
+    /// them is one round trip and, for a start point the session may not
+    /// write, a refusal of a command that would have removed nothing; the
+    /// cost of not counting them is that every such shape rests on this
+    /// parser's value table being exactly right. The parse is one; which of
+    /// its two facts a side reads is that side's question, and both are
+    /// written down here rather than rediscovered by a second walk.
+    ///
+    /// Words inside an `-exec` block are **not** among them: they belong to
+    /// the utility, which [`exec_utility_removes`] judges on its own.
+    pub shadowed_removing_word: bool,
+    /// Why this command line cannot be enumerated, when it cannot. The
+    /// policy judges the start points it *did* find first — so a
+    /// `find / -delete` keeps the reason it already had — and refuses on this
+    /// afterwards.
+    pub unparsable: Option<String>,
+}
+
+impl FindInvocation {
+    /// Is this `find` worth an [`crate::ExecCheckRequest`]?
+    ///
+    /// [`Self::removes`] on the language's own reading, **or** a removing
+    /// action's spelling in a position this parse read as a value
+    /// ([`Self::shadowed_removing_word`]). The second disjunct is the
+    /// fail-closed half: it costs a round trip for a command line that
+    /// removes nothing, and it means a mistake in the value table cannot
+    /// hide an action from the veto.
+    #[must_use]
+    pub fn might_remove(&self) -> bool {
+        self.removes || self.shadowed_removing_word
+    }
+}
+
+/// Is this word the spelling of a `find` action that removes? `-rm` is bfs's
+/// spelling of `-delete`, and the agent's `find` is bfs.
+fn find_action_removes(word: &[u8]) -> bool {
+    matches!(word, b"-delete" | b"-rm")
+}
+
+/// Read a `find` command line. `args` is the find's own argv, `argv[0]`
+/// included — `args[argv_offset..]` where a wrapper was stepped over.
+#[must_use]
+pub fn parse_find(args: &[Vec<u8>]) -> FindInvocation {
+    let words: Vec<&[u8]> = args.iter().skip(1).map(Vec::as_slice).collect();
+    let mut follows_links = false;
+    let mut starts = Vec::new();
+    let mut unparsable: Option<String> = None;
+    // Every word this parse consumes as a VALUE rather than as an action is
+    // checked here, so a `-delete` hiding in one cannot slip past the shim's
+    // question (see `FindInvocation::shadowed_removing_word`).
+    let mut shadowed_removing_word = false;
+    let mut index = 0usize;
+
+    // ── The leading options, GNU's and bfs's ─────────────────────────────
+    while index < words.len() {
+        let word = words[index];
+        match word {
+            b"-H" | b"-L" | b"-follow" => {
+                follows_links = true;
+                index += 1;
+            }
+            // `-P` (never follow), and bfs's `-E`/`-X`/`-d`/`-s`/`-x`, none of
+            // which takes a value or names a path.
+            b"-P" | b"-E" | b"-X" | b"-d" | b"-s" | b"-x" => index += 1,
+            b"-D" | b"-S" | b"-regextype" => {
+                index += 1;
+                let Some(value) = words.get(index) else {
+                    unparsable = Some(format!("{} has no value", String::from_utf8_lossy(word)));
+                    break;
+                };
+                shadowed_removing_word |= find_action_removes(value);
+                index += 1;
+            }
+            // bfs's `-f PATH`: a start point spelled as an option, so a path
+            // that begins with a dash can still be searched.
+            b"-f" => {
+                index += 1;
+                match words.get(index) {
+                    Some(path) => {
+                        shadowed_removing_word |= find_action_removes(path);
+                        starts.push(path.to_vec());
+                        index += 1;
+                    }
+                    None => {
+                        unparsable = Some("-f has no path".to_string());
+                        break;
+                    }
+                }
+            }
+            b"-files0-from" => {
+                unparsable = Some(
+                    "-files0-from reads its start points from a file, so they are not on the \
+                     command line"
+                        .to_string(),
+                );
+                if let Some(value) = words.get(index + 1) {
+                    shadowed_removing_word |= find_action_removes(value);
+                }
+                index += 2.min(words.len() - index);
+            }
+            // `-Olevel` and bfs's `-jN` are spelled with their value attached.
+            word if word.starts_with(b"-O") || word.starts_with(b"-j") => index += 1,
+            _ => break,
+        }
+    }
+
+    // ── The start points ─────────────────────────────────────────────────
+    while index < words.len() {
+        let word = words[index];
+        if word.starts_with(b"-") || matches!(word, b"!" | b"(" | b")" | b",") {
+            break;
+        }
+        starts.push(word.to_vec());
+        index += 1;
+    }
+
+    // ── The expression, scanned for start points hiding in it and for the
+    //    actions that remove ───────────────────────────────────────────────
+    //
+    // Only for those two facts: what the expression *proves* about a start
+    // point is the server's question
+    // (`exec_policy::find_expression_spares_start_point`), and it reads the
+    // same words again with its own, narrower vocabulary — a policy question,
+    // not a question about the language.
+    let expression: Vec<Vec<u8>> = words[index..].iter().map(|word| word.to_vec()).collect();
+    let mut removes = false;
+    let mut cursor = 0usize;
+    while cursor < expression.len() {
+        let word = expression[cursor].as_slice();
+        cursor += 1;
+        match word {
+            b"-H" | b"-L" | b"-follow" => follows_links = true,
+            b"-P" | b"-E" | b"-X" | b"-d" | b"-s" | b"-x" => {}
+            // `-rm` is bfs's spelling of `-delete` (bfs 4.1.1 `-help`:
+            // "-delete / -rm / Delete any found files"), and the agent's
+            // `find` **is** bfs.
+            word if find_action_removes(word) => removes = true,
+            b"-exec" | b"-execdir" | b"-ok" | b"-okdir" => {
+                // `UTILITY [arg...] ;` or `UTILITY [arg...] {} +`. Its words
+                // are the utility's, never paths of this `find`.
+                let block_start = cursor;
+                let mut terminated = false;
+                while cursor < expression.len() {
+                    let word = expression[cursor].as_slice();
+                    if word == b";" || word == b"+" {
+                        cursor += 1;
+                        terminated = true;
+                        break;
+                    }
+                    cursor += 1;
+                }
+                let block_end = if terminated { cursor - 1 } else { cursor };
+                if exec_utility_removes(&expression[block_start..block_end]) {
+                    removes = true;
+                }
+                if !terminated && unparsable.is_none() {
+                    unparsable = Some(format!(
+                        "{} has no terminating ';' or '+'",
+                        String::from_utf8_lossy(word)
+                    ));
+                }
+            }
+            b"-f" => match expression.get(cursor) {
+                Some(path) => {
+                    shadowed_removing_word |= find_action_removes(path);
+                    starts.push(path.clone());
+                    cursor += 1;
+                }
+                None => {
+                    if unparsable.is_none() {
+                        unparsable = Some("-f has no path".to_string());
+                    }
+                }
+            },
+            b"-files0-from" => {
+                if unparsable.is_none() {
+                    unparsable = Some(
+                        "-files0-from reads its start points from a file, so they are not on \
+                         the command line"
+                            .to_string(),
+                    );
+                }
+                if let Some(value) = expression.get(cursor) {
+                    shadowed_removing_word |= find_action_removes(value);
+                }
+                cursor = (cursor + 1).min(expression.len());
+            }
+            // Two values.
+            b"-fprintf" => {
+                for value in expression.iter().skip(cursor).take(2) {
+                    shadowed_removing_word |= find_action_removes(value);
+                }
+                cursor = (cursor + 2).min(expression.len());
+            }
+            // bfs spells `-depth [-+]N` and `-exit [STATUS]` with an
+            // OPTIONAL value, so the value is consumed only when it looks
+            // like one. `find X -exit -delete` really is a bare `-exit`
+            // followed by a `-delete`, and consuming the `-delete` would
+            // hide the action.
+            b"-depth" | b"-exit" => {
+                if expression.get(cursor).is_some_and(|value| find_takes_an_optional_number(value))
+                {
+                    cursor += 1;
+                }
+            }
+            // The operators, which are bare words that are not paths.
+            b"!" | b"(" | b")" | b"," | b"-a" | b"-and" | b"-o" | b"-or" | b"-not" => {}
+            word if find_token_takes_a_value(word) => {
+                if let Some(value) = expression.get(cursor) {
+                    shadowed_removing_word |= find_action_removes(value);
+                    cursor += 1;
+                } else if unparsable.is_none() {
+                    unparsable = Some(format!("{} has no value", String::from_utf8_lossy(word)));
+                }
+            }
+            // A predicate nobody here has heard of. Its arity is unknown, so
+            // assume it takes none: if it really took a value, that value is
+            // the bare word below and the invocation is refused, which is the
+            // safe direction.
+            word if word.starts_with(b"-") => {}
+            // Anything else is a path to bfs — including a `{}` or `;` that
+            // escaped an `-exec` block. The policy cannot enumerate what this
+            // command walks, so it refuses it.
+            other => {
+                if unparsable.is_none() {
+                    unparsable = Some(format!(
+                        "the expression holds a word this policy cannot account for ({}), and \
+                         to bfs a word there is another path to walk",
+                        String::from_utf8_lossy(other)
+                    ));
+                }
+            }
+        }
+    }
+
+    if starts.is_empty() {
+        starts.push(b".".to_vec());
+    }
+    FindInvocation {
+        follows_links,
+        starts,
+        expression,
+        removes,
+        shadowed_removing_word,
+        unparsable,
+    }
+}
+
+/// Is this word the optional numeric value of a bfs `-depth`/`-exit`?
+/// `[-+]N`, as bfs spells a numeric comparison, and plain digits for an
+/// exit status.
+#[must_use]
+pub fn find_takes_an_optional_number(word: &[u8]) -> bool {
+    let digits = match word.first() {
+        Some(b'+' | b'-') => &word[1..],
+        _ => word,
+    };
+    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+}
+
+/// Does this `find` token take exactly one more word? The union of the two
+/// vocabularies below plus the predicates spelled with their own arms in the
+/// server's start-point proof.
+#[must_use]
+pub fn find_token_takes_a_value(word: &[u8]) -> bool {
+    FIND_PREDICATES_WITH_A_VALUE.contains(&word)
+        || word.starts_with(b"-newer")
+        || matches!(
+            word,
+            b"-name"
+                | b"-iname"
+                | b"-path"
+                | b"-wholename"
+                | b"-ipath"
+                | b"-iwholename"
+                | b"-maxdepth"
+                | b"-mindepth"
+                | b"-S"
+                | b"-D"
+        )
+}
+
+/// `find` predicates and options this language knows take exactly one more
+/// word.
+///
+/// The server's start-point proof refuses to conclude anything once it meets
+/// a token that is not in one of these two lists, so the lists *are* its
+/// vocabulary: a predicate nobody here has heard of leaves the start point
+/// judged as a removal target, which is the fail-closed answer.
+///
+/// The second group is bfs 4.1.1's, read out of its own `-help`. They are
+/// here for the same reason the leading flags are: the agent's `find` is
+/// bfs, and a predicate that is merely *unfamiliar* must not read as
+/// unparseable — its value would then be a bare word, and a bare word in the
+/// expression refuses the whole command ([`parse_find`]).
+pub const FIND_PREDICATES_WITH_A_VALUE: &[&[u8]] = &[
+    b"-amin",
+    b"-anewer",
+    b"-atime",
+    b"-cmin",
+    b"-cnewer",
+    b"-context",
+    b"-ctime",
+    b"-fls",
+    b"-fprint",
+    b"-fprint0",
+    b"-fstype",
+    b"-gid",
+    b"-group",
+    b"-ilname",
+    b"-inum",
+    b"-iregex",
+    b"-links",
+    b"-lname",
+    b"-maxdepth",
+    b"-mmin",
+    b"-mtime",
+    b"-perm",
+    b"-printf",
+    b"-regex",
+    b"-regextype",
+    b"-samefile",
+    b"-size",
+    b"-type",
+    b"-uid",
+    b"-used",
+    b"-user",
+    b"-xtype",
+    // bfs 4.1.1.
+    b"-Bmin",
+    b"-Bnewer",
+    b"-Bsince",
+    b"-Btime",
+    b"-asince",
+    b"-csince",
+    b"-limit",
+    b"-msince",
+    b"-since",
+    b"-xattrname",
+];
+
+/// `find` predicates and options this language knows take no value at all.
+pub const FIND_FLAGS: &[&[u8]] = &[
+    b"-daystart",
+    b"-depth",
+    b"-empty",
+    b"-executable",
+    b"-false",
+    b"-follow",
+    b"-ignore_readdir_race",
+    b"-ls",
+    b"-mount",
+    b"-nogroup",
+    b"-noignore_readdir_race",
+    b"-noleaf",
+    b"-nouser",
+    b"-print",
+    b"-print0",
+    b"-prune",
+    b"-quit",
+    b"-readable",
+    b"-true",
+    b"-writable",
+    b"-xdev",
+    // bfs 4.1.1. `-depth` and `-exit` also accept an OPTIONAL numeric value
+    // in bfs, which [`find_takes_an_optional_number`] handles where it
+    // matters — here they are flags, as they are in GNU `find`.
+    b"-acl",
+    b"-color",
+    b"-exit",
+    b"-hidden",
+    b"-nocolor",
+    b"-noerror",
+    b"-nohidden",
+    b"-nowarn",
+    b"-printx",
+    b"-sparse",
+    b"-status",
+    b"-unique",
+    b"-warn",
+    b"-xattr",
+];
 
 /// Does the utility of one `-exec` block remove things?
 ///
@@ -687,77 +1264,6 @@ fn exec_utility_removes(block: &[Vec<u8>]) -> bool {
         }
     }
     true
-}
-
-/// Is this `git` argv a `git clean` carrying `-x` or `-d`, and not a dry run?
-///
-/// `-x`/`-X`/`-d` may be spelled long or bundled into a short cluster
-/// (`-xdf`), and the subcommand may sit behind global options (`git -C dir
-/// clean -xdf`).
-///
-/// `-n`/`--dry-run` takes the command out of the class entirely: it prints
-/// what it *would* remove and removes nothing, so asking about it buys
-/// nothing and refusing it refuses the one spelling a careful session uses
-/// to look before it leaps. Bundled too, so `git clean -nxd` is a dry run.
-fn git_cleans(operands: &[Vec<u8>]) -> bool {
-    let mut words = operands.iter();
-    // Find the subcommand, stepping over the global options that take a value.
-    let mut subcommand = None;
-    while let Some(word) = words.next() {
-        match word.as_slice() {
-            b"-C" | b"-c" | b"--git-dir" | b"--work-tree" | b"--namespace" | b"--exec-path" => {
-                let _ = words.next();
-            }
-            word if word.starts_with(b"-") => {}
-            word => {
-                subcommand = Some(word.to_vec());
-                break;
-            }
-        }
-    }
-    if subcommand.as_deref() != Some(b"clean") {
-        return false;
-    }
-    let rest: Vec<&[u8]> = words.map(Vec::as_slice).collect();
-    let mut removing = false;
-    let mut index = 0;
-    while index < rest.len() {
-        let word = rest[index];
-        index += 1;
-        match word {
-            // `git clean` spells -x, -X and -d short only; `--directories`
-            // is accepted here because git has grown long spellings before
-            // and a false positive costs one round trip, a false negative
-            // costs a disk.
-            b"--directories" => removing = true,
-            b"--dry-run" => return false,
-            b"--exclude" => index += 1,
-            // Operands follow; a pathspec cannot be a dry-run flag.
-            b"--" => break,
-            word if word.starts_with(b"--") => {}
-            word if word.len() > 1 && word[0] == b'-' => {
-                // A short cluster, read left to right. `-e` takes a value —
-                // the rest of the cluster, or the next word — and that value
-                // is NOT a flag: `git clean -xdf -enode_modules` must not be
-                // read as carrying a dry-run `n`.
-                for (offset, flag) in word[1..].iter().enumerate() {
-                    match flag {
-                        b'n' => return false,
-                        b'x' | b'X' | b'd' => removing = true,
-                        b'e' => {
-                            if offset + 2 == word.len() {
-                                index += 1;
-                            }
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    removing
 }
 
 /// Render one argument for a refusal line: printable bytes as they are,
@@ -933,11 +1439,29 @@ mod tests {
             // class.
             (&["git", "clean", "-xdf", "-enode_modules"], clean),
             (&["git", "clean", "-xdf", "-e", "node_modules"], clean),
+            // The CLUSTERED spelling, where the `-e` ends the cluster and
+            // its value is the next word. The server read this one as a
+            // pathspec until the two sides were given one parser.
+            (&["git", "clean", "-xdfe", "node_modules"], clean),
+            (&["git", "clean", "-xdfe", "-n"], clean),
+            (&["git", "clean", "-xdf", "-e", "-n"], clean),
+            (&["git", "clean", "-xdf", "-e", "p1", "-e", "p2"], clean),
+            // A dangling `-e` has no value to swallow and takes nothing out
+            // of the class.
+            (&["git", "clean", "-xdf", "-e"], clean),
+            (&["git", "clean", "-xdfe"], clean),
+            (&["git", "clean", "-xdf", "--exclude=-n"], clean),
+            (&["git", "clean", "-xdf", "--exclude", "-n"], clean),
+            (&["git", "clean", "-xdf", "-enone"], clean),
             (
                 &["git", "clean", "-xdf", "--exclude", "node_modules"],
                 clean,
             ),
             (&["git", "clean", "-xdf", "--", "n"], clean),
+            (&["git", "clean", "-xdf", "--", "-n"], clean),
+            // `-e` before the removing flags takes the rest of the cluster
+            // as its pattern, so `-exd` carries no `-x` and no `-d` at all.
+            (&["git", "clean", "-exd"], None),
             (&["git", "clean", "--directories"], clean),
             (&["git", "-C", "/w", "clean", "-fdx"], clean),
             (&["git", "-C", "clean", "status"], None),
@@ -947,6 +1471,425 @@ mod tests {
                 classify(words[0].as_bytes(), &argv(words)),
                 expected,
                 "{words:?}"
+            );
+        }
+    }
+
+    /// The facts [`parse_git`] reads out of a `git` command line, written
+    /// out by hand.
+    ///
+    /// This is the table the two sides of the veto now share. The shim reads
+    /// `is_destructive_clean`, the server reads `directories` and
+    /// `pathspecs`, and neither walks the argv again — so an expectation
+    /// written here, independently of the parser, is what stops them
+    /// drifting apart a third time.
+    ///
+    /// The exclusion rows are the point. `-e` takes a value in four
+    /// spellings and that value is a **pattern**: never a flag cluster
+    /// (which read `git clean -xdf -enode_modules` as a dry run) and never
+    /// a pathspec (which made `git clean -xdfe <home>` a refusal naming the
+    /// home directory, a tree the command never touches).
+    #[test]
+    fn one_parse_reads_a_git_command_line_for_both_sides() {
+        struct Expect {
+            subcommand: Option<&'static str>,
+            directories: &'static [&'static str],
+            removes: bool,
+            dry_run: bool,
+            excludes: &'static [&'static str],
+            pathspecs: &'static [&'static str],
+        }
+        const NONE: &[&str] = &[];
+        let expect = |subcommand: Option<&'static str>,
+                      directories: &'static [&'static str],
+                      removes: bool,
+                      dry_run: bool,
+                      excludes: &'static [&'static str],
+                      pathspecs: &'static [&'static str]| Expect {
+            subcommand,
+            directories,
+            removes,
+            dry_run,
+            excludes,
+            pathspecs,
+        };
+        let checked: Vec<(&[&str], Expect)> = vec![
+            // ── The global options and the subcommand ───────────────────
+            (&["git"], expect(None, NONE, false, false, NONE, NONE)),
+            (&["git", "-C"], expect(None, NONE, false, false, NONE, NONE)),
+            (
+                &["git", "status"],
+                expect(Some("status"), NONE, false, false, NONE, NONE),
+            ),
+            (
+                &["git", "clean", "-xdf"],
+                expect(Some("clean"), NONE, true, false, NONE, NONE),
+            ),
+            (
+                &["git", "-C", "/w", "clean", "-fdx"],
+                expect(Some("clean"), &["/w"], true, false, NONE, NONE),
+            ),
+            // Every `-C` composes with the one before it.
+            (
+                &["git", "-C", "/w", "-C", "build", "clean", "-xdf"],
+                expect(Some("clean"), &["/w", "build"], true, false, NONE, NONE),
+            ),
+            (
+                &["git", "--work-tree=/", "clean", "-xdf"],
+                expect(Some("clean"), &["/"], true, false, NONE, NONE),
+            ),
+            (
+                &["git", "--work-tree", "/h", "clean", "-xdf"],
+                expect(Some("clean"), &["/h"], true, false, NONE, NONE),
+            ),
+            // `--git-dir` leaves the working tree where the process is, so
+            // it is NOT a directory the clean acts in — but its value is
+            // still a value and must not read as the subcommand.
+            (
+                &["git", "--git-dir", "clean", "clean", "-xdf"],
+                expect(Some("clean"), NONE, true, false, NONE, NONE),
+            ),
+            (
+                &["git", "-C", "clean", "status"],
+                expect(Some("status"), &["clean"], false, false, NONE, NONE),
+            ),
+            // ── What makes a clean destructive ──────────────────────────
+            (
+                &["git", "clean", "-f"],
+                expect(Some("clean"), NONE, false, false, NONE, NONE),
+            ),
+            (
+                &["git", "clean", "--directories"],
+                expect(Some("clean"), NONE, true, false, NONE, NONE),
+            ),
+            (
+                &["git", "clean", "-nxd"],
+                expect(Some("clean"), NONE, true, true, NONE, NONE),
+            ),
+            (
+                &["git", "clean", "--dry-run", "-xd"],
+                expect(Some("clean"), NONE, true, true, NONE, NONE),
+            ),
+            // ── The exclusion spellings ─────────────────────────────────
+            (
+                &["git", "clean", "-xdf", "-enode_modules"],
+                expect(Some("clean"), NONE, true, false, &["node_modules"], NONE),
+            ),
+            (
+                &["git", "clean", "-xdf", "-e", "node_modules"],
+                expect(Some("clean"), NONE, true, false, &["node_modules"], NONE),
+            ),
+            (
+                &["git", "clean", "-xdfe", "node_modules"],
+                expect(Some("clean"), NONE, true, false, &["node_modules"], NONE),
+            ),
+            (
+                &["git", "clean", "-xdf", "--exclude", "node_modules"],
+                expect(Some("clean"), NONE, true, false, &["node_modules"], NONE),
+            ),
+            (
+                &["git", "clean", "-xdf", "--exclude=node_modules"],
+                expect(Some("clean"), NONE, true, false, &["node_modules"], NONE),
+            ),
+            // A pattern that looks like a flag is a pattern.
+            (
+                &["git", "clean", "-xdfe", "-n"],
+                expect(Some("clean"), NONE, true, false, &["-n"], NONE),
+            ),
+            (
+                &["git", "clean", "-xdf", "-e", "-n"],
+                expect(Some("clean"), NONE, true, false, &["-n"], NONE),
+            ),
+            (
+                &["git", "clean", "-xdf", "--exclude=-n"],
+                expect(Some("clean"), NONE, true, false, &["-n"], NONE),
+            ),
+            (
+                &["git", "clean", "-xdf", "--exclude", "-n"],
+                expect(Some("clean"), NONE, true, false, &["-n"], NONE),
+            ),
+            (
+                &["git", "clean", "-xdf", "-enone"],
+                expect(Some("clean"), NONE, true, false, &["none"], NONE),
+            ),
+            (
+                &["git", "clean", "-xdf", "-e", "p1", "-e", "p2"],
+                expect(Some("clean"), NONE, true, false, &["p1", "p2"], NONE),
+            ),
+            // A dangling `-e` has nothing to take.
+            (
+                &["git", "clean", "-xdf", "-e"],
+                expect(Some("clean"), NONE, true, false, NONE, NONE),
+            ),
+            (
+                &["git", "clean", "-xdfe"],
+                expect(Some("clean"), NONE, true, false, NONE, NONE),
+            ),
+            (
+                &["git", "clean", "-xdf", "--exclude"],
+                expect(Some("clean"), NONE, true, false, NONE, NONE),
+            ),
+            // `-e` before the removing flags swallows them as its pattern.
+            (
+                &["git", "clean", "-exd"],
+                expect(Some("clean"), NONE, false, false, &["xd"], NONE),
+            ),
+            // ── Pathspecs, and what is NOT one ──────────────────────────
+            //
+            // The row the whole round exists for: the exclusion pattern is
+            // not a path the command removes, and reading it as one refused
+            // `git clean -xdfe <home>` while the command never left the
+            // repository.
+            (
+                &["git", "clean", "-xdfe", "/home/u"],
+                expect(Some("clean"), NONE, true, false, &["/home/u"], NONE),
+            ),
+            (
+                &["git", "clean", "-xdf", "--", "/etc"],
+                expect(Some("clean"), NONE, true, false, NONE, &["/etc"]),
+            ),
+            (
+                &["git", "clean", "-xdf", "/etc"],
+                expect(Some("clean"), NONE, true, false, NONE, &["/etc"]),
+            ),
+            (
+                &["git", "clean", "-xdfe", "/home/u", "/etc"],
+                expect(Some("clean"), NONE, true, false, &["/home/u"], &["/etc"]),
+            ),
+            // `-xdfe` takes the NEXT word, even when it is another `-e`, so
+            // the word after that really is a pathspec. Reading only the
+            // separate-word `-e` made this one allow.
+            (
+                &["git", "clean", "-xdfe", "-e", "/home/u"],
+                expect(Some("clean"), NONE, true, false, &["-e"], &["/home/u"]),
+            ),
+            // After `--` nothing is an option again, so a `-n` there cannot
+            // turn a real clean into a dry run.
+            (
+                &["git", "clean", "-xdf", "--", "-n"],
+                expect(Some("clean"), NONE, true, false, NONE, &["-n"]),
+            ),
+            // A bare `-` is neither an option nor a pathspec.
+            (
+                &["git", "clean", "-xdf", "-", "build"],
+                expect(Some("clean"), NONE, true, false, NONE, &["build"]),
+            ),
+        ];
+        for (words, expected) in checked {
+            let parsed = parse_git(&argv(words));
+            let bytes = |list: &[&str]| -> Vec<Vec<u8>> {
+                list.iter().map(|word| word.as_bytes().to_vec()).collect()
+            };
+            assert_eq!(
+                parsed.subcommand,
+                expected.subcommand.map(|name| name.as_bytes().to_vec()),
+                "subcommand of {words:?}"
+            );
+            assert_eq!(
+                parsed.directories,
+                bytes(expected.directories),
+                "directories of {words:?}"
+            );
+            assert_eq!(parsed.removes, expected.removes, "removes of {words:?}");
+            assert_eq!(parsed.dry_run, expected.dry_run, "dry_run of {words:?}");
+            assert_eq!(
+                parsed.excludes,
+                bytes(expected.excludes),
+                "excludes of {words:?}"
+            );
+            assert_eq!(
+                parsed.pathspecs,
+                bytes(expected.pathspecs),
+                "pathspecs of {words:?}"
+            );
+            // The shim's own question is this table's `removes && !dry_run`
+            // on a `clean`, and `classify` must answer it with no second
+            // reading of the argv.
+            let destructive =
+                expected.subcommand == Some("clean") && expected.removes && !expected.dry_run;
+            assert_eq!(
+                parsed.is_destructive_clean(),
+                destructive,
+                "is_destructive_clean of {words:?}"
+            );
+            assert_eq!(
+                classify(words[0].as_bytes(), &argv(words)).is_some(),
+                destructive,
+                "classify of {words:?}"
+            );
+        }
+    }
+
+    /// The facts [`parse_find`] reads out of a `find` command line, written
+    /// out by hand: where the expression begins, which start points the walk
+    /// has, and whether it removes.
+    ///
+    /// The server reads `starts`, `follows_links`, `expression` and
+    /// `unparsable`; the shim reads [`FindInvocation::might_remove`]. Both
+    /// depend on the same answer to "which tokens take a value", which is
+    /// why that answer is in one place and this table pins it.
+    #[test]
+    fn one_parse_reads_a_find_command_line_for_both_sides() {
+        struct Expect {
+            starts: &'static [&'static str],
+            removes: bool,
+            shadowed: bool,
+            follows: bool,
+            unparsable: bool,
+        }
+        let expect = |starts: &'static [&'static str],
+                      removes: bool,
+                      shadowed: bool,
+                      follows: bool,
+                      unparsable: bool| Expect {
+            starts,
+            removes,
+            shadowed,
+            follows,
+            unparsable,
+        };
+        let checked: Vec<(&[&str], Expect)> = vec![
+            (
+                &["find", ".", "-delete"],
+                expect(&["."], true, false, false, false),
+            ),
+            (&["find"], expect(&["."], false, false, false, false)),
+            (
+                &["find", ".", "-name", "*.o"],
+                expect(&["."], false, false, false, false),
+            ),
+            // bfs's spelling of `-delete`.
+            (
+                &["find", "x", "-rm"],
+                expect(&["x"], true, false, false, false),
+            ),
+            // The shell snapshot's injected flags: the start point is the
+            // tree, not the working directory.
+            (
+                &[
+                    "find",
+                    "-S",
+                    "dfs",
+                    "-regextype",
+                    "findutils-default",
+                    "/w",
+                    "-delete",
+                ],
+                expect(&["/w"], true, false, false, false),
+            ),
+            (
+                &["find", "-f", "/w", "-delete"],
+                expect(&["/w"], true, false, false, false),
+            ),
+            (
+                &["find", "-L", "/w", "-delete"],
+                expect(&["/w"], true, false, true, false),
+            ),
+            (
+                &["find", "/w", "-follow", "-delete"],
+                expect(&["/w"], true, false, true, false),
+            ),
+            // An `-exec` is judged by the WRAPPED utility, and its block's
+            // words are never start points.
+            (
+                &["find", "/w", "-exec", "env", "rm", "-rf", "{}", ";"],
+                expect(&["/w"], true, false, false, false),
+            ),
+            (
+                &["find", "/w", "-exec", "echo", "{}", ";"],
+                expect(&["/w"], false, false, false, false),
+            ),
+            // An unterminated `-exec` is unparsable, and its utility still
+            // counts.
+            (
+                &["find", "/w", "-exec", "rm", "{}"],
+                expect(&["/w"], true, false, false, true),
+            ),
+            // bfs mixes paths and expressions, so a bare word in the
+            // expression is another path to walk and cannot be placed.
+            (
+                &["find", "/w", "-delete", "/etc"],
+                expect(&["/w"], true, false, false, true),
+            ),
+            (
+                &["find", "/w", "-files0-from", "list", "-delete"],
+                expect(&["/w"], true, false, false, true),
+            ),
+            // `-exit`/`-depth` take their value only when it looks like one,
+            // so the path after `-exit` is still a path — and the `-delete`
+            // after it is still an action.
+            (
+                &["find", "/w", "-exit", "/etc", "-delete"],
+                expect(&["/w"], true, false, false, true),
+            ),
+            (
+                &["find", "/w", "-exit", "1", "-delete"],
+                expect(&["/w"], true, false, false, false),
+            ),
+            // ── The shadowed removing words ─────────────────────────────
+            //
+            // On the language's own reading these remove nothing: `-name`
+            // takes `-delete` as its PATTERN. The shim counts them anyway,
+            // so a mistake in the value table above cannot hide an action
+            // from the veto — one round trip is the whole cost.
+            (
+                &["find", ".", "-name", "-delete"],
+                expect(&["."], false, true, false, false),
+            ),
+            (
+                &["find", ".", "-size", "-rm"],
+                expect(&["."], false, true, false, false),
+            ),
+            (
+                &["find", ".", "-fprintf", "f", "-delete"],
+                expect(&["."], false, true, false, false),
+            ),
+            (
+                &["find", "-S", "-delete", "."],
+                expect(&["."], false, true, false, false),
+            ),
+            (
+                &["find", "-f", "-delete", "."],
+                expect(&["-delete", "."], false, true, false, false),
+            ),
+            (
+                &["find", ".", "-files0-from", "-delete"],
+                expect(&["."], false, true, false, true),
+            ),
+            // …but a `-delete` inside an `-exec` block belongs to the
+            // utility, and `echo` removes nothing.
+            (
+                &["find", ".", "-exec", "echo", "-delete", ";"],
+                expect(&["."], false, false, false, false),
+            ),
+        ];
+        for (words, expected) in checked {
+            let parsed = parse_find(&argv(words));
+            let starts: Vec<Vec<u8>> =
+                expected.starts.iter().map(|word| word.as_bytes().to_vec()).collect();
+            assert_eq!(parsed.starts, starts, "starts of {words:?}");
+            assert_eq!(parsed.removes, expected.removes, "removes of {words:?}");
+            assert_eq!(
+                parsed.shadowed_removing_word, expected.shadowed,
+                "shadowed_removing_word of {words:?}"
+            );
+            assert_eq!(
+                parsed.follows_links, expected.follows,
+                "follows_links of {words:?}"
+            );
+            assert_eq!(
+                parsed.unparsable.is_some(),
+                expected.unparsable,
+                "unparsable of {words:?}: {:?}",
+                parsed.unparsable
+            );
+            // The shim asks this and nothing else, through `classify`.
+            let asks = expected.removes || expected.shadowed;
+            assert_eq!(parsed.might_remove(), asks, "might_remove of {words:?}");
+            assert_eq!(
+                classify(words[0].as_bytes(), &argv(words)).is_some(),
+                asks,
+                "classify of {words:?}"
             );
         }
     }

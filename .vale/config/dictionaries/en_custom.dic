@@ -1,4 +1,4 @@
-3415
+3417
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -1434,6 +1434,7 @@ endpointing
 endpointsecurityd
 endswith
 enew
+enode
 entrancy
 enum
 enumset
@@ -3372,6 +3373,7 @@ xchacha
 xcodeenv
 xcodeproj
 xcrun
+xdfe
 xdpyinfo
 xfail
 xhci
