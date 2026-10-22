@@ -121,12 +121,17 @@ missing full file. `--require-full` turns that warning into an error.
 A store is read step by step, never as JSONL (T1): each step is rendered as
 the transcript record the mirror would hold for it and converted by the same
 parser. A store is complete except for the steps `agy` cleared and any step it
-does not hold yet; the reader fills those from the transcript beside the store
+does not hold yet; the reader fills those from the best transcript of the
+conversation in the store's data root or any AntiGravity root beside it
 (`crates/ah-agents/src/agy_session/overlay.rs`): a text field the store lacks
 is taken from the transcript record of the same step and type, a cleared
-planner step gets back the calls no store step records, and a transcript-only
-step is added. Such a record carries `transcript_fill` (and `truncated_fields`
-for what the lossy transcript elided), so reading the store over a lossy
+planner step gets back the calls no store step records (matched by the step
+that executed them, else their arguments, else their order among the calls
+of their tool, so each call is announced exactly once), and a transcript-only
+step is added. Such a record carries
+`transcript_fill` (and `truncated_fields` for what the lossy transcript
+elided, including fields an older `agy` cut without listing them, recognized
+by the cut's exact shape), so reading the store over a lossy
 transcript loses nothing and is not a lossy fallback. A store that cannot be
 read is replaced by the transcript beside it, and the failure is counted. A
 `.pb` is decrypted with the AES-256-GCM key the AntiGravity language server
