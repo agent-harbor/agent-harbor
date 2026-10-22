@@ -567,13 +567,64 @@ daemon reads the peer's audit token (`LOCAL_PEERTOKEN`), resolves it to a
 `SecCode` (`SecCodeCopyGuestWithAttributes` with `kSecGuestAttributeAudit`)
 and validates it against the requirement `anchor apple generic and certificate
 leaf[subject.OU] = "<team>"`, where `<team>` is the daemon's own team
-identifier. An unsigned or ad-hoc-signed daemon (a developer build) has no
-team; it then accepts a peer whose signature is valid and whose main
-executable is the daemon's own executable file. Only credential-minting
+identifier. An unsigned or ad-hoc-signed daemon (a developer build, or the
+Nix-built app) has no team; it then accepts a peer whose signature is valid
+and whose main executable is either the daemon's own executable file or the
+**same-build CLI** recorded beside it (below). Only credential-minting
 requests require the check: the other control-socket requests are also made by
 agents inside sandboxes, which run the same signed binary and are told apart
 by the sandbox attestation instead. CLI and TUI reads of history over REST
 arrive with SDS8 and will use a connection-bound GUI token minted the same way.
+
+**Same-build CLI (unsigned daemons).** A host that pins the flake by revision
+runs two Agent Harbor executables of one revision: the app's bundled
+`Contents/Resources/cli/ah`, which is usually the daemon, and the standalone
+`ah` package on `PATH` (`<store>/bin/ah`, a wrapper that `exec`s
+`<store>/bin/.ah-wrapped`). They are different files with no team identity,
+so the own-executable rule alone refuses every daemon-backed command the
+standalone CLI runs (`ah credentials status`). Neither signing key nor
+team can be made available to a sandboxed Nix build, so the trust comes from
+the build instead:
+
+- The app derivation writes `Contents/Resources/cli/same-build-cli`, a record
+  of the standalone CLI of the same revision: its exact executable path
+  (`packages.aarch64-darwin.ah`'s `bin/.ah-wrapped`) and its **cdhash**, the
+  hash of its code directory that macOS uses as the identity of running code,
+  computed at build time from that very file
+  ([Packaging § Same-build CLI](Packaging.md#same-build-cli)).
+- The daemon reads the record from the directory of its own executable. It
+  must be a regular file (not followed through a symlink), owned by root or
+  by the user that both runs the daemon and owns its executable, writable by
+  neither group nor others, in the strict
+  `format=1` / `executable=` / `cdhash=` form; otherwise the record is
+  reported as unusable and nothing extra is trusted. No record (every
+  non-Nix build) leaves the own-executable rule as it was.
+- A peer is admitted when its resolved executable path equals the recorded
+  path as a whole (no prefix match, symlinks resolved on both sides) **and**
+  the cdhash of its running code (`kSecCodeInfoUnique`, read after
+  `SecCodeCheckValidity` accepted the peer) equals the recorded cdhash.
+
+Trust is to one recorded file, never to a location: any local user can
+add new paths to the Nix store, so "anything under `/nix/store`" would
+admit arbitrary code, and the cdhash also refuses a different build at the
+recorded path. Whoever can write an accepted record can also replace the
+daemon executable beside it, so the record gives no one a new way in.
+Neither binary of an ad-hoc-signed pair has the hardened runtime, so a
+process of the daemon's own user can still start either one with
+`DYLD_INSERT_LIBRARIES` and run its code under an accepted identity. The
+own-executable rule always had that limit, and the record extends it to a
+second file rather than widening it; only a Developer ID build with the
+hardened runtime (and the team requirement) closes it. A team-signed
+daemon ignores the record; it keeps requiring
+its own team. The trust is one-directional: a standalone `ah` running as the
+daemon cannot know the cdhash of an app built after it, so it still accepts
+only itself, and the app's bundled CLI is refused credentials by it. The rule
+is implemented once, in `crates/ah-ipc/src/codesign/same_build_cli.rs`
+(`attest_unsigned_peer`); `crates/ah-ipc/src/codesign.rs` supplies the
+paths and the cdhash from the Security framework. The alternative of making
+the standalone CLI hand every daemon-backed command to the app's bundled CLI
+was rejected: it would make the CLI a user pinned depend on whatever app
+happens to be in `/Applications`, which can be another revision.
 
 **Session listener: the only daemon port a sandbox reaches.** The rest of the
 loopback REST API still takes the tenant-zero path, so exposing the daemon's

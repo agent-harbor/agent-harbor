@@ -109,6 +109,39 @@ activation snippet that keeps `/Applications` in step with the pin is in
 which also explains these limits and how to add Developer ID signing and
 notarization.
 
+### Using the flake `ah` with the flake app
+
+Install the standalone CLI from the **same revision** as the app, so the app's
+daemon accepts it:
+
+```bash
+rev=<revision>
+nix profile install "github:agent-harbor/agent-harbor/$rev#ah"
+nix build "github:agent-harbor/agent-harbor/$rev#agent-harbor-macos-app" --out-link /tmp/agent-harbor-app
+sudo rm -rf "/Applications/Agent Harbor.app"
+sudo ditto "/tmp/agent-harbor-app/Applications/Agent Harbor.app" "/Applications/Agent Harbor.app"
+```
+
+On nix-darwin, put `packages.aarch64-darwin.ah` in
+`environment.systemPackages` and copy the app with the activation snippet
+linked above, both from the same flake input.
+
+Both are ad-hoc signed, without a team identity to compare. The app therefore
+records, when it is built, the exact store path and code hash (cdhash) of the
+standalone `ah` of its revision in
+`Contents/Resources/cli/same-build-cli`. The daemon started from the app
+accepts its own executable and that one recorded CLI; it refuses any other
+binary, including an `ah` from another revision or a copy at another path.
+Commands such as `ah credentials status` that ask the daemon for a credential
+then work from the `ah` on `PATH`. If they fail with "this unsigned build
+accepts only its own executable and its same-build CLI", the app and the CLI
+come from different revisions; move both to the same one.
+
+The trust goes one way. If the daemon is the standalone `ah` instead (for
+example a nix-darwin service), it accepts only itself, and the app's bundled
+CLI is refused credentials. The design and its alternatives are in
+[Packaging § Same-build CLI](../specs/Packaging.md#same-build-cli).
+
 ## Docker
 
 Docker uses rolling replacement only. Start a new container from the new image,
