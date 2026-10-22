@@ -1,42 +1,49 @@
 ---
 title: Using Agent Harbor from an AI Agent
-description: Authoritative guide for AI coding agents and orchestrator sessions that launch, supervise, branch, and review child Agent Harbor sessions.
+description: Authoritative guide for AI coding agents and orchestrator sessions that launch, supervise, message, branch, and review child Agent Harbor sessions.
 ---
 
 import { Callout } from 'nextra/components';
 
 # Using Agent Harbor from an AI Agent
 
-Agent Harbor is designed not only for human developers at a terminal, but also for **supervising AI agents** (such as the Manager Agent, an orchestrator session, or any agent running inside a shell) to spawn, steer, branch, and review child worker sessions.
+Agent Harbor is designed not only for human developers at a terminal, but also for **supervising AI agents** (such as the Manager Agent, an orchestrator session, or any agent running inside a shell) to spawn cross-client subagents across your fleet, exchange messages across hosts, branch timelines, and run adversarial multi-vendor code reviews.
 
 <Callout type="info">
-**For AI Agents Reading This Page:** When `IN_AGENT_SHELL=1` or `AH_SESSION_ID` is set in your environment, you are already executing inside an Agent Harbor session. Every child `ah <agent>` or `ah session` command you run automatically records your session ID as its `parent_session_id` in `ah session tree`.
+**For AI Agents Reading This Page:** When `IN_AGENT_SHELL=1` or `AH_SESSION_ID` is set in your environment, you are already executing inside an Agent Harbor session. Every child `ah <agent>` or `ah session` command you run automatically records your session ID as its `parent_session_id` in `ah session tree`—regardless of which agent client you or your child session uses.
 </Callout>
 
 ---
 
-## 1. Launching Child Agents Without Blocking Your Turn (`--detach`)
+## 1. Launching Cross-Client, Fleet-Wide Subagents (`--detach`)
 
 An AI agent executing shell tool calls must **never** launch an interactive TUI child session in the foreground, as doing so will block your shell tool call waiting for TTY input.
 
-Always pass `--detach` (or `--non-interactive --detach`) so `ah` prints the new session ID and exits immediately:
+Always pass `--detach` (or `--non-interactive --detach`) so `ah` prints the new session ID and exits immediately. Because Agent Harbor abstracts subagents across clients and hosts, a Claude Code session on macOS can spawn a Codex, Grok, or AntiGravity subagent locally or on a remote Linux/Windows executor:
 
 ```bash
 # Spawn a child Claude Code worker inside an isolated Copy-on-Write branch
 CHILD_ID=$(ah claude \
   --detach \
-  --branch work/parser-optimisation \
+  --branch work/parser-optimization \
   --role rust-engineer \
-  "Optimise the zero-copy lexer in crates/parser and ensure cargo test passes")
+  "Optimize the zero-copy lexer in crates/parser and ensure cargo test passes")
 
-echo "Spawned child session: $CHILD_ID"
+# Spawn a cross-client Codex subagent on a remote Linux GPU executor
+REMOTE_ID=$(ah codex \
+  --detach \
+  --executor build-linux-01 \
+  --branch work/cuda-bench \
+  "Run the CUDA kernel benchmark suite and report throughput regressions")
+
+echo "Spawned child sessions: $CHILD_ID, $REMOTE_ID"
 ```
 
 ---
 
-## 2. Empty Starts & Programmatic Multi-Turn Steering (`--non-interactive`)
+## 2. Empty Starts & Cross-Host Messaging (`ah session prompt`)
 
-When you want to initialise a child agent's sandbox and CoW workspace first and send it a sequence of prompts across multiple steps, start an **empty headless session** with `--non-interactive --detach` (omitting the initial prompt):
+When you want to initialize a child agent's sandbox and CoW workspace first—or communicate with another running session on a different computer—use `ah session prompt` to exchange attributed messages across your fleet:
 
 ```bash
 # 1. Start an idle headless Codex session in its own CoW branch
@@ -54,7 +61,19 @@ ah session prompt "$WORKER_ID" --wait "Now update the SQLx queries in crates/bil
 
 ---
 
-## 3. Monitoring Progress & Inspecting Child Output
+## 3. Continuous Execution & Anti-Halting Guarantees
+
+Every child session you spawn automatically inherits Agent Harbor's continuous execution protections so subagents do not stall waiting for a human:
+
+- **Dynamic and static binary command interception** rewrites interactive CLI invocations to disable pagers, inject non-interactive flags, and prevent REPL or editor traps.
+- **Automated stack-trace and process-tree inspection** diagnoses deadlocks, hung network waits, and infinite loops in stuck child processes and test suites, injecting root-cause diagnostics into the subagent's next turn.
+- **Output and tool-trajectory repetition-loop detection** breaks unproductive retry loops.
+- **Active Proxy command correction and auto-linting** fixes mistyped commands and formatting issues in flight.
+- **Asynchronous Smart Inbox routing** and **automatic multi-account credential rotation** keep long-running campaigns moving across rate limits.
+
+---
+
+## 4. Monitoring Progress & Inspecting Child Output
 
 Supervising agents should use structured non-interactive subcommands rather than interactive `ah session attach`:
 
@@ -71,28 +90,28 @@ ah session logs "$CHILD_ID" --tail 100
 
 ---
 
-## 4. `ah session branch` vs `ah session children` vs `ah branch create`
+## 5. `ah session branch` vs `ah session children` vs `ah branch create`
 
-Supervising agents frequently coordinate parallel explorations. Be careful to choose the right command for the layer you are manipulating:
+Supervising agents frequently coordinate parallel explorations. Choose the right command for the layer you are manipulating:
 
-| Goal                                                                    | Command to Run                                                                   | Effect                                                                                                                                    |
-| :---------------------------------------------------------------------- | :------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- |
-| **Create a fresh CoW workspace clone** before launching a worker        | `ah branch create <branch-name>`                                                 | Clones the current filesystem state (including build caches) using APFS/Btrfs/ZFS/ReFS CoW. Does not start an agent session.              |
-| **Fork an existing agent session** from a specific turn (`--at-turn N`) | `ah session branch <session-id> --at-turn N --name <branch-name> --prompt "..."` | Clones _both_ the agent's conversation history up to turn `N` and its CoW filesystem snapshot at turn `N`, launching a new child session. |
-| **List sessions forked from a session**                                 | `ah session branches <session-id>`                                               | Lists conversation/filesystem forks created via `ah session branch`.                                                                      |
-| **List sub-agents spawned by a parent session**                         | `ah session children <session-id>`                                               | Lists child sessions launched while `AH_SESSION_ID=<session-id>` was active.                                                              |
-| **Inspect the full hierarchy**                                          | `ah session tree <session-id>`                                                   | Displays the combined tree of spawned child sessions, turn forks, and CoW branches.                                                       |
+| Goal                                                                         | Command to Run                                                                   | Effect                                                                                                                                     |
+| :--------------------------------------------------------------------------- | :------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------- |
+| **Create a fresh CoW workspace clone** before launching a worker             | `ah branch create <branch-name>`                                                 | Clones the current filesystem state (including build caches) using APFS/Btrfs/ZFS/ReFS/AgentHarborFS CoW. Does not start an agent session. |
+| **Fork an existing agent session** from a specific turn or mid-turn snapshot | `ah session branch <session-id> --at-turn N --name <branch-name> --prompt "..."` | Clones _both_ the agent's conversation history up to that point and its CoW filesystem snapshot, launching a new child session.            |
+| **Convert a session to another agent client**                                | `ah session migrate <session-id> --to <agent> --verify`                          | Converts and installs the session into another coding agent's native session store so a different vendor/model can continue the work.      |
+| **List sessions forked from a session**                                      | `ah session branches <session-id>`                                               | Lists conversation/filesystem forks created via `ah session branch`.                                                                       |
+| **List subagents spawned by a parent session**                               | `ah session children <session-id>`                                               | Lists cross-client and remote child sessions launched while `AH_SESSION_ID=<session-id>` was active.                                       |
+| **Inspect the full hierarchy**                                               | `ah session tree <session-id>`                                                   | Displays the combined tree of spawned child sessions, turn forks, and CoW branches across your fleet.                                      |
 
 ---
 
-## 5. Automated Spec & Code Verification (`ah review`)
+## 6. Adversarial Cross-Vendor Code Verification (`ah review`)
 
-Before merging a child worker's CoW branch back into the main workspace or opening a pull request, run `ah review` to have an independent reviewer agent verify the diff against the specification and test suite:
+Before merging a child worker's CoW branch back into the main workspace or opening a pull request, run `ah review` to fan out adversarial reviews across multiple vendors/models:
 
 ```bash
 # Run an automated review of the child branch against the task specification
-ah review \
-  --branch work/parser-optimisation \
-  --against-spec specs/Parser-Zero-Copy.md \
-  --json
+ah review changes \
+  --agent codex \
+  --focus "spec compliance, security, and test integrity"
 ```

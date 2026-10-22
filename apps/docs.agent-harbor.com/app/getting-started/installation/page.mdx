@@ -7,7 +7,7 @@ Agent Harbor runs on macOS, Linux, and Windows.
 The easiest way to install Agent Harbor on macOS, Linux, or WSL is using our install script:
 
 ```bash
-curl -fsSL https://install.agent-harbor.com | bash
+curl -fsSL https://install.agent-harbor.com | sh
 ```
 
 Or on Windows (PowerShell):
@@ -16,17 +16,23 @@ Or on Windows (PowerShell):
 irm https://install.agent-harbor.com/windows | iex
 ```
 
-Or with a GitHub token for private repository access:
-
-```bash
-curl -fsSL https://install.agent-harbor.com | GITHUB_TOKEN=xxx bash
-```
-
 This script will:
 
-1. Detect your OS and CPU architecture (or install Nix package manager if needed)
-2. Configure the signed binary repository / Cachix binary cache for fast downloads
+1. Detect your OS and CPU architecture
+2. Configure the signed binary repository / binary cache for fast downloads
 3. Install the Agent Harbor CLI (`ah`)
+
+## First Run: Automatic Onboarding, Credential Sync & Executor Enlistment
+
+When you launch `ah` (or open the Agent Harbor Desktop App) for the first time, Agent Harbor automatically starts the interactive **onboarding wizard** (`ah onboard`):
+
+```bash
+ah
+```
+
+1. **Log In (`ah login`)**: One of the first steps of the wizard signs you in to [agent-harbor.com](https://agent-harbor.com) (or your self-hosted server via `ah login --server <url>`).
+2. **Automatic Account & Credential Sync**: Immediately after logging in, Agent Harbor pulls down your existing account configuration and zero-knowledge encrypted credentials. The remaining onboarding steps automatically skip importing any agent credentials that are already present in your account.
+3. **Automatic Executor Enlistment**: Once logged in, your machine is automatically enlisted as an executor in your account over mTLS QUIC—so you can launch, monitor, and steer tasks on it from the Web UI, Desktop App, TUI (`ah`), editor plugins (**CodeTracer**, **Neovim/Vim**, **VS Code**, **Emacs**, **JetBrains**), or your phone.
 
 ## Install via Nix
 
@@ -88,8 +94,7 @@ sudo dnf install agent-harbor
 ### macOS (Homebrew)
 
 ```bash
-brew tap metacraft-labs/metacraft
-brew install agent-harbor
+brew install metacraft-labs/metacraft/agent-harbor
 ```
 
 ### Windows (Scoop & Winget)
@@ -148,60 +153,31 @@ cargo build --release --bin ah
 
 The release binary will be at `./target/release/ah` (or under `$CARGO_TARGET_DIR` if set).
 
-## Verify Installation
+## Verify Installation & System Health
 
 ```bash
 ah --version
-```
-
-## Check System Health
-
-Run the health check to verify your setup:
-
-```bash
 ah health
 ```
 
-This checks:
+`ah health` checks:
 
-- Agent availability and credentials
-- Filesystem snapshot provider support
-- Terminal multiplexer detection
+- Agent availability and synced/local credentials
+- Copy-on-write filesystem snapshot provider support (`ZFS`, `Btrfs`, `APFS`, `ReFS`, `AgentHarborFS`)
+- Sandbox capabilities and terminal multiplexer detection
 
 ![Output of ah health command](/screenshots/ah-health.png)
 
-## Agent Credentials & Fleet Login
+## Adding New Agent Credentials
 
-Agent Harbor uses each agent's native credential system and can also synchronize credentials across your fleet via `ah login` and `ah credentials`. Before using an agent, authenticate with it directly or import it:
-
-### Claude Code
+If you are setting up a brand-new account or adding credentials for an additional provider after onboarding, you can add or import them into your synced credential vault at any time:
 
 ```bash
-claude
-# Follow the authentication prompts
-```
+# Acquire or import credentials into the encrypted Agent Harbor vault
+ah credentials add claude
+ah credentials add codex
 
-### OpenAI Codex
-
-```bash
-codex auth
-```
-
-### Import or Manage Credentials via Agent Harbor
-
-```bash
-# Optional: sign in to agent-harbor.com (or --server <url>) to sync encrypted credentials
-ah login
-
-# Import existing host logins into the Agent Harbor credential registry
-ah credentials import claude
-ah credentials import codex
-```
-
-### Verify Credentials
-
-```bash
+# Verify credentials and pool status
+ah credentials list
 ah health
 ```
-
-The health check will show which agents have valid credentials configured.

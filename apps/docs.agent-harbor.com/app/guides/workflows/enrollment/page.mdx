@@ -1,42 +1,68 @@
-# Executor Enrollment
+---
+title: Enlisting Executors & Headless Server PKI
+description: Enlist workstations automatically via ah login or provision headless servers using bootstrap tokens, SPIFFE/SPIRE, or HashiCorp Vault PKI.
+---
 
-<Callout type="warning">
-  **Experimental Feature** — Executor enrollment and fleet identity management are under active
-  development. Configuration formats and identity provider interfaces may change between releases.
+import { Callout } from 'nextra/components';
+
+# Enlisting Executors & Headless Server PKI
+
+Agent Harbor connects executors (workstations, build servers, and cloud VMs) to the control plane over mutually authenticated **mTLS 1.3 QUIC**.
+
+<Callout type="info">
+  **Workstations & Personal Machines Use `ah login`:** For laptops, desktops, and developer VMs, you
+  do **not** need to configure certificates or run `ah enroll` manually. On first use, launching
+  `ah` (or the Desktop App) runs the onboarding wizard, which executes `ah login`, pulls down your
+  existing synced credentials, and **automatically enlists your machine as an executor in your
+  account**.
 </Callout>
 
-Executor enrollment establishes secure mTLS connections between executors (workers) and the access point (control plane). This guide covers identity provider configuration for production deployments.
+---
 
-## Overview
+## 1. Standard Workstation & Dev Machine Enlistment (`ah login`)
 
-Agent Harbor supports multiple identity providers for executor authentication:
-
-| Provider   | Use Case                            | Complexity |
-| ---------- | ----------------------------------- | ---------- |
-| **Files**  | Development, manual PKI             | Low        |
-| **SPIFFE** | Production with SPIRE               | Medium     |
-| **Vault**  | Enterprise PKI with HashiCorp Vault | Medium     |
-| **Exec**   | Custom PKI integrations             | Variable   |
-
-## Quick Start
-
-For local development, the default dev identity provider works out of the box:
+Sign in on any machine to automatically sync your encrypted credential vault and enlist the host in your account:
 
 ```bash
-# Access point (control plane)
-ah agent access-point --fleet-listen 127.0.0.1:4433
+# Connect to agent-harbor.com
+ah login
 
-# Executor (worker) - dev mode uses self-signed certs
-ah agent enroll --remote-server https://127.0.0.1:4433 --name worker-1
+# Or connect to a self-hosted Agent Harbor server
+ah login --server https://harbor.yourcompany.com
 ```
 
-## Production Identity Providers
+Once logged in, your machine immediately appears in `ah executors list`, the Web UI, the Desktop App, and the TUI (`ah`).
 
-For production deployments, configure a proper identity provider:
+---
+
+## 2. Headless Server Enrolment (`ah executors mint-token` & `ah enroll`)
+
+For unattended build servers or CI runners that are shared across a team and do not use an interactive user login, mint a single-use bootstrap token from any logged-in workstation:
+
+```bash
+# On your workstation: mint a short-lived token with capability labels
+ah executors mint-token --name build-linux-01 --labels os=linux,arch=x86_64,gpu=rtx4090
+
+# On the headless server: enroll and install the system service
+sudo ah enroll install --token <enrolment-token> --server https://agent-harbor.com
+```
+
+---
+
+## 3. Enterprise Headless PKI Providers (SPIFFE, Vault, Files, Exec)
+
+For self-hosted enterprise clusters that manage machine identities through existing PKI infrastructure, Agent Harbor's headless executor daemon supports pluggable X.509 / SVID identity providers:
+
+| Provider   | Use Case                                | Complexity |
+| ---------- | --------------------------------------- | ---------- |
+| **Files**  | Existing X.509 certificates on disk     | Low        |
+| **SPIFFE** | Production workload identity with SPIRE | Medium     |
+| **Vault**  | Enterprise PKI with HashiCorp Vault     | Medium     |
+| **Exec**   | Custom certificate-issuance scripts     | Variable   |
 
 ### Files Provider (Manual PKI)
 
-Use existing X.509 certificates from your PKI:
+Use existing X.509 certificates from your organization's PKI:
 
 ```bash
 ah agent enroll \
@@ -49,9 +75,9 @@ ah agent enroll \
 
 See [Files Provider Guide](./enrollment-files) for certificate generation instructions.
 
-### SPIFFE Provider (Recommended)
+### SPIFFE Provider (Recommended for Zero-Trust Clusters)
 
-Use SPIRE for automatic SVID provisioning:
+Use SPIRE for automatic SVID provisioning and rotation:
 
 ```bash
 ah agent enroll \
@@ -77,79 +103,18 @@ ah agent enroll \
 
 See [Vault Integration Guide](./enrollment-vault) for Vault PKI configuration.
 
-### Exec Provider (Custom)
-
-Run a custom script to obtain certificates:
-
-```bash
-ah agent enroll \
-  --remote-server https://access-point.example.com:4433 \
-  --identity exec \
-  --exec-command /usr/local/bin/get-executor-cert.sh
-```
-
-See [Exec Provider Guide](./enrollment-exec) for script interface specification.
-
-## Access Point Configuration
-
-The access point must also be configured with a server identity:
-
-```bash
-ah agent access-point \
-  --fleet-listen 0.0.0.0:4433 \
-  --server-identity spiffe \
-  --spiffe-socket /run/spire/agent.sock \
-  --executor-san-uri-prefix "spiffe://example.org/ah/agent/"
-```
-
-### Server Identity Options
-
-- `dev` - Self-signed certificate for development
-- `files` - Load certificate from files
-- `spiffe` - Fetch SVID from SPIRE Workload API
-
-### Executor Validation
-
-The access point validates executor certificates using:
-
-- `--executor-san-uri-prefix` - SPIFFE ID prefix (e.g., `spiffe://example.org/ah/agent/`)
-- `--executor-san-dns` - DNS SAN allowlist
-- `--executor-san-ip` - IP SAN allowlist
-
 ## Certificate Rotation
 
-All identity providers support automatic certificate rotation:
+All identity providers support automatic, zero-downtime certificate rotation:
 
-- **Files**: Watches certificate files for changes (inotify/kqueue)
-- **SPIFFE**: Subscribes to SVID updates from Workload API
-- **Vault**: Renews before TTL expiry
-- **Exec**: Runs command periodically based on `--exec-refresh-interval`
-
-Rotation is seamless - existing connections continue while new connections use fresh certificates.
-
-## Troubleshooting
-
-Common enrollment issues:
-
-| Error                       | Cause                      | Solution                               |
-| --------------------------- | -------------------------- | -------------------------------------- |
-| `certificate expired`       | Clock skew or expired cert | Sync system time, renew cert           |
-| `certificate verify failed` | CA mismatch                | Ensure executor trusts access point CA |
-| `connection refused`        | Firewall or service down   | Check port 4433 is open                |
-| `SPIFFE ID mismatch`        | Wrong trust domain         | Check trust domain configuration       |
-
-See [Troubleshooting Guide](./enrollment-troubleshooting) for detailed diagnostics.
-
-## Security Considerations
-
-- **Certificate TTL**: Use short-lived certificates (hours, not days)
-- **Private Key Protection**: Store keys with 0600 permissions
-- **Trust Domain Isolation**: Use separate trust domains for dev/staging/prod
-- **Audit Logging**: Enable enrollment audit logs for compliance
+- **`ah login` & Bootstrap Tokens**: Automatically renews short-lived mTLS client certificates before expiry.
+- **Files**: Watches certificate files for changes (`inotify`/`kqueue`).
+- **SPIFFE**: Subscribes to SVID updates from the SPIRE Workload API.
+- **Vault**: Renews certificates automatically before TTL expiry.
 
 ## Next Steps
 
-- [Files Provider Guide](./enrollment-files) - Manual PKI setup
-- [SPIFFE Deployment Guide](./enrollment-spiffe) - SPIRE configuration
-- [Vault Integration Guide](./enrollment-vault) - Enterprise PKI
-- [Troubleshooting Guide](./enrollment-troubleshooting) - Common issues
+- [Files Provider Guide](./enrollment-files) — Manual PKI setup
+- [SPIFFE Deployment Guide](./enrollment-spiffe) — SPIRE configuration
+- [Vault Integration Guide](./enrollment-vault) — Enterprise PKI
+- [Troubleshooting Guide](./enrollment-troubleshooting) — Diagnostics for headless PKI

@@ -1,230 +1,144 @@
-# Time Travel & Forking
+# Time Travel & Mid-Turn Forking
 
-Agent Harbor enables time-travel debugging through filesystem snapshots and session recording. Rewind to any point in an agent's session, inspect the exact state, and branch off with new instructions.
+Agent Harbor enables time-travel debugging and non-destructive branching across every supported coding agent. You can rewind an agent's timeline to any moment — **including in the middle of a turn** — and fork a new branch while restoring **both the exact agent session state and the on-disk copy-on-write filesystem state** at that point in time.
 
 ## How It Works
 
-During agent execution, Agent Harbor captures:
+During agent execution, Agent Harbor continuously captures and correlates three streams:
 
-1. **Terminal I/O** — Exact visual terminal state at every moment
-2. **Filesystem snapshots** — Copy-on-write snapshots at logical boundaries
-3. **Session moments** — Labeled points for navigation (auto and manual)
+1. **Terminal & LLM Event Timeline (`.ahr`)** — Exact visual terminal output, structured LLM turns, and individual tool invocations.
+2. **Copy-on-Write Filesystem Snapshots (`FsSnapshot`)** — Sub-second CoW snapshots captured automatically at every turn and tool-call boundary (`ZFS`, `Btrfs`, `APFS`, `ReFS`, or `AgentHarborFS`).
+3. **Native Agent Conversation State** — Synchronized checkpoints and conversation transcripts that allow resuming or forking the agent at the exact turn or mid-turn tool boundary.
 
-This enables you to scrub through an agent's session, see exactly what it saw, inspect the filesystem at that point, and create new branches with modified instructions.
+This allows you to scrub through a live or recorded session, inspect the exact files on disk at any step, and fork a new session branch with new steering instructions—or even hand the forked branch off to a different agent client via `ah session migrate`.
 
 ## Core Concepts
 
 ### SessionRecording
 
-A terminal I/O timeline capturing exactly what appeared in the terminal. Stored in `.ahr` format with:
+A terminal I/O and structured event timeline stored in `.ahr` format with:
 
-- Timestamped terminal output
-- Resize events
-- Input capture (optional, with password redaction)
+- Timestamped PTY output and resize events
+- Correlated LLM requests, tool calls, and command execution traces
+- Input capture (with automatic password redaction)
 
-### SessionMoment
+### SessionMoment (Turn & Mid-Turn Boundaries)
 
 A labeled point in the recording timeline:
 
-- **Auto moments** — Created at tool boundaries, command completions
-- **Manual moments** — Created by user interaction
+- **Turn boundaries** — Start and completion of each assistant turn
+- **Mid-turn tool boundaries** — Created automatically before and after individual tool calls and shell command completions inside a turn
+- **Manual moments** — Created on demand via the TUI, WebUI, or CLI
 
 ### FsSnapshot
 
-A SessionMoment with an associated filesystem snapshot:
+A `SessionMoment` paired with a copy-on-write filesystem snapshot:
 
-- Captures exact workspace state
-- Enables seeking to that point
-- Allows creating writable branches
+- Captures the exact on-disk workspace state (including untracked files and warm build caches)
+- Enables mounting the historical state read-only (`ah session seek`)
+- Enables cloning an instant writable copy-on-write branch (`ah session branch`)
 
 ### SessionBranch
 
-A new session created from a snapshot:
+A new session forked from any `SessionMoment` and its associated `FsSnapshot`:
 
-- Writable clone of the filesystem state
-- Original session remains immutable
-- Can inject a new chat message to redirect the agent
+- Restores a writable CoW clone of the filesystem at that exact moment
+- Restores or trims the agent's conversation history to match that exact point (including mid-turn)
+- Keeps the original session and snapshot completely immutable
+- Injects your new steering prompt to take the agent in a different direction
 
 ## Snapshot Providers
 
-| Provider      | Platform | Snapshots    | Branches           | Performance |
-| ------------- | -------- | ------------ | ------------------ | ----------- |
-| ZFS           | Linux    | Instant      | Native clone       | Excellent   |
-| Btrfs         | Linux    | Instant      | Subvolume snapshot | Excellent   |
-| AgentHarborFS | All      | Instant      | Branch directory   | Good        |
-| Git           | All      | Commit-based | Worktree           | Moderate    |
+| Provider          | Platform | Snapshots    | Branches                | Performance |
+| ----------------- | -------- | ------------ | ----------------------- | ----------- |
+| **ZFS**           | Linux    | Instant      | Native CoW clone        | Excellent   |
+| **Btrfs**         | Linux    | Instant      | Subvolume snapshot      | Excellent   |
+| **APFS**          | macOS    | Instant      | Copy-on-write clone     | Excellent   |
+| **ReFS**          | Windows  | Instant      | Copy-on-write clone     | Excellent   |
+| **AgentHarborFS** | All      | Instant      | Path-stable CoW overlay | Excellent   |
+| **Git**           | All      | Commit-based | Worktree fallback       | Moderate    |
 
 ### Provider Selection
 
 ```bash
-# Auto-detect best provider
+# Auto-detect the best copy-on-write provider on this host
 ah agent start --agent claude --fs-snapshots auto --prompt "Task"
 
-# Force specific provider
+# Or force a specific provider
 ah agent start --agent claude --fs-snapshots zfs --prompt "Task"
 ah agent start --agent claude --fs-snapshots btrfs --prompt "Task"
 ah agent start --agent claude --fs-snapshots agentharborfs --prompt "Task"
 ah agent start --agent claude --fs-snapshots git --prompt "Task"
 ```
 
-## Recording Sessions
+## Forking & Rewinding Sessions (Including Mid-Turn)
 
-### Start Recording
-
-```bash
-ah agent record -o session.ahr -- ah agent start --agent claude --prompt "Add tests"
-```
-
-### Headless Recording
+### Inspect Timeline & Branch Points
 
 ```bash
-ah agent record --headless -o session.ahr -- ah agent start --agent claude --prompt "Fix"
+# View the chronological sequence of turns, mid-turn tool calls, and CoW snapshots
+ah session timeline <session-id>
+
+# Or extract branch points directly from a recorded .ahr file
+ah agent branch-points session.ahr
 ```
 
-### Custom Terminal Size
+### Rewind Workspace & Session State (`ah session seek`)
 
 ```bash
-ah agent record --cols 120 --rows 40 -o session.ahr -- ah agent start --agent claude --prompt "Task"
+# Rewind both conversation state and workspace filesystem to Turn 4
+ah session seek <session-id> --to-turn 4
 ```
 
-## Replaying Sessions
+### Fork at Any Turn or Mid-Turn Snapshot (`ah session branch`)
 
-### Basic Replay
+```bash
+# Fork a new session and writable CoW branch from Turn 4 with a new instruction
+ah session branch <session-id> \
+  --at-turn 4 \
+  --name try-lock-free-queue \
+  --prompt "Instead of a mutex, implement the ring buffer using atomic indices"
+
+# Or start a new session from any specific mid-turn snapshot ID
+ah agent start --agent claude \
+  --from-snapshot <snapshot-id> \
+  --prompt "Abort the database migration and keep the schema backward-compatible"
+```
+
+## Replaying & Intervening Visually
 
 ```bash
 ah agent replay session.ahr
 ```
 
-The replay viewer shows:
-
-- Exact terminal output with timestamps
-- Snapshot indicators in the gutter
-- Scrubbing with keyboard navigation
-
-### Replay Controls
-
-| Key       | Action                    |
-| --------- | ------------------------- |
-| Space     | Pause/resume              |
-| `[` / `]` | Previous/next moment      |
-| `{` / `}` | Previous/next snapshot    |
-| `s`       | Seek and inspect snapshot |
-| `i`       | Intervene (create branch) |
-
-## Creating Branches
-
-### From a Snapshot
-
-```bash
-ah agent start --agent claude --from-snapshot <snapshot-id> --prompt "Try different approach"
-```
-
-### Extract Branch Points
-
-```bash
-ah agent branch-points session.ahr
-```
-
-Output shows all snapshots with their IDs and timestamps.
-
-## Intervention Workflow
-
-The complete time-travel workflow:
-
-1. **Record** the agent session
-2. **Replay** and navigate to the point of interest
-3. **Pause** and inspect the filesystem state
-4. **Branch** with new instructions
-5. **Compare** the original and branched executions
-
-### TUI Intervention
-
-In the TUI, press `i` while paused to:
-
-- Enter a new instruction
-- Create a SessionBranch from the current snapshot
-- Launch the agent in the branched workspace
+| Key       | Action                                                               |
+| --------- | -------------------------------------------------------------------- |
+| `Space`   | Pause / resume playback                                              |
+| `[` / `]` | Jump to previous / next moment (including mid-turn tool boundaries)  |
+| `{` / `}` | Jump to previous / next filesystem snapshot                          |
+| `s`       | Seek and mount the snapshot for inspection                           |
+| `i`       | Intervene: fork a new branch at the current moment with a new prompt |
 
 ### REST API
 
 ```bash
-# List timeline with snapshots
+# List timeline with turns, mid-turn moments, and snapshots
 GET /api/v1/sessions/{id}/timeline
 
-# Create manual snapshot
+# Create a manual snapshot mid-turn
 POST /api/v1/sessions/{id}/fs-snapshots
 
-# Seek to a timestamp (returns read-only mount)
+# Seek to a timestamp or moment
 POST /api/v1/sessions/{id}/seek
 
-# Create a branch
+# Fork a new SessionBranch from any moment or snapshot
 POST /api/v1/sessions/{id}/session-branch
 ```
 
 ## Agent State Restoration
 
-When branching, Agent Harbor restores both filesystem and agent state:
+When forking or rewinding, Agent Harbor synchronizes the agent's internal conversation state with the restored CoW filesystem snapshot:
 
-### Checkpoint Restore (Best)
-
-For agents that support checkpoints:
-
-- Detects checkpoint near target moment
-- Restores from checkpoint ID
-- Injects new message after resume
-
-### Session Resume with Trim
-
-For agents with conversation logs:
-
-- Copies session files to branch
-- Truncates to target timestamp
-- Resumes with trimmed history
-
-### Prompt Replay (Fallback)
-
-For stateless agents:
-
-- Extracts prompts from recording
-- Replays conversation to reconstruct context
-- Continues with new instruction
-
-## Benefits
-
-### Fast Task Startup
-
-Copy-on-write snapshots enable instant workspace creation:
-
-- No file copying
-- Minimal memory overhead
-- Instant branch creation
-
-### Low Disk Usage
-
-Snapshots share unchanged data:
-
-- Only modified blocks stored
-- Multiple branches use minimal additional space
-- Efficient for parallel agent execution
-
-### Path Stability
-
-Unlike git worktrees, AgentHarborFS maintains the same file paths:
-
-- Build caches remain valid
-- IDE configurations preserved
-- No path rewriting needed
-
-### Non-Destructive Experimentation
-
-Create multiple execution paths safely:
-
-- Original session preserved
-- Branches are independent
-- Compare and cherry-pick results
-
-## Limitations
-
-- Full semantic capture of application state (e.g., Vim buffers) is not preserved
-- Replay uses fixed terminal grid with recorded resize events
-- Agent state restoration fidelity depends on agent support
+1. **Native Checkpoint Restore**: Restores the agent's checkpoint matching the target moment and injects the new steering instruction.
+2. **Session Transcript Trim & Resume**: Clones the native session file into the branched workspace, truncates turns/tool calls after the target mid-turn timestamp, and resumes the agent cleanly.
+3. **Cross-Agent Conversion (Optional)**: Combine branching with `ah session migrate` to fork a session at a specific point and continue it in a completely different coding agent (e.g., from AntiGravity or Claude Code into Codex).

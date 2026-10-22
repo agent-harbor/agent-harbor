@@ -435,3 +435,18 @@ after this campaign:
 - **Hard credentials** ([Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md)):
   2FA factors as vault objects, a `2fa code` command, real-origin soft-passkey
   registration, provider acceptance probes, unattended re-login adapters.
+- **Alternative and complementary distributed execution models**: alongside
+  leader/follower multi-OS orchestration ([Multi-OS-Testing.md](Multi-OS-Testing.md),
+  where a leader workspace syncs its tree via Mutagen and fans out commands with
+  `ah agent followers run`), two additional multi-machine execution models are
+  under active exploration across a fleet:
+  1. **Reprobuild distributed builds** — delegating cross-platform compilation,
+     testing, and hermetic environment materialization directly to the
+     deterministic Reprobuild build/provisioning engine across enrolled fleet
+     hosts and shared binary caches without mirroring full working trees.
+  2. **Live session and leadership migration across machines** — moving an
+     active coding session itself between executors or operating systems via
+     authoritative leader handoff (`ah agent command switch-os` in
+     [Session-Leadership-Migration.md](Session-Leadership-Migration.md)) or
+     cross-machine / cross-harness transcript and state migration
+     (`ah session migrate` in [Native-Session-Migration.md](Native-Session-Migration.md)).
