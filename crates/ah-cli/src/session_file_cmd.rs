@@ -1182,7 +1182,13 @@ pub(crate) fn write_timeline_to_ahr(
         )?;
         event_idx += 1;
     }
-    drop(writer);
+    // One sync for the whole file. The import writes a complete timeline
+    // that nothing reads while it is written, so a block and a sync per
+    // event (what a live recording needs) only cost time: a ~1 GB Codex
+    // rollout took longer than the audit's 600 s per session (FSA2 round F).
+    writer
+        .finalize()
+        .with_context(|| format!("failed to finalize imported AHR {}", output.display()))?;
     Ok(event_idx as usize)
 }
 
@@ -1193,7 +1199,7 @@ fn append_observed_kind_to_ahr(
     kind: &ObservedEventKind,
 ) -> Result<()> {
     writer
-        .append_record_sync(Record::AgentEvent(RecAgentEvent::new(
+        .append_record(Record::AgentEvent(RecAgentEvent::new(
             timestamp_ns,
             event_idx,
             event_kind_tag(kind),
@@ -4153,6 +4159,42 @@ mod tests {
                 vec![0, 1]
             )
         );
+    }
+
+    /// FSA2 round F: the import wrote every event as a block of its own and
+    /// synced the file after each one, so a Codex rollout of ~400,000
+    /// records (~1 GB) took longer than the audit's 600 s per session on a
+    /// ZFS host and was counted as a timeout, its conversion unverified. A
+    /// complete timeline is written in ordinary size-bounded blocks and
+    /// synced once, at the end; every event still reads back.
+    #[test]
+    fn f_an_imported_timeline_is_written_in_batched_blocks() -> Result<()> {
+        let mut timeline = sample_timeline(AgentType::Codex);
+        for index in 0..500 {
+            timeline.push_event(ObservedEvent::new(
+                format!("message-{index}"),
+                ObservedEventKind::AgentMessage {
+                    content: format!("message {index}"),
+                    is_thinking: false,
+                },
+                3 + index,
+            ));
+        }
+        let temp = TempDir::new()?;
+        let output = temp.path().join("batched.ahr");
+        let written = write_timeline_to_ahr(&timeline, &output)?;
+        // The three sample events, the 500 messages and the identity
+        // `SessionInfo` the writer adds.
+        assert_eq!(written, 504, "every event is written");
+        let mut reader = AhrReader::new(&output)?;
+        let (mut blocks, mut events) = (0, 0);
+        while let Some(block) = reader.read_next_block()? {
+            blocks += 1;
+            events += block.len();
+        }
+        assert_eq!(events, 504, "every event reads back");
+        assert!(blocks <= 5, "{blocks} blocks for 504 small events");
+        Ok(())
     }
 
     /// A result with an empty ID (a Gemini or Qwen call without an `id`)

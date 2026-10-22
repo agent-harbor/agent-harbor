@@ -474,7 +474,9 @@ still the best way to find their bugs, so:
        where present;
     3. AHR conversion: the timeline is written as AHR and read back; a write
        or read failure, or a read-back event count that differs from the
-       timeline's, is a failure. The writer adds a `SessionInfo` naming the
+       timeline's, is a failure. The import writes a complete timeline in
+       ordinary size-bounded blocks and syncs the file once, at the end. The
+       writer adds a `SessionInfo` naming the
        session (its ID and cwd) when no event of the timeline names it; a
        metadata-only `SessionInfo`, such as a Claude Code PR link, does not;
     4. index text (§4): the §4 text of the timeline fed to the chat-history
