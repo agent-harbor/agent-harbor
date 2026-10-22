@@ -22,23 +22,63 @@ pub struct DaemonConfig {
     pub idle_timeout: Duration,
 }
 
+/// Unlinks the bound socket path on drop — but only while the path still
+/// names the inode this daemon bound, so an old daemon shutting down never
+/// removes the socket a newer daemon has bound at the same path.
+///
+/// `(st_dev, st_ino)` alone does not identify a file over time: once the old
+/// inode is unlinked and freed, the filesystem may hand the very same number
+/// to the next file created (Linux tmpfs and ext4 routinely do so at once),
+/// and the replacement then looks like the original. So the identity is
+/// pinned:
+///
+/// * **Linux:** an `O_PATH` descriptor (which, unlike a plain `open`, works
+///   on a socket) holds a reference to the bound inode for the guard's
+///   lifetime. A referenced inode is never freed, so its number cannot be
+///   reused, and any other file at the path has a different `(dev, ino)`.
+/// * **Elsewhere** a socket cannot be opened at all. APFS allocates inode
+///   numbers from a monotonically increasing object id and does not reuse
+///   one promptly, and the birth time is compared as well where the
+///   filesystem records it.
 pub struct SocketCleanup {
     path: PathBuf,
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(all(unix, not(target_os = "linux")))]
+    created: Option<std::time::SystemTime>,
+    /// Keeps the bound inode (and so its number) alive; see the type docs.
+    #[cfg(target_os = "linux")]
+    _pin: std::os::fd::OwnedFd,
 }
 
 impl SocketCleanup {
     fn for_bound_path(path: PathBuf) -> std::io::Result<Self> {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let pin: std::os::fd::OwnedFd = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+                .open(&path)?
+                .into();
+            let metadata = std::fs::File::from(pin.try_clone()?).metadata()?;
+            Ok(Self {
+                path,
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                _pin: pin,
+            })
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             let metadata = std::fs::metadata(&path)?;
             Ok(Self {
                 path,
                 dev: metadata.dev(),
                 ino: metadata.ino(),
+                created: metadata.created().ok(),
             })
         }
         #[cfg(not(unix))]
@@ -50,8 +90,27 @@ impl SocketCleanup {
     #[cfg(unix)]
     fn still_owns_path(&self) -> bool {
         std::fs::metadata(&self.path)
-            .map(|metadata| metadata.dev() == self.dev && metadata.ino() == self.ino)
+            .map(|metadata| {
+                metadata.dev() == self.dev
+                    && metadata.ino() == self.ino
+                    && self.same_birth_time(&metadata)
+            })
             .unwrap_or(false)
+    }
+
+    /// Where the inode is not pinned, a recorded birth time must match too.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn same_birth_time(&self, metadata: &std::fs::Metadata) -> bool {
+        match (self.created, metadata.created().ok()) {
+            (Some(bound), Some(now)) => bound == now,
+            _ => true,
+        }
+    }
+
+    /// The pinned inode already makes `(dev, ino)` unambiguous.
+    #[cfg(target_os = "linux")]
+    fn same_birth_time(&self, _metadata: &std::fs::Metadata) -> bool {
+        true
     }
 }
 
