@@ -33,6 +33,7 @@ use ah_agents::agy_session::source::{
 use ah_agents::agy_session::trajectory::AgyStoreKind;
 use ah_agents::claude_code::installed_version as claude_installed_version;
 use ah_agents::codex_session::installed_version as codex_installed_version;
+use ah_agents::copilot_chat_session::CopilotChatSourceKind;
 use ah_agents::cursor_session::CursorSourceKind;
 use ah_agents::session_identity::{
     self, CwdSource, FidelityReport, IdentityOverrides, LiveStateItem, ResolvedIdentity,
@@ -41,11 +42,11 @@ use ah_agents::session_identity::{
 use ah_agents::session_live_state;
 use ah_agents::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
-    CopilotSessionWatcher, CursorSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher,
-    GrokSessionWatcher, OpenCodeSessionIndex, OpenCodeSessionWatcher, QwenSessionWatcher,
-    SessionEntryType, SessionFileEvent, SessionFileWatcher, create_watcher_for_path,
-    holds_recognized_records, infer_agent_type_from_path, non_session_store_file,
-    opencode_index::json_session_storage_dir, read_complete_session_file,
+    CopilotChatSessionWatcher, CopilotSessionWatcher, CursorSessionWatcher, GeminiSessionWatcher,
+    GooseSessionWatcher, GrokSessionWatcher, OpenCodeSessionIndex, OpenCodeSessionWatcher,
+    QwenSessionWatcher, SessionEntryType, SessionFileEvent, SessionFileWatcher,
+    create_watcher_for_path, holds_recognized_records, infer_agent_type_from_path,
+    non_session_store_file, opencode_index::json_session_storage_dir, read_complete_session_file,
 };
 use ah_agents::{
     AntiGravitySessionWriter, ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter,
@@ -263,6 +264,17 @@ pub enum SessionFileAgent {
     /// Cursor: the CLI's `store.db`, its agent transcripts, and the IDE's
     /// `state.vscdb` (read-only; `ah_agents::cursor_session`).
     Cursor,
+    /// GitHub Copilot Chat in VS Code: `chatSessions/<id>.json[l]` of a
+    /// window's workspace storage, or of the empty-window global storage
+    /// (read-only; `ah_agents::copilot_chat_session`). Not the Copilot CLI
+    /// (`copilot`), whose `session-state/<id>/events.jsonl` is another format.
+    CopilotChat,
+    /// Windsurf's Cascade conversations, `~/.codeium/windsurf/cascade/<id>.pb`
+    /// (read-only; `ah_agents::windsurf_session`).
+    Windsurf,
+    /// Zed's agent threads (`threads/threads.db`): found and counted by
+    /// `ah session-file audit`, never converted (`ah_agents::zed_session`).
+    Zed,
 }
 
 /// A native session file found by directory discovery.
@@ -1696,6 +1708,11 @@ pub(crate) async fn read_native_session(
             identity = identity.with_agy_database(database);
         }
     }
+    // A Windsurf Cascade names its conversation and workspaces as an
+    // AntiGravity `.pb` does.
+    if source_agent == SessionFileAgent::Windsurf {
+        identity = identity.with_agy_database(path);
+    }
     if let Some(id) = identity.metadata_session_id.as_ref().or(identity.path_session_id.as_ref()) {
         timeline.session.session_id = id.clone();
     }
@@ -1807,6 +1824,9 @@ pub(crate) fn reads_jsonl(agent: SessionFileAgent, path: &Path) -> bool {
         SessionFileAgent::Cursor => {
             CursorSourceKind::of_path(path).is_none_or(|kind| kind == CursorSourceKind::Transcript)
         }
+        // A whole JSON document, or a log replayed whole
+        // (`ah_agents::copilot_chat_session`); a sealed protobuf; no reader.
+        SessionFileAgent::CopilotChat | SessionFileAgent::Windsurf | SessionFileAgent::Zed => false,
         _ => true,
     }
 }
@@ -1949,6 +1969,16 @@ async fn create_watcher(
                 Box::new(AntiGravitySessionWatcher::new(path.to_path_buf()))
             }
             SessionFileAgent::Cursor => Box::new(CursorSessionWatcher::new(path.to_path_buf())),
+            SessionFileAgent::CopilotChat => {
+                Box::new(CopilotChatSessionWatcher::new(path.to_path_buf()))
+            }
+            SessionFileAgent::Windsurf => {
+                Box::new(AntiGravitySessionWatcher::for_windsurf(path.to_path_buf()))
+            }
+            SessionFileAgent::Zed => bail!(
+                "Zed agent threads are not converted (see docs/research/Zed-Agent-Thread-Format.md); \
+                 `ah session-file audit --agents zed` counts them"
+            ),
         };
         return Ok((watcher, agent));
     }
@@ -2015,8 +2045,14 @@ fn events_to_timeline_with_orphans(
     // A tool result completes the `ToolExecution` its call produced; it is not
     // an event of its own (`SessionEntryType::to_observed_event_kind`).
     // Without this pairing a conversion drops every tool output.
-    let mut pending_calls =
-        ToolCallPairing::new(events, source_agent == SessionFileAgent::AntiGravity);
+    // A Windsurf Cascade is an AntiGravity trajectory and pairs the same way.
+    let mut pending_calls = ToolCallPairing::new(
+        events,
+        matches!(
+            source_agent,
+            SessionFileAgent::AntiGravity | SessionFileAgent::Windsurf
+        ),
+    );
     let mut orphans = Vec::new();
     for (event_index, event) in events.iter().enumerate() {
         if let SessionEntryType::ToolResult {
@@ -2314,6 +2350,14 @@ pub fn resolve_session_inputs(
         source.agy_options(),
         Some(MAX_DISCOVERY_FILES),
     )?;
+    // A VS Code chat session's flat file beside its log, or a transferred
+    // copy, is listed once (the audit plans the same rule itself, so that it
+    // can count the copies it leaves out).
+    let (discovered, _) = keep_one_copy_of_each_session(
+        discovered,
+        SessionFileAgent::CopilotChat,
+        ah_agents::copilot_chat_session::paths::keep_one_copy_per_session,
+    );
     Ok(drop_shadowed_opencode_json_sessions(discovered)
         .into_iter()
         .map(ResolvedSessionInput::from)
@@ -2553,19 +2597,35 @@ pub(crate) fn discover_session_files_with(
 pub(crate) fn keep_one_copy_per_cursor_conversation(
     discovered: Vec<DiscoveredSessionFile>,
 ) -> (Vec<DiscoveredSessionFile>, u64) {
-    let cursor_paths: Vec<PathBuf> = discovered
+    keep_one_copy_of_each_session(
+        discovered,
+        SessionFileAgent::Cursor,
+        ah_agents::cursor_session::keep_one_copy_per_conversation,
+    )
+}
+
+/// `discovered` with the files of `agent` narrowed by `keep` (an agent's
+/// one-copy-per-session rule, given that agent's paths, returning the paths
+/// kept and how many it dropped), and that count. Files of other agents are
+/// kept as they are, in order.
+pub(crate) fn keep_one_copy_of_each_session(
+    discovered: Vec<DiscoveredSessionFile>,
+    agent: SessionFileAgent,
+    keep: impl FnOnce(Vec<PathBuf>) -> (Vec<PathBuf>, u64),
+) -> (Vec<DiscoveredSessionFile>, u64) {
+    let paths: Vec<PathBuf> = discovered
         .iter()
-        .filter(|file| file.agent == SessionFileAgent::Cursor)
+        .filter(|file| file.agent == agent)
         .map(|file| file.path.clone())
         .collect();
-    if cursor_paths.is_empty() {
+    if paths.is_empty() {
         return (discovered, 0);
     }
-    let (kept, dropped) = ah_agents::cursor_session::keep_one_copy_per_conversation(cursor_paths);
+    let (kept, dropped) = keep(paths);
     let kept: HashSet<PathBuf> = kept.into_iter().collect();
     let files = discovered
         .into_iter()
-        .filter(|file| file.agent != SessionFileAgent::Cursor || kept.contains(&file.path))
+        .filter(|file| file.agent != agent || kept.contains(&file.path))
         .collect();
     (files, dropped)
 }
@@ -2680,6 +2740,10 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
                 || agy_source::is_conversation_store_path(path)
         }
         SessionFileAgent::Cursor => CursorSourceKind::of_path(path).is_some(),
+        SessionFileAgent::CopilotChat => CopilotChatSourceKind::of_path(path).is_some(),
+        SessionFileAgent::Windsurf => ah_agents::windsurf_session::is_cascade_path(path),
+        // Zed's stores are counted by the audit's census, never read.
+        SessionFileAgent::Zed => false,
     }
 }
 
@@ -2732,6 +2796,21 @@ fn writer_for_agent(
                 "Cursor sessions are a read-only native format; converting or exporting to Cursor \
                  is not supported"
             )
+        }
+        SessionFileAgent::CopilotChat => {
+            bail!(
+                "VS Code Copilot Chat sessions are a read-only native format; converting or \
+                 exporting to Copilot Chat is not supported"
+            )
+        }
+        SessionFileAgent::Windsurf => {
+            bail!(
+                "Windsurf Cascade conversations are a read-only native format; converting or \
+                 exporting to Windsurf is not supported"
+            )
+        }
+        SessionFileAgent::Zed => {
+            bail!("Zed agent threads are not read or written by Agent Harbor")
         }
     };
     Ok(writer)
@@ -3115,6 +3194,15 @@ impl SessionFileAgent {
             "cursor" => bail!(
                 "Cursor sessions are a read-only native format; AHR export to Cursor is not supported"
             ),
+            "copilot-chat" => bail!(
+                "VS Code Copilot Chat sessions are a read-only native format; AHR export to Copilot \
+                 Chat is not supported"
+            ),
+            "windsurf" => bail!(
+                "Windsurf Cascade conversations are a read-only native format; AHR export to \
+                 Windsurf is not supported"
+            ),
+            "zed" => bail!("Zed agent threads are not read or written by Agent Harbor"),
             _ => bail!(
                 "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, grok, gemini, qwen, or antigravity"
             ),
@@ -3133,6 +3221,9 @@ impl SessionFileAgent {
             SessionFileAgent::Copilot => "copilot",
             SessionFileAgent::AntiGravity => "antigravity",
             SessionFileAgent::Cursor => "cursor",
+            SessionFileAgent::CopilotChat => "copilot-chat",
+            SessionFileAgent::Windsurf => "windsurf",
+            SessionFileAgent::Zed => "zed",
         }
     }
 
@@ -3160,6 +3251,18 @@ impl SessionFileAgent {
                 "expected chats/<hash>/<id>/store.db, agent-transcripts/<id>/<id>.jsonl or \
                  Cursor/User/globalStorage/state.vscdb files (as under ~/.cursor/)"
             }
+            SessionFileAgent::CopilotChat => {
+                "expected workspaceStorage/<window>/chatSessions/<id>.json or .jsonl, or \
+                 globalStorage/emptyWindowChatSessions/<id>.json files (as under the VS Code \
+                 User directory)"
+            }
+            SessionFileAgent::Windsurf => {
+                "expected cascade/<id>.pb files (as under ~/.codeium/windsurf/)"
+            }
+            SessionFileAgent::Zed => {
+                "Zed agent threads (threads/threads.db) are counted by `ah session-file audit` \
+                 and never read"
+            }
         }
     }
 
@@ -3183,7 +3286,10 @@ impl SessionFileAgent {
             SessionFileAgent::Copilot => "jsonl",
             SessionFileAgent::AntiGravity => "jsonl",
             // Read-only: no writer, so nothing is ever named with it.
-            SessionFileAgent::Cursor => "jsonl",
+            SessionFileAgent::Cursor
+            | SessionFileAgent::CopilotChat
+            | SessionFileAgent::Windsurf
+            | SessionFileAgent::Zed => "jsonl",
         }
     }
 
@@ -3199,6 +3305,9 @@ impl SessionFileAgent {
             SessionFileAgent::Copilot => AgentType::Copilot,
             SessionFileAgent::AntiGravity => AgentType::AntiGravity,
             SessionFileAgent::Cursor => AgentType::Cursor,
+            SessionFileAgent::CopilotChat => AgentType::CopilotChat,
+            SessionFileAgent::Windsurf => AgentType::Windsurf,
+            SessionFileAgent::Zed => AgentType::Unknown(ah_agents::zed_session::AGENT_NAME.into()),
         }
     }
 
@@ -3214,6 +3323,11 @@ impl SessionFileAgent {
             AgentType::Copilot => Some(SessionFileAgent::Copilot),
             AgentType::AntiGravity => Some(SessionFileAgent::AntiGravity),
             AgentType::Cursor => Some(SessionFileAgent::Cursor),
+            AgentType::CopilotChat => Some(SessionFileAgent::CopilotChat),
+            AgentType::Windsurf => Some(SessionFileAgent::Windsurf),
+            AgentType::Unknown(name) if name == ah_agents::zed_session::AGENT_NAME => {
+                Some(SessionFileAgent::Zed)
+            }
             AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }
@@ -3246,7 +3360,14 @@ mod tests {
                     agent.as_str()
                 ),
                 Err(_) => assert!(
-                    matches!(agent, SessionFileAgent::Copilot | SessionFileAgent::Cursor),
+                    matches!(
+                        agent,
+                        SessionFileAgent::Copilot
+                            | SessionFileAgent::Cursor
+                            | SessionFileAgent::CopilotChat
+                            | SessionFileAgent::Windsurf
+                            | SessionFileAgent::Zed
+                    ),
                     "{}",
                     agent.as_str()
                 ),

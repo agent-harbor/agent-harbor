@@ -42,6 +42,8 @@
 //! | Grok Build | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
 //! | OpenCode | `<data>/opencode.db` (current) or `<data>/storage/session/{projectID}/ses_*.json` (1.1.x), `<data>` = `$XDG_DATA_HOME/opencode` on every platform (default `~/.local/share/opencode`; see `ah_core::agent_paths`) |
 //! | Cursor | `~/.cursor/chats/<md5(cwd)>/<id>/store.db` (CLI store), `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` (lossy transcript), or one conversation of `<Cursor user dir>/globalStorage/state.vscdb` (IDE); see `crate::cursor_session` |
+//! | VS Code Copilot Chat | `<VS Code user dir>/workspaceStorage/<window>/chatSessions/<id>.json` (flat, before 1.109) or `.jsonl` (mutation log), or `globalStorage/emptyWindowChatSessions/<id>.json[l]`; see `crate::copilot_chat_session` |
+//! | Windsurf | `~/.codeium/windsurf/cascade/<id>.pb` (a sealed Cascade trajectory, read as AntiGravity's IDE `.pb`; `crate::windsurf_session`) |
 //! | AntiGravity (`agy`) | `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` (complete) or `transcript.jsonl` (lossy: long fields elided); `<root>` is `antigravity-cli` by default, else the `--app_data_dir` value (`antigravity-cli/brain/<id>` is then a symlink into it) |
 //!
 //! Note: OpenCode 1.1.x uses a multi-file format where session files only contain
@@ -79,6 +81,7 @@ pub mod agy;
 pub mod claude_code;
 pub mod codex;
 pub mod copilot;
+pub mod copilot_chat;
 pub mod cursor;
 pub mod gemini;
 pub mod goose;
@@ -111,6 +114,7 @@ pub use agy::{AntiGravityNoEventReason, AntiGravitySessionWatcher};
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::{CodexNoEventReason, CodexSessionWatcher};
 pub use copilot::CopilotSessionWatcher;
+pub use copilot_chat::CopilotChatSessionWatcher;
 pub use cursor::CursorSessionWatcher;
 pub use gemini::{
     GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher, is_legacy_session_document,
@@ -1218,6 +1222,19 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
     if crate::cursor_session::CursorSourceKind::of_path(path).is_some() {
         return AgentType::Cursor;
     }
+
+    // VS Code Copilot Chat: `workspaceStorage/<window>/chatSessions/<id>.json[l]`
+    // and the global `emptyWindowChatSessions/` and `transferredChatSessions/`
+    // (`crate::copilot_chat_session::paths`).
+    if crate::copilot_chat_session::CopilotChatSourceKind::of_path(path).is_some() {
+        return AgentType::CopilotChat;
+    }
+
+    // Windsurf: a Cascade trajectory, `.codeium/windsurf*/cascade/<uuid>.pb`
+    // (`crate::windsurf_session`).
+    if crate::windsurf_session::is_cascade_path(path) {
+        return AgentType::Windsurf;
+    }
     if crate::agy_session::source::is_agy_transcript_path(path)
         || (path_str.contains("antigravity-cli/brain/")
             && path
@@ -1260,6 +1277,10 @@ pub async fn create_watcher_for_path(
         AgentType::Copilot => Box::new(CopilotSessionWatcher::new(path.to_path_buf())),
         AgentType::AntiGravity => Box::new(AntiGravitySessionWatcher::new(path.to_path_buf())),
         AgentType::Cursor => Box::new(CursorSessionWatcher::new(path.to_path_buf())),
+        AgentType::CopilotChat => Box::new(CopilotChatSessionWatcher::new(path.to_path_buf())),
+        AgentType::Windsurf => {
+            Box::new(AntiGravitySessionWatcher::for_windsurf(path.to_path_buf()))
+        }
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));
         }

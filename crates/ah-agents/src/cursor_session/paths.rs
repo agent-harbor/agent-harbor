@@ -280,20 +280,10 @@ pub fn transcript_project_dirs(home: &Path, env: &dyn Fn(&str) -> Option<String>
 /// `%APPDATA%\Cursor\User` (Windows, `<home>\AppData\Roaming` when unset).
 /// Only the existing ones matter to callers.
 pub fn ide_global_storage_dirs(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
-    let set = |name: &str| env(name).filter(|value| !value.trim().is_empty()).map(PathBuf::from);
-    let mut dirs = vec![
-        home.join("Library/Application Support/Cursor/User/globalStorage"),
-        set("XDG_CONFIG_HOME")
-            .unwrap_or_else(|| home.join(".config"))
-            .join("Cursor/User/globalStorage"),
-        set("APPDATA")
-            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
-            .join("Cursor")
-            .join("User")
-            .join("globalStorage"),
-    ];
-    dirs.dedup();
-    dirs
+    crate::vscode_user_dirs::user_dirs(home, env, "Cursor")
+        .into_iter()
+        .map(|user| user.join("globalStorage"))
+        .collect()
 }
 
 #[cfg(test)]

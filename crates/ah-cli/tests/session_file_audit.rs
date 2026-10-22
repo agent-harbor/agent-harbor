@@ -2491,3 +2491,236 @@ fn cursor_stores_are_discovered_once_and_every_record_is_accounted() {
     );
     log.note(&format!("store files: {}", report["store_files"]["cursor"]));
 }
+
+/// FSA2m class M7, through the real audit: the macOS IDE chat stores are
+/// discovered and accounted for. VS Code Copilot Chat sessions (a window's
+/// `chatSessions/<id>.json` and the `.jsonl` log beside it, one session; an
+/// empty-window session with no request) are read once each, every record
+/// converted, ignored under its documented reason, or (a response part of a
+/// kind the reader does not know) counted as unknown, and the editing state
+/// beside them counted as no session. A Windsurf Cascade
+/// (`~/.codeium/windsurf/cascade/<id>.pb`) converts as the AntiGravity
+/// trajectory it is, and the implicit trajectory is counted as no session.
+/// Zed's threads, which are not converted, are counted as skipped under
+/// `unsupported-format:<kind>` rather than not at all. Before this change,
+/// `--agents copilot-chat`, `windsurf` and `zed` were refused and none of
+/// these stores was read.
+#[test]
+fn ide_chat_stores_are_discovered_and_every_record_is_accounted() {
+    use ah_agents::agy_session::trajectory::fixture::{FixtureStep, step_type, write_protobuf};
+    use ah_agents::copilot_chat_session::fixture as copilot_chat;
+
+    let mut log = FailureLog::new("session_file_audit", "ide_chat_stores");
+    let fixture = Fixture::new();
+    let code = copilot_chat::user_dir(&fixture.root, "Code");
+    copilot_chat::write_workspace_session(&code, "w1", false);
+    copilot_chat::write_workspace_session(&code, "w1", true);
+    copilot_chat::write_editing_state(&code, "w1");
+    let insiders = copilot_chat::user_dir(&fixture.root, "Code - Insiders");
+    copilot_chat::write_empty_window_session(&insiders, "0c0ffee0-0000-4000-8000-000000000002");
+
+    let windsurf = fixture.root.join(".codeium/windsurf");
+    let cascade_id = "5f0c3a52-0000-4000-8000-0000000000aa";
+    let call = (
+        "call-1".to_string(),
+        "view_file".to_string(),
+        r#"{"AbsolutePath":"/synthetic/workspace/lib.rs"}"#.to_string(),
+    );
+    let steps = [
+        FixtureStep {
+            step_type: step_type::USER_INPUT,
+            status: 3,
+            source: 4,
+            created_at: 1_767_225_600,
+            user_query: Some(format!("Explain lib.rs {SECRET}")),
+            ..FixtureStep::default()
+        },
+        FixtureStep {
+            step_type: step_type::PLANNER_RESPONSE,
+            status: 3,
+            source: 2,
+            created_at: 1_767_225_601,
+            planner: Some(("Reading it.".to_string(), String::new(), vec![call.clone()])),
+            ..FixtureStep::default()
+        },
+        FixtureStep {
+            step_type: step_type::VIEW_FILE,
+            status: 3,
+            source: 2,
+            created_at: 1_767_225_602,
+            answers: Some(call),
+            view_file: Some((
+                "file:///synthetic/workspace/lib.rs".to_string(),
+                format!("fn helper() {{}} // {SECRET}"),
+            )),
+            ..FixtureStep::default()
+        },
+        FixtureStep {
+            step_type: step_type::EPHEMERAL_MESSAGE,
+            status: 3,
+            source: 5,
+            created_at: 1_767_225_603,
+            ephemeral: Some("Synthetic reminder".to_string()),
+            ..FixtureStep::default()
+        },
+    ];
+    write_protobuf(
+        &windsurf.join(format!("cascade/{cascade_id}.pb")),
+        cascade_id,
+        Some("file:///synthetic/workspace"),
+        &steps,
+    );
+    write_protobuf(
+        &windsurf.join(format!("implicit/{cascade_id}.pb")),
+        cascade_id,
+        None,
+        &steps,
+    );
+
+    let zed = fixture.root.join("Library/Application Support/Zed/threads");
+    std::fs::create_dir_all(zed.join("threads-db.1.mdb")).expect("create the Zed stores");
+    {
+        let conn = rusqlite::Connection::open(zed.join("threads.db")).expect("create threads.db");
+        conn.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, summary TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, data_type TEXT NOT NULL, data BLOB NOT NULL);\
+             INSERT INTO threads VALUES ('t1', 'Synthetic', '2026-01-01T00:00:00Z', 'json', x'7b7d');\
+             INSERT INTO threads VALUES ('t2', 'Synthetic', '2026-01-01T00:00:00Z', 'zstd', x'00');",
+        )
+        .expect("fill threads.db");
+    }
+    for name in ["data.mdb", "lock.mdb"] {
+        std::fs::write(zed.join("threads-db.1.mdb").join(name), [0u8; 64]).expect("write LMDB");
+    }
+    let conversations = fixture.root.join(".config/zed/conversations");
+    std::fs::create_dir_all(&conversations).expect("create Zed conversations");
+    std::fs::write(conversations.join("Synthetic - 1.zed.json"), "{}").expect("write text thread");
+    fixture.settle();
+
+    let (output, report) =
+        fixture.audit_json_with(&mut log, &["--agents", "copilot-chat,windsurf,zed"], None);
+    assert_no_content(&output, "audit --json of IDE chat stores", &fixture.root);
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let skipped = report["skipped"].as_array().expect("skipped");
+    let skipped_files = |agent: &str, reason: &str| {
+        skipped
+            .iter()
+            .find(|row| row["agent"] == agent && row["reason"] == reason)
+            .and_then(|row| row["files"].as_u64())
+            .unwrap_or(0)
+    };
+    let zero_keys = [
+        "parse_failures",
+        "record_parse_failures",
+        "no_event_records",
+        "orphan_tool_results",
+        "sessions_with_unaccounted_records",
+        "ahr_count_mismatches",
+        "conversion_failures",
+        "panics",
+        "timeouts",
+        "provenance_failures",
+        "index_failures",
+        "sessions_without_cwd",
+    ];
+
+    // Copilot Chat: the log and the empty-window session; the flat copy of
+    // the logged session is a duplicate, the editing state no session.
+    let copilot = agent_counts(&report, "copilot-chat");
+    assert_eq!(copilot["sessions"], 2, "{report:#}");
+    assert_eq!(copilot["empty_sessions"], 1, "{report:#}");
+    // The session record; request 1: its request, two markdown runs, the
+    // reasoning, the tool call, `prepareToolInvocation`, `textEditGroup`,
+    // `codeblockUri`, `undoStop` and the references; request 2: its
+    // request, the tool call, the warning, the unknown part and the error.
+    assert_eq!(copilot["records"], 16, "{report:#}");
+    assert_eq!(copilot["converted_records"], 8, "{report:#}");
+    assert_eq!(copilot["ignored_records"], 7, "{report:#}");
+    assert_eq!(
+        copilot["unknown_records"], 1,
+        "a part of a kind the reader does not know is counted, not dropped: {report:#}"
+    );
+    // That unknown record leaves its session with an unaccounted record.
+    assert_eq!(
+        copilot["sessions_with_unaccounted_records"], 1,
+        "{report:#}"
+    );
+    for key in zero_keys.iter().filter(|key| **key != "sessions_with_unaccounted_records") {
+        assert_eq!(copilot[*key], 0, "copilot-chat {key}: {report:#}");
+    }
+    assert_eq!(
+        skipped_files("copilot-chat", "duplicate-copy"),
+        1,
+        "{report:#}"
+    );
+    assert_eq!(
+        skipped_files("copilot-chat", "not-a-session:chat-editing-state"),
+        2,
+        "{report:#}"
+    );
+
+    // Windsurf: the cascade converts, the implicit trajectory is no session.
+    let windsurf = agent_counts(&report, "windsurf");
+    assert_eq!(windsurf["sessions"], 1, "{report:#}");
+    assert_eq!(windsurf["records"], 4, "{report:#}");
+    assert_eq!(windsurf["converted_records"], 3, "{report:#}");
+    assert_eq!(windsurf["ignored_records"], 1, "{report:#}");
+    assert_eq!(windsurf["unknown_records"], 0, "{report:#}");
+    for key in zero_keys {
+        assert_eq!(windsurf[key], 0, "windsurf {key}: {report:#}");
+    }
+    assert_eq!(
+        skipped_files("windsurf", "not-a-session:implicit-trajectory"),
+        1,
+        "{report:#}"
+    );
+
+    // Zed: found and counted, never converted.
+    assert_eq!(
+        skipped_files("zed", "unsupported-format:zed-agent-thread"),
+        2,
+        "{report:#}"
+    );
+    assert_eq!(
+        skipped_files("zed", "unsupported-format:zed-lmdb-thread-store"),
+        1,
+        "{report:#}"
+    );
+    assert_eq!(
+        skipped_files("zed", "unsupported-format:zed-text-thread"),
+        1,
+        "{report:#}"
+    );
+    assert_eq!(
+        agent_counts(&report, "zed").get("sessions"),
+        None,
+        "{report:#}"
+    );
+
+    let mut reasons: Vec<String> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["agent"] == "copilot-chat" && class["kind"] == "ignored")
+        .filter_map(|class| {
+            class["signature"]
+                .as_str()
+                .and_then(|signature| signature.split(" reason=").nth(1))
+                .map(str::to_string)
+        })
+        .collect();
+    reasons.sort();
+    reasons.dedup();
+    assert_eq!(
+        reasons,
+        [
+            "applied-edit",
+            "error-notice",
+            "file-history",
+            "injected-context",
+            "ui-notice"
+        ],
+        "{report:#}"
+    );
+    log.note(&format!("store files: {}", report["store_files"]));
+}

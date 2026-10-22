@@ -4664,3 +4664,214 @@ fn test_cursor_sources_inspect_list_and_convert() {
     assert!(!refused.status.success(), "converting to Cursor is refused");
     assert!(combined(&refused).contains("read-only"), "and says why");
 }
+
+// ---------------------------------------------------------------------------
+// macOS IDE chat stores (FSA2m class M7)
+// ---------------------------------------------------------------------------
+
+/// VS Code Copilot Chat sessions and Windsurf Cascades are read by
+/// `inspect`, `list` and `convert`: a chat session names its id and its
+/// window's folder, its tool calls convert paired with their results, and
+/// its mutation log reads as the flat document does; `list` of a window
+/// holding both files of one session lists the log alone. A Windsurf
+/// Cascade names its conversation and workspace. Both are read-only
+/// formats: converting *to* them is refused, and Zed's threads, which are
+/// not read, are refused saying so.
+#[test]
+fn test_ide_chat_sources_inspect_list_and_convert() {
+    use ah_agents::agy_session::trajectory::fixture::{FixtureStep, step_type, write_protobuf};
+    use ah_agents::copilot_chat_session::fixture as copilot_chat;
+
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "ide-chat-sources");
+    let home = env.root.join("ide-home");
+    let user = copilot_chat::user_dir(&home, "Code");
+    let flat = copilot_chat::write_workspace_session(&user, "w1", false);
+    let logged = copilot_chat::write_workspace_session(&user, "w1", true);
+
+    for (label, path) in [("inspect-flat", &flat), ("inspect-log", &logged)] {
+        let inspect = env.ah(
+            &mut log,
+            label,
+            &["--json", "session-file", "inspect", path_str(path)],
+        );
+        assert!(inspect.status.success(), "{label} succeeds");
+        let summary = stdout_json(&inspect);
+        assert_eq!(summary["agent"], "copilot-chat", "{label}");
+        assert_eq!(summary["session_id"], copilot_chat::SESSION_ID, "{label}");
+        #[cfg(unix)]
+        assert_eq!(summary["cwd"], "/synthetic/workspace", "{label}");
+        assert_eq!(summary["entry_type_counts"]["user_message"], 2, "{label}");
+        assert_eq!(summary["entry_type_counts"]["tool_use"], 2, "{label}");
+        assert_eq!(summary["entry_type_counts"]["tool_result"], 2, "{label}");
+    }
+
+    let list = env.ah(
+        &mut log,
+        "list",
+        &[
+            "--json",
+            "session-file",
+            "list",
+            path_str(&user),
+            "--agent",
+            "copilot-chat",
+        ],
+    );
+    assert!(list.status.success(), "list succeeds");
+    let listed: Vec<String> = stdout_json(&list)
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|file| file["path"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        listed,
+        vec![path_str(&logged).to_string()],
+        "the log is the session; the flat file beside it a copy"
+    );
+
+    let out = env.out_dir("copilot-chat-to-claude");
+    let convert = env.ah(
+        &mut log,
+        "convert-copilot-chat",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "copilot-chat",
+            path_str(&logged),
+            "--to",
+            "claude-code",
+            "--output",
+            path_str(&out),
+            "--target-version",
+            "2.1.300",
+            "--cwd",
+            path_str(&env.root),
+        ],
+    );
+    assert!(
+        convert.status.success(),
+        "a Copilot Chat session converts to claude-code"
+    );
+    let (_, records) = single_converted(&out);
+    let text = serde_json::to_string(&records).expect("records serialize");
+    assert!(
+        text.contains("Rename the helper"),
+        "the prompt is converted"
+    );
+    assert!(
+        text.contains("fn helper() {}"),
+        "the model-side tool result is converted"
+    );
+    assert!(
+        text.contains("synthetic ok"),
+        "the view-side tool result too"
+    );
+    let ids = |kind: &str, key: &str| -> Vec<String> {
+        records
+            .iter()
+            .flat_map(|record| record["message"]["content"].as_array().into_iter().flatten())
+            .filter(|block| block["type"] == kind)
+            .filter_map(|block| block[key].as_str().map(str::to_string))
+            .collect()
+    };
+    let tool_use_ids = ids("tool_use", "id");
+    assert_eq!(tool_use_ids.len(), 2, "two tool calls: {text}");
+    assert_eq!(
+        tool_use_ids,
+        ids("tool_result", "tool_use_id"),
+        "each call stays paired with its result"
+    );
+
+    let cascade_id = "5f0c3a52-0000-4000-8000-0000000000aa";
+    let cascade = home.join(format!(".codeium/windsurf/cascade/{cascade_id}.pb"));
+    write_protobuf(
+        &cascade,
+        cascade_id,
+        Some("file:///synthetic/windsurf-workspace"),
+        &[
+            FixtureStep {
+                step_type: step_type::USER_INPUT,
+                status: 3,
+                source: 4,
+                created_at: 1_767_225_600,
+                user_query: Some("Synthetic windsurf question".to_string()),
+                ..FixtureStep::default()
+            },
+            FixtureStep {
+                step_type: step_type::PLANNER_RESPONSE,
+                status: 3,
+                source: 2,
+                created_at: 1_767_225_601,
+                planner: Some((
+                    "Synthetic windsurf answer".to_string(),
+                    String::new(),
+                    Vec::new(),
+                )),
+                ..FixtureStep::default()
+            },
+        ],
+    );
+    let inspect = env.ah(
+        &mut log,
+        "inspect-cascade",
+        &["--json", "session-file", "inspect", path_str(&cascade)],
+    );
+    assert!(inspect.status.success(), "inspect of a Cascade succeeds");
+    let summary = stdout_json(&inspect);
+    assert_eq!(summary["agent"], "windsurf");
+    assert_eq!(summary["session_id"], cascade_id);
+    #[cfg(unix)]
+    assert_eq!(summary["cwd"], "/synthetic/windsurf-workspace");
+    assert_eq!(summary["entry_type_counts"]["user_message"], 1);
+
+    for (label, from, to, input) in [
+        (
+            "convert-to-copilot-chat",
+            "copilot-chat",
+            "copilot-chat",
+            &logged,
+        ),
+        ("convert-to-windsurf", "windsurf", "windsurf", &cascade),
+    ] {
+        let refused = env.ah(
+            &mut log,
+            label,
+            &[
+                "session-file",
+                "convert",
+                "--from",
+                from,
+                path_str(input),
+                "--to",
+                to,
+                "--output",
+                path_str(&env.out_dir(label)),
+                // The synthetic workspace does not exist; the refusal is
+                // about the target format.
+                "--allow-missing-cwd",
+            ],
+        );
+        assert!(!refused.status.success(), "{label} is refused");
+        assert!(combined(&refused).contains("read-only"), "{label} says why");
+    }
+    let refused = env.ah(
+        &mut log,
+        "inspect-as-zed",
+        &[
+            "session-file",
+            "inspect",
+            "--agent",
+            "zed",
+            path_str(&logged),
+        ],
+    );
+    assert!(!refused.status.success(), "Zed threads are not read");
+    assert!(
+        combined(&refused).contains("Zed agent threads are not converted"),
+        "and says so"
+    );
+}

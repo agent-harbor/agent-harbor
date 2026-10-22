@@ -50,12 +50,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ah_agents::agy_session::source::{AgyDataRoots, AgyResolveOptions};
+use ah_agents::copilot_chat_session;
 use ah_agents::cursor_session::{self, CursorSourceKind};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
     CursorSessionWatcher, GooseSessionWatcher, OpenCodeSessionCopy, OpenCodeSessionIndex,
     grok_sessions_without_transcript, is_migrated_legacy_session_document, non_session_store_file,
 };
+use ah_agents::windsurf_session;
+use ah_agents::zed_session::{self, ZedStoreFile};
 
 use super::session_audit::{AuditJob, SessionAudit, SessionOutcome};
 use super::structure::{self, UNRECORDED_VERSION, file_extension};
@@ -153,6 +156,25 @@ impl StoreLocations {
                 dirs.extend(cursor_session::paths::transcript_project_dirs(home, &env));
                 dirs.extend(cursor_session::paths::ide_global_storage_dirs(home, &env));
                 dirs
+            }
+            // Every VS Code (and Insiders) window's `chatSessions/` and
+            // `chatEditingSessions/`, and the global empty-window and
+            // transferred sessions (`ah_agents::copilot_chat_session::paths`).
+            SessionFileAgent::CopilotChat => {
+                let env = |variable: &str| {
+                    env(variable).map(|value| value.to_string_lossy().into_owned())
+                };
+                copilot_chat_session::paths::store_dirs(home, &env)
+            }
+            // Each channel's `cascade/` and `implicit/`
+            // (`ah_agents::windsurf_session`).
+            SessionFileAgent::Windsurf => windsurf_session::store_dirs(home),
+            // Zed's `threads/` and `conversations/` (`ah_agents::zed_session`).
+            SessionFileAgent::Zed => {
+                let env = |variable: &str| {
+                    env(variable).map(|value| value.to_string_lossy().into_owned())
+                };
+                zed_session::store_dirs(home, &env)
             }
         }
     }
@@ -252,6 +274,8 @@ pub(crate) fn plan(
         let mut agy_files: Vec<DiscoveredSessionFile> = Vec::new();
         // Cursor's, kept one per conversation across its stores.
         let mut cursor_files: Vec<PathBuf> = Vec::new();
+        // VS Code Copilot Chat's, kept one per session across its copies.
+        let mut copilot_chat_files: Vec<PathBuf> = Vec::new();
         for dir in distinct_existing_dirs(locations.store_dirs(agent)) {
             *plan.store_dirs_present.entry(agent).or_default() += 1;
             census_store_files(&mut plan, agent, &dir);
@@ -297,6 +321,10 @@ pub(crate) fn plan(
                     cursor_files.push(file.path);
                     continue;
                 }
+                if agent == SessionFileAgent::CopilotChat {
+                    copilot_chat_files.push(file.path);
+                    continue;
+                }
                 if agent == SessionFileAgent::Goose && is_imported_goose_legacy_session(&file.path)
                 {
                     plan.skip(agent, "duplicate-copy");
@@ -330,6 +358,18 @@ pub(crate) fn plan(
             // A transcript of a conversation whose store is read is a copy
             // (`ah_agents::cursor_session::keep_one_copy_per_conversation`).
             let (kept, duplicates) = cursor_session::keep_one_copy_per_conversation(cursor_files);
+            for _ in 0..duplicates {
+                plan.skip(agent, "duplicate-copy");
+            }
+            for path in kept {
+                plan_file(&mut plan, agent, path, false, context);
+            }
+        }
+        if !copilot_chat_files.is_empty() {
+            // A session's flat file beside its log, or a transferred copy, is
+            // a copy (`ah_agents::copilot_chat_session::paths::keep_one_copy_per_session`).
+            let (kept, duplicates) =
+                copilot_chat_session::paths::keep_one_copy_per_session(copilot_chat_files);
             for _ in 0..duplicates {
                 plan.skip(agent, "duplicate-copy");
             }
@@ -482,6 +522,17 @@ fn is_imported_goose_legacy_session(path: &Path) -> bool {
         && GooseSessionWatcher::sqlite_store_holds_legacy_session(path).unwrap_or(false)
 }
 
+/// Whether the VS Code chat session at `path` reads as a session with no
+/// request.
+fn copilot_chat_session_is_empty(path: &Path) -> bool {
+    copilot_chat_session::read_document(path).is_ok_and(|(document, _)| {
+        document
+            .get("requests")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(Vec::is_empty)
+    })
+}
+
 fn is_sqlite_store(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "db")
         || CursorSourceKind::of_path(path) == Some(CursorSourceKind::IdeStore)
@@ -515,6 +566,28 @@ fn plan_file(
         bytes: metadata.len(),
         lossy,
     };
+    if agent == SessionFileAgent::CopilotChat && copilot_chat_session_is_empty(&path) {
+        // A VS Code chat session with no request (a chat view opened and
+        // left; VS Code persists those too) has nothing to convert: empty,
+        // not failed. A file that cannot be read is left to its worker,
+        // which reports why.
+        let mut facts = PollutionFacts::default();
+        if let Some(cwd) = copilot_chat_session::paths::workspace_folder(&path).path {
+            facts.add_cwd(&cwd);
+        }
+        plan.settled.push(AuditedSession {
+            agent,
+            path: path.clone(),
+            bytes: metadata.len(),
+            lossy: false,
+            audit: SessionAudit::ended(
+                UNRECORDED_VERSION.to_string(),
+                context.roots.classify(&facts),
+                SessionOutcome::Empty,
+            ),
+        });
+        return;
+    }
     if !is_store {
         plan.jobs.push(job(None, None));
         return;
@@ -612,13 +685,48 @@ fn plan_file(
 fn census_store_files(plan: &mut Plan, agent: SessionFileAgent, dir: &Path) {
     let agent_type = agent.to_agent_type();
     let mut not_sessions: Vec<&'static str> = Vec::new();
+    let mut zed_files: Vec<(PathBuf, ZedStoreFile)> = Vec::new();
     count_files_by_extension(dir, plan.store_files.entry(agent).or_default(), |path| {
         if let Some(kind) = non_session_store_file(path).filter(|kind| kind.agent() == agent_type) {
             not_sessions.push(kind.reason());
         }
+        if agent == SessionFileAgent::Zed {
+            if let Some(kind) = ZedStoreFile::of_path(path) {
+                zed_files.push((path.to_path_buf(), kind));
+            }
+        }
     });
     for reason in not_sessions {
         plan.skip(agent, format!("not-a-session:{reason}"));
+    }
+    for (path, kind) in zed_files {
+        census_zed_store_file(plan, &path, kind);
+    }
+}
+
+/// Count what a Zed store file holds as skipped (`ah_agents::zed_session`:
+/// Zed threads are found, never converted): each row of `threads.db` as
+/// `unsupported-format:zed-agent-thread` (a store with none as
+/// `empty-store`, one that cannot be counted as
+/// `unsupported-format:zed-agent-thread-store`), and each LMDB environment
+/// and text thread as `unsupported-format:<its kind>`.
+fn census_zed_store_file(plan: &mut Plan, path: &Path, kind: ZedStoreFile) {
+    let agent = SessionFileAgent::Zed;
+    let Some(format) = kind.unsupported_format() else {
+        return;
+    };
+    if kind != ZedStoreFile::ThreadsDatabase {
+        plan.skip(agent, format!("unsupported-format:{format}"));
+        return;
+    }
+    match zed_session::count_threads(path) {
+        Ok(0) => plan.skip(agent, "empty-store"),
+        Ok(threads) => {
+            for _ in 0..threads {
+                plan.skip(agent, format!("unsupported-format:{format}"));
+            }
+        }
+        Err(_) => plan.skip(agent, format!("unsupported-format:{format}-store")),
     }
 }
 

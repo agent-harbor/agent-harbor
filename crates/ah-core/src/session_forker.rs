@@ -610,6 +610,12 @@ impl AgentLaunchConfig {
                         // Cursor sessions are read (`cursor_session`), but
                         // there is no Cursor session writer to resume from.
                     }
+                    AgentType::CopilotChat | AgentType::Windsurf => {
+                        // IDE chat stores Agent Harbor reads
+                        // (`copilot_chat_session`, the Windsurf Cascade
+                        // trajectories) but has no writer for: there is no
+                        // CLI to resume them with.
+                    }
                     AgentType::Grok => {
                         if let Some(target) = resume_target {
                             args.push("--resume".to_string());
@@ -1040,6 +1046,17 @@ pub fn agent_restore_support(agent: &AgentType) -> AgentRestoreSupport {
         AgentType::Cursor => AgentRestoreSupport::Stateless {
             reason: "Agent Harbor has no Cursor session writer to produce a store for \
                      cursor-agent --resume",
+        },
+        // VS Code reopens a Copilot Chat session from its own
+        // `chatSessions/<id>.json[l]`, and Windsurf a Cascade from its sealed
+        // `cascade/<id>.pb`; Agent Harbor reads both and writes neither.
+        AgentType::CopilotChat => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no VS Code Copilot Chat session writer; chat sessions \
+                     are reopened in VS Code",
+        },
+        AgentType::Windsurf => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Windsurf Cascade writer; Cascade conversations are \
+                     reopened in Windsurf",
         },
     }
 }
@@ -1834,6 +1851,9 @@ impl SessionForker {
             }
             AgentType::Cursor => {
                 return Err(ForkError::UnsupportedAgent(AgentType::Cursor));
+            }
+            AgentType::CopilotChat | AgentType::Windsurf => {
+                return Err(ForkError::UnsupportedAgent(agent_type.clone()));
             }
             AgentType::AntiGravity => {
                 // A fork materializes in agy's transcript layout,

@@ -1521,6 +1521,8 @@
     "livekit",
     "llamacpp",
     "lldb",
+    "LMDB",
+    "lmdb",
     "LLDB",
     "Lline",
     "llistxattr",

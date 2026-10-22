@@ -466,7 +466,8 @@ still the best way to find their bugs, so:
   (<https://www.sqlite.org/wal.html#readonly>). An `sqlite3 "file:…?mode=ro"`
   survey of the Cursor stores on m4 did both (FSA2m class M6). Every reader of
   a native SQLite store (OpenCode `opencode*.db`, Goose `sessions.db`,
-  AntiGravity `conversations/*.db`, Cursor's `store.db` and `state.vscdb`)
+  AntiGravity `conversations/*.db`, Cursor's `store.db` and `state.vscdb`,
+  Zed's `threads.db`, whose rows the audit counts)
   therefore opens it through `ah_foreign_sqlite` with
   `ForeignOpenMode::NoSideFiles`. With a `-wal` beside the store, that mode
   reads the WAL through the existing `-shm` and never writes it
@@ -599,11 +600,14 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     as a transcript and a store or in several data roots, a legacy Goose
     JSONL session that Goose 1.10+ imported into `sessions.db`, a pre-0.4x
     Gemini CLI `session-*.json` migrated to the `.jsonl` beside it, a Cursor
-    agent transcript of a conversation whose CLI `store.db` is readable) is
+    agent transcript of a conversation whose CLI `store.db` is readable, a
+    VS Code Copilot Chat session's flat `<id>.json` beside its `<id>.jsonl`
+    log, or a transferred copy) is
     audited once and every other copy counted as `duplicate-copy`. The
     Cursor IDE's `state.vscdb` is split into one session per conversation,
-    as Goose's `sessions.db` is; a draft conversation, and a CLI `store.db`
-    without a message, is `empty`. The
+    as Goose's `sessions.db` is; a draft conversation, a CLI `store.db`
+    without a message, and a Copilot Chat session with no request are
+    `empty`. The
     audit does not yet apply the "recorded by Agent Harbor" rules, which
     FSA6 builds with the upload.
   - **Store files that are no sessions** (Federated-Session-Search.md §4)
@@ -612,7 +616,19 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     `not-a-session:<kind>`. The kinds are `workflow-journal` (Claude
     Code), `search-index` (Grok), and `project-root-marker`, `prompt-log`
     (`logs.json`) and `chat-checkpoint` (`checkpoint-<tag>.json`) (Gemini
-    CLI; specs/3rd-Party-Agents/Gemini-CLI.md, "Session store layout").
+    CLI; specs/3rd-Party-Agents/Gemini-CLI.md, "Session store layout"),
+    `chat-editing-state` (VS Code's `chatEditingSessions/<id>/state.json`
+    and snapshots, docs/research/VSCode-Copilot-Chat-Session-Format.md) and
+    `implicit-trajectory` (Windsurf's `implicit/<id>.pb`, a merged copy of
+    its Cascades' steps, docs/research/Windsurf-Session-Format.md).
+  - **Stores found and not converted** are counted too, never left out of
+    the report: Zed's agent threads, which Agent Harbor locates but has no
+    reader for (docs/research/Zed-Agent-Thread-Format.md), are counted
+    under `unsupported-format:<kind>`: each row of `threads/threads.db` as
+    `zed-agent-thread` (a store with none as `empty-store`), each LMDB
+    `threads-db.<n>.mdb` environment as `zed-lmdb-thread-store`, and each
+    `conversations/*.zed.json` as `zed-text-thread`. `--agents zed` audits
+    only them.
     A Grok session directory that holds a `summary.json` and no transcript
     is a session, and the audit reads its summary. When the summary's message counts (`num_messages`,
     `num_chat_messages`) are zero, the session is `empty`, and its working
@@ -692,8 +708,9 @@ names what does not exist yet and the milestone that builds it.
 - **Conversion (§3, §6).** All in `crates/ah-cli/src/session_file_cmd.rs`:
   `read_native_session`, `events_to_timeline`, `write_timeline_to_ahr`,
   `import_native_session_file_to_ahr`, `SessionFileAgent` (Claude Code,
-  Codex, Goose, OpenCode, Grok, Gemini, Qwen, Copilot, AntiGravity, Cursor;
-  Copilot and Cursor are read-only sources), and the `ah session-file` subcommands `list`, `inspect`,
+  Codex, Goose, OpenCode, Grok, Gemini, Qwen, Copilot, AntiGravity, Cursor,
+  CopilotChat (VS Code), Windsurf; Copilot, Cursor, CopilotChat and
+  Windsurf are read-only sources; Zed is located and counted, never read), and the `ah session-file` subcommands `list`, `inspect`,
   `convert`, `inspect-ahr` and `audit` (FSA1, `crates/ah-cli/src/session_file_audit/`). `ah session import` and `resume-ahr` are
   `SessionCommands` in `crates/ah-cli/src/session_cmd.rs`. Parsers are the
   watchers in `crates/ah-agents/src/session_watchers/`; the timeline types
@@ -711,7 +728,11 @@ names what does not exist yet and the milestone that builds it.
   `crates/ah-agents/src/agy_session/source.rs`; Cursor's in
   `crates/ah-agents/src/cursor_session/paths.rs`, with its store readers and
   the one-copy-per-conversation rule in `crates/ah-agents/src/cursor_session/`
-  (FSA2m class M6). Agent Harbor's own agent
+  (FSA2m class M6); VS Code Copilot Chat's in
+  `crates/ah-agents/src/copilot_chat_session/` (with the shared VS Code user
+  directories of `crates/ah-agents/src/vscode_user_dirs.rs`), Windsurf's in
+  `crates/ah-agents/src/windsurf_session.rs` and Zed's in
+  `crates/ah-agents/src/zed_session.rs` (FSA2m class M7). Agent Harbor's own agent
   homes are `$AH_HOME/agents/<agent>/`. Codex `originator` is read in
   `crates/ah-agents/src/session_watchers/codex.rs`; the mock writers are
   `tests/tools/mock-agent/src/session_io.py` (`mock-agent`) and

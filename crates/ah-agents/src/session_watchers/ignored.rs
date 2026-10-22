@@ -6,7 +6,7 @@
 //! Every native record either converts to conversation events, or is one the
 //! reader knows and deliberately does not convert, or is of a type the
 //! reader does not know. [`IgnoredRecordReason`] names the second case for
-//! the readers that share it (Claude Code, Grok, Copilot, Cursor, and the
+//! the readers that share it (Claude Code, Grok, Copilot, Cursor, VS Code Copilot Chat, and the
 //! Codex records handed on as `Unknown`), so that the import audit
 //! (`ah session-file audit`, `specs/Fleet-Session-Archive.md` §6) can count
 //! them as `ignored` under a fixed reason instead of `unknown`, and
@@ -75,6 +75,12 @@ pub enum IgnoredRecordReason {
     /// conversation reaches any more (a retried or reverted turn of a
     /// Cursor store), kept apart from the conversation.
     Superseded,
+    /// An edit the agent applied to a workspace file, recorded as the edit
+    /// itself (VS Code Copilot Chat's `textEditGroup` and `codeblockUri`
+    /// response parts). The tool call that made it, or the response's code
+    /// block, is the conversation; the editor's editing session keeps the
+    /// edits.
+    AppliedEdit,
 }
 
 impl IgnoredRecordReason {
@@ -97,6 +103,7 @@ impl IgnoredRecordReason {
             Self::Rollback => "rollback",
             Self::CompactionSummary => "compaction-summary",
             Self::Superseded => "superseded",
+            Self::AppliedEdit => "applied-edit",
         }
     }
 }

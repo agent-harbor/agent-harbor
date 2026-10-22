@@ -32,9 +32,9 @@ use super::phases::RecordProvenance;
 use ah_agents::session_pollution::PollutionFacts;
 use ah_agents::session_watchers::{
     AntiGravityNoEventReason, AntiGravitySessionWatcher, ClaudeCodeSessionWatcher,
-    CodexNoEventReason, CodexSessionWatcher, CopilotSessionWatcher, CursorSessionWatcher,
-    GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher, GrokSessionWatcher,
-    IgnoredRecordReason,
+    CodexNoEventReason, CodexSessionWatcher, CopilotChatSessionWatcher, CopilotSessionWatcher,
+    CursorSessionWatcher, GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher,
+    GrokSessionWatcher, IgnoredRecordReason,
 };
 use serde_json::Value;
 
@@ -168,6 +168,8 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     "sqlite-shm",
     "sqlite-wal",
     "pb",
+    // Zed's LMDB thread store (`threads-db.1.mdb/data.mdb`, `lock.mdb`).
+    "mdb",
     "ahr",
     "bak",
     "tmp",
@@ -247,12 +249,17 @@ fn version_pointers(agent: SessionFileAgent) -> &'static [&'static str] {
         SessionFileAgent::Opencode => &["/version"],
         // Gemini CLI, Grok, Goose and AntiGravity transcripts record no
         // agent version.
-        // Cursor's stores and transcripts record no agent version either.
+        // Cursor's stores and transcripts record no agent version either,
+        // nor do VS Code's chat sessions (only their format's, `version`
+        // 3) or Windsurf's trajectories; Zed's threads are never read.
         SessionFileAgent::Gemini
         | SessionFileAgent::Grok
         | SessionFileAgent::Goose
         | SessionFileAgent::AntiGravity
-        | SessionFileAgent::Cursor => &[],
+        | SessionFileAgent::Cursor
+        | SessionFileAgent::CopilotChat
+        | SessionFileAgent::Windsurf
+        | SessionFileAgent::Zed => &[],
     }
 }
 
@@ -414,7 +421,9 @@ pub(crate) fn ignored_reason(agent: SessionFileAgent, record: &Value) -> Option<
             .or_else(|| {
                 CodexSessionWatcher::carried_reason(record).map(IgnoredRecordReason::as_str)
             }),
-        SessionFileAgent::AntiGravity => {
+        // A Windsurf Cascade is an AntiGravity trajectory, rendered and
+        // converted by the same code.
+        SessionFileAgent::AntiGravity | SessionFileAgent::Windsurf => {
             AntiGravitySessionWatcher::no_event_reason(record).map(AntiGravityNoEventReason::as_str)
         }
         SessionFileAgent::ClaudeCode => {
@@ -428,6 +437,9 @@ pub(crate) fn ignored_reason(agent: SessionFileAgent, record: &Value) -> Option<
         }
         SessionFileAgent::Cursor => {
             CursorSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
+        }
+        SessionFileAgent::CopilotChat => {
+            CopilotChatSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
         }
         _ => None,
     }

@@ -188,6 +188,9 @@ impl TargetIdentityRules {
     /// - Goose: `sessions.db` rows record `working_dir`; lookup is by ID.
     /// - Cursor: a read-only source (there is no Cursor writer); its ids are
     ///   whatever Cursor recorded (UUIDs), and the cwd is recorded.
+    /// - VS Code Copilot Chat and Windsurf: read-only sources too; the session
+    ///   id is the file stem (`chatSessions/<id>.json[l]`, `cascade/<id>.pb`),
+    ///   and the workspace folder is recorded.
     /// - AntiGravity: conversation IDs are UUIDs; the transcript writer
     ///   records no working directory.
     pub fn for_agent(agent: &AgentType) -> Self {
@@ -208,6 +211,8 @@ impl TargetIdentityRules {
             AgentType::Goose
             | AgentType::Copilot
             | AgentType::Cursor
+            | AgentType::CopilotChat
+            | AgentType::Windsurf
             | AgentType::MockAgent
             | AgentType::Unknown(_) => rules(SessionIdFormat::Any, false, CwdUse::Recorded),
         }

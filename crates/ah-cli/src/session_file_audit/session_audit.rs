@@ -47,8 +47,9 @@ use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
 use ah_agents::cursor_session::CursorSourceKind;
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
-    CodexNoEventReason, CursorSessionWatcher, SessionEntryType, SessionFileEvent,
-    SessionWatcherError, is_legacy_session_document, legacy_session_document_records,
+    CodexNoEventReason, CopilotChatSessionWatcher, CursorSessionWatcher, SessionEntryType,
+    SessionFileEvent, SessionWatcherError, is_legacy_session_document,
+    legacy_session_document_records,
 };
 use ah_recorder::AhrEvent;
 use serde::{Deserialize, Serialize};
@@ -269,6 +270,20 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
             scanned.pollution.add_cwd(Path::new(cwd));
         }
         return Ok(scanned);
+    }
+    if job.agent == SessionFileAgent::Windsurf {
+        // A Windsurf Cascade (`cascade/<id>.pb`): its steps rendered as the
+        // AntiGravity trajectory records the converter parses.
+        let read = agy_trajectory::read_protobuf(&job.path)
+            .map_err(|error| format!("store:{}", agy_store_error_class(&error)))?;
+        return scan_rendered_records(job.agent, read.records.iter().map(|record| &record.json));
+    }
+    if job.agent == SessionFileAgent::CopilotChat {
+        // A VS Code chat session (a flat document, or a log replayed whole):
+        // its records rendered as the converter reads them.
+        let records = CopilotChatSessionWatcher::read_records(&job.path)
+            .map_err(|error| format!("read:{}", error.class()))?;
+        return scan_rendered_records(job.agent, records.iter().map(|record| &record.json));
     }
     if job.agent == SessionFileAgent::Gemini && is_legacy_session_document(&job.path) {
         // A pre-0.4x Gemini CLI session document: its records are rendered as
