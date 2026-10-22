@@ -414,9 +414,16 @@ pub fn usage_record_observations(
 /// accounts changed.
 ///
 /// Only a snapshot whose `observed_at` is the one imported is cleared, so a
-/// snapshot written after the import was read is kept for the next import.
-/// Every other field, telemetry included, is preserved. Nothing is written
-/// when nothing changes.
+/// snapshot written after the import was read is kept for the next import,
+/// and a re-run clears nothing (the function is idempotent).
+///
+/// The daemon runs this unattended while other processes (`ah agent start`,
+/// the credential automation) save the registry, so it edits the file under
+/// the registry lock for the whole read-modify-publish window and removes
+/// only the `rate-limits` tables ([`crate::storage::edit_registry_document`]):
+/// every other byte, including comments and fields this build does not know,
+/// is kept, and a concurrent save is never overwritten by a stale copy.
+/// Nothing is written when nothing changes.
 pub async fn clear_imported_snapshots(
     config: &CredentialsConfig,
     import: &LegacyImport,
@@ -424,25 +431,46 @@ pub async fn clear_imported_snapshots(
     if import.windows.is_empty() {
         return Ok(0);
     }
-    let mut registry = crate::storage::load_registry(config).await?;
-    let mut cleared = 0;
-    for account in &mut registry.accounts {
-        let id = account_id(account.agent, &account.name);
-        let imported = account.telemetry.rate_limits.as_ref().is_some_and(|snapshot| {
-            let observed_at_ms = snapshot.observed_at.timestamp_millis();
-            import.windows.iter().any(|window| {
-                window.values.account_id == id && window.values.observed_at_ms == observed_at_ms
-            })
-        });
-        if imported {
-            account.telemetry.rate_limits = None;
-            cleared += 1;
+    let cleared = crate::storage::edit_registry_document(config, |registry, document| {
+        let mut cleared = 0;
+        for (index, account) in registry.accounts.iter().enumerate() {
+            let id = account_id(account.agent, &account.name);
+            let imported = account.telemetry.rate_limits.as_ref().is_some_and(|snapshot| {
+                let observed_at_ms = snapshot.observed_at.timestamp_millis();
+                import.windows.iter().any(|window| {
+                    window.values.account_id == id && window.values.observed_at_ms == observed_at_ms
+                })
+            });
+            if imported && remove_rate_limits_table(document, index) {
+                cleared += 1;
+            }
         }
-    }
-    if cleared > 0 {
-        crate::storage::save_registry(config, &registry).await?;
-    }
-    Ok(cleared)
+        cleared
+    })
+    .await?;
+    Ok(cleared.unwrap_or(0))
+}
+
+/// Remove `telemetry.rate-limits` from the `index`-th account of the
+/// `accounts.toml` document, whether the accounts are written as
+/// `[[accounts]]` tables or as an inline array. Whether it was there.
+fn remove_rate_limits_table(document: &mut toml_edit::Document, index: usize) -> bool {
+    use toml_edit::{Item, TableLike, Value};
+    let account: Option<&mut dyn TableLike> = match document.get_mut("accounts") {
+        Some(Item::ArrayOfTables(tables)) => {
+            tables.get_mut(index).map(|table| table as &mut dyn TableLike)
+        }
+        Some(Item::Value(Value::Array(array))) => array
+            .get_mut(index)
+            .and_then(Value::as_inline_table_mut)
+            .map(|table| table as &mut dyn TableLike),
+        _ => None,
+    };
+    account
+        .and_then(|account| account.get_mut("telemetry"))
+        .and_then(Item::as_table_like_mut)
+        .and_then(|telemetry| telemetry.remove("rate-limits"))
+        .is_some()
 }
 
 fn legacy_facts(account: &Account, account_id: &str, device_id: &str) -> Option<CredentialFacts> {

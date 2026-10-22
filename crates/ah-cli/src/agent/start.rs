@@ -2613,6 +2613,11 @@ pub struct LaunchAffinityState {
     /// proxy re-binds its `associated_account` on a runtime switch, records
     /// the wait-out events and parks it until a rate-limit reset.
     pub registry: Option<SessionRegistryRef>,
+    /// The daemon database this launch resolved, whether or not it holds a
+    /// row for this session. A launch without a row (`registry` is `None`)
+    /// still binds its proxy session to it, so the wait-out's cached reset
+    /// fallback reads the account limits store (Account Limits Dashboard AL9).
+    pub daemon_database: Option<PathBuf>,
 }
 
 /// Where a launched session's durable row lives.
@@ -6812,6 +6817,7 @@ impl AgentStartArgs {
         .await;
         let session_record = launch_affinity.record().await;
         self.prepare_launch_affinity(&launch_affinity, session_record.as_ref()).await?;
+        self.launch_affinity.daemon_database = daemon_db_path.clone();
         // RAR5: the proxy session records runtime account switches and
         // wait-outs on this row.
         if let (Some(database), Some(record)) = (daemon_db_path.as_ref(), session_record.as_ref()) {
@@ -9044,9 +9050,17 @@ impl AgentStartArgs {
         // Account Limits Dashboard AL2: the proxy records the limit headers of
         // the session's responses into its database under this device's id.
         let device_id = registry.as_ref().and_then(|_| Self::proxy_limit_device_id());
+        // AL9: a launch without a daemon session row still names the daemon
+        // database (when it exists), for the wait-out's cached reset fallback
+        // to read. With no session id the proxy persists no account ledger,
+        // and with no device id it records nothing, exactly as before.
+        let database = match registry.as_ref() {
+            Some(registry) => Some(registry.database.clone()),
+            None => self.launch_affinity.daemon_database.clone().filter(|path| path.is_file()),
+        };
         Some(llm_api_proxy::rate_limit_wait::SessionAccountBinding {
             session_id: registry.as_ref().map(|registry| registry.session_id.clone()),
-            database: registry.map(|registry| registry.database),
+            database,
             org_id: None,
             associated_account: Some(credential_materials.primary_account_name.clone()),
             provider: credential_materials

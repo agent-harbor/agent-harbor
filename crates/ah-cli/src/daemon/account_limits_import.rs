@@ -82,9 +82,6 @@ fn credentials_config_of(
     Ok(credentials)
 }
 
-/// Read the registry this daemon's configuration names, and record its
-/// snapshot as observations of this device. `None` when there is nothing to
-/// import.
 /// What one import did.
 struct LegacyImportReport {
     windows_recorded: usize,
@@ -94,6 +91,9 @@ struct LegacyImportReport {
     snapshots_cleared: usize,
 }
 
+/// Read the registry this daemon's configuration names, record its snapshot
+/// as observations of this device, then remove the recorded snapshots from
+/// `accounts.toml`. `None` when there is nothing to import.
 async fn run_legacy_import(database_path: &Path) -> Result<Option<LegacyImportReport>> {
     let config = crate::config::load_config(None, None, None)
         .context("load configuration for the account limits import")?;

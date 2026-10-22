@@ -14,7 +14,9 @@
 //! # Mocks
 //!
 //! None. The registry, the database and the store are real; the accounts
-//! and readings are invented fixtures.
+//! and readings are invented fixtures. The "other writer" of the lock test is
+//! the test itself, taking the same real advisory lock file every registry
+//! writer takes.
 
 use ah_account_limits::{LimitSource, WindowKind};
 use ah_credentials::account_limits::{
@@ -213,4 +215,156 @@ async fn test_clear_keeps_a_snapshot_the_import_did_not_record() {
         account.telemetry.rate_limits.as_ref().map(|snapshot| snapshot.observed_at),
         Some(at("2026-06-19T08:00:00Z"))
     );
+}
+
+/// The text of a registry whose `work-a` carries a snapshot, a comment and
+/// fields this build does not know (as a newer Agent Harbor might write
+/// them), split around the snapshot table so a test can name the exact
+/// bytes the removal must leave.
+const ANNOTATED_HEAD: &str = r#"# Operator note: keep this comment.
+[[accounts]]
+name = "work-a"
+agent = "Claude"
+aliases = []
+encrypted = false
+created = "2026-06-18T00:00:00Z"
+last_used = "2026-06-18T00:00:00Z"
+status = "active"
+future-account-field = "kept by a newer writer"
+
+[accounts.telemetry]
+consecutive-failures = 0
+plan-tier   =   "max"   # odd spacing is kept too
+future-telemetry-field = 7
+"#;
+const ANNOTATED_SNAPSHOT: &str = r#"
+[accounts.telemetry.rate-limits]
+requests-used = 45
+requests-limit = 50
+requests-remaining = 5
+reset-at = "2026-06-19T12:00:00Z"
+window-seconds = 18000
+observed-at = "2026-06-19T07:00:00Z"
+usage-percent = 90
+"#;
+const ANNOTATED_TAIL: &str = r#"
+[[accounts]]
+name = "idle"
+agent = "Codex"
+aliases = []
+encrypted = false
+created = "2026-06-18T00:00:00Z"
+last_used = "2026-06-18T00:00:00Z"
+status = "active"
+
+[accounts.telemetry]
+consecutive-failures = 0
+plan-tier = "plus"
+"#;
+
+/// A credentials config rooted in a fresh temporary home, with
+/// `accounts.toml` holding `text`.
+fn registry_with(text: &str) -> (tempfile::TempDir, CredentialsConfig, std::path::PathBuf) {
+    let home = tempfile::tempdir().expect("tempdir");
+    let config = CredentialsConfig {
+        storage_path: Some(home.path().join("credentials")),
+        ..Default::default()
+    };
+    let accounts_file = config.accounts_file().expect("accounts file");
+    std::fs::create_dir_all(accounts_file.parent().expect("parent")).expect("dir");
+    std::fs::write(&accounts_file, text).expect("write registry");
+    (home, config, accounts_file)
+}
+
+/// The removal deletes the `rate-limits` table and nothing else: every other
+/// byte of the file (comments, spacing, fields this build does not know)
+/// is unchanged, and a second run with the same import changes nothing.
+/// Falsified by a typed load-and-save, which reformats the file and drops
+/// the unknown fields.
+#[tokio::test]
+async fn test_clear_removes_only_the_snapshot_bytes_and_is_idempotent() {
+    let original = format!("{ANNOTATED_HEAD}{ANNOTATED_SNAPSHOT}{ANNOTATED_TAIL}");
+    let (_home, config, accounts_file) = registry_with(&original);
+
+    let registry = load_registry(&config).await.expect("the annotated registry parses");
+    let import = legacy_import(&registry, DEVICE);
+    assert_eq!(import.windows.len(), 1);
+
+    assert_eq!(
+        clear_imported_snapshots(&config, &import).await.expect("clear"),
+        1
+    );
+    let after = std::fs::read_to_string(&accounts_file).expect("read");
+    assert_eq!(after, format!("{ANNOTATED_HEAD}{ANNOTATED_TAIL}"));
+
+    // Idempotent: the same import again finds nothing and writes nothing.
+    let modified = std::fs::metadata(&accounts_file).expect("metadata").modified().ok();
+    assert_eq!(
+        clear_imported_snapshots(&config, &import).await.expect("clear again"),
+        0
+    );
+    assert_eq!(
+        std::fs::read_to_string(&accounts_file).expect("read"),
+        after
+    );
+    assert_eq!(
+        std::fs::metadata(&accounts_file).expect("metadata").modified().ok(),
+        modified
+    );
+
+    // The result still loads, with the snapshot gone and the rest intact.
+    let reloaded = load_registry(&config).await.expect("reload");
+    let work_a = reloaded.find_account("work-a").expect("work-a");
+    assert_eq!(work_a.telemetry.rate_limits, None);
+    assert_eq!(work_a.telemetry.plan_tier.as_deref(), Some("max"));
+}
+
+/// The removal reads `accounts.toml` only once it holds the registry lock,
+/// and publishes before releasing it, so another writer's save that lands
+/// while the removal waits is kept rather than overwritten by a stale copy.
+/// The other writer is simulated by holding the same advisory lock every
+/// registry writer takes (`.accounts.toml.lock`, `fs2` exclusive) and
+/// rewriting the file under it. Falsified by reading before locking (the
+/// removal would publish `idle`'s old plan tier).
+#[tokio::test]
+async fn test_clear_holds_the_registry_lock_across_its_read_and_write() {
+    use fs2::FileExt as _;
+
+    let original = format!("{ANNOTATED_HEAD}{ANNOTATED_SNAPSHOT}{ANNOTATED_TAIL}");
+    let (_home, config, accounts_file) = registry_with(&original);
+    let registry = load_registry(&config).await.expect("load");
+    let import = legacy_import(&registry, DEVICE);
+
+    let lock_path = accounts_file.with_file_name(".accounts.toml.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("lock file");
+    lock.lock_exclusive().expect("hold the registry lock");
+
+    let clearing = tokio::spawn({
+        let config = config.clone();
+        async move { clear_imported_snapshots(&config, &import).await }
+    });
+    // The removal is waiting for the lock (its deadline is far longer).
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !clearing.is_finished(),
+        "the removal must wait for the lock"
+    );
+
+    // Another writer saves under the lock: `idle` moves to another plan.
+    let concurrent = original.replace(r#"plan-tier = "plus""#, r#"plan-tier = "pro""#);
+    assert_ne!(concurrent, original);
+    std::fs::write(&accounts_file, &concurrent).expect("concurrent save");
+    fs2::FileExt::unlock(&lock).expect("release the registry lock");
+
+    assert_eq!(clearing.await.expect("join").expect("clear"), 1);
+    let after = std::fs::read_to_string(&accounts_file).expect("read");
+    assert!(after.contains(r#"plan-tier = "pro""#), "{after}");
+    assert!(!after.contains("rate-limits"), "{after}");
+    assert_eq!(after, concurrent.replace(ANNOTATED_SNAPSHOT, ""));
 }

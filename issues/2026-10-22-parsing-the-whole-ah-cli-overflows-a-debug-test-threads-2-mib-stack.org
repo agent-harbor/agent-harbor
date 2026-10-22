@@ -1,0 +1,61 @@
+#+TITLE: Parsing the whole =ah= CLI overflows a debug test thread's 2 MiB stack
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ f8a120333a (=account-limits=, a merge of =agents=); the test's code is unchanged on =agents= @ 72c1ab9817
+  :area: =crates/ah-cli/src/review/invocation.rs= =review_changes_cli_accepts_grok_agent=, and any unit test that calls =crate::Cli::try_parse_from= on the full command tree
+  :END:
+
+* Observed
+
+  The unit test =review_changes_cli_accepts_grok_agent= aborts on a clean
+  checkout. Nothing else runs in the process: the test only calls
+  =crate::Cli::try_parse_from(["ah", "review", "changes", "--agent", "grok",
+  "--security"])=. It was found during the Account Limits Dashboard AL9 review,
+  where it had been reported as a failure of the AL9 change.
+
+  Run on a detached worktree of =f8a120333a= with its own target directory,
+  using the debug test profile and the =cargo-nextest= of
+  =scripts/nix-env.sh=:
+
+  #+begin_example
+  $ AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --lib \
+      -E 'test(review_changes_cli_accepts_grok_agent)'
+     SIGABRT [   0.240s] (1/1) ah-cli review::invocation::tests::review_changes_cli_accepts_grok_agent
+    thread 'review::invocation::tests::review_changes_cli_accepts_grok_agent' (2792784) has overflowed its stack
+    fatal runtime error: stack overflow, aborting
+     Summary [   0.410s] 1 test run: 0 passed, 1 failed, 3134 skipped
+
+  $ RUST_MIN_STACK=8388608 AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --lib \
+      -E 'test(review_changes_cli_accepts_grok_agent)'
+     Summary [   0.211s] 1 test run: 1 passed, 3134 skipped
+  #+end_example
+
+  The test passed when Grok-Build-Integration landed it
+  (=milestones/Grok-Build-Integration.milestones.org=, its review status line).
+  So building and walking the clap command tree of the whole =ah= CLI has grown
+  past the 2 MiB that Rust gives a test thread by default
+  (<https://doc.rust-lang.org/std/thread/#stack-size>). Each new subcommand or
+  argument adds to it.
+
+* Expected
+
+  Not specified. Proposed: a unit test that parses the real =ah= command line
+  passes on the default test-thread stack, or it runs on a thread with a stated
+  stack size. The binary itself parses on the 16 MiB entrypoint thread
+  (=ah_core::async_entrypoint::run_on_entrypoint_stack=), so this affects
+  tests only. But the test fails with no backtrace, and it is easily blamed on
+  whatever change happened to be under test when it crossed the limit.
+
+* Suggested direction
+
+  - Run the full-CLI parse tests on a spawned thread with an explicit stack
+    (as several =ah-rest-server= tests already do), or set =RUST_MIN_STACK= for
+    =ah-cli= in the nextest profile.
+  - Or measure where the parse spends its stack (clap's derived =augment_args=
+    for the large =Commands= enum is the likely candidate) and box or split it.
+    The 2026-10-18 issue on tokio worker stacks
+    (=issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=)
+    is the same kind of creeping debug-build stack budget, on another thread.

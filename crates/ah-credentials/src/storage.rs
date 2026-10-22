@@ -309,6 +309,52 @@ pub async fn save_registry(config: &CredentialsConfig, registry: &AccountRegistr
     }
 }
 
+/// Edit `accounts.toml` in place: `edit` receives the registry as parsed from
+/// the file and the file's format-preserving document
+/// ([`toml_edit::Document`]), and changes the document. Returns `edit`'s
+/// result, or `None` when there is no registry file.
+///
+/// Unlike [`load_registry`] followed by [`save_registry`], the whole
+/// read-modify-publish window is held under the registry lock, so a writer
+/// that saves while the edit runs is never overwritten by a stale copy: its
+/// save either lands before the edit reads, or waits for the edit to publish.
+/// And unlike a typed save, the file keeps every byte the edit does not
+/// change: comments, layout, and fields this build does not know (written by
+/// a newer Agent Harbor), which a typed round trip would drop. The typed
+/// registry is parsed without [`load_registry`]'s stale-account cleanup, so
+/// `registry.accounts[i]` is the `i`-th `[[accounts]]` entry of the document.
+/// Nothing is written when the document is unchanged.
+pub(crate) async fn edit_registry_document<T>(
+    config: &CredentialsConfig,
+    edit: impl FnOnce(&AccountRegistry, &mut toml_edit::Document) -> T,
+) -> Result<Option<T>> {
+    let accounts_file = config.accounts_file()?;
+    // Held until this function returns, i.e. past the rename.
+    let _lock = lock_credential_file(&accounts_file).await?;
+    let content = match async_fs::read_to_string(&accounts_file).await {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    let registry: AccountRegistry = toml::from_str(&content)?;
+    let mut document: toml_edit::Document = content
+        .parse()
+        .map_err(|error| Error::Config(format!("parse {}: {error}", accounts_file.display())))?;
+    let outcome = edit(&registry, &mut document);
+    let edited = document.to_string();
+    if edited != content {
+        let temp_file = credential_temp_file_path(&accounts_file)?;
+        if let Err(error) =
+            stage_and_publish_registry(&temp_file, &accounts_file, edited.as_bytes()).await
+        {
+            // Best-effort cleanup, as in `save_registry`.
+            let _ = async_fs::remove_file(&temp_file).await;
+            return Err(error);
+        }
+    }
+    Ok(Some(outcome))
+}
+
 /// Write `content` to `temp_file` with private permissions and publish it at
 /// `accounts_file` with an atomic rename. Callers must hold the registry lock
 /// and are responsible for removing `temp_file` when this returns an error.

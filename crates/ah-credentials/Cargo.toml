@@ -93,6 +93,8 @@ thiserror = { workspace = true }
 # File system operations
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "time"] }
 toml = { workspace = true }
+# Format-preserving edits of accounts.toml (the AL9 snapshot removal).
+toml_edit = { workspace = true }
 
 # Logging
 tracing = { workspace = true }
