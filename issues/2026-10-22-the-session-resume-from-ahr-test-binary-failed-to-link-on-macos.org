@@ -1,0 +1,72 @@
+#+TITLE: The session_resume_from_ahr test binary failed to link on macOS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ b2564a3115 or near it (exact commit not recorded); a workspace-wide just test-rust-single run on a macOS host
+  :area: tests/e2e-tests/acp-client-runs-scenario (=[[test]] session_resume_from_ahr=), Justfile test-rust-single
+  :END:
+
+* Observed
+
+  An operator ran =just test-rust-single= on a Mac, meaning to run tests of
+  a single crate (=chat_history_keys= in =ah-local-db=). The recipe always
+  passed =--workspace= to =cargo nextest=, and cargo resolves
+  =--workspace -p <crate>= to every member as well, so the run compiled every
+  test binary of the workspace (a target directory of about 36 GB). The build stopped because the =session_resume_from_ahr=
+  integration-test binary of the =acp-client-runs-scenario= package failed to
+  link. That binary has nothing to do with the crate under test.
+
+  The linker error text was not captured. All that was reported is that
+  =session_resume_from_ahr= in =acp-client-runs-scenario= "failed to link".
+  So the cause is unknown. It may be a real link defect, such as an undefined
+  or duplicate symbol, or a macOS-only dependency of that binary. It may also
+  be the environment: the disk filled while linking (see the Linux
+  disk-floor issue under Related), or the linker ran out of memory on one of
+  the largest test binaries in the workspace.
+
+* Expected
+
+  Every test target of a workspace member links on each supported platform.
+  =just test-rust= (the complete baseline, which also builds with =--workspace=)
+  would otherwise fail on macOS for a reason unrelated to the test under
+  change.
+
+* Evidence
+
+  Only the report above. =session_resume_from_ahr= is one of 81 =[[test]]=
+  targets in =tests/e2e-tests/acp-client-runs-scenario/Cargo.toml=
+  (=.config/nextest.toml= puts it in the =acp-spawn-heavy= test group). Any
+  run that builds that package's tests builds it: =just test-rust=, an
+  unqualified =just test-rust-single=, or =just test-rust-package
+  acp-client-runs-scenario=. A run scoped to another crate never builds it.
+
+  The scope part is fixed separately: =test-rust-single= now drops
+  =--workspace= when the arguments carry =-p=/=--package=, and AGENTS.md
+  points to =just test-rust-package-focused <crate> <filter>= for a crate
+  that is already known.
+
+* To reproduce
+
+  On a Mac, in the dev shell, with a few tens of GB of free disk space:
+
+  #+begin_src sh
+  cargo nextest run -p acp-client-runs-scenario --profile single --no-run \
+    -E 'binary(session_resume_from_ahr)'
+  # or, without nextest:
+  cargo test -p acp-client-runs-scenario --test session_resume_from_ahr --no-run
+  #+end_src
+
+  Record the full =error: linking with `cc` failed= block, including its
+  =note:= lines and the last lines of the =ld= output, together with the free
+  disk space before and after the run, the macOS and Xcode/CLT versions
+  (=sw_vers=, =ld -v=) and the commit. If it links cleanly with enough free
+  space, the original failure was probably the disk, and this issue should be
+  closed as a duplicate of the disk-floor one.
+
+* Related
+
+  - issues/2026-10-18-the-linux-rust-leg-dies-on-the-runners-cargo-target-disk-floor.org
+    (mid-link failures when the target disk fills, observed on Linux).
+  - AGENTS.md, Testing: =test-rust-single= versus =test-rust-package-focused=.
