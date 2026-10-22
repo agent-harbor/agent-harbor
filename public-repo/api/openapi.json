@@ -3458,6 +3458,16 @@
             },
             "description": "Credential references released to the run."
           },
+          "dataSources": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Sensitive data sources the run may read (SDS7); absent: none."
+          },
           "materializationCredentials": {
             "type": "array",
             "items": {
@@ -18027,6 +18037,13 @@
               "type": "string"
             },
             "description": "$\\text{EffectiveProviders}(S)$, or `null` when unrestricted."
+          },
+          "governing_data_sources": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "SDS7: the data sources whose content is in the session's transcript,\nwith the LLM governance each imposed; an `--allow-account-switch`\nalternate must satisfy every one."
           },
           "history_exposed_repositories": {
             "type": "array",

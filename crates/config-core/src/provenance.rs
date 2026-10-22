@@ -224,6 +224,38 @@ mod scope_tier_tests {
     /// The expected column below is transcribed from `specs/Configuration.md`
     /// §"Configuration Layers and Precedence" and from each variant's own doc
     /// comment, not derived from `trust_tier`.
+    /// SDS7: `ah_config_types::policy_floor::REPOSITORY_AND_WORKSPACE_SCOPE_TAGS`
+    /// names exactly the repository and workspace scopes, which may only
+    /// narrow a data-source key. Exhaustive over [`Scope`] by a `match`, so a
+    /// new scope must decide whether it is one.
+    #[test]
+    fn t_the_repository_and_workspace_tags_are_exactly_those_scopes() {
+        use ah_config_types::policy_floor::REPOSITORY_AND_WORKSPACE_SCOPE_TAGS as TAGS;
+        for scope in Scope::ALL.iter().copied() {
+            let repository_or_workspace = match scope {
+                Scope::WorkspaceFile
+                | Scope::DbWorkspace
+                | Scope::Repo
+                | Scope::DbRepo
+                | Scope::RepoUser => true,
+                Scope::BuiltIn
+                | Scope::System
+                | Scope::DbOrg
+                | Scope::DbTeam
+                | Scope::User
+                | Scope::Env
+                | Scope::CliConfig
+                | Scope::Flags => false,
+            };
+            assert_eq!(
+                TAGS.contains(&scope.policy_tag()),
+                repository_or_workspace,
+                "{scope:?}"
+            );
+        }
+        assert_eq!(TAGS.len(), 5);
+    }
+
     #[test]
     fn t_every_scope_variant_maps_to_the_expected_trust_tier() {
         let expected: &[(Scope, Tier)] = &[

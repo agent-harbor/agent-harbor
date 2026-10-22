@@ -2037,6 +2037,14 @@ impl SandboxRunArgs {
                 }
             }
 
+            // SDS7: `ah sandbox run` grants no data source, so every configured
+            // directory source is hidden from what it runs.
+            let data_source_hidden = crate::agent::data_source_grant::directory_exposure(
+                &crate::data_access_cmd::configured_data_access_policy(),
+                &[],
+                &[],
+            )?
+            .hidden;
             // Use the new SandboxArgs struct instead of deprecated function
             let mut sandbox = create_sandbox(SandboxArgs {
                 allow_network,
@@ -2052,6 +2060,8 @@ impl SandboxRunArgs {
                 static_mode: effective_config.effective_mode() == SandboxMode::Static,
                 blacklist: &blacklist,
                 ipc_endpoint_dirs: &ipc_endpoint_dirs,
+                data_source_hidden: &data_source_hidden,
+                data_source_read_only: &[],
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -4662,6 +4672,13 @@ pub struct SandboxArgs<'a> {
     /// (see [`ah_endpoint_dirs_from_env`]): carried into the sandbox and
     /// sealed read-only in every posture.
     pub ipc_endpoint_dirs: &'a [PathBuf],
+    /// SDS7: the directory data sources the session is not granted, hidden in
+    /// every posture (`sandbox_fs::FilesystemConfig::hidden_paths`).
+    pub data_source_hidden: &'a [PathBuf],
+    /// SDS7: the granted directory data sources exposed read-only, bound
+    /// read-only onto themselves so a writable area around them cannot
+    /// re-open them (`sandbox_fs::FilesystemConfig::readonly_bind_mounts`).
+    pub data_source_read_only: &'a [PathBuf],
 }
 
 /// Environment variables naming an Agent Harbor socket a sandboxed workload
@@ -4901,6 +4918,15 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
 
     fs_config.ipc_endpoint_dirs =
         args.ipc_endpoint_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    fs_config.hidden_paths = args
+        .data_source_hidden
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    for path in args.data_source_read_only {
+        let path = path.to_string_lossy().to_string();
+        fs_config.readonly_bind_mounts.push((path.clone(), path));
+    }
     // Every posture hides the host's `/run`, where the fs-snapshots daemon
     // listens. An agent's snapshot hooks run `ah agent fs snapshot` inside
     // its dynamic-posture sandbox, so that posture carries the daemon's
@@ -4963,6 +4989,15 @@ pub fn create_sandbox_from_args(
         overlay,
         working_dir,
         &ah_endpoint_dirs_from_env(),
+        // The deprecated entry point has no grant: every directory source
+        // is hidden.
+        &crate::agent::data_source_grant::directory_exposure(
+            &crate::data_access_cmd::configured_data_access_policy(),
+            &[],
+            &[],
+        )?
+        .hidden,
+        &[],
         acquire_delegated_cgroup_root()?,
     )
 }
@@ -5003,6 +5038,8 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     overlay: &[PathBuf],
     working_dir: Option<&Path>,
     ipc_endpoint_dirs: &[PathBuf],
+    data_source_hidden: &[PathBuf],
+    data_source_read_only: &[PathBuf],
     delegated_cgroup_root: PathBuf,
 ) -> Result<sandbox_core::Sandbox> {
     let (cgroup, tmpfs_size) =
@@ -5023,6 +5060,8 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         static_mode: false,
         blacklist: &[],
         ipc_endpoint_dirs,
+        data_source_hidden,
+        data_source_read_only,
     })
 }
 

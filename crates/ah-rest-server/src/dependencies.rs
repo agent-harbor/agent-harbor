@@ -4345,10 +4345,15 @@ impl DefaultServerDependencies {
             // `execution_contracts`, `workspaces` or `team_members`.
             .with_admission_database(Arc::clone(&db))
             // SDS5: every locally launched session gets its capability token.
-            .with_session_capabilities(crate::data_auth::SessionCapabilities::new(
-                Arc::clone(&sdk_tokens),
-                config.session_listener_addr,
-            ))
+            // SDS7: its token lists the contract's `data-sources` grant, limited
+            // to the sources the configuration offers to agents.
+            .with_session_capabilities(
+                crate::data_auth::SessionCapabilities::new(
+                    Arc::clone(&sdk_tokens),
+                    config.session_listener_addr,
+                )
+                .with_data_access_policy(config.data_access_policy.clone()),
+            )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
             #[cfg(feature = "test-support")]

@@ -29,10 +29,41 @@
     "data-sources": {
       "additionalProperties": {
         "additionalProperties": false,
-        "description": "Minimal data-source access section for schema generation (mirrors `ah_config_types::data_sources::DataSourceAccessConfig`).",
+        "description": "Minimal data-source section for schema generation (mirrors `ah_config_types::data_sources::DataSourceAccessConfig`).",
         "properties": {
+          "agent-access": {
+            "description": "`never` (default) or `granted`: whether a session may be granted the source.",
+            "enum": [
+              "never",
+              "granted"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "allowed-accounts": {
+            "description": "The LLM accounts the source's content may reach (`personal`, `claude:personal`, `custom:<id>`). Absent: unrestricted.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allowed-providers": {
+            "description": "The LLM providers the source's content may reach (`anthropic`, `custom:<id>`, …). Absent: unrestricted.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "human-access": {
-            "description": "`open` (default), `step-up` or `locked`.",
+            "description": "`open` (default), `step-up` or `locked`. Not for directories.",
             "enum": [
               "open",
               "step-up",
@@ -44,15 +75,22 @@
             ]
           },
           "masking": {
-            "description": "Mask secrets in content responses (default `true`).",
+            "description": "Mask secrets in content responses (default `true`). Not for directories.",
             "type": [
               "boolean",
               "null"
             ]
           },
+          "path": {
+            "description": "A directory source's path (`~` is the home directory). Directories only, and only from the user's own layers.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "read-budget": {
             "additionalProperties": false,
-            "description": "The per-principal read budget.",
+            "description": "The per-principal read budget. Not for directories.",
             "properties": {
               "bytes-per-hour": {
                 "anyOf": [
@@ -96,6 +134,13 @@
             },
             "type": [
               "object",
+              "null"
+            ]
+          },
+          "writable": {
+            "description": "Whether a granted directory may be exposed read-write (default `false`). Directories only.",
+            "type": [
+              "boolean",
               "null"
             ]
           }
@@ -198,6 +243,15 @@
             ]
           },
           "credential-refs": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "data-sources": {
             "items": {
               "type": "string"
             },
@@ -718,6 +772,36 @@
             "null"
           ]
         }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "llm-providers": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "description": "Minimal custom LLM provider section for schema generation (mirrors `ah_config_types::custom_llm_providers::CustomLlmProviderConfig`).",
+        "properties": {
+          "api": {
+            "description": "The protocol it speaks.",
+            "enum": [
+              "openai-compatible",
+              "anthropic-compatible"
+            ],
+            "type": "string"
+          },
+          "base-url": {
+            "description": "The LLM API's base URL (`http://` or `https://`, no credentials, query or fragment).",
+            "pattern": "^https?://[^/?#@\\s]+(/[^?#\\s]*)?$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "api",
+          "base-url"
+        ],
+        "type": "object"
       },
       "type": [
         "object",

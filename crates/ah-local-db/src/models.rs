@@ -668,7 +668,7 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, governing_data_sources
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at ASC
             "#
@@ -764,7 +764,7 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, governing_data_sources
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL{team_clause}
             ORDER BY task_id ASC, id ASC
@@ -907,6 +907,12 @@ pub struct SessionRecord {
     /// code is in the session's transcript, which a fork or resume inherits.
     #[serde(default)]
     pub history_exposed_repositories: Vec<String>,
+    /// SDS7: the data sources whose content is in the session's transcript,
+    /// each with the LLM governance it imposed; only ever grows, and only
+    /// through [`SessionStore::record_data_source_read`] and the affinity
+    /// writes (a lifecycle upsert never changes it).
+    #[serde(default)]
+    pub governing_data_sources: Vec<ah_domain_types::DataSourceGovernance>,
 }
 
 impl SessionRecord {
@@ -956,6 +962,7 @@ impl SessionRecord {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            governing_data_sources: Vec::new(),
         }
     }
 
@@ -968,6 +975,7 @@ impl SessionRecord {
             effective_allowed_providers: self.effective_allowed_providers.clone(),
             effective_allowed_accounts: self.effective_allowed_accounts.clone(),
             history_exposed_repositories: self.history_exposed_repositories.clone(),
+            governing_data_sources: self.governing_data_sources.clone(),
         }
     }
 
@@ -979,6 +987,7 @@ impl SessionRecord {
         self.effective_allowed_providers = affinity.effective_allowed_providers;
         self.effective_allowed_accounts = affinity.effective_allowed_accounts;
         self.history_exposed_repositories = affinity.history_exposed_repositories;
+        self.governing_data_sources = affinity.governing_data_sources;
     }
 }
 
@@ -991,7 +1000,41 @@ pub const LIVE_ACCOUNT_SESSION_STATUSES: &[&str] = &["provisioning", "running", 
 
 /// The `sessions` columns that make up a session's account affinity.
 const SESSION_AFFINITY_COLUMNS: &str = "associated_account, associated_provider, account_lineage, \
-     effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories";
+     effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
+     governing_data_sources";
+
+/// SDS7: refuse an affinity whose bound account (on `provider`, else its
+/// recorded provider) falls outside a data source in its governing set.
+///
+/// Only the data-source part is checked here: the repository policy is the
+/// launch and switcher's to enforce, and its provider spellings predate this
+/// gate. The governing set is the one this crate owns and must never be
+/// bypassed by a write.
+fn refuse_binding_outside_governing_sources(
+    affinity: &ah_domain_types::SessionAccountAffinity,
+    provider: Option<&str>,
+) -> crate::Result<()> {
+    let Some(account) = affinity.associated_account.as_deref() else {
+        return Ok(());
+    };
+    let provider = provider.or(affinity.associated_provider.as_deref());
+    match affinity
+        .governing_data_sources
+        .iter()
+        .find(|governance| !governance.permits(Some(account), provider))
+    {
+        None => Ok(()),
+        Some(governance) => Err(crate::Error::DataSourcePolicy(
+            ah_domain_types::DisjointDataSourcePolicy {
+                source: governance.source.clone(),
+                reason: ah_domain_types::DisjointDataSourceReason::AccountOutsideSource {
+                    account: account.to_string(),
+                    provider: provider.map(str::to_owned),
+                },
+            },
+        )),
+    }
+}
 
 /// Decode the [`SESSION_AFFINITY_COLUMNS`] of a row.
 fn affinity_from_row(
@@ -1012,6 +1055,10 @@ fn affinity_from_row(
         history_exposed_repositories: decode_json_list(
             row.try_get("history_exposed_repositories")?,
             "history_exposed_repositories",
+        )?,
+        governing_data_sources: decode_json_list(
+            row.try_get("governing_data_sources")?,
+            "governing_data_sources",
         )?,
     })
 }
@@ -1742,7 +1789,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, governing_data_sources
             FROM sessions
             LIMIT 0
             "#,
@@ -1811,7 +1858,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, governing_data_sources
             FROM sessions WHERE
             "#,
         );
@@ -2055,9 +2102,9 @@ impl SessionStore {
                 starting_point_fallback_reason,
                 associated_account, associated_provider, account_lineage,
                 effective_allowed_providers, effective_allowed_accounts,
-                history_exposed_repositories
+                history_exposed_repositories, governing_data_sources
             )
-            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 org_id = excluded.org_id,
                 team_id = excluded.team_id,
@@ -2157,6 +2204,7 @@ impl SessionStore {
                 record.effective_allowed_accounts.as_deref(),
             )?)
             .bind(encode_json_list(&record.history_exposed_repositories)?)
+            .bind(encode_json_list(&record.governing_data_sources)?)
             .execute(&mut *conn)
             .await?;
         if result.rows_affected() != 1 {
@@ -2184,7 +2232,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, governing_data_sources
             FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2215,7 +2263,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, governing_data_sources
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
             ORDER BY started_at ASC
             "#,
@@ -2283,6 +2331,10 @@ impl SessionStore {
             history_exposed_repositories: decode_json_list(
                 row.try_get("history_exposed_repositories")?,
                 "history_exposed_repositories",
+            )?,
+            governing_data_sources: decode_json_list(
+                row.try_get("governing_data_sources")?,
+                "governing_data_sources",
             )?,
         })
     }
@@ -2588,15 +2640,92 @@ impl SessionStore {
     /// Persist a session's whole account affinity (its binding, lineage and
     /// repository LLM policy), leaving every other column untouched. Returns
     /// `false` when no row of this tenant has `session_id`.
+    ///
+    /// SDS7: the data-source governing set only grows. The sources already on
+    /// the row are kept (the caller's affinity may have been read before a
+    /// data-source read added one), and the binding being written must satisfy
+    /// every one of them; otherwise nothing is written and the call fails with
+    /// [`crate::Error::DataSourcePolicy`] (`disjoint-data-source-policy`).
     pub async fn record_account_affinity(
         &self,
         session_id: &str,
         affinity: &ah_domain_types::SessionAccountAffinity,
     ) -> crate::Result<bool> {
         let mut tx = self.begin_operation().await?;
-        let written = self.write_account_affinity_on(tx.as_mut(), session_id, affinity).await?;
+        self.lock_session_row(tx.as_mut(), session_id).await?;
+        let mut merged = affinity.clone();
+        if let Some(existing) = self.affinity_on(tx.as_mut(), session_id).await? {
+            for governance in existing.governing_data_sources {
+                if !merged.governing_data_sources.contains(&governance) {
+                    merged.governing_data_sources.push(governance);
+                }
+            }
+        }
+        refuse_binding_outside_governing_sources(&merged, None)?;
+        let written = self.write_account_affinity_on(tx.as_mut(), session_id, &merged).await?;
         tx.commit().await?;
         Ok(written)
+    }
+
+    /// The session's affinity read on `conn` (inside a transaction that
+    /// already holds the row's lock), or `None` for an unknown session.
+    async fn affinity_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+    ) -> crate::Result<Option<ah_domain_types::SessionAccountAffinity>> {
+        let sql = portable_conn(
+            conn,
+            &format!(
+                "SELECT {SESSION_AFFINITY_COLUMNS} FROM sessions \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+        row.as_ref().map(affinity_from_row).transpose()
+    }
+
+    /// SDS7: add a data source to the session's governing set when its content
+    /// is read (`specs/Sensitive-Data-Sources.md` § "Session availability",
+    /// condition 3), under the session row's write lock.
+    ///
+    /// The same lock serializes [`Self::record_account_switch`], so a read and
+    /// a credential switch cannot interleave: either the read lands first and
+    /// the switch is then refused, or the switch lands first and the read is
+    /// then judged against the new account. Returns whether the governing set
+    /// changed.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::DataSourcePolicy`] when the session's bound account is
+    /// outside the source's allowed set, no account is bound and the source
+    /// restricts one, or the source's sets do not intersect the session's
+    /// (`disjoint-data-source-policy`); nothing is written then. A generic
+    /// error for an unknown session.
+    pub async fn record_data_source_read(
+        &self,
+        session_id: &str,
+        governance: &ah_domain_types::DataSourceGovernance,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        self.lock_session_row(tx.as_mut(), session_id).await?;
+        let mut affinity = self.affinity_on(tx.as_mut(), session_id).await?.ok_or_else(|| {
+            crate::Error::generic(format!(
+                "cannot record a data-source read for unknown session {session_id}"
+            ))
+        })?;
+        let changed = affinity
+            .govern_data_source(governance.clone())
+            .map_err(crate::Error::DataSourcePolicy)?;
+        if changed {
+            self.write_account_affinity_on(tx.as_mut(), session_id, &affinity).await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Atomically re-bind a session to `to_account`, appending the switch to
@@ -2608,6 +2737,12 @@ impl SessionStore {
     /// Returns the account the session was bound to before, or `Ok(None)` for
     /// an unbound session; [`crate::Error`] when the session does not exist.
     /// Switching to the account already bound is a no-op.
+    ///
+    /// SDS7: a switch to an account outside any data source in the session's
+    /// governing set is refused with [`crate::Error::DataSourcePolicy`] and
+    /// changes nothing, whoever asks for it (`specs/Sensitive-Data-Sources.md`
+    /// § "Session availability": "Credential switching, forks and
+    /// sub-sessions stay within it").
     pub async fn record_account_switch(
         &self,
         session_id: &str,
@@ -2618,26 +2753,14 @@ impl SessionStore {
     ) -> crate::Result<Option<String>> {
         let mut tx = self.begin_operation().await?;
         self.lock_session_row(tx.as_mut(), session_id).await?;
-        let sql = portable_conn(
-            tx.as_mut(),
-            &format!(
-                "SELECT {SESSION_AFFINITY_COLUMNS} FROM sessions \
-                 WHERE id = ? AND CAST(org_id AS TEXT) = ?"
-            ),
-        );
-        let row = sqlx::query(&sql)
-            .bind(session_id)
-            .bind(self.tenant.org_id().as_str())
-            .fetch_optional(tx.as_mut())
-            .await?
-            .ok_or_else(|| {
-                crate::Error::generic(format!(
-                    "cannot switch the account of unknown session {session_id}"
-                ))
-            })?;
-        let mut affinity = affinity_from_row(&row)?;
+        let mut affinity = self.affinity_on(tx.as_mut(), session_id).await?.ok_or_else(|| {
+            crate::Error::generic(format!(
+                "cannot switch the account of unknown session {session_id}"
+            ))
+        })?;
         let previous = affinity.associated_account.clone();
         affinity.switch_to(to_account, provider.map(str::to_owned), reason, at_ms);
+        refuse_binding_outside_governing_sources(&affinity, provider)?;
         self.write_account_affinity_on(tx.as_mut(), session_id, &affinity).await?;
         tx.commit().await?;
         Ok(previous)
@@ -2655,7 +2778,7 @@ impl SessionStore {
             UPDATE sessions
             SET associated_account = ?, associated_provider = ?, account_lineage = ?,
                 effective_allowed_providers = ?, effective_allowed_accounts = ?,
-                history_exposed_repositories = ?
+                history_exposed_repositories = ?, governing_data_sources = ?
             WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2670,6 +2793,7 @@ impl SessionStore {
                 affinity.effective_allowed_accounts.as_deref(),
             )?)
             .bind(encode_json_list(&affinity.history_exposed_repositories)?)
+            .bind(encode_json_list(&affinity.governing_data_sources)?)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .execute(&mut *conn)
@@ -2817,7 +2941,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, governing_data_sources
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at DESC
@@ -2864,7 +2988,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, governing_data_sources
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause} AND status = ?
             ORDER BY started_at DESC

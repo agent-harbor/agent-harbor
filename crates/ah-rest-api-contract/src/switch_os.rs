@@ -206,6 +206,12 @@ pub struct SwitchOsAccountHandoff {
     /// session's transcript, which the target continues to be governed by.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_exposed_repositories: Vec<String>,
+    /// SDS7: the data sources whose content is in the session's transcript,
+    /// with the LLM governance each imposed; an `--allow-account-switch`
+    /// alternate must satisfy every one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
+    pub governing_data_sources: Vec<ah_domain_types::DataSourceGovernance>,
 }
 
 impl SwitchOsAccountHandoff {
@@ -217,6 +223,7 @@ impl SwitchOsAccountHandoff {
             effective_allowed_providers: affinity.effective_allowed_providers.clone(),
             effective_allowed_accounts: affinity.effective_allowed_accounts.clone(),
             history_exposed_repositories: affinity.history_exposed_repositories.clone(),
+            governing_data_sources: affinity.governing_data_sources.clone(),
         }
     }
 
@@ -230,6 +237,7 @@ impl SwitchOsAccountHandoff {
             effective_allowed_providers: self.effective_allowed_providers.clone(),
             effective_allowed_accounts: self.effective_allowed_accounts.clone(),
             history_exposed_repositories: self.history_exposed_repositories.clone(),
+            governing_data_sources: self.governing_data_sources.clone(),
         }
     }
 }

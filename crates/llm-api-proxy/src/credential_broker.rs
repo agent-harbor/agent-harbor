@@ -1833,6 +1833,126 @@ mod tests {
         );
     }
 
+    /// SDS7 (`specs/Sensitive-Data-Sources.md` § "Session availability",
+    /// condition 3): once the session row records a data-source read whose
+    /// source allows only `company-a-primary`, the runtime switcher never
+    /// moves the session to `company-a-backup`, although its repository
+    /// policy permits both and the backup is healthy. The proxy reads the
+    /// governing set from the row before deciding, so a far-off limit parks
+    /// the session on its own account and the backup's token never reaches
+    /// the provider.
+    ///
+    /// The negative control is a second session with the same repository
+    /// policy and the same limit but no data-source read: it switches to the
+    /// backup. The session row itself refuses a switch outside the governing
+    /// set whoever asks (`SessionAccountLedger::record_switch`), which is the
+    /// backstop when a read lands between the proxy's refresh and its switch;
+    /// [`crate::rate_limit_wait::is_data_source_policy_refusal`] tells that
+    /// refusal apart from a write failure.
+    ///
+    /// Mock justification: the upstream provider is a loopback server (the
+    /// RAR5 fixture) because a real provider cannot be made to answer 429 on
+    /// demand; the proxy, the session registry and the credential registry
+    /// are the production ones.
+    #[tokio::test]
+    async fn test_a_data_source_read_confines_the_runtime_switcher() {
+        use crate::rate_limit_wait::{
+            SessionAccountLedger, is_data_source_policy_refusal, unix_now_ms,
+        };
+        use ah_domain_types::{AccountLineageReason, DataSourceGovernance};
+        use ah_local_db::{SessionStore, TenantContext};
+        use rar5::*;
+
+        const READER: &str = "sds7-reader-session";
+        const CONTROL: &str = "sds7-control-session";
+        let fixture = Fixture::new().await;
+        let log = &fixture.log;
+        let tenant = TenantContext::default();
+        let store = SessionStore::for_database(&fixture.database, &tenant);
+        let permitted = || Some(vec![PRIMARY.to_string(), BACKUP.to_string()]);
+        for session in [READER, CONTROL] {
+            fixture.create_session(session, &[PRIMARY, BACKUP]).await;
+        }
+        let reader_key = fixture.prepare(READER, permitted(), permitted()).await;
+        let control_key = fixture.prepare(CONTROL, permitted(), permitted()).await;
+
+        // The daemon records the read under the row lock
+        // (`ah_rest_server::data_access`); the source allows only the primary.
+        let governance = DataSourceGovernance {
+            source: "llm-chat-history".to_string(),
+            allowed_providers: None,
+            allowed_accounts: Some(vec![format!("claude:{PRIMARY}")]),
+        };
+        assert!(store.record_data_source_read(READER, &governance).await.unwrap());
+
+        let far_limit = |now_s: u64| {
+            limit_429(&[
+                ("5h", "allowed", now_s + 3600),
+                ("7d", "rejected", now_s + 3 * 86_400),
+            ])
+        };
+        fixture.upstream.script(PRIMARY, far_limit(unix_now_ms() / 1000));
+        let response = fixture.turn(&reader_key).await;
+        log.line(format!("reader: status {}", response.status));
+        assert_ne!(response.status, 200, "{}", log.path);
+        assert_eq!(fixture.upstream.take_seen(), vec![PRIMARY], "{}", log.path);
+        let record = store.get(READER).await.unwrap().unwrap();
+        assert_eq!(
+            record.associated_account.as_deref(),
+            Some(PRIMARY),
+            "{}",
+            log.path
+        );
+        assert_eq!(record.governing_data_sources, vec![governance.clone()]);
+
+        // Negative control: the same limit without a read switches.
+        fixture.upstream.script(PRIMARY, far_limit(unix_now_ms() / 1000));
+        let response = fixture.turn(&control_key).await;
+        log.line(format!("control: status {}", response.status));
+        assert_eq!(response.status, 200, "{}", log.path);
+        assert_eq!(
+            fixture.upstream.take_seen(),
+            vec![PRIMARY, BACKUP],
+            "{}",
+            log.path
+        );
+        assert_eq!(
+            store.get(CONTROL).await.unwrap().unwrap().associated_account.as_deref(),
+            Some(BACKUP)
+        );
+
+        // The row's own refusal, whoever asks, and how the proxy tells it apart.
+        let ledger = SessionAccountLedger::with_database(
+            fixture.database.clone(),
+            tenant.clone(),
+            READER.into(),
+        );
+        let refused = ledger
+            .record_switch(
+                BACKUP,
+                Some("anthropic"),
+                AccountLineageReason::RateLimit,
+                unix_now_ms(),
+            )
+            .await
+            .expect_err("the governing set refuses the backup");
+        assert!(is_data_source_policy_refusal(&refused), "{refused:#}");
+        let unknown = SessionAccountLedger::with_database(
+            fixture.database.clone(),
+            tenant,
+            "no-such-session".into(),
+        )
+        .record_switch(BACKUP, None, AccountLineageReason::RateLimit, unix_now_ms())
+        .await
+        .expect_err("an unknown session");
+        assert!(!is_data_source_policy_refusal(&unknown), "{unknown:#}");
+        assert_eq!(
+            store.get(READER).await.unwrap().unwrap().associated_account.as_deref(),
+            Some(PRIMARY),
+            "a refused switch changes nothing"
+        );
+    }
+
     /// Fixtures of the RAR5 runtime-switcher test: a real SQLite session
     /// registry, a real credential registry and a loopback upstream.
     mod rar5 {
@@ -2175,6 +2295,7 @@ mod tests {
                             permitted_accounts: binding_permits,
                             preferred_accounts: Vec::new(),
                             device_id: None,
+                            governing_data_sources: Vec::new(),
                         }),
                     )
                     .await

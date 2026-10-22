@@ -21,6 +21,7 @@
 //! ([`repo_policy_layers_from_resolved`], [`routing_layers_from_resolved`]) so the
 //! session-admission wiring (RAR3) reads the same layers a test does.
 
+use ah_config_types::custom_llm_providers::CUSTOM_PROVIDER_PREFIX;
 use ah_config_types::llm_policy::{
     CredentialRoutingConfig, ManagerLlmPolicyConfig, RoutingMatchValue, RoutingRuleMatch,
     UpstreamLlmProvider, workspace_repository_llm_policy,
@@ -60,6 +61,25 @@ pub fn provider_for_agent(agent: AgentSoftware) -> Option<UpstreamLlmProvider> {
     }
 }
 
+/// The agent spelling of a custom provider's account (`custom:<id>`, SDS7).
+pub const CUSTOM_PROVIDER_AGENT: &str = "custom";
+
+/// The configured accounts a launch chooses from: the credential accounts plus
+/// one account per custom provider the configuration defines (SDS7), so a
+/// policy naming `custom:<id>` can be satisfied by the self-hosted model.
+pub fn with_custom_provider_accounts<'a>(
+    mut accounts: Vec<ConfiguredAccount>,
+    custom_ids: impl IntoIterator<Item = &'a str>,
+) -> Vec<ConfiguredAccount> {
+    for id in custom_ids {
+        let account = ConfiguredAccount::custom(id);
+        if !accounts.contains(&account) {
+            accounts.push(account);
+        }
+    }
+    accounts
+}
+
 /// A configured credential account, reduced to what repository policy decides
 /// on.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize)]
@@ -71,6 +91,12 @@ pub struct ConfiguredAccount {
     pub name: String,
     /// The upstream provider the account sends requests to, when known.
     pub provider: Option<UpstreamLlmProvider>,
+    /// SDS7: the custom (self-hosted) provider the account sends requests to
+    /// (`[llm-providers.<id>]`, named `custom:<id>` in the routing
+    /// vocabulary). Set only for the account a custom provider stands for
+    /// ([`Self::custom`]); `provider` is `None` then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_provider: Option<String>,
 }
 
 impl ConfiguredAccount {
@@ -84,6 +110,31 @@ impl ConfiguredAccount {
             agent: agent.into(),
             name: name.into(),
             provider,
+            custom_provider: None,
+        }
+    }
+
+    /// SDS7: the account a custom provider `id` stands for. A self-hosted
+    /// model is an LLM API URL without accounts of its own, so it is its own
+    /// single account, `custom:<id>`: `allowed-accounts = ["custom:home-llm"]`
+    /// names it, and so does `allowed-providers = ["custom:home-llm"]`.
+    pub fn custom(id: impl Into<String>) -> Self {
+        let id = id.into();
+        Self {
+            agent: CUSTOM_PROVIDER_AGENT.to_string(),
+            name: id.clone(),
+            provider: None,
+            custom_provider: Some(id),
+        }
+    }
+
+    /// The provider token this account's requests go to (`anthropic`,
+    /// `custom:home-llm`), when known.
+    pub fn provider_token(&self) -> Option<String> {
+        match (&self.custom_provider, self.provider) {
+            (Some(id), _) => Some(format!("{CUSTOM_PROVIDER_PREFIX}{id}")),
+            (None, Some(provider)) => Some(provider.id().to_string()),
+            (None, None) => None,
         }
     }
 
@@ -117,9 +168,8 @@ impl ConfiguredAccount {
     pub fn provider_allowed(&self, providers: Option<&[String]>) -> bool {
         match providers {
             None => true,
-            Some(allowed) => {
-                self.provider.is_some_and(|provider| allowed.iter().any(|p| p == provider.id()))
-            }
+            // SDS7: a custom provider is allowed by its own `custom:<id>` token.
+            Some(allowed) => self.provider_token().is_some_and(|token| allowed.contains(&token)),
         }
     }
 }

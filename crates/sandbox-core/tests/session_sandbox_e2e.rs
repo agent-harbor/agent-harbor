@@ -1748,6 +1748,7 @@ async fn low_level_launch(
         static_mode: true,
         ipc_endpoint_dirs: Vec::new(),
         readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
     };
     log.note(format!(
         "supervisor cwd={:?} PWD={:?} hidden={hidden:?} binds={binds:?} \

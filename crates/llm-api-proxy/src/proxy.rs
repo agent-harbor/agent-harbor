@@ -1557,6 +1557,83 @@ impl SessionManager {
             .is_some()
     }
 
+    /// SDS7: add the session row's data-source governing set to the proxy
+    /// session's binding, so the next switch decision only considers accounts
+    /// every source the agent has read allows. The set only grows; a session
+    /// without a binding is left alone (it is outside any Agent Harbor
+    /// session, and so has no governing set).
+    pub async fn refresh_governing_data_sources(
+        &self,
+        api_key: &str,
+        governing: Vec<ah_domain_types::DataSourceGovernance>,
+    ) {
+        let Some(config_hash) =
+            self.sessions.read().await.get(api_key).map(|session| session.config_hash)
+        else {
+            return;
+        };
+        let mut config_cache = self.config_cache.write().await;
+        let Some(binding) = config_cache
+            .get_mut(&config_hash)
+            .and_then(|(config, _)| config.account_binding.as_mut())
+        else {
+            return;
+        };
+        for governance in governing {
+            if !binding.governing_data_sources.contains(&governance) {
+                binding.governing_data_sources.push(governance);
+            }
+        }
+    }
+
+    /// SDS7: the provider's installed credential and rotation state, so a
+    /// switch the session row then refuses can be undone
+    /// ([`Self::restore_provider_credential`]).
+    pub async fn provider_credential_snapshot(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+    ) -> Option<(ProviderConfig, ProviderCredentialState)> {
+        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
+        let config_cache = self.config_cache.read().await;
+        let (config, _) = config_cache.get(&config_hash)?;
+        Some((
+            config.providers.get(provider_name)?.clone(),
+            config.credential_state.get(provider_name)?.clone(),
+        ))
+    }
+
+    /// SDS7: put back a snapshot taken by
+    /// [`Self::provider_credential_snapshot`], keeping the failure record of
+    /// the refused credential so it is not chosen again, and mark the
+    /// provider exhausted: the refusal means the session row admits no account
+    /// this proxy session was about to use, so no further switch is tried.
+    pub async fn restore_provider_credential(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+        snapshot: (ProviderConfig, ProviderCredentialState),
+    ) {
+        let Some(config_hash) =
+            self.sessions.read().await.get(api_key).map(|session| session.config_hash)
+        else {
+            return;
+        };
+        let mut config_cache = self.config_cache.write().await;
+        let Some((config, _)) = config_cache.get_mut(&config_hash) else {
+            return;
+        };
+        let (provider, mut state) = snapshot;
+        if let Some(current) = config.credential_state.get(provider_name) {
+            state
+                .failed_credential_ids
+                .extend(current.failed_credential_ids.iter().cloned());
+        }
+        state.exhausted = true;
+        config.providers.insert(provider_name.to_string(), provider);
+        config.credential_state.insert(provider_name.to_string(), state);
+    }
+
     /// Install the session's wait-out policy and Agent Harbor session binding
     /// (`RAR5`, from `/prepare-session`). Returns `false` for an unknown
     /// session.
@@ -3440,6 +3517,25 @@ impl LlmApiProxy {
                     "Failed to refresh dynamic credentials before switching; falling back to cached alternates"
                 );
             }
+            // SDS7: a data source the agent read since launch narrows which
+            // accounts may receive this session's requests. Read the session
+            // row's governing set now, so the decision below only sees
+            // alternates every such source allows. A failed read leaves the
+            // binding as it was; the row refuses a disallowed switch anyway
+            // (`record_switch` below).
+            if let Some(ledger) = ledger.as_deref() {
+                match ledger.governing_data_sources().await {
+                    Ok(governing) => {
+                        self.session_manager
+                            .refresh_governing_data_sources(api_key, governing)
+                            .await;
+                    }
+                    Err(error) => warn!(
+                        error = %format!("{error:#}"),
+                        "Could not read the session's data-source governing set before switching"
+                    ),
+                }
+            }
 
             // Step 1 of the decision rule: when the agent refreshed the
             // account's own token (the AH-managed home credential reloaded
@@ -3617,6 +3713,10 @@ impl LlmApiProxy {
             } else {
                 SameAccount::TryFirst
             };
+            let before_switch = self
+                .session_manager
+                .provider_credential_snapshot(api_key, &active_provider.name)
+                .await;
             let switch_result = self
                 .session_manager
                 .switch_to_next_permitted_credential(api_key, &active_provider.name, same_account)
@@ -3656,6 +3756,32 @@ impl LlmApiProxy {
                         )
                         .await
                     {
+                        // SDS7: the session row refused the account (a data
+                        // source read since the binding was refreshed does
+                        // not allow it). Undo the switch and fail closed:
+                        // the request must not reach that account.
+                        if crate::rate_limit_wait::is_data_source_policy_refusal(&error) {
+                            if let Some(snapshot) = before_switch {
+                                self.session_manager
+                                    .restore_provider_credential(
+                                        api_key,
+                                        &active_provider.name,
+                                        snapshot,
+                                    )
+                                    .await;
+                            }
+                            warn!(
+                                to_account = %credential.account_name,
+                                "The session's data-source governing set refuses the alternate account; not switching"
+                            );
+                            return Err(Error::CredentialsExhausted {
+                                provider: active_provider.name,
+                                message: format!(
+                                    "HTTP {status} credential fault and no alternate account is \
+                                     permitted: {error}"
+                                ),
+                            });
+                        }
                         warn!(
                             error = %format!("{error:#}"),
                             to_account = %credential.account_name,

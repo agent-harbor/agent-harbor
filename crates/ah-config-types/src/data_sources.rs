@@ -1,53 +1,93 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Human access to sensitive data sources: the `[data-sources.<kind>]` keys
-//! that govern reads through the daemon (`human-access`, `masking`,
-//! `read-budget`) and the `[step-up]` section
-//! (`specs/Sensitive-Data-Sources.md` § "Configuration", § "Step-up",
-//! § "Read budgets", § "Masking").
+//! Sensitive data sources: the `[data-sources.<kind>[:<partition>]]` tables and
+//! the `[step-up]` section (`specs/Sensitive-Data-Sources.md` § "Data
+//! sources", § "Configuration", § "Directory sources", § "Step-up", § "Read
+//! budgets", § "Masking", and the "as implemented" sections of SDS6 and SDS7).
 //!
 //! ```toml
 //! [data-sources.llm-chat-history]
+//! agent-access = "granted"            # never (default) | granted
+//! allowed-providers = ["anthropic", "custom:home-llm"]
+//! allowed-accounts = ["claude:personal"]
 //! human-access = "step-up"            # open (default) | step-up | locked
 //! masking = true                      # default true
 //! read-budget = { sessions-per-hour = 20, snippets-per-hour = 500, bytes-per-hour = "2MiB" }
+//!
+//! [data-sources."llm-chat-history:gemini:alice@corp.example"]
+//! allowed-accounts = ["google:corp"]  # a partition only narrows its source
+//!
+//! [data-sources."directory:finance"]
+//! path = "~/Documents/Finance"
+//! agent-access = "granted"
+//! allowed-accounts = ["custom:home-llm"]
+//! writable = false
 //!
 //! [step-up]
 //! methods = ["os-user-presence", "passkey", "history-passphrase"]   # default: all three
 //! lifetime = "15m"                    # default 15m, at most 12h
 //! ```
 //!
-//! Only the two history sources the daemon serves today are accepted
-//! (`llm-chat-history`, `session-history`). The agent-facing keys of the same
-//! tables (`agent-access`, `allowed-providers`, `allowed-accounts`) and
-//! per-account partitions are not part of this schema yet, so a key this crate
-//! does not know is an error rather than a silently ignored policy.
+//! **Sources.** A source is a history kind (`llm-chat-history`,
+//! `session-history`, `messages`, `email`), optionally partitioned by account
+//! (`<kind>:<partition>`), or a directory (`directory:<name>`). Endpoint
+//! sources (`endpoint:<name>`) arrive with SDS10 and are refused until then,
+//! so a policy for one is never silently ignored. An unknown kind or key is an
+//! error for the same reason.
 //!
-//! **Untrusted layers may only narrow.** These keys are security controls. A
-//! repository's in-tree `.agents/config.toml` is attacker-supplied when the
-//! repository is cloned, so [`DataAccessPolicy::from_layers`] lets a layer of
-//! tier [`ConfigScopeTier::Untrusted`] make each value stricter (raise
-//! `human-access`, turn masking on, lower a budget, drop a step-up method,
-//! shorten the lifetime) and ignores, and reports, every relaxation it
-//! attempts. Every other tier sets the value outright, as ordinary precedence
-//! does (the policy-floor table in `crate::policy_floor`).
+//! **Only the user's own layers may widen.** Every key here is a
+//! security-critical key of [`crate::policy_floor`] (`data-sources.*.<field>`,
+//! `step-up.*`), and the layers are folded in precedence order by
+//! [`crate::policy_floor::narrow_layer`]. A layer for which
+//! [`crate::policy_floor::data_source_layer_may_widen`] is false (the
+//! repository and workspace layers, and every untrusted layer) may only make
+//! each value stricter: refuse agents a source, narrow its providers or
+//! accounts, raise `human-access`, turn masking on, lower a budget, drop a
+//! step-up method, shorten the lifetime. A relaxation it attempts is ignored
+//! and reported ([`DataAccessPolicy::ignored_relaxations`]). A directory's
+//! `path` is set only by a layer that may widen: a repository that could move a
+//! granted directory would choose what the session sees. A partition inherits
+//! its source's effective policy and may only narrow it, from any layer.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use ah_domain_types::DataSourceGovernance;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::duration::parse_config_duration;
-use crate::policy_floor::ConfigScopeTier;
+use crate::policy_floor::{
+    ConfigScopeTier, ScopeRef, SecurityCriticalKey, SecurityValue, data_source_layer_may_widen,
+    intersect_policy_token_lists, narrow_layer,
+};
 
 /// The data source of web LLM conversations and `ah ask` consultations.
 pub const LLM_CHAT_HISTORY_SOURCE: &str = "llm-chat-history";
 /// The data source of coding-session transcripts and recordings.
 pub const SESSION_HISTORY_SOURCE: &str = "session-history";
-/// The sources this schema accepts under `[data-sources]`.
+/// Messages received or sent through the chat adapters (SDS9).
+pub const MESSAGES_SOURCE: &str = "messages";
+/// Messages through the e-mail adapter (SDS9).
+pub const EMAIL_SOURCE: &str = "email";
+/// The kind prefix of a directory source (`directory:<name>`).
+pub const DIRECTORY_KIND: &str = "directory";
+/// The kind prefix of an authenticated endpoint (`endpoint:<name>`, SDS10).
+pub const ENDPOINT_KIND: &str = "endpoint";
+/// The sources the daemon serves today (the history endpoints).
 pub const KNOWN_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
+/// The history kinds, each of which may be partitioned by account.
+pub const HISTORY_KINDS: &[&str] = &[
+    LLM_CHAT_HISTORY_SOURCE,
+    SESSION_HISTORY_SOURCE,
+    MESSAGES_SOURCE,
+    EMAIL_SOURCE,
+];
+/// The longest accepted source name, so a hostile configuration cannot make
+/// every audit record and token carry an unbounded string.
+pub const MAX_SOURCE_NAME_LEN: usize = 256;
 
 /// Default step-up grant lifetime (`specs/Sensitive-Data-Sources.md` § "Step-up").
 pub const DEFAULT_STEP_UP_LIFETIME: Duration = Duration::from_secs(15 * 60);
@@ -63,6 +103,157 @@ pub const DEFAULT_SESSIONS_PER_HOUR: u64 = 30;
 pub const DEFAULT_SNIPPETS_PER_HOUR: u64 = 1000;
 /// Default content bytes served per hour (4 MiB).
 pub const DEFAULT_BYTES_PER_HOUR: u64 = 4 * 1024 * 1024;
+
+/// A parsed source name (`llm-chat-history`, `email:alice@corp.example`,
+/// `directory:finance`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DataSourceName {
+    /// A history kind, optionally one account's partition of it.
+    History {
+        /// One of [`HISTORY_KINDS`].
+        kind: &'static str,
+        /// The partition (`gemini:alice@corp.example`), when the name has one.
+        partition: Option<String>,
+    },
+    /// A directory source.
+    Directory {
+        /// The directory's name (`finance`).
+        name: String,
+    },
+}
+
+impl DataSourceName {
+    /// Parse a source name.
+    ///
+    /// # Errors
+    ///
+    /// An empty, overlong or non-printable name; an unknown kind; an
+    /// `endpoint:` source (SDS10); a directory name outside
+    /// `[a-z0-9][a-z0-9._-]*` or a partitioned directory; an empty partition.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() || raw.len() > MAX_SOURCE_NAME_LEN {
+            return Err(format!(
+                "data source names are 1 to {MAX_SOURCE_NAME_LEN} characters long"
+            ));
+        }
+        if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(format!(
+                "data source {raw:?} contains whitespace or a control character"
+            ));
+        }
+        let (kind, rest) = match raw.split_once(':') {
+            Some((kind, rest)) => (kind, Some(rest)),
+            None => (raw, None),
+        };
+        if kind == DIRECTORY_KIND {
+            let name = rest.unwrap_or_default();
+            let valid = !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && name.chars().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+                });
+            if !valid {
+                return Err(format!(
+                    "directory source {raw:?} must be `directory:<name>` with a name of lowercase \
+                     letters, digits, `.`, `_` and `-` (and no partition)"
+                ));
+            }
+            return Ok(Self::Directory {
+                name: name.to_string(),
+            });
+        }
+        if kind == ENDPOINT_KIND {
+            return Err(format!(
+                "endpoint source {raw:?}: authenticated endpoints are not supported yet"
+            ));
+        }
+        let Some(kind) = HISTORY_KINDS.iter().copied().find(|known| *known == kind) else {
+            return Err(format!(
+                "unknown data source `{raw}`; the source kinds are {}, {DIRECTORY_KIND}:<name>",
+                HISTORY_KINDS.join(", ")
+            ));
+        };
+        match rest {
+            None => Ok(Self::History {
+                kind,
+                partition: None,
+            }),
+            Some("") => Err(format!("data source {raw:?} has an empty partition")),
+            Some(partition) => Ok(Self::History {
+                kind,
+                partition: Some(partition.to_string()),
+            }),
+        }
+    }
+
+    /// The canonical spelling.
+    pub fn as_string(&self) -> String {
+        match self {
+            Self::History {
+                kind,
+                partition: None,
+            } => (*kind).to_string(),
+            Self::History {
+                kind,
+                partition: Some(partition),
+            } => format!("{kind}:{partition}"),
+            Self::Directory { name } => format!("{DIRECTORY_KIND}:{name}"),
+        }
+    }
+
+    /// The source a partition belongs to (`llm-chat-history` for
+    /// `llm-chat-history:gemini:a@example.test`); `None` for a source that is
+    /// not a partition.
+    pub fn base(&self) -> Option<String> {
+        match self {
+            Self::History {
+                kind,
+                partition: Some(_),
+            } => Some((*kind).to_string()),
+            Self::History {
+                partition: None, ..
+            }
+            | Self::Directory { .. } => None,
+        }
+    }
+
+    /// Whether this is a directory source.
+    pub fn is_directory(&self) -> bool {
+        matches!(self, Self::Directory { .. })
+    }
+}
+
+/// `agent-access`: whether a session may be granted a source.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentAccess {
+    /// No session can be granted the source (the default).
+    #[default]
+    Never,
+    /// Only sessions whose launch grants it (`data-sources` in the execution
+    /// profile) may read it.
+    Granted,
+}
+
+impl AgentAccess {
+    /// The configuration spelling (also the policy-floor ladder rung).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::Granted => "granted",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        [Self::Never, Self::Granted].into_iter().find(|access| access.as_str() == raw)
+    }
+}
 
 /// `human-access`: what a human UI needs to read a source's content.
 ///
@@ -101,6 +292,12 @@ impl HumanAccess {
             Self::StepUp => "step-up",
             Self::Locked => "locked",
         }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        [Self::Open, Self::StepUp, Self::Locked]
+            .into_iter()
+            .find(|access| access.as_str() == raw)
     }
 
     /// The stricter of two values.
@@ -222,16 +419,32 @@ pub struct ReadBudgetConfig {
     pub bytes_per_hour: Option<ByteCount>,
 }
 
-/// `[data-sources.<kind>]`: the human-access keys of one source.
+/// `[data-sources.<source>]`: the keys of one source.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct DataSourceAccessConfig {
-    /// `open` (default), `step-up` or `locked`.
+    /// `never` (default) or `granted`: whether a session may be granted the
+    /// source.
+    pub agent_access: Option<AgentAccess>,
+    /// The LLM providers the source's content may reach (`anthropic`,
+    /// `custom:<id>`, …). Absent: unrestricted.
+    pub allowed_providers: Option<Vec<String>>,
+    /// The LLM accounts the source's content may reach (`personal`,
+    /// `claude:personal`, `custom:<id>`). Absent: unrestricted.
+    pub allowed_accounts: Option<Vec<String>>,
+    /// `open` (default), `step-up` or `locked`. Not for directories.
     pub human_access: Option<HumanAccess>,
-    /// Mask secrets in content responses (default `true`).
+    /// Mask secrets in content responses (default `true`). Not for
+    /// directories.
     pub masking: Option<bool>,
-    /// The per-principal read budget.
+    /// The per-principal read budget. Not for directories.
     pub read_budget: Option<ReadBudgetConfig>,
+    /// A directory source's path (`~` is the home directory). Directories
+    /// only, and only from the user's own layers.
+    pub path: Option<String>,
+    /// Whether a granted directory may be exposed read-write (default
+    /// `false`). Directories only.
+    pub writable: Option<bool>,
 }
 
 /// `[step-up]`.
@@ -303,6 +516,75 @@ impl SourceAccessPolicy {
     }
 }
 
+/// The effective agent-facing policy of one source (SDS7): whether sessions
+/// may be granted it, and the LLM governance its content carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceAgentPolicy {
+    pub agent_access: AgentAccess,
+    /// The providers the content may reach; `None` is unrestricted.
+    pub allowed_providers: Option<Vec<String>>,
+    /// The account tokens the content may reach; `None` is unrestricted.
+    pub allowed_accounts: Option<Vec<String>>,
+}
+
+impl SourceAgentPolicy {
+    /// A source offered to granted sessions without LLM restrictions (tests
+    /// and embedders).
+    pub fn granted() -> Self {
+        Self {
+            agent_access: AgentAccess::Granted,
+            ..Self::default()
+        }
+    }
+
+    /// The governance snapshot a session records when `source` joins its
+    /// governing set.
+    pub fn governance(&self, source: &str) -> DataSourceGovernance {
+        DataSourceGovernance {
+            source: source.to_string(),
+            allowed_providers: self.allowed_providers.clone(),
+            allowed_accounts: self.allowed_accounts.clone(),
+        }
+    }
+
+    /// The stricter policy on every key: `never` wins, the lists intersect.
+    pub fn strictest(&self, other: &Self) -> Self {
+        let intersect =
+            |a: &Option<Vec<String>>, b: &Option<Vec<String>>, qualified: bool| match (a, b) {
+                (None, None) => None,
+                (Some(list), None) | (None, Some(list)) => Some(list.clone()),
+                (Some(a), Some(b)) => Some(intersect_policy_token_lists(
+                    [a.as_slice(), b.as_slice()],
+                    qualified,
+                )),
+            };
+        Self {
+            agent_access: if self.agent_access == AgentAccess::Never
+                || other.agent_access == AgentAccess::Never
+            {
+                AgentAccess::Never
+            } else {
+                AgentAccess::Granted
+            },
+            allowed_providers: intersect(&self.allowed_providers, &other.allowed_providers, false),
+            allowed_accounts: intersect(&self.allowed_accounts, &other.allowed_accounts, true),
+        }
+    }
+}
+
+/// A directory source with a path from a layer that may set it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectorySource {
+    /// `directory:<name>`.
+    pub source: String,
+    /// The directory, absolute, `~` expanded.
+    pub path: PathBuf,
+    /// Whether a grant may expose it read-write.
+    pub writable: bool,
+    /// Its agent-facing policy.
+    pub agent: SourceAgentPolicy,
+}
+
 /// The effective `[step-up]` policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepUpPolicy {
@@ -320,31 +602,180 @@ impl Default for StepUpPolicy {
     }
 }
 
-/// The resolved human data-access policy: per-source settings and the
-/// step-up policy. Built by [`Self::from_layers`].
+/// The current value of every security-critical key of one source, as the
+/// policy floor sees them while the layers are folded.
+#[derive(Debug, Clone)]
+struct SourceValues {
+    agent_access: SecurityValue,
+    allowed_providers: Option<SecurityValue>,
+    allowed_accounts: Option<SecurityValue>,
+    human_access: SecurityValue,
+    masking: SecurityValue,
+    sessions_per_hour: SecurityValue,
+    snippets_per_hour: SecurityValue,
+    bytes_per_hour: SecurityValue,
+    writable: SecurityValue,
+    path: Option<PathBuf>,
+}
+
+impl Default for SourceValues {
+    fn default() -> Self {
+        let budget = ReadBudget::default();
+        Self {
+            agent_access: SecurityValue::text(AgentAccess::Never.as_str()),
+            allowed_providers: None,
+            allowed_accounts: None,
+            human_access: SecurityValue::text(HumanAccess::Open.as_str()),
+            masking: SecurityValue::Bool(true),
+            sessions_per_hour: SecurityValue::Count(budget.sessions_per_hour),
+            snippets_per_hour: SecurityValue::Count(budget.snippets_per_hour),
+            bytes_per_hour: SecurityValue::Count(budget.bytes_per_hour),
+            writable: SecurityValue::Bool(false),
+            path: None,
+        }
+    }
+}
+
+fn as_list(value: &Option<SecurityValue>) -> Option<Vec<String>> {
+    match value {
+        Some(SecurityValue::List(items)) => Some(items.clone()),
+        Some(SecurityValue::Text(text)) => Some(vec![text.clone()]),
+        // Mis-shaped values never reach here from a parsed layer; reading
+        // them as "nothing allowed" is the fail-closed answer.
+        Some(SecurityValue::Bool(_) | SecurityValue::Count(_)) => Some(Vec::new()),
+        None => None,
+    }
+}
+
+fn as_count(value: &SecurityValue, fallback: u64) -> u64 {
+    match value {
+        SecurityValue::Count(count) => *count,
+        _ => fallback,
+    }
+}
+
+fn as_bool(value: &SecurityValue, fallback: bool) -> bool {
+    match value {
+        SecurityValue::Bool(flag) => *flag,
+        _ => fallback,
+    }
+}
+
+fn as_text(value: &SecurityValue) -> &str {
+    match value {
+        SecurityValue::Text(text) => text,
+        _ => "",
+    }
+}
+
+impl SourceValues {
+    fn human(&self) -> SourceAccessPolicy {
+        let defaults = SourceAccessPolicy::default();
+        SourceAccessPolicy {
+            // An off-ladder value cannot come from a parsed layer; reading it
+            // as the strictest rung is the fail-closed answer.
+            human_access: HumanAccess::parse(as_text(&self.human_access))
+                .unwrap_or(HumanAccess::Locked),
+            masking: as_bool(&self.masking, defaults.masking),
+            read_budget: ReadBudget {
+                sessions_per_hour: as_count(&self.sessions_per_hour, 0),
+                snippets_per_hour: as_count(&self.snippets_per_hour, 0),
+                bytes_per_hour: as_count(&self.bytes_per_hour, 0),
+            },
+        }
+    }
+
+    fn agent(&self) -> SourceAgentPolicy {
+        SourceAgentPolicy {
+            agent_access: AgentAccess::parse(as_text(&self.agent_access))
+                .unwrap_or(AgentAccess::Never),
+            allowed_providers: as_list(&self.allowed_providers),
+            allowed_accounts: as_list(&self.allowed_accounts),
+        }
+    }
+}
+
+/// The resolved data-source policy: per-source human and agent settings, the
+/// directory sources, and the step-up policy. Built by [`Self::from_layers`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DataAccessPolicy {
     sources: BTreeMap<String, SourceAccessPolicy>,
+    agents: BTreeMap<String, SourceAgentPolicy>,
+    directories: BTreeMap<String, DirectorySource>,
     step_up: StepUpPolicy,
-    /// Relaxations an untrusted layer attempted and that were ignored, as
+    /// Relaxations a narrow-only layer attempted and that were ignored, as
     /// `"<scope tag>: <key> …"`, for the daemon to log.
     ignored: Vec<String>,
 }
 
 impl DataAccessPolicy {
-    /// The policy of `source`; the defaults for a source no layer configured.
+    /// The human-access policy of `source` exactly as configured; the
+    /// defaults for a source no layer configured.
     pub fn source(&self, source: &str) -> SourceAccessPolicy {
         self.sources.get(source).copied().unwrap_or_default()
     }
 
-    /// The strictest combination of the policies of `sources`, for an endpoint
-    /// that serves them all at once. The defaults when `sources` is empty.
+    /// The configured sources that are partitions of `base`.
+    fn partitions_of<'a, T>(
+        map: &'a BTreeMap<String, T>,
+        base: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a T)> + 'a {
+        map.iter().filter(move |(name, _)| {
+            name.strip_prefix(base).is_some_and(|rest| rest.starts_with(':'))
+        })
+    }
+
+    /// The strictest combination of the human-access policies of `sources`
+    /// **and of each one's partitions**, for an endpoint that serves them all
+    /// at once (the daemon cannot yet tell which partition an item belongs
+    /// to, so a read of a source is a read of all of them). The defaults
+    /// when `sources` is empty.
     pub fn combined(&self, sources: &[&str]) -> SourceAccessPolicy {
         sources
             .iter()
-            .map(|source| self.source(source))
+            .flat_map(|source| {
+                std::iter::once(self.source(source))
+                    .chain(Self::partitions_of(&self.sources, source).map(|(_, policy)| *policy))
+            })
             .reduce(SourceAccessPolicy::strictest)
             .unwrap_or_default()
+    }
+
+    /// The agent-facing policy of `source` exactly as configured; `never`
+    /// for a source no layer configured.
+    pub fn agent_policy(&self, source: &str) -> SourceAgentPolicy {
+        if let Some(directory) = self.directories.get(source) {
+            return directory.agent.clone();
+        }
+        if source.starts_with("directory:") {
+            // A directory without a usable path is not offered to anyone.
+            return SourceAgentPolicy::default();
+        }
+        self.agents.get(source).cloned().unwrap_or_default()
+    }
+
+    /// The agent-facing policy a read of `source` is judged by: the source's
+    /// own and every partition's, combined strictly (see [`Self::combined`]).
+    pub fn read_policy(&self, source: &str) -> SourceAgentPolicy {
+        Self::partitions_of(&self.agents, source)
+            .fold(self.agent_policy(source), |policy, (_, partition)| {
+                policy.strictest(partition)
+            })
+    }
+
+    /// Whether a session may be granted `source` at all.
+    pub fn offers_to_agents(&self, source: &str) -> bool {
+        self.agent_policy(source).agent_access == AgentAccess::Granted
+    }
+
+    /// The directory sources with a usable path, by name.
+    pub fn directories(&self) -> impl Iterator<Item = &DirectorySource> {
+        self.directories.values()
+    }
+
+    /// One directory source.
+    pub fn directory(&self, source: &str) -> Option<&DirectorySource> {
+        self.directories.get(source)
     }
 
     /// The step-up policy.
@@ -352,15 +783,27 @@ impl DataAccessPolicy {
         &self.step_up
     }
 
-    /// Relaxations an untrusted layer attempted, which were ignored.
+    /// Relaxations a narrow-only layer attempted, which were ignored.
     pub fn ignored_relaxations(&self) -> &[String] {
         &self.ignored
     }
 
-    /// Replace one source's policy (tests and embedders that do not load
-    /// configuration files).
+    /// Replace one source's human-access policy (tests and embedders that do
+    /// not load configuration files).
     pub fn with_source(mut self, source: &str, policy: SourceAccessPolicy) -> Self {
         self.sources.insert(source.to_string(), policy);
+        self
+    }
+
+    /// Replace one source's agent-facing policy (tests and embedders).
+    pub fn with_agent_policy(mut self, source: &str, policy: SourceAgentPolicy) -> Self {
+        self.agents.insert(source.to_string(), policy);
+        self
+    }
+
+    /// Add or replace a directory source (tests and embedders).
+    pub fn with_directory(mut self, directory: DirectorySource) -> Self {
+        self.directories.insert(directory.source.clone(), directory);
         self
     }
 
@@ -371,9 +814,10 @@ impl DataAccessPolicy {
     }
 
     /// The policy a daemon uses when its configuration cannot be read or
-    /// resolved: the defaults with every known source at
-    /// `human-access = "step-up"`. A broken configuration must not leave a
-    /// user who asked for step-up with open access.
+    /// resolved: every history source at `human-access = "step-up"` and every
+    /// source refused to agents (`agent-access = "never"` is the default). A
+    /// broken configuration must not leave a user who asked for step-up with
+    /// open access, nor offer agents a source the user restricted.
     pub fn fail_closed() -> Self {
         let mut policy = Self::default();
         for source in KNOWN_SOURCES {
@@ -398,143 +842,386 @@ impl DataAccessPolicy {
     }
 
     /// Resolve the policy from configuration layers, lowest precedence first,
-    /// each with its scope tag and trust tier. A layer of tier
-    /// [`ConfigScopeTier::Untrusted`] may only narrow (see the module
-    /// documentation); every other tier sets values outright.
+    /// each with its scope tag and trust tier. A layer that may not widen
+    /// ([`data_source_layer_may_widen`]: an untrusted layer, or a repository or
+    /// workspace layer) may only narrow (see the module documentation).
     ///
     /// # Errors
     ///
     /// When a `[data-sources]` or `[step-up]` section is malformed: an unknown
-    /// source or key, an invalid value, a byte count or lifetime that does not
-    /// parse, or a lifetime outside `1m..=12h`. The error names the layer.
+    /// source or key, a key that does not apply to the source's kind, an
+    /// invalid value, a byte count or lifetime that does not parse, a lifetime
+    /// outside `1m..=12h`, or a directory path that is not absolute. The error
+    /// names the layer.
     pub fn from_layers<'a>(
         layers: impl IntoIterator<Item = (&'a str, ConfigScopeTier, &'a Value)>,
     ) -> Result<Self, String> {
-        let mut policy = Self::default();
+        // Parse every layer first, so a malformed later layer fails the whole
+        // resolution rather than leaving a half-applied policy.
+        let mut parsed: Vec<ParsedLayer> = Vec::new();
         for (tag, tier, document) in layers {
-            let narrow_only = matches!(tier, ConfigScopeTier::Untrusted);
-            policy.apply_layer(tag, narrow_only, document)?;
+            parsed.push(ParsedLayer::parse(tag, tier, document)?);
         }
+
+        let mut ignored = Vec::new();
+        let mut values: BTreeMap<String, SourceValues> = BTreeMap::new();
+        // Sources first, then partitions on top of their source's result: a
+        // partition inherits the effective policy, whatever layer set it.
+        for layer in &parsed {
+            for (name, config) in layer.sources.iter().filter(|(name, _)| name.base().is_none()) {
+                let entry = values.entry(name.as_string()).or_default();
+                fold_source(layer, name, config, layer.may_widen, entry, &mut ignored);
+            }
+        }
+        let bases = values.clone();
+        for layer in &parsed {
+            for (name, config) in layer.sources.iter() {
+                let Some(base) = name.base() else { continue };
+                let entry = values
+                    .entry(name.as_string())
+                    .or_insert_with(|| bases.get(&base).cloned().unwrap_or_default());
+                fold_source(layer, name, config, false, entry, &mut ignored);
+            }
+        }
+
+        let mut policy = Self {
+            ignored,
+            ..Self::default()
+        };
+        for (name, source_values) in values {
+            if name.starts_with("directory:") {
+                match &source_values.path {
+                    Some(path) => {
+                        policy.directories.insert(
+                            name.clone(),
+                            DirectorySource {
+                                source: name,
+                                path: path.clone(),
+                                writable: as_bool(&source_values.writable, false),
+                                agent: source_values.agent(),
+                            },
+                        );
+                    }
+                    None => policy.ignored.push(format!(
+                        "data-sources.{name}: no layer that may set a directory's path set one, \
+                         so the directory is not offered to any session"
+                    )),
+                }
+                continue;
+            }
+            policy.sources.insert(name.clone(), source_values.human());
+            policy.agents.insert(name, source_values.agent());
+        }
+
+        let mut step_up = StepUpValues::default();
+        for layer in &parsed {
+            if let Some(config) = &layer.step_up {
+                step_up.fold(layer, config, &mut policy.ignored)?;
+            }
+        }
+        policy.step_up = step_up.resolve();
         Ok(policy)
     }
+}
 
-    fn apply_layer(
-        &mut self,
-        tag: &str,
-        narrow_only: bool,
-        document: &Value,
-    ) -> Result<(), String> {
+/// One configuration layer's `[data-sources]` and `[step-up]`, parsed.
+struct ParsedLayer {
+    tag: String,
+    may_widen: bool,
+    sources: Vec<(DataSourceName, DataSourceAccessConfig)>,
+    step_up: Option<StepUpConfig>,
+}
+
+impl ParsedLayer {
+    fn parse(tag: &str, tier: ConfigScopeTier, document: &Value) -> Result<Self, String> {
+        let may_widen = data_source_layer_may_widen(&ScopeRef::new(tag, tier));
+        let mut sources = Vec::new();
         if let Some(section) = document.get("data-sources").filter(|v| !v.is_null()) {
-            let sources: BTreeMap<String, DataSourceAccessConfig> =
+            let raw: BTreeMap<String, DataSourceAccessConfig> =
                 serde_json::from_value(section.clone())
                     .map_err(|e| format!("{tag}: invalid [data-sources] section: {e}"))?;
-            for (name, config) in sources {
-                if !KNOWN_SOURCES.contains(&name.as_str()) {
-                    return Err(format!(
-                        "{tag}: unknown data source `{name}` in [data-sources]; the configurable \
-                         sources are {}",
-                        KNOWN_SOURCES.join(", ")
-                    ));
-                }
-                let current = self.source(&name);
-                let next = self.apply_source(tag, &name, narrow_only, current, &config)?;
-                self.sources.insert(name, next);
+            for (raw_name, config) in raw {
+                let name = DataSourceName::parse(&raw_name)
+                    .map_err(|e| format!("{tag}: [data-sources]: {e}"))?;
+                validate_keys_for_kind(tag, &name, &config)?;
+                sources.push((name, config));
             }
         }
-        if let Some(section) = document.get("step-up").filter(|v| !v.is_null()) {
-            let config: StepUpConfig = serde_json::from_value(section.clone())
-                .map_err(|e| format!("{tag}: invalid [step-up] section: {e}"))?;
-            self.apply_step_up(tag, narrow_only, &config)?;
-        }
-        Ok(())
+        let step_up = match document.get("step-up").filter(|v| !v.is_null()) {
+            Some(section) => Some(
+                serde_json::from_value::<StepUpConfig>(section.clone())
+                    .map_err(|e| format!("{tag}: invalid [step-up] section: {e}"))?,
+            ),
+            None => None,
+        };
+        let layer = Self {
+            tag: tag.to_string(),
+            may_widen,
+            sources,
+            step_up,
+        };
+        layer.validate_values()?;
+        Ok(layer)
     }
+}
 
-    fn apply_source(
-        &mut self,
-        tag: &str,
-        name: &str,
-        narrow_only: bool,
-        mut current: SourceAccessPolicy,
-        config: &DataSourceAccessConfig,
-    ) -> Result<SourceAccessPolicy, String> {
-        let key = |field: &str| format!("data-sources.{name}.{field}");
-        if let Some(access) = config.human_access {
-            if narrow_only && access.rank() < current.human_access.rank() {
-                self.ignore(tag, &key("human-access"), access.as_str());
-            } else {
-                current.human_access = access;
+/// Reject keys that do not apply to a source's kind, so a policy that would be
+/// silently ignored is a configuration error instead.
+fn validate_keys_for_kind(
+    tag: &str,
+    name: &DataSourceName,
+    config: &DataSourceAccessConfig,
+) -> Result<(), String> {
+    let source = name.as_string();
+    if name.is_directory() {
+        for (set, key) in [
+            (config.human_access.is_some(), "human-access"),
+            (config.masking.is_some(), "masking"),
+            (config.read_budget.is_some(), "read-budget"),
+        ] {
+            if set {
+                return Err(format!(
+                    "{tag}: data-sources.{source}.{key} does not apply to a directory source: \
+                     the sandbox serves a directory, so its reads do not pass through the daemon"
+                ));
             }
         }
-        if let Some(masking) = config.masking {
-            if narrow_only && !masking && current.masking {
-                self.ignore(tag, &key("masking"), "false");
-            } else {
-                current.masking = masking;
+    } else {
+        for (set, key) in [
+            (config.path.is_some(), "path"),
+            (config.writable.is_some(), "writable"),
+        ] {
+            if set {
+                return Err(format!(
+                    "{tag}: data-sources.{source}.{key} applies only to directory sources"
+                ));
             }
         }
-        if let Some(budget) = &config.read_budget {
-            let mut narrow = |field: &str, requested: Option<u64>, value: &mut u64| {
-                if let Some(requested) = requested {
-                    if narrow_only && requested > *value {
-                        self.ignore(
-                            tag,
-                            &key(&format!("read-budget.{field}")),
-                            &requested.to_string(),
-                        );
-                    } else {
-                        *value = requested;
-                    }
-                }
-            };
-            narrow(
-                "sessions-per-hour",
-                budget.sessions_per_hour,
-                &mut current.read_budget.sessions_per_hour,
-            );
-            narrow(
-                "snippets-per-hour",
-                budget.snippets_per_hour,
-                &mut current.read_budget.snippets_per_hour,
-            );
-            let bytes = budget
-                .bytes_per_hour
-                .as_ref()
-                .map(ByteCount::bytes)
-                .transpose()
-                .map_err(|e| format!("{tag}: {}: {e}", key("read-budget.bytes-per-hour")))?;
-            narrow(
-                "bytes-per-hour",
-                bytes,
-                &mut current.read_budget.bytes_per_hour,
-            );
-        }
-        Ok(current)
     }
+    for (list, key) in [
+        (&config.allowed_providers, "allowed-providers"),
+        (&config.allowed_accounts, "allowed-accounts"),
+    ] {
+        if let Some(tokens) = list {
+            if let Some(bad) = tokens.iter().find(|token| {
+                token.trim().is_empty()
+                    || token.chars().any(|c| c.is_control() || c.is_whitespace())
+            }) {
+                return Err(format!(
+                    "{tag}: data-sources.{source}.{key}: {bad:?} is not a provider or account name"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
-    fn apply_step_up(
+/// The absolute path a directory source's `path` names.
+fn directory_path(raw: &str) -> Result<PathBuf, String> {
+    let expanded = shellexpand::tilde(raw).into_owned();
+    let path = Path::new(&expanded);
+    if !path.is_absolute() {
+        return Err(format!("{raw:?} is not an absolute path (or `~/…`)"));
+    }
+    if path.components().any(|component| matches!(component, Component::ParentDir)) {
+        return Err(format!("{raw:?} contains `..`"));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Fold one layer's table for one source into its current values.
+fn fold_source(
+    layer: &ParsedLayer,
+    name: &DataSourceName,
+    config: &DataSourceAccessConfig,
+    may_widen: bool,
+    values: &mut SourceValues,
+    ignored: &mut Vec<String>,
+) {
+    let source = name.as_string();
+    let mut step = |key: SecurityCriticalKey,
+                    field: &str,
+                    current: &mut Option<SecurityValue>,
+                    requested: SecurityValue| {
+        let outcome = narrow_layer(key, current.as_ref(), &requested, may_widen);
+        if let Some(rejected) = outcome.rejected {
+            ignored.push(format!(
+                "{}: data-sources.{source}.{field} = {rejected} would relax a security control \
+                 and was ignored (this layer may only narrow it)",
+                layer.tag
+            ));
+        }
+        *current = outcome.value;
+    };
+    // The ordered keys always have a value (their default); wrap them so the
+    // one fold function serves both shapes.
+    let mut ordered = |key, field: &str, current: &mut SecurityValue, requested| {
+        let mut slot = Some(current.clone());
+        step(key, field, &mut slot, requested);
+        if let Some(value) = slot {
+            *current = value;
+        }
+    };
+    if let Some(access) = config.agent_access {
+        ordered(
+            SecurityCriticalKey::DataSourceAgentAccess,
+            "agent-access",
+            &mut values.agent_access,
+            SecurityValue::text(access.as_str()),
+        );
+    }
+    if let Some(access) = config.human_access {
+        ordered(
+            SecurityCriticalKey::DataSourceHumanAccess,
+            "human-access",
+            &mut values.human_access,
+            SecurityValue::text(access.as_str()),
+        );
+    }
+    if let Some(masking) = config.masking {
+        ordered(
+            SecurityCriticalKey::DataSourceMasking,
+            "masking",
+            &mut values.masking,
+            SecurityValue::Bool(masking),
+        );
+    }
+    if let Some(writable) = config.writable {
+        ordered(
+            SecurityCriticalKey::DataSourceWritable,
+            "writable",
+            &mut values.writable,
+            SecurityValue::Bool(writable),
+        );
+    }
+    if let Some(budget) = &config.read_budget {
+        if let Some(count) = budget.sessions_per_hour {
+            ordered(
+                SecurityCriticalKey::DataSourceReadBudgetSessions,
+                "read-budget.sessions-per-hour",
+                &mut values.sessions_per_hour,
+                SecurityValue::Count(count),
+            );
+        }
+        if let Some(count) = budget.snippets_per_hour {
+            ordered(
+                SecurityCriticalKey::DataSourceReadBudgetSnippets,
+                "read-budget.snippets-per-hour",
+                &mut values.snippets_per_hour,
+                SecurityValue::Count(count),
+            );
+        }
+        if let Some(bytes) = &budget.bytes_per_hour {
+            // Validated before folding (`ParsedLayer::validate_values`), so an
+            // unparsable count cannot reach here.
+            if let Ok(count) = bytes.bytes() {
+                ordered(
+                    SecurityCriticalKey::DataSourceReadBudgetBytes,
+                    "read-budget.bytes-per-hour",
+                    &mut values.bytes_per_hour,
+                    SecurityValue::Count(count),
+                );
+            }
+        }
+    }
+    let normalize = |tokens: &Vec<String>, lowercase: bool| -> Vec<String> {
+        tokens
+            .iter()
+            .map(|token| {
+                let token = token.trim();
+                if lowercase {
+                    token.to_ascii_lowercase()
+                } else {
+                    token.to_string()
+                }
+            })
+            .collect()
+    };
+    if let Some(providers) = &config.allowed_providers {
+        step(
+            SecurityCriticalKey::DataSourceAllowedProviders,
+            "allowed-providers",
+            &mut values.allowed_providers,
+            SecurityValue::List(normalize(providers, true)),
+        );
+    }
+    if let Some(accounts) = &config.allowed_accounts {
+        step(
+            SecurityCriticalKey::DataSourceAllowedAccounts,
+            "allowed-accounts",
+            &mut values.allowed_accounts,
+            SecurityValue::List(normalize(accounts, false)),
+        );
+    }
+    if let Some(raw) = &config.path {
+        if !layer.may_widen {
+            // Never from a narrow-only layer: moving a granted directory
+            // chooses what the session sees.
+            ignored.push(format!(
+                "{}: data-sources.{source}.path may be set only by the user's own configuration \
+                 and was ignored",
+                layer.tag
+            ));
+        } else {
+            // Validated before folding (`ParsedLayer::validate_values`).
+            if let Ok(path) = directory_path(raw) {
+                values.path = Some(path);
+            }
+        }
+    }
+}
+
+/// The step-up keys while the layers are folded.
+#[derive(Debug, Clone)]
+struct StepUpValues {
+    methods: SecurityValue,
+    lifetime: SecurityValue,
+}
+
+impl Default for StepUpValues {
+    fn default() -> Self {
+        Self {
+            methods: SecurityValue::list(StepUpMethod::ALL.iter().map(|m| m.as_str())),
+            lifetime: SecurityValue::Count(DEFAULT_STEP_UP_LIFETIME.as_secs()),
+        }
+    }
+}
+
+impl StepUpValues {
+    fn fold(
         &mut self,
-        tag: &str,
-        narrow_only: bool,
+        layer: &ParsedLayer,
         config: &StepUpConfig,
+        ignored: &mut Vec<String>,
     ) -> Result<(), String> {
-        if let Some(methods) = &config.methods {
-            let mut requested: Vec<StepUpMethod> = StepUpMethod::ALL
-                .iter()
-                .copied()
-                .filter(|method| methods.contains(method))
-                .collect();
-            if narrow_only {
-                let widened: Vec<&str> = requested
-                    .iter()
-                    .filter(|method| !self.step_up.methods.contains(method))
-                    .map(|method| method.as_str())
-                    .collect();
-                if !widened.is_empty() {
-                    self.ignore(tag, "step-up.methods", &widened.join(", "));
-                }
-                requested.retain(|method| self.step_up.methods.contains(method));
+        let tag = &layer.tag;
+        let mut apply = |key: SecurityCriticalKey,
+                         field: &str,
+                         current: &mut SecurityValue,
+                         requested: SecurityValue| {
+            let outcome = narrow_layer(key, Some(current), &requested, layer.may_widen);
+            if let Some(rejected) = outcome.rejected {
+                ignored.push(format!(
+                    "{tag}: step-up.{field} = {rejected} would relax a security control and was \
+                     ignored (this layer may only narrow it)"
+                ));
             }
-            self.step_up.methods = requested;
+            if let Some(value) = outcome.value {
+                *current = value;
+            }
+        };
+        if let Some(methods) = &config.methods {
+            let requested: Vec<&str> = StepUpMethod::ALL
+                .iter()
+                .filter(|method| methods.contains(method))
+                .map(|method| method.as_str())
+                .collect();
+            apply(
+                SecurityCriticalKey::StepUpMethods,
+                "methods",
+                &mut self.methods,
+                SecurityValue::list(requested),
+            );
         }
         if let Some(raw) = &config.lifetime {
             let lifetime =
@@ -544,193 +1231,57 @@ impl DataAccessPolicy {
                     "{tag}: step-up.lifetime must be between 1m and 12h, not {raw:?}"
                 ));
             }
-            if narrow_only && lifetime > self.step_up.lifetime {
-                self.ignore(tag, "step-up.lifetime", raw);
-            } else {
-                self.step_up.lifetime = lifetime;
-            }
+            apply(
+                SecurityCriticalKey::StepUpLifetime,
+                "lifetime",
+                &mut self.lifetime,
+                SecurityValue::Count(lifetime.as_secs()),
+            );
         }
         Ok(())
     }
 
-    fn ignore(&mut self, tag: &str, key: &str, value: &str) {
-        self.ignored.push(format!(
-            "{tag}: {key} = {value} would relax a security control and was ignored (this layer \
-             may only narrow it)"
-        ));
+    fn resolve(&self) -> StepUpPolicy {
+        let methods = match &self.methods {
+            SecurityValue::List(items) => StepUpMethod::ALL
+                .iter()
+                .copied()
+                .filter(|method| items.iter().any(|item| item == method.as_str()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        StepUpPolicy {
+            methods,
+            lifetime: Duration::from_secs(as_count(
+                &self.lifetime,
+                DEFAULT_STEP_UP_LIFETIME.as_secs(),
+            )),
+        }
+    }
+}
+
+impl ParsedLayer {
+    /// Validate what folding cannot report: byte counts and directory paths.
+    fn validate_values(&self) -> Result<(), String> {
+        for (name, config) in &self.sources {
+            let source = name.as_string();
+            if let Some(bytes) = config.read_budget.as_ref().and_then(|b| b.bytes_per_hour.as_ref())
+            {
+                bytes.bytes().map_err(|e| {
+                    format!(
+                        "{}: data-sources.{source}.read-budget.bytes-per-hour: {e}",
+                        self.tag
+                    )
+                })?;
+            }
+            if let Some(raw) = &config.path {
+                directory_path(raw)
+                    .map_err(|e| format!("{}: data-sources.{source}.path: {e}", self.tag))?;
+            }
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn defaults_are_open_masked_and_budgeted() {
-        let policy = DataAccessPolicy::from_resolved(&json!({})).unwrap();
-        let history = policy.source(LLM_CHAT_HISTORY_SOURCE);
-        assert_eq!(history, SourceAccessPolicy::default());
-        assert!(history.masking);
-        assert_eq!(history.human_access, HumanAccess::Open);
-        assert_eq!(policy.step_up().lifetime, Duration::from_secs(900));
-        assert_eq!(policy.step_up().methods, StepUpMethod::ALL.to_vec());
-    }
-
-    #[test]
-    fn parses_every_key_and_combines_strictest() {
-        let policy = DataAccessPolicy::from_resolved(&json!({
-            "data-sources": {
-                "llm-chat-history": {
-                    "human-access": "step-up",
-                    "read-budget": { "sessions-per-hour": 2, "bytes-per-hour": "2MiB" }
-                },
-                "session-history": {
-                    "masking": false,
-                    "read-budget": { "snippets-per-hour": 7, "bytes-per-hour": 4096 }
-                }
-            },
-            "step-up": { "methods": ["history-passphrase", "passkey"], "lifetime": "5m" }
-        }))
-        .unwrap();
-        let chat = policy.source(LLM_CHAT_HISTORY_SOURCE);
-        assert_eq!(chat.human_access, HumanAccess::StepUp);
-        assert_eq!(chat.read_budget.sessions_per_hour, 2);
-        assert_eq!(chat.read_budget.bytes_per_hour, 2 * 1024 * 1024);
-        assert_eq!(
-            chat.read_budget.snippets_per_hour,
-            DEFAULT_SNIPPETS_PER_HOUR
-        );
-        let both = policy.combined(&[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE]);
-        assert_eq!(both.human_access, HumanAccess::StepUp);
-        assert!(both.masking, "masking stays on when either source masks");
-        assert_eq!(
-            both.read_budget,
-            ReadBudget {
-                sessions_per_hour: 2,
-                snippets_per_hour: 7,
-                bytes_per_hour: 4096
-            }
-        );
-        assert_eq!(
-            policy.step_up().methods,
-            vec![StepUpMethod::Passkey, StepUpMethod::HistoryPassphrase],
-            "deduplicated, in canonical order"
-        );
-        assert_eq!(policy.step_up().lifetime, Duration::from_secs(300));
-    }
-
-    #[test]
-    fn rejects_unknown_sources_keys_and_bad_values() {
-        for bad in [
-            json!({"data-sources": {"email": {"masking": true}}}),
-            json!({"data-sources": {"llm-chat-history": {"agent-access": "never"}}}),
-            json!({"data-sources": {"llm-chat-history": {"human-access": "maybe"}}}),
-            json!({"data-sources": {"llm-chat-history": {"read-budget": {"bytes-per-hour": "2 MiB"}}}}),
-            json!({"data-sources": {"llm-chat-history": {"read-budget": {"bytes-per-hour": "1.5MiB"}}}}),
-            json!({"data-sources": {"llm-chat-history": {"read-budget": {"hours": 1}}}}),
-            json!({"step-up": {"methods": ["retina"]}}),
-            json!({"step-up": {"lifetime": "30s"}}),
-            json!({"step-up": {"lifetime": "13h"}}),
-            json!({"step-up": {"lifetime": "soon"}}),
-        ] {
-            assert!(
-                DataAccessPolicy::from_resolved(&bad).is_err(),
-                "accepted {bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_untrusted_layer_narrows_but_never_relaxes() {
-        let user = json!({
-            "data-sources": {"llm-chat-history": {
-                "human-access": "step-up",
-                "read-budget": {"sessions-per-hour": 10}
-            }},
-            "step-up": {"methods": ["passkey", "history-passphrase"], "lifetime": "10m"}
-        });
-        let repo = json!({
-            "data-sources": {
-                "llm-chat-history": {
-                    "human-access": "open",
-                    "masking": false,
-                    "read-budget": {"sessions-per-hour": 1000, "snippets-per-hour": 3}
-                },
-                "session-history": {"human-access": "locked"}
-            },
-            "step-up": {"methods": ["os-user-presence", "passkey"], "lifetime": "12h"}
-        });
-        let policy = DataAccessPolicy::from_layers([
-            ("user", ConfigScopeTier::Configured, &user),
-            ("repo", ConfigScopeTier::Untrusted, &repo),
-        ])
-        .unwrap();
-        let chat = policy.source(LLM_CHAT_HISTORY_SOURCE);
-        assert_eq!(
-            chat.human_access,
-            HumanAccess::StepUp,
-            "not relaxed to open"
-        );
-        assert!(chat.masking, "masking not turned off");
-        assert_eq!(chat.read_budget.sessions_per_hour, 10, "budget not raised");
-        assert_eq!(chat.read_budget.snippets_per_hour, 3, "budget lowered");
-        assert_eq!(
-            policy.source(SESSION_HISTORY_SOURCE).human_access,
-            HumanAccess::Locked,
-            "tightened"
-        );
-        assert_eq!(
-            policy.step_up().methods,
-            vec![StepUpMethod::Passkey],
-            "os-user-presence not added back, history-passphrase dropped"
-        );
-        assert_eq!(policy.step_up().lifetime, Duration::from_secs(600));
-        let ignored = policy.ignored_relaxations().join("\n");
-        for key in [
-            "data-sources.llm-chat-history.human-access",
-            "data-sources.llm-chat-history.masking",
-            "data-sources.llm-chat-history.read-budget.sessions-per-hour",
-            "step-up.methods",
-            "step-up.lifetime",
-        ] {
-            assert!(ignored.contains(key), "{key} not reported in {ignored}");
-        }
-        assert!(ignored.starts_with("repo: "));
-
-        // The same document from a trusted layer relaxes.
-        let trusted = DataAccessPolicy::from_layers([
-            ("user", ConfigScopeTier::Configured, &user),
-            ("workspace", ConfigScopeTier::Configured, &repo),
-        ])
-        .unwrap();
-        let chat = trusted.source(LLM_CHAT_HISTORY_SOURCE);
-        assert_eq!(chat.human_access, HumanAccess::Open);
-        assert!(!chat.masking);
-        assert_eq!(chat.read_budget.sessions_per_hour, 1000);
-        assert!(trusted.ignored_relaxations().is_empty());
-    }
-
-    #[test]
-    fn byte_counts_parse_strictly() {
-        assert_eq!(ByteCount::Text("2MiB".into()).bytes(), Ok(2 * 1024 * 1024));
-        assert_eq!(ByteCount::Text("512KiB".into()).bytes(), Ok(512 * 1024));
-        assert_eq!(ByteCount::Text("1GiB".into()).bytes(), Ok(1 << 30));
-        assert_eq!(ByteCount::Text("100B".into()).bytes(), Ok(100));
-        assert_eq!(ByteCount::Text("100".into()).bytes(), Ok(100));
-        assert_eq!(ByteCount::Bytes(7).bytes(), Ok(7));
-        for bad in ["", "MiB", "2mb", "2 MiB", "-1", "99999999999999999999GiB"] {
-            assert!(ByteCount::Text(bad.into()).bytes().is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn method_spellings_round_trip() {
-        for method in StepUpMethod::ALL {
-            assert_eq!(StepUpMethod::parse(method.as_str()), Some(*method));
-            let json = serde_json::to_value(method).unwrap();
-            assert_eq!(json, json!(method.as_str()));
-        }
-        assert_eq!(StepUpMethod::parse("pin"), None);
-    }
-}
+mod tests;

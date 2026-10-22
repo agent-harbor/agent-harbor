@@ -227,6 +227,7 @@ impl LaunchAccountAffinity {
         record: &SessionRecord,
         account: &Account,
         policy: Option<&EffectiveRepoLlmPolicy>,
+        governing: &[ah_domain_types::DataSourceGovernance],
     ) -> Result<()> {
         let Some(store) = self.store() else {
             return Ok(());
@@ -236,7 +237,14 @@ impl LaunchAccountAffinity {
             .await
             .context("reading the session's account affinity")?
             .unwrap_or_else(|| record.account_affinity());
-        let updated = launch_affinity(current, account, provider_of(account), policy, now_ms());
+        let mut updated = launch_affinity(current, account, provider_of(account), policy, now_ms());
+        // SDS7: the directories granted at launch join the governing set; the
+        // store refuses the binding if one of them does not allow it.
+        for governance in governing {
+            if !updated.governing_data_sources.contains(governance) {
+                updated.governing_data_sources.push(governance.clone());
+            }
+        }
         store
             .record_account_affinity(&record.id, &updated)
             .await
@@ -271,12 +279,50 @@ pub fn persisted_permits(persisted: Option<&SessionAccountAffinity>, account: &A
         .is_none_or(|affinity| affinity.permits(&account.name, provider_of(account).as_deref()))
 }
 
+/// SDS7: refuse a launch whose LLM account a data source granted at launch
+/// does not allow, or that runs on ambient credentials (`account` is `None`)
+/// while such a source restricts accounts or providers: neither can be shown
+/// to satisfy the source (`disjoint-data-source-policy`).
+///
+/// # Errors
+///
+/// Naming the source and the account.
+pub fn refuse_account_outside_governance(
+    governing: &[ah_domain_types::DataSourceGovernance],
+    account: Option<&Account>,
+) -> Result<()> {
+    for governance in governing {
+        let permitted = match account {
+            Some(account) => {
+                governance.permits(Some(&account.name), provider_of(account).as_deref())
+            }
+            None => !governance.restricts(),
+        };
+        if !permitted {
+            anyhow::bail!(
+                "{}: the session is granted {}, which does not allow {}; choose an account it \
+                 allows with --account",
+                ah_domain_types::DISJOINT_DATA_SOURCE_POLICY_CODE,
+                governance.source,
+                account.map_or_else(
+                    || "a launch on ambient credentials".to_string(),
+                    |account| format!("the LLM account {}", account.name)
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Whether a session's persisted policy restricts anything (so ambient,
 /// unregistered credentials cannot stand in for a permitted account).
 pub fn persisted_restricts(persisted: Option<&SessionAccountAffinity>) -> bool {
     persisted.is_some_and(|affinity| {
         affinity.effective_allowed_accounts.is_some()
             || affinity.effective_allowed_providers.is_some()
+            // SDS7: a data source in the governing set that restricts
+            // accounts or providers restricts the session as well.
+            || affinity.governing_data_sources.iter().any(|source| source.restricts())
     })
 }
 
@@ -359,5 +405,46 @@ mod tests {
         );
         assert!(persisted_permits(None, &other));
         assert!(!persisted_restricts(Some(&again)));
+    }
+
+    /// SDS7: a directory granted at launch narrows which accounts the launch
+    /// may run on (the persisted policy the account resolution honours), and a
+    /// launch outside it, or on ambient credentials, is refused.
+    #[test]
+    fn test_a_granted_directory_confines_the_launch_account() {
+        let allowed = Account::new("home-acct".to_string(), AgentSoftware::Claude);
+        let other = Account::new("work-acct".to_string(), AgentSoftware::Claude);
+        let governing = vec![ah_domain_types::DataSourceGovernance {
+            source: "directory:finance".to_string(),
+            allowed_providers: None,
+            allowed_accounts: Some(vec!["claude:home-acct".to_string()]),
+        }];
+        let persisted = SessionAccountAffinity {
+            governing_data_sources: governing.clone(),
+            ..Default::default()
+        };
+        assert!(persisted_permits(Some(&persisted), &allowed));
+        assert!(!persisted_permits(Some(&persisted), &other));
+        assert!(
+            persisted_restricts(Some(&persisted)),
+            "ambient credentials are refused"
+        );
+        refuse_account_outside_governance(&governing, Some(&allowed)).expect("allowed");
+        let refused = refuse_account_outside_governance(&governing, Some(&other))
+            .expect_err("outside the directory's accounts");
+        assert!(
+            refused.to_string().contains("disjoint-data-source-policy"),
+            "{refused}"
+        );
+        assert!(refuse_account_outside_governance(&governing, None).is_err());
+        // Negative control: an unrestricted directory admits ambient credentials.
+        let open = vec![ah_domain_types::DataSourceGovernance::unrestricted(
+            "directory:notes",
+        )];
+        refuse_account_outside_governance(&open, None).expect("unrestricted");
+        assert!(!persisted_restricts(Some(&SessionAccountAffinity {
+            governing_data_sources: open,
+            ..Default::default()
+        })));
     }
 }
