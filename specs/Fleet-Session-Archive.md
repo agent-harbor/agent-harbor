@@ -329,7 +329,9 @@ for each session file:
     The working directory is the first one the session records, the one
     the agent started in (a later `cd /tmp` does not count); for a session
     of a SQLite store it is the session row's. Paths are compared lexically,
-    with `\` read as `/`.
+    with `\` read as `/` and a Windows verbatim or device prefix ignored
+    (`\\?\C:\Windows\Temp` is `C:\Windows\Temp`, `\\?\UNC\server\share` is
+    `\\server\share`).
 
   - Sessions that Agent Harbor itself recorded, which are already on the
     server. Two rules find them:

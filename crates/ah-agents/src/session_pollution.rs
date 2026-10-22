@@ -31,13 +31,17 @@
 //! The working directory is the first one the session records, the directory
 //! the agent was started in; a session that later `cd`s into `/tmp` is not
 //! pollution. Paths are compared lexically (no file system access), with `\`
-//! read as `/` so that a store copied from a Windows host classifies the same.
+//! read as `/` so that a store copied from a Windows host classifies the same,
+//! and with a Windows verbatim or device prefix ignored (`\\?\C:\Windows\Temp`
+//! is `C:\Windows\Temp`, `\\?\UNC\server\share` is `\\server\share`;
+//! [`ah_core::path_forms::strip_windows_verbatim_prefix`]).
 //!
 //! The filter only ever reads record structure: the originator and the
 //! working directory. It returns a reason, never a path.
 
 use std::path::{Path, PathBuf};
 
+use ah_core::path_forms;
 use serde::{Deserialize, Serialize};
 
 /// The Codex `originator`s of rollouts written by Agent Harbor's scenario
@@ -224,9 +228,13 @@ fn is_test_dataset_path(cwd: &str) -> bool {
 }
 
 /// `/`-separated, without a trailing `/` (except for the root itself, which
-/// becomes empty and so matches nothing).
+/// becomes empty and so matches nothing), and without a Windows verbatim or
+/// device prefix: `\\?\C:\Windows\Temp` is `C:/Windows/Temp`, and
+/// `\\?\UNC\server\share` is `//server/share`
+/// ([`ah_core::path_forms::strip_windows_verbatim_prefix`]). Without that,
+/// the drive of `//?/c:/windows/temp` would read `//?/c`.
 fn normalize(path: &str) -> String {
-    let path = path.trim().replace('\\', "/");
+    let path = path_forms::strip_windows_verbatim_prefix(path.trim()).replace('\\', "/");
     path.trim_end_matches('/').to_string()
 }
 
@@ -298,6 +306,14 @@ mod tests {
             "/run/user/1000/tmp/case",
             "C:\\Users\\eli\\AppData\\Local\\Temp\\ah-1",
             "c:/windows/temp/x",
+            // The verbatim (`\\?\`) and device (`\\.\`) spellings of the same
+            // directories, as `std::fs::canonicalize` and some agents write
+            // them, in both separator styles.
+            "\\\\?\\C:\\Windows\\Temp\\x",
+            "//?/c:/windows/temp/x",
+            "\\\\.\\C:\\Windows\\Temp",
+            "\\\\?\\C:\\Users\\eli\\AppData\\Local\\Temp\\ah-1",
+            "\\\\?\\UNC\\host\\share\\Users\\eli\\AppData\\Local\\Temp\\ah-2",
         ] {
             let facts = facts_for(&[json!({"type": "user", "cwd": cwd})]);
             assert_eq!(
@@ -311,6 +327,12 @@ mod tests {
             "/home/u/tmp/project",
             "/home/u/var/tmp",
             "D:\\ah\\temp\\work",
+            "\\\\?\\D:\\ah\\temp\\work",
+            "\\\\?\\C:\\Windows\\Temporary\\x",
+            // A share whose first directories read `windows\temp`: the share
+            // name is not a drive, so this is not the system directory.
+            "\\\\?\\UNC\\windows\\temp\\x",
+            "\\\\windows\\temp\\x",
         ] {
             let facts = facts_for(&[json!({"type": "user", "cwd": cwd})]);
             assert_eq!(roots().classify(&facts), None, "{cwd}");
