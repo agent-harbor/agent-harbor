@@ -875,6 +875,7 @@ dependencies = [
  "libc",
  "llm-api-proxy",
  "md-5",
+ "percent-encoding",
  "prost",
  "regex",
  "reqwest 0.12.28",

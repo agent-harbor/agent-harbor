@@ -395,6 +395,20 @@ spellings of one directory (`C:/w/p`, as OpenCode writes it, and `C:\w\p`)
 are one workspace. The resolved directory must exist, unless
 `--allow-missing-cwd` is given.
 
+A session is converted wherever it is imported or resumed, not only on the
+host that recorded it, so a recorded working directory is read in the path
+form of the OS that wrote it, never by the host's rules
+(`ah_core::path_forms`): `C:\w\p`, `C:/w/p`, `\\server\share\p` and
+`\\?\C:\w\p` are absolute on Linux, `/home/u/p` is absolute on Windows, and
+`C:rel`, `\rel` and `rel/p` are relative everywhere. A Windows directory read
+on Linux, or a POSIX one read on Windows, is therefore a missing directory
+(`--allow-missing-cwd`), not a relative one, and it is missing even where the
+host would resolve it to a directory (against the process working directory,
+or the current drive). AntiGravity workspace URIs are decoded the same way:
+`file:///c:/w/p` and `file:///c%3A/w/p` are `c:\w\p`, `file://server/share/p`
+is `\\server\share\p`, and `file:///home/u/p` is `/home/u/p`, whatever the
+host.
+
 ### R5 — `ah session migrate`: one command, installed and resumable (T6, T10)
 
 ```

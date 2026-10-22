@@ -26,7 +26,11 @@
 //!   error naming `--cwd`. The process working directory is never consulted.
 //!   Several recorded workspaces are an error that lists them (spellings of
 //!   one directory, `C:/w/p` and `C:\w\p`, are one workspace); a directory
-//!   that does not exist is an error unless `--allow-missing-cwd`.
+//!   that does not exist is an error unless `--allow-missing-cwd`. A recorded
+//!   directory is absolute or relative by the OS form it was written in
+//!   ([`ah_core::path_forms::is_absolute_in_any_form`]), not by the host's:
+//!   a Windows `C:\…` read on Linux is an absolute directory that is missing
+//!   there, not a relative one.
 //! - **Fidelity** (R8): [`FidelityReport`] carries what the text and JSON
 //!   results must always say.
 //!
@@ -665,8 +669,16 @@ pub fn resolve_identity(
 
     // R4: working directory. The process cwd is never a candidate: a
     // relative recorded cwd would be resolved against it, so it is unusable.
-    let (absolute_cwds, relative_cwds): (Vec<PathBuf>, Vec<PathBuf>) =
-        source.metadata_cwds.iter().cloned().partition(|cwd| cwd.is_absolute());
+    // A recorded cwd is absolute by the form it was written in, not by this
+    // host's: a session is converted wherever it is imported or resumed
+    // (Fleet-Session-Archive.md), so `C:\w` read on Linux and `/home/u` read
+    // on Windows are absolute directories that may be missing here, not
+    // relative ones.
+    let (absolute_cwds, relative_cwds): (Vec<PathBuf>, Vec<PathBuf>) = source
+        .metadata_cwds
+        .iter()
+        .cloned()
+        .partition(|cwd| path_forms::is_absolute_in_any_form(cwd));
     let (cwd, cwd_source) = match &overrides.cwd {
         Some(flag) => (
             Some(std::path::absolute(flag).unwrap_or_else(|_| flag.clone())),
@@ -703,7 +715,11 @@ pub fn resolve_identity(
             }
         },
     };
-    let cwd_exists = cwd.as_deref().is_some_and(Path::is_dir);
+    // A directory absolute only in another OS's form (`C:\w` read on Linux,
+    // `/home/u` read on Windows) is missing on this host: `Path::is_dir`
+    // would resolve it against the process cwd (or, on Windows, the current
+    // drive), which is never used implicitly.
+    let cwd_exists = cwd.as_deref().is_some_and(|dir| dir.is_absolute() && dir.is_dir());
     if let (Some(dir), Some(from)) = (&cwd, cwd_source) {
         if !cwd_exists && rules.cwd != CwdUse::Ignored {
             if !overrides.allow_missing_cwd {
@@ -1404,6 +1420,108 @@ mod tests {
             assert_eq!(allowed.cwd.as_deref(), Some(gone.as_path()));
             assert!(!allowed.cwd_exists);
         }
+    }
+
+    /// An archived session is imported and resumed on any executor
+    /// (`specs/Fleet-Session-Archive.md`), so a recorded working directory is
+    /// absolute or relative by the form it was written in, not by the host
+    /// that reads it: a Windows `C:\…` on Linux and a `/home/…` on Windows
+    /// are absolute, missing directories rather than relative ones.
+    #[test]
+    fn recorded_cwds_are_absolute_by_the_form_they_were_written_in() {
+        for cwd in [
+            r"C:\w\p",
+            "C:/w/p",
+            r"\\server\share\p",
+            r"\\?\C:\w\p",
+            "/home/u/p",
+        ] {
+            let resolved = resolve_identity(
+                &source(Some(UUID_A), None, &[Path::new(cwd)]),
+                &IdentityOverrides {
+                    allow_missing_cwd: true,
+                    ..Default::default()
+                },
+                claude(),
+                "claude-code",
+            )
+            .unwrap_or_else(|err| panic!("{cwd}: {err}"));
+            assert_eq!(
+                (resolved.cwd.as_deref(), resolved.cwd_source),
+                (Some(Path::new(cwd)), Some(CwdSource::Metadata)),
+                "{cwd}"
+            );
+        }
+        // Relative in every form: resolving them would consult the process cwd
+        // (or, for `C:rel` and `\rel`, the current directory of a drive).
+        for cwd in ["some/rel", r"some\rel", "C:rel", r"\rel"] {
+            let err = resolve_identity(
+                &source(Some(UUID_A), None, &[Path::new(cwd)]),
+                &IdentityOverrides {
+                    allow_missing_cwd: true,
+                    ..Default::default()
+                },
+                claude(),
+                "claude-code",
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, IdentityError::NoWorkingDirectory { .. }),
+                "{cwd}: {err}"
+            );
+        }
+    }
+
+    /// A recorded directory that is absolute only in another OS's form is
+    /// missing on this host, even where the host would resolve it to an
+    /// existing directory: `/Users/u/Temp/x` read on Windows names
+    /// `<current drive>:\Users\u\Temp\x`, a directory the process's current
+    /// drive picked, which is never used implicitly.
+    #[cfg(windows)]
+    #[test]
+    fn a_posix_cwd_read_on_windows_is_missing_even_if_the_current_drive_has_it() {
+        use std::path::{Component, Prefix};
+
+        let (_temp, dir) = existing_dir();
+        let current = std::env::current_dir().unwrap();
+        let drive = |path: &Path| match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(letter) => Some(letter.to_ascii_uppercase()),
+                _ => None,
+            },
+            _ => None,
+        };
+        // `/…` resolves against the current drive; the temporary directory
+        // must be on it for the POSIX spelling to name an existing directory.
+        let temp_drive = drive(&dir).expect("temp dir on a drive");
+        assert_eq!(drive(&current), Some(temp_drive), "{}", current.display());
+        let posix: String = dir
+            .components()
+            .skip(1)
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .filter(|part| part != "\\")
+            .fold(String::new(), |path, part| format!("{path}/{part}"));
+        assert!(Path::new(&posix).is_dir(), "{posix} resolves on this drive");
+
+        let src = source(Some(UUID_A), None, &[Path::new(&posix)]);
+        let err = resolve_identity(&src, &IdentityOverrides::default(), claude(), "claude-code")
+            .unwrap_err();
+        assert!(
+            matches!(err, IdentityError::MissingWorkingDirectory { .. }),
+            "{posix}: {err}"
+        );
+        let allowed = resolve_identity(
+            &src,
+            &IdentityOverrides {
+                allow_missing_cwd: true,
+                ..Default::default()
+            },
+            claude(),
+            "claude-code",
+        )
+        .unwrap();
+        assert_eq!(allowed.cwd.as_deref(), Some(Path::new(&posix)));
+        assert!(!allowed.cwd_exists);
     }
 
     /// OpenCode writes a Windows working directory with forward slashes; the

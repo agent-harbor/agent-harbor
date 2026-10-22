@@ -184,7 +184,7 @@ fn unique_workspaces(uris: Vec<String>) -> Vec<AgyWorkspace> {
         })
         .fold(Vec::<AgyWorkspace>::new(), |mut unique, workspace| {
             let duplicate = unique.iter().any(|seen| match (&seen.path, &workspace.path) {
-                (Some(a), Some(b)) => a == b,
+                (Some(a), Some(b)) => ah_core::path_forms::same_cwd(a, b),
                 _ => seen.uri == workspace.uri,
             });
             if !duplicate {
@@ -210,17 +210,79 @@ pub fn decode_workspace_uris(blob: &[u8]) -> Result<Vec<String>, prost::DecodeEr
         .collect())
 }
 
-/// The local directory a `file://` URI names, percent-decoded (RFC 8089,
-/// RFC 3986 §2.1), or `None` for another scheme or a remote host. A trailing
-/// separator is dropped, so `file:///a/b/` and `file:///a/b` name the same
-/// directory.
+/// The directory a `file://` URI names, percent-decoded (RFC 8089,
+/// <https://www.rfc-editor.org/rfc/rfc8089>; RFC 3986 §2.1,
+/// <https://www.rfc-editor.org/rfc/rfc3986#section-2.1>), in the path form of
+/// the OS that wrote the URI, whatever the host reading it; `None` for
+/// another scheme or a path that is not UTF-8 once decoded (the editor
+/// encodes a JavaScript string, which is always valid UTF-8).
+///
+/// The path is decoded once and then split, so an encoded `/` (`%2F`) is a
+/// separator, as `url::Url::to_file_path` reads it: no file name can contain
+/// one. `+` is a literal `+` (RFC 3986 gives it no meaning in a path), and an
+/// invalid escape (`%ZZ`) is kept as written.
+///
+/// - `file:///c:/w/p` (and `file:///c%3A/w/p`, as VS Code-based editors
+///   encode the colon) is the Windows drive path `c:\w\p`; a bare
+///   `file:///c:` is the drive root `c:\`;
+/// - `file://server/share/p` is the UNC path `\\server\share\p` (RFC 8089
+///   Appendix E.3.1), and `localhost` is the local host;
+/// - anything else is a POSIX path, `file:///home/u/p` is `/home/u/p`.
+///
+/// `url::Url::to_file_path` cannot be used: it parses for the host OS, so a
+/// conversation store copied from Windows would give `/c:/w/p` on Linux, and
+/// one from Linux nothing on Windows. Archived sessions are read on any
+/// executor (`specs/Fleet-Session-Archive.md`). Empty and `.` segments and a
+/// trailing separator are dropped, so `file:///a/b/` and `file:///a/b` name
+/// the same directory.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let url = url::Url::parse(uri.trim()).ok()?;
     if url.scheme() != "file" {
         return None;
     }
-    let path = url.to_file_path().ok()?;
-    Some(path.components().collect())
+    let decoded = percent_encoding::percent_decode_str(url.path()).decode_utf8().ok()?;
+    let mut segments = decoded
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .peekable();
+    let host = url
+        .host_str()
+        .filter(|host| !host.is_empty() && !host.eq_ignore_ascii_case("localhost"));
+    let path = if let Some(host) = host {
+        // A UNC path names at least a share.
+        let share = segments.next()?;
+        join_path_segments(format!(r"\\{host}\{share}"), '\\', segments)
+    } else if let Some(drive) = segments.next_if(|first| is_drive_segment(first)) {
+        join_path_segments(format!(r"{drive}\"), '\\', segments)
+    } else {
+        join_path_segments("/".to_string(), '/', segments)
+    };
+    Some(PathBuf::from(path))
+}
+
+/// Is `segment` a Windows drive (`c:`), as the first segment of a `file:`
+/// URI's path?
+fn is_drive_segment(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some(letter), Some(':'), None) if letter.is_ascii_alphabetic()
+    )
+}
+
+/// `head` followed by `segments`, each after one `separator`.
+fn join_path_segments<'a>(
+    head: String,
+    separator: char,
+    segments: impl Iterator<Item = &'a str>,
+) -> String {
+    segments.fold(head, |mut path, segment| {
+        if !path.ends_with(separator) {
+            path.push(separator);
+        }
+        path.push_str(segment);
+        path
+    })
 }
 
 /// Open agy's store, a foreign file, with the untrusted-database hardening
@@ -349,7 +411,6 @@ mod tests {
         assert!(decode_workspace_uris(&[0x0a, 0x10, b'x']).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn file_uris_are_percent_decoded_to_paths() {
         assert_eq!(
@@ -368,9 +429,55 @@ mod tests {
             file_uri_to_path("file://localhost/a/b"),
             Some(PathBuf::from("/a/b"))
         );
-        assert_eq!(file_uri_to_path("file://remote-host/a/b"), None);
+        // Another host names a UNC share, the same on every host.
+        assert_eq!(
+            file_uri_to_path("file://remote-host/a/b"),
+            Some(PathBuf::from(r"\\remote-host\a\b"))
+        );
+        assert_eq!(file_uri_to_path("file://remote-host/"), None);
+        assert_eq!(file_uri_to_path("file:///srv/%FF"), None);
+        // `+` is literal, an encoded `/` separates, an invalid escape stays.
+        assert_eq!(
+            file_uri_to_path("file:///srv/a+b"),
+            Some(PathBuf::from("/srv/a+b"))
+        );
+        assert_eq!(
+            file_uri_to_path("file:///srv/a%2Fb"),
+            Some(PathBuf::from("/srv/a/b"))
+        );
+        assert_eq!(
+            file_uri_to_path("file:///srv/100%ZZ"),
+            Some(PathBuf::from("/srv/100%ZZ"))
+        );
         assert_eq!(file_uri_to_path("vscode-remote://ssh/a/b"), None);
         assert_eq!(file_uri_to_path("/not/a/uri"), None);
+    }
+
+    /// A conversation store is read wherever it is imported, so a workspace
+    /// URI names the directory in the form of the OS that wrote it, whatever
+    /// the host: `url::Url::to_file_path` would give `/c:/w/p` for a Windows
+    /// URI on a POSIX host and nothing for a POSIX URI on Windows.
+    #[test]
+    fn workspace_uris_keep_the_path_form_they_were_written_in() {
+        for (uri, path) in [
+            ("file:///c:/w/My%20Project", r"c:\w\My Project"),
+            ("file:///C:/w/p/", r"C:\w\p"),
+            ("file:///C%3A/w/p", r"C:\w\p"),
+            ("file:///D:/", r"D:\"),
+            ("file:///D:", r"D:\"),
+            ("file://server/share/p", r"\\server\share\p"),
+            ("file:///home/u/caf%C3%A9", "/home/u/café"),
+            ("file:///home/u/p/", "/home/u/p"),
+            ("file://localhost/home/u/p", "/home/u/p"),
+        ] {
+            assert_eq!(file_uri_to_path(uri), Some(PathBuf::from(path)), "{uri}");
+        }
+        // One directory under two spellings is one workspace.
+        let workspaces = unique_workspaces(vec![
+            "file:///c:/w/p".to_string(),
+            "file:///C:/w/p/".to_string(),
+        ]);
+        assert_eq!(workspaces.len(), 1, "{workspaces:?}");
     }
 
     fn write_db(path: &Path, cascade_ids: &[&str], blob: Option<Vec<u8>>) {
