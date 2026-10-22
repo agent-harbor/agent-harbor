@@ -10715,6 +10715,7 @@ mod tests {
     /// the organization when the server's database is not a file another
     /// process could open.
     #[test]
+    #[serial_test::parallel(env)]
     fn anti_halting_recorder_env_names_the_session_queue() {
         let env = anti_halting_recorder_env(Some(Path::new("/srv/ah/daemon.sqlite")), "org-7");
         assert_eq!(
@@ -10829,6 +10830,13 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     /// Restore process-global environment state even when a test panics.
+    ///
+    /// Only a `#[serial_test::serial(env)]` test may take one, and every other
+    /// test in this module is `#[serial_test::parallel(env)]`: under a plain
+    /// `cargo test` all of them share one process, and a `setenv` racing a
+    /// `getenv` on another thread — Rust's own lock covers only `std::env`,
+    /// not the C library's readers (SQLite's temp-dir lookup, the resolver,
+    /// `localtime`) — can crash it on macOS.
     struct EnvVarGuard {
         name: &'static str,
         original: Option<std::ffi::OsString>,
@@ -10975,6 +10983,7 @@ mod tests {
     /// per round died between round 1 and round 2 with "SDK token expired because
     /// task is terminal".
     #[test]
+    #[serial_test::parallel(env)]
     fn a_task_whose_sessions_are_all_sdk_sub_sessions_is_not_closed_by_them() {
         let sub_sessions = vec![
             session_record_with("completed", Some("implementation")),
@@ -10986,6 +10995,7 @@ mod tests {
     /// A task that launched a session of its own still reconciles from it, and
     /// still counts the sub-sessions beside it.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_task_with_a_session_of_its_own_still_reconciles_from_all_of_them() {
         let own_only = vec![session_record_with("completed", None)];
         assert_eq!(
@@ -11011,6 +11021,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_task_owned_by_a_cli_run_counts_its_role_without_closing_sdk_tasks() {
         use std::io::Write as _;
         let mut log = ExecutorFailureLog::new("cli-parent-task-outcomes");
@@ -11123,6 +11134,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn resumed_runtime_uses_exact_native_resume_args_without_nested_workspace_creation() {
         let log = PathBuf::from("target/test-logs/ah-rest-server/executor").join(format!(
             "resumed-runtime-native-args-{}-{}.log",
@@ -11183,6 +11195,7 @@ mod tests {
     /// the resume machinery's name-to-type mapping and the relaunch's
     /// type-to-name mapping agree for every agent with a session writer.
     #[test]
+    #[serial_test::parallel(env)]
     fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
         for name in [
             "claude", "codex", "goose", "opencode", "gemini", "qwen", "grok", "agy",
@@ -11211,6 +11224,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_provisioned_workspace_is_handed_over_to_one_continuation() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -11319,6 +11333,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn concurrent_resumed_launch_admission_cannot_orphan_a_runtime() -> anyhow::Result<()> {
         let log = PathBuf::from("target/test-logs/ah-rest-server/executor").join(format!(
             "resumed-runtime-atomic-admission-{}-{}.log",
@@ -11376,6 +11391,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn duplicate_resume_recipe_is_rejected_before_workspace_allocation() -> anyhow::Result<()>
     {
         let log = PathBuf::from("target/test-logs/ah-rest-server/executor").join(format!(
@@ -11452,6 +11468,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rest_working_copy_names_map_to_canonical_branch_cli_values() {
         let log_path =
             m64_log_path("rest-working-copy-cli-mapping").expect("create unique mapping log path");
@@ -11493,6 +11510,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn agent_process_cancellation_joins_before_returning() {
         struct DropProbe(Option<oneshot::Sender<()>>);
 
@@ -11606,6 +11624,7 @@ mod tests {
     /// multi-threaded to match production (`#[tokio::main]` in `main.rs`),
     /// though the awaited path no longer requires it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn agent_process_cancellation_joins_process_tree_retirement_before_returning() {
         let log_path = m64_log_path("agent-process-retirement-barrier")
             .expect("create unique retirement barrier log path");
@@ -11731,6 +11750,7 @@ mod tests {
     /// test above pins production's flavor and cannot observe a
     /// current-thread-only regression, so this pins the other one.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn agent_process_cancellation_joins_retirement_on_current_thread_runtime() {
         let log_path = m64_log_path("agent-process-retirement-current-thread")
             .expect("create unique current-thread retirement log path");
@@ -11842,6 +11862,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cancelled_stop_retains_process_owner_until_retry_joins() -> anyhow::Result<()> {
         let mut test_log = RetirementTestLog::new("cancelled-stop-retirement-owner")?;
         let log = &test_log.path;
@@ -11911,6 +11932,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_panicked_process_owner_cannot_authorize_rest_cleanup() -> anyhow::Result<()> {
         let mut test_log = RetirementTestLog::new("panicked-process-retirement-owner")?;
         let log = &test_log.path;
@@ -12084,27 +12106,32 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cancelled_stop_finished_owner_survives_completion_sweep() -> anyhow::Result<()> {
         cancelled_stop_completion_sweep_case(false, false).await
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cancelled_cancel_finished_owner_survives_completion_sweep() -> anyhow::Result<()>
     {
         cancelled_stop_completion_sweep_case(true, false).await
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cancelled_stop_after_completion_snapshot_retains_owner() -> anyhow::Result<()> {
         cancelled_stop_completion_sweep_case(false, true).await
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cancelled_cancel_after_completion_snapshot_retains_owner() -> anyhow::Result<()> {
         cancelled_stop_completion_sweep_case(true, true).await
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_event_kind_summarizes_large_tool_payload() {
         let event = SessionEvent::tool_use(
             "writeFile".to_string(),
@@ -12118,6 +12145,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_provisioning_inherits_execution_environment() -> anyhow::Result<()> {
         use std::ffi::OsStr;
 
@@ -12172,6 +12200,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_workspace_provisioning_uses_visible_cache_root() -> anyhow::Result<()> {
         let log_path = m64_log_path("antigravity_workspace_provisioning_uses_visible_cache_root")?;
         #[cfg(windows)]
@@ -12209,6 +12238,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_workspace_cache_rejects_hidden_root() -> anyhow::Result<()> {
         let log_path = m64_log_path("antigravity_workspace_cache_rejects_hidden_root")?;
         #[cfg(windows)]
@@ -12233,6 +12263,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_workspace_cache_rejects_hidden_managed_suffix() -> anyhow::Result<()> {
         let log_path = m64_log_path("antigravity_workspace_cache_rejects_hidden_managed_suffix")?;
         #[cfg(windows)]
@@ -12274,6 +12305,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_provisioning_retains_cleanup_ownership() -> anyhow::Result<()> {
         let log_path = m64_log_path("workspace_provisioning_retains_cleanup_ownership")?;
         let output = ah_domain_types::WorkspacePrepareOutput {
@@ -12306,6 +12338,7 @@ mod tests {
     /// or following whatever is there.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_prompt_too_large_for_argv_travels_as_a_private_file() {
         use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().expect("tempdir");
@@ -12344,6 +12377,7 @@ mod tests {
     /// readable or writable beyond its owner — is refused, never used.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_planted_socket_directory_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().expect("tempdir");
@@ -12392,6 +12426,7 @@ mod tests {
     /// daemon launches them. Checked on a real child process.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_envelope_launch_scrubs_credentials_unrelated_to_its_agent() {
         let mut log =
             crate::sub_session_workspace::tests::TestLog::new("envelope-credential-scrub");
@@ -12474,6 +12509,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_llm_provider_env_includes_inline_hermetic_config() {
         let provider = test_llm_provider(Some("test-model"));
         let env_vars = opencode_llm_provider_env_vars(&provider, "test-key");
@@ -12511,6 +12547,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_llm_provider_env_includes_openai_and_codex_aliases() {
         let provider = test_llm_provider(Some("test-model"));
         let mut env_vars = Vec::new();
@@ -12557,6 +12594,7 @@ mod tests {
     /// is handed a fake one and bring-your-own-key through the deployment's own
     /// proxy is impossible by construction.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_default_provider_placeholder_does_not_displace_an_exported_credential() {
         let provider = test_placeholder_provider(None);
 
@@ -12586,6 +12624,7 @@ mod tests {
     /// A credential the deployment actually configured still wins, because that
     /// is a deliberate choice by whoever configured the deployment.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_configured_provider_key_still_displaces_an_exported_credential() {
         let provider = test_llm_provider(None); // api_key: "test-key" — a real one here
         let mut env_vars = vec![(
@@ -12608,6 +12647,7 @@ mod tests {
     /// placeholder into whichever alias happened to be empty would make the
     /// outcome a coin toss.
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_key_aliases_are_decided_as_one_credential() {
         let provider = test_placeholder_provider(None);
 
@@ -12634,6 +12674,7 @@ mod tests {
     /// a `GH_TOKEN` the operator supplied satisfies the first and none of the
     /// second, and Copilot refuses to start without the second.
     #[test]
+    #[serial_test::parallel(env)]
     fn copilot_github_identity_and_byok_key_stay_separate() {
         let provider = test_placeholder_provider(Some("test-model"));
 
@@ -12658,6 +12699,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn configured_copilot_provider_pins_native_byok_contract_and_wins_precedence() {
         let provider = test_llm_provider(Some("gpt-5.4-production"));
         let mut env_vars = vec![
@@ -12701,6 +12743,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn copilot_provider_without_explicit_model_fails_before_environment_mutation() {
         for model in [None, Some("   ")] {
             let provider = test_llm_provider(model);
@@ -12721,6 +12764,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn amp_provider_uses_native_root_and_preserves_operator_key_for_placeholder() {
         let mut provider = test_placeholder_provider(Some("ignored-by-amp"));
         provider.base_url = Url::parse("https://provider.example.test/v1/").unwrap();
@@ -12743,6 +12787,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_placeholder_uses_operator_alias_in_inline_provider_config() {
         let provider = test_placeholder_provider(Some("opencode-production"));
         let mut env_vars = vec![(
@@ -12769,6 +12814,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_agent_software_has_an_explicit_credential_transport_category() {
         let complete: HashSet<_> = AgentSoftware::all()
             .iter()
@@ -12860,6 +12906,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_llm_provider_env_uses_grok_proxy_vars() {
         let provider = test_llm_provider(Some("grok-composer-2.5-fast"));
         let mut env_vars = Vec::new();
@@ -12891,6 +12938,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_rest_model_is_normalized_only_for_custom_llm_provider() {
         let provider = test_llm_provider(Some("test-model"));
 
@@ -12909,6 +12957,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn provider_authorized_model_wins_over_webui_catalog_default_at_launch() {
         let provider = test_llm_provider(Some("gpt-5.4-production"));
         assert_eq!(
@@ -12934,6 +12983,7 @@ mod tests {
 
     /// Verifies recorder session events are persisted to store and broadcast.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result<()> {
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
@@ -13055,6 +13105,7 @@ mod tests {
     /// and its char offsets correlate to the path substring within the actual
     /// thought text delivered to the client (the thought card's rendered text).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Result<()> {
         // A real workspace on disk with a real file the thought will cite.
         let workspace = tempfile::tempdir().expect("workspace tempdir");
@@ -13246,6 +13297,7 @@ mod tests {
     /// column range map to the right grid location (the path's cell on the second
     /// terminal line), and that the target resolves to the workspace file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<()> {
         // A real workspace on disk with a real file the terminal output cites.
         let workspace = tempfile::tempdir().expect("workspace tempdir");
@@ -13452,6 +13504,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Result<()> {
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
@@ -13562,6 +13615,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stop_task_aborts_running_handle_and_marks_session_stopped() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -13661,6 +13715,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stop_task_aborts_lingering_handle_for_terminal_session() -> anyhow::Result<()> {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Completed).await?;
@@ -13698,6 +13753,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_completed_tasks_cleans_provider_native_launch() -> anyhow::Result<()> {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Running).await?;
@@ -13728,6 +13784,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_completed_tasks_marks_nonzero_agent_outcome_failed() -> anyhow::Result<()> {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Running).await?;
@@ -13772,6 +13829,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_completed_tasks_persists_failed_agent_output_tail() -> anyhow::Result<()> {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Running).await?;
@@ -13811,6 +13869,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_completed_tasks_marks_parent_task_failed_after_last_session_fails()
     -> anyhow::Result<()> {
         let (executor, _store, session_id, task_id) =
@@ -13842,6 +13901,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_completed_tasks_preserves_existing_terminal_status() -> anyhow::Result<()> {
         let mut log =
             ExecutorFailureLog::new("cleanup-completed-tasks-preserves-existing-terminal-status");
@@ -13913,6 +13973,7 @@ mod tests {
     /// A plain local `queued` session is the control: it stays claimable, and
     /// placed sessions do not use up the claim limit ahead of it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_executor_never_claims_a_session_placed_on_a_hosted_executor()
     -> anyhow::Result<()> {
         let log = m64_log_path("o18-local-executor-skips-hosted-placements")?;
@@ -14078,6 +14139,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_executor_pause_resume_send_runtime_signals_and_update_state() -> anyhow::Result<()>
     {
         let (executor, store, session_id) =
@@ -14117,6 +14179,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_executor_cancel_sends_runtime_signal_aborts_handle_and_updates_state()
     -> anyhow::Result<()> {
         let (executor, store, session_id) =
@@ -14171,6 +14234,7 @@ mod tests {
     /// session of the task, slot or not. A session whose slot its task cannot
     /// honour is refused rather than launched with defaults.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_tasks_stored_launch_envelope_governs_every_session_across_a_restart()
     -> anyhow::Result<()> {
         let mut log =
@@ -14281,6 +14345,7 @@ mod tests {
     /// ended (failed) before its workspace was ready"), and a session naming no
     /// slot would have launched with the launcher defaults.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_session_claimed_before_its_row_is_written_launches_under_its_tasks_envelope()
     -> anyhow::Result<()> {
         let mut log =
@@ -14431,6 +14496,7 @@ mod tests {
     /// Falsifying mutation: reading the task only off the durable session row
     /// leaves the session without a contract, which turns this test red.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_claimed_before_its_row_launches_under_persisted_contract()
     -> anyhow::Result<()> {
         let mut log = crate::sub_session_workspace::tests::TestLog::new("contract-create-window");
@@ -14544,6 +14610,7 @@ mod tests {
     /// reads its own database and launches the session without the contract
     /// — the routing, not the fixture, finds it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_executor_reads_contracts_through_its_admission_database() -> anyhow::Result<()> {
         let admission = Arc::new(Database::open_in_memory().await?);
         let own = Arc::new(Database::open_in_memory().await?);
@@ -14603,6 +14670,7 @@ mod tests {
     /// persisted contract does not revive it. Negative control: before the
     /// unenrollment the same session launches.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_contract_whose_workspace_was_unenrolled_is_refused_at_dispatch() -> anyhow::Result<()>
     {
         let db = Arc::new(Database::open_in_memory().await?);
@@ -14749,6 +14817,7 @@ mod tests {
     /// replica exactly between writing the row and writing the parameters
     /// (no sleep can land there); the other replica looks at that moment.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_execution_session_is_never_visible_to_another_replica_without_its_labels()
     -> anyhow::Result<()> {
         let mut log =
@@ -14876,6 +14945,7 @@ mod tests {
     /// — leaves no session behind in the cache it published to first, and the
     /// rolled-back row is not in the database either.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_cancelled_session_insert_leaves_no_cached_session() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let db = Arc::new(
@@ -14943,6 +15013,7 @@ mod tests {
     /// task in the reader's cache — once the parameters land, the same
     /// replica sees their labels and routes the session by them.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_queued_session_runs_only_once_its_launch_parameters_are_durable()
     -> anyhow::Result<()> {
         let mut log =
@@ -15039,6 +15110,7 @@ mod tests {
     /// binds as a script/workflow operation's execution whatever its labels
     /// say (defence in depth behind the atomic insert above).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_agent_path_claims_exclusively_and_refuses_an_operations_execution_session()
     -> anyhow::Result<()> {
         let mut log = crate::sub_session_workspace::tests::TestLog::new("agent-path-claim");
@@ -15134,6 +15206,7 @@ mod tests {
     /// launch — and an envelope the task no longer has, or a slot it does not
     /// declare, refuses the relaunch instead of falling back to the defaults.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope()
     -> anyhow::Result<()> {
         let mut log = crate::sub_session_workspace::tests::TestLog::new("resumed-launch-envelope");
@@ -15290,6 +15363,7 @@ mod tests {
     /// interactively (a non-interactive resume without a prompt refuses to
     /// start). A turn too large for one argv element travels as a file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_relaunch_delivers_the_pending_turn_in_the_sessions_output_mode() -> anyhow::Result<()>
     {
         let mut log = crate::sub_session_workspace::tests::TestLog::new("relaunch-pending-turn");
@@ -15378,6 +15452,7 @@ mod tests {
     /// the workspace, so the launcher runs the agent where its credentials
     /// are.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_branch_child_launch_resumes_its_seeded_session() -> anyhow::Result<()> {
         let rollout = "/workspace/branch/.codex/sessions/rollout-thread.jsonl";
         let resume = ah_core::AgentLaunchConfig::for_resumed_fork(
@@ -15423,6 +15498,7 @@ mod tests {
     /// variable (`HOME`, `USERPROFILE`, `CODEX_HOME`, `GROK_HOME`,
     /// `CLAUDE_CONFIG_DIR`, the XDG directories) at the workspace.
     #[test]
+    #[serial_test::parallel(env)]
     fn resumed_launches_keep_home_and_name_the_seeded_session() {
         for (agent, session_file, id) in [
             (
@@ -15551,6 +15627,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rest_launch_agent_agy() -> anyhow::Result<()> {
         let request_json = serde_json::json!({
             "prompt": "launch AntiGravity through REST",
@@ -15604,6 +15681,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rest_launch_agent_grok() -> anyhow::Result<()> {
         let request_json = serde_json::json!({
             "prompt": "launch Grok through REST",
@@ -15654,6 +15732,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_starting_point_selector_uses_rest_from_snapshot_only() -> anyhow::Result<()> {
         let store = InMemorySessionStore::new();
         let mut request = make_request();
@@ -15691,6 +15770,7 @@ mod tests {
     /// verbatim (Host-Home Launch Composition HL2), that token would be a
     /// stray Grok argument and the limit would be lost.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn grok_max_turns_setting_is_passed_in_the_agent_environment() -> anyhow::Result<()> {
         let store = InMemorySessionStore::new();
         let mut request = make_request();
@@ -15735,6 +15815,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_executor_launch_args_include_resolved_sandbox_policy() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -15818,6 +15899,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn grok_rest_sandbox_uses_launcher_semantics() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -15854,6 +15936,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fs_snapshots_launch_arg_is_not_duplicated() {
         let mut args = vec![
             "--fs-snapshots".to_string(),
@@ -15872,6 +15955,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cow_overlay_provider_selection_preserves_transport_and_native_preferences() {
         let zfs = vec!["zfs".to_string()];
         let btrfs = vec!["btrfs".to_string()];
@@ -16261,6 +16345,7 @@ mod tests {
     /// ordinary session id happens to begin with the prefix used by the
     /// pre-hardening ad-hoc prompt handshake.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_prompt_prefixed_session_id_is_not_a_prompt_subscriber() -> anyhow::Result<()> {
         let mut log =
             ExecutorFailureLog::new("legacy-prompt-prefix-is-neither-prompt-nor-recorder");
@@ -16305,6 +16390,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_executor_rejects_empty_typed_prompt_registration() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("rest-executor-empty-prompt-registration");
         let db = Arc::new(Database::open_in_memory().await?);
@@ -16342,6 +16428,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_executor_rejects_oversized_registration_before_payload() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("rest-executor-oversized-registration");
         let db = Arc::new(Database::open_in_memory().await?);
@@ -16376,6 +16463,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_executor_stalled_registration_is_bounded() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("rest-executor-stalled-registration");
         // SQLx establishes its migration pool on background tasks guarded by
@@ -16416,6 +16504,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_executor_rejects_oversized_recorder_frame_before_payload() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("rest-executor-oversized-recorder-frame");
         let db = Arc::new(Database::open_in_memory().await?);
@@ -16451,6 +16540,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_executor_stalled_prompt_writer_is_bounded_and_unregistered() -> anyhow::Result<()>
     {
         let mut log = ExecutorFailureLog::new("rest-executor-stalled-prompt-writer");
@@ -16815,6 +16905,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_sender_cleanup_preserves_replacement_connection() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("recorder-sender-cleanup-preserves-replacement");
         let mut result_log = ExecutorResultLog::new(&log);
@@ -16878,6 +16969,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn typed_event_runner_does_not_replace_recorder_control_connection() -> anyhow::Result<()>
     {
         let mut log =
@@ -16994,6 +17086,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn truncated_recorder_stream_does_not_publish_terminal_status() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("truncated-recorder-no-terminal-publication");
         let mut result_log = ExecutorResultLog::new(&log);
@@ -17076,6 +17169,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn terminal_status_persistence_failure_is_not_acknowledged() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("terminal-status-persistence-failure-no-ack");
         let mut result_log = ExecutorResultLog::new(&log);
@@ -17177,6 +17271,7 @@ mod tests {
     /// Real SQLite trigger places a concurrent field change at the UPDATE
     /// boundary. A whole-record write overwrites it; a status-only write cannot.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_terminal_publication_preserves_intervening_fields() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("recorder-status-only-update");
         let mut result_log = ExecutorResultLog::new(&log);
@@ -17212,6 +17307,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_terminal_event_publishes_status_without_ack_or_duplicate_event()
     -> anyhow::Result<()> {
         use ssz::Encode as _;
@@ -17581,6 +17677,7 @@ mod tests {
     /// at all is an error rather than a silent `Ok(())` (`inject_bytes` and
     /// `inject_resize` used to drop the input and report success).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn aggregator_attached_recorder_takes_terminal_input_and_missing_route_errors()
     -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
@@ -17707,6 +17804,7 @@ mod tests {
     /// Terminal frames an aggregator publishes reach `subscribe_pty`'s
     /// backlog — the source `/pty` and `/terminal` stream.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn published_terminal_frames_reach_the_pty_backlog() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -17841,6 +17939,7 @@ mod tests {
 
     /// Verifies CommandTraceBridge is NOT instantiated when command tracing is disabled.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_trace_bridge_disabled_by_default() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -17858,6 +17957,7 @@ mod tests {
 
     /// Verifies the core event to API event conversion works correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_start_event() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -17895,6 +17995,7 @@ mod tests {
 
     /// Verifies command chunk events are converted correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_chunk_event() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -17946,6 +18047,7 @@ mod tests {
 
     /// Verifies command end events are converted correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_end_event() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -18053,6 +18155,7 @@ mod tests {
 
     /// Verifies feed_event_to_adapter correctly converts events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_feed_event_to_adapter_command_events() {
         use ah_core::observed_events::{AgentType, ObservedEventKind, SessionMetadata};
         use ah_core::task_manager::SessionEvent as CoreEvent;
@@ -18116,6 +18219,7 @@ mod tests {
 
     /// Verifies feed_event_to_adapter correctly handles FileWrite events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_feed_event_to_adapter_file_write() {
         use ah_core::observed_events::{
             AgentType, FileModificationType, ObservedEventKind, SessionMetadata,
@@ -18160,6 +18264,7 @@ mod tests {
 
     /// Verifies should_update_timeline returns correct values.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_should_update_timeline() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -18309,7 +18414,18 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let stand_in = bin_dir.join(format!("stand-in-{}", software.cli_arg()));
-        std::fs::write(&stand_in, format!("#!/bin/sh\necho '{version_output}'\n"))?;
+        // The stand-in leaves a marker once it has answered, so the session
+        // below finishes only after the probe could have heard it: a
+        // finished session waits for its probe only a few seconds, and under
+        // a loaded test run starting `/bin/sh` alone can take longer.
+        let answered = bin_dir.join(format!("stand-in-{}.answered", software.cli_arg()));
+        std::fs::write(
+            &stand_in,
+            format!(
+                "#!/bin/sh\necho '{version_output}'\n: > '{}'\n",
+                answered.display()
+            ),
+        )?;
         std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))?;
         let _binary = EnvVarGuard::set(binary_env, &stand_in);
 
@@ -18330,6 +18446,15 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         let _socket_path = executor.start_command_trace_bridge(&session_id, &[], plan).await?;
+        // A launch whose agent runs on this host probes its version; wait
+        // (bounded, as a hang guard: the assertions decide) until the
+        // stand-in has answered.
+        if plan.is_none_or(|plan| plan.agent_runs_on_this_host) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !answered.exists() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         {
             let mut adapters = executor.shim_event_adapters.lock().await;
             let adapter = adapters.get_mut(&session_id).expect("the session's adapter");
@@ -18486,6 +18611,7 @@ mod tests {
     /// version rather than one the session never ran.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_acp_launched_recording_records_no_version() -> anyhow::Result<()> {
         let mut agent = make_request().agents.remove(0);
         agent.agent.software = AgentSoftware::Codex;
@@ -18505,6 +18631,7 @@ mod tests {
     /// the one this server resolves runs that other binary, so the recording
     /// records no version rather than the version of a binary that never ran.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_launch_that_redirects_the_agent_binary_records_no_version() {
         let mut agent = make_request().agents.remove(0);
         agent.agent.software = AgentSoftware::Codex;
@@ -18588,6 +18715,7 @@ mod tests {
     /// recording records none — by design, not because its adapter cannot be
     /// found: `agent_by_name` resolves the REST spelling `copilot`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_copilot_recording_records_no_version_because_copilot_cannot_be_forked() {
         let mut agent = make_request().agents.remove(0);
         agent.agent.software = AgentSoftware::Copilot;
@@ -18728,6 +18856,7 @@ mod tests {
     /// and kills the hung binary.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_finished_session_waits_a_bounded_time_for_its_version_probe() -> anyhow::Result<()> {
         let hung = tokio::spawn(std::future::pending::<()>());
         let started = std::time::Instant::now();
@@ -19085,6 +19214,7 @@ mod tests {
     /// - Sets input_type to "text" (core doesn't support audio distinction)
     /// - Maps author to user_name
     #[test]
+    #[serial_test::parallel(env)]
     fn test_user_input_forwarded_with_type() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -19129,6 +19259,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_prompt_to_user_input_event_preserves_prompt() {
         let api_event = task_prompt_to_user_input_event("Create a utils module");
 
@@ -19158,6 +19289,7 @@ mod tests {
     /// that conversion preserves the file path. Note that line ranges (start_line,
     /// end_line) are not available in core events and will be None.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_read_range_mapping() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -19200,6 +19332,7 @@ mod tests {
     /// The core TurnComplete event carries stop_reason and token usage from the
     /// LLM API response. This test verifies the conversion preserves all fields.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_turn_complete_forwarded() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -19251,6 +19384,7 @@ mod tests {
     /// - PlanEntryStatus::Completed -> "completed"
     /// - Numeric priority to "high"/"medium"/"low" strings
     #[test]
+    #[serial_test::parallel(env)]
     fn test_plan_forwarded_with_status() {
         use ah_core::task_manager::{PlanEntry, PlanEntryStatus, SessionEvent as CoreEvent};
 
@@ -19319,6 +19453,7 @@ mod tests {
     /// returns None for events that don't have a direct core->API mapping, and that
     /// Diff generation happens through a different path (auto_snapshot::create_snapshot).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_diff_forwarded() {
         // Diff events are NOT created via convert_core_event_to_api_event.
         // They are created by auto_snapshot::create_snapshot when a FileEdit
@@ -19362,6 +19497,7 @@ mod tests {
     /// TaskExecutor holds a StartingPointProvider that can be used for workspace provisioning.
     /// This test verifies the default stub provider is wired correctly and returns empty stats.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rest_executor_provision_via_provider() {
         let db = Arc::new(Database::open_in_memory().await.expect("db"));
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -19403,6 +19539,7 @@ mod tests {
     /// The search needle is constructed at runtime so that this test's own source
     /// code does not contain the literal and trigger a false positive.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rest_no_snapshot_cache_references() {
         // Build the search needle at runtime to avoid a self-referential match.
         let needle = format!("{}Cache", "Snapshot");
@@ -19490,6 +19627,7 @@ mod tests {
     /// correctly with the executor lifecycle. This exercises the full path that
     /// the REST handler would take without needing a running HTTP server.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn e2e_rest_task_creation_with_starting_point() {
         let db = Arc::new(Database::open_in_memory().await.expect("db"));
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -20600,6 +20738,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_auto_selects_tracked_branch_image() -> anyhow::Result<()> {
         let log_path = m64_log_path("test_launch_auto_selects_tracked_branch_image")?;
         std::fs::write(&log_path, b"starting M64 auto image launch test\n")?;
@@ -20676,6 +20815,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -20814,6 +20954,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome()
     -> anyhow::Result<()> {
         let log_path =
@@ -20923,6 +21064,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest()
     -> anyhow::Result<()> {
         let log_path =
@@ -21155,6 +21297,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_task_launch_delegates_remote_rest_and_cleans_retained_mock_vm()
     -> anyhow::Result<()> {
         let log_path =
@@ -21399,6 +21542,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_monitor_retains_until_remote_terminal()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -21447,6 +21591,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_monitor_cleans_already_terminal_remote()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -21491,6 +21636,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_monitor_retries_status_read_errors()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -21545,6 +21691,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_cold_executor_cleans_after_terminal()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -21613,6 +21760,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_retains_running_remote()
     -> anyhow::Result<()> {
         let log_path =
@@ -21673,6 +21821,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_ignores_malformed_payloads()
     -> anyhow::Result<()> {
         let log_path =
@@ -21721,6 +21870,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_is_idempotent() -> anyhow::Result<()> {
         let log_path = m64_log_path("test_reconcile_remote_rest_handoff_cleanup_is_idempotent")?;
         std::fs::write(
@@ -21791,6 +21941,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_no_launcher_remains_pending()
     -> anyhow::Result<()> {
         let log_path =
@@ -21853,6 +22004,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_false_cleanup_remains_pending()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -21937,6 +22089,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_empty_terminal_false_cleanup_retries()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -22012,6 +22165,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_terminal_stop_defers_cleanup_until_remote_terminal()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -22067,6 +22221,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_terminal_cancel_defers_cleanup_until_remote_terminal()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -22122,6 +22277,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -22241,6 +22397,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -22372,6 +22529,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_clean_builds_layer4_on_miss_and_fails_closed() -> anyhow::Result<()> {
         let log_path = m64_log_path("test_launch_clean_builds_layer4_on_miss_and_fails_closed")?;
         std::fs::write(&log_path, b"starting M64 clean build-on-miss test\n")?;
@@ -22467,6 +22625,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_clean_same_key_build_requests_share_layer4_artifact() -> anyhow::Result<()>
     {
         let log_path =
@@ -22632,6 +22791,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -22721,6 +22881,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_clean_sets_fallback_reason_when_image_artifact_missing()
     -> anyhow::Result<()> {
         let log_path =
@@ -22784,6 +22945,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_specific_image_backed_starting_point() -> anyhow::Result<()> {
         let log_path = m64_log_path("test_launch_specific_image_backed_starting_point")?;
         std::fs::write(&log_path, b"starting M64 specific image launch test\n")?;
@@ -22859,6 +23021,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_specific_image_backed_starting_point_rejects_runtime_mismatch()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -22958,6 +23121,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_specific_image_backed_starting_point_with_injected_launcher()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -23082,6 +23246,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -23254,6 +23419,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rest_source_only_delta_applier_requires_target_rest_url() -> anyhow::Result<()> {
         let log_path =
             m64_log_path("test_rest_source_only_delta_applier_requires_target_rest_url")?;
@@ -23296,6 +23462,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rest_source_only_delta_applier_fails_closed_on_remote_conflict()
     -> anyhow::Result<()> {
         let log_path =
@@ -23365,6 +23532,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_dirty_cross_environment_source_only_delta_success() -> anyhow::Result<()> {
         let log_path =
             m64_log_path("test_launch_dirty_cross_environment_source_only_delta_success")?;
@@ -23587,6 +23755,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_dirty_cross_environment_source_only_delta_uses_remote_rest_applier()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -23755,6 +23924,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -23988,6 +24158,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed()
     -> anyhow::Result<()> {
         let log_path =
@@ -24059,6 +24230,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_dirty_cross_environment_without_dirty_image_fails_closed()
     -> anyhow::Result<()> {
         let log_path =
@@ -24130,6 +24302,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_launcher()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -24219,6 +24392,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_applier()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
