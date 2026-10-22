@@ -330,16 +330,33 @@ impl ChatHistoryMasterKeyLoader {
                     "the key loader failed unexpectedly".into(),
                 ))
             }
-            KeystoreWait::TimedOut => Err(ChatHistoryError::KeyUnavailable(format!(
-                "{} did not answer within {} for {}/{}: it is probably waiting for someone \
-                 to approve access. {}",
-                self.platform.store_name(),
-                describe_wait(bound),
-                self.service,
-                self.account,
-                self.platform.approval_remedy()
-            ))),
+            KeystoreWait::TimedOut => Err(self.timed_out(bound)),
         }
+    }
+
+    /// The error for a store call that outlived `bound`. It says what the wait
+    /// may have been for, never that anybody refused.
+    fn timed_out(&self, bound: Duration) -> ChatHistoryError {
+        let why = match self.interaction {
+            KeystoreInteraction::Allowed => {
+                "it is probably waiting for someone to approve access (its dialog may be \
+                 queued behind another program's pending Keychain dialog)"
+            }
+            // The store was told not to show a dialog, so it is not waiting
+            // for this process's approval.
+            KeystoreInteraction::NotAllowed => {
+                "this ah did not let it show a dialog, so it is busy or waiting on something \
+                 else, such as another program's pending Keychain dialog or a locked keyring"
+            }
+        };
+        ChatHistoryError::KeyUnavailable(format!(
+            "{} did not answer within {} for {}/{}: {why}. {}",
+            self.platform.store_name(),
+            describe_wait(bound),
+            self.service,
+            self.account,
+            self.platform.approval_remedy()
+        ))
     }
 
     /// The load to wait for: the one still running (its dialog may be on
@@ -513,24 +530,39 @@ impl ChatHistoryMasterKeyLoader {
 
     /// The error for a store that refused to release (or store) the entry
     /// without the user's approval.
+    ///
+    /// Says "denied" only on evidence that a person refused: a failure after a
+    /// dialog this loader let the store show
+    /// ([`KeystoreRefusal::is_explicit_denial`]). With the Keychain's user
+    /// interface off, an unapproved build gets `errSecAuthFailed` without any
+    /// dialog, so that answer only means "not granted".
     fn refused(&self, refusal: KeystoreRefusal, doing: &str) -> ChatHistoryError {
-        let why = match refusal {
-            // The Keychain answers the same status when it would have to ask
-            // the user to unlock it, so the message names both causes.
-            KeystoreRefusal::InteractionNotAllowed => format!(
-                "{} needs someone to approve this build of ah (or to unlock the keychain) \
-                 {doing} {}/{}, and this ah may not ask (its standard input or standard error \
-                 is not a terminal).",
-                self.platform.store_name(),
-                self.service,
-                self.account
-            ),
-            KeystoreRefusal::Denied => format!(
-                "access to {}/{} in {} was denied {doing} it.",
-                self.service,
-                self.account,
-                self.platform.store_name()
-            ),
+        let store = self.platform.store_name();
+        let (service, account) = (&self.service, &self.account);
+        let why = if refusal.is_explicit_denial(self.interaction) {
+            format!(
+                "access to {service}/{account} in {store} was denied {doing} it: its dialog was \
+                 refused or cancelled, or macOS declined to show one for this build."
+            )
+        } else {
+            match self.interaction {
+                // The store was told not to ask. `errSecInteractionNotAllowed`
+                // is also the answer for a locked keychain, so the message
+                // names that cause too.
+                KeystoreInteraction::NotAllowed => format!(
+                    "{store} did not grant this build of ah access to {service}/{account} \
+                     ({doing} it): no one has approved this build yet, the keychain is locked, \
+                     or the request was refused. This ah may not ask (its standard input or \
+                     standard error is not a terminal), so no dialog was shown."
+                ),
+                // Asking was allowed but the store could not ask: a session
+                // without a window server (SSH), or a locked keychain.
+                KeystoreInteraction::Allowed => format!(
+                    "{store} could not ask whether this build of ah may use {service}/{account} \
+                     ({doing} it): it cannot show a dialog in this session (for example over \
+                     SSH), or the keychain is locked."
+                ),
+            }
         };
         ChatHistoryError::KeyUnavailable(format!("{why} {}", self.platform.approval_remedy()))
     }
@@ -719,9 +751,12 @@ mod tests {
     //! filesystem. Two hand-written stores stand in for Keychain states the
     //! mock cannot express and a Linux CI host cannot produce: `GatedStore`
     //! blocks every read until the test releases it (a Keychain dialog nobody
-    //! answers), and `StatusStore` answers with a Keychain status code
-    //! (`errSecInteractionNotAllowed`, `errSecAuthFailed`) the way the native
-    //! store does when this build is not on the item's access list. The real
+    //! answers, or a `securityd` that does not answer), and `StatusStore`
+    //! answers with a Keychain status code (`errSecInteractionNotAllowed`,
+    //! `errSecAuthFailed`, `errSecUserCanceled`) the way the native store does
+    //! when this build is not on the item's access list. The runtime test uses
+    //! the real tokio runtime and the real in-memory SQLite database; only the
+    //! credential store is the gated double. The real
     //! Keychain path is exercised by the macOS-only, `#[ignore]`d test at the
     //! end of this module.
     use super::*;
@@ -1484,6 +1519,188 @@ mod tests {
         assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// A loader for `status`, as the native store answers it, with the given
+    /// interaction mode; also returns the store's write counter.
+    fn status_loader(
+        dir: &Path,
+        status: i32,
+        interaction: KeystoreInteraction,
+    ) -> (
+        ChatHistoryMasterKeyLoader,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let l = loader(
+            KeyStorePlatform::MacOs,
+            ChatHistoryKeyStorage::OsStore,
+            KeyStoreSource::Explicit(Arc::new(StatusStore {
+                status,
+                writes: Arc::clone(&writes),
+            })),
+            &dir.join(CHAT_HISTORY_KEY_FILE_NAME),
+        )
+        .with_interaction(interaction);
+        (l, writes)
+    }
+
+    /// With the Keychain's user interface off, an unapproved build gets
+    /// `errSecAuthFailed` without any dialog (the operator's report: "was
+    /// denied" although nobody chose Deny). That is reported as "not granted",
+    /// never as a denial, with the remedy, and never provisions.
+    #[test]
+    fn auth_failed_without_a_dialog_is_not_called_a_denial() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (l, writes) = status_loader(
+            dir.path(),
+            ah_vault::keystore_prompt::ERR_SEC_AUTH_FAILED,
+            KeystoreInteraction::NotAllowed,
+        );
+        let started = std::time::Instant::now();
+        let err = reason(l.load_or_provision().expect_err("not granted"));
+        assert!(started.elapsed() < Duration::from_secs(5), "immediate");
+        assert!(!err.contains("denied"), "no denial without a dialog: {err}");
+        assert!(
+            err.contains("did not grant this build of ah access"),
+            "{err}"
+        );
+        assert!(err.contains("or the request was refused"), "{err}");
+        assert!(err.contains("no dialog was shown"), "{err}");
+        assert!(
+            err.contains("agent-harbor.chat-history.test/master-key-test"),
+            "names the entry: {err}"
+        );
+        assert!(err.contains("Always Allow"), "names the remedy: {err}");
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A cancelled dialog the caller was allowed to show is a person's
+    /// refusal and is reported as one.
+    #[test]
+    fn a_cancelled_dialog_is_reported_as_denied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (l, writes) = status_loader(
+            dir.path(),
+            ah_vault::keystore_prompt::ERR_SEC_USER_CANCELED,
+            KeystoreInteraction::Allowed,
+        );
+        let err = reason(l.load_or_provision().expect_err("cancelled"));
+        assert!(err.contains("was denied reading it"), "{err}");
+        assert!(err.contains("Always Allow"), "{err}");
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // The same status from a caller that may not ask is not a denial.
+        let (l, _) = status_loader(
+            dir.path(),
+            ah_vault::keystore_prompt::ERR_SEC_USER_CANCELED,
+            KeystoreInteraction::NotAllowed,
+        );
+        let err = reason(l.load_or_provision().expect_err("not granted"));
+        assert!(!err.contains("denied"), "{err}");
+    }
+
+    /// A caller that may ask, in a session where the Keychain cannot (SSH),
+    /// is told so, not that it was denied or that it may not ask.
+    #[test]
+    fn interaction_not_allowed_for_a_caller_that_may_ask_names_the_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (l, _) = status_loader(
+            dir.path(),
+            ah_vault::keystore_prompt::ERR_SEC_INTERACTION_NOT_ALLOWED,
+            KeystoreInteraction::Allowed,
+        );
+        let err = reason(l.load_or_provision().expect_err("could not ask"));
+        assert!(err.contains("could not ask"), "{err}");
+        assert!(err.contains("keychain is locked"), "{err}");
+        assert!(!err.contains("denied"), "{err}");
+        assert!(!err.contains("may not ask"), "{err}");
+        assert!(err.contains("Always Allow"), "{err}");
+    }
+
+    /// A store that does not answer a caller that may not ask: the error says
+    /// the wait was not for this process's dialog, and claims no denial.
+    #[test]
+    fn a_non_interactive_timeout_names_no_dialog_and_no_denial() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gate = Arc::new(Gate::default());
+        let l = loader(
+            KeyStorePlatform::MacOs,
+            ChatHistoryKeyStorage::OsStore,
+            KeyStoreSource::Explicit(Arc::new(GatedStore(Arc::clone(&gate)))),
+            &dir.path().join(CHAT_HISTORY_KEY_FILE_NAME),
+        )
+        .with_interaction(KeystoreInteraction::NotAllowed)
+        .with_wait_bound(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let err = reason(l.load_or_provision().expect_err("no answer"));
+        assert!(started.elapsed() < Duration::from_secs(5), "bounded");
+        assert!(err.contains("did not answer within 200 ms"), "{err}");
+        assert!(err.contains("did not let it show a dialog"), "{err}");
+        assert!(!err.contains("denied"), "{err}");
+        assert!(err.contains("Always Allow"), "{err}");
+        gate.release(&[0x5Au8; KEY_LEN]);
+    }
+
+    /// The whole non-interactive CLI path returns within the bound with a
+    /// store that never answers: a tokio runtime built as `ah`'s `main` builds
+    /// it, the store opened through `open_with_key_source` (whose
+    /// `spawn_blocking` waits for the key), and the runtime then dropped,
+    /// which joins its blocking pool. The blocked store call runs on the
+    /// loader's own detached thread, so neither the open nor the runtime
+    /// shutdown waits for it.
+    #[test]
+    fn a_store_that_never_answers_does_not_hold_the_cli_runtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gate = Arc::new(Gate::default());
+        let bound = Duration::from_millis(300);
+        let l = loader(
+            KeyStorePlatform::MacOs,
+            ChatHistoryKeyStorage::OsStore,
+            KeyStoreSource::Explicit(Arc::new(GatedStore(Arc::clone(&gate)))),
+            &dir.path().join(CHAT_HISTORY_KEY_FILE_NAME),
+        )
+        .with_interaction(KeystoreInteraction::NotAllowed)
+        .with_wait_bound(bound);
+
+        // Answers the store after 10 s, so that a regression (the store call
+        // moved onto the runtime's blocking pool, which the drop below joins)
+        // fails the shutdown assertion instead of hanging the test.
+        let watchdog_gate = Arc::clone(&gate);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            watchdog_gate.release(&[0x5Au8; KEY_LEN]);
+        });
+
+        let started = std::time::Instant::now();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let outcome = runtime.block_on(async move {
+            let db = crate::Database::open_in_memory().await.expect("in-memory database");
+            crate::chat_history::EncryptedChatHistoryStore::open_with_key_source(
+                db.pool().clone(),
+                Arc::new(l),
+            )
+            .await
+            .map(|_| ())
+        });
+        let returned = started.elapsed();
+        drop(runtime);
+        let shut_down = started.elapsed();
+
+        let err = reason(outcome.expect_err("no answer, no store"));
+        assert!(err.contains("did not answer within 300 ms"), "{err}");
+        assert!(returned >= bound, "waited the bound: {returned:?}");
+        assert!(
+            shut_down < Duration::from_secs(5),
+            "the runtime shutdown did not wait for the stuck store call: {shut_down:?}"
+        );
+        assert_eq!(gate.reads(), 1);
+        // The store call is still blocked after the runtime is gone.
+        assert_eq!(gate.writes(), 0);
+        gate.release(&[0x5Au8; KEY_LEN]);
+    }
+
     #[test]
     fn the_wait_bound_follows_the_interaction_mode() {
         let l = ChatHistoryMasterKeyLoader::new(ChatHistoryKeyStorage::OsStore)
@@ -1502,8 +1719,12 @@ mod tests {
     /// macOS, real login Keychain: simulates the state after an update. The
     /// item is created by `/usr/bin/security`, so this test binary is not on
     /// its access list, exactly as a rebuilt `ah` is not. With prompting not
-    /// allowed the load must fail at once with the approval error, show no
-    /// dialog, and leave the item untouched.
+    /// allowed the load must fail with the approval error well within the
+    /// non-interactive bound, show no dialog, leave the item untouched, and
+    /// not claim a denial (with the user interface off the Keychain answers
+    /// `errSecAuthFailed` although nobody was asked; see
+    /// `ah_vault::keystore_prompt`). The elapsed time of this first access
+    /// is printed so a slow run can be told apart from a slow `ah` start.
     ///
     /// Ignored by default because it writes to the user's login Keychain and
     /// needs an unlocked one (a CI runner may have none). Where the test item
@@ -1604,8 +1825,21 @@ mod tests {
         let waited = started.elapsed();
         drop(cleanup);
 
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "first Keychain access by this build took {waited:?}"
+            );
+        }
         let err = reason(outcome.expect_err("this build is not on the access list"));
         assert!(err.contains("may not ask"), "{err}");
+        assert!(err.contains("no dialog was shown"), "{err}");
+        assert!(!err.contains("denied"), "nobody denied anything: {err}");
+        assert!(
+            waited < ah_vault::keystore_prompt::KEYSTORE_NON_INTERACTIVE_WAIT,
+            "within the non-interactive bound: {waited:?}"
+        );
         assert!(
             waited < Duration::from_secs(5),
             "no dialog wait: {waited:?}"

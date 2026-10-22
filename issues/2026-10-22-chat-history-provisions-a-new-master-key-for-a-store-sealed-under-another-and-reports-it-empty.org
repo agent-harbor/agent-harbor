@@ -113,7 +113,13 @@
     with the pool before calling the loader, and pass "store is non-empty" to
     it, so =load_or_create_key_file= (and the OS-store =provision= path)
     refuse instead of generating. The trade-off is a key-source API change for
-    every caller.
+    every caller. Note that =open_default_daemon= now loads the key before it
+    opens the database (so a Keychain refusal is reported within the loader's
+    bound; see
+    issues/2026-10-22-a-keychain-prompt-after-an-update-blocks-the-chat-history-key-loader-indefinitely.org).
+    The check therefore needs a load that does not provision: load (refusals
+    fail here, fast), open the database, then provision only when the key is
+    absent and the store is empty.
   - A key-check value is the durable fix, because it also catches an
     existing but different key (a key file from another host or another
     worktree), which the non-empty check alone does not.
