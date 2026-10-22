@@ -74,6 +74,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ah_credentials::held::{HeldFailure, HeldLoginShape, HeldLogins, RefreshEndpoints};
+use ah_credentials::held_placeholder::PlaceholderDescriptor;
 use ah_credentials::provider_headers::{
     AuthMode, ProviderKind, credential_info_from_stored, opencode_provider_key_info,
     provider_headers,
@@ -260,6 +261,9 @@ pub struct UpstreamCredential {
     headers: Vec<(String, String)>,
     hosts: Vec<&'static str>,
     held: Option<Arc<HeldBinding>>,
+    /// For a held login, the non-secret shape the device's placeholder
+    /// login is written from.
+    placeholder: Option<PlaceholderDescriptor>,
 }
 
 impl std::fmt::Debug for UpstreamCredential {
@@ -294,6 +298,8 @@ impl HeldBinding {
             .map_err(|failure| InjectionError::held(&self.account, &failure))?;
         let mut credential = credential_from_payload(&self.account, &snapshot.payload)?;
         credential.held = Some(self.clone());
+        credential.placeholder = HeldLoginShape::of(self.account.agent, &snapshot.payload)
+            .map(|shape| PlaceholderDescriptor::of_held(&shape, &snapshot.payload));
         Ok((credential, snapshot.generation))
     }
 }
@@ -346,12 +352,20 @@ impl UpstreamCredential {
             headers,
             hosts,
             held: None,
+            placeholder: None,
         })
     }
 
     /// Whether this is the credential of a login this host holds.
     pub fn is_held(&self) -> bool {
         self.held.is_some()
+    }
+
+    /// For a login this host holds, the non-secret shape of the placeholder
+    /// login a device's agent runs with (`specs/Remote-LLM-Proxy.md`
+    /// § What the device's agent sees).
+    pub fn placeholder(&self) -> Option<&PlaceholderDescriptor> {
+        self.placeholder.as_ref()
     }
 
     /// The credential to present for one request, and for a held login the
@@ -1104,6 +1118,11 @@ mod tests {
         assert_eq!(
             uncovered,
             vec![
+                // The token endpoint hosts of held logins: the proxy answers
+                // them itself and presents no credential there
+                // (`super::super::auth_host`).
+                "auth.openai.com",
+                "auth.x.ai",
                 "businessaicode.googleapis.com",
                 "cloudcode-pa.googleapis.com",
                 "daily-cloudcode-pa.googleapis.com",

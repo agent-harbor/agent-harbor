@@ -192,6 +192,12 @@ pub struct CaptureSessionIssued {
     pub account: Option<String>,
     /// When the session was issued.
     pub created_at: DateTime<Utc>,
+    /// For an account whose login this host holds, the login's non-secret
+    /// shape, from which the device writes the placeholder login
+    /// (`specs/Remote-LLM-Proxy.md` § What the device's agent sees). Absent
+    /// for every other account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<ah_credentials::held_placeholder::PlaceholderDescriptor>,
 }
 
 /// Why a capture session cannot be issued or used.
@@ -368,7 +374,7 @@ impl CaptureSession {
     /// log. A write failure is logged and does not affect the exchange.
     pub fn record_exchange(&self, capture: &MitmCapture, account: &str) {
         let path = capture.path.split(['?', '#']).next().unwrap_or("").to_string();
-        let entry = CaptureLogEntry {
+        self.append_entry(&CaptureLogEntry {
             at: Utc::now(),
             method: capture.method.clone(),
             host: capture.origin_host.clone(),
@@ -378,7 +384,38 @@ impl CaptureSession {
             response_bytes: capture.response_body_bytes,
             latency_ms: capture.timing.latency_ms,
             account: account.to_string(),
-        };
+        });
+    }
+
+    /// Append one request the proxy answered itself (on an auth host;
+    /// `super::auth_host`) to the session log, with a latency of 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_local_answer(
+        &self,
+        method: &str,
+        host: &str,
+        target: &str,
+        status: u16,
+        request_bytes: usize,
+        response_bytes: usize,
+        account: &str,
+    ) {
+        self.append_entry(&CaptureLogEntry {
+            at: Utc::now(),
+            method: method.to_string(),
+            host: host.to_string(),
+            path: target.split(['?', '#']).next().unwrap_or("").to_string(),
+            status,
+            request_bytes,
+            response_bytes,
+            latency_ms: 0,
+            account: account.to_string(),
+        });
+    }
+
+    /// Append `entry` to `requests.jsonl`. A write failure is logged and
+    /// does not affect the exchange.
+    fn append_entry(&self, entry: &CaptureLogEntry) {
         let result =
             serde_json::to_vec(&entry).map_err(std::io::Error::other).and_then(|mut line| {
                 line.push(b'\n');

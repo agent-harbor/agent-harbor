@@ -1193,6 +1193,23 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// query-string credentials such as `?key=`).
     fn rewrite_upstream_url(&self, url: &mut reqwest::Url);
 
+    /// Answer a request without sending anything upstream: `Some(answer)` is
+    /// written to the agent as the response and nothing is forwarded; `None`
+    /// forwards the request as usual. Called once the whole request body has
+    /// been read, before any other stage. The remote proxy answers the token
+    /// endpoint hosts of held logins this way (`crate::remote::auth_host`);
+    /// the answer's body must be secret-free.
+    fn answer_locally<'a>(
+        &'a self,
+        _origin_host: &'a str,
+        _method: &'a str,
+        _target: &'a str,
+        _headers: &'a [(String, String)],
+        _body: &'a [u8],
+    ) -> futures::future::BoxFuture<'a, Option<UpstreamRefusal>> {
+        Box::pin(async { None })
+    }
+
     /// The headers to send upstream for a request to `origin_host`, in place
     /// of the agent's `headers`, looked up for this request (a held login's
     /// access token can change while a tunnel is open). An `Err` refuses the
@@ -1230,8 +1247,10 @@ pub(crate) struct UpstreamHeaders {
     pub(crate) credential_generation: Option<u64>,
 }
 
-/// A request refused before anything was sent upstream: the status, an
-/// optional `Retry-After` (seconds) and a secret-free body.
+/// A request refused (or answered by the proxy itself, see
+/// [`UpstreamRequestHooks::answer_locally`]) before anything was sent
+/// upstream: the status, an optional `Retry-After` (seconds) and a
+/// secret-free body.
 #[derive(Debug, Clone)]
 pub(crate) struct UpstreamRefusal {
     pub(crate) status: u16,
@@ -1445,6 +1464,21 @@ where
     }
     if context.pin_upstream_origin {
         ensure_route_origin(route, &upstream_url)?;
+    }
+    if let Some(hooks) = &context.upstream_hooks {
+        if let Some(answer) = hooks
+            .answer_locally(
+                &origin_host,
+                &request.method,
+                &request.target,
+                &request.headers,
+                &request.body,
+            )
+            .await
+        {
+            answer.write_http11(stream).await?;
+            return Ok(());
+        }
     }
 
     if is_websocket_upgrade(&request) {
@@ -1773,6 +1807,21 @@ async fn handle_h2_request(
             .flow_control()
             .release_capacity(chunk.len())
             .context("release h2 flow-control window")?;
+    }
+    if let Some(hooks) = &context.upstream_hooks {
+        if let Some(answer) = hooks
+            .answer_locally(
+                &origin_host,
+                &method,
+                target,
+                &request_headers,
+                &request_body,
+            )
+            .await
+        {
+            answer.send_h2(&mut respond)?;
+            return Ok(());
+        }
     }
 
     // Agent Notification Channel M9: see the HTTP/1.1 path.

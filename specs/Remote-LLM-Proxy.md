@@ -3,13 +3,13 @@
 > **Status:** ✓ Implemented — milestones M0-M5 of
 > [2026-10-16-Remote-LLM-Proxy.milestones.org](../milestones/2026-10-16-Remote-LLM-Proxy.milestones.org).
 > The open points below were resolved conservatively there (decisions Q1-Q16),
-> pending confirmation by the spec owner. ◐ In progress: single-holder
-> ownership of rotating subscription logins (Codex ChatGPT, `grok login`), see
-> [Planned Changes](#planned-changes) (decisions Q17-Q27). The proxy side
+> pending confirmation by the spec owner. ✓ Single-holder ownership of
+> rotating subscription logins (Codex ChatGPT, `grok login`) is implemented,
+> see [Planned Changes](#planned-changes) (decisions Q17-Q27): the proxy side
 > (holder record, refresh, journal, per-request injection, failure codes),
 > taking custody through the existing commands, the retirement of copies,
-> sync and `held_accounts` are implemented; the device placeholder and the
-> auth-host interception are not.
+> sync and `held_accounts`, the device placeholder and the auth-host
+> interception, verified against the real Codex and grok CLIs.
 
 ## Overview
 
@@ -64,9 +64,10 @@ wait-out across all of a user's devices.
   traffic is encrypted even on an untrusted network.
 - **CA:** generated on first start, stored with mode `0600` on the proxy host,
   and rotated on request. The CA is **name-constrained** (RFC 5280 §4.2.1.10)
-  to the provider hosts the proxy intercepts (`api.anthropic.com`,
+  to the hosts the proxy intercepts (`api.anthropic.com`,
   `chatgpt.com`, `api.openai.com`, `generativelanguage.googleapis.com`,
-  `api.x.ai`, …). A leaked key then cannot impersonate other sites to the
+  `api.x.ai`, …, and the token endpoint hosts of held logins,
+  `auth.openai.com` and `auth.x.ai`). A leaked key then cannot impersonate other sites to the
   devices that trust it. The route table and the constraint list are generated
   from one source, so they cannot drift.
 - **Upstream credentials:** resolved from the server's credential store per
@@ -156,7 +157,7 @@ against that policy.
 
 ## Planned Changes
 
-### ◐ Single-holder ownership of rotating logins
+### ✓ Single-holder ownership of rotating logins
 
 _Implementation status:_ ✓ the holder record and `retired` status
 (`ah_credentials::HolderRecord`), the proxy's refresh of a held login with
@@ -173,9 +174,17 @@ retirement of copies and `remove` of retired copies, holder tombstones,
 `vault_device` / `vault_fingerprint` / `held_accounts` in the registration
 and `ah servers proxy status` (§ How a login reaches the proxy host through
 § Sync of held logins; Verification 4 and 6, in
-`crates/ah-cli/tests/held_login_custody_e2e.rs`). ☐ The device placeholder,
-the auth-host interception and `remote_proxy_ca_rotation_required` (§ What
-the device's agent sees; Verification 5 and 7).
+`crates/ah-cli/tests/held_login_custody_e2e.rs`). ✓ The device placeholder
+(`ah_credentials::held_placeholder`, the capture-session `placeholder`
+descriptor, the session-scoped configuration directory of
+`ah-cli`'s `agent::remote_llm_proxy::held_placeholder`), the auth-host
+interception (`llm_api_proxy::remote::auth_host`) and
+`remote_proxy_ca_rotation_required` (§ What the device's agent sees;
+Verification 5 and 7, in `crates/llm-api-proxy/tests/remote_held_logins.rs`
+and `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`). The real-binary
+checks changed two details of the design, recorded in § What the device's
+agent sees: the Codex placeholder carries the held login's ChatGPT account
+id, and the grok placeholder entry carries a `user_id` (Q27).
 
 **Problem.** The logins a fleet most wants to share are subscription logins
 whose refresh token rotates on every refresh, with reuse detection: a Codex
@@ -505,32 +514,59 @@ launch:
 
 A remote-mode launch whose capture session selects a held account receives,
 in the capture-session `201` answer, a `placeholder` descriptor with the
-login's non-secret shape (`{"shape": "codex-chatgpt", "plan_type": "plus"}`
-or `{"shape": "grok-oidc", "issuer": "https://auth.x.ai", "client_id": "…"}`).
-The adapter writes a placeholder login in the agent's own format into a
-**session-scoped** config directory (never the persistent AH-managed home,
-whose lineage the device keeps for its own non-remote launches), and the
-agent's credential variables are removed rather than set to the
-placeholder, because Codex prefers `CODEX_API_KEY` over `auth.json` and an
-API-key placeholder would send it to `api.openai.com` instead of the
-ChatGPT backend:
+login's non-secret shape (`{"shape": "codex-chatgpt", "plan_type": "plus",
+"account_id": "…"}` or `{"shape": "grok-oidc", "issuer": "https://auth.x.ai",
+"client_id": "…"}`); the device checks it (the shape matches the agent, the
+issuer is `https://auth.x.ai`, every value a short plain identifier) before
+writing anything. The adapter is given no API key, and `ah` writes a
+placeholder login in the agent's own format into a **session-scoped**
+configuration directory, never into the agent's own configuration directory
+in the persistent AH-managed home, whose lineage the device keeps for its
+own non-remote launches. The directory (`held-login-<id>`, mode `0700`)
+lives under `.agent-harbor/held-login/` of the agent's isolated session
+home, because Codex refuses to set up its helper commands (the `apply_patch`
+alias) for a `CODEX_HOME` under the system temporary directory
+(`codex-rs/arg0/src/lib.rs`), where the relay directory usually is; it
+links every other entry of the agent's own configuration directory, so
+settings, skills and session history stay the usual ones, and directories
+of sessions older than a week are removed by later launches. (A launch in
+the caller's own home uses the relay directory instead.) The agent's
+credential variables are removed rather than set to the placeholder,
+because Codex prefers `CODEX_API_KEY` over `auth.json` and an API-key
+placeholder would send it to `api.openai.com` instead of the ChatGPT
+backend:
 
 - **Codex** (`CODEX_HOME/auth.json`): `auth_mode` `chatgpt`,
-  `OPENAI_API_KEY` `null`, `tokens.refresh_token` and `tokens.account_id`
-  `ah-proxy-managed`, `last_refresh` the launch time, and `id_token` and
-  `access_token` unsigned JWT-shaped placeholders (header `{"alg":"none"}`,
-  a non-empty literal signature segment) whose payload has `exp` one year
-  ahead and, in the id token, the `chatgpt_plan_type` from the descriptor
-  and no e-mail or user id. Codex parses these claims without verifying a
-  signature, and refreshes only when the access token's `exp` is within five
-  minutes, so it never refreshes proactively during a session. The proxy
-  replaces `Authorization` and `ChatGPT-Account-ID` on every request, as it
-  does today.
+  `OPENAI_API_KEY` `null`, `tokens.refresh_token` `ah-proxy-managed`,
+  `tokens.account_id` the held login's ChatGPT account id from the
+  descriptor (`ah-proxy-managed` when the held login records none),
+  `last_refresh` the launch time, and `id_token` and `access_token` unsigned
+  JWT-shaped placeholders (header `{"alg":"none"}`, a non-empty literal
+  signature segment) whose payload has `exp` one year ahead and, in the id
+  token, the `chatgpt_plan_type` and `chatgpt_account_id` from the
+  descriptor and no e-mail or user id. Codex parses these claims without
+  verifying a signature, and refreshes only when the access token's `exp` is
+  within five minutes, so it never refreshes proactively during a session.
+  The account id must be the held login's: before a model request Codex
+  0.154 and later look it up in the backend's account list (`GET
+/backend-api/wham/accounts/check`, workspace routing discovery,
+  `codex-rs/app-server/src/request_processors/account_processor/workspace_routing.rs`),
+  which the backend answers for the held login, and fail with "selected
+  workspace missing from routing discovery" for any other id. It is a
+  workspace identifier, not a credential, and the proxy sends it upstream as
+  `ChatGPT-Account-ID` anyway. The proxy replaces `Authorization` and
+  `ChatGPT-Account-ID` on every request, as it does today.
 - **Grok** (`GROK_HOME/auth.json`): one `https://auth.x.ai::<client-id>`
   entry with `auth_mode` `oidc`, `key` an unsigned JWT-shaped placeholder,
   `refresh_token` `ah-proxy-managed`, `expires_at` one year ahead,
-  `create_time` the launch time, and `oidc_issuer` / `oidc_client_id` from
-  the descriptor (Q27).
+  `create_time` the launch time, `oidc_issuer` / `oidc_client_id` from the
+  descriptor, and `user_id` `ah-proxy-managed` (Q27: grok 1.0.52 refuses an
+  entry without `user_id` and then reports "Not signed in"; it sends the
+  value nowhere, so a placeholder suffices). grok uses only the entry keyed
+  by its own client id (`b1a00492-073a-47ea-816f-4c329264a828` for the
+  default `grok login` of grok 1.0.52, observed in its device-code request
+  to a simulated issuer); a held login carries it, since that login was made
+  by grok.
 - **The placeholder is never imported.** The managed-home re-import and the
   host-credential import treat a login whose refresh token is
   `ah-proxy-managed` as placeholder material, as they already treat a
@@ -558,10 +594,11 @@ proxy:
   `remote_proxy_device_refresh_token_refused`, without forwarding it: a real
   refresh token on a device is a copy that should have been retired, and the
   log entry names the device and account;
-- forwards `GET` of the issuer's OpenID discovery document and JWKS without
-  any credential (they carry none), rewriting a `token_endpoint` that names
-  another host to a path on the issuer host, so the refresh stays on an
-  intercepted host;
+- answers `GET` of the issuer's OpenID discovery document and JWKS by
+  fetching them from the issuer (or its `--route`) itself, without any
+  header of the agent's (they carry no credential), rewriting a
+  `token_endpoint` or `jwks_uri` that names another host to the same path on
+  the issuer host, so the refresh stays on an intercepted host;
 - refuses everything else (authorization, device-code and revocation
   requests) with `403` `remote_proxy_auth_host_refused`. A login is never
   performed through the proxy; it is performed on the proxy host.
@@ -569,8 +606,15 @@ proxy:
 **After an upstream `401`** (Q21): Codex's recovery first reloads
 `auth.json`, finds it unchanged, and retries the request; that retry
 already carries the refreshed token. Only a second `401` makes it send the
-placeholder refresh grant. Grok refreshes and retries once. Either way the
-retry is injected with the token the proxy's refresh committed.
+placeholder refresh grant. grok 1.0.52 re-reads its login, finds an
+unexpired token and retries with it ("adopting instead of consuming RT"),
+without any request to `auth.x.ai`. Either way the retry is injected with
+the token the proxy's refresh committed. Both agents send their refresh
+grant otherwise only when the placeholder falls inside their refresh window
+(Codex five minutes, grok 300 seconds before expiry), which a one-year
+placeholder does not during a session; grok then also fetches the issuer's
+discovery document. All of this was observed with the real CLIs
+(Verification 7).
 
 #### Sync of held logins
 
@@ -695,13 +739,20 @@ real-binary checks in § Verification confirm what the design relies on:
 
 - **Endpoint.** Issuer `https://auth.x.ai`; the token endpoint is discovered
   from `{issuer}/.well-known/openid-configuration` (`oidc/protocol.rs`);
-  overridable by `GROK_OAUTH2_ISSUER` / `GROK_OIDC_ISSUER`. The default client
-  id was not found in the binary; the stored entry's `oidc_client_id` is
-  used.
+  overridable by `GROK_OAUTH2_ISSUER` / `GROK_OIDC_ISSUER`. The default
+  `grok login` is the OAuth2 flow at `auth.x.ai` with client id
+  `b1a00492-073a-47ea-816f-4c329264a828` (observed in its device-code
+  request; overridable by `GROK_OAUTH2_CLIENT_ID`), stored as an
+  `https://auth.x.ai::<client-id>` entry with `auth_mode` `oidc` and the
+  fields `key`, `refresh_token`, `expires_at`, `create_time`, `user_id`
+  (required), `email`, `oidc_issuer` and `oidc_client_id`. The proxy uses
+  the stored entry's `oidc_client_id`.
 - **Trigger.** A background task refreshes at `expires_at` minus
   `GROK_AUTH_EARLY_INVALIDATION_SECS` (default 300; `manager.rs`,
-  `start_proactive_refresh`); on a `401` it refreshes and retries once
-  (`recovery.rs`). No evidence that the JWT `exp` drives refresh.
+  `start_proactive_refresh`); on a `401` it re-reads its login and retries
+  (`recovery.rs`), refreshing only when the stored token is expired or
+  inside that window (observed, Verification 7). No evidence that the JWT
+  `exp` drives refresh.
 - **Rotation.** Built for single-use refresh tokens: it re-reads
   `auth.json` under `auth.json.lock` before refreshing and adopts a sibling's
   token (`refresh/oidc_refresher.rs`, `manager/refresh_chain.rs`: "returning
@@ -711,15 +762,24 @@ real-binary checks in § Verification confirm what the design relies on:
 
 #### Verification
 
-Integration tests the implementation must add. Items 1-3 are implemented in
+Integration tests of the implementation. Items 1-3 are implemented in
 `crates/llm-api-proxy/tests/remote_held_logins.rs`
 (`two_devices_share_held_logins_over_many_refresh_cycles_without_reuse`,
 `rejected_and_failed_refreshes_are_diagnosed`,
 `upstream_401_refreshes_the_held_login_and_is_passed_through`,
 `restart_mid_refresh_keeps_the_token_pair`, and
 `rotating_logins_not_held_here_are_still_refused` for the Q10 refusal that
-stays), with the device side covered by test clients until the placeholder
-exists. In item 2, the `ah credentials list` / `status` display is covered by
+stays), with the device side played by test clients. Item 5 is
+`device_agent_refresh_is_answered_by_the_proxy_and_never_forwarded` (proxy
+side, with test clients) and
+`e2e_held_login_launch_writes_the_placeholder_and_scrubs_credentials`
+(`crates/ah-cli/tests/held_login_remote_launch_e2e.rs`: the real `ah agent
+start` launch path with a stand-in agent), plus
+`held_logins_need_a_ca_that_permits_the_auth_hosts` for Q26; item 7 is
+`e2e_real_codex_cli_runs_on_a_held_login_and_its_refresh_never_reaches_the_provider`
+and
+`e2e_real_grok_cli_runs_on_a_held_login_and_its_refresh_never_reaches_the_provider`
+in the same file. In item 2, the `ah credentials list` / `status` display is covered by
 unit tests (`list_labels_show_held_and_retired_accounts`,
 `held_logins_show_their_custody_state_in_the_credential_column`), and
 `ah servers proxy status` waits for `held_accounts`. Simulated providers are
@@ -763,13 +823,19 @@ token presented.
    still has a registry copy is refused by `push` with
    `credential_held_by_llm_proxy`, and its `pull` retires the copy (renamed,
    `status = "retired"`, nothing deleted) until `ah credentials remove`.
-5. **The agent's own refresh never reaches the provider.** With the device's
-   placeholder, a forced `401` makes the agent send its refresh grant; the
-   proxy answers it, the simulator's token endpoint receives no request
-   carrying the placeholder, and a refresh grant with a non-placeholder token
-   is refused with `remote_proxy_device_refresh_token_refused` and not
-   forwarded. Authorization and revocation requests to the auth hosts get
-   `remote_proxy_auth_host_refused`.
+5. ✓ **The agent's own refresh never reaches the provider.** With the
+   device's placeholder, a forced `401` makes the agent send its refresh
+   grant; the proxy answers it, the simulator's token endpoint receives no
+   request carrying the placeholder, and a refresh grant with a
+   non-placeholder token is refused with
+   `remote_proxy_device_refresh_token_refused` and not forwarded.
+   Authorization, device-code and revocation requests to the auth hosts get
+   `remote_proxy_auth_host_refused`, a held login that needs a login answers
+   the placeholder refresh with its `502` code, and grok's discovery is
+   answered with its token endpoint on `auth.x.ai`. On the device, the
+   launch writes the placeholder into a session-scoped directory, removes
+   every credential variable, and leaves no real token in any file
+   (followed through the directory's links), the environment or the argv.
 6. **Handover.** `push --include-rotating` from a device of the proxy's
    vault: refused while a session uses the account; without a terminal it
    changes nothing and lists the native copy; with confirmation it retires
@@ -778,15 +844,29 @@ token presented.
    custody, leaves tombstones and serves the login. `add` and `import` on a
    proxy store take custody directly; `import` without a terminal changes
    nothing.
-7. **Real binaries against the simulated provider.** Codex CLI and grok CLI
-   launched in remote mode with a held account: each starts with the
-   placeholder (Codex in ChatGPT mode, reaching the simulated
-   `chatgpt.com/backend-api/codex`), completes requests across several
-   proxy-side refreshes, recovers from a forced upstream `401` through its own
-   recovery path, and never refreshes proactively. Grok's check also settles
-   Q27 (whether the placeholder entry needs principal fields) and that it
-   does not clear the placeholder after the proxy's refresh answer. When a
-   binary is absent the test skips with a message naming it.
+7. ✓ **Real binaries against the simulated provider.** Codex CLI and grok
+   CLI launched in remote mode (`ah agent start`) with a held account: each
+   starts with the placeholder (Codex in ChatGPT mode, reaching the
+   simulated `chatgpt.com/backend-api/codex`), completes requests across
+   several proxy-side refreshes, recovers from forced upstream `401`s
+   through its own recovery path, and never refreshes proactively with the
+   one-year placeholder. A second launch with a placeholder inside the
+   agent's refresh window (the test seam
+   `_AH_TEST_HELD_PLACEHOLDER_LIFETIME_SECS`) drives the agent's own refresh
+   grant, which the proxy answers; the agent stores the one-year answer and
+   keeps its login. Grok's check also settled Q27. When a binary is absent
+   (`AH_CODEX_BINARY` / `AH_GROK_BINARY`, else `PATH`; grok older than 1.0
+   counts as absent) the test skips with a message naming it, and
+   `AH_TEST_REQUIRE_REAL_AGENTS=1` makes that a failure. Observed on
+   2026-10-22 with Codex 0.162.1 and 0.154.0 and grok 1.0.52: Codex's two
+   `401`s were followed by one `POST auth.openai.com/oauth/token` answered by
+   the proxy and a served retry; grok recovered from three `401`s without
+   contacting `auth.x.ai`, and with the near-expiry placeholder sent one
+   discovery `GET` and one grant, both answered. Codex's only connection
+   outside the intercepted hosts was its metrics export to `ab.chatgpt.com`,
+   which the relay tunnels directly; the test turns Codex analytics off in
+   the device's Codex configuration so that it reaches no real host, and
+   fails if the relay tunnels any connection of either agent directly.
 
 ## Open Questions
 
@@ -885,6 +965,13 @@ credentials remove`. Moving custody to another proxy host is the same
   placeholder is answered with a new placeholder and never forwarded
   ([§ What the device's agent sees](#what-the-devices-agent-sees)).
 
+  _Amended (2026-10-22, real-binary check):_ the Codex placeholder carries
+  the held login's ChatGPT account id (in the descriptor's `account_id`),
+  because Codex's workspace routing discovery fails for any account id the
+  backend does not list for the held login; the placeholder is written under
+  the agent's session home rather than the system temporary directory, so
+  Codex keeps its helper commands.
+
 - **Upstream `401` for a held login.**
 
   _Resolved (Q21):_ the proxy refreshes (or joins the refresh in flight) and
@@ -942,17 +1029,17 @@ credentials remove`. Moving custody to another proxy host is the same
   the CA's name constraints. A proxy whose current CA predates that keeps
   serving everything else and refuses a capture session for a held Codex or
   Grok account with `remote_proxy_ca_rotation_required` until the operator
-  runs `serve-remote rotate-ca`.
+  runs `serve-remote rotate-ca`. Such a CA routes neither auth host, and a
+  `CONNECT` to one is refused with the same code.
 
 - **Grok placeholder shape.**
 
-  _Resolved (Q27), to be confirmed by the real-binary test:_ grok is closed
-  source, so whether grok 1.0.52 accepts a placeholder entry without
-  principal fields cannot be read from code. The placeholder carries no
-  personal fields; if the real-binary check shows grok needs them, the
-  capture session supplies the held entry's non-secret principal fields
-  (`principal_type`, `principal_id`, `team_id`) and never `email` or a
-  name.
+  _Resolved (Q27), confirmed by the real-binary test:_ grok 1.0.52 refuses
+  an entry without `user_id` (serde "missing field `user_id`", then "Not
+  signed in") and needs no other principal field (`principal_type`,
+  `principal_id`, `team_id`). It sends `user_id` nowhere, so the placeholder
+  carries `user_id` `ah-proxy-managed` rather than the held login's
+  principal, and still no `email` or name.
 
 ## Key Integration Tests
 

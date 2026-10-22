@@ -10,6 +10,8 @@
 //! - [`state`]: the CA state directory (`ca.pem`, `ca-key.pem`, `ca.json`),
 //!   generated once and replaced by rotation.
 //! - [`auth`]: device-token authentication ([`auth::DeviceTokenVerifier`]).
+//! - [`auth_host`]: the proxy's own answers on the token endpoint hosts of
+//!   held logins (placeholder refreshes, issuer discovery, refusals).
 //! - [`capture`]: capture sessions — the device's account selection and the
 //!   per-session request logs.
 //! - [`injection`]: upstream credential injection from the proxy host's own
@@ -24,6 +26,7 @@
 //!   registration (the vault device and the rotating logins held here).
 
 pub mod auth;
+pub mod auth_host;
 pub mod ca;
 pub mod capture;
 pub mod custody;

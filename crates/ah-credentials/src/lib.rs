@@ -22,6 +22,7 @@ pub mod error;
 pub mod forwarding_setup;
 pub mod health;
 pub mod held;
+pub mod held_placeholder;
 pub mod inbound_address;
 pub mod kind;
 pub mod limit_reset;
