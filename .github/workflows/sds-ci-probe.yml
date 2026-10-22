@@ -1,12 +1,32 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Throwaway CI probe for Sensitive Data Sources (SDS2 Windows, SDS5 macOS).
-# The full ci.yml Windows shards on PR #660 timed out in `yarn install` and the
-# Playwright install before any Rust step ran, so this runs only the SDS
+# Throwaway CI probe for Sensitive Data Sources: SDS2 (SQLCipher) on Windows,
+# SDS5 (ah-ipc, ah-sandbox-macos) on macOS, and SDS6 (step-up, read budgets,
+# masking, audit: ah-user-presence and the ah-rest-server `data_access` tests)
+# on both. The full ci.yml Windows shards on PR #660 timed out in `yarn install`
+# and the Playwright install before any Rust step ran, so this runs only the SDS
 # suites, with no JS, Playwright or WinFsp setup. The setup steps are copied
 # from ci.yml's `test-rust-windows` and `test` (aarch64-darwin) jobs. It lives
 # only on the `sds-ci-probe` branch and is never merged.
+#
+# Windows, after run 39533777883 timed out at 150 minutes on a cold ephemeral
+# runner (41 minutes deriving the dev environment, then 90 minutes inside
+# `just test-sqlcipher-compat` with not one line of output, and no cargo cache
+# saved because the job was cancelled):
+#   * the SQLCipher test binaries are built in their own step, with the exact
+#     compile arguments of the `test-sqlcipher-compat` recipe plus `--no-run`,
+#     so the build has its own duration and its own log;
+#   * the cargo cache is split into restore and save, and the save runs
+#     `if: always()` right after that build, so a later timeout or failure
+#     still leaves the next run a warm target directory;
+#   * every `dev-exec` command goes through `dev-exec-visible`, which sends the
+#     child's output to a log file and streams that file into the job log with
+#     a heartbeat. In the timed-out run the engine's own progress lines reached
+#     the log and nothing the child `just` printed did -- not even the first
+#     line `run-test-suite.sh` echoes -- so the wrapper also prints one stdout
+#     and one stderr line straight through `repro exec`, recording whether
+#     inherited handles reach the job log at all.
 
 name: SDS CI probe
 
@@ -30,10 +50,13 @@ jobs:
       fallback: '["self-hosted","windows","x64"]'
 
   sqlcipher-windows:
-    name: SDS2 SQLCipher compat | windows-x64
+    name: SDS2 SQLCipher compat + SDS6 | windows-x64
     needs: [choose-windows-runner]
     runs-on: ${{ fromJson(needs.choose-windows-runner.outputs.runs_on) }}
-    timeout-minutes: 150
+    # 330 minutes for a cold SQLCipher build at `--build-jobs 1` plus its test
+    # run, and the rest for the two SDS6 steps; still below the 360-minute
+    # ceiling of a GitHub-hosted job.
+    timeout-minutes: 355
 
     env:
       AH_DEV_MODE: '1'
@@ -172,8 +195,12 @@ jobs:
             }
           }
 
-      - name: Cache Cargo build artifacts
-        uses: actions/cache@v4
+      # Same key scheme as ci.yml's `test-rust-windows` cache. Split into
+      # restore and save so the save can run after the build below even when a
+      # later step fails or the job times out.
+      - name: Restore Cargo build artifacts
+        id: cargo-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~\.cargo\registry\index
@@ -189,9 +216,133 @@ jobs:
       - name: Install a native Windows perl for the vendored OpenSSL build
         uses: ./.github/actions/setup-strawberry-perl
 
+      # `dev-exec-visible <label> <command...>` runs the command through
+      # `dev-exec` with its output redirected to target/sds-probe-logs/<label>.log
+      # and streams that file into this job's log every 15 seconds, printing a
+      # heartbeat when nothing new arrived. The redirection happens inside the
+      # dev-exec child, so the command and everything it starts write to a file
+      # handle of their own instead of relying on `repro exec` passing the job's
+      # pipes down. Before redirecting, it prints one line to stdout and one to
+      # stderr through `repro exec` unchanged: whether those two lines appear
+      # is the evidence for or against the inherited-handle loss.
+      - name: Install the dev-exec-visible wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          helper_dir="$(cygpath -u "$RUNNER_TEMP")/sds-probe-bin"
+          mkdir -p "$helper_dir"
+          cat >"$helper_dir/dev-exec-visible" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ $# -lt 2 ]]; then
+            echo "usage: dev-exec-visible <label> <command> [args...]" >&2
+            exit 64
+          fi
+          label="$1"
+          shift
+          log_dir="$(cygpath -m "$GITHUB_WORKSPACE")/target/sds-probe-logs"
+          mkdir -p "$log_dir"
+          log="$log_dir/$label.log"
+          : >"$log"
+          echo "sds-probe: $label: $*"
+          echo "sds-probe: $label: streaming $log"
+          # The child script is a fixed string; the log path and the command
+          # travel as its positional parameters, so no argument is re-parsed.
+          dev-exec bash -c '
+            log="$1"
+            shift
+            echo "sds-probe: inherited stdout of the dev-exec child reaches the job log"
+            echo "sds-probe: inherited stderr of the dev-exec child reaches the job log" >&2
+            exec >>"$log" 2>&1
+            echo "sds-probe: dev env active; running: $*"
+            exec "$@"
+          ' dev-exec-visible "$log" "$@" &
+          child=$!
+          offset=0
+          flush() {
+            local size
+            size=$(wc -c <"$log")
+            if ((size > offset)); then
+              tail -c "+$((offset + 1))" "$log" | head -c "$((size - offset))"
+              offset=$size
+              return 0
+            fi
+            return 1
+          }
+          started=$SECONDS
+          while kill -0 "$child" 2>/dev/null; do
+            sleep 15
+            if ! flush; then
+              echo "sds-probe: $label: still running after $(((SECONDS - started) / 60)) min, no new output"
+            fi
+          done
+          status=0
+          wait "$child" || status=$?
+          flush || true
+          echo "sds-probe: $label: exit status $status after $(((SECONDS - started) / 60)) min"
+          exit "$status"
+          EOF
+          chmod +x "$helper_dir/dev-exec-visible"
+          cygpath -w "$helper_dir" >>"$GITHUB_PATH"
+
+      # Exactly what `just test-sqlcipher-compat` compiles: the recipe's
+      # run-test-suite.sh wrapper, its CARGO_DEBUG_ENV defaults
+      # (CARGO_PROFILE_DEV_DEBUG=0, CARGO_INCREMENTAL=0), its Windows
+      # `--build-jobs 1`, package, targets and nextest profile, and the test
+      # step's `--locked`, plus `--no-run`. The `-E` filter, `--no-tests` and
+      # `--retries` only select and run tests, so they are left to the test
+      # step; the recipe's CI_SKIP_TRACKER_WORKSPACE_ROOT is read at run time,
+      # not compile time. A difference in the compile inputs would make the
+      # test step rebuild instead of reusing these binaries.
+      - name: Build the SQLCipher compatibility test binaries (SDS2)
+        shell: bash
+        run: >-
+          dev-exec-visible sqlcipher-build
+          ./scripts/run-test-suite.sh
+          env CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+          cargo nextest run --build-jobs 1 -p ah-local-db --profile single
+          --lib --test sqlcipher_compat --locked --no-run
+
+      - name: Save Cargo build artifacts
+        # After the build, whatever happened to it: a partial target directory
+        # still saves most of the next cold build. Skipped on an exact hit,
+        # because a saved cache key cannot be overwritten.
+        if: ${{ always() && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\git\db
+            ~\.cargo\git\checkouts
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
       - name: Run SQLCipher compatibility spike (SDS2)
         shell: bash
-        run: dev-exec just test-sqlcipher-compat --locked --retries 0
+        run: dev-exec-visible sqlcipher-test just test-sqlcipher-compat --locked --retries 0
+
+      # SDS6. `if: always()` so a failed or skipped SQLCipher step does not hide
+      # the SDS6 verdict, nor one SDS6 step the other. `--no-tests=fail`: a
+      # renamed test cannot pass as a run of nothing.
+      - name: SDS6 ah-user-presence package suite
+        if: always()
+        shell: bash
+        run: dev-exec-visible sds6-user-presence just test-rust-package-focused ah-user-presence --locked --retries 0 --no-tests=fail
+
+      # The step-up integration tests and the unit tests under
+      # src/data_access/ (step_up, budget, masking). `--lib --test` keeps cargo
+      # from building the crate's other integration-test binaries. The filter
+      # uses the contains matcher `~` rather than a regex, so no argument
+      # carries a `/` for MSYS to rewrite on its way to a native executable.
+      - name: SDS6 ah-rest-server data_access tests
+        if: always()
+        shell: bash
+        run: >-
+          dev-exec-visible sds6-data-access
+          just test-rust-package-focused ah-rest-server --locked --retries 0 --no-tests=fail
+          --lib --test data_access_step_up
+          -E 'binary(=data_access_step_up) | test(~data_access::)'
 
       - name: Upload test results
         if: always()
@@ -201,14 +352,15 @@ jobs:
           path: |
             target/nextest/single/junit.xml
             target/test-logs/
+            target/sds-probe-logs/
             .ci-skipped-tests/
           if-no-files-found: ignore
           include-hidden-files: true
 
   sds5-macos:
-    name: SDS5 ah-ipc + ah-sandbox-macos | aarch64-darwin
+    name: SDS5 + SDS6 | aarch64-darwin
     runs-on: [self-hosted, nix-darwin]
-    timeout-minutes: 120
+    timeout-minutes: 180
 
     env:
       AH_DEV_MODE: '1'
@@ -299,6 +451,21 @@ jobs:
       - name: Full ah-sandbox-macos package suite
         if: ${{ !cancelled() }}
         run: just test-rust-package-focused ah-sandbox-macos --locked --retries 0
+
+      # SDS6: step-up, read budgets, masking and audit.
+      - name: SDS6 ah-user-presence package suite
+        if: ${{ !cancelled() }}
+        run: just test-rust-package-focused ah-user-presence --locked --retries 0 --no-tests=fail
+
+      # The step-up integration tests and the unit tests under
+      # src/data_access/; `--lib --test` keeps cargo from building the crate's
+      # other integration-test binaries. Same filter as the Windows job.
+      - name: SDS6 ah-rest-server data_access tests
+        if: ${{ !cancelled() }}
+        run: >-
+          just test-rust-package-focused ah-rest-server --locked --retries 0 --no-tests=fail
+          --lib --test data_access_step_up
+          -E 'binary(=data_access_step_up) | test(~data_access::)'
 
       - name: Upload test logs
         if: failure()
