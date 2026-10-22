@@ -2124,6 +2124,11 @@ mod tests {
     /// @tag notifications
     /// @tag agent-notification-channel
     /// @tag unit
+    ///
+    /// Unix-only: it binds a `notification_drain::NotificationDrainEndpoint`
+    /// via `read_only_pool`'s sibling helper below, which exists only on
+    /// Unix, so the Windows test build did not compile.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_own_monitor_whose_delivery_record_is_not_confirmed_writes_nothing() {
         use ah_domain_types::proxy_note::PROXY_INJECT_READER;

@@ -11,6 +11,7 @@
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
 pub mod account_limits;
+pub mod cdp_enrollment;
 pub mod cdp_mint;
 pub mod claude;
 pub mod claude_email_login;
@@ -73,9 +74,11 @@ pub use email_link::{
     InboundEmailSource, PendingLinkStore, PolledLinkInbox, RecordingInboundSource,
 };
 pub use enrollment::{
-    EnrollFactor, EnrollPurpose, EnrolledFactor, EnrollmentInputs, EnrollmentIntent,
-    EnrollmentOutcome, LoginDriverMinter, PasskeyInputs, PasskeyRegistrar, PasskeyRegistration,
-    SetupTokenMinter, perform_enrollment,
+    CreatedPasskey, EnrollFactor, EnrollPurpose, EnrolledFactor, EnrollmentInputs,
+    EnrollmentIntent, EnrollmentOutcome, LoginDriverMinter, LoginMailboxRegistrar, MintAndRegister,
+    PasskeyCeremony, PasskeyCeremonyRequest, PasskeyInputs, PasskeyRegistrar, PasskeyRegistration,
+    RegisteredLoginMailbox, SetupTokenMinter, TotpSetupCeremony, complete_login_enrollment,
+    perform_enrollment,
 };
 pub use error::{Error, Result};
 pub use health::{

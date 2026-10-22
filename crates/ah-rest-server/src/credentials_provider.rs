@@ -293,22 +293,6 @@ pub trait CredentialsProvider: Send + Sync {
     /// provider has no reset.
     async fn reset(&self, owner: &CredentialOwner, id: &str)
     -> Result<ResetOutcome, ProviderError>;
-
-    /// Enroll or update a credential record from a completed interactive login
-    /// request and its hard-credential enrollment intent.
-    async fn enroll_from_login(
-        &self,
-        owner: &CredentialOwner,
-        provider: &str,
-        profile_path: &str,
-        factors: Vec<(String, String)>,
-        mint_token: bool,
-    ) -> Result<CredentialHealthView, ProviderError> {
-        let _ = (owner, provider, profile_path, factors, mint_token);
-        Err(ProviderError::Unsupported(
-            "login enrollment is not supported by this credentials provider".to_string(),
-        ))
-    }
 }
 
 // ============================================================================
@@ -893,97 +877,6 @@ impl CredentialsProvider for InMemoryCredentialsProvider {
                 reset: true,
             }
         })
-    }
-
-    async fn enroll_from_login(
-        &self,
-        owner: &CredentialOwner,
-        provider: &str,
-        profile_path: &str,
-        factors: Vec<(String, String)>,
-        mint_token: bool,
-    ) -> Result<CredentialHealthView, ProviderError> {
-        let now = Utc::now();
-        let canonical = match provider.trim().to_ascii_lowercase().as_str() {
-            "chatgpt" | "openai" | "codex" => "chatgpt",
-            "claude" | "anthropic" => "claude",
-            "gemini" | "google" => "gemini",
-            "cursor" => "cursor",
-            "grok" | "xai" => "grok",
-            _ => "claude",
-        };
-        let agent = match canonical {
-            "chatgpt" => AgentSoftware::Codex,
-            "claude" => AgentSoftware::Claude,
-            "gemini" => AgentSoftware::Gemini,
-            "cursor" => AgentSoftware::Cursor,
-            "grok" => AgentSoftware::Grok,
-            _ => AgentSoftware::Claude,
-        };
-        let kind = if mint_token {
-            CredentialKind::LongLivedIssuedToken
-        } else if !factors.is_empty() {
-            CredentialKind::RotatingToken
-        } else {
-            CredentialKind::BrowserSession
-        };
-        let cred_id = format!("cred-{canonical}-enrolled");
-        let account = profile_path
-            .rsplit(['/', '\\'])
-            .find(|s| !s.is_empty())
-            .map(|s| format!("{s}-enrolled"))
-            .unwrap_or_else(|| format!("{canonical}-enrolled"));
-        let factor_views: Vec<FactorView> = factors
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (fkind, autonomy))| FactorView {
-                id: format!("factor-{canonical}-{}", idx + 1),
-                kind: fkind,
-                autonomy,
-                created_at: now,
-            })
-            .collect();
-        let lineage = Lineage {
-            executor: if kind.is_shared() {
-                None
-            } else {
-                Some("local".to_string())
-            },
-            expires_at: Some(now + Duration::minutes(15)),
-            reactive_unauthorized: true,
-            mint_count: Some(0),
-            last_refresh: None,
-            rotation_policy: None,
-            state: LineageState::Healthy,
-        };
-
-        let mut records = self.records.lock().expect("credentials lock");
-        if let Some(existing) = records.iter_mut().find(|r| r.id == cred_id && &r.owner == owner) {
-            existing.account = account;
-            existing.agent = agent;
-            existing.kind = kind;
-            existing.lineages = vec![lineage];
-            existing.factors = factor_views;
-            existing.reset_supported = canonical == "chatgpt";
-            return Ok(existing.to_view(now));
-        }
-
-        let record = CredentialRecord {
-            owner: owner.clone(),
-            id: cred_id,
-            account,
-            agent,
-            kind,
-            lineages: vec![lineage],
-            factors: factor_views,
-            browser_session: None,
-            login_base_url: None,
-            reset_supported: canonical == "chatgpt",
-            secret: format!("enrolled-hard-seed-{}", uuid::Uuid::now_v7()),
-        };
-        let view = record.to_view(now);
-        records.push(record);
-        Ok(view)
     }
 }
 
