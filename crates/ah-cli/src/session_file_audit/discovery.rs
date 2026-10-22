@@ -26,6 +26,14 @@
 //! release channels ran. Its files are planned together through
 //! [`OpenCodeSessionIndex`], which keeps one copy per session; every other
 //! copy is counted as `duplicate-copy`, never audited a second time.
+//!
+//! A store file that is, by its name and place, no session (Claude Code's
+//! workflow journal, Grok's search index, Gemini CLI's project marker; see
+//! `ah_agents::session_watchers::store_layout`) is never planned, and is
+//! counted as `not-a-session:<what it is>`. A Grok session directory with a
+//! `summary.json` and no transcript is settled here from its summary
+//! ([`plan_grok_transcriptless`]): empty when it counts no message, a failure
+//! otherwise.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -33,7 +41,10 @@ use std::time::{Duration, SystemTime};
 
 use ah_agents::agy_session::source::{AgyDataRoots, AgyResolveOptions};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
-use ah_agents::session_watchers::{GooseSessionWatcher, OpenCodeSessionCopy, OpenCodeSessionIndex};
+use ah_agents::session_watchers::{
+    GooseSessionWatcher, OpenCodeSessionCopy, OpenCodeSessionIndex,
+    grok_sessions_without_transcript, non_session_store_file,
+};
 
 use super::session_audit::{AuditJob, SessionAudit, SessionOutcome};
 use super::structure::{self, UNRECORDED_VERSION, file_extension};
@@ -205,7 +216,10 @@ pub(crate) fn plan(
                 continue;
             }
             *plan.store_dirs_present.entry(agent).or_default() += 1;
-            count_files_by_extension(&dir, plan.store_files.entry(agent).or_default());
+            census_store_files(&mut plan, agent, &dir);
+            if agent == SessionFileAgent::Grok {
+                plan_grok_transcriptless(&mut plan, &dir, context);
+            }
             let discovered = match discover_session_files_with(
                 &dir,
                 discovery_filter(agent),
@@ -480,12 +494,95 @@ fn plan_file(
     }
 }
 
+/// Take the census of `agent`'s store directory `dir`: count its files by
+/// extension ([`count_files_by_extension`]), and count each of its files that
+/// is, by its name and place, none of `agent`'s sessions
+/// ([`non_session_store_file`]) as skipped with the reason
+/// `not-a-session:<what it is>`. Discovery never plans those files; counting
+/// them says they were seen, and why they were not read.
+fn census_store_files(plan: &mut Plan, agent: SessionFileAgent, dir: &Path) {
+    let agent_type = agent.to_agent_type();
+    let mut not_sessions: Vec<&'static str> = Vec::new();
+    count_files_by_extension(dir, plan.store_files.entry(agent).or_default(), |path| {
+        if let Some(kind) = non_session_store_file(path).filter(|kind| kind.agent() == agent_type) {
+            not_sessions.push(kind.reason());
+        }
+    });
+    for reason in not_sessions {
+        plan.skip(agent, format!("not-a-session:{reason}"));
+    }
+}
+
+/// Plan Grok's session directories that hold a `summary.json` and no
+/// transcript ([`grok_sessions_without_transcript`]); those with a transcript
+/// are planned from it. Grok writes the summary when a session starts and
+/// the transcript with its first message, so a summary whose message counts
+/// are zero is an `empty` session (classified as test pollution by its
+/// working directory, as an empty store session is). A summary that counts
+/// messages without a transcript is a lost transcript, and a summary that
+/// cannot be read says nothing about one: both are failures
+/// (`read:transcript-missing`, `read:summary-unreadable`), never dropped. A
+/// summary written to within the [`QUIET_PERIOD`] is left out as `active`.
+fn plan_grok_transcriptless(plan: &mut Plan, sessions_root: &Path, context: &PlanContext<'_>) {
+    let agent = SessionFileAgent::Grok;
+    let sessions = match grok_sessions_without_transcript(sessions_root) {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            let class = discovery_error_class(&anyhow::Error::new(error));
+            plan.skip(agent, format!("discovery-error:{class}"));
+            return;
+        }
+    };
+    for session in sessions {
+        let Ok(metadata) = std::fs::metadata(&session.summary_path) else {
+            plan.skip(agent, "vanished");
+            continue;
+        };
+        if modified_within(&session.summary_path, false, context.now, QUIET_PERIOD) {
+            plan.skip(agent, "active");
+            continue;
+        }
+        let (outcome, pollution) = match &session.summary {
+            Ok(summary) if !summary.holds_messages() => {
+                let mut facts = PollutionFacts::default();
+                if let Some(cwd) = &summary.cwd {
+                    facts.add_cwd(Path::new(cwd));
+                }
+                (SessionOutcome::Empty, context.roots.classify(&facts))
+            }
+            Ok(_) => (
+                SessionOutcome::ParseFailed {
+                    class: "read:transcript-missing".to_string(),
+                },
+                None,
+            ),
+            Err(_) => (
+                SessionOutcome::ParseFailed {
+                    class: "read:summary-unreadable".to_string(),
+                },
+                None,
+            ),
+        };
+        plan.settled.push(AuditedSession {
+            agent,
+            path: session.summary_path,
+            bytes: metadata.len(),
+            lossy: false,
+            audit: SessionAudit::ended(UNRECORDED_VERSION.to_string(), pollution, outcome),
+        });
+    }
+}
+
 /// Count the files under `dir` by extension (lower-cased; `<none>`; an
 /// extension not in the known list is `<other>`, see
-/// [`file_extension`]), without following symlinks. Names are never kept:
-/// they may be named after a working directory or a prompt, and so may the
-/// part of a name after its last dot.
-fn count_files_by_extension(dir: &Path, counts: &mut BTreeMap<String, u64>) {
+/// [`file_extension`]), without following symlinks, and show each file's
+/// path to `visit`. Names are never kept: they may be named after a working
+/// directory or a prompt, and so may the part of a name after its last dot.
+fn count_files_by_extension(
+    dir: &Path,
+    counts: &mut BTreeMap<String, u64>,
+    mut visit: impl FnMut(&Path),
+) {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -498,8 +595,9 @@ fn count_files_by_extension(dir: &Path, counts: &mut BTreeMap<String, u64>) {
             if file_type.is_dir() {
                 stack.push(entry.path());
             } else if file_type.is_file() {
-                let extension = entry
-                    .path()
+                let path = entry.path();
+                visit(&path);
+                let extension = path
                     .extension()
                     .map(|extension| file_extension(&extension.to_string_lossy()).to_string())
                     .unwrap_or_else(|| "<none>".to_string());
@@ -826,6 +924,252 @@ mod tests {
         assert_eq!(plan.settled[0].audit.version, "1.1.23", "{}", log.hint());
         assert!(
             matches!(plan.settled[0].audit.outcome, SessionOutcome::Empty),
+            "{}",
+            log.hint()
+        );
+    }
+
+    fn settled_plan(agent: SessionFileAgent, home: &Path) -> Plan {
+        let later = SystemTime::now() + QUIET_PERIOD + Duration::from_secs(1);
+        plan(&[agent], &locations(home), &context(later))
+    }
+
+    /// FSA2 round D, FSA1 class 9: the workflow tool's journal beside the
+    /// sub-agent transcripts it starts is no session. The transcripts are
+    /// planned; the journal is counted as `not-a-session:workflow-journal`
+    /// (it used to be a job, refused as `read:no-events`).
+    #[test]
+    fn class9_claude_workflow_journal_is_counted_not_planned() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let project = home.path().join(".claude/projects/-w");
+        let session = "0b0e2f8e-0000-4000-8000-0000000000d9";
+        write(
+            &project.join(format!("{session}.jsonl")),
+            "{\"type\":\"user\"}\n",
+        );
+        let workflow = project.join(session).join("subagents/workflows/wf_0b0e2f8e-d09");
+        write(
+            &workflow.join("agent-a0b0e2f8e00d9.jsonl"),
+            "{\"type\":\"user\"}\n",
+        );
+        write(
+            &workflow.join("journal.jsonl"),
+            "{\"type\":\"launched\"}\n{\"type\":\"started\",\"agentId\":\"a0b0e2f8e00d9\",\
+             \"key\":\"k\",\"label\":\"l\",\"phase\":\"p\"}\n",
+        );
+        let plan = settled_plan(SessionFileAgent::ClaudeCode, home.path());
+        let log = DiscoveryTestLog::new("class9-claude-workflow-journal");
+        log.plan(&plan);
+        let mut names: Vec<_> = plan
+            .jobs
+            .iter()
+            .filter_map(|job| {
+                job.job.path.file_name().map(|name| name.to_string_lossy().into_owned())
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                format!("{session}.jsonl"),
+                "agent-a0b0e2f8e00d9.jsonl".to_string()
+            ],
+            "{}",
+            log.hint()
+        );
+        assert!(plan.settled.is_empty(), "{}", log.hint());
+        assert_eq!(
+            plan.skipped,
+            BTreeMap::from([(
+                (
+                    SessionFileAgent::ClaudeCode,
+                    "not-a-session:workflow-journal".to_string()
+                ),
+                1
+            )]),
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// A synthetic Grok `summary.json` of session `id` in working directory
+    /// `cwd`, with the given message counts.
+    fn grok_summary(id: &str, cwd: &str, messages: u64, chat_messages: u64) -> String {
+        serde_json::json!({"info": {"id": id, "cwd": cwd}, "session_summary": "",
+            "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:01Z",
+            "num_messages": messages, "num_chat_messages": chat_messages,
+            "current_model_id": "grok-build", "chat_format_version": 1})
+        .to_string()
+    }
+
+    /// FSA2 round D, FSA1 class 11 (Grok): Grok writes a session directory's
+    /// `summary.json` when the session starts and its `chat_history.jsonl`
+    /// with the first message. A session directory with a transcript is a
+    /// job as before; one with only a summary whose message counts are zero
+    /// is an empty session (excluded as test pollution when its working
+    /// directory is a temporary one); a summary that counts messages without
+    /// a transcript, or that cannot be read, is a failure, never silently
+    /// dropped. `session_search.sqlite` is Grok's search index, counted as
+    /// no session. The old discovery saw only the transcript.
+    #[test]
+    fn class11_grok_summary_only_sessions_are_classified() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let sessions = home.path().join(".grok/sessions");
+        let cwd = sessions.join("%2Fwork%2Fproj");
+        let with_transcript = cwd.join("0b0e2f8e-0000-4000-8000-0000000000e1");
+        write(
+            &with_transcript.join("summary.json"),
+            &grok_summary("0b0e2f8e-0000-4000-8000-0000000000e1", "/work/proj", 2, 2),
+        );
+        write(
+            &with_transcript.join("chat_history.jsonl"),
+            "{\"type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n",
+        );
+        let empty = cwd.join("0b0e2f8e-0000-4000-8000-0000000000e2").join("summary.json");
+        write(
+            &empty,
+            &grok_summary("0b0e2f8e-0000-4000-8000-0000000000e2", "/work/proj", 0, 0),
+        );
+        let temporary_cwd = std::env::temp_dir().join("synthetic-grok-run");
+        let polluted = cwd.join("0b0e2f8e-0000-4000-8000-0000000000e3").join("summary.json");
+        write(
+            &polluted,
+            &grok_summary(
+                "0b0e2f8e-0000-4000-8000-0000000000e3",
+                &temporary_cwd.to_string_lossy(),
+                0,
+                0,
+            ),
+        );
+        let missing = cwd.join("0b0e2f8e-0000-4000-8000-0000000000e4").join("summary.json");
+        write(
+            &missing,
+            &grok_summary("0b0e2f8e-0000-4000-8000-0000000000e4", "/work/proj", 4, 2),
+        );
+        let unreadable = cwd.join("0b0e2f8e-0000-4000-8000-0000000000e5").join("summary.json");
+        write(&unreadable, "{\"info\":");
+        write(&sessions.join("session_search.sqlite"), "SQLite format 3\0");
+        let plan = settled_plan(SessionFileAgent::Grok, home.path());
+        let log = DiscoveryTestLog::new("class11-grok-summary-only");
+        log.plan(&plan);
+        let jobs: Vec<_> = plan.jobs.iter().map(|job| job.job.path.clone()).collect();
+        assert_eq!(
+            jobs,
+            vec![with_transcript.join("chat_history.jsonl")],
+            "{}",
+            log.hint()
+        );
+        let mut settled: Vec<_> = plan
+            .settled
+            .iter()
+            .map(|session| {
+                (
+                    session.path.clone(),
+                    session.audit.version.clone(),
+                    session.audit.pollution.is_some(),
+                    format!("{:?}", session.audit.outcome),
+                )
+            })
+            .collect();
+        settled.sort();
+        let unrecorded = UNRECORDED_VERSION.to_string();
+        let mut expected = vec![
+            (empty, unrecorded.clone(), false, "Empty".to_string()),
+            (polluted, unrecorded.clone(), true, "Empty".to_string()),
+            (
+                missing,
+                unrecorded.clone(),
+                false,
+                format!(
+                    "{:?}",
+                    SessionOutcome::ParseFailed {
+                        class: "read:transcript-missing".to_string()
+                    }
+                ),
+            ),
+            (
+                unreadable,
+                unrecorded,
+                false,
+                format!(
+                    "{:?}",
+                    SessionOutcome::ParseFailed {
+                        class: "read:summary-unreadable".to_string()
+                    }
+                ),
+            ),
+        ];
+        expected.sort();
+        assert_eq!(settled, expected, "{}", log.hint());
+        assert_eq!(
+            plan.skipped,
+            BTreeMap::from([(
+                (
+                    SessionFileAgent::Grok,
+                    "not-a-session:search-index".to_string()
+                ),
+                1
+            )]),
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// A Grok summary-only session written to within the quiet period is
+    /// left out as `active`, as a transcript would be.
+    #[test]
+    fn grok_summary_only_session_being_written_is_active() {
+        let home = tempfile::tempdir().expect("tempdir");
+        write(
+            &home
+                .path()
+                .join(".grok/sessions/%2Fw/0b0e2f8e-0000-4000-8000-0000000000e6/summary.json"),
+            &grok_summary("0b0e2f8e-0000-4000-8000-0000000000e6", "/w", 0, 0),
+        );
+        let plan = plan(
+            &[SessionFileAgent::Grok],
+            &locations(home.path()),
+            &context(SystemTime::now()),
+        );
+        let log = DiscoveryTestLog::new("grok-summary-only-active");
+        log.plan(&plan);
+        assert!(plan.jobs.is_empty(), "{}", log.hint());
+        assert!(plan.settled.is_empty(), "{}", log.hint());
+        assert_eq!(
+            plan.skipped,
+            BTreeMap::from([((SessionFileAgent::Grok, "active".to_string()), 1)]),
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// FSA2 round D, FSA1 class 11 (Gemini CLI): every project directory under
+    /// `tmp/` holds a `.project_root` marker, chats or not. The marker is
+    /// counted as no session; a project directory with only the marker
+    /// yields no job and no failure; a chat beside a marker is still a job.
+    #[test]
+    fn class11_gemini_project_root_marker_is_counted_not_planned() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let tmp = home.path().join(".gemini/tmp");
+        write(&tmp.join("marker-only/.project_root"), "/work/a");
+        write(&tmp.join("with-chats/.project_root"), "/work/b");
+        let chat = tmp.join("with-chats/chats/session-2026-10-01T00-00-0b0e2f8e.jsonl");
+        write(&chat, "{\"sessionId\":\"s\"}\n");
+        let plan = settled_plan(SessionFileAgent::Gemini, home.path());
+        let log = DiscoveryTestLog::new("class11-gemini-project-root");
+        log.plan(&plan);
+        let jobs: Vec<_> = plan.jobs.iter().map(|job| job.job.path.clone()).collect();
+        assert_eq!(jobs, vec![chat], "{}", log.hint());
+        assert!(plan.settled.is_empty(), "{}", log.hint());
+        assert_eq!(
+            plan.skipped,
+            BTreeMap::from([(
+                (
+                    SessionFileAgent::Gemini,
+                    "not-a-session:project-root-marker".to_string()
+                ),
+                2
+            )]),
             "{}",
             log.hint()
         );

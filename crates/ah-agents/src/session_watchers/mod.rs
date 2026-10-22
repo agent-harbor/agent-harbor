@@ -88,6 +88,7 @@ pub mod opencode;
 pub mod opencode_index;
 pub mod qwen;
 pub mod recorder_ingest;
+pub mod store_layout;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -116,6 +117,10 @@ pub use opencode_index::{
     OpenCodeIndexedSession, OpenCodeSessionCopy, OpenCodeSessionIndex, OpenCodeStoreFailure,
 };
 pub use qwen::QwenSessionWatcher;
+pub use store_layout::{
+    GrokSessionSummary, GrokTranscriptlessSession, NonSessionStoreFile,
+    grok_sessions_without_transcript, non_session_store_file, read_grok_session_summary,
+};
 
 /// Maximum time to wait for file events before timing out.
 pub const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_millis(100);
@@ -1029,8 +1034,13 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Copilot;
     }
 
-    // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
-    if path_str.contains(".claude/projects/") && path_str.ends_with(".jsonl") {
+    // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl, and
+    // sub-agent transcripts below it, but not the workflow tool's journal
+    // (`store_layout::NonSessionStoreFile::ClaudeWorkflowJournal`).
+    if path_str.contains(".claude/projects/")
+        && path_str.ends_with(".jsonl")
+        && non_session_store_file(path).is_none()
+    {
         return AgentType::ClaudeCode;
     }
 
@@ -1390,6 +1400,23 @@ mod tests {
             let result = infer_agent_type_from_path(Path::new(path));
             assert_eq!(result, AgentType::Grok, "Failed for path: {}", path);
         }
+    }
+
+    /// FSA2 round D, FSA1 class 9: Claude Code's workflow tool writes a
+    /// journal beside the sub-agent transcripts it starts. The transcripts
+    /// are Claude Code sessions; the journal is none.
+    #[test]
+    fn class9_claude_workflow_journal_is_not_inferred_as_a_claude_session() {
+        let workflow = "/home/user/.claude/projects/-home-user-project/\
+                        0b0e2f8e-0000-4000-8000-000000000001/subagents/workflows/wf_0b0e2f8e-001";
+        assert_eq!(
+            infer_agent_type_from_path(Path::new(&format!("{workflow}/agent-a0b0e2f8e.jsonl"))),
+            AgentType::ClaudeCode
+        );
+        assert!(matches!(
+            infer_agent_type_from_path(Path::new(&format!("{workflow}/journal.jsonl"))),
+            AgentType::Unknown(_)
+        ));
     }
 
     #[test]

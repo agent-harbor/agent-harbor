@@ -681,7 +681,12 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
 fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
     let path_str = path.to_string_lossy().replace('\\', "/");
     match agent {
-        AgentType::ClaudeCode => path.extension().is_some_and(|ext| ext == "jsonl"),
+        // Every `.jsonl` of the projects store but the workflow tool's
+        // journal, which sits beside the sub-agent transcripts it starts.
+        AgentType::ClaudeCode => {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+                && crate::session_watchers::non_session_store_file(path).is_none()
+        }
         AgentType::Goose => {
             path.extension().is_some_and(|ext| ext == "jsonl")
                 || path
@@ -7647,6 +7652,37 @@ mod tests {
                     &replacement_again,
                 ),
             "an unchanged replacement was not accepted on its consecutive observation; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// FSA2 round D, FSA1 class 9: the recorder must not take Claude Code's
+    /// workflow journal for the session it records. It sits in the projects
+    /// store beside the workflow's sub-agent transcripts, which are sessions.
+    #[test]
+    fn class9_claude_workflow_journal_is_not_a_native_session_file() -> Result<()> {
+        let log = RecorderIngestTestLog::new("class9-claude-workflow-journal")?;
+        let workflow = Path::new(
+            "/home/user/.claude/projects/-home-user-project/\
+             0b0e2f8e-0000-4000-8000-000000000001/subagents/workflows/wf_0b0e2f8e-001",
+        );
+        let transcript = workflow.join("agent-a0b0e2f8e.jsonl");
+        let journal = workflow.join("journal.jsonl");
+        log.append(format!(
+            "transcript={} journal={}",
+            transcript.display(),
+            journal.display()
+        ))?;
+        anyhow::ensure!(
+            is_native_session_file(&transcript, &AgentType::ClaudeCode),
+            "a workflow's sub-agent transcript was not recognized; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            !is_native_session_file(&journal, &AgentType::ClaudeCode),
+            "the workflow journal was taken for a Claude Code session; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

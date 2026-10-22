@@ -43,6 +43,49 @@ Grok Build CLI (`grok` v0.2.73) persists every conversation under `$GROK_HOME/se
 | `plan.json`           | JSON   | TODO state                        |
 | `terminal/*.log`      | text   | Shell tool output by `toolCallId` |
 
+Grok 1.0.52 also writes a `<file>.lock` beside `summary.json`,
+`chat_history.jsonl`, `updates.jsonl` and `rewind_points.jsonl`, and further
+files in a session directory (`events.jsonl`, `prompt_context.json`,
+`system_prompt.txt`, `tool_definitions.json`, `usage.json`,
+`title_refresh_idx`). In the sessions root it writes
+`<url-encoded-cwd>/prompt_history.jsonl`, one per working directory, and
+`session_search.sqlite` (see below). These were seen in a structural survey
+of the fleet's stores on 2026-10-22, which recorded file names and key names
+only.
+
+### Sessions without a transcript
+
+Grok writes `summary.json` when a session starts, and `chat_history.jsonl`,
+`updates.jsonl` and the other files only once the session has a message. A
+session that was started and then left without a prompt keeps a directory
+that holds only `summary.json`, with `num_messages` and `num_chat_messages`
+both `0`. On the fleet these are most session directories. On every Linux
+host of the 2026-10-22 survey, every directory that held only a summary
+counted zero messages, and no summary that counted messages lacked its
+`chat_history.jsonl`. One host also had an empty session directory.
+
+Agent Harbor reads such a directory from its summary
+(`grok_sessions_without_transcript` in
+`crates/ah-agents/src/session_watchers/store_layout.rs`). If both counts are
+zero, it is an empty session with nothing to convert. If either count is not
+zero, the session's transcript is missing, which `ah session-file audit`
+reports as a failure (`read:transcript-missing`). Session discovery lists
+only `chat_history.jsonl`, so a directory with only a summary is never
+listed, searched or converted.
+
+### `session_search.sqlite`
+
+`~/.grok/sessions/session_search.sqlite` is Grok's own index for searching
+sessions. It has a `meta` table (`session_search_schema_version`,
+`bootstrap_claimed_at`, `last_bootstrap_at`) and a `session_docs` table
+(`session_id`, `cwd`, `updated_at`, `title`, `content`, `content_hash`, and
+in newer stores `last_indexed_offset`). An external-content FTS5 table,
+`session_docs_fts`, indexes `title` and `content`, and triggers keep it in
+step with `session_docs`. The index is derived from the transcripts, it
+holds no transcript of its own, and it can be empty while transcripts exist.
+Agent Harbor never reads it, and the audit counts it as
+`not-a-session:search-index`.
+
 ## `chat_history.jsonl`
 
 ### Entry types

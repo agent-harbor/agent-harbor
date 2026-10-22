@@ -43,7 +43,7 @@ use ah_agents::session_watchers::{
     CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
     OpenCodeSessionIndex, OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType,
     SessionFileEvent, SessionFileWatcher, create_watcher_for_path, holds_recognized_records,
-    infer_agent_type_from_path, opencode_index::json_session_storage_dir,
+    infer_agent_type_from_path, non_session_store_file, opencode_index::json_session_storage_dir,
     read_complete_session_file,
 };
 use ah_agents::{
@@ -2335,6 +2335,12 @@ pub(crate) fn discover_session_files_with(
     max_files: Option<usize>,
 ) -> Result<Vec<DiscoveredSessionFile>> {
     let classify = |file: &Path| -> Option<SessionFileAgent> {
+        // A store file that is no session (Claude Code's workflow journal,
+        // whose name and extension are otherwise a transcript's) is never
+        // one, whichever agent is asked for (Federated-Session-Search.md §4).
+        if non_session_store_file(file).is_some() {
+            return None;
+        }
         let inferred = SessionFileAgent::from_agent_type(&infer_agent_type_from_path(file));
         match source_agent {
             // `--agent` restricts discovery to that agent's files.
@@ -4451,6 +4457,40 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, session);
         assert_eq!(files[0].agent, SessionFileAgent::ClaudeCode);
+    }
+
+    /// FSA2 round D, FSA1 class 9: discovery (`ah session-file list`, the
+    /// audit, federated search) lists a workflow's sub-agent transcript but
+    /// not the workflow tool's journal beside it, whether an agent is named
+    /// or inferred from the path.
+    #[test]
+    fn class9_discovery_leaves_out_the_claude_workflow_journal() {
+        let temp = TempDir::new().expect("temp dir");
+        let projects = temp.path().join(".claude/projects");
+        let workflow = projects
+            .join("-w/0b0e2f8e-0000-4000-8000-000000000001/subagents/workflows/wf_0b0e2f8e-001");
+        std::fs::create_dir_all(&workflow).expect("workflow dir");
+        let transcript = workflow.join("agent-a0b0e2f8e.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"user\"}\n").expect("transcript");
+        std::fs::write(workflow.join("journal.jsonl"), "{\"type\":\"launched\"}\n")
+            .expect("journal");
+
+        for agent in [None, Some(SessionFileAgent::ClaudeCode)] {
+            let files = discover_session_files(&projects, agent).expect("discover");
+            let paths: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
+            assert_eq!(paths, vec![transcript.clone()], "agent {agent:?}");
+        }
+
+        // A journal named explicitly is read as the agent named with it;
+        // with no agent named, nothing infers one for it.
+        let journal = workflow.join("journal.jsonl");
+        let named = discover_session_files(&journal, Some(SessionFileAgent::ClaudeCode))
+            .expect("discover the named journal");
+        assert_eq!(
+            named.iter().map(|file| file.path.clone()).collect::<Vec<_>>(),
+            vec![journal.clone()]
+        );
+        assert!(discover_session_files(&journal, None).expect("discover").is_empty());
     }
 
     #[tokio::test]

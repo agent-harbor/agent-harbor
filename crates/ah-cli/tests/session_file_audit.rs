@@ -1334,3 +1334,143 @@ fn antigravity_trajectory_stores_are_discovered_once_and_convert() {
     );
     assert_eq!(report["store_files"]["anti-gravity"]["pb"], 4, "{report:#}");
 }
+
+/// FSA2 round D, FSA1 classes 9 and 11 (Fleet-Session-Archive milestones,
+/// FSA1's "Failure classes"): store files that are no session transcripts
+/// are classified, never read as sessions and never counted as failures.
+///
+/// - Class 9: Claude Code's workflow tool keeps a journal
+///   (`<project>/<session>/subagents/workflows/<workflow>/journal.jsonl`,
+///   records `launched`, `started`, `result`) beside the sub-agent
+///   transcripts it starts. The journal was read as a session and refused
+///   (`read:no-events`); the transcript beside it is a session.
+/// - Class 11, Grok: a session directory holding only `summary.json`, whose
+///   message counts are zero, is an empty session; `session_search.sqlite`
+///   is Grok's own search index.
+/// - Class 11, Gemini CLI: a project directory holding only `.project_root`
+///   holds no session.
+///
+/// The shapes are those of the fleet's stores, counted structurally
+/// (read-only, file layouts and key names only); the content here is
+/// synthetic, with the secret marker in the journal's label and result, the
+/// Grok summary and the Gemini project root, none of which may appear in the
+/// report.
+#[test]
+fn store_files_that_are_not_sessions_are_classified_not_failed() {
+    let mut log = FailureLog::new("session_file_audit", "non_session_store_files");
+    let mut fixture = Fixture::new();
+    let session = "0b0e2f8e-1111-4111-8111-0000000000d1";
+    fixture.add_claude(
+        &format!(".claude/projects/-work-proj/{session}.jsonl"),
+        "/work/proj",
+        &[],
+    );
+    let workflow =
+        format!(".claude/projects/-work-proj/{session}/subagents/workflows/wf_0b0e2f8e-d01");
+    fixture.add_claude(
+        &format!("{workflow}/agent-a0b0e2f8e00d1.jsonl"),
+        "/work/proj",
+        &[],
+    );
+    let raw = |relative: &str, content: &str| {
+        let path = fixture.root.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, content).expect("write store file");
+    };
+    raw(
+        &format!("{workflow}/journal.jsonl"),
+        &jsonl(&[
+            json!({"type": "launched"}),
+            json!({"type": "started", "agentId": "a0b0e2f8e00d1", "key": "review-1",
+                   "label": format!("review {SECRET}"), "phase": "review"}),
+            json!({"type": "result", "agentId": "a0b0e2f8e00d1", "key": "review-1",
+                   "result": format!("verdict {SECRET}")}),
+        ]),
+    );
+    raw(
+        ".grok/sessions/%2Fwork%2Fproj/0b0e2f8e-5555-4555-8555-0000000000d1/summary.json",
+        &json!({"info": {"id": "0b0e2f8e-5555-4555-8555-0000000000d1", "cwd": "/work/proj"},
+                "session_summary": format!("summary {SECRET}"),
+                "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:01Z",
+                "num_messages": 0, "num_chat_messages": 0, "current_model_id": "grok-build",
+                "chat_format_version": 1})
+        .to_string(),
+    );
+    // Never opened: only its name and place make it Grok's search index.
+    raw(".grok/sessions/session_search.sqlite", "SQLite format 3\0");
+    raw(
+        ".gemini/tmp/0b0e2f8e/.project_root",
+        &format!("/work/{SECRET}"),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of non-session store files",
+        &fixture.root,
+    );
+    assert_eq!(
+        report["failures"], 0,
+        "no store file is a failure: {report:#}"
+    );
+    let claude = agent_counts(&report, "claude-code");
+    assert_eq!(
+        claude["sessions"], 2,
+        "the session and the workflow's sub-agent transcript, not the journal: {report:#}"
+    );
+    assert_eq!(claude["parse_failures"], 0, "{report:#}");
+    let grok = agent_counts(&report, "grok");
+    assert_eq!(
+        grok["sessions"], 1,
+        "the summary-only session directory is a session: {report:#}"
+    );
+    assert_eq!(grok["empty_sessions"], 1, "with no messages: {report:#}");
+    assert_eq!(grok["parse_failures"], 0, "{report:#}");
+    assert!(
+        agent_counts(&report, "gemini").get("sessions").is_none(),
+        "a project directory with only `.project_root` holds no session: {report:#}"
+    );
+    let mut skipped: Vec<(String, String, u64)> = report["skipped"]
+        .as_array()
+        .expect("skipped")
+        .iter()
+        .map(|row| {
+            (
+                row["agent"].as_str().unwrap_or_default().to_string(),
+                row["reason"].as_str().unwrap_or_default().to_string(),
+                row["files"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    skipped.sort();
+    assert_eq!(
+        skipped,
+        vec![
+            (
+                "claude-code".to_string(),
+                "not-a-session:workflow-journal".to_string(),
+                1
+            ),
+            (
+                "gemini".to_string(),
+                "not-a-session:project-root-marker".to_string(),
+                1
+            ),
+            (
+                "grok".to_string(),
+                "not-a-session:search-index".to_string(),
+                1
+            ),
+        ],
+        "each non-session file is counted under its reason"
+    );
+
+    let text = fixture.audit_text(&mut log, None);
+    assert_no_content(&text, "audit of non-session store files", &fixture.root);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("not-a-session:workflow-journal"),
+        "the text report names the reason"
+    );
+}

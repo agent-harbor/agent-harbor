@@ -14,6 +14,35 @@ Claude Code stores session data in a comprehensive JSONL (JSON Lines) format tha
 - Each session gets a unique UUID-based filename
 - Files are stored in project-specific subdirectories for organization
 
+### Files that are not transcripts
+
+A session directory, `<project>/<session-uuid>/`, holds the session's
+sub-agent transcripts (`subagents/agent-<id>.jsonl`, each with an
+`agent-<id>.meta.json`) and `tool-results/*.txt`. Claude Code's workflow
+tool (seen with 2.1.280, in a fleet audit of 2026-10-22) adds more:
+
+```
+<project>/<session-uuid>/workflows/wf_<id>.json
+<project>/<session-uuid>/workflows/scripts/<name>.js
+<project>/<session-uuid>/subagents/workflows/wf_<id>/agent-<id>.jsonl
+<project>/<session-uuid>/subagents/workflows/wf_<id>/agent-<id>.meta.json
+<project>/<session-uuid>/subagents/workflows/wf_<id>/journal.jsonl
+```
+
+The `agent-<id>.jsonl` files are ordinary sub-agent transcripts. Every
+record carries `agentId` and `isSidechain: true`. They are sessions.
+
+`journal.jsonl` is the workflow's journal, and it is no transcript. It
+holds one `{"type": "launched"}` record, and then, for each sub-agent the
+workflow starts, a `started` record (`agentId`, `key`, `label`, `phase`)
+and a `result` record (`agentId`, `key`, `result`). None of these is a
+record type of a transcript. Session discovery leaves the journal out by
+its name and place (`non_session_store_file` in
+`crates/ah-agents/src/session_watchers/store_layout.rs`), and the import's
+dry run counts it as `not-a-session:workflow-journal`. Before FSA2 round D,
+every `.jsonl` under `projects/` was taken for a session, and the journal
+was refused as one without events.
+
 ## File Structure
 
 Each line in a Claude session file is a JSON object representing a single conversation event:

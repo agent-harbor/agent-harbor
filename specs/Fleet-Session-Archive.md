@@ -540,6 +540,19 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     and every other copy counted as `duplicate-copy`. The
     audit does not yet apply the "recorded by Agent Harbor" rules, which
     FSA6 builds with the upload.
+  - **Store files that are no sessions** (Federated-Session-Search.md §4)
+    are never read as sessions and never counted as failures. Each is
+    counted with the files left out, under the reason
+    `not-a-session:<kind>`. The kinds are `workflow-journal` (Claude
+    Code), `search-index` (Grok) and `project-root-marker` (Gemini CLI). A Grok session directory that holds
+    a `summary.json` and no transcript is a session, and the audit reads its
+    summary. When the summary's message counts (`num_messages`,
+    `num_chat_messages`) are zero, the session is `empty`, and its working
+    directory decides whether it is test pollution. When they are not zero,
+    the transcript is lost, and the session is the failure
+    `read:transcript-missing`. A summary that cannot be read is the failure
+    `read:summary-unreadable`, because it cannot say which of the two the
+    session is.
 - `ah session import <file> [--agent <a>] [--output <ahr>]` exists today and
   converts one native file to a local AHR file
   (`import_native_session_file_to_ahr`). `--upload` (FSA6) extends that
@@ -637,6 +650,9 @@ names what does not exist yet and the milestone that builds it.
   OpenCode's stores and JSON storage go through `OpenCodeSessionIndex`
   (`crates/ah-agents/src/session_watchers/opencode_index.rs`, FSA2m), which
   keeps one copy of each session; the import (FSA3) reads OpenCode through it;
+  store files that are no sessions and Grok session directories without a
+  transcript are recognized in
+  `crates/ah-agents/src/session_watchers/store_layout.rs` (FSA2 round D);
   the pollution filter is `crates/ah-agents/src/session_pollution.rs` (FSA1).
   _Not there:_ `[import]` configuration and the
   `recorded-native-sessions.jsonl` ledger, written by the recorder
