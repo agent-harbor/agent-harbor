@@ -1506,7 +1506,10 @@ mod tests {
     /// dialog, and leave the item untouched.
     ///
     /// Ignored by default because it writes to the user's login Keychain and
-    /// needs an unlocked one (a CI runner may have none). Run it on a Mac with
+    /// needs an unlocked one (a CI runner may have none). Where the test item
+    /// cannot be created (an SSH session has no unlocked login Keychain) the
+    /// test reports SKIP with the `security` error and passes; that is a
+    /// setup gap, not a result. Run it on a Mac with
     /// `cargo test -p ah-local-db --lib -- --ignored
     /// macos_real_keychain_untrusted_build_is_refused_without_a_dialog`.
     #[cfg(target_os = "macos")]
@@ -1533,11 +1536,62 @@ mod tests {
             "-X",
             &"ab".repeat(KEY_LEN),
         ]);
-        assert!(
-            added.status.success(),
-            "could not create the test item: {}",
-            String::from_utf8_lossy(&added.stderr)
-        );
+        if !added.status.success() {
+            // Setup failure, not a regression: the item this test needs could
+            // not be created, so nothing below would exercise the loader. The
+            // usual cause is a session with no unlocked login Keychain (an SSH
+            // login, a CI runner), where `security` reports
+            // errSecInteractionNotAllowed ("User interaction is not allowed").
+            // Skip with the reason instead of failing. Nothing was created, so
+            // there is nothing to clean up.
+            let stderr = String::from_utf8_lossy(&added.stderr);
+            let hint = if stderr.contains("User interaction is not allowed") {
+                " (no unlocked login Keychain in this session; run it from a \
+                 logged-in desktop session, or unlock the Keychain first with \
+                 `security unlock-keychain`)"
+            } else {
+                ""
+            };
+            let why = format!(
+                "could not create the test Keychain item with `security \
+                 add-generic-password` ({}){hint}: {}",
+                added.status,
+                // One line: the skip record file holds one skip per line.
+                stderr.trim().replace(['\r', '\n'], " ")
+            );
+            // `skip_void!` reports through `tracing`, which this test does not
+            // subscribe to; print the reason so the person running it sees it.
+            {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "SKIP: macos_real_keychain_untrusted_build_is_refused_without_a_dialog: {why}"
+                );
+            }
+            ci_skip_tracker::skip_void!(why.as_str());
+        }
+        // Delete the item however the test ends, including by a panic below.
+        struct DeleteItem<'a> {
+            service: &'a str,
+            account: &'a str,
+        }
+        impl Drop for DeleteItem<'_> {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("/usr/bin/security")
+                    .args([
+                        "delete-generic-password",
+                        "-s",
+                        self.service,
+                        "-a",
+                        self.account,
+                    ])
+                    .output();
+            }
+        }
+        let cleanup = DeleteItem {
+            service: &service,
+            account,
+        };
 
         let dir = tempfile::tempdir().expect("tempdir");
         let l = ChatHistoryMasterKeyLoader::new(ChatHistoryKeyStorage::OsStore)
@@ -1548,7 +1602,7 @@ mod tests {
         let started = std::time::Instant::now();
         let outcome = l.load_or_provision();
         let waited = started.elapsed();
-        let _ = security(&["delete-generic-password", "-s", &service, "-a", account]);
+        drop(cleanup);
 
         let err = reason(outcome.expect_err("this build is not on the access list"));
         assert!(err.contains("may not ask"), "{err}");
