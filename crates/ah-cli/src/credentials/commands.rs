@@ -168,6 +168,38 @@ pub enum CredentialCommands {
         /// Vault passphrase for the service-credential seal (flag → AH_VAULT_PASSPHRASE → prompt).
         #[arg(long)]
         vault_passphrase: Option<String>,
+
+        /// Bulk-import authenticated personal browser profiles into distinct
+        /// Agent Harbor accounts and managed Agent Browser Profiles (M20).
+        /// With no value, pass `--all-profiles` or `--provider` to pick what to
+        /// import; with a value, import one `Browser:Profile` (e.g.
+        /// `--from-browser Chrome:Default`). See
+        /// `specs/Credential-Minting-and-Sync.md`.
+        #[arg(long, value_name = "BROWSER:PROFILE", num_args = 0..=1, default_missing_value = "")]
+        from_browser: Option<String>,
+        /// With `--from-browser`: import every discovered profile's importable
+        /// provider sessions.
+        #[arg(long)]
+        all_profiles: bool,
+        /// With `--from-browser`: restrict to one provider
+        /// (`claude`, `chatgpt`, `cursor`, `gemini`, `grok`).
+        #[arg(long, conflicts_with = "service")]
+        provider: Option<String>,
+        /// With `--from-browser`: re-read the recorded `sourceBrowserProfile`
+        /// of every browser-imported profile and refresh its sealed session.
+        #[arg(long)]
+        refresh: bool,
+        /// With `--from-browser`: resolve browser locations under this directory
+        /// instead of the user's home (env: `AH_PERSONAL_BROWSER_HOME`).
+        #[arg(long, value_name = "DIR")]
+        browser_home: Option<PathBuf>,
+        /// With `--from-browser`: show what would be imported without writing.
+        #[arg(long)]
+        dry_run: bool,
+        /// With `--from-browser`: emit the `ah-browser-import/v1` JSON document.
+        /// Accepted here as well as before the subcommand, like `scan --json`.
+        #[arg(long)]
+        json: bool,
     },
     /// Resolve the repository LLM policy for this checkout (`RAR6`): which
     /// repositories govern the session, which providers and accounts their
@@ -870,7 +902,39 @@ impl CredentialsArgs {
                 secret_file,
                 secret,
                 vault_passphrase,
+                from_browser,
+                all_profiles,
+                provider,
+                refresh,
+                browser_home,
+                dry_run,
+                json,
             } => {
+                if let Some(from_browser) = from_browser {
+                    if agent.is_some() || name.is_some() || service.is_some() {
+                        anyhow::bail!(
+                            "`import --from-browser` imports browser sessions; it takes no agent, \
+                             account name or `--service`"
+                        );
+                    }
+                    // `--from-browser` with a value is the `Browser:Profile`
+                    // selector; the empty default value means "no selector".
+                    let selector = (!from_browser.is_empty()).then_some(from_browser);
+                    return crate::credentials::import_browser::run_import_from_browser(
+                        &credentials_config,
+                        crate::credentials::import_browser::ImportFromBrowserArgs {
+                            selector,
+                            all_profiles,
+                            provider,
+                            refresh,
+                            browser_home,
+                            vault_passphrase,
+                            dry_run,
+                            json: json || self.json,
+                        },
+                    )
+                    .await;
+                }
                 if let Some(service) = service {
                     let input = resolve_service_input(
                         service,
