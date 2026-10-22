@@ -1,0 +1,46 @@
+#+TITLE: ah-cli argument-parsing tests overflow their test thread's stack
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ cb08e299f1 (credential-automation, merged from agents) and @ 5a73abc796; Linux, debug test profile
+  :area: crates/ah-cli (clap command tree built in test threads): tests/cli_tests.rs, tests/agent_branch_cli.rs, tests/agent_enroll_parity_test.rs, tests/agent_followers_parity_test.rs, tests/standalone_binary_parity_test.rs, src completions/voice/task/review unit tests
+  :END:
+
+* Observed
+
+  Every test that builds and parses the full =ah= clap command tree aborts
+  with =thread '<test>' has overflowed its stack= (SIGABRT), for example all 17
+  tests of =ah-cli::cli_tests=. A full =just test-rust-package-focused ah-cli=
+  run reported 184 failures; about 120 of them are this overflow (the
+  parsing, parity, completions and help tests). The 2 MiB default stack of a
+  test thread is too small for building the command tree in an unoptimized
+  build.
+
+* Expected
+
+  The parsing tests pass, as they did when the baseline of about 54 known
+  failures was recorded.
+
+* Evidence
+
+  Reproduced on a clean checkout of cb08e299f1 (no local changes):
+  =AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --test cli_tests=
+  gives 17 of 17 SIGABRT with the overflow message. It is unchanged after
+  boxing the new =credentials enroll= options (M17) and with that subcommand
+  skipped from the tree, so it is not caused by one subcommand; the tree as a
+  whole has crossed the limit.
+
+* To reproduce
+
+  #+begin_src sh
+  AH_TEST_RESOURCE_GUARD=1 direnv exec . cargo nextest run -p ah-cli --test cli_tests
+  #+end_src
+
+* Related
+
+  - issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org
+    (the same 2 MiB budget, for server tasks). Possible fixes: a larger
+    =RUST_MIN_STACK= in the test environment, or boxing the largest
+    subcommand argument structs so the derived =augment_args= frames shrink.
