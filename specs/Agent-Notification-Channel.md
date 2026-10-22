@@ -2123,7 +2123,11 @@ resolved tier, the note's and the monitor's endpoints (`info`), a failed bind
 nothing (`warn`) under `component = "ah-cli"`, `operation = "proxy_note"`. The
 monitor logs that it records through its endpoint (`info`), an unreachable one
 (`debug`, then the database) and a failed exchange (`warn` once) under
-`operation = "agent_monitor"`; the endpoint logs each recorded delivery
+`operation = "agent_monitor"`. A delivery record it cannot confirm withholds
+every event the session queues meanwhile, so a run of them is `warn` at its
+first record and at most once a minute while it lasts, with the events withheld,
+how long, and the attempts since the previous warning; every other retry is
+`debug`, and a record confirmed again after such a warning is `info`; the endpoint logs each recorded delivery
 (`debug`) under `operation = "notification_drain"`. Event text is never logged.
 
 ### TUI injection (`inject-next-turn`, `inject-mid-turn`)

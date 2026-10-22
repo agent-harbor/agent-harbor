@@ -99,9 +99,6 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::time::Duration;
 use tracing::{debug, error, info, trace, warn};
 
-#[cfg(unix)]
-static SESSION_SOCKET_BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
-
 /// Nonblocking external PTY masters report idle periods as `WouldBlock`.
 /// Bound the retry rate so a quiet remote agent does not consume a CPU core.
 #[cfg(unix)]
@@ -909,31 +906,6 @@ impl Drop for SessionSocket {
     }
 }
 
-#[cfg(unix)]
-struct SessionSocketUmaskGuard {
-    previous: libc::mode_t,
-}
-
-#[cfg(unix)]
-impl SessionSocketUmaskGuard {
-    fn set(mask: libc::mode_t) -> Self {
-        // SAFETY: `umask` is process-global, so callers must serialize use and
-        // restore the returned value immediately after the synchronous bind.
-        let previous = unsafe { libc::umask(mask) };
-        Self { previous }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for SessionSocketUmaskGuard {
-    fn drop(&mut self) {
-        // SAFETY: Restores the process umask captured by `SessionSocketUmaskGuard::set`.
-        unsafe {
-            libc::umask(self.previous);
-        }
-    }
-}
-
 /// Whether another process is serving a session socket at `path` right now:
 /// a connection to it is accepted. A recorder never binds over, or removes, a
 /// socket that is served (`specs/ah-agent-record.md`, session sockets), so a
@@ -950,18 +922,14 @@ pub fn session_socket_is_served(_path: &std::path::Path) -> bool {
     false
 }
 
-#[cfg(unix)]
+/// Bind the session socket owner-only (`0600`) from the moment it is
+/// reachable at `path`. Its parent may be shared, so a bind there followed by
+/// a `chmod` would leave a window in which another local user could connect;
+/// [`IpcListener::bind_owner_only`] closes it without narrowing the
+/// process-wide umask, which would also narrow every directory another thread
+/// creates meanwhile.
 fn bind_session_socket(path: &std::path::Path) -> Result<IpcListener> {
-    let _lock = SESSION_SOCKET_BIND_UMASK_LOCK
-        .lock()
-        .map_err(|_| anyhow::anyhow!("session socket umask lock poisoned"))?;
-    let _umask = SessionSocketUmaskGuard::set(0o177);
-    Ok(IpcListener::bind(path)?)
-}
-
-#[cfg(not(unix))]
-fn bind_session_socket(path: &std::path::Path) -> Result<IpcListener> {
-    Ok(IpcListener::bind(path)?)
+    Ok(IpcListener::bind_owner_only(path)?)
 }
 
 #[cfg(unix)]
@@ -4543,31 +4511,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     #[cfg(unix)]
     use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
-    #[cfg(unix)]
-    static UMASK_LOCK: Mutex<()> = Mutex::new(());
-
-    #[cfg(unix)]
-    struct UmaskGuard {
-        previous: libc::mode_t,
-    }
-
-    #[cfg(unix)]
-    impl UmaskGuard {
-        fn set(mode: libc::mode_t) -> Self {
-            let previous = unsafe { libc::umask(mode) };
-            Self { previous }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for UmaskGuard {
-        fn drop(&mut self) {
-            unsafe {
-                libc::umask(self.previous);
-            }
-        }
-    }
-
     /// Regression: session sockets are capability-bearing endpoints for PTY
     /// output and injected input. After the configured grace period expires,
     /// the socket must stop accepting stale followers and disappear from the
@@ -4626,8 +4569,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn session_socket_is_owner_only_even_with_permissive_umask() {
-        let _umask_lock = UMASK_LOCK.lock().expect("umask lock");
-        let _umask = UmaskGuard::set(0);
+        crate::permissive_umask_test::run_under_permissive_umask(
+            "passthrough_recorder::tests::session_socket_is_owner_only_even_with_permissive_umask",
+            session_socket_is_owner_only_under_the_current_umask,
+        );
+    }
+
+    #[cfg(unix)]
+    fn session_socket_is_owner_only_under_the_current_umask() {
         let mut log = TestLog::new("session_socket_is_owner_only_even_with_permissive_umask");
         let tmp_dir = tempfile::tempdir().expect("Failed to create temp dir");
         let socket_dir = tmp_dir.path().join("public-sessions");
