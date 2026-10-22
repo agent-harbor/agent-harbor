@@ -43,6 +43,7 @@ import type {
   AccountLimitWindowUpdated,
   AccountLimits,
   AccountLimitsList,
+  CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
 import { expirySeverity, factorKindLabel, formatExpiry } from './credentials-vm.js';
@@ -203,7 +204,10 @@ export function isBalanceWindow(window: AccountLimitWindow): boolean {
  * (its held windows have rolled over; spec § Availability).
  */
 export function availabilityAt(account: AccountLimits, nowMs: number): AccountAvailability {
-  const served = account.availability;
+  return servedAvailabilityAt(account.availability, nowMs);
+}
+
+function servedAvailabilityAt(served: AccountAvailability, nowMs: number): AccountAvailability {
   if (served.state === 'at' && served.available_at_ms !== null && served.available_at_ms <= nowMs) {
     return { state: 'now', available_at_ms: null, reason: null, stale: false };
   }
@@ -702,7 +706,20 @@ const UNKNOWN_REASON_LABELS: Record<string, string> = {
 
 /** Build the drawable availability of `account` at `nowMs`. */
 export function toAvailabilityModel(account: AccountLimits, nowMs: number): AvailabilityModel {
-  const availability = availabilityAt(account, nowMs);
+  return availabilityModelOf(account.availability, account.no_limit_source, nowMs);
+}
+
+/**
+ * The drawable form of a served `availability` at `nowMs` (see
+ * {@link availabilityAt}); `noLimitSource` names a provider with no limit
+ * source rather than a missing reading.
+ */
+function availabilityModelOf(
+  served: AccountAvailability,
+  noLimitSource: boolean,
+  nowMs: number,
+): AvailabilityModel {
+  const availability = servedAvailabilityAt(served, nowMs);
   if (availability.state === 'now') {
     return {
       state: 'now',
@@ -720,7 +737,7 @@ export function toAvailabilityModel(account: AccountLimits, nowMs: number): Avai
     };
   }
   const reason =
-    account.no_limit_source && availability.reason === 'no_source'
+    noLimitSource && availability.reason === 'no_source'
       ? 'no limit source'
       : (UNKNOWN_REASON_LABELS[availability.reason ?? ''] ?? availability.reason ?? 'unknown');
   return {
@@ -925,5 +942,82 @@ export function toDashboardModel(
     totalAccounts: accounts.length,
     shownAccounts: shown.length,
     providers: providerOptions(accounts),
+  };
+}
+
+// =============================================================================
+// The Credentials page's summary and link (AL7)
+// =============================================================================
+
+/** The dashboard route. */
+export const ACCOUNT_LIMITS_PATH = '/portal/account-limits';
+
+/**
+ * The link to an account's card: `/portal/account-limits#<account_id>`, the
+ * id percent-encoded (`claude%3Awork-a`) so any account name is a valid
+ * fragment. {@link accountIdFromHash} reads it back.
+ */
+export function accountLimitsCardHref(accountId: string): string {
+  return `${ACCOUNT_LIMITS_PATH}#${encodeURIComponent(accountId)}`;
+}
+
+/**
+ * The account a location hash (`#claude%3Awork-a`, or the bare
+ * `#claude:work-a`) names, or `null` for an empty or malformed hash.
+ */
+export function accountIdFromHash(hash: string): string | null {
+  const fragment = hash.startsWith('#') ? hash.slice(1) : hash;
+  if (fragment === '') return null;
+  try {
+    return decodeURIComponent(fragment);
+  } catch {
+    return null;
+  }
+}
+
+/** The most constraining window of a summary, ready to draw. */
+export interface SummaryWindowModel {
+  label: string;
+  percentLabel: string;
+  tone: LimitTone;
+  resetLabel: string | null;
+}
+
+/** One credential's limits summary on the Credentials page. */
+export interface LimitsSummaryModel {
+  accountId: string;
+  /** The account's card on the dashboard. */
+  href: string;
+  availability: AvailabilityModel;
+  /** `null` when no window has a share or a limit (none observed, or credits only). */
+  worstWindow: SummaryWindowModel | null;
+}
+
+/**
+ * Build a `limits_summary` (`GET /api/v1/credentials`) at `nowMs`, with the
+ * dashboard's own wording, so the two pages say the same thing. Only the
+ * whitelisted fields are read.
+ */
+export function toLimitsSummaryModel(
+  summary: CredentialLimitsSummary,
+  nowMs: number,
+  options: RenderOptions = {},
+): LimitsSummaryModel {
+  const window = summary.worst_window;
+  let worstWindow: SummaryWindowModel | null = null;
+  if (window !== null) {
+    const meter = toWindowMeterModel(window, nowMs, options);
+    worstWindow = {
+      label: meter.label,
+      percentLabel: meter.display === 'balance' ? (meter.balanceLabel ?? '') : meter.percentLabel,
+      tone: meter.tone,
+      resetLabel: meter.resetLabel,
+    };
+  }
+  return {
+    accountId: summary.account_id,
+    href: accountLimitsCardHref(summary.account_id),
+    availability: availabilityModelOf(summary.availability, summary.no_limit_source, nowMs),
+    worstWindow,
   };
 }

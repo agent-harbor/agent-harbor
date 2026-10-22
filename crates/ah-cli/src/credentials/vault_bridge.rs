@@ -175,6 +175,17 @@ fn open_payload(vault: &mut Vault, id: &str) -> Result<Option<RegistryVaultPaylo
     Ok(RegistryVaultPayload::parse(&plaintext))
 }
 
+/// Whether `(name, agent)` has a sealed copy in the vault that is not a
+/// holder tombstone (the account was opted into sync).
+pub fn has_sealed_copy(vault: &mut Vault, name: &str, agent: &AgentSoftware) -> bool {
+    matches!(open_payload(vault, &registry_object_id(name, agent)), Ok(Some(p)) if !p.tombstone)
+}
+
+/// Whether the object `id` opens under the UMK as a holder tombstone.
+pub fn is_tombstone_object(vault: &mut Vault, id: &str) -> bool {
+    matches!(open_payload(vault, id), Ok(Some(p)) if p.tombstone)
+}
+
 /// Seal `payload` under its object id unless the existing object already holds
 /// the same content. Requires an unlocked vault.
 fn seal_payload(vault: &mut Vault, payload: &RegistryVaultPayload) -> Result<SealOutcome> {
@@ -223,10 +234,66 @@ pub async fn reconcile_registry_into_vault(
     passphrase: Option<&str>,
     include_rotating: bool,
 ) -> Result<BridgeReport> {
+    reconcile_registry_into_vault_except(
+        vault,
+        config,
+        passphrase,
+        include_rotating,
+        &BTreeMap::new(),
+    )
+    .await
+}
+
+/// [`reconcile_registry_into_vault`], skipping the accounts in `skip`
+/// (`(name, agent)` to the reason reported), which the caller has handled
+/// or must not seal (a handed-over login, one whose proxy custody could not
+/// be checked).
+///
+/// A held or retired account is never sealed
+/// (`specs/Remote-LLM-Proxy.md` § Sync of held logins). For an account this
+/// device holds, the vault object is made a holder tombstone if it is not
+/// one yet (custody taken while the vault was locked).
+pub async fn reconcile_registry_into_vault_except(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    passphrase: Option<&str>,
+    include_rotating: bool,
+    skip: &BTreeMap<(String, String), String>,
+) -> Result<BridgeReport> {
     let mut report = BridgeReport::default();
     let registry = load_registry(config).await.context("load the credential registry")?;
+    let this_device = ah_credentials::held::this_host_device_id(config);
     for account in &registry.accounts {
         let label = account_label(&account.name, &account.agent);
+        if let Some(reason) = skip.get(&(account.name.clone(), account.agent.cli_arg().to_string()))
+        {
+            report.skipped.push(format!("{label}: {reason}"));
+            continue;
+        }
+        if account.status == ah_credentials::AccountStatus::Retired {
+            report.skipped.push(format!(
+                "{label}: retired copy of a login another device holds; never synced"
+            ));
+            continue;
+        }
+        if let Some(holder) = &account.holder {
+            if Some(holder.device.as_str()) == this_device.as_deref() {
+                let id = registry_object_id(&account.name, &account.agent);
+                let is_tombstone = open_payload(vault, &id)?.is_some_and(|p| p.tombstone);
+                if !is_tombstone {
+                    let tombstone = RegistryVaultPayload::tombstone(account, holder.clone());
+                    vault
+                        .seal_registry_credential(
+                            &account.name,
+                            account.agent.cli_arg(),
+                            &tombstone.to_bytes()?,
+                        )
+                        .context("seal a holder tombstone")?;
+                }
+            }
+            report.skipped.push(format!("{label}: held by the LLM proxy; never synced"));
+            continue;
+        }
         let path = credential_file_path(config, &account.name, &account.agent, account.encrypted);
         match path {
             Ok(path) if path.is_file() => {}
@@ -397,6 +464,30 @@ async fn materialize_one(
 
     let registry = load_registry(config).await.context("load the credential registry")?;
     let local = registry.find_account_by_name_and_agent(&meta.name, &meta.agent).cloned();
+
+    // A holder tombstone (`specs/Remote-LLM-Proxy.md` § Sync of held logins)
+    // is never materialized: it retires the local copies of the account on
+    // every device except the holder.
+    if remote.tombstone {
+        let (retired, warnings) = crate::credentials::custody::apply_tombstone(config, &remote)
+            .await
+            .with_context(|| format!("retire the local copies of {label}"))?;
+        if retired.is_empty() {
+            report.unchanged.push(label);
+        }
+        report.skipped.extend(retired);
+        report.warnings.extend(warnings);
+        return Ok(report);
+    }
+    if let Some(local) = &local {
+        if local.status == ah_credentials::AccountStatus::Retired || local.holder.is_some() {
+            report.skipped.push(format!(
+                "{label}: the local entry is held by the LLM proxy or retired; a pulled copy is \
+                 not applied over it (`ah credentials remove` a retired copy first)"
+            ));
+            return Ok(report);
+        }
+    }
 
     let Some(local) = local else {
         // New account on this device.

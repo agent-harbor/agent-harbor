@@ -165,14 +165,17 @@ fn vault_trust(vault: &Vault) -> Result<BundleTrust, Failure> {
 }
 
 async fn open_store() -> Result<EncryptedChatHistoryStore, Failure> {
-    EncryptedChatHistoryStore::open_default_daemon(history_key_source())
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .map_err(|e| {
             Failure::new(
                 "store-error",
                 format!("open the encrypted chat history store: {e}"),
             )
-        })
+        })?;
+    // The open may have merged duplicate sessions (HBR6); say so on stderr.
+    crate::chat_history_cmd::report_open_maintenance(&store);
+    Ok(store)
 }
 
 fn format_ms(ms: i64) -> String {
@@ -408,7 +411,7 @@ async fn import(
 }
 
 fn print_import_report(args: &ChatHistoryImportArgs, header: &BundleHeader, report: &ImportReport) {
-    let skipped = report.unchanged + report.older + report.kept_captured;
+    let skipped = report.unchanged + report.older + report.kept_captured + report.account_conflict;
     if args.json {
         let sessions: Vec<Value> = report
             .sessions
@@ -441,13 +444,14 @@ fn print_import_report(args: &ChatHistoryImportArgs, header: &BundleHeader, repo
                     "unchanged": report.unchanged,
                     "older": report.older,
                     "keptCaptured": report.kept_captured,
+                    "accountConflict": report.account_conflict,
                 },
                 "sessions": sessions,
             })
         );
     } else {
         println!(
-            "{} {} from device {} (created {}): inserted={} updated={} skipped={} (unchanged={} older={} kept-captured={})",
+            "{} {} from device {} (created {}): inserted={} updated={} skipped={} (unchanged={} older={} kept-captured={} account-conflict={})",
             if report.dry_run {
                 "Would import"
             } else {
@@ -462,6 +466,7 @@ fn print_import_report(args: &ChatHistoryImportArgs, header: &BundleHeader, repo
             report.unchanged,
             report.older,
             report.kept_captured,
+            report.account_conflict,
         );
     }
 }

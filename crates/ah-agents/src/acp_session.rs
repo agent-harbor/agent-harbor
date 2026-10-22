@@ -5136,6 +5136,14 @@ done
     #[cfg(unix)]
     #[test]
     fn claude_remote_bash_hook_rewrites_bash_command_to_passthrough() {
+        // The hook is a Node script run through `#!/usr/bin/env node`, as
+        // Claude Code runs it; the dev shell puts `node` on PATH.
+        which::which("node").unwrap_or_else(|error| {
+            panic!(
+                "this test needs `node` on PATH (the hook runs under `#!/usr/bin/env node`; \
+                 the dev shell provides it): {error}"
+            )
+        });
         let temp = tempfile::TempDir::new().expect("temp dir");
         let hook = write_claude_remote_bash_hook(temp.path(), "session-c").expect("write hook");
         let hook_input = json!({
@@ -5158,6 +5166,7 @@ done
             .env("AH_CMDTRACE_REAL_SHELL", "/bin/sh")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("spawn hook");
         {
@@ -5170,7 +5179,12 @@ done
                 .expect("write hook input");
         }
         let output = child.wait_with_output().expect("hook output");
-        assert!(output.status.success(), "hook should exit successfully");
+        assert!(
+            output.status.success(),
+            "hook should exit successfully ({:?}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         let value: Value = serde_json::from_slice(&output.stdout).expect("hook JSON");
         let updated = value
             .pointer("/hookSpecificOutput/updatedInput/command")

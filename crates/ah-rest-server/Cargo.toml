@@ -102,6 +102,7 @@ ah-project-materializer = { workspace = true }
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
 # PolicyScope vocabulary the sudo-approval endpoints bridge to.
 ah-sudo-broker = { workspace = true }
+ah-user-presence = { workspace = true }
 config-core = { workspace = true }
 
 # Database

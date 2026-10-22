@@ -3596,18 +3596,65 @@ pub mod production_connector {
         /// — the setting under which a create-loose-then-tighten sequence is
         /// most visibly wrong.
         ///
-        /// `umask` is process-global. `cargo nextest` runs every test in its
-        /// own process, and `#[serial]` keeps the override safe under a
-        /// thread-per-test `cargo test` run too.
+        /// `umask` is process-global, and a plain `cargo test` runs every
+        /// test of the crate in one process (`#[serial]` only orders the
+        /// tests that carry it): an override there would change the modes of
+        /// whatever every other test creates meanwhile. So the override is
+        /// only ever made in a child copy of the test binary that runs the
+        /// one test; see [`UmaskGuard::permissive_in_child`].
         #[cfg(unix)]
-        struct UmaskGuard(libc::mode_t);
+        struct UmaskGuard {
+            previous: libc::mode_t,
+            done_marker: PathBuf,
+        }
+
+        #[cfg(unix)]
+        const PERMISSIVE_UMASK_CHILD_ENV: &str = "AH_CLI_ENROLLMENT_PERMISSIVE_UMASK_TEST";
+        #[cfg(unix)]
+        const PERMISSIVE_UMASK_DONE_ENV: &str = "AH_CLI_ENROLLMENT_PERMISSIVE_UMASK_TEST_DONE";
 
         #[cfg(unix)]
         impl UmaskGuard {
-            fn permissive() -> Self {
-                // SAFETY: `umask` only swaps a per-process value, cannot
-                // fail, and has no memory safety implications.
-                Self(unsafe { libc::umask(0o000) })
+            /// In the child running `test` alone (`test` is its path within
+            /// the crate), set the umask `0o000` and return the guard; the
+            /// test body then runs under it. In the parent, run that child,
+            /// require that the body completed, and return `None`: the
+            /// caller returns at once.
+            fn permissive_in_child(test: &str) -> Option<Self> {
+                let test_path =
+                    format!("server::enrollment_pool::production_connector::tests::{test}");
+                if std::env::var(PERMISSIVE_UMASK_CHILD_ENV).as_deref() == Ok(test_path.as_str()) {
+                    let done_marker = PathBuf::from(
+                        std::env::var_os(PERMISSIVE_UMASK_DONE_ENV)
+                            .expect("the parent names the done marker"),
+                    );
+                    // SAFETY: `umask` only swaps a per-process value, cannot
+                    // fail, and has no memory safety implications. This
+                    // process runs this one test only.
+                    let previous = unsafe { libc::umask(0o000) };
+                    return Some(Self {
+                        previous,
+                        done_marker,
+                    });
+                }
+                let marker_dir = tempfile::tempdir().expect("marker dir");
+                let done = marker_dir.path().join("done");
+                let output =
+                    std::process::Command::new(std::env::current_exe().expect("current_exe"))
+                        .args(["--exact", &test_path, "--nocapture", "--test-threads=1"])
+                        .env(PERMISSIVE_UMASK_CHILD_ENV, &test_path)
+                        .env(PERMISSIVE_UMASK_DONE_ENV, &done)
+                        .output()
+                        .expect("spawn the permissive-umask child");
+                assert!(
+                    output.status.success() && done.exists(),
+                    "the permissive-umask child for {test_path} failed (status {:?}, ran to completion: {}):\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    done.exists(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+                None
             }
         }
 
@@ -3615,7 +3662,10 @@ pub mod production_connector {
         impl Drop for UmaskGuard {
             fn drop(&mut self) {
                 // SAFETY: as above; restores whatever the harness had set.
-                unsafe { libc::umask(self.0) };
+                unsafe { libc::umask(self.previous) };
+                if !std::thread::panicking() {
+                    std::fs::write(&self.done_marker, b"done").expect("write the done marker");
+                }
             }
         }
 
@@ -3747,7 +3797,11 @@ pub mod production_connector {
         #[serial_test::serial]
         async fn interrupted_redemption_never_exposes_the_private_key_to_other_users() {
             let mut log = TestLog::new("interrupted_redemption_never_exposes_the_private_key");
-            let _umask = UmaskGuard::permissive();
+            let Some(_umask) = UmaskGuard::permissive_in_child(
+                "interrupted_redemption_never_exposes_the_private_key_to_other_users",
+            ) else {
+                return;
+            };
             let fixture = RedemptionFixture::new().await;
             tokio::fs::create_dir_all(&fixture.identity_dir)
                 .await
@@ -3792,7 +3846,11 @@ pub mod production_connector {
         #[serial_test::serial]
         async fn redemption_refuses_a_pre_planted_symlink_at_the_key_temp_path() {
             let mut log = TestLog::new("redemption_refuses_a_pre_planted_symlink");
-            let _umask = UmaskGuard::permissive();
+            let Some(_umask) = UmaskGuard::permissive_in_child(
+                "redemption_refuses_a_pre_planted_symlink_at_the_key_temp_path",
+            ) else {
+                return;
+            };
             let fixture = RedemptionFixture::new().await;
             tokio::fs::create_dir_all(&fixture.identity_dir)
                 .await
@@ -3856,7 +3914,11 @@ pub mod production_connector {
         #[serial_test::serial]
         async fn redemption_recovers_from_temp_files_left_by_a_crashed_run() {
             let mut log = TestLog::new("redemption_recovers_from_crashed_run_temp_files");
-            let _umask = UmaskGuard::permissive();
+            let Some(_umask) = UmaskGuard::permissive_in_child(
+                "redemption_recovers_from_temp_files_left_by_a_crashed_run",
+            ) else {
+                return;
+            };
             let fixture = RedemptionFixture::new().await;
             tokio::fs::create_dir_all(&fixture.identity_dir)
                 .await
@@ -3911,7 +3973,11 @@ pub mod production_connector {
         #[serial_test::serial]
         async fn redeemed_identity_modes_do_not_depend_on_the_process_umask() {
             let mut log = TestLog::new("redeemed_identity_modes_ignore_umask");
-            let _umask = UmaskGuard::permissive();
+            let Some(_umask) = UmaskGuard::permissive_in_child(
+                "redeemed_identity_modes_do_not_depend_on_the_process_umask",
+            ) else {
+                return;
+            };
             let fixture = RedemptionFixture::new().await;
 
             fixture.redeem().await.expect("redemption should succeed");

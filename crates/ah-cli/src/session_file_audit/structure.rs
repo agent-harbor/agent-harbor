@@ -30,7 +30,9 @@ use std::io::BufRead;
 
 use super::phases::RecordProvenance;
 use ah_agents::session_pollution::PollutionFacts;
-use ah_agents::session_watchers::{CodexNoEventReason, CodexSessionWatcher};
+use ah_agents::session_watchers::{
+    AntiGravityNoEventReason, AntiGravitySessionWatcher, CodexNoEventReason, CodexSessionWatcher,
+};
 use serde_json::Value;
 
 use crate::session_file_cmd::SessionFileAgent;
@@ -151,6 +153,9 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     "db-shm",
     "db-wal",
     "db-journal",
+    // AntiGravity IDE trajectories (`conversations/<id>.pb`) and other
+    // protobuf files under its data roots.
+    "pb",
     "sqlite",
     "sqlite3",
     "sqlite-shm",
@@ -385,13 +390,17 @@ pub(crate) struct LineRecord {
 
 /// Why `agent`'s converter deliberately projects `record` to no event, as a
 /// fixed kebab-case name, or `None` when it converts the record or does not
-/// say. Only the Codex converter names its reasons so far
-/// ([`CodexNoEventReason`]); with them the audit tells a record skipped by
-/// design from a lost one (FSA2 classes 1, 6 and 7).
+/// say. The Codex converter ([`CodexNoEventReason`]) and the AntiGravity
+/// converter ([`AntiGravityNoEventReason`]) name their reasons; with them
+/// the audit tells a record skipped by design from a lost one (FSA2 classes
+/// 1, 6 and 7, FSA2m class M9).
 pub(crate) fn no_event_reason(agent: SessionFileAgent, record: &Value) -> Option<&'static str> {
     match agent {
         SessionFileAgent::Codex => {
             CodexSessionWatcher::no_event_reason(record).map(CodexNoEventReason::as_str)
+        }
+        SessionFileAgent::AntiGravity => {
+            AntiGravitySessionWatcher::no_event_reason(record).map(AntiGravityNoEventReason::as_str)
         }
         _ => None,
     }

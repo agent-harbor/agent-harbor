@@ -109,7 +109,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 use ah_command_trace_proto::exec_veto::{
-    Classified, OPAQUE_WRAPPER_REASON, RemovalOp, basename, classify,
+    Classified, FIND_FLAGS, FIND_PREDICATES_WITH_A_VALUE, OPAQUE_WRAPPER_REASON, RemovalOp,
+    basename, classify, parse_find, parse_git,
 };
 use ah_command_trace_proto::{ExecCheckRequest, ExecCheckResponse, Request, Response};
 use serde::{Deserialize, Serialize};
@@ -147,7 +148,22 @@ use std::os::unix::ffi::OsStringExt;
 /// where it was not. A `git clean -n`/`--dry-run` also leaves the class.
 /// The full before/after list, measured over 152 shapes, is in the S5 entry
 /// of `milestones/2026-10-17-Agent-Safety-Prompts.milestones.org`.
-pub const REMOVAL_POLICY_VERSION: u32 = 4;
+///
+/// **4 -> 5 (2026-10-22).** The two sides of the veto were given one
+/// argument parser per tool
+/// ([`ah_command_trace_proto::exec_veto::parse_git`],
+/// [`ah_command_trace_proto::exec_veto::parse_find`]), and the server's own
+/// second walk over a `git clean` argv went with it. That walk read `-e`
+/// only in its separate-word spelling, so a **clustered** `-e`
+/// (`git clean -xdfe <pattern>`) left the exclusion pattern to be judged as
+/// a pathspec. Ten verdicts move, all of them `git clean` with a clustered
+/// `-e`: seven DENY -> ALLOW (the pattern is not a path the command
+/// removes), one ALLOW -> DENY (`git clean -xdfe -e <home>`, where the
+/// cluster's value is the second `-e` and `<home>` really is a pathspec —
+/// a fail-open), and two DENY -> DENY naming the pathspec the command
+/// really removes instead of the pattern. Measured over 239 shapes with the
+/// previous sources swapped into the same tree; nothing else moved.
+pub const REMOVAL_POLICY_VERSION: u32 = 5;
 
 /// Why a target is refused outright, whatever the operation.
 ///
@@ -665,6 +681,13 @@ impl RemovalPolicy {
                 self.judge_targets(op, &cwd, &parsed.operands)
             }
             RemovalOp::Find => {
+                // One parse, shared with the shim
+                // (`ah_command_trace_proto::exec_veto::parse_find`): the shim
+                // asked `might_remove()` of the same walk that enumerates the
+                // start points here. What the expression PROVES about a start
+                // point is a separate, narrower question and stays below, in
+                // `find_expression_spares_start_point`, because it is policy
+                // and not language.
                 let find = parse_find(args);
                 for start in &find.starts {
                     if start.is_empty() {
@@ -730,7 +753,16 @@ impl RemovalPolicy {
                 ExecDecision::Allow
             }
             RemovalOp::GitClean => {
-                let (directories, pathspecs) = git_clean_target(args);
+                // One parse, shared with the shim
+                // (`ah_command_trace_proto::exec_veto::parse_git`): the shim
+                // asked whether this clean removes anything, and the same
+                // walk says which directories it acts in and which pathspecs
+                // it names. A second walk here is how
+                // `git clean -xdfe <pattern>` came to judge the exclusion
+                // pattern as a pathspec.
+                let clean = parse_git(args);
+                let directories = &clean.directories;
+                let pathspecs = &clean.pathspecs;
                 // `-C` composes with the previous one and `--work-tree` names
                 // the tree `clean` walks. git *chdirs* into these, so they
                 // resolve through their final component as well: a `-C` naming
@@ -739,7 +771,7 @@ impl RemovalPolicy {
                 // see (it resolves only the parent, because a removal acts on
                 // the link itself).
                 let mut repository = cwd.clone();
-                for directory in &directories {
+                for directory in directories {
                     let raw = PathBuf::from(os_string_from_bytes(directory));
                     repository = canonicalize_best_effort(&if raw.is_absolute() {
                         raw
@@ -763,7 +795,7 @@ impl RemovalPolicy {
                         ),
                     };
                 }
-                let pathspec_verdict = self.judge_targets(op, &repository, &pathspecs);
+                let pathspec_verdict = self.judge_targets(op, &repository, pathspecs);
                 if !pathspec_verdict.is_allow() {
                     return pathspec_verdict;
                 }
@@ -1319,357 +1351,6 @@ fn basename_nonempty(path: &[u8]) -> Option<&[u8]> {
     (!name.is_empty() && name != b"." && name != b"..").then_some(name)
 }
 
-/// A `find` command line, split the way `find` itself reads it:
-/// `find [-H|-L|-P] [-D debugopts] [-Olevel] [path...] [expression]`.
-///
-/// "`find` itself" is **bfs 4.1.1** as much as GNU findutils, because the
-/// agent's `find` is bfs (see [`classify`]'s `argv[0]` key). The two argument
-/// languages differ in four places this parser depends on, measured against
-/// bfs 4.1.1 and GNU findutils 4.10.0 on 2026-10-21:
-///
-/// - bfs accepts its own flags among the leading options (`-S STRATEGY`,
-///   `-jN`, `-E`, `-X`, `-d`, `-s`, `-x`, `-f PATH`), and Claude Code's shell
-///   snapshot **always** injects `-S dfs -regextype findutils-default` ahead
-///   of the agent's own words. A parser that stopped at `-S` would take the
-///   start point to be `.` and judge the working directory instead of the
-///   tree the command walks — a fail-open, not a fail-closed one;
-/// - bfs documents that "flags, paths, and expressions may be freely mixed in
-///   any order", so `bfs -delete /etc` is a legal deletion of `/etc` where
-///   GNU `find` answers "paths must precede expression". A path hiding in the
-///   expression is a start point this parser must not miss, so an
-///   unattributable bare word there makes the whole invocation
-///   [`FindInvocation::unparsable`];
-/// - `-rm` is bfs's spelling of `-delete` (handled in the classifier and in
-///   the start-point proof);
-/// - `-files0-from FILE` takes its start points from a file, so they are not
-///   in the argv at all — also `unparsable`.
-struct FindInvocation {
-    /// `-L` follows every symlink, `-H` follows the ones named on the command
-    /// line, and `-follow` follows all of them from wherever it is written —
-    /// either way a start point that is a symlink names what it points at.
-    ///
-    /// `-follow` is measured, not assumed. On 2026-10-21, GNU findutils
-    /// 4.10.0, macOS `/usr/bin/find` and bfs 4.1.1 all dereference **every**
-    /// start point when `-follow` appears anywhere in the expression,
-    /// including start points written before it and including a `-follow`
-    /// written after `-print`. bfs documents it as "same as -L". So treating
-    /// the whole invocation as following is the tools' own behaviour rather
-    /// than a conservative simplification.
-    follows_links: bool,
-    /// The start points. `find` with no start point searches `.`.
-    starts: Vec<Vec<u8>>,
-    /// Everything after the start points: the expression.
-    expression: Vec<Vec<u8>>,
-    /// Why this command line cannot be enumerated, when it cannot. The
-    /// policy judges the start points it *did* find first — so a `find /
-    /// -delete` keeps the reason it already had — and refuses on this
-    /// afterwards.
-    unparsable: Option<String>,
-}
-
-fn parse_find(args: &[Vec<u8>]) -> FindInvocation {
-    let words: Vec<&[u8]> = args.iter().skip(1).map(Vec::as_slice).collect();
-    let mut follows_links = false;
-    let mut starts = Vec::new();
-    let mut unparsable: Option<String> = None;
-    let mut index = 0usize;
-
-    // ── The leading options, GNU's and bfs's ─────────────────────────────
-    while index < words.len() {
-        let word = words[index];
-        match word {
-            b"-H" | b"-L" | b"-follow" => {
-                follows_links = true;
-                index += 1;
-            }
-            // `-P` (never follow), and bfs's `-E`/`-X`/`-d`/`-s`/`-x`, none of
-            // which takes a value or names a path.
-            b"-P" | b"-E" | b"-X" | b"-d" | b"-s" | b"-x" => index += 1,
-            b"-D" | b"-S" | b"-regextype" => {
-                index += 1;
-                if index >= words.len() {
-                    unparsable = Some(format!("{} has no value", String::from_utf8_lossy(word)));
-                    break;
-                }
-                index += 1;
-            }
-            // bfs's `-f PATH`: a start point spelled as an option, so a path
-            // that begins with a dash can still be searched.
-            b"-f" => {
-                index += 1;
-                match words.get(index) {
-                    Some(path) => {
-                        starts.push(path.to_vec());
-                        index += 1;
-                    }
-                    None => {
-                        unparsable = Some("-f has no path".to_string());
-                        break;
-                    }
-                }
-            }
-            b"-files0-from" => {
-                unparsable = Some(
-                    "-files0-from reads its start points from a file, so they are not on the \
-                     command line"
-                        .to_string(),
-                );
-                index += 2.min(words.len() - index);
-            }
-            // `-Olevel` and bfs's `-jN` are spelled with their value attached.
-            word if word.starts_with(b"-O") || word.starts_with(b"-j") => index += 1,
-            _ => break,
-        }
-    }
-
-    // ── The start points ─────────────────────────────────────────────────
-    while index < words.len() {
-        let word = words[index];
-        if word.starts_with(b"-") || matches!(word, b"!" | b"(" | b")" | b",") {
-            break;
-        }
-        starts.push(word.to_vec());
-        index += 1;
-    }
-
-    // ── The expression, scanned for start points hiding in it ────────────
-    //
-    // Only for the paths: what the expression *proves* is
-    // `find_expression_spares_start_point`'s question, and it reads the same
-    // words again with its own, narrower vocabulary.
-    let expression: Vec<Vec<u8>> = words[index..].iter().map(|word| word.to_vec()).collect();
-    let mut cursor = 0usize;
-    while cursor < expression.len() {
-        let word = expression[cursor].as_slice();
-        cursor += 1;
-        match word {
-            b"-H" | b"-L" | b"-follow" => follows_links = true,
-            b"-P" | b"-E" | b"-X" | b"-d" | b"-s" | b"-x" => {}
-            b"-exec" | b"-execdir" | b"-ok" | b"-okdir" => {
-                // `UTILITY [arg...] ;` or `UTILITY [arg...] {} +`. Its words
-                // are the utility's, never paths of this `find`.
-                let mut terminated = false;
-                while cursor < expression.len() {
-                    let word = expression[cursor].as_slice();
-                    cursor += 1;
-                    if word == b";" || word == b"+" {
-                        terminated = true;
-                        break;
-                    }
-                }
-                if !terminated && unparsable.is_none() {
-                    unparsable = Some(format!(
-                        "{} has no terminating ';' or '+'",
-                        String::from_utf8_lossy(word)
-                    ));
-                }
-            }
-            b"-f" => match expression.get(cursor) {
-                Some(path) => {
-                    starts.push(path.clone());
-                    cursor += 1;
-                }
-                None => {
-                    if unparsable.is_none() {
-                        unparsable = Some("-f has no path".to_string());
-                    }
-                }
-            },
-            b"-files0-from" => {
-                if unparsable.is_none() {
-                    unparsable = Some(
-                        "-files0-from reads its start points from a file, so they are not on \
-                         the command line"
-                            .to_string(),
-                    );
-                }
-                cursor = (cursor + 1).min(expression.len());
-            }
-            // Two values.
-            b"-fprintf" => cursor = (cursor + 2).min(expression.len()),
-            // bfs spells `-depth [-+]N` and `-exit [STATUS]` with an
-            // OPTIONAL value, so the value is consumed only when it looks
-            // like one. `find X -exit -delete` really is a bare `-exit`
-            // followed by a `-delete`, and consuming the `-delete` would
-            // hide the action.
-            b"-depth" | b"-exit" => {
-                if expression.get(cursor).is_some_and(|value| find_takes_an_optional_number(value))
-                {
-                    cursor += 1;
-                }
-            }
-            // The operators, which are bare words that are not paths.
-            b"!" | b"(" | b")" | b"," | b"-a" | b"-and" | b"-o" | b"-or" | b"-not" => {}
-            word if find_token_takes_a_value(word) => {
-                if cursor < expression.len() {
-                    cursor += 1;
-                } else if unparsable.is_none() {
-                    unparsable = Some(format!("{} has no value", String::from_utf8_lossy(word)));
-                }
-            }
-            // A predicate nobody here has heard of. Its arity is unknown, so
-            // assume it takes none: if it really took a value, that value is
-            // the bare word below and the invocation is refused, which is the
-            // safe direction.
-            word if word.starts_with(b"-") => {}
-            // Anything else is a path to bfs — including a `{}` or `;` that
-            // escaped an `-exec` block. The policy cannot enumerate what this
-            // command walks, so it refuses it.
-            other => {
-                if unparsable.is_none() {
-                    unparsable = Some(format!(
-                        "the expression holds a word this policy cannot account for ({}), and \
-                         to bfs a word there is another path to walk",
-                        String::from_utf8_lossy(other)
-                    ));
-                }
-            }
-        }
-    }
-
-    if starts.is_empty() {
-        starts.push(b".".to_vec());
-    }
-    FindInvocation {
-        follows_links,
-        starts,
-        expression,
-        unparsable,
-    }
-}
-
-/// Is this word the optional numeric value of a bfs `-depth`/`-exit`?
-/// `[-+]N`, as bfs spells a numeric comparison, and plain digits for an
-/// exit status.
-fn find_takes_an_optional_number(word: &[u8]) -> bool {
-    let digits = match word.first() {
-        Some(b'+' | b'-') => &word[1..],
-        _ => word,
-    };
-    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
-}
-
-/// Does this `find` token take exactly one more word? The union of the two
-/// vocabularies below plus the predicates spelled with their own arms in the
-/// start-point proof.
-fn find_token_takes_a_value(word: &[u8]) -> bool {
-    FIND_PREDICATES_WITH_A_VALUE.contains(&word)
-        || word.starts_with(b"-newer")
-        || matches!(
-            word,
-            b"-name"
-                | b"-iname"
-                | b"-path"
-                | b"-wholename"
-                | b"-ipath"
-                | b"-iwholename"
-                | b"-maxdepth"
-                | b"-mindepth"
-                | b"-S"
-                | b"-D"
-        )
-}
-
-/// `find` predicates and options this proof knows take exactly one more word.
-///
-/// The proof below refuses to conclude anything once it meets a token that is
-/// not in one of these two lists, so the lists *are* its vocabulary: a
-/// predicate nobody here has heard of leaves the start point judged as a
-/// removal target, which is the fail-closed answer.
-///
-/// The second group is bfs 4.1.1's, read out of its own `-help`. They are
-/// here for the same reason the leading flags are: the agent's `find` is
-/// bfs, and a predicate that is merely *unfamiliar* must not read as
-/// unparseable — its value would then be a bare word, and a bare word in the
-/// expression refuses the whole command ([`parse_find`]).
-const FIND_PREDICATES_WITH_A_VALUE: &[&[u8]] = &[
-    b"-amin",
-    b"-anewer",
-    b"-atime",
-    b"-cmin",
-    b"-cnewer",
-    b"-context",
-    b"-ctime",
-    b"-fls",
-    b"-fprint",
-    b"-fprint0",
-    b"-fstype",
-    b"-gid",
-    b"-group",
-    b"-ilname",
-    b"-inum",
-    b"-iregex",
-    b"-links",
-    b"-lname",
-    b"-maxdepth",
-    b"-mmin",
-    b"-mtime",
-    b"-perm",
-    b"-printf",
-    b"-regex",
-    b"-regextype",
-    b"-samefile",
-    b"-size",
-    b"-type",
-    b"-uid",
-    b"-used",
-    b"-user",
-    b"-xtype",
-    // bfs 4.1.1.
-    b"-Bmin",
-    b"-Bnewer",
-    b"-Bsince",
-    b"-Btime",
-    b"-asince",
-    b"-csince",
-    b"-limit",
-    b"-msince",
-    b"-since",
-    b"-xattrname",
-];
-
-/// `find` predicates and options this proof knows take no value at all.
-const FIND_FLAGS: &[&[u8]] = &[
-    b"-daystart",
-    b"-depth",
-    b"-empty",
-    b"-executable",
-    b"-false",
-    b"-follow",
-    b"-ignore_readdir_race",
-    b"-ls",
-    b"-mount",
-    b"-nogroup",
-    b"-noignore_readdir_race",
-    b"-noleaf",
-    b"-nouser",
-    b"-print",
-    b"-print0",
-    b"-prune",
-    b"-quit",
-    b"-readable",
-    b"-true",
-    b"-writable",
-    b"-xdev",
-    // bfs 4.1.1. `-depth` and `-exit` also accept an OPTIONAL numeric value
-    // in bfs, which [`find_takes_an_optional_number`] handles where it
-    // matters — here they are flags, as they are in GNU `find`.
-    b"-acl",
-    b"-color",
-    b"-exit",
-    b"-hidden",
-    b"-nocolor",
-    b"-noerror",
-    b"-nohidden",
-    b"-nowarn",
-    b"-printx",
-    b"-sparse",
-    b"-status",
-    b"-unique",
-    b"-warn",
-    b"-xattr",
-];
-
 /// Can this `find` expression be **proved** never to remove the start point
 /// `start`?
 ///
@@ -1906,56 +1587,6 @@ fn glob_matches(pattern: &[u8], name: &[u8], fold: bool) -> Option<bool> {
         p += 1;
     }
     Some(p == pattern.len())
-}
-
-/// The directories a `git clean` acts in, in the order they apply, and its
-/// pathspec operands.
-///
-/// Every `-C` composes with the one before it, and `--work-tree` (in both
-/// spellings) names the working tree `clean` walks. `--git-dir` is not among
-/// them: on its own it leaves the working tree where the process already is.
-fn git_clean_target(args: &[Vec<u8>]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    const WORK_TREE_EQUALS: &[u8] = b"--work-tree=";
-    let mut words = args.iter().skip(1);
-    let mut directories = Vec::new();
-    // Global options, then the subcommand.
-    while let Some(word) = words.next() {
-        match word.as_slice() {
-            b"-C" | b"--work-tree" => {
-                if let Some(directory) = words.next() {
-                    directories.push(directory.clone());
-                }
-            }
-            b"-c" | b"--git-dir" | b"--namespace" | b"--exec-path" => {
-                let _ = words.next();
-            }
-            word if word.starts_with(WORK_TREE_EQUALS) => {
-                directories.push(word[WORK_TREE_EQUALS.len()..].to_vec());
-            }
-            word if word.starts_with(b"-") => {}
-            // The first word that is not an option is the subcommand; the
-            // caller only asks for the target of a `git clean`, which
-            // `git_cleans` has already confirmed this is.
-            _ => break,
-        }
-    }
-    let mut pathspecs = Vec::new();
-    let mut only_operands = false;
-    while let Some(word) = words.next() {
-        if only_operands {
-            pathspecs.push(word.clone());
-            continue;
-        }
-        match word.as_slice() {
-            b"--" => only_operands = true,
-            b"-e" | b"--exclude" => {
-                let _ = words.next();
-            }
-            word if word.starts_with(b"-") => {}
-            word => pathspecs.push(word.to_vec()),
-        }
-    }
-    (directories, pathspecs)
 }
 
 // ── Mount points ──────────────────────────────────────────────────────────
@@ -2744,6 +2375,78 @@ mod tests {
                 workspace,
                 Expect::Deny("outside the paths this session may write"),
             ),
+            row(
+                "a git clean pathspec outside the workspace, with no --",
+                "git",
+                &["git", "clean", "-xdf", "/etc/ssl/certs"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            // ── `-e`'s value is an exclusion PATTERN, in every spelling ──
+            //
+            // These five rows are the whole of the 2026-10-22 "one parser"
+            // round on the server side. An exclusion pattern is not a path
+            // the command removes — `git clean -xdfe <home>` empties the
+            // repository the session is in and never touches `<home>` — and
+            // reading the clustered spelling's value as a pathspec refused
+            // it, naming a tree the command never walks. The separate-word
+            // spellings were already read correctly, which is exactly the
+            // drift: two walks over one argv, one of them taught about `-e`
+            // and the other not.
+            row(
+                "git clean -xdfe <home>: the exclusion pattern is not a pathspec",
+                "git",
+                &["git", "clean", "-xdfe", &home.display().to_string()],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "git clean -xdf -e <home>, the separate-word spelling of the same thing",
+                "git",
+                &["git", "clean", "-xdf", "-e", &home.display().to_string()],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "git clean -xdf --exclude <home>, likewise",
+                "git",
+                &[
+                    "git",
+                    "clean",
+                    "-xdf",
+                    "--exclude",
+                    &home.display().to_string(),
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                // The discriminating row. `-xdfe` takes the NEXT word as its
+                // pattern — here the second `-e` — so `<home>` really is a
+                // pathspec and really is refused. A parser that reads only
+                // the separate-word `-e` sees the pattern `<home>` and
+                // ALLOWS this.
+                "git clean -xdfe -e <home>: the word after the cluster's value is a pathspec",
+                "git",
+                &["git", "clean", "-xdfe", "-e", &home.display().to_string()],
+                workspace,
+                Expect::Deny("the user's home directory"),
+            ),
+            row(
+                // …and an exclusion does not hide a pathspec written after
+                // it: the refusal names the path the command really removes.
+                "git clean -xdfe <home> /etc/ssl/certs names the pathspec, not the pattern",
+                "git",
+                &[
+                    "git",
+                    "clean",
+                    "-xdfe",
+                    &home.display().to_string(),
+                    "/etc/ssl/certs",
+                ],
+                workspace,
+                Expect::Deny("/etc/ssl/certs"),
+            ),
             // ── mv over a critical path ──────────────────────────────────
             row(
                 "mv inside the workspace",
@@ -3038,6 +2741,15 @@ mod tests {
                 Expect::Deny("outside the paths this session may write"),
             ),
             row(
+                // The clustered spelling of the same control: `-e` ends the
+                // cluster, so the `-n` is its PATTERN and not a dry run.
+                "git clean -xdfe -n is not a dry run either",
+                "git",
+                &["git", "clean", "-xdfe", "-n"],
+                home,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
                 "mv -t <scratch> a b c puts three names under the root, not over it",
                 "mv",
                 &[
@@ -3173,11 +2885,14 @@ mod tests {
         // cover every criticality the policy can report.
         let allows = rows.iter().filter(|row| matches!(row.expect, Expect::Allow)).count();
         let denies = rows.len() - allows;
+        // Raised with the row count each time the table grows, so a row
+        // deleted instead of fixed is a failure: 122 rows, 36 allow and 86
+        // deny, after the 2026-10-22 "one parser" round added seven.
         assert!(
-            allows >= 30,
+            allows >= 33,
             "only {allows} allow rows: the table stopped discriminating"
         );
-        assert!(denies >= 78, "only {denies} deny rows");
+        assert!(denies >= 82, "only {denies} deny rows");
         for criticality in [
             Criticality::FilesystemRoot,
             Criticality::TopLevelPath,

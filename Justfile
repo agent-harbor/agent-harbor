@@ -1018,17 +1018,36 @@ test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driv
 # other workflows) run the compiled ah-lib loops: a test that drives the real
 # `ah review` against a checkout without `ah-lib/dist` would fail on a missing
 # artifact rather than on its own subject.
+#
+# A package selection in the arguments (`-p <crate>`, `--package <crate>`)
+# replaces the workspace-wide selector instead of being added to it: cargo
+# resolves `--workspace -p <crate>` to EVERY member, silently ignoring the `-p`,
+# so the run would build the whole workspace. Such a run also does not fall
+# through to the platform workspace, because the named package already says
+# where the test lives. `test-rust-package-focused` remains the narrow recipe:
+# this one still pre-builds the helper binaries.
+[doc('Run tests by name across the whole workspace (slow; prefer test-rust-package-focused <crate> <filter>)')]
 [positional-arguments]
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
+    selector='{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'
+    package_selected=0
+    for a in "$@"; do
+      case "$a" in
+        -p|-p?*|--package|--package=*) package_selected=1 ;;
+      esac
+    done
+    if [ "$package_selected" -eq 1 ]; then
+      selector=''
+    fi
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} '"$selector"' --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
     # Only fall through when there is actually a second workspace to search.
     # Without the `-f` guard an absent submodule would turn nextest's exit 4
     # ("no tests to run") into the no-op success of `test-platform-impl`, so a
     # typo'd test name would report GREEN having run nothing at all.
-    if [ "$status" -eq 4 ] && [ -f "{{commercial-manifest}}" ]; then
+    if [ "$status" -eq 4 ] && [ "$package_selected" -eq 0 ] && [ -f "{{commercial-manifest}}" ]; then
       echo "No match in this workspace — retrying in the commercial platform workspace..."
       status=0
       just test-platform-single "$@" || status=$?
@@ -1047,6 +1066,7 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-lo
 # `*args` reach nextest one-for-one with their quoting intact, so a multi-term
 # filter works: `just test-rust-package ah-rest-server -E 'test(a) | test(b)'`
 # (see `quote-args` at the top of this file).
+[doc("Run one package's tests in either workspace (pre-builds the helper binaries)")]
 [positional-arguments]
 test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     #!/usr/bin/env bash
@@ -1061,9 +1081,6 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
     fi
     exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$({{quote-args}})"
 
-# Run focused tests for a single package without pre-building the global
-# helper-binary set. Use this only for tests that do not spawn repo helper
-# binaries from target/debug; use test-rust-package when in doubt.
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
 # Runs the whole story on real components — a real server, two real per-user
@@ -1094,6 +1111,10 @@ test-fleet-connect-e2e *args:
     just test-rust-package-focused ah-cli \
       --test fleet_connect_acceptance_walk_m13 --run-ignored ignored-only
 
+# Run focused tests for a single package without pre-building the global
+# helper-binary set. Use this only for tests that do not spawn repo helper
+# binaries from target/debug; use test-rust-package when in doubt.
+[doc("Run one package's tests, building only that package (the fastest single-test loop)")]
 [positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(shift; {{quote-args}})"
@@ -6373,6 +6394,57 @@ test-embed-protocol:
 test-embed:
     cd js-libs/embed && node ../../node_modules/vitest/vitest.mjs run
     cd js-libs/embed && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
+
+# Run the SDK release job (TPWI M13 residual 1).
+#
+# Three steps, and only the middle one is Rust: the SDK package's own `build`
+# script writes `js-libs/embed/dist`, `ah-sdk-release` measures THAT output
+# through `BundleBuilder::conforming` and writes the record the deployment plan
+# reads plus the tree head an auditor fetches, and CI uploads them.
+#
+# Everything the record identifies the build by is DERIVED here rather than
+# passed in: the release id from the package's own `version`, the commit and
+# `SOURCE_DATE_EPOCH` from git. A transcribed commit id would be exactly the
+# "published constant that is not a check" this campaign keeps finding.
+#
+# `channel` defaults to `preview`. `production` is expected to FAIL today and
+# that is the point: a production record must carry an ES256 signature over the
+# manifest and over the tree head, no P-256 release key is provisioned in this
+# repository family, and the job refuses rather than publishing an unsigned
+# record. See the module header of
+# `platform/crates/ah-platform-api/src/bin/ah-sdk-release.rs`.
+#
+# The measurer lives in the PRIVATE platform workspace, because that is where
+# the bundler and the transparency log's release layer live, and the dependency
+# direction is platform -> parent and never the reverse. A checkout without the
+# submodule cannot run this recipe, and it says so rather than measuring
+# nothing.
+sdk-release out="target/sdk-release" channel="preview" release-id="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{root-dir}}"
+    if [ ! -d platform/crates/ah-platform-api ]; then
+      echo "ERROR: the private platform checkout is absent, so the SDK measurer cannot be built." >&2
+      exit 1
+    fi
+    release_id="{{release-id}}"
+    if [ -z "$release_id" ]; then
+      version="$(node -e 'process.stdout.write(require("./js-libs/embed/package.json").version)')"
+      release_id="ah-embed@${version}"
+    fi
+    commit="$(git rev-parse HEAD)"
+    epoch="$(git log -1 --format=%ct HEAD)"
+    echo "building @agent-harbor/embed ${release_id} from ${commit} (SOURCE_DATE_EPOCH=${epoch})"
+    rm -rf js-libs/embed/dist
+    (cd js-libs/embed && node ../../node_modules/typescript/bin/tsc)
+    cargo run --locked --manifest-path platform/Cargo.toml -p ah-platform-api --bin ah-sdk-release -- \
+      --dist "{{root-dir}}/js-libs/embed/dist" \
+      --build-root "{{root-dir}}" \
+      --release-id "$release_id" \
+      --source-commit "$commit" \
+      --source-date-epoch "$epoch" \
+      --out "{{out}}" \
+      --channel "{{channel}}"
 
 # Run the loop-mode E2E matrix: every loop mode through the real `ah` binary AND
 # the real agent CLI, with only the LLM provider mocked by `llm-api-proxy

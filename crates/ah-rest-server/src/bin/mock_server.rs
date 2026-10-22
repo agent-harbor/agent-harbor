@@ -99,7 +99,22 @@ async fn serve() -> anyhow::Result<()> {
 
     tracing::info!("Starting Agent Harbor REST API mock server");
 
+    // A credential registry of its own, empty until a spec seeds accounts
+    // through `/__mock__/account-limits` (Account-Limits-Dashboard AL7): the
+    // Credentials page and the dashboard then list the seeded accounts, as a
+    // daemon lists its registry's. It lives as long as the server, and is
+    // removed when the server returns.
+    let registry_dir = tempfile::Builder::new()
+        .prefix("ah-mock-credentials-")
+        .tempdir()
+        .map_err(|error| anyhow::anyhow!("create the mock credential registry: {error}"))?;
+    let credential_registry = ah_credentials::CredentialsConfig {
+        storage_path: Some(registry_dir.path().join("credentials")),
+        ..ah_credentials::CredentialsConfig::default()
+    };
+
     let config = ServerConfig {
+        credential_registry: Some(credential_registry),
         bind_addr: args.bind,
         enable_cors: args.cors,
         enable_webui: args.webui,

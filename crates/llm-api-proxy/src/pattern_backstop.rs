@@ -25,89 +25,15 @@
 //!
 //! Pattern detection is inherently incomplete and may false-positive; it never
 //! replaces the known-value path. A length/entropy floor and a set of
-//! obvious-non-secret guards keep false positives low.
+//! obvious-non-secret guards keep false positives low. The detectors live in
+//! `ah_credentials::secret_patterns`, shared with the daemon's history masking
+//! (`specs/Sensitive-Data-Sources.md` § "Masking").
 
 use std::collections::HashMap;
 
-use regex::Regex;
-use std::sync::OnceLock;
+use ah_credentials::secret_patterns::find_secret_spans;
 
 use crate::secret_shielding::PlaceholderMap;
-
-/// Minimum length of a candidate token considered by the entropy heuristic.
-/// Shorter strings rarely carry enough entropy to be a real credential and are
-/// the main source of false positives.
-const ENTROPY_MIN_LEN: usize = 24;
-
-/// Maximum length of a single candidate token. Whole files / very long blobs
-/// (other than PEM, which has its own signature) are not treated as a single
-/// high-entropy secret to avoid tokenizing large benign payloads.
-const ENTROPY_MAX_LEN: usize = 256;
-
-/// Shannon-entropy floor (bits per character) for the entropy heuristic. Random
-/// base64/hex credentials sit around 4.5–6.0 bits/char; English prose and code
-/// identifiers sit well below 4.0. 4.0 is a conservative floor that catches
-/// opaque tokens while skipping natural-language and dotted/identifier text.
-const ENTROPY_BITS_FLOOR: f64 = 4.0;
-
-/// Shannon entropy (bits per character) of `s` over its byte distribution.
-fn shannon_entropy(s: &str) -> f64 {
-    if s.is_empty() {
-        return 0.0;
-    }
-    let mut counts: HashMap<u8, usize> = HashMap::new();
-    for b in s.as_bytes() {
-        *counts.entry(*b).or_insert(0) += 1;
-    }
-    let len = s.len() as f64;
-    let mut entropy = 0.0;
-    for &c in counts.values() {
-        let p = c as f64 / len;
-        entropy -= p * p.log2();
-    }
-    entropy
-}
-
-/// A single detector signature: a name (for observability) and a compiled regex.
-struct Signature {
-    name: &'static str,
-    re: Regex,
-}
-
-/// The compiled regex signatures for common credential formats. Compiled once.
-fn signatures() -> &'static [Signature] {
-    static SIGS: OnceLock<Vec<Signature>> = OnceLock::new();
-    SIGS.get_or_init(|| {
-        let specs: &[(&str, &str)] = &[
-            // AWS access key id: AKIA / ASIA / AGPA ... + 16 uppercase alnum.
-            ("aws-access-key", r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b"),
-            // GitHub personal-access / fine-grained / OAuth tokens.
-            ("github-token", r"\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{36}\b"),
-            ("github-fine-grained-pat", r"\bgithub_pat_[0-9A-Za-z_]{22,}\b"),
-            // Anthropic API keys (check before the generic OpenAI sk- rule).
-            ("anthropic-api-key", r"\bsk-ant-[0-9A-Za-z_-]{20,}\b"),
-            // OpenAI keys: sk-... and project/service variants sk-proj-..., etc.
-            ("openai-api-key", r"\bsk-(?:proj-|svcacct-|admin-)?[0-9A-Za-z_-]{20,}\b"),
-            // Google API key.
-            ("google-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
-            // Slack tokens: xoxb-, xoxp-, xoxa-, xoxr-, xoxs-.
-            ("slack-token", r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
-            // Stripe live/test secret keys.
-            ("stripe-secret-key", r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b"),
-            // PEM private-key block (any key type). DOTALL so it spans newlines.
-            (
-                "pem-private-key",
-                r"(?s)-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----.*?-----END (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----",
-            ),
-        ];
-        specs
-            .iter()
-            .filter_map(|(name, pat)| {
-                Regex::new(pat).ok().map(|re| Signature { name, re })
-            })
-            .collect()
-    })
-}
 
 /// A single pattern-backstop detection in an outbound body.
 ///
@@ -173,51 +99,20 @@ impl PatternBackstop {
         map: &mut PlaceholderMap,
         counts: &mut HashMap<String, (String, usize)>,
     ) -> Option<String> {
-        // Collect non-overlapping [start, end) match spans + detector name.
-        let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
-
-        for sig in signatures() {
-            for m in sig.re.find_iter(text) {
-                spans.push((m.start(), m.end(), sig.name));
-            }
-        }
-
-        // Entropy heuristic over candidate tokens (split on whitespace/quotes and
-        // common JSON/structural delimiters). A token is a run of secret-shaped
-        // characters; we then apply the length + entropy + non-secret guards.
-        for (start, token) in tokenize_candidates(text) {
-            if is_high_entropy_secret(token) {
-                spans.push((start, start + token.len(), "high-entropy"));
-            }
-        }
-
-        if spans.is_empty() {
-            return None;
-        }
-
-        // Resolve overlaps: sort by start, then longest, then prefer a named
-        // signature over the generic entropy heuristic when spans tie (so a
-        // GitHub/AWS/etc. token reports its signature name, not `high-entropy`).
-        // Keep non-overlapping leftmost-longest spans so we never tokenize inside
+        // Signature and entropy hits, already resolved to non-overlapping
+        // leftmost-longest spans by the shared detector
+        // (`ah_credentials::secret_patterns`), so we never tokenize inside
         // another match.
-        let priority = |name: &str| if name == "high-entropy" { 1 } else { 0 };
-        spans.sort_by(|a, b| {
-            a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(priority(a.2).cmp(&priority(b.2)))
-        });
-        let mut chosen: Vec<(usize, usize, &'static str)> = Vec::new();
-        let mut cursor = 0usize;
-        for (s, e, name) in spans {
-            if s < cursor {
-                continue;
-            }
-            chosen.push((s, e, name));
-            cursor = e;
+        let chosen = find_secret_spans(text);
+        if chosen.is_empty() {
+            return None;
         }
 
         let mut result = String::new();
         let mut last_end = 0usize;
         let mut changed = false;
-        for (s, e, name) in chosen {
+        for span in chosen {
+            let (s, e, name) = (span.start, span.end, span.detector);
             let value = &text[s..e];
             // Skip anything already covered by the declared known-value path.
             if known.iter().any(|k| k == value) {
@@ -292,76 +187,6 @@ impl PatternBackstop {
     }
 }
 
-/// Split `text` into candidate secret tokens for the entropy heuristic, yielding
-/// `(byte_offset, token)` pairs. Candidates are maximal runs of characters that
-/// can appear inside an opaque credential (alphanumerics plus the small set of
-/// separators used by base64url / hex / dashed tokens). Splitting on quotes,
-/// whitespace and structural punctuation keeps natural-language and JSON
-/// structure out of a single candidate.
-fn tokenize_candidates(text: &str) -> Vec<(usize, &str)> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let start = i;
-        while i < bytes.len() && is_secret_char(bytes[i]) {
-            i += 1;
-        }
-        if i > start {
-            out.push((start, &text[start..i]));
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Whether a byte may appear inside an opaque-token candidate. `=` is excluded
-/// so a `key=value` assignment splits into the bare token rather than absorbing
-/// the assignment key (base64 padding `=` is not needed for entropy scoring).
-fn is_secret_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'_' || b == b'-'
-}
-
-/// The entropy heuristic decision for a single candidate token: above the length
-/// and entropy floors, and not an obvious non-secret.
-fn is_high_entropy_secret(token: &str) -> bool {
-    let len = token.len();
-    if !(ENTROPY_MIN_LEN..=ENTROPY_MAX_LEN).contains(&len) {
-        return false;
-    }
-    if is_obvious_non_secret(token) {
-        return false;
-    }
-    // A real opaque credential mixes character classes; require at least one
-    // digit and one letter so all-alpha words (long identifiers) are skipped.
-    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
-    let has_alpha = token.bytes().any(|b| b.is_ascii_alphabetic());
-    if !(has_digit && has_alpha) {
-        return false;
-    }
-    shannon_entropy(token) >= ENTROPY_BITS_FLOOR
-}
-
-/// Reject candidates that are long but structurally not secrets: pure hex words,
-/// repeated-character runs, and UUID-shaped values are common false positives,
-/// but here we keep it conservative — only reject runs with very low character
-/// diversity (e.g. `aaaaaaaa...`) which would otherwise sneak under the entropy
-/// floor only if long. The entropy floor already excludes most prose.
-fn is_obvious_non_secret(token: &str) -> bool {
-    // Distinct-character ratio: a credential uses many distinct symbols; a
-    // repeated/templated placeholder (e.g. "XXXXXXXX...", "0000...") does not.
-    let mut seen = [false; 256];
-    let mut distinct = 0usize;
-    for &b in token.as_bytes() {
-        if !seen[b as usize] {
-            seen[b as usize] = true;
-            distinct += 1;
-        }
-    }
-    distinct < 8
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,14 +255,6 @@ mod tests {
             outcome
         );
         assert_eq!(body, original, "benign body was mutated");
-    }
-
-    #[test]
-    fn entropy_of_random_exceeds_prose() {
-        let random = "Zk7Qp2Lm9Xr4Tn8Vb6Wc1Yd3Fg5Hj0As";
-        let prose = "thequickbrownfoxjumpsoverthelazydog";
-        assert!(shannon_entropy(random) > shannon_entropy(prose));
-        assert!(shannon_entropy(random) >= ENTROPY_BITS_FLOOR);
     }
 
     #[test]

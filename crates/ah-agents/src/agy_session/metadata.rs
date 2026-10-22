@@ -89,9 +89,16 @@ pub enum AgyMetadataError {
         path: PathBuf,
         source: prost::DecodeError,
     },
+    #[error("cannot read AntiGravity trajectory {}: {source}", .path.display())]
+    Store {
+        path: PathBuf,
+        source: Box<super::trajectory::AgyStoreError>,
+    },
 }
 
-/// Read the conversation ID and workspaces from `conversations/<id>.db`.
+/// Read the conversation ID and workspaces from `conversations/<id>.db`, or
+/// from the IDE's sealed `conversations/<id>.pb` (its `cascade_id` and its
+/// `CortexTrajectoryMetadata`, [`super::trajectory`]).
 ///
 /// The database is opened read-only. `agy` keeps it in WAL mode while it
 /// runs; when a read-only open fails (for example because the `-shm` file
@@ -99,6 +106,11 @@ pub enum AgyMetadataError {
 pub fn read_conversation_metadata(
     database: &Path,
 ) -> Result<AgyConversationMetadata, AgyMetadataError> {
+    if super::trajectory::AgyStoreKind::of_path(database)
+        == Some(super::trajectory::AgyStoreKind::Protobuf)
+    {
+        return read_protobuf_metadata(database);
+    }
     let conn = open_read_only(database)?;
 
     let mut stmt = conn
@@ -132,27 +144,53 @@ pub fn read_conversation_metadata(
             source,
         })?,
         None => Vec::new(),
-    }
-    .into_iter()
-    .map(|uri| AgyWorkspace {
-        path: file_uri_to_path(&uri),
-        uri,
-    })
-    .fold(Vec::<AgyWorkspace>::new(), |mut unique, workspace| {
-        let duplicate = unique.iter().any(|seen| match (&seen.path, &workspace.path) {
-            (Some(a), Some(b)) => a == b,
-            _ => seen.uri == workspace.uri,
-        });
-        if !duplicate {
-            unique.push(workspace);
-        }
-        unique
-    });
+    };
 
     Ok(AgyConversationMetadata {
         conversation_id,
-        workspaces,
+        workspaces: unique_workspaces(workspaces),
     })
+}
+
+/// The metadata of a sealed `.pb` trajectory: its conversation ID and the
+/// workspaces of its `CortexTrajectoryMetadata`.
+fn read_protobuf_metadata(path: &Path) -> Result<AgyConversationMetadata, AgyMetadataError> {
+    let read =
+        super::trajectory::read_protobuf(path).map_err(|source| AgyMetadataError::Store {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })?;
+    let workspaces = match read.trajectory_metadata.as_deref() {
+        Some(blob) => decode_workspace_uris(blob).map_err(|source| AgyMetadataError::Decode {
+            path: path.to_path_buf(),
+            source,
+        })?,
+        None => Vec::new(),
+    };
+    Ok(AgyConversationMetadata {
+        conversation_id: read.conversation_id,
+        workspaces: unique_workspaces(workspaces),
+    })
+}
+
+/// Workspaces of `uris`, de-duplicated by decoded path (by URI when it
+/// names no local path), in recorded order.
+fn unique_workspaces(uris: Vec<String>) -> Vec<AgyWorkspace> {
+    uris.into_iter()
+        .map(|uri| AgyWorkspace {
+            path: file_uri_to_path(&uri),
+            uri,
+        })
+        .fold(Vec::<AgyWorkspace>::new(), |mut unique, workspace| {
+            let duplicate = unique.iter().any(|seen| match (&seen.path, &workspace.path) {
+                (Some(a), Some(b)) => a == b,
+                _ => seen.uri == workspace.uri,
+            });
+            if !duplicate {
+                unique.push(workspace);
+            }
+            unique
+        })
 }
 
 /// Decode the workspace URIs from a `CortexTrajectoryMetadata` message:

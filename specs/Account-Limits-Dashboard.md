@@ -67,27 +67,27 @@ wait-out, which today read the merged snapshot.
 
 ## Implementation Status
 
-| Component                                               | Status | Notes                                                                                                                                                                                                                                                                                                  |
-| ------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Limit-window store and pure model (`ah-account-limits`) | ⚠     | AL1 implemented: `crates/ah-account-limits`, `AccountLimitStore`, migration `20261021000100_account_limits`, the legacy import at daemon start. The PostgreSQL legs of its tests have not run yet                                                                                                      |
-| Passive recording of proxy limit headers                | ⚠     | AL2 implemented: `ah_account_limits::headers` (shared with `classify_upstream_fault`), sink (a) in `llm-api-proxy` (base-URL and MITM paths), the inference fixture. The live check has not run yet                                                                                                    |
-| Read-only REST API and SSE                              | ⚠     | AL3 implemented: `/api/v1/account-limits` (list, one account, SSE) as an SDS5 data endpoint, cross-process change detection, the TypeScript client. The `just` recipe leg has not run yet                                                                                                              |
-| CLI `ah credentials status` (read-only)                 | ⚠     | AL4 implemented: the table, `--json`, `--watch` (NDJSON with `--json`), `--provider`, `--agent`, `--sort` and the read-only offline fallback; its CLI tests pass against a daemon the command starts. The `just` recipe leg has not run yet                                                            |
-| WebUI dashboard (read-only)                             | ⚠     | AL5 implemented: `/portal/account-limits` (view model, component, nav entry), live over SSE with a 60 s polling fallback, the sign-in notice, and the Electron GUI token for `/api/v1/account-limits*`; its unit and Playwright tests pass. The live check has not run yet                             |
-| Credential expiry facts                                 | ⚠     | AL6 implemented: `ah_credentials::account_limits::facts` derives each account's facts from local metadata, and the daemon's server (`ah_rest_server::account_limits_facts`) keeps them current with `source = credential_metadata` (migration `20261021000200`). The `just` recipe leg has not run yet |
-| Registry-backed `/credentials`                          | ☐      | AL7                                                                                                                                                                                                                                                                                                    |
-| Passive recording of the agents' usage-call bodies      | ☐      | AL8                                                                                                                                                                                                                                                                                                    |
-| Selection and wait-out read the store                   | ☐      | AL9                                                                                                                                                                                                                                                                                                    |
-| Refresh scheduler in the daemon                         | ☐      | AL10. Today: `ah credentials refresh-usage` loops in the foreground                                                                                                                                                                                                                                    |
-| Manual refresh on REST, the CLI and the WebUI           | ☐      | AL11                                                                                                                                                                                                                                                                                                   |
-| Provider API collectors                                 | ☐      | AL12 (Claude, ChatGPT, Gemini), AL14 (Copilot, OpenRouter), AL20 (DeepSeek, Kimi, Z.ai; deferrable)                                                                                                                                                                                                    |
-| Browser collectors                                      | ⚠     | Claude (DOM) and Gemini exist but are unverified and partly wrong ([issue](../issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org)); AL13 reworks them                                                                                                            |
-| Observation ingest endpoint and proxy buffer sink       | ☐      | AL15                                                                                                                                                                                                                                                                                                   |
-| Server sync (workstation daemons)                       | ☐      | AL16                                                                                                                                                                                                                                                                                                   |
-| Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                                                                                                                                   |
-| History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                                                                                                                      |
-| Agent-output collector                                  | ☐      | AL19 (deferrable)                                                                                                                                                                                                                                                                                      |
-| Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                                                                                                                      |
+| Component                                               | Status | Notes                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Limit-window store and pure model (`ah-account-limits`) | ⚠     | AL1 implemented: `crates/ah-account-limits`, `AccountLimitStore`, migration `20261021000100_account_limits`, the legacy import at daemon start. The PostgreSQL legs of its tests have not run yet                                                                                                                                              |
+| Passive recording of proxy limit headers                | ⚠     | AL2 implemented: `ah_account_limits::headers` (shared with `classify_upstream_fault`), sink (a) in `llm-api-proxy` (base-URL and MITM paths), the inference fixture. The live check has not run yet                                                                                                                                            |
+| Read-only REST API and SSE                              | ⚠     | AL3 implemented: `/api/v1/account-limits` (list, one account, SSE) as an SDS5 data endpoint, cross-process change detection, the TypeScript client. The `just` recipe leg has not run yet                                                                                                                                                      |
+| CLI `ah credentials status` (read-only)                 | ⚠     | AL4 implemented: the table, `--json`, `--watch` (NDJSON with `--json`), `--provider`, `--agent`, `--sort` and the read-only offline fallback; its CLI tests pass against a daemon the command starts. The `just` recipe leg has not run yet                                                                                                    |
+| WebUI dashboard (read-only)                             | ⚠     | AL5 implemented: `/portal/account-limits` (view model, component, nav entry), live over SSE with a 60 s polling fallback, the sign-in notice, and the Electron GUI token for `/api/v1/account-limits*`; its unit and Playwright tests pass. The live check has not run yet                                                                     |
+| Credential expiry facts                                 | ⚠     | AL6 implemented: `ah_credentials::account_limits::facts` derives each account's facts from local metadata, and the daemon's server (`ah_rest_server::account_limits_facts`) keeps them current with `source = credential_metadata` (migration `20261021000200`). The `just` recipe leg has not run yet                                         |
+| Registry-backed `/credentials`                          | ⚠     | AL7 implemented: `RegistryCredentialsProvider` serves the registry from `GET /api/v1/credentials` with `limits_summary` (its reads are SDS5 data endpoints of the `account-limits` source), and the Credentials page links each account to its dashboard card; its REST, unit and Playwright tests pass. The `just` recipe leg has not run yet |
+| Passive recording of the agents' usage-call bodies      | ☐      | AL8                                                                                                                                                                                                                                                                                                                                            |
+| Selection and wait-out read the store                   | ☐      | AL9                                                                                                                                                                                                                                                                                                                                            |
+| Refresh scheduler in the daemon                         | ☐      | AL10. Today: `ah credentials refresh-usage` loops in the foreground                                                                                                                                                                                                                                                                            |
+| Manual refresh on REST, the CLI and the WebUI           | ☐      | AL11                                                                                                                                                                                                                                                                                                                                           |
+| Provider API collectors                                 | ☐      | AL12 (Claude, ChatGPT, Gemini), AL14 (Copilot, OpenRouter), AL20 (DeepSeek, Kimi, Z.ai; deferrable)                                                                                                                                                                                                                                            |
+| Browser collectors                                      | ⚠     | Claude (DOM) and Gemini exist but are unverified and partly wrong ([issue](../issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org)); AL13 reworks them                                                                                                                                                    |
+| Observation ingest endpoint and proxy buffer sink       | ☐      | AL15                                                                                                                                                                                                                                                                                                                                           |
+| Server sync (workstation daemons)                       | ☐      | AL16                                                                                                                                                                                                                                                                                                                                           |
+| Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                                                                                                                                                                           |
+| History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                                                                                                                                                              |
+| Agent-output collector                                  | ☐      | AL19 (deferrable)                                                                                                                                                                                                                                                                                                                              |
+| Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                                                                                                                                                              |
 
 ## Goals `[status:proposed]`
 
@@ -256,8 +256,9 @@ What exists today, verified on `agents` @ `c7326da697`:
   - `GET /api/v1/credentials` (`crates/ah-rest-server/src/credentials_provider.rs`,
     `CredentialHealthView`) carries no usage fields. Production builds it on
     an always-empty `InMemoryCredentialsProvider`
-    (`DefaultServerDependencies::build` in `dependencies.rs`;
-    [issue](../issues/2026-10-21-the-production-credentials-rest-api-serves-an-always-empty-in-memory-provider.org)).
+    (`DefaultServerDependencies::build` in `dependencies.rs`). AL7 replaced
+    it with the registry-backed provider, closing
+    `issues/2026-10-21-the-production-credentials-rest-api-serves-an-always-empty-in-memory-provider.org`.
   - The WebUI Credentials page (`webui/app/src/routes/portal/credentials.tsx`,
     `CredentialsManager.tsx`, `webui/shared/src/viewmodel/credentials-vm.ts`)
     shows urgency, expiry and last refresh. Its "reset" is the M11
@@ -1309,16 +1310,59 @@ the row. `no_limit_source` is a property of the limit provider: true for a
 provider no rank of [Provider sources](#provider-sources) can read (a Gemini
 API key, and `unknown`), whatever is stored.
 
+**Which accounts are listed.** A server that holds the credential registry
+(the daemon, and the CLI's offline reading of the daemon database) lists
+exactly the registry's accounts, with their stored rows. The rows of an
+account removed from the registry stay in the store, which never deletes
+them, but that account is not listed, not served by
+`GET /account-limits/{account_id}` (`404`) and sends no SSE event; adding it
+back shows its rows again. The dashboard is the operator's current accounts,
+and the store keeps the history. A server that holds no registry lists every
+account the store has rows for.
+
 **Wiring `/credentials` to the real registry.** AL7 adds
-`RegistryCredentialsProvider`, an implementation of the existing
-`CredentialsProvider` trait over `AccountRegistry`, the factor metadata
-(`two_factor.rs`) and the browser-session metadata. Like the view types it
-fills, it has no field for secret bytes. AL7 constructs it in
-`DefaultServerDependencies::build` in place of the empty
-`InMemoryCredentialsProvider`. The in-memory provider stays for tests.
-`CredentialHealthView` gains an optional `limits_summary` field
-(`availability` plus the worst window), so the Credentials page can link to
-the dashboard.
+`RegistryCredentialsProvider` (`crates/ah-rest-server/src/registry_credentials_provider.rs`),
+an implementation of the existing `CredentialsProvider` trait over
+`AccountRegistry`, the factor metadata (`two_factor.rs`) and the
+browser-session metadata. Like the view types it fills, it has no field for
+secret bytes. `DefaultServerDependencies::build` constructs it whenever the
+server holds a registry, in place of the empty `InMemoryCredentialsProvider`;
+a server with no registry has no credentials provider (the list is empty and
+the by-id routes answer `503`). The in-memory provider stays for tests.
+
+- Each registry account is one view whose `id` is the dashboard's
+  `account_id` (`claude:work-a`). Its single lineage is this device's (the
+  stored object `keys/{account}/{agent}.json`; `executor` is `local` for an
+  executor-scoped kind and `null` for a shared one), with the kind, health
+  (`healthy` when signed in, `needs-attention` when signed out or refused,
+  `unknown` otherwise), urgency and re-login expiry derived exactly as the
+  credential facts are (§ `account_credential_facts`). An account whose kind
+  is neither declared nor readable shows `rotating-token`, the conservative
+  reading of `CredentialKind::classify`.
+- Factors come from the `.meta.json` sidecars (`id` is the label, `autonomy`
+  `unknown`: the sidecar records none). A browser session's view is the
+  stored cookie list's count, the `https://` origins of its cookie domains
+  that are host names (at most 32), and its soonest persistent expiry; a
+  cookie's name or value is never read.
+- It is read-only: verify, refresh, delete, factor enrollment,
+  browser-session capture and reset answer `400` naming the `ah credentials`
+  command that does it on the device. Those REST actions over the real vault
+  are Credential-Automation M12's deferred file-vault-backed provider.
+- The registry belongs to the daemon's single user, so every principal of
+  the default organization sees it whatever its cooperative `X-User-Id`, and
+  any other organization sees nothing. Being a principal takes a data
+  credential: the reads are data endpoints of the `account-limits` source
+  (§ Access control below).
+
+`CredentialHealthView` gains an optional `limits_summary`:
+`{account_id, availability, worst_window, no_limit_source}`. It is rendered
+by the same code as `GET /account-limits`, so the two agree. The worst window
+is a `limited` window (the one whose reset is latest, or one with no known
+reset), else the window with the highest `used_percent` (the sooner reset
+among equals); a credits balance is never chosen, and it is `null` when no
+window qualifies. The Credentials page shows the summary in the dashboard's
+wording and links it to `/portal/account-limits#<account_id>` (the id
+percent-encoded), where the card with that `id` is marked and scrolled to.
 
 **Access control.** The response is metadata, not conversation content.
 But account names, aliases (often email addresses) and plan tiers are the
@@ -1332,6 +1376,14 @@ So, following
   accepts `AhUiToken` (the Electron GUI and the CLI), the `ah_ui_session`
   cookie (the WebUI) and a validated REST credential. It refuses the
   tenant-zero fallback with `401 data-auth-required`.
+- The reads of `/api/v1/credentials` (`GET` and `HEAD` of the list, one
+  account, its factors and its browser session) serve the same accounts
+  since AL7, so they are data endpoints of the same `account-limits` source,
+  with the same credentials and refusals. The WebUI Credentials page shows
+  the same sign-in notice on a `401`, and the Electron GUI adds its token to
+  those reads (`READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES` in
+  `electron-app/src/main/daemon-ui-token.ts`). The other methods on that tree
+  are not data endpoints; the registry-backed provider refuses them all.
 - An agent session token reaches it only when the session's grant lists
   `account-limits`. That grant is not given by default.
 - SDS5 accepts the WebUI cookie on data endpoints for `GET` and `HEAD` only.
@@ -1692,8 +1744,8 @@ When the milestones complete, the following follow-ups apply:
   § "`ah credentials refresh-usage`" are rewritten to point here.
 - The ✓ for the local REST API in
   [Credential-Automation.md](Credential-Automation.md) § Implementation
-  Status is corrected
-  ([issue](../issues/2026-10-21-the-production-credentials-rest-api-serves-an-always-empty-in-memory-provider.org)).
+  Status is corrected to ⚠ (AL7: the daemon lists the real registry
+  read-only; the REST actions over the real vault remain deferred).
 - The stale `x-codex-*-reset-after-seconds` wording in that spec and in the
   `limit_reset.rs` module documentation is updated to `-reset-at`, which
   Codex sends today.

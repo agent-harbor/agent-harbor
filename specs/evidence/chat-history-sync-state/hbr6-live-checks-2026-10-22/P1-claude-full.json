@@ -1,0 +1,47 @@
+{
+ "label": "P1",
+ "provider": "claude",
+ "mode": "full",
+ "startedAt": "2026-10-22T01:54:43.879Z",
+ "requests": [
+  {
+   "n": 1,
+   "at": "2026-10-22T01:54:52.464Z",
+   "url": "claude.ai/api/organizations",
+   "status": 403,
+   "attempt": 1,
+   "bytes": 0,
+   "headers": {
+    "alt-svc": "",
+    "cache-control": "",
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "",
+    "date": "",
+    "priority": "",
+    "request-id": "",
+    "server": "",
+    "server-timing": "",
+    "x-robots-tag": "",
+    "x-should-retry": "false"
+   },
+   "note": "organizations"
+  }
+ ],
+ "notes": [],
+ "sessionPath": "root",
+ "providerCookieCount": 20,
+ "pageRequestsAtLoad": [
+  {
+   "at": "2026-10-22T01:54:44.415Z",
+   "method": "POST",
+   "url": "claude.ai/cdn-cgi/challenge-platform/h/b/fo/#f84aaf42/#2c9b6f75/#b1b4905a",
+   "status": 200,
+   "type": "xhr"
+  }
+ ],
+ "savedAt": "2026-10-22T01:54:52.465Z",
+ "outcome": "STOP-403",
+ "requestCount": 1
+}

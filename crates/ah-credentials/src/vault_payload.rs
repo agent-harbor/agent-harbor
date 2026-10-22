@@ -54,7 +54,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::kind::CredentialKind;
-use crate::types::{Account, AccountStatus, AgentSoftware, HealthTelemetry};
+use crate::types::{Account, AccountStatus, AgentSoftware, HealthTelemetry, HolderRecord};
 
 /// The `format` tag every registry-credential envelope carries. A sealed object
 /// whose plaintext lacks this exact tag is a legacy raw payload (or a different
@@ -108,6 +108,22 @@ pub struct RegistryVaultPayload {
     /// Freshness mirror: the credential's expiry, when it carries one.
     #[serde(default, rename = "expiresAt", skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    /// A **holder tombstone** (`specs/Remote-LLM-Proxy.md` § Sync of held
+    /// logins): the account is held by one device alone, and this object
+    /// carries no credential (`credential` is `null`). It always wins a sync
+    /// conflict (`ah_vault_sync_client::conflict::resolve`), and `pull`
+    /// retires local copies of the account when it sees one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tombstone: bool,
+    /// The holder record of a tombstone: which device holds the login, and
+    /// the SHA-256 of the refresh token handed over, which finds the copies
+    /// to retire (inside the vault encryption, never in a server field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<HolderRecord>,
+    /// The vault device a handover object is addressed to (§ How a login
+    /// reaches the proxy host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_to: Option<String>,
 }
 
 impl RegistryVaultPayload {
@@ -143,7 +159,25 @@ impl RegistryVaultPayload {
             credential,
             last_refresh,
             expires_at,
+            tombstone: false,
+            holder: None,
+            handover_to: None,
         }
+    }
+
+    /// The holder tombstone of `account`, held by `holder.device`: the
+    /// account metadata and the holder record, no credential. Its
+    /// `last_refresh` is when custody started, so of two tombstones the newer
+    /// custody wins a conflict.
+    pub fn tombstone(account: &Account, holder: HolderRecord) -> Self {
+        let mut payload = Self::from_account(account, Value::Null, None);
+        payload.account.status = AccountStatus::Active;
+        payload.last_refresh =
+            Some(holder.since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        payload.expires_at = None;
+        payload.tombstone = true;
+        payload.holder = Some(holder);
+        payload
     }
 
     /// Parse sealed plaintext as an envelope. Returns `None` for anything that is
@@ -167,6 +201,13 @@ impl RegistryVaultPayload {
     /// `created`/`status` are excluded for the same reason — they are not the
     /// credential.
     pub fn same_content(&self, other: &Self) -> bool {
+        if self.tombstone || other.tombstone {
+            return self.tombstone == other.tombstone
+                && self.account.name == other.account.name
+                && self.account.agent == other.account.agent
+                && self.holder.as_ref().map(|h| (&h.device, h.since))
+                    == other.holder.as_ref().map(|h| (&h.device, h.since));
+        }
         self.account.name == other.account.name
             && self.account.agent == other.account.agent
             && self.account.aliases == other.account.aliases
@@ -216,6 +257,9 @@ impl RegistryVaultPayload {
             // Which server holds a login mailbox is this device's record of
             // its own setup, not part of the synced credential.
             login_mailbox_server: None,
+            // Custody is the receiving device's own state and is never synced
+            // (`specs/Remote-LLM-Proxy.md` § Sync of held logins).
+            holder: None,
         }
     }
 }

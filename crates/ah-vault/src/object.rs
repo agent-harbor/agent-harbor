@@ -40,6 +40,37 @@ pub fn object_id(account: &str, agent: &str) -> String {
     sanitize(&raw)
 }
 
+/// Prefix of a **handover object** id (`specs/Remote-LLM-Proxy.md` § How a
+/// login reaches the proxy host): a rotating login sealed to one device's
+/// key, under its own id so that no other device's push of the account's
+/// object can overwrite it.
+pub const HANDOVER_PREFIX: &str = "handover_";
+
+/// The id of the handover object of `(account, agent)` addressed to vault
+/// device `device`: `handover_<device>_<object_id(account, agent)>`.
+pub fn handover_object_id(device: &str, account: &str, agent: &str) -> String {
+    format!(
+        "{HANDOVER_PREFIX}{}_{}",
+        sanitize(device),
+        object_id(account, agent)
+    )
+}
+
+/// The addressee device of a handover object id: the text between
+/// [`HANDOVER_PREFIX`] and the next `_acct_`. `None` for any other id.
+pub fn handover_target(object_id: &str) -> Option<&str> {
+    let rest = object_id.strip_prefix(HANDOVER_PREFIX)?;
+    let (device, _) = rest.split_once("_acct_")?;
+    (!device.is_empty()).then_some(device)
+}
+
+/// The account object id a handover object id carries.
+pub fn handover_account_object_id(object_id: &str) -> Option<&str> {
+    let rest = object_id.strip_prefix(HANDOVER_PREFIX)?;
+    let index = rest.find("_acct_")?;
+    Some(&rest[index + 1..])
+}
+
 /// The logical (unsanitized) secret id used for provenance signatures (M7) and
 /// human-facing display.
 pub fn secret_id(account: &str, agent: &str) -> String {

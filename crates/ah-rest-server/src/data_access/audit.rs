@@ -1,0 +1,153 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Audit records of data-source access in the hash-chained policy decision log
+//! (`specs/Sensitive-Data-Sources.md` § "Audit"; the log is
+//! `ah_local_db::policy_decision_log`).
+//!
+//! Three verbs:
+//!
+//! - [`VERB_READ`]: every content read through a data endpoint, admitted or
+//!   refused. The detail names the principal, the sources, the item ids, the
+//!   counts and bytes served, how many secrets were masked, whether masking
+//!   was lifted, and the step-up grant used.
+//! - [`VERB_STEP_UP`]: every step-up attempt, granted or refused, with the
+//!   method.
+//! - [`VERB_FACTOR`]: every change to the enrolled step-up factors.
+//!
+//! A record carries ids, counts and grant metadata, never content, a query
+//! string or a secret. The actor column is the tenant-scoped pseudonym of
+//! [`ah_local_db::policy_decision_log::hash_actor`]; the detail names the
+//! principal's kind and, for an agent, its session id (a resource, not a
+//! person), and for a UI credential a short prefix of the credential's digest,
+//! which tells two browser sessions apart without being usable as either.
+
+use ah_local_db::{Database, PolicyDecision, PolicyDecisionLogStore, PolicyDecisionOutcome};
+use serde::Serialize;
+
+/// A content read through a data endpoint.
+pub const VERB_READ: &str = "data-source.read";
+/// A step-up attempt.
+pub const VERB_STEP_UP: &str = "data-source.step-up";
+/// A change to the enrolled step-up factors.
+pub const VERB_FACTOR: &str = "data-source.step-up-factor";
+/// Every verb the data-source audit view lists.
+pub const AUDIT_VERBS: &[&str] = &[VERB_READ, VERB_STEP_UP, VERB_FACTOR];
+
+/// The policy version stamped on these records: the data-access policy is
+/// configuration, not a versioned organization policy, so the stamp names the
+/// record format.
+const POLICY_VERSION: &str = "sds6/v1";
+
+/// Item ids recorded per read at most; the count is always exact.
+pub const MAX_RECORDED_ITEMS: usize = 200;
+
+/// The principal of an audit record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditPrincipal {
+    /// `human-ui`, `agent-session` or `rest-credential`.
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// For a UI credential: the first 8 bytes of its digest, in hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+impl AuditPrincipal {
+    /// The string the actor pseudonym is derived from.
+    fn actor(&self) -> String {
+        match (&self.session_id, &self.credential) {
+            (Some(session), _) => format!("{}:{session}", self.kind),
+            (None, Some(credential)) => format!("{}:{credential}", self.kind),
+            (None, None) => self.kind.to_string(),
+        }
+    }
+}
+
+/// The step-up grant a read used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditGrant {
+    pub method: &'static str,
+    /// Unix seconds.
+    pub expires_at: i64,
+}
+
+/// The detail of a [`VERB_READ`] record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadDetail {
+    pub principal: AuditPrincipal,
+    pub sources: Vec<String>,
+    /// The partition read, when the endpoint names one (none do yet).
+    pub partition: Option<String>,
+    /// `transcript` or `list`.
+    pub read: &'static str,
+    pub items: Vec<String>,
+    pub item_count: usize,
+    pub sessions: u64,
+    pub snippets: u64,
+    pub bytes: u64,
+    /// Secrets replaced by placeholders in the response.
+    pub masked: usize,
+    pub masking_lifted: bool,
+    pub grant: Option<AuditGrant>,
+    /// Whether the read was a search (the query itself is never recorded).
+    pub search: bool,
+}
+
+/// The detail of a [`VERB_STEP_UP`] or [`VERB_FACTOR`] record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepUpDetail {
+    pub principal: AuditPrincipal,
+    pub method: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// For a factor change: `step-up-grant` or `first-factor`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basis: Option<&'static str>,
+}
+
+/// What one record decides: its verb, the resource it names, the outcome and
+/// the reason code.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditEntry<'a> {
+    pub verb: &'a str,
+    pub resource: Option<&'a str>,
+    pub outcome: PolicyDecisionOutcome,
+    pub reason_code: &'a str,
+}
+
+/// Append one record to `org_id`'s chain.
+pub async fn append(
+    db: &Database,
+    org_id: &str,
+    principal: &AuditPrincipal,
+    entry: AuditEntry<'_>,
+    detail: &impl Serialize,
+) -> Result<(), String> {
+    let detail = serde_json::to_string(detail).map_err(|error| error.to_string())?;
+    let decision = PolicyDecision {
+        org_id: org_id.to_string(),
+        decision_id: uuid::Uuid::new_v4().to_string(),
+        request_id: String::new(),
+        actor_id_hash: ah_local_db::policy_decision_log::hash_actor(org_id, &principal.actor()),
+        executor_id: entry.resource.map(str::to_string),
+        verb: entry.verb.to_string(),
+        decision: entry.outcome,
+        reason_code: entry.reason_code.to_string(),
+        policy_version: POLICY_VERSION.to_string(),
+        access_epoch: 0,
+        trace_id: String::new(),
+        decided_at: chrono::Utc::now().timestamp(),
+        detail: Some(detail),
+    };
+    PolicyDecisionLogStore::new(db)
+        .append(&decision)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}

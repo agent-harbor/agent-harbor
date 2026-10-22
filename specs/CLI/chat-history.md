@@ -36,9 +36,104 @@ GLOBAL OPTIONS
   --json     Emit machine-readable JSON (the same as each subcommand's --json).
 ```
 
-`backfill`, `list`, `search`, `show` and `status` are described with the
-backfill in the domain spec (§6) and in `ah chat-history <SUBCOMMAND> --help`.
-This page specifies `export` and `import` in full.
+`list`, `search` and `show` are described with the backfill in the domain
+spec (§6) and in `ah chat-history <SUBCOMMAND> --help`. This page specifies
+the options and report fields of `backfill` and `status` that the
+per-conversation sync state adds
+([Chat-History-Sync-State.md](../Chat-History-Sync-State.md), HBR6), and
+`export` and `import` in full.
+
+### ah chat-history backfill
+
+```text
+ah chat-history backfill [OPTIONS]
+
+DESCRIPTION
+  For each (service, profile): list the account's conversations one page per
+  request, committing each page, stopping early where the listing allows it
+  (Chat-History-Sync-State.md §5.2), then read the conversations the store
+  queues (new, changed, failed and due), one per request, each committed
+  before the next. Every request of a sweep goes to one automation host.
+
+OPTIONS
+  --service <SERVICE>             chatgpt, claude, gemini, grok, a list, or all
+                                  (default: all).
+  --browser-profile <NAME>        A profile name or account email, a list, or
+                                  all (default: all).
+  --limit <N>                     Most conversations to read per sweep
+                                  (default: 200); the rest are deferred.
+  --force                         Read every listed conversation again, as if
+                                  each had changed. A page-scraped copy still
+                                  never replaces a captured one.
+  --full-listing                  List every account context to the end,
+                                  without the early stop at the watermark.
+                                  Otherwise done every [ask]
+                                  backfill-full-listing-interval-days.
+  --retry-unreadable              Read again the conversations parked as
+                                  unreadable after five failed reads.
+  --request-spacing-ms <MS>       Least time between two requests to the
+                                  provider (default: [ask]
+                                  backfill-request-spacing-ms, else 2000).
+  --ignore-throttle               Sweep even while the profile's or the
+                                  account's throttle window is open.
+  --timeout <SECONDS>             Automation timeout per request (default 240).
+  --vault-server <NAME|URL>       Vault relay for the stale-session check.
+  --json                          Print a JSON report.
+
+OUTPUT
+  JSON: {"totalDiscovered", "totalSynced", "ftsSnapshotDocuments",
+         "sweeps": [...], "skippedProfiles": [...]}. Each sweep entry has the
+         fields of the domain spec §6.5/§6.6 and also:
+           listedCount       distinct conversations this sweep listed
+           listingComplete   every account context ended with a complete
+                             listing (Chat-History-Sync-State.md §5.4)
+           earlyStop         a listing stopped early at its watermark
+           newCount          conversations listed for the first time
+           staleCount        conversations the listing found changed
+           emptyCount        reads that found no turns
+         skippedExistingCount counts only conversations already read and
+         unchanged; a queued conversation the sweep did not read is in
+         deferredCount, never skipped.
+```
+
+A sweep for which no account email can be resolved (from the provider
+session or the profile's recorded email) ends `error`
+(`account identity unknown`) and records nothing; so does a sweep whose
+provider user id is recorded under another email (an email change,
+Chat-History-Sync-State.md §4.1 and §10, question 5). A sweep whose
+account's throttle window is open is not started and is reported
+`throttled` with that window's `retryNotBefore`, whichever profile of the
+account opened it.
+
+### ah chat-history status
+
+```text
+ah chat-history status [--json]
+```
+
+Besides the totals, the per-provider storage sizes and the
+`chat_backfill_cursors` rows, `status` reports what the store knows of every
+listed conversation, per provider, account and account context
+(Chat-History-Sync-State.md §7):
+
+```text
+  JSON: {..., "syncState": [{"provider", "account" ("email:<email>", or ""
+         for rows no listing has adopted yet), "accountContext" (null for
+         rows no listing has named), "listed", "byState": {"discovered",
+         "fetched", "stale", "empty", "failed", "unreadable"}, "gone",
+         "lastCompleteListingAt", "listingTrusted", "nextAttemptAt"}],
+         "mergedDuplicates": {"<provider>": {"groupsMerged", "rowsRemoved"}},
+         "conflictingAccountGroups"}
+  Text: one line per block, naming the account by its email and the context
+        as default, account <n> (ChatGPT) or workspace <n> (Claude), never by
+        its id.
+```
+
+`mergedDuplicates` counts the duplicate sessions of one conversation that
+this open of the store merged (Chat-History-Sync-State.md §6.3); every
+command that opens the store also prints those counts on stderr.
+`conflictingAccountGroups` counts conversations stored under two or more
+account emails, which are never merged.
 
 ### ah chat-history export
 
@@ -90,6 +185,12 @@ DESCRIPTION
   one, and a tie keeps the local session. A session that is skipped is not
   written, so importing a bundle twice changes nothing. A rejected bundle
   writes nothing. The vault is unlocked only after the signature verifies.
+  An entry is matched to the stored session of the same provider,
+  conversation and account email, whatever its profile, and an entry whose
+  session id a duplicate merge retired updates the session it was merged
+  into (Chat-History-Sync-State.md §6.4). An entry that matches no session
+  but whose session id, or provider, profile and conversation, another
+  account's session holds is skipped as account-conflict, in a dry run too.
 
 OPTIONS
   --dry-run   Verify and report the decisions without writing.
@@ -98,14 +199,16 @@ OPTIONS
 OUTPUT
   Text: Imported history.ahh from device 75843d6f… (created
         2026-10-20T09:01:06.735Z): inserted=4 updated=0 skipped=1
-        (unchanged=0 older=0 kept-captured=1)
+        (unchanged=0 older=0 kept-captured=1 account-conflict=0)
         A dry run starts with "Would import".
   JSON: {"file", "dryRun", "sourceDevice", "recipientDevice", "createdAt",
          "sessionCount", "inserted", "updated",
-         "skipped": {"total", "unchanged", "older", "keptCaptured"},
+         "skipped": {"total", "unchanged", "older", "keptCaptured",
+                     "accountConflict"},
          "sessions": [{"sessionId", "action": "inserted" | "updated" |
                        "skipped", "reason": "unchanged" | "older" |
-                       "kept-captured" (skipped only)}]}
+                       "kept-captured" | "account-conflict"
+                       (skipped only)}]}
 ```
 
 ### Errors

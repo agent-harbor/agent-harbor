@@ -3,9 +3,13 @@
 > **Status:** ✓ Implemented — milestones M0-M5 of
 > [2026-10-16-Remote-LLM-Proxy.milestones.org](../milestones/2026-10-16-Remote-LLM-Proxy.milestones.org).
 > The open points below were resolved conservatively there (decisions Q1-Q16),
-> pending confirmation by the spec owner. ☐ Planned: single-holder ownership
-> of rotating subscription logins (Codex ChatGPT, `grok login`), see
-> [Planned Changes](#planned-changes) (decisions Q17-Q27).
+> pending confirmation by the spec owner. ◐ In progress: single-holder
+> ownership of rotating subscription logins (Codex ChatGPT, `grok login`), see
+> [Planned Changes](#planned-changes) (decisions Q17-Q27). The proxy side
+> (holder record, refresh, journal, per-request injection, failure codes),
+> taking custody through the existing commands, the retirement of copies,
+> sync and `held_accounts` are implemented; the device placeholder and the
+> auth-host interception are not.
 
 ## Overview
 
@@ -152,7 +156,26 @@ against that policy.
 
 ## Planned Changes
 
-### ☐ Single-holder ownership of rotating logins
+### ◐ Single-holder ownership of rotating logins
+
+_Implementation status:_ ✓ the holder record and `retired` status
+(`ah_credentials::HolderRecord`), the proxy's refresh of a held login with
+its single-flight, lock, journal and recovery (`ah_credentials::held`), the
+per-request lookup and the `401` refresh in `serve-remote`, the failure codes
+of the proxy side, and their display in `ah credentials list` / `status`
+(§ Holding a login, § Refreshing a held login, § Failure behaviour of held
+logins; Verification 1-3), independent of how a login is taken into
+custody (the holder record is the whole model). ✓ Taking custody through
+the existing `add`, `import`, `push` and `pull` on the proxy's credential
+store (`llm-proxy-store.json`, Q18 as revised), the handover object, the
+retirement of copies and `remove` of retired copies, holder tombstones,
+`credential_held_by_llm_proxy` on `push` and for a local launch (Q25),
+`vault_device` / `vault_fingerprint` / `held_accounts` in the registration
+and `ah servers proxy status` (§ How a login reaches the proxy host through
+§ Sync of held logins; Verification 4 and 6, in
+`crates/ah-cli/tests/held_login_custody_e2e.rs`). ☐ The device placeholder,
+the auth-host interception and `remote_proxy_ca_rotation_required` (§ What
+the device's agent sees; Verification 5 and 7).
 
 **Problem.** The logins a fleet most wants to share are subscription logins
 whose refresh token rotates on every refresh, with reuse detection: a Codex
@@ -191,7 +214,12 @@ since = "2026-10-22T09:00:00Z"
 handed_over_refresh_token_sha256 = "…"        # see § Retiring the other copies
 last_refresh = "2026-10-22T09:00:02Z"
 last_refresh_error = ""                       # a code from § Failure behaviour, or empty
+last_refresh_error_reason = ""                # why: the provider's code, or interrupted_refresh
 ```
+
+"This host" is the vault device whose id `vault/this-device.json` in the
+credentials directory records; a host that is not an enrolled vault device
+holds nothing.
 
 The proxy's credential source (`RegistryCredentialSource`) keeps every
 check it makes today, with one change: a rotating credential is served when
@@ -203,8 +231,8 @@ tunnel can outlive an access token.
 
 A held account is always a plaintext registry entry: the proxy cannot open
 a passphrase-encrypted one (it refuses those today,
-`remote_proxy_account_locked`), so `hold` refuses an `encrypted` account and
-names `ah credentials decrypt`. The refresh journal below is therefore no
+`remote_proxy_account_locked`), so custody refuses an `encrypted` account
+(§ How a login reaches the proxy host). The refresh journal below is therefore no
 weaker than the key file it sits next to. For a held account the source
 answers the held-login code of § Failure behaviour recorded in
 `last_refresh_error` when the entry's `status` is `expired`, rather than
@@ -234,7 +262,7 @@ Requests drive refreshes; an idle login is refreshed on its next use.
 1. An in-process single-flight: concurrent requests that need a refresh
    wait for the one in flight and then use its result.
 2. Across processes (a second `serve-remote` on the same registry, or
-   `ah credentials hold`/`reauth` on the host), the existing credential-file
+   a command taking custody or `ah credentials reauth` on the host), the existing credential-file
    lock (`ah_credentials::storage::lock_account_credentials`, crate-private
    today and exported for the proxy) is held for the whole refresh. After
    taking it the refresher re-reads the key file; when the stored refresh
@@ -255,7 +283,8 @@ directory `fsync`):
 1. **Before the provider call:** `{"state": "sent", "started_at",
 "presented_refresh_token_sha256"}`.
 2. **On a `2xx` answer, before anything else:** `{"state": "received",
-"response": {...}}`, the token fields of the answer.
+"presented_refresh_token_sha256", "response": {...}}`, the token fields of
+   the answer.
 3. **Commit:** the key file is replaced with the merged credential (atomic
    write), the holder record's `last_refresh` is updated, the journal is
    removed and the in-memory cache updated.
@@ -269,15 +298,22 @@ written, a `5xx`, an unparseable answer) leaves the journal in `sent`: the
 provider may have rotated the token, exactly as after a crash, and the next
 attempt is the recovery below. Recovery runs under the lock whenever a
 journal is found: at `serve-remote` start, before every refresh of an
-account, and in `ah credentials hold`:
+account, and when custody is taken:
 
-- `received`: the commit is re-applied (it is idempotent) and the journal
-  removed. A crash after the answer arrived loses nothing.
+- `received`, and the stored refresh token is the one presented (or already
+  the one received): the commit is re-applied (it is idempotent) and the
+  journal removed. A crash after the answer arrived loses nothing.
+- `received` with any other stored token: the login was replaced since (`ah
+credentials reauth` or a new custody, which start a new token family);
+  the journal is removed, never merged over the new login. `reauth` and
+  custody also remove the journal themselves, under the lock.
 - `sent`, and the stored refresh token's SHA-256 equals
   `presented_refresh_token_sha256`: the provider may or may not have
   processed the request. The proxy retries once with the stored token before
-  serving the account (Q24); requests for the account meanwhile get `503`
-  `remote_proxy_held_credential_refresh_unavailable` with `Retry-After`. A
+  serving the account (Q24); requests for the account meanwhile wait for
+  that retry (the single-flight), and get `503`
+  `remote_proxy_held_credential_refresh_unavailable` with `Retry-After` when
+  it fails transiently or outlasts the lock bound. A
   rejection of the retry, including a `refresh_token_reused` answer (the
   expected one when the lost request had been processed), is reported as
   `remote_proxy_held_credential_needs_login` with the reason
@@ -293,64 +329,138 @@ removed on the proxy host applies without a restart.
 
 #### How a login reaches the proxy host
 
-One new subcommand, defined in [CLI/credentials.md](CLI/credentials.md):
-`ah credentials hold <ACCOUNT> [--on <DEVICE_ID>] [--server <NAME|URL>]`.
-`<DEVICE_ID>` is a vault device id as `ah credentials device list` prints
-it; without `--on` it is this device.
+There is no custody subcommand (Q18). A login is taken into custody by the
+commands that already put a login into a credential store, `ah credentials
+add`, `import` and `pull`, and it is moved from a device by `ah credentials
+push`. What decides is the store the login lands in.
+
+**The proxy's credential store.** `serve-remote` serves the registry its
+`--credentials-config` / `--credentials-dir` name. At start, when that
+directory belongs to an enrolled vault device (`vault/this-device.json`), it
+records the fact in the store: `llm-proxy-store.json` (mode `0600`),
+
+```json
+{ "format": "ah-llm-proxy-store/v1", "vault_device": "<this device id>", "since": "<RFC 3339>" }
+```
+
+A store whose marker names this host's own vault device is a **proxy
+store**. The marker is the one addition this design makes, and the smallest
+one that works: no existing configuration on the `ah` side says that a
+credential store serves a proxy (`serve-remote` is configured by its own
+flags only), and asking the server from every `add` and `import` would put a
+network round trip and a server session into commands that work offline
+today. The proxy writes the marker itself, so no operator step is needed.
+An operator who stops using a host as the proxy deletes the file; a marker
+that names another device (a copied credentials directory) is ignored.
+
+The proxy also reports its store in its registration with the server
+(§ Sync of held logins): `vault_device`, and `vault_fingerprint`, the
+SHA-256 of the vault's identity Ed25519 public key (`vault/umk.json`), which
+every device of one vault shares and no other vault has. That is how a
+device learns where to hand a login over. It needs no new configuration on
+the device either: `push` already resolves the server (`--server`, else the
+server `ah login` resolves).
 
 - **A fresh login on the proxy host (recommended).** `ah credentials add
-codex work`, then `ah credentials hold codex:work`. The login exists
-  nowhere else. `add` seals a login it acquires on a device with a vault, so
-  `hold` must follow before the next `push`; `hold` replaces that vault
-  object with a tombstone.
+codex work` on the proxy host. The login exists nowhere else. Because the
+  store is a proxy store and the login is a Codex ChatGPT or Grok OIDC
+  login, `add` takes custody (below) instead of sealing the login for sync.
 - **A login already on the proxy host.** `ah credentials import codex work`
   (from `$CODEX_HOME/auth.json` or `~/.codex/auth.json`; Grok from
-  `$GROK_HOME/auth.json` or `~/.grok/auth.json`), then `ah credentials hold
-codex:work`. The native file is the other copy; `hold` retires it
-  (§ Retiring the other copies) before custody is committed.
-- **A login on another device.** On that device: `ah credentials hold
-codex:work --on <PROXY_HOST_DEVICE_ID>` (after `ah credentials import` if
-  the login is only in the agent's own files). It
+  `$GROK_HOME/auth.json` or `~/.grok/auth.json`) on the proxy host. The
+  native file is the other copy; `import` retires it (§ Retiring the other
+  copies) before custody is committed, which needs the operator's
+  confirmation on a terminal.
+- **A login on another device.** On that device: `ah credentials push
+--include-rotating` (after `ah credentials import` if the login is only in
+  the agent's own files). When the server's proxy registration names a proxy
+  store of this device's vault (`vault_fingerprint` equals this vault's and
+  `vault_device` is another device in this vault's device roster), `push`
+  hands each Codex ChatGPT and Grok OIDC login it would seal over to that
+  store instead of sealing it under the UMK. A login already opted into
+  sync (an existing vault object, sealed by `add` or `mint` on a device with
+  a vault) is handed over by a plain `push` too, because sealing it under
+  the UMK again would give every device a copy. A login that was never
+  opted in is skipped as today, with a note that `--include-rotating` hands
+  it over. For each login it hands over, `push`
   1. refuses while an Agent Harbor session that uses the account is running
-     on the device (the agent holds the token in memory and could refresh
-     it);
-  2. retires every copy on the device (§ Retiring the other copies); nothing
-     is uploaded unless every copy was retired;
-  3. seals the credential as a **handover object**: the existing
-     `ah-registry-credential/v1` envelope with `handover_to: <DEVICE_ID>`,
-     encrypted under a fresh data key that is wrapped only to the target
-     device's X25519 public key (`ah_vault_crypto::wrap::wrap_to_recipient`,
-     the wrapping enrollment uses for the UMK), not under the shared UMK, so
-     no other enrolled device can open it;
-  4. uploads it through the blind relay (`PUT /api/v1/vault/objects/{id}`)
-     to `--server` (default: the server `push` uses), under its own object
-     id (the account's object id with a `handover_` prefix and the target
-     device id), never under the account's object id, so another device's
-     `push` of a stale copy cannot overwrite it. When the upload fails the
-     command exits non-zero and running it again uploads from the retired
-     copy; that is the only use a retired copy has.
+     on the device (the daemon's session registry counts it live; the agent
+     holds the token in memory and could refresh it);
+  2. retires every copy on the device (§ Retiring the other copies); when a
+     native copy is not confirmed, `push` changes nothing, uploads nothing
+     and exits non-zero;
+  3. seals the login as a **handover object**: the existing
+     `ah-registry-credential/v1` envelope with `handover_to: <DEVICE_ID>`
+     is sealed under the UMK like any registry object, and that sealed
+     object is sealed again under a fresh data key wrapped only to the
+     target device's X25519 public key from the vault's device roster
+     (`ah_vault_crypto::wrap::wrap_to_recipient`, the wrapping enrollment
+     uses for the UMK). Opening it takes both the target device's private
+     key and the UMK, so no other enrolled device can open it, and only a
+     device of this vault can have written it: the relay, which knows the
+     target's public key, cannot plant one;
+  4. replaces the account's own vault object with a tombstone naming the
+     target device (§ Sync of held logins), so the push uploads no copy
+     sealed under the UMK;
+  5. uploads both through the blind relay (`PUT
+/api/v1/vault/objects/{id}`). The handover object has its own id,
+     `handover_<DEVICE_ID>_<account object id>`, never the account's, so
+     another device's `push` of a stale copy cannot overwrite it. When the
+     upload fails, `push` exits non-zero; both objects stay in the local
+     vault and the next `push` uploads them.
 
-  Then on the proxy host: `ah credentials hold codex:work`, which pulls and
-  opens the handover object, stores the credential, commits the holder
-  record, and replaces both the handover object and the account's object
-  with tombstones.
+  Then on the proxy host: `ah credentials pull`. A handover object
+  addressed to this device is opened and taken into custody; `pull` then
+  replaces both the handover object and the account's object with
+  tombstones and uploads the two at once, so the relay keeps no ciphertext
+  of the token. A handover of an account this host already holds is never
+  taken: no device can hand over a held account (its `push` is refused),
+  so it is a stale object the relay served again (versions are not
+  authenticated), and storing its spent token would trip reuse detection
+  at the provider. `pull` replaces it with a tombstone, reports it and
+  leaves the held login unchanged.
 
-- **Moving custody to another proxy host** is the same handover run on the
-  current holder: `ah credentials hold codex:work --on <NEW_HOST_DEVICE_ID>`
-  takes the credential-file lock (so no refresh is in flight), recovers any
-  journal, retires the held copy, which the running proxy then stops
-  serving, and seals the current token pair to the new host.
+- **Moving custody to another proxy host.** Start `serve-remote` on the new
+  host with its own store; its registration then names the new store. On the
+  current holder, `ah credentials push --include-rotating` hands each held
+  login over exactly as above, after taking the credential-file lock (so no
+  refresh is in flight) and recovering any journal; the held copy is
+  retired and the running proxy stops serving it. `ah credentials pull` on
+  the new host takes custody.
 
-Taking custody (`hold` on the proxy host, every path) runs in this order:
-retire the other local copies (the native files and AH-managed agent homes
-holding the same refresh token; the registry key file is the held copy and
-stays); write the key file and the holder record under
-the credential-file lock; replace the vault object with a tombstone; add
-the account to the proxy's registration (§ Sync); perform one refresh
-through the journal, so a dead login fails `hold` with the diagnostic of
-§ Failure behaviour rather than the first launch. Only Codex ChatGPT and
-Grok OIDC logins can be held; any other account is refused naming what is
-supported.
+**Taking custody** (`add`, `import` and `pull` on a proxy store, every path)
+runs in this order:
+
+1. Only Codex ChatGPT and Grok OIDC logins are held. Any other login is
+   stored as today. An encrypted account is refused: `add` and `import`
+   of `codex` or `grok` with `--encrypted` on a proxy store fail before
+   anything is acquired or stored, naming the reason (the proxy cannot open
+   an encrypted entry), and a handover arrives decrypted and is stored in
+   plaintext. `ah credentials encrypt` refuses a held account.
+2. Retire the other local copies (the native files and AH-managed agent
+   homes holding the same refresh token; the registry key file is the held
+   copy and stays).
+3. Write the key file and the holder record under the credential-file lock,
+   and drop any refresh journal of an earlier login under that name.
+4. Replace the account's vault object with a tombstone. `pull` uploads it at
+   once; after `add` and `import` the next `push` does.
+5. The running proxy reads the registry per connection, so it serves the
+   login from its next connection and pushes the new `held_accounts`.
+6. Perform one refresh through the journal, so a dead login fails here with
+   the diagnostic of § Failure behaviour rather than at the first launch.
+   The refresh uses the endpoints the agents themselves use, overridable
+   only as the agents' own are (`CODEX_REFRESH_TOKEN_URL_OVERRIDE`;
+   `GROK_OIDC_ISSUER`, else `GROK_OAUTH2_ISSUER`; an extra root CA from
+   `CODEX_CA_CERTIFICATE`, else `SSL_CERT_FILE`, as Codex reads them). A rejection leaves the
+   account held with the recorded failure (the command exits non-zero; `ah
+credentials reauth` fixes it); a transient failure is a warning.
+
+**Removing a held login** (`ah credentials remove` on the proxy host)
+deletes the key file, the journal and the entry, and leaves the tombstone in
+the vault. Nothing is revoked at the provider, and the tombstone keeps every
+device from reviving a retired copy of the removed login; a later login
+under the same name replaces it. The proxy stops serving the account on its
+next connection and pushes `held_accounts` without it.
 
 #### Retiring the other copies
 
@@ -366,18 +476,24 @@ launch:
   record of the device that now holds it. `ah credentials list` shows the
   account as retired and names the holder. The operator confirms removal by
   running `ah credentials remove <ACCOUNT>`, which deletes the retired files
-  and the entry.
+  (the renamed key file, and AH-managed home copies carrying the recorded
+  refresh-token hash) and the entry.
 - **Copies in the agent's own native locations** (`$CODEX_HOME/auth.json`,
   `~/.codex/auth.json`, `$GROK_HOME/auth.json`, `~/.grok/auth.json`): these
   are source-only for Agent Harbor
   ([Credentials-Management.md](Credentials-Management.md) § AH-Managed Agent
   Homes rule 4), so a native copy is retired only on the operator's
-  confirmation. `hold` lists each file and asks on the terminal, per file,
-  to move it to `<file>.retired-by-agent-harbor-<UTC timestamp>`. Declining
-  any file, or running without a terminal, stops `hold` before anything is
-  changed or uploaded; it prints the files and exits non-zero, and the
-  operator can move them away by hand and run `hold` again. The agent then
-  finds no login in that location.
+  confirmation. The command taking custody or handing the login over
+  (`import` on the proxy host, `push` on a device) lists each file and asks
+  on the terminal, per file, to move it to
+  `<file>.retired-by-agent-harbor-<UTC timestamp>`. Declining any file, or
+  running without a terminal, stops the command before anything is changed,
+  stored or uploaded; it prints the files and exits non-zero, and the
+  operator can move them away by hand and run it again. `import` reads its
+  login from such a file, so an import on the proxy host always needs that
+  confirmation; an unattended setup uses `add`. After the move the agent
+  finds no login in that location. `pull` never moves a native file; it reports one that carries a
+  held login's refresh token.
 - **Never `codex logout`.** It revokes the refresh token at
   `https://auth.openai.com/oauth/revoke` before removing the file
   (`codex-rs/login/src/auth/revoke.rs`, `revoke_auth_tokens`), which would
@@ -461,27 +577,46 @@ retry is injected with the token the proxy's refresh committed.
 - **`push` never uploads a held login.** `reconcile_registry_into_vault`
   skips an account with a holder record ("held by the LLM proxy; never
   synced"), with or without `--include-rotating`, and skips a retired
-  account. A device's `push` also reads the proxy registration of its server
-  (`GET /api/v1/llm-proxy/registration`) and refuses to seal an account
-  named in `held_accounts` (`credential_held_by_llm_proxy`), so a stale copy
-  on a device that never pulled the tombstone cannot be re-uploaded.
+  account. The one exception is the handover of § How a login reaches the
+  proxy host, which never seals under the UMK. A device's `push` also reads
+  the proxy registration of its server (`GET
+/api/v1/llm-proxy/registration`) and, when `held_accounts` lists an
+  account it still has as a live copy, fails with
+  `credential_held_by_llm_proxy` before anything is sealed or uploaded,
+  naming `ah credentials pull`, so a stale copy on a device that never
+  pulled the tombstone cannot be re-uploaded. The registration is read only
+  when the device has a Codex ChatGPT or Grok OIDC login to seal; when it
+  cannot be read, those logins are skipped with the reason and the rest of
+  the push proceeds.
+- **Names match within one vault only.** `held_accounts` names accounts by
+  agent and account name, and account names are a namespace of one vault
+  (the vault object id is derived from them). A device compares names only
+  when the registration's `vault_fingerprint` equals its own vault's; the
+  devices of another vault in the organization (another user) are never
+  refused because of a held account of the same name.
 - **The vault object of a held login is a tombstone**: an
   `ah-registry-credential/v1` envelope with the account metadata, the holder
-  record and no credential payload. `hold` writes it (replacing a previously
-  sealed copy, so the relay keeps no ciphertext of the token).
+  record and no credential payload. The device that hands a login over and
+  the proxy host that takes custody write it, replacing a previously sealed
+  copy, so the relay keeps no ciphertext of the token. In a sync conflict a
+  tombstone always wins over a sealed copy.
 - **`pull` never materializes a held login.** A tombstone retires the local
   copies of that account (§ Retiring the other copies; AH-owned copies only,
-  native copies are reported with the instruction to move them away). A
-  handover object (recognised by its `handover_` id) addressed to another
-  device is skipped without trying to open it; one addressed to this device
-  is left for `hold`.
-- **The server records the holder.** The proxy adds `held_accounts` to its
-  registration (`PUT /api/v1/llm-proxy/registration`): for each held login
-  `{agent, account, holder_device, since, state, state_changed_at}`, where
-  `state` is `ok`, `refreshing`, `refresh_unavailable`, `needs_login` or
-  `reuse_detected`. Names and states only, never a token or a hash. The
-  proxy pushes it again when a held login is added or removed or its state
-  changes. `ah servers proxy status` prints it on any device.
+  native copies are reported with the instruction to move them away), on
+  every device except the holder. A tombstone of an account the device does
+  not have creates nothing. A handover object (recognised by its
+  `handover_` id) addressed to another device is skipped without trying to
+  open it; one addressed to this device is taken into custody (§ How a
+  login reaches the proxy host).
+- **The server records the holder.** The proxy adds its store and
+  `held_accounts` to its registration (`PUT
+/api/v1/llm-proxy/registration`): `vault_device`, `vault_fingerprint`,
+  and for each held login `{agent, account, holder_device, since, state,
+state_changed_at}`, where `state` is `ok`, `refreshing`,
+  `refresh_unavailable`, `needs_login` or `reuse_detected`. Names, device
+  ids, a public-key fingerprint and states only, never a token or a token
+  hash. The proxy pushes it again when a held login is added or removed or
+  its state changes. `ah servers proxy status` prints it on any device.
 
 #### Failure behaviour of held logins
 
@@ -576,7 +711,18 @@ real-binary checks in § Verification confirm what the design relies on:
 
 #### Verification
 
-Integration tests the implementation must add. Simulated providers are
+Integration tests the implementation must add. Items 1-3 are implemented in
+`crates/llm-api-proxy/tests/remote_held_logins.rs`
+(`two_devices_share_held_logins_over_many_refresh_cycles_without_reuse`,
+`rejected_and_failed_refreshes_are_diagnosed`,
+`upstream_401_refreshes_the_held_login_and_is_passed_through`,
+`restart_mid_refresh_keeps_the_token_pair`, and
+`rotating_logins_not_held_here_are_still_refused` for the Q10 refusal that
+stays), with the device side covered by test clients until the placeholder
+exists. In item 2, the `ah credentials list` / `status` display is covered by
+unit tests (`list_labels_show_held_and_retired_accounts`,
+`held_logins_show_their_custody_state_in_the_credential_column`), and
+`ah servers proxy status` waits for `held_accounts`. Simulated providers are
 justified in each test header, as the guidelines require: the real token
 endpoints cannot be driven to reuse detection on demand. The simulators
 (a Codex-style JSON token endpoint and a Grok-style OIDC issuer with
@@ -624,11 +770,14 @@ token presented.
    is refused with `remote_proxy_device_refresh_token_refused` and not
    forwarded. Authorization and revocation requests to the auth hosts get
    `remote_proxy_auth_host_refused`.
-6. **Handover.** `hold --on` from a device: refused while a session uses the
-   account; without a terminal it changes nothing and lists the native copy;
-   with confirmation it retires every copy, only the target device can open
-   the handover object (another enrolled device's `pull` skips it), and
-   `hold` on the proxy host takes custody and leaves a tombstone.
+6. **Handover.** `push --include-rotating` from a device of the proxy's
+   vault: refused while a session uses the account; without a terminal it
+   changes nothing and lists the native copy; with confirmation it retires
+   every copy, only the target device can open the handover object (another
+   enrolled device's `pull` skips it), and `pull` on the proxy host takes
+   custody, leaves tombstones and serves the login. `add` and `import` on a
+   proxy store take custody directly; `import` without a terminal changes
+   nothing.
 7. **Real binaries against the simulated provider.** Codex CLI and grok CLI
    launched in remote mode with a held account: each starts with the
    placeholder (Codex in ChatGPT mode, reaching the simulated
@@ -680,22 +829,37 @@ token presented.
 
 - **How a login reaches the proxy host.**
 
-  _Resolved (Q18):_ by one new subcommand, `ah credentials hold <ACCOUNT>
-[--on <DEVICE_ID>] [--server <NAME|URL>]` (`--server` as `push` has it).
-  `add` and `import` were not extended instead: they acquire a login, while
-  custody is a later, separate act on an existing account (it retires
-  copies, writes tombstones and needs the target device's key), and a flag
-  on them could not express the handover from another device. Run on the
-  proxy host it takes custody of a login
-  stored there (`ah credentials add` or `import` first). Run on the device
-  that has the login, with `--on` naming the proxy host's vault device, it
-  seals the login to that one device with the vault's existing X25519
-  recipient wrapping, retires the device's copies, and uploads the sealed
-  object for the proxy host to take
+  _Resolved (Q18, revised 2026-10-22 at the spec owner's request):_ by the
+  existing commands and the credential store, with no new subcommand and
+  no new flag. A `serve-remote` marks the store it serves
+  (`llm-proxy-store.json`, naming its vault device) and reports it in its
+  registration (`vault_device`, `vault_fingerprint`). On that store, `ah
+credentials add` and `import` of a Codex ChatGPT or Grok OIDC login take
+  custody instead of sealing the login for sync. On a device of the same
+  vault, `ah credentials push` (`--include-rotating`, or an account already
+  opted into sync) hands such a login over instead of sealing it under the
+  UMK: it retires the device's copies and uploads a handover object sealed
+  to the proxy host's device key with the vault's existing X25519 recipient
+  wrapping, plus a tombstone; `ah credentials pull` on the proxy host takes
+  custody of it. The retired copies are removed with the existing `ah
+credentials remove`. Moving custody to another proxy host is the same
+  `push` on the current holder once the new host's proxy has registered.
+  `ah credentials add` on the proxy host is the recommended path, because a
+  fresh login has no other holder
   ([§ How a login reaches the proxy host](#how-a-login-reaches-the-proxy-host)).
-  `ah credentials add` on the proxy host followed by `hold` is the
-  recommended path, because a fresh login has no other holder. Moving
-  custody to another proxy host is the same handover run on the holder.
+
+  _Rationale._ The first resolution introduced `ah credentials hold
+<ACCOUNT> [--on <DEVICE_ID>]`, arguing that custody is a separate act on
+  an existing account. Custody is in fact decided by where a login lives:
+  a rotating login stored on the proxy host is useful only when held there,
+  and one uploaded for the fleet is useful only when it reaches that host.
+  The commands that store and move logins already exist, and both ends of
+  the move can be derived (the proxy knows its own store; the server already
+  carries the proxy's registration to every device), so a second way to do
+  the same thing, and a device id the operator must copy by hand, add
+  nothing. The one piece that existing configuration cannot express, that a
+  store serves a proxy, is recorded by the proxy itself (the store marker),
+  and the registration gains the two fields devices need to address it.
 
 - **What happens to the other copies.**
 
@@ -705,8 +869,9 @@ token presented.
   or imported; the operator removes it with `ah credentials remove`. A copy
   in the agent's own native location (`~/.codex/auth.json`,
   `~/.grok/auth.json`) is moved aside only after the operator confirms each
-  file on a terminal; without a terminal `hold` changes nothing, lists the
-  files and exits non-zero. `codex logout` must not be used to retire a
+  file on a terminal; without a terminal the command (`import` on the proxy
+  host, `push` on a device) changes nothing, lists the files and exits
+  non-zero. `codex logout` must not be used to retire a
   copy: it revokes the refresh token at the provider
   ([§ Retiring the other copies](#retiring-the-other-copies)).
 
@@ -734,8 +899,8 @@ token presented.
   tombstone** (no secret). `pull` never materializes a held login and retires
   local copies when it sees a tombstone. The Agent Harbor server records
   which accounts the proxy holds in the proxy's registration
-  (`held_accounts`), so a device that never pulled the tombstone is still
-  refused ([§ Sync](#sync-of-held-logins)).
+  (`held_accounts`, matched within the proxy's own vault only), so a
+  device that never pulled the tombstone is still refused ([§ Sync](#sync-of-held-logins)).
 
 - **Failure diagnostics.**
 

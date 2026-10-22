@@ -93,7 +93,26 @@ pub struct StoredCredentialMetadata {
     /// The plan the credential names (Claude `subscriptionType`, the ChatGPT
     /// plan of a Codex id token).
     pub plan_tier: Option<String>,
+    /// What a browser-session payload says about its cookies, without their
+    /// names or values; `None` for every other payload.
+    pub cookies: Option<StoredCookieSummary>,
 }
+
+/// The non-secret shape of a browser session's cookie list: how many cookies
+/// it carries and the origins they are scoped to (the credentials REST API's
+/// `BrowserSessionView`). A cookie's name and value are never read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredCookieSummary {
+    /// Number of cookies in the list.
+    pub count: usize,
+    /// `https://<host>` of every distinct cookie domain that is a plausible
+    /// host name, sorted, at most [`MAX_COOKIE_ORIGINS`] of them.
+    pub origins: Vec<String>,
+}
+
+/// The most origins a [`StoredCookieSummary`] lists: a login session spans a
+/// few sites, so this bounds what a hostile payload can put on a surface.
+pub const MAX_COOKIE_ORIGINS: usize = 32;
 
 /// What this device knows about an account's stored credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +186,7 @@ impl StoredCredentialMetadata {
         }
 
         if let Some(cookies) = payload.get("cookies").or_else(|| payload.get("session_cookies")) {
+            metadata.cookies = Some(cookie_summary(cookies));
             metadata.session_expires_at = earliest_cookie_expiry(cookies)
                 .into_iter()
                 .chain(timestamp_at(payload, &["expiry_hint"]))
@@ -698,6 +718,45 @@ fn earliest_cookie_expiry(cookies: &Value) -> Option<DateTime<Utc>> {
     cookies.as_array()?.iter().filter_map(cookie_expiry).min()
 }
 
+/// The count and origins of a cookie list (see [`StoredCookieSummary`]). Only
+/// each cookie's `domain` is read, and only a value made of host-name
+/// characters becomes an origin ([`is_host_name`]), so a malformed or hostile
+/// field cannot carry other bytes onto a surface.
+fn cookie_summary(cookies: &Value) -> StoredCookieSummary {
+    let Some(list) = cookies.as_array() else {
+        return StoredCookieSummary::default();
+    };
+    let mut origins: Vec<String> = list
+        .iter()
+        .filter_map(|cookie| cookie.get("domain")?.as_str())
+        .map(|domain| domain.trim_start_matches('.').to_ascii_lowercase())
+        .filter(|host| is_host_name(host))
+        .map(|host| format!("https://{host}"))
+        .collect();
+    origins.sort();
+    origins.dedup();
+    origins.truncate(MAX_COOKIE_ORIGINS);
+    StoredCookieSummary {
+        count: list.len(),
+        origins,
+    }
+}
+
+/// Whether `host` is a plausible DNS host name: dot-separated labels of ASCII
+/// letters, digits and inner hyphens, at most 63 bytes each and 253 in all
+/// ([RFC 1123 §2.1](https://www.rfc-editor.org/rfc/rfc1123#section-2.1)).
+fn is_host_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
 fn cookie_expiry(cookie: &Value) -> Option<DateTime<Utc>> {
     // Chromium's `expires_utc` (microseconds since 1601) is not read: no stored
     // payload carries it, and its epoch differs.
@@ -807,6 +866,46 @@ mod tests {
         assert_eq!(earliest_cookie_expiry(&cookies), at(1_900_000_400));
         assert_eq!(earliest_cookie_expiry(&json!([{"expires": -1}])), None);
         assert_eq!(earliest_cookie_expiry(&json!({"not": "a list"})), None);
+    }
+
+    #[test]
+    fn cookie_summaries_count_cookies_and_keep_only_host_name_origins() {
+        let payload = json!({"cookies": [
+            {"domain": ".example.com", "name": "sid", "value": "COOKIE-VALUE-MARKER"},
+            {"domain": "example.com", "name": "other"},
+            {"domain": "Login.Example.ORG"},
+            {"domain": "evil.example.com/path?x=COOKIE-VALUE-MARKER"},
+            {"domain": "-bad-.example.com"},
+            {"domain": ""},
+            {"domain": 42},
+            {"name": "no-domain"}
+        ]});
+        let metadata = StoredCredentialMetadata::from_payload(AgentSoftware::Claude, &payload);
+        let summary = metadata.cookies.expect("a browser session has a cookie summary");
+        assert_eq!(summary.count, 8);
+        assert_eq!(
+            summary.origins,
+            ["https://example.com", "https://login.example.org"]
+        );
+        assert!(!format!("{summary:?}").contains("COOKIE-VALUE-MARKER"));
+
+        // Bounded however many domains the payload names.
+        let many: Vec<Value> =
+            (0..100).map(|i| json!({"domain": format!("h{i:03}.example.com")})).collect();
+        let summary = cookie_summary(&Value::Array(many));
+        assert_eq!(summary.count, 100);
+        assert_eq!(summary.origins.len(), MAX_COOKIE_ORIGINS);
+
+        // Not a browser session: no summary at all.
+        let oauth = json!({"claudeAiOauth": {"expiresAt": 1_900_000_000_000_i64}});
+        assert_eq!(
+            StoredCredentialMetadata::from_payload(AgentSoftware::Claude, &oauth).cookies,
+            None
+        );
+        assert_eq!(
+            cookie_summary(&json!({"not": "a list"})),
+            StoredCookieSummary::default()
+        );
     }
 
     #[test]

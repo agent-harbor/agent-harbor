@@ -43,6 +43,9 @@ windsurf = []
 rust-proxy-tests = []
 
 [dependencies]
+# Decrypts the AntiGravity IDE's sealed trajectories
+# (`agy_session::trajectory`, `conversations/<id>.pb`).
+aes-gcm = "0.10.3"
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-extensions = { workspace = true }

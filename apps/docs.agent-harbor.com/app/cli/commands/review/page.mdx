@@ -1,62 +1,68 @@
-# ah review
+---
+title: ah review
+description: Run parallel adversarial cross-vendor code reviews across isolated copy-on-write workspace snapshots (ah review).
+---
 
-Review code changes or a codebase slice using automated review agents.
+# `ah review` — Adversarial Cross-Vendor Code Reviews
+
+Review code changes or an entire codebase slice using specialized adversarial review agents across multiple AI vendors and models (`claude`, `codex`, `grok`, `agy`, etc.).
 
 ```bash
 ah review changes [COMMIT|BRANCH|RANGE] [OPTIONS]
 ah review codebase [OPTIONS]
 ```
 
-`changes` reviews staged changes, then unstaged changes, then the last commit when no target is provided. `codebase` performs a repository review without assuming a diff. Review agents run sequentially through the normal foreground `ah <agent>` launchers, so their sessions are recorded and reported like direct agent runs.
+Because Agent Harbor's copy-on-write workspace snapshots (`ZFS`, `Btrfs`, `APFS`, `ReFS`, `AgentHarborFS`) are created in milliseconds with near-zero disk overhead, it is practical to fan out **multiple parallel review sessions across different vendors and models** (for example, combining Claude Code, OpenAI Codex, and xAI Grok) and synthesize their findings—catching subtle bugs, security flaws, and spec deviations that any single model family might miss.
+
+`changes` reviews staged changes, then unstaged changes, then the last commit when no target is provided. `codebase` performs a repository review without assuming a diff. Every reviewer session is recorded in `.ahr` format and reported like direct agent runs.
 
 ## Options
 
-| Option               | Description                             | Default             |
-| -------------------- | --------------------------------------- | ------------------- |
-| `--path <PATH>`      | Restrict the diff or codebase inventory | all tracked scope   |
-| `--focus <TEXT>`     | Free-form review focus; repeatable      | --                  |
-| `--reviewers <LIST>` | Comma-separated reviewer types          | all non-conditional |
-| `--security`         | Shortcut for the security reviewer      | --                  |
-| `--agent <TYPE>`     | Agent software for reviews              | claude              |
-| `--model <MODEL>`    | Model override                          | --                  |
-| `--account <NAME>`   | Credential account for the launcher     | configured default  |
-| `--output-dir <DIR>` | Directory for prompts and JSON reports  | `target/ah-review`  |
-| `--dry-run`          | Generate prompts and command lines only | false               |
-| `--print-prompts`    | Print generated reviewer prompts        | false               |
+| Option               | Description                                                         | Default             |
+| -------------------- | ------------------------------------------------------------------- | ------------------- |
+| `--path <PATH>`      | Restrict the diff or codebase inventory                             | all tracked scope   |
+| `--focus <TEXT>`     | Free-form review focus; repeatable                                  | --                  |
+| `--reviewers <LIST>` | Comma-separated reviewer types                                      | all non-conditional |
+| `--security`         | Shortcut for the security reviewer                                  | --                  |
+| `--agent <TYPE>`     | Agent software for reviews (`claude`, `codex`, `grok`, `agy`, etc.) | `claude`            |
+| `--model <MODEL>`    | Model override                                                      | --                  |
+| `--account <NAME>`   | Credential account for the launcher                                 | configured default  |
+| `--output-dir <DIR>` | Directory for prompts and JSON reports                              | `target/ah-review`  |
+| `--dry-run`          | Generate prompts and command lines only                             | `false`             |
+| `--print-prompts`    | Print generated reviewer prompts                                    | `false`             |
 
-`--parallel` is accepted but rejected at runtime for fix-first review execution because reviewers may edit the shared working copy.
+## Available Reviewers (12 Specialized Lenses)
 
-## Available Reviewers
-
-| Reviewer             | Focus                                  |
-| -------------------- | -------------------------------------- |
-| `goal-adherence`     | Milestone requirements match           |
-| `test-integrity`     | Anti-cheating, weakened assertions     |
-| `security`           | OWASP Top 10, injection, auth bypass   |
-| `dependency-hygiene` | Version drift, package hallucinations  |
-| `architecture`       | Module boundaries, layering violations |
-| `duplication`        | Code clones, repeated logic            |
-| `performance`        | Asymptotic regressions                 |
-| `concurrency`        | Deadlocks, races                       |
-| `idioms`             | Project style, best practices          |
-| `compatibility`      | Breaking changes                       |
-| `corner-cases`       | Real-world assumptions                 |
-| `accessibility`      | UI/TUI accessibility                   |
+| Reviewer             | Focus                                                  |
+| -------------------- | ------------------------------------------------------ |
+| `goal-adherence`     | Specification and milestone requirements match         |
+| `test-integrity`     | Anti-cheating, weakened assertions, missing edge cases |
+| `security`           | OWASP Top 10, injection, auth bypass, secret exposure  |
+| `dependency-hygiene` | Version drift, untrusted or hallucinated packages      |
+| `architecture`       | Module boundaries, layering violations                 |
+| `duplication`        | Code clones, repeated logic                            |
+| `performance`        | Asymptotic regressions, unnecessary allocations        |
+| `concurrency`        | Deadlocks, data races, cancellation safety             |
+| `idioms`             | Project style, best practices                          |
+| `compatibility`      | Breaking API or wire-format changes                    |
+| `corner-cases`       | Real-world edge cases and failure modes                |
+| `accessibility`      | WebUI, Desktop, and TUI accessibility                  |
 
 ## Examples
 
 ```bash
-# Review current changes
+# Review current changes across all default review lenses
 ah review changes
 
-# Review last 3 commits with specific reviewers
-ah review changes HEAD~3..HEAD --reviewers security,test-integrity
+# Run adversarial cross-vendor reviews using both Codex and Claude on the last 3 commits
+ah review changes HEAD~3..HEAD --agent codex --reviewers security,test-integrity,concurrency
+ah review changes HEAD~3..HEAD --agent claude --reviewers goal-adherence,architecture,performance
 
 # Review the REST server security model without a diff
 ah review codebase --security \
   --focus "authentication, authorization, and tenant isolation" \
   --path crates/ah-rest-server
 
-# Preview generated prompts without launching agents
+# Preview generated reviewer prompts without launching agents
 ah review changes --security --agent codex --dry-run --print-prompts
 ```

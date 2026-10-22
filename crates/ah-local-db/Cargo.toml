@@ -133,3 +133,8 @@ libsqlite3-sys = { version = "0.28", features = [
 # encryption of the history database".
 [target.'cfg(target_os = "macos")'.dependencies]
 libsqlite3-sys = { version = "0.28", features = ["bundled-sqlcipher"] }
+
+# The real-Keychain test in `chat_history_keys` records a skip when the session
+# has no unlocked login Keychain to create its test item in (an SSH login).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+ci-skip-tracker = { workspace = true }

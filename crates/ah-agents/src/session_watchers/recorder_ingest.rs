@@ -681,7 +681,12 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
 fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
     let path_str = path.to_string_lossy().replace('\\', "/");
     match agent {
-        AgentType::ClaudeCode => path.extension().is_some_and(|ext| ext == "jsonl"),
+        // Every `.jsonl` of the projects store but the workflow tool's
+        // journal, which sits beside the sub-agent transcripts it starts.
+        AgentType::ClaudeCode => {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+                && crate::session_watchers::non_session_store_file(path).is_none()
+        }
         AgentType::Goose => {
             path.extension().is_some_and(|ext| ext == "jsonl")
                 || path
@@ -2610,9 +2615,13 @@ fn native_session_file_event_to_api_event_with_tool_name(
             content,
             is_error,
         } => {
-            let (tool_name, execution_id) = correlated_tool_name
-                .map(|name| (name.to_owned(), tool_id.clone()))
-                .unwrap_or_else(|| split_native_tool_result_id(tool_id));
+            // A result whose call this projection has not seen names no tool.
+            // Its ID is kept whole: no reader puts a tool name into a result's
+            // ID (OpenCode's `<tool>:<callID>` went in FSA2 round C), and the
+            // IDs that hold a `:` (AntiGravity's `agy:<step>:<ordinal>`) do not
+            // start with one.
+            let tool_name = correlated_tool_name.unwrap_or(ah_core::UNNAMED_TOOL).to_owned();
+            let execution_id = tool_id.clone();
             let status = if *is_error {
                 SessionToolStatus::Failed
             } else {
@@ -2647,15 +2656,6 @@ fn native_session_file_event_to_api_event_with_tool_name(
         }
         SessionEntryType::SessionHeader { .. } | SessionEntryType::Unknown { .. } => None,
     }
-}
-
-fn split_native_tool_result_id(tool_id: &str) -> (String, String) {
-    if let Some((tool_name, execution_id)) = tool_id.split_once(':') {
-        if !tool_name.is_empty() && !execution_id.is_empty() {
-            return (tool_name.to_owned(), execution_id.to_owned());
-        }
-    }
-    ("unknown".to_owned(), tool_id.to_owned())
 }
 
 fn truncate_native_session_text(value: &str, max_chars: usize) -> String {
@@ -3694,9 +3694,12 @@ mod tests {
     fn gemini_watch_root_and_metadata_follow_current_project_registry() -> Result<()> {
         let log = RecorderIngestTestLog::new("gemini-current-project-registry-metadata")?;
         let temp = tempfile::TempDir::new().context("create Gemini metadata fixture")?;
-        let home = temp.path().join("home");
-        let workspace = temp.path().join("workspace");
-        let foreign_workspace = temp.path().join("foreign-workspace");
+        // The ingest accepts only canonical paths (a link anywhere on the way
+        // is refused), and the temp root may sit behind one (macOS `/tmp`).
+        let root = dunce::canonicalize(temp.path()).context("canonicalize the fixture root")?;
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        let foreign_workspace = root.join("foreign-workspace");
         std::fs::create_dir_all(&home).context("create Gemini fixture home")?;
         std::fs::create_dir(&workspace).context("create Gemini fixture workspace")?;
         std::fs::create_dir(&foreign_workspace).context("create foreign Gemini workspace")?;
@@ -3757,8 +3760,11 @@ mod tests {
 
         let log = RecorderIngestTestLog::new("gemini-linked-special-ownership-rejection")?;
         let temp = tempfile::TempDir::new().context("create Gemini link fixture")?;
-        let home = temp.path().join("home");
-        let workspace = temp.path().join("workspace");
+        // The ingest accepts only canonical paths (a link anywhere on the way
+        // is refused), and the temp root may sit behind one (macOS `/tmp`).
+        let root = dunce::canonicalize(temp.path()).context("canonicalize the fixture root")?;
+        let home = root.join("home");
+        let workspace = root.join("workspace");
         std::fs::create_dir_all(&home).context("create Gemini link home")?;
         std::fs::create_dir(&workspace).context("create Gemini link workspace")?;
         let project = write_gemini_project_state(&home, &workspace, "workspace")?;
@@ -3781,13 +3787,13 @@ mod tests {
             log.failure_hint()
         );
 
-        let hard_link_path = temp.path().join("gemini-session-hard-link");
+        let hard_link_path = root.join("gemini-session-hard-link");
         std::fs::hard_link(&session, &hard_link_path).context("create Gemini hard link")?;
         let hard_link_rejected = !matches(&session);
         std::fs::remove_file(&hard_link_path).context("remove Gemini hard link")?;
 
         let marker = project.join(".project_root");
-        let external_marker = temp.path().join("external-project-root");
+        let external_marker = root.join("external-project-root");
         std::fs::write(
             &external_marker,
             workspace.canonicalize()?.as_os_str().as_bytes(),
@@ -3800,7 +3806,7 @@ mod tests {
         std::fs::write(&marker, workspace.canonicalize()?.as_os_str().as_bytes())
             .context("restore Gemini project marker")?;
 
-        let external_session = temp.path().join("external-session.jsonl");
+        let external_session = root.join("external-session.jsonl");
         std::fs::copy(&session, &external_session).context("copy external Gemini session")?;
         std::fs::remove_file(&session).context("remove owned Gemini session")?;
         symlink(&external_session, &session).context("link Gemini session source")?;
@@ -3968,9 +3974,12 @@ mod tests {
             ]),
         );
         let temp = tempfile::TempDir::new().context("create Qwen metadata fixture")?;
-        let workspace = temp.path().join("workspace.with-punctuation");
-        let foreign_workspace = temp.path().join("foreign-workspace");
-        let runtime = temp.path().join("runtime");
+        // The ingest accepts only canonical paths (a link anywhere on the way
+        // is refused), and the temp root may sit behind one (macOS `/tmp`).
+        let root = dunce::canonicalize(temp.path()).context("canonicalize the fixture root")?;
+        let workspace = root.join("workspace.with-punctuation");
+        let foreign_workspace = root.join("foreign-workspace");
+        let runtime = root.join("runtime");
         std::fs::create_dir(&workspace).context("create Qwen fixture workspace")?;
         std::fs::create_dir(&foreign_workspace).context("create foreign Qwen workspace")?;
         let session_id = uuid::Uuid::new_v4();
@@ -4036,8 +4045,11 @@ mod tests {
 
         let log = RecorderIngestTestLog::new("qwen-source-identity-rejection")?;
         let temp = tempfile::TempDir::new().context("create Qwen source fixture")?;
-        let workspace = temp.path().join("workspace");
-        let runtime = temp.path().join("runtime");
+        // The ingest accepts only canonical paths (a link anywhere on the way
+        // is refused), and the temp root may sit behind one (macOS `/tmp`).
+        let root = dunce::canonicalize(temp.path()).context("canonicalize the fixture root")?;
+        let workspace = root.join("workspace");
+        let runtime = root.join("runtime");
         std::fs::create_dir(&workspace).context("create Qwen source workspace")?;
         let session_id = uuid::Uuid::new_v4();
         let session = write_qwen_session(
@@ -4071,13 +4083,13 @@ mod tests {
         )
         .context("capture Qwen source proof")?;
 
-        let hard_link = temp.path().join("qwen-session-hard-link");
+        let hard_link = root.join("qwen-session-hard-link");
         std::fs::hard_link(&session, &hard_link).context("create Qwen session hard link")?;
         let hard_link_rejected = !matches(&session);
         std::fs::remove_file(&hard_link).context("remove Qwen session hard link")?;
 
         let original = std::fs::read(&session).context("read Qwen source")?;
-        let external = temp.path().join("external-qwen-session.jsonl");
+        let external = root.join("external-qwen-session.jsonl");
         std::fs::write(&external, &original).context("write external Qwen source")?;
         std::fs::remove_file(&session).context("remove Qwen source before symlink")?;
         symlink(&external, &session).context("link Qwen source")?;
@@ -5701,11 +5713,62 @@ mod tests {
             "correlated projection changed tool identity; {}",
             log.failure_hint()
         );
+        // The call took its result, so the duplicate pairs with nothing: it
+        // keeps its ID whole and names no tool (FSA2 round C2; before, the
+        // ID was split at its first `:` into tool `agy` and ID `7:0`).
         anyhow::ensure!(
-            duplicate_name == "agy" && duplicate_id == "7:0",
+            duplicate_name == ah_core::UNNAMED_TOOL && duplicate_id == tool_id,
             "completed tool state was retained after the result; {}",
             log.failure_hint()
         );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// FSA2 round C2: a result whose call the projection has not seen keeps
+    /// its tool ID whole and names no tool. No reader writes a tool name into
+    /// a result's ID any more (OpenCode's `<tool>:<callID>` went in round C),
+    /// and the IDs that do hold a `:`, AntiGravity's positional
+    /// `agy:<step>:<ordinal>`, have no tool name in them: splitting one made
+    /// a tool `agy` with execution ID `3:0`.
+    #[test]
+    fn an_uncorrelated_result_keeps_its_id_and_names_no_tool() -> Result<()> {
+        let log = RecorderIngestTestLog::new("uncorrelated-result-keeps-its-id")?;
+        for (agent, tool_id) in [
+            (AgentType::AntiGravity, "agy:3:0"),
+            (AgentType::AntiGravity, "agy:unknown:1"),
+            (AgentType::ClaudeCode, "toolu_01"),
+            (AgentType::OpenCode, "call_abc"),
+        ] {
+            let result = SessionFileEvent::new(
+                "uncorrelated-result".to_owned(),
+                SessionEntryType::ToolResult {
+                    tool_id: tool_id.to_owned(),
+                    content: "output".to_owned(),
+                    is_error: false,
+                },
+                0,
+                agent.clone(),
+            );
+            let stateless = native_session_file_event_to_api_event(&result);
+            let projected = NativeSessionApiProjector::default().project(&result);
+            for (route, event) in [("stateless", stateless), ("projector", projected)] {
+                let Some(ah_rest_api_contract::SessionEvent::ToolResult(event)) = event else {
+                    anyhow::bail!(
+                        "{route} {tool_id}: not a tool result; {}",
+                        log.failure_hint()
+                    );
+                };
+                let name = String::from_utf8(event.tool_name)?;
+                let id = String::from_utf8(event.tool_execution_id)?;
+                log.append(format!("{agent:?} {route} {tool_id} -> {name} {id}"))?;
+                anyhow::ensure!(
+                    name == ah_core::UNNAMED_TOOL && id == tool_id,
+                    "{route} {tool_id}: projected as tool {name:?}, ID {id:?}; {}",
+                    log.failure_hint()
+                );
+            }
+        }
         log.append("result=ok")?;
         Ok(())
     }
@@ -7589,6 +7652,37 @@ mod tests {
                     &replacement_again,
                 ),
             "an unchanged replacement was not accepted on its consecutive observation; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// FSA2 round D, FSA1 class 9: the recorder must not take Claude Code's
+    /// workflow journal for the session it records. It sits in the projects
+    /// store beside the workflow's sub-agent transcripts, which are sessions.
+    #[test]
+    fn class9_claude_workflow_journal_is_not_a_native_session_file() -> Result<()> {
+        let log = RecorderIngestTestLog::new("class9-claude-workflow-journal")?;
+        let workflow = Path::new(
+            "/home/user/.claude/projects/-home-user-project/\
+             0b0e2f8e-0000-4000-8000-000000000001/subagents/workflows/wf_0b0e2f8e-001",
+        );
+        let transcript = workflow.join("agent-a0b0e2f8e.jsonl");
+        let journal = workflow.join("journal.jsonl");
+        log.append(format!(
+            "transcript={} journal={}",
+            transcript.display(),
+            journal.display()
+        ))?;
+        anyhow::ensure!(
+            is_native_session_file(&transcript, &AgentType::ClaudeCode),
+            "a workflow's sub-agent transcript was not recognized; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            !is_native_session_file(&journal, &AgentType::ClaudeCode),
+            "the workflow journal was taken for a Claude Code session; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

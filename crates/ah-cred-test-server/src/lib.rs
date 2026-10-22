@@ -20,15 +20,22 @@
 //!
 //! # Tier 2 — gated live accounts
 //!
-//! [`registry`] is the embedded `test-accounts.toml` registry, and
-//! [`live_secret`] resolves the age-decrypted secret directory + evaluates the
-//! `AH_LIVE_CRED_TESTS` gate so the live suite self-skips cleanly when secrets
-//! are absent. No secret material is ever written by this crate.
+//! [`registry`] is the embedded `test-accounts.toml` registry, split into
+//! `soft_secret_refs` (cached soft credentials) and `hard_secret_refs`
+//! (account-takeover factors), and [`live_secret`] resolves the age-decrypted
+//! secret directory + evaluates the tiered gates — `AH_LIVE_SOFT_CRED_TESTS` /
+//! `AH_LIVE_CRED_TESTS` for the soft Tier 2a, `AH_LIVE_CRED_TESTS` for the hard
+//! Tier 2b — so each live suite self-skips cleanly when its secrets are absent.
+//! [`soft_probe`] is the hermetic stand-in for an already-logged-in provider
+//! (authenticated probe + login-ceremony witness) that Tier 2a's hermetic
+//! counterpart verifies against. No secret material is ever written by this
+//! crate.
 
 pub mod inference;
 pub mod live_secret;
 pub mod quarantine;
 pub mod registry;
+pub mod soft_probe;
 pub mod webauthn_rp;
 pub mod webmail;
 
@@ -44,12 +51,16 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-pub use live_secret::{LiveGateDecision, SkipReason, evaluate_live_gate, live_gate_from_env};
+pub use live_secret::{
+    LiveGateDecision, LiveTier, SkipReason, SoftLiveGate, SoftSecretRef, SoftSecrets,
+    evaluate_hard_live_gate, evaluate_live_gate, evaluate_soft_live_gate, hard_live_gate_from_env,
+    live_gate_from_env, soft_live_gate_from_env,
+};
 pub use quarantine::{
     FlakeClassifier, ProviderError, QuarantineLedger, RetryOutcome, RetryPolicy,
     run_with_retry_and_quarantine,
 };
-pub use registry::{TestAccount, TestAccountsRegistry};
+pub use registry::{SecretTier, SoftSecretKind, TestAccount, TestAccountsRegistry};
 
 /// The provider-class login shapes the mock can serve.
 pub const PROVIDER_CLASSES: &[&str] = &["password", "totp", "webauthn", "oauth", "email"];
@@ -113,6 +124,9 @@ struct Inner {
     /// The inference fixture's script and call counts (Account Limits
     /// Dashboard AL2; [`crate::inference`]).
     inference: crate::inference::InferenceState,
+    /// The soft-credential acceptance set, probe counts and login-ceremony
+    /// witness (Credential-Automation M15 Tier 2a; [`crate::soft_probe`]).
+    soft_probe: crate::soft_probe::SoftProbeState,
 }
 
 /// Shared, cheaply-cloneable server state.
@@ -131,6 +145,7 @@ impl AppState {
                 totp_secret: None,
                 webauthn: crate::webauthn_rp::WebAuthnRp::default(),
                 inference: crate::inference::InferenceState::default(),
+                soft_probe: crate::soft_probe::SoftProbeState::default(),
             })),
         }
     }
@@ -175,6 +190,40 @@ impl AppState {
     /// How many inference requests each scripted account made.
     pub fn inference_calls(&self) -> std::collections::BTreeMap<String, u64> {
         self.with_inference(|inference| inference.calls.clone())
+    }
+
+    /// Run a closure with mutable access to the soft-probe state.
+    pub(crate) fn with_soft_probe<R>(
+        &self,
+        f: impl FnOnce(&mut crate::soft_probe::SoftProbeState) -> R,
+    ) -> R {
+        let mut inner = self.inner.lock().expect("state lock");
+        f(&mut inner.soft_probe)
+    }
+
+    /// Declare the soft credentials `GET /api/whoami` accepts (replacing the
+    /// previous declaration) and reset the per-account probe counts.
+    pub fn set_soft_credentials(&self, acceptance: crate::soft_probe::SoftCredentialAcceptance) {
+        self.with_soft_probe(|probe| {
+            probe.acceptance = acceptance;
+            probe.probe_hits.clear();
+            probe.probe_rejections = 0;
+        });
+    }
+
+    /// Successful `GET /api/whoami` probes per invented account.
+    pub fn soft_probe_hits(&self) -> std::collections::BTreeMap<String, u64> {
+        self.with_soft_probe(|probe| probe.probe_hits.clone())
+    }
+
+    /// How many login ceremonies were reached and tokens minted so far.
+    pub fn ceremony_report(&self) -> crate::soft_probe::CeremonyReport {
+        let inner = self.inner.lock().expect("state lock");
+        crate::soft_probe::CeremonyReport {
+            login_ceremonies: inner.soft_probe.login_ceremonies,
+            mint_count: inner.mint_count,
+            probe_rejections: inner.soft_probe.probe_rejections,
+        }
     }
 
     /// Mint a token for `class`, honoring the current toggles.
@@ -255,6 +304,18 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/inference/script", post(inference::set_script))
         .route("/api/inference/calls", get(inference::calls))
+        // Soft-credential warm-start probe + login-ceremony witness
+        // (Credential-Automation M15 Tier 2a hermetic counterpart).
+        .route(
+            "/api/soft-credentials",
+            post(soft_probe::set_soft_credentials),
+        )
+        .route("/api/whoami", get(soft_probe::whoami))
+        .route("/api/ceremonies", get(soft_probe::ceremonies))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            soft_probe::count_login_ceremonies,
+        ))
         .with_state(state)
 }
 

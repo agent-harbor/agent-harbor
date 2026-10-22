@@ -42,7 +42,7 @@ function fakeHook(): {
   send: (
     url: string,
     headers?: Record<string, string>,
-    from?: { webContentsId?: number },
+    from?: { webContentsId?: number; method?: string },
   ) => Record<string, string>;
 } {
   let filter: { urls: string[] } | null = null;
@@ -58,7 +58,7 @@ function fakeHook(): {
     send(url, headers = {}, from = { webContentsId: GUI_WEB_CONTENTS_ID }) {
       let result: Record<string, string> | null = null;
       if (!listener) throw new Error('no listener installed');
-      listener({ url, requestHeaders: headers, ...from }, response => {
+      listener({ url, method: 'GET', requestHeaders: headers, ...from }, response => {
         result = response.requestHeaders;
       });
       if (!result) throw new Error('the listener did not call back');
@@ -121,7 +121,18 @@ test.describe('installDaemonAuthorization', () => {
     expect(dataEndpointPatterns(CREDENTIAL)).toEqual([
       'http://127.0.0.1:3001/api/v1/chat-history*',
       'http://127.0.0.1:3001/api/v1/account-limits*',
+      'http://127.0.0.1:3001/api/v1/auth/step-up*',
+      'http://127.0.0.1:3001/api/v1/audit/data-sources*',
+      'http://127.0.0.1:3001/api/v1/credentials*',
     ]);
+    // SDS6: the step-up and audit routes take the token too.
+    for (const url of [
+      'http://127.0.0.1:3001/api/v1/auth/step-up',
+      'http://127.0.0.1:3001/api/v1/auth/step-up/passphrase',
+      'http://127.0.0.1:3001/api/v1/audit/data-sources?limit=5',
+    ]) {
+      expect(isDataEndpointRequest(CREDENTIAL, url), url).toBe(true);
+    }
     expect(isDataEndpointRequest(CREDENTIAL, 'http://127.0.0.1:3001/api/v1/chat-history')).toBe(
       true,
     );
@@ -138,6 +149,8 @@ test.describe('installDaemonAuthorization', () => {
       'http://127.0.0.1:3001/api/v1/account-limits/%2e%2e/sessions',
       'http://127.0.0.1:3001/api/v1/account-limits-admin',
       'http://127.0.0.1:3001/api/v1/sessions',
+      'http://127.0.0.1:3001/api/v1/auth/step-upx',
+      'http://127.0.0.1:3001/api/v1/auth/ui-login',
       'http://127.0.0.1:3002/api/v1/chat-history/sessions',
       'http://example.test/api/v1/chat-history/sessions',
       'not a url',
@@ -153,6 +166,9 @@ test.describe('installDaemonAuthorization', () => {
       urls: [
         'http://127.0.0.1:3001/api/v1/chat-history*',
         'http://127.0.0.1:3001/api/v1/account-limits*',
+        'http://127.0.0.1:3001/api/v1/auth/step-up*',
+        'http://127.0.0.1:3001/api/v1/audit/data-sources*',
+        'http://127.0.0.1:3001/api/v1/credentials*',
       ],
     });
 
@@ -209,5 +225,42 @@ test.describe('installDaemonAuthorization', () => {
       expect(fake.send(url, {}, { webContentsId: GUI_WEB_CONTENTS_ID + 1 }), url).toEqual({});
       expect(fake.send(url, {}, {}), url).toEqual({});
     }
+  });
+
+  // Account-Limits-Dashboard AL7: the reads of `/api/v1/credentials` serve the
+  // registry's account names, expiry and limit summaries, so the daemon gates
+  // its `GET` and `HEAD` requests as data endpoints of the `account-limits`
+  // source; the GUI window must present its token there, or the Credentials
+  // page shows the sign-in notice. Its actions are not data endpoints and are
+  // sent unchanged. Falsified by leaving READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES
+  // empty (no token on the reads) or by ignoring the method (a token on the
+  // POST).
+  test('daemon-ui-token injects the GUI token for credentials reads only', () => {
+    const fake = fakeHook();
+    installDaemonAuthorization(fake.hook, CREDENTIAL, GUI_WEB_CONTENTS_ID);
+    const signed = { Authorization: 'AhUiToken invented-gui-token' };
+    const gui = { webContentsId: GUI_WEB_CONTENTS_ID };
+    const list = 'http://127.0.0.1:3001/api/v1/credentials';
+    const one = 'http://127.0.0.1:3001/api/v1/credentials/claude%3Awork-a';
+    const factors = 'http://127.0.0.1:3001/api/v1/credentials/claude%3Awork-a/2fa';
+
+    for (const url of [list, one, factors]) {
+      expect(fake.send(url, { 'X-User-Id': 'local-operator' }), url).toEqual({
+        'X-User-Id': 'local-operator',
+        ...signed,
+      });
+      expect(fake.send(url, {}, { ...gui, method: 'head' }), url).toEqual(signed);
+      expect(isDataEndpointRequest(CREDENTIAL, url, 'GET'), url).toBe(true);
+    }
+
+    // Its actions, a read of no known method, a longer path segment, and a
+    // read from another web contents carry no token.
+    for (const method of ['POST', 'DELETE', 'PUT']) {
+      expect(fake.send(`${one}/verify`, {}, { ...gui, method }), method).toEqual({});
+      expect(fake.send(one, {}, { ...gui, method }), method).toEqual({});
+    }
+    expect(isDataEndpointRequest(CREDENTIAL, list)).toBe(false);
+    expect(fake.send('http://127.0.0.1:3001/api/v1/credentialsx')).toEqual({});
+    expect(fake.send(list, {}, { webContentsId: GUI_WEB_CONTENTS_ID + 1 })).toEqual({});
   });
 });

@@ -88,6 +88,7 @@ pub mod opencode;
 pub mod opencode_index;
 pub mod qwen;
 pub mod recorder_ingest;
+pub mod store_layout;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -103,7 +104,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 // Re-exports for convenience
-pub use agy::AntiGravitySessionWatcher;
+pub use agy::{AntiGravityNoEventReason, AntiGravitySessionWatcher};
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::{CodexNoEventReason, CodexSessionWatcher};
 pub use copilot::CopilotSessionWatcher;
@@ -116,6 +117,10 @@ pub use opencode_index::{
     OpenCodeIndexedSession, OpenCodeSessionCopy, OpenCodeSessionIndex, OpenCodeStoreFailure,
 };
 pub use qwen::QwenSessionWatcher;
+pub use store_layout::{
+    GrokSessionSummary, GrokTranscriptlessSession, NonSessionStoreFile,
+    grok_sessions_without_transcript, non_session_store_file, read_grok_session_summary,
+};
 
 /// Maximum time to wait for file events before timing out.
 pub const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_millis(100);
@@ -145,6 +150,19 @@ async fn reopen_session_file_if_size_changed(
     Ok(Some((reopened, resume_offset)))
 }
 
+/// Whether `part` is a record's first event, which is not serialized.
+fn is_first_record_part(part: &u32) -> bool {
+    *part == 0
+}
+
+/// Number the events one source record produced, in order
+/// ([`SessionFileEvent::record_part`]).
+pub(crate) fn number_record_parts(events: &mut [SessionFileEvent]) {
+    for (part, event) in events.iter_mut().enumerate() {
+        event.record_part = u32::try_from(part).unwrap_or(u32::MAX);
+    }
+}
+
 /// An event parsed from an agent session file.
 ///
 /// This struct represents a single entry that was read from the session file,
@@ -163,6 +181,15 @@ pub struct SessionFileEvent {
 
     /// Byte offset in the file where this entry was read
     pub file_offset: u64,
+
+    /// This event's place among the events its source record produced: 0
+    /// for the first, and for a record that produces one event. A record can
+    /// produce several (a Claude Code record with several content blocks, a
+    /// Codex `local_shell_call` with its result, a Grok assistant entry with
+    /// text and calls), and they all carry the record's `file_offset`, so
+    /// `(file_offset, record_part)` names one event of a file across reads.
+    #[serde(default, skip_serializing_if = "is_first_record_part")]
+    pub record_part: u32,
 
     /// Timestamp when this event was detected
     pub detected_at: DateTime<Utc>,
@@ -190,6 +217,7 @@ impl SessionFileEvent {
             entry_type,
             raw_json: None,
             file_offset,
+            record_part: 0,
             detected_at: Utc::now(),
             agent_type,
             sub_agent_id: None,
@@ -693,6 +721,12 @@ pub const CAUSAL_HOLD_LIMIT: Duration = Duration::from_secs(5);
 ///   parent passes through immediately. Releasing it then releases every
 ///   descendant waiting on it, recursively, in file-offset order.
 /// - Anything else is held, keyed by file offset.
+/// - The unit is the RECORD, not the event. A record can produce several
+///   events (a Claude Code record with several content blocks), and the gate
+///   holds and releases them together, in the order the record gave them,
+///   before anything that hangs from the record. Released one by one, a
+///   record's descendants would overtake its own later blocks, and two
+///   held events at one file offset would collide.
 /// - `seen` records EVERY `uuid`, including attachment and system records that
 ///   are never projected downstream: the chain runs THROUGH them (the
 ///   assistant's parent is a `prompt_snapshot` attachment), so skipping them
@@ -730,7 +764,8 @@ pub struct ParentChainGate {
 
 #[derive(Debug)]
 struct HeldRecord {
-    event: SessionFileEvent,
+    /// The record's events, in the order the record produced them.
+    events: Vec<SessionFileEvent>,
     uuid: Option<String>,
     parent: String,
     held_since: Instant,
@@ -770,14 +805,31 @@ impl ParentChainGate {
         self.seen.insert(uuid.into());
     }
 
-    /// Offer one parsed record to the gate.
-    ///
-    /// Returns the records that are now releasable, in causal order: `event`
-    /// itself when its parent is known, followed by any descendants that were
-    /// waiting on it; or nothing when `event` must wait.
+    /// Offer a parsed record that produced exactly one event to the gate; see
+    /// [`Self::admit_record`].
     pub fn admit(
         &mut self,
         event: SessionFileEvent,
+        uuid: Option<String>,
+        parent: Option<String>,
+        now: Instant,
+    ) -> Vec<SessionFileEvent> {
+        let offset = event.file_offset;
+        self.admit_record(offset, vec![event], uuid, parent, now)
+    }
+
+    /// Offer one parsed record, read at file offset `offset`, to the gate,
+    /// with every event it produced, in order (none, for a record that only
+    /// threads the chain).
+    ///
+    /// Returns the events that are now releasable, in causal order: the
+    /// record's own events when its parent is known, followed by those of
+    /// any descendants that were waiting on it; or nothing when the record
+    /// must wait.
+    pub fn admit_record(
+        &mut self,
+        offset: u64,
+        events: Vec<SessionFileEvent>,
         uuid: Option<String>,
         parent: Option<String>,
         now: Instant,
@@ -802,12 +854,11 @@ impl ParentChainGate {
         };
 
         if let Some(parent) = blocked {
-            let offset = event.file_offset;
             self.waiting_on.entry(parent.clone()).or_default().push(offset);
             self.held.insert(
                 offset,
                 HeldRecord {
-                    event,
+                    events,
                     uuid,
                     parent,
                     held_since: now,
@@ -817,7 +868,7 @@ impl ParentChainGate {
         }
 
         let mut released = Vec::new();
-        self.release(event, uuid, &mut released);
+        self.release(events, uuid, &mut released);
         released
     }
 
@@ -862,13 +913,14 @@ impl ParentChainGate {
                 "session transcript record released without its parent; causal order for this \
                  record is the file's own order"
             );
-            self.release(record.event, record.uuid, &mut released);
+            self.release(record.events, record.uuid, &mut released);
         }
         released
     }
 
-    /// Emit `event`, then everything that was waiting on its `uuid`, and so on
-    /// down the chain, depth first in file-offset order.
+    /// Emit a record's `events`, in order, then everything that was waiting
+    /// on its `uuid`, and so on down the chain, depth first in file-offset
+    /// order.
     ///
     /// The traversal uses an explicit stack rather than recursion: the depth is
     /// the length of the longest HELD chain, which is agent-controlled, and a
@@ -876,13 +928,15 @@ impl ParentChainGate {
     /// into a stack overflow inside the recorder's watcher task.
     fn release(
         &mut self,
-        event: SessionFileEvent,
+        events: Vec<SessionFileEvent>,
         uuid: Option<String>,
         out: &mut Vec<SessionFileEvent>,
     ) {
-        let mut pending = vec![(event, uuid)];
-        while let Some((event, uuid)) = pending.pop() {
-            self.emit(event, out);
+        let mut pending = vec![(events, uuid)];
+        while let Some((events, uuid)) = pending.pop() {
+            for event in events {
+                self.emit(event, out);
+            }
             let Some(uuid) = uuid else {
                 continue;
             };
@@ -898,7 +952,7 @@ impl ParentChainGate {
                 let Some(record) = self.held.remove(&offset) else {
                     continue;
                 };
-                pending.push((record.event, record.uuid));
+                pending.push((record.events, record.uuid));
             }
         }
     }
@@ -980,8 +1034,13 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Copilot;
     }
 
-    // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
-    if path_str.contains(".claude/projects/") && path_str.ends_with(".jsonl") {
+    // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl, and
+    // sub-agent transcripts below it, but not the workflow tool's journal
+    // (`store_layout::NonSessionStoreFile::ClaudeWorkflowJournal`).
+    if path_str.contains(".claude/projects/")
+        && path_str.ends_with(".jsonl")
+        && non_session_store_file(path).is_none()
+    {
         return AgentType::ClaudeCode;
     }
 
@@ -1099,6 +1158,12 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
     // accepting the historical `antigravity-cli/brain/…/transcript{,_full}.jsonl`
     // shape. (`agy` stores nothing under ~/.antigravity — see
     // docs/research/AntiGravity-Session-File-Format.md.)
+    // A conversation with no transcript is read from its trajectory store,
+    // <data-root>/conversations/<conversation-id>.db (or the IDE's sealed
+    // .pb).
+    if crate::agy_session::source::is_agy_store_path(path) {
+        return AgentType::AntiGravity;
+    }
     if crate::agy_session::source::is_agy_transcript_path(path)
         || (path_str.contains("antigravity-cli/brain/")
             && path
@@ -1337,6 +1402,23 @@ mod tests {
         }
     }
 
+    /// FSA2 round D, FSA1 class 9: Claude Code's workflow tool writes a
+    /// journal beside the sub-agent transcripts it starts. The transcripts
+    /// are Claude Code sessions; the journal is none.
+    #[test]
+    fn class9_claude_workflow_journal_is_not_inferred_as_a_claude_session() {
+        let workflow = "/home/user/.claude/projects/-home-user-project/\
+                        0b0e2f8e-0000-4000-8000-000000000001/subagents/workflows/wf_0b0e2f8e-001";
+        assert_eq!(
+            infer_agent_type_from_path(Path::new(&format!("{workflow}/agent-a0b0e2f8e.jsonl"))),
+            AgentType::ClaudeCode
+        );
+        assert!(matches!(
+            infer_agent_type_from_path(Path::new(&format!("{workflow}/journal.jsonl"))),
+            AgentType::Unknown(_)
+        ));
+    }
+
     #[test]
     fn test_infer_agent_type_qwen() {
         let paths = [
@@ -1352,7 +1434,8 @@ mod tests {
 
     /// Both transcripts under both data-root layouts classify as AntiGravity:
     /// the default `antigravity-cli` root, the `--app_data_dir=antigravity`
-    /// root, and any other `--app_data_dir` name.
+    /// root, and any other `--app_data_dir` name; so do the trajectory
+    /// stores under an `antigravity*` root.
     #[test]
     fn test_infer_agent_type_antigravity_roots_and_transcripts() {
         for path in [
@@ -1364,6 +1447,10 @@ mod tests {
             // directory: both transcript names, not only the lossy one.
             "/home/user/.gemini/antigravity-cli/brain/c875e7a8-ca15-4b83-9e96-6498b7d3e0db/transcript.jsonl",
             "/home/user/.gemini/antigravity-cli/brain/c875e7a8-ca15-4b83-9e96-6498b7d3e0db/transcript_full.jsonl",
+            // A conversation with no transcript is read from its trajectory
+            // store, step by step and never as JSONL (FSA2m M4, M5).
+            "/home/user/.gemini/antigravity/conversations/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.db",
+            "/home/user/.gemini/antigravity-ide/conversations/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.pb",
         ] {
             assert_eq!(
                 infer_agent_type_from_path(Path::new(path)),
@@ -1373,7 +1460,10 @@ mod tests {
         }
         for path in [
             "/home/user/.gemini/antigravity/brain/x/.system_generated/logs/chunks.jsonl",
-            "/home/user/.gemini/antigravity/conversations/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.db",
+            // Not conversations: the summary store, and a store outside a
+            // `conversations/` directory.
+            "/home/user/.gemini/antigravity/conversation_summaries.db",
+            "/home/user/elsewhere/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.db",
         ] {
             assert!(
                 matches!(

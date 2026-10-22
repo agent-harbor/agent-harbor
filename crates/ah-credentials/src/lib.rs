@@ -14,12 +14,14 @@ pub mod account_limits;
 pub mod claude;
 pub mod config;
 pub mod crypto;
+pub mod custody;
 pub mod email_imap_source;
 pub mod email_link;
 pub mod enrollment;
 pub mod error;
 pub mod forwarding_setup;
 pub mod health;
+pub mod held;
 pub mod inbound_address;
 pub mod kind;
 pub mod limit_reset;
@@ -30,12 +32,14 @@ pub mod login_mailboxes;
 pub mod login_sender_profiles;
 pub mod profile_safe;
 pub mod provider_headers;
+pub mod proxy_store;
 pub mod references;
 pub mod refresh;
 pub mod registry;
 pub mod reset;
 pub mod rotation;
 pub mod routing;
+pub mod secret_patterns;
 pub mod selection;
 pub mod storage;
 pub mod two_factor;
@@ -123,8 +127,8 @@ pub use two_factor::{
     registry_with_vault_factor,
 };
 pub use types::{
-    Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, UsageModelBreakdown,
-    UsageRecord, VerifyResult, supports_usage_reset,
+    Account, AccountStatus, AgentSoftware, HealthTelemetry, HolderRecord, RateLimitInfo,
+    UsageModelBreakdown, UsageRecord, VerifyResult, supports_usage_reset,
 };
 pub use vault_payload::{REGISTRY_VAULT_PAYLOAD_FORMAT, RegistryAccountMeta, RegistryVaultPayload};
 

@@ -33,6 +33,17 @@ Nothing here transcribes the rule. The sentence is read out of the platform
 source, which is the same string the refusal message interpolates, so a change to
 the wording that reaches only the code fails here and a change that reaches only
 the guide fails too.
+
+The second rule, and why it is in this script
+---------------------------------------------
+TPWI M28, closing M27 residual 2, records a decision of the opposite shape: two
+tool names in one manifest that differ only by an accent are **both**
+registrable, so there is no refusal message for the rule to live in and the only
+place a registrant can learn it is the guide. The rule's words and its anchor are
+constants in ``platform/.../connector/registration_surface.rs``; the behaviour
+behind them is asserted in Rust by
+``t_tool_name_typo_squatting_is_decided_either_way``; and the **public guide** is
+asserted here, by the same split and for the same reason as the host rule.
 """
 
 from __future__ import annotations
@@ -44,6 +55,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME_RS = ROOT / "platform/crates/ah-platform-api/src/third_party/connector/name.rs"
+SURFACE_RS = ROOT / "platform/crates/ah-platform-api/src/third_party/connector/registration_surface.rs"
 PLATFORM_SPEC = ROOT / "platform/specs/Third-Party-Web-Integration.md"
 
 
@@ -91,6 +103,90 @@ def headings_of(markdown: str) -> list[str]:
 def normalized(text: str) -> str:
     """Whitespace-collapsed text, because markdown reflows and a rule may wrap."""
     return " ".join(text.split())
+
+
+def check_tool_name_accent_rule() -> None:
+    """The M27-residual-2 decision, in the public guide, against the crate's constants.
+
+    Same split and same reason as the host rule above: the constants live in the
+    platform crate, the guide lives here, and no repository holds both for sure.
+    An absent ``platform/`` is an ERROR, never a pass.
+    """
+    require(
+        SURFACE_RS.is_file(),
+        f"{SURFACE_RS} is absent, so the public guide cannot be compared against the decision "
+        "it documents. Skipping would be a false green.\n"
+        "       run: git submodule update --init platform",
+    )
+    source = SURFACE_RS.read_text(encoding="utf-8")
+
+    # Calibrate the scanner on THIS file before believing any value out of it.
+    require(
+        rust_str_const(source, "TOOL_NAME_ACCENT_RULE") is not None,
+        "the scanner's known-present positive failed on the registration-surface module",
+    )
+    require(
+        rust_str_const(source, "NO_SUCH_RULE_CONSTANT") is None,
+        "the scanner's known-absent negative failed: it matched a constant that is not there",
+    )
+
+    rule = rust_str_const(source, "TOOL_NAME_ACCENT_RULE")
+    anchor = rust_str_const(source, "TOOL_NAME_ACCENT_RULE_DOC")
+    require(
+        rule is not None and anchor is not None,
+        "the platform crate must declare TOOL_NAME_ACCENT_RULE and TOOL_NAME_ACCENT_RULE_DOC",
+    )
+    assert rule is not None and anchor is not None  # narrowed by `require`
+
+    # The decision must be RECORDED, and the recorded value must be the one the
+    # documentation arm describes. `Shipped` here would mean the guide is lying.
+    require(
+        re.search(
+            r"pub\s+const\s+TOOL_NAME_SIMILARITY\s*:\s*ToolNameSimilarityDecision\s*=\s*\n?\s*"
+            r"ToolNameSimilarityDecision::DocumentedAsNotShipped",
+            source,
+        )
+        is not None,
+        "TOOL_NAME_SIMILARITY must record `DocumentedAsNotShipped` for this guide section to be "
+        "true; if an advisory check shipped, the guide has to be rewritten rather than left",
+    )
+
+    require("#" in anchor, f"the anchor must be `path#fragment`, got {anchor!r}")
+    doc_relative, fragment = anchor.split("#", 1)
+    doc_path = ROOT / doc_relative
+    require(
+        doc_path.is_file(),
+        f"the decision names {doc_relative}, which does not exist in this repository",
+    )
+    guide = doc_path.read_text(encoding="utf-8")
+    require(
+        normalized(rule) in normalized(guide),
+        f"{doc_relative} must contain the rule exactly as the crate records it:\n"
+        f"       {rule!r}",
+    )
+    slugs = [github_slug(h) for h in headings_of(guide)]
+    require(
+        slugs.count(fragment) == 1,
+        f"the fragment `{fragment}` must resolve to exactly one heading in {doc_relative}; found "
+        f"{slugs.count(fragment)} of {len(slugs)} headings: {slugs}",
+    )
+    # And the platform spec states the same rule and cites the same anchor, so
+    # the private spec and the public guide are one decision.
+    spec = PLATFORM_SPEC.read_text(encoding="utf-8")
+    require(
+        anchor in spec,
+        "platform/specs/Third-Party-Web-Integration.md must cite the public guide's anchor for "
+        "the tool-name accent rule",
+    )
+    require(
+        normalized(rule) in normalized(spec),
+        "platform/specs/Third-Party-Web-Integration.md must state the tool-name accent rule in "
+        "the same words",
+    )
+    print(
+        f"validated the tool-name accent decision in {doc_relative} and the platform spec: "
+        f"rule {rule!r}, anchor fragment `{fragment}`"
+    )
 
 
 def main() -> None:
@@ -194,6 +290,8 @@ def main() -> None:
         f"validated the connector-host rule in {doc_relative} and the platform spec: "
         f"rule {rule!r}, anchor fragment `{fragment}` over {len(slugs)} headings"
     )
+
+    check_tool_name_accent_rule()
 
 
 if __name__ == "__main__":

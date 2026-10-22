@@ -2390,6 +2390,12 @@ async fn add_account(
         anyhow::bail!("'{}' is already used as an alias", account_name);
     }
 
+    // On the remote LLM proxy's credential store a Codex ChatGPT or Grok
+    // OIDC login is taken into custody (`specs/Remote-LLM-Proxy.md` § How a
+    // login reaches the proxy host); the proxy cannot open an encrypted one.
+    let proxy_device = proxy_store_device_for(config, agent_software);
+    refuse_encrypted_on_proxy_store(proxy_device.as_deref(), encrypted, agent_software)?;
+
     let acquisition = match agent {
         AgentKind::Codex => {
             acquire(
@@ -2452,6 +2458,22 @@ async fn add_account(
             .await?
         }
     };
+
+    if let Some(device) = proxy_device.as_deref() {
+        let payload = read_account_credentials(config, &acquisition.account, passphrase).await?;
+        if crate::credentials::custody::holdable_login(agent_software, &payload) {
+            return finish_with_custody(
+                config,
+                acquisition.account.clone(),
+                payload,
+                device,
+                vault_passphrase,
+                "added",
+                json_output,
+            )
+            .await;
+        }
+    }
 
     // `add` seals whatever the kind: running a fresh login for Agent Harbor
     // on a vault-enrolled device is the opt-in into sync, as it is for `mint`
@@ -2587,6 +2609,9 @@ async fn import_account(
     }
 
     // Read credentials from the system using agent-specific logic
+    let proxy_device = proxy_store_device_for(config, agent_software);
+    refuse_encrypted_on_proxy_store(proxy_device.as_deref(), encrypted, agent_software)?;
+
     let (credentials, agent_software) = match agent {
         AgentKind::Codex => {
             let agent = CodexAgent::new();
@@ -2668,6 +2693,25 @@ async fn import_account(
     // unrecorded kind (see `recorded_login_kind`).
     account.credential_kind =
         crate::credentials::acquisition_service::recorded_login_kind(&agent_software, &credentials);
+    // On the remote LLM proxy's credential store a Codex ChatGPT or Grok
+    // OIDC login is taken into custody instead of being stored for sync. The
+    // file it was imported from is the other copy: it is moved aside only on
+    // the operator's confirmation, asked before anything is stored.
+    if let Some(device) = proxy_device.as_deref() {
+        if crate::credentials::custody::holdable_login(agent_software, &credentials) {
+            return finish_with_custody(
+                config,
+                account,
+                credentials,
+                device,
+                vault_passphrase,
+                "imported",
+                json_output,
+            )
+            .await;
+        }
+    }
+
     let executor_scoped = account.credential_kind.is_some();
 
     // Store in registry
@@ -2941,12 +2985,12 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
         println!("{} Accounts:", agent);
         for acct in list {
             if compact {
-                println!("- {} [{}]", acct.name, status_label(&acct.status, true));
+                println!("- {} [{}]", acct.name, list_status_label(acct, true));
             } else {
                 println!(
                     "  {} {} (aliases: {})",
                     acct.name,
-                    status_label(&acct.status, false),
+                    list_status_label(acct, false),
                     if acct.aliases.is_empty() {
                         "-".to_string()
                     } else {
@@ -2992,6 +3036,43 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
         .await
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
 
+    // A retired copy (`specs/Remote-LLM-Proxy.md` § Retiring the other copies):
+    // removing it is the operator's confirmation, so its renamed key file and
+    // the AH-managed home copies carrying the handed-over token go too. A
+    // held login's refresh journal goes with it; its vault tombstone stays.
+    let mut removed_retired = Vec::new();
+    if target.status == AccountStatus::Retired {
+        let mut files = ah_credentials::custody::retired_key_files(config, &target);
+        if let (Some(holder), Some(managed)) = (
+            target.holder.as_ref(),
+            crate::credentials::custody::managed_home_file(target.agent),
+        ) {
+            for file in ah_credentials::custody::retired_siblings(
+                &managed,
+                ah_credentials::custody::RETIRED_SUFFIX,
+            ) {
+                let same = std::fs::read(&file)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|payload| {
+                        ah_credentials::custody::refresh_token_sha256(target.agent, &payload)
+                    })
+                    .is_some_and(|sha| sha == holder.handed_over_refresh_token_sha256);
+                if same {
+                    files.push(file);
+                }
+            }
+        }
+        for file in files {
+            tokio::fs::remove_file(&file).await.map_err(|error| {
+                anyhow::anyhow!("remove the retired copy {}: {error}", file.display())
+            })?;
+            removed_retired.push(file);
+        }
+    } else if target.holder.is_some() {
+        let _ = ah_credentials::held::remove_journal(config, &target).await;
+    }
+
     registry
         .remove_account_by_name_and_agent(&target.name, &target.agent)
         .await?
@@ -3013,7 +3094,13 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "removed": target.name }))?
+            serde_json::to_string_pretty(&json!({
+                "removed": target.name,
+                "removed_retired_files": removed_retired
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>(),
+            }))?
         );
     } else {
         println!("Removed credentials for account '{}'", target.name);
@@ -3225,6 +3312,19 @@ async fn reauth_account(
     if method == ReauthMethod::Web {
         updated.browser_profile = Some(browser_profile.to_string());
     }
+    // A login the remote LLM proxy holds keeps its holder record; the new
+    // login starts a new token family, so the recorded refresh failure is
+    // cleared and a refresh journal of the replaced login is dropped under
+    // the credential-file lock (`specs/Remote-LLM-Proxy.md` § Refreshing a
+    // held login: a stale `received` answer is never merged over it).
+    if let Some(holder) = updated.holder.as_mut() {
+        if updated.status != AccountStatus::Retired {
+            holder.last_refresh_error.clear();
+            holder.last_refresh_error_reason.clear();
+            let _lock = ah_credentials::storage::lock_account_credentials(config, &updated).await?;
+            ah_credentials::held::remove_journal(config, &updated).await?;
+        }
+    }
 
     registry
         .remove_account_by_name_and_agent(&existing.name, &existing.agent)
@@ -3286,6 +3386,13 @@ async fn encrypt_account(
 
     if account.encrypted {
         anyhow::bail!("Account '{}' is already encrypted", account.name);
+    }
+    if account.holder.is_some() && account.status != AccountStatus::Retired {
+        anyhow::bail!(
+            "{}: {} is held by the remote LLM proxy, which cannot open an encrypted account",
+            crate::credentials::custody::CREDENTIAL_HELD_BY_LLM_PROXY,
+            account.name
+        );
     }
 
     let data = read_account_credentials(config, &account, None).await?;
@@ -3453,6 +3560,29 @@ fn status_label(status: &AccountStatus, compact: bool) -> String {
                 "error".red().to_string()
             }
         }
+        AccountStatus::Retired => {
+            if compact {
+                "retired".to_string()
+            } else {
+                "retired".dark_grey().to_string()
+            }
+        }
+    }
+}
+
+/// The status shown for `account` by `ah credentials list`: its status, and
+/// for a held or retired login its custody state
+/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins, "Where it
+/// surfaces").
+fn list_status_label(account: &ah_credentials::Account, compact: bool) -> String {
+    let status = status_label(&account.status, compact);
+    match ah_credentials::held::custody_label(account) {
+        // A retired account's label already says it.
+        Some(custody) if account.status == AccountStatus::Retired => {
+            format!("{status} {}", custody.trim_start_matches("retired "))
+        }
+        Some(custody) => format!("{status}; {custody}"),
+        None => status,
     }
 }
 
@@ -3496,6 +3626,7 @@ fn account_status_json_label(status: &AccountStatus) -> &'static str {
         AccountStatus::Expired => "expired",
         AccountStatus::Inactive => "inactive",
         AccountStatus::Error => "error",
+        AccountStatus::Retired => "retired",
     }
 }
 
@@ -3540,6 +3671,32 @@ mod tests {
         registry.save().await?;
         write_account_credentials(config, &account, &credentials, None, None).await?;
         Ok(account)
+    }
+
+    /// `ah credentials list` shows a held login's custody state and a
+    /// retired copy's holder (`specs/Remote-LLM-Proxy.md` § Failure
+    /// behaviour of held logins).
+    #[test]
+    fn list_labels_show_held_and_retired_accounts() {
+        let mut account = Account::new("work".into(), AgentSoftware::Codex);
+        assert_eq!(list_status_label(&account, true), "active");
+        account.holder = Some(ah_credentials::HolderRecord::new("device-a", ""));
+        assert_eq!(list_status_label(&account, true), "active; held");
+        account.status = AccountStatus::Expired;
+        if let Some(holder) = account.holder.as_mut() {
+            holder.last_refresh_error = ah_credentials::held::NEEDS_LOGIN.into();
+            holder.last_refresh_error_reason = "invalid_grant".into();
+        }
+        assert_eq!(
+            list_status_label(&account, true),
+            "expired; held: needs login (invalid grant)"
+        );
+        account.status = AccountStatus::Retired;
+        assert_eq!(
+            list_status_label(&account, true),
+            "retired (held by device device-a)"
+        );
+        assert_eq!(account_status_json_label(&account.status), "retired");
     }
 
     #[tokio::test]
@@ -3791,4 +3948,78 @@ mod unlock_method_show_tests {
         assert!(report.operator_private);
         assert!(report.defects.is_empty());
     }
+}
+
+/// This host's vault device when `config`'s store is the remote LLM proxy's
+/// credential store and `agent` has a login shape the proxy can hold
+/// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host).
+fn proxy_store_device_for(config: &CredentialsConfig, agent: AgentSoftware) -> Option<String> {
+    if !crate::credentials::custody::holdable_agent(agent) {
+        return None;
+    }
+    ah_credentials::proxy_store::proxy_store_device(config)
+}
+
+/// `add` / `import --encrypted` of a Codex or Grok login on the proxy's
+/// store is refused before anything is acquired: the proxy cannot open an
+/// encrypted account, so it could not hold the login.
+fn refuse_encrypted_on_proxy_store(
+    proxy_device: Option<&str>,
+    encrypted: bool,
+    agent: AgentSoftware,
+) -> Result<()> {
+    if proxy_device.is_some() && encrypted {
+        anyhow::bail!(
+            "this host's credential store is served by the remote LLM proxy, which holds {} \
+             subscription logins and cannot open an encrypted account; omit --encrypted",
+            agent.cli_arg()
+        );
+    }
+    Ok(())
+}
+
+/// Take custody of `payload` as `account` on the proxy's store (`add` and
+/// `import`), confirming native copies first, and report it.
+async fn finish_with_custody(
+    config: &CredentialsConfig,
+    account: ah_credentials::Account,
+    payload: serde_json::Value,
+    device: &str,
+    vault_passphrase: Option<String>,
+    action: &str,
+    json_output: bool,
+) -> Result<()> {
+    use crate::credentials::custody;
+    use anyhow::Context as _;
+    let sha = ah_credentials::custody::refresh_token_sha256(account.agent, &payload)
+        .context("a holdable login has a refresh token")?;
+    let copies = custody::find_local_copies(account.agent, &sha);
+    let command = if action == "added" {
+        "ah credentials add"
+    } else {
+        "ah credentials import"
+    };
+    custody::confirm_native_copies(&copies, command)?;
+    let (held, report) =
+        custody::take_custody(config, account, &payload, device, &copies, vault_passphrase).await?;
+    let credential_file =
+        credential_file_path(config, &held.name, &held.agent, false).context("credential path")?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": action,
+                "account": held.name,
+                "agent": held.agent.cli_arg(),
+                "encrypted": false,
+                "credential_file": credential_file.display().to_string(),
+                "credential_kind": held.credential_kind.map(|kind| kind.as_str()),
+                "vault_object": report.tombstone,
+                "held": true,
+            }))?
+        );
+    } else {
+        print_add_output(&held, &credential_file, action == "imported");
+    }
+    custody::finish_custody_report(&held, &report)
 }

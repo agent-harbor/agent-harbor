@@ -37,6 +37,8 @@
 
 import { answerOwnedQuestion } from '../../../lib/answer-owned-question';
 import { SIGN_IN_COMMAND, isSignInRequired } from '../../../lib/chat-history-access';
+import { type StepUpRequirement, stepUpRequirement } from '../../../lib/data-access';
+import { StepUpPrompt } from '../../../components/data-access/StepUpPrompt';
 import { formatLastActivity, sortByLastActivity } from '../../../lib/chat-history-time';
 import {
   Show,
@@ -553,12 +555,15 @@ export interface ChatHistorySessionDetailDto {
  *
  * `signInRequired` is set when the daemon refused the request because this
  * WebUI has not signed in (SDS5), so the sidebar can say so instead of
- * showing an empty history.
+ * showing an empty history. `stepUp` is set when the daemon asks for a
+ * step-up before it serves more history (SDS6), so the page can prompt.
  */
-async function fetchChatHistorySessions(
-  params: Record<string, string>,
-): Promise<{ items: ChatHistorySessionItemDto[]; signInRequired: boolean }> {
-  const none = { items: [], signInRequired: false };
+async function fetchChatHistorySessions(params: Record<string, string>): Promise<{
+  items: ChatHistorySessionItemDto[];
+  signInRequired: boolean;
+  stepUp: StepUpRequirement | null;
+}> {
+  const none = { items: [], signInRequired: false, stepUp: null };
   if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
     return none;
   }
@@ -567,10 +572,18 @@ async function fetchChatHistorySessions(
     const response = await window.fetch(`/api/v1/chat-history/sessions?${search.toString()}`);
     if (!response) return none;
     if (!response.ok) {
-      return { items: [], signInRequired: await isSignInRequired(response) };
+      return {
+        items: [],
+        signInRequired: await isSignInRequired(response),
+        stepUp: await stepUpRequirement(response),
+      };
     }
     const data = (await response.json()) as ChatHistorySessionsResponseDto;
-    return { items: Array.isArray(data?.items) ? data.items : [], signInRequired: false };
+    return {
+      items: Array.isArray(data?.items) ? data.items : [],
+      signInRequired: false,
+      stepUp: null,
+    };
   } catch {
     return none;
   }
@@ -602,21 +615,27 @@ function decodeRouteSegment(segment: string): string {
   }
 }
 
+/**
+ * The transcript of `sessionId`, or `null`; `stepUp` is set when the daemon
+ * asks for a step-up before it serves it (SDS6).
+ */
 async function fetchChatHistorySessionDetail(
   sessionId: string,
-): Promise<ChatHistorySessionDetailDto | null> {
+): Promise<{ detail: ChatHistorySessionDetailDto | null; stepUp: StepUpRequirement | null }> {
+  const none = { detail: null, stepUp: null };
   if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
-    return null;
+    return none;
   }
   try {
     const response = await window.fetch(
       `/api/v1/chat-history/sessions/${encodeURIComponent(sessionId)}`,
     );
-    if (!response || !response.ok) return null;
+    if (!response) return none;
+    if (!response.ok) return { detail: null, stepUp: await stepUpRequirement(response) };
     const data = (await response.json()) as ChatHistorySessionDetailDto;
-    return data && typeof data.id === 'string' ? data : null;
+    return { detail: data && typeof data.id === 'string' ? data : null, stepUp: null };
   } catch {
-    return null;
+    return none;
   }
 }
 
@@ -1266,6 +1285,10 @@ function TaskDetailsPageInner() {
   >([]);
   // SDS5: the daemon refused the history because this WebUI has not signed in.
   const [historySignInRequired, setHistorySignInRequired] = createSignal(false);
+  // SDS6: the daemon asked for a step-up before serving more history. After a
+  // granted step-up the generation moves on, so the history reads again.
+  const [historyStepUp, setHistoryStepUp] = createSignal<StepUpRequirement | null>(null);
+  const [historyReadGeneration, setHistoryReadGeneration] = createSignal(0);
   const [selectedChatSessionId, setSelectedChatSessionId] = createSignal<string | null>(null);
   const [activeChatSession, setActiveChatSession] =
     createSignal<ChatHistorySessionDetailDto | null>(null);
@@ -1291,11 +1314,13 @@ function TaskDetailsPageInner() {
   createEffect(() => {
     if (!clientMounted()) return;
     const params = historyQueryToRestParams(parsedSidebarQuery(), { limit: 100 });
+    historyReadGeneration();
     let cancelled = false;
-    void fetchChatHistorySessions(params).then(({ items, signInRequired }) => {
+    void fetchChatHistorySessions(params).then(({ items, signInRequired, stepUp }) => {
       if (!cancelled) {
         setUnifiedSidebarSessions(items);
         setHistorySignInRequired(signInRequired);
+        if (stepUp) setHistoryStepUp(stepUp);
       }
     });
     onCleanup(() => {
@@ -1319,9 +1344,11 @@ function TaskDetailsPageInner() {
       setActiveChatSession(null);
       return;
     }
+    historyReadGeneration();
     let cancelled = false;
-    void fetchChatHistorySessionDetail(targetId).then(detail => {
+    void fetchChatHistorySessionDetail(targetId).then(({ detail, stepUp }) => {
       if (!cancelled) {
+        if (stepUp) setHistoryStepUp(stepUp);
         if (detail && (detail.sessionKind === 'chat' || explicitChatId != null)) {
           setActiveChatSession(detail);
         } else {
@@ -2668,6 +2695,18 @@ function TaskDetailsPageInner() {
                 />
               </div>
               <div class="flex-1 space-y-0.5 overflow-y-auto p-2">
+                <Show when={historyStepUp()}>
+                  {requirement => (
+                    <StepUpPrompt
+                      requirement={requirement()}
+                      onGranted={() => {
+                        setHistoryStepUp(null);
+                        setHistoryReadGeneration(generation => generation + 1);
+                      }}
+                      onDismiss={() => setHistoryStepUp(null)}
+                    />
+                  )}
+                </Show>
                 <Show when={historySignInRequired()}>
                   <div
                     role="status"

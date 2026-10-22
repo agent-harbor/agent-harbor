@@ -5,8 +5,9 @@
 """Prove tests/agents_branch_ci_contract.py by mutation.
 
 Each entry below is a change the contract exists to reject: the kind that
-reads as a harmless edit (one `if:` line, one shard count, one `exec`) and
-turns the agents-branch coverage into nothing. The harness copies the files
+reads as a harmless edit (one trigger line, one shard count, one `exec`) and
+either puts CI back on `agents` against the 2026-09-29 operator policy or
+turns the integration-suite coverage of the promotion PR into nothing. The harness copies the files
 the contract reads into a scratch tree, applies one mutation, and requires the
 contract to fail on exactly that tree; the unmutated copy must pass first, so
 a rejection is attributable to the mutation and not to the copy.
@@ -39,97 +40,116 @@ WRAPPER = "scripts/in-delegated-cgroup.sh"
 PREREQS = "scripts/check-sandbox-isolation-prereqs.sh"
 DOC = contract.ZFS_DOC
 DEPLOY_SITES = ".github/workflows/deploy-sites.yml"
+CI_BADGE = ".github/workflows/ci-badge.yml"
+EDITOR_MIRRORS = ".github/workflows/editor-plugin-mirrors.yml"
+BACKSTORE = ".github/workflows/backstore-macos.yml"
+RELEASE = ".github/workflows/release.yml"
 
-# Everything the contract reads, relative to the repository root.
+# Everything the contract reads, relative to the repository root: the policy
+# check reads every workflow.
 FIXTURE_FILES = (
-    CI, NIX_CI, DURABLE_HA, JUSTFILE, WRAPPER, PREREQS, DOC, DEPLOY_SITES,
+    *sorted(str(path.relative_to(ROOT)) for path in (ROOT / ".github/workflows").glob("*.y*ml")),
+    JUSTFILE, WRAPPER, PREREQS, DOC,
     "tests/agents-branch-ci-contract-test",
     *(f"crates/ah-cli/tests/{suite}.rs" for suite in contract.HOSTED_SUITES + ("sandbox_repository_boundary",)),
 )
 
-PUSH_GATE_LINE = f"    if: {contract.PUSH_GATE}\n"
+CI_PR_TRIGGER = "  pull_request:\n    branches:\n      - dev\n\n  # Run the pipeline"
 
 # name -> (file, old, new). `old` must occur exactly once in the file.
 MUTATIONS: dict[str, tuple[str, str, str]] = {
-    # -- triggers: the branch is untested again --
-    "ci-not-on-push-to-agents": (
+    # -- the policy: CI comes back on `agents` --
+    "ci-on-push-to-agents-again": (
         CI,
-        "  push:\n    branches:\n      - agents\n",
-        "",
+        CI_PR_TRIGGER,
+        "  push:\n    branches: [agents]\n" + CI_PR_TRIGGER,
     ),
-    "ci-not-on-pull-requests-into-agents": (
+    "ci-on-pull-requests-into-agents-again": (
         CI,
-        "  pull_request:\n    branches:\n      - dev\n      - agents\n",
-        "  pull_request:\n    branches:\n      - dev\n",
+        CI_PR_TRIGGER,
+        "  pull_request:\n    branches:\n      - dev\n      - agents\n\n  # Run the pipeline",
     ),
-    "ci-push-path-filtered": (
+    "ci-on-push-to-the-promotion-branch": (
         CI,
-        "  push:\n    branches:\n      - agents\n",
-        "  push:\n    branches:\n      - agents\n    paths-ignore:\n      - 'docs/**'\n",
+        CI_PR_TRIGGER,
+        "  push:\n    branches: ['agents-to-dev-*']\n" + CI_PR_TRIGGER,
     ),
-    # -- the other workflows are pulled onto push (deploy, kvm) --
-    "nix-ci-deploys-on-push-to-agents": (
+    "nix-ci-on-push-to-agents": (
         NIX_CI,
         "  push:\n    branches: [dev]\n",
         "  push:\n    branches: [dev, agents]\n",
     ),
-    "nix-ci-not-on-pull-requests-into-agents": (
+    "nix-ci-on-pull-requests-into-agents": (
         NIX_CI,
-        "  pull_request:\n    branches: [dev, agents]\n",
         "  pull_request:\n    branches: [dev]\n",
+        "  pull_request:\n    branches: [dev, agents]\n",
     ),
-    "durable-ha-kvm-on-push-to-agents": (
+    "durable-ha-on-push-to-agents": (
         DURABLE_HA,
-        "  pull_request:\n    branches:\n      - dev\n      - agents\n  merge_group:\n",
-        "  push:\n    branches:\n      - agents\n  pull_request:\n    branches:\n      - dev\n      - agents\n  merge_group:\n",
+        "  pull_request:\n    branches:\n      - dev\n  merge_group:\n",
+        "  push:\n    branches:\n      - agents\n  pull_request:\n    branches:\n      - dev\n  merge_group:\n",
     ),
-    # -- attribution: push runs cancel each other --
-    "ci-cancels-push-runs": (
-        CI,
-        "  cancel-in-progress: ${{ github.event_name != 'push' }}\n",
-        "  cancel-in-progress: true\n",
+    # any workflow, through a glob, a missing filter or a forgotten ignore
+    "badge-on-every-branch-push": (
+        CI_BADGE,
+        "    branches:\n      - dev\n",
+        "    branches:\n      - '**'\n",
     ),
-    "ci-push-runs-share-the-branch-group": (
-        CI,
-        "${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}",
-        "${{ github.event.pull_request.number || github.ref }}",
+    "push-glob-matches-agents": (
+        BACKSTORE,
+        "  push:\n    branches: [dev]\n",
+        "  push:\n    branches: [dev, 'agent*']\n",
     ),
-    # -- cost: an expensive job joins the push set --
-    "webui-on-push": (
-        CI,
-        "  webui:\n    # Not on pushes to `agents`; see the `push` trigger above.\n" + PUSH_GATE_LINE,
-        "  webui:\n",
+    "negation-undone-by-a-later-pattern": (
+        BACKSTORE,
+        "  push:\n    branches: [dev]\n",
+        "  push:\n    branches: ['!agents', '**']\n",
     ),
-    "platform-leg-on-push": (
-        CI,
-        "    # skipped on push and requires it everywhere else.\n" + PUSH_GATE_LINE,
-        "    # skipped on push and requires it everywhere else.\n",
+    "unfiltered-push-trigger": (
+        RELEASE,
+        "  push:\n    tags:\n      - 'v*'\n",
+        "  push:\n",
     ),
-    "typescript-on-push": (
-        CI,
-        "  typescript:\n    # Not on pushes to `agents`; see the `push` trigger above.\n" + PUSH_GATE_LINE,
-        "  typescript:\n",
+    "branch-push-added-beside-tags": (
+        RELEASE,
+        "  push:\n    tags:\n      - 'v*'\n",
+        "  push:\n    branches-ignore: [dev]\n    tags:\n      - 'v*'\n",
     ),
-    "new-job-without-a-gate": (
-        CI,
-        "  commitlint:\n",
-        "  nightly-soak:\n    runs-on: [self-hosted, linux, x64]\n    steps:\n      - run: just test-all\n\n  commitlint:\n",
+    "unfiltered-pull-request-target": (
+        RELEASE,
+        "  push:\n    tags:\n      - 'v*'\n",
+        "  push:\n    tags:\n      - 'v*'\n  pull_request_target:\n",
     ),
-    "dependent-job-overrides-the-skip": (
-        CI,
-        "  verify-deb-packages:\n",
-        "  verify-deb-packages:\n    if: always()\n",
+    "pull-request-without-a-branch-filter": (
+        EDITOR_MIRRORS,
+        "    branches: [dev, stable]\n",
+        "",
     ),
-    # -- the always-on set is gated after all --
-    "sandbox-isolation-off-push": (
-        CI,
-        "  sandbox-isolation:\n",
-        "  sandbox-isolation:\n" + PUSH_GATE_LINE,
+    "pull-request-ignore-misses-agents": (
+        EDITOR_MIRRORS,
+        "    branches: [dev, stable]\n",
+        "    branches-ignore: [stable]\n",
     ),
-    "lint-off-push": (
+    # -- the promotion PR and the hand-run stay --
+    "ci-not-on-the-promotion-pr": (
         CI,
-        "  lint:\n    runs-on: [self-hosted, linux, x64]\n",
-        "  lint:\n" + PUSH_GATE_LINE + "    runs-on: [self-hosted, linux, x64]\n",
+        CI_PR_TRIGGER,
+        "  pull_request:\n    branches:\n      - stable\n\n  # Run the pipeline",
+    ),
+    "ci-pull-request-path-filtered": (
+        CI,
+        CI_PR_TRIGGER,
+        "  pull_request:\n    branches:\n      - dev\n    paths-ignore:\n      - 'docs/**'\n\n  # Run the pipeline",
+    ),
+    "ci-not-dispatchable-by-hand": (
+        CI,
+        "  # Enable option to manually run the action:\n  workflow_dispatch:\n",
+        "",
+    ),
+    "durable-ha-leaves-the-merge-queue": (
+        DURABLE_HA,
+        "      - dev\n  merge_group:\n",
+        "      - dev\n",
     ),
     # -- the gate's result handling --
     "gate-ignores-sandbox-isolation": (
@@ -145,15 +165,15 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
         '          if [ "${{ needs.test.result }}" != "success" ]; then\n',
         '          if [ "${{ needs.test.result }}" = "failure" ]; then\n',
     ),
-    "gate-accepts-a-skipped-platform-leg-on-pull-requests": (
+    "gate-accepts-a-skipped-platform-leg": (
         CI,
-        '          elif [ "$platform" != "success" ]; then\n',
-        '          elif [ "$platform" = "failure" ]; then\n',
+        '          if [ "${{ needs.commercial-platform-pg.result }}" != "success" ]; then\n',
+        '          if [ "${{ needs.commercial-platform-pg.result }}" = "failure" ]; then\n',
     ),
-    "gate-accepts-a-failed-platform-leg-on-push": (
+    "gate-skipped-when-a-leg-fails": (
         CI,
-        '            if [ "$platform" != "success" ] && [ "$platform" != "skipped" ]; then\n',
-        '            if [ "$platform" = "cancelled" ]; then\n',
+        "    needs: [test, commercial-platform-pg, sandbox-isolation]\n    runs-on: [self-hosted, linux, x64]\n    timeout-minutes: 5\n    if: always()\n",
+        "    needs: [test, commercial-platform-pg, sandbox-isolation]\n    runs-on: [self-hosted, linux, x64]\n    timeout-minutes: 5\n",
     ),
     "gate-drops-the-isolation-dependency": (
         CI,
@@ -286,8 +306,8 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
     # -- the contract itself is skipped in lint --
     "lint-does-not-run-the-contract": (
         CI,
-        "      - name: Verify agents-branch CI coverage\n        run: just test-agents-branch-ci-contract\n",
-        "      - name: Verify agents-branch CI coverage\n        if: false\n        run: just test-agents-branch-ci-contract\n",
+        "      - name: Verify agents-branch CI policy\n        run: just test-agents-branch-ci-contract\n",
+        "      - name: Verify agents-branch CI policy\n        if: false\n        run: just test-agents-branch-ci-contract\n",
     ),
     "wrapper-test-skips-the-mutations": (
         "tests/agents-branch-ci-contract-test",

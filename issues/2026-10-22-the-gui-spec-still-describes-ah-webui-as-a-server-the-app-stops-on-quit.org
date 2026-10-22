@@ -1,0 +1,78 @@
+#+TITLE: The GUI spec still describes ah webui as a server the app stops on quit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ 29431463b0; spec and code reading, not measured
+  :area: specs/Agent-Harbor-GUI.md §"WebUI Process Management"
+  :END:
+
+* Observed
+
+  specs/Agent-Harbor-GUI.md §"WebUI Process Management" still describes
+  =ah webui= as the long-running REST server that the Electron app owns:
+
+  - §"Readiness Detection" draws the =ah webui= subprocess binding a port and
+    writing the PID file itself.
+  - §"Graceful Shutdown Sequence" gives =ah webui= server-side shutdown duties
+    (signal handling, PID-file cleanup, connection draining) and says that when
+    the app closes and it spawned =ah webui=, it sends SIGTERM, waits up to
+    5 seconds and then sends SIGKILL.
+  - Its "App Quit Coordination" snippet kills =webuiProcess= on
+    =before-quit= "only if we spawned it", as if that stopped the server.
+
+  =ah webui= is no longer that process. =ensure_daemon_url= in
+  =crates/ah-cli/src/webui.rs= spawns the unified daemon (=ah server start
+  --no-access-point-loop=) detached with =setsid()=, waits for it, prints the
+  URL and returns, so the child the app spawned exits within seconds. The
+  server the window talks to is the per-user daemon, which outlives the app and
+  idles out after 24 hours. =stopAhWebui= in
+  =electron-app/src/main/ah-webui-subprocess.ts= follows the spec: it signals
+  only that already-exited child, so quitting the app stops nothing.
+
+  Consequence: a reader of the GUI spec believes quitting the app stops the
+  server it started. That belief is what made an operator replace the
+  Nix-built =Agent Harbor.app= while its bundled daemon was still running from
+  the bundle (see the replacement steps now in
+  docs/Installing-And-Upgrading.md §"macOS App from the Nix Flake").
+
+* Expected
+
+  specs/Auto-Daemonization.md §"Effect on related specs" says of this exact section:
+  "=ah webui= becomes an alias / thin wrapper that delegates to =ah server
+  start --no-access-point-loop=; the PID-file path moves to =server.pid=".
+  specs/CLI/server.md §"ah server start" lists =ah webui= among the users of
+  the auto-daemonization spawner. specs/CLI/webui.md says =ah webui= "starts a
+  local server daemon". The GUI spec should describe the app as a client of
+  that shared daemon: what it spawns, that the spawned command exits once the
+  daemon is ready, that quitting the app leaves the daemon running by design
+  (Auto-Daemonization.md), and what the app does on quit instead.
+
+* Evidence
+
+  Read =ensure_daemon_url= and the =ah webui= handler in
+  =crates/ah-cli/src/webui.rs= (spawn arguments ending =server start
+  --no-access-point-loop=, return after writing the URL), =spawn.rs= in
+  =crates/ah-server/src/= (the =setsid()= detach), and =startAhWebui= /
+  =stopAhWebui= in =electron-app/src/main/ah-webui-subprocess.ts=.
+  Reproduction on a Mac with the app: launch it, quit it, then
+  =ah server status= still prints =running= and a =pid=.
+
+* Suggested direction
+
+  Rewrite §"PID File and Port Discovery", §"Readiness Detection" and
+  §"Graceful Shutdown Sequence" around =server.pid= and the daemon, and drop
+  "App Quit Coordination" or replace it with what quit should do. Whether
+  quit should ever stop the daemon is a design choice: Auto-Daemonization.md
+  says the daemon is shared with every =ah= client, so stopping it on quit
+  would break CLI sessions; leaving it running keeps the current upgrade cost
+  (the bundle cannot be replaced until the daemon is stopped by hand).
+
+* Related
+
+  - 2026-10-22-the-gui-treats-the-normal-exit-of-ah-webui-as-a-crash.org (the
+    code half of the same mismatch)
+  - specs/Packaging.md §"Nix-Built macOS App"
+  - milestones/Agent-Harbor-GUI.plan.org, M8 "PID File and Dynamic Port
+    Discovery"

@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.15"
+    "version": "0.6.16"
   },
   "servers": [
     {
@@ -8606,6 +8606,58 @@
           }
         }
       },
+      "LlmProxyHeldAccount": {
+        "type": "object",
+        "description": "One rotating login a proxy host holds.",
+        "required": [
+          "agent",
+          "account",
+          "holder_device",
+          "since",
+          "state",
+          "state_changed_at"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The account name in the proxy host's registry."
+          },
+          "agent": {
+            "type": "string",
+            "description": "The agent (`codex`, `grok`)."
+          },
+          "holder_device": {
+            "type": "string",
+            "description": "The vault device that holds it."
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When custody started."
+          },
+          "state": {
+            "$ref": "#/components/schemas/LlmProxyHeldState",
+            "description": "The state of its refreshes."
+          },
+          "state_changed_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the proxy first reported this state."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxyHeldState": {
+        "type": "string",
+        "description": "The refresh state of a held login\n(`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins).",
+        "enum": [
+          "ok",
+          "refreshing",
+          "refresh_unavailable",
+          "needs_login",
+          "reuse_detected"
+        ]
+      },
       "LlmProxyInactiveReason": {
         "type": "string",
         "description": "Why an introspected token is inactive.",
@@ -8736,6 +8788,13 @@
           "updated_at"
         ],
         "properties": {
+          "held_accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LlmProxyHeldAccount"
+            },
+            "description": "The rotating logins the proxy host holds (§ Sync of held logins):\nnames and states only, never a token or a token hash."
+          },
           "name_constraints": {
             "$ref": "#/components/schemas/LlmProxyNameConstraints",
             "description": "The CA's name constraints."
@@ -8762,6 +8821,20 @@
           "url": {
             "type": "string",
             "description": "The `https://` URL devices reach the proxy at."
+          },
+          "vault_device": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vault device id of the credential store the proxy serves\n(`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host);\ndevices of the same vault hand their rotating logins over to it.\nAbsent when the store does not belong to an enrolled vault device."
+          },
+          "vault_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Lowercase hex SHA-256 of that vault's identity Ed25519 public key.\nA device compares `held_accounts` with its own accounts, and hands\nlogins over, only when this is its own vault's fingerprint."
           }
         }
       },
@@ -8776,6 +8849,13 @@
           "name_constraints"
         ],
         "properties": {
+          "held_accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LlmProxyHeldAccount"
+            },
+            "description": "The rotating logins the proxy host holds (§ Sync of held logins):\nnames and states only, never a token or a token hash."
+          },
           "name_constraints": {
             "$ref": "#/components/schemas/LlmProxyNameConstraints",
             "description": "The CA's name constraints."
@@ -8797,6 +8877,20 @@
           "url": {
             "type": "string",
             "description": "The `https://` URL devices reach the proxy at."
+          },
+          "vault_device": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vault device id of the credential store the proxy serves\n(`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host);\ndevices of the same vault hand their rotating logins over to it.\nAbsent when the store does not belong to an enrolled vault device."
+          },
+          "vault_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Lowercase hex SHA-256 of that vault's identity Ed25519 public key.\nA device compares `held_accounts` with its own accounts, and hands\nlogins over, only when this is its own vault's fingerprint."
           }
         },
         "additionalProperties": false

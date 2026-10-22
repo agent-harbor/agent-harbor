@@ -1,33 +1,50 @@
+<!-- cspell:ignore osascript fskit LaunchDaemon LaunchAgent zellij ratatui reauth utoipa -->
+
 # User Onboarding
 
 **Status:** Specification
 **Audience:** Developers, Product
-**Related Specs:** [CLI.md](CLI.md), [Credentials-Management.md](Credentials-Management.md), [Packaging.md](Packaging.md)
+**Related Specs:** [CLI.md](CLI.md), [Credentials-Management.md](Credentials-Management.md), [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md), [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md), [Packaging.md](Packaging.md)
+**Milestones:** [2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org](../milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org)
 
 ---
 
 ## Overview
 
-User onboarding configures Agent Harbor for first-time use by:
+On first use — when a user launches `ah` (or `ah tui` / `ah webui`) in an interactive terminal or opens the Agent Harbor Desktop App without a completed onboarding record (`[onboarding].completed = true` in `~/.config/agent-harbor/config.toml`) — Agent Harbor **automatically launches the onboarding wizard** before entering the main workspace interface.
 
-1. Detecting available tools (terminal multiplexers, AI coding agents)
-2. Configuring platform-specific components (daemon, FSKit extension on macOS)
-3. Setting up agent authentication and credentials
-4. Migrating browser credentials (AI service cookies) to the agent browser profile
-5. **Connecting the machine to Agent Harbor** — signing in (or creating an
-   account) so this machine joins the user's fleet and becomes reachable from
-   the central WebUI
-6. **Choosing how Agent Harbor runs on this computer** — two checkboxes, both
+User onboarding configures Agent Harbor for first-time use with a **login-first, vault-synced** flow:
+
+1. **Connecting the machine to Agent Harbor (Sign In & Account Sync)** — signing in (or creating an
+   account) as one of the very first options so this machine joins the user's fleet, becomes
+   reachable from the central WebUI, and **immediately synchronizes the user's existing account data
+   and E2E-encrypted credential vault** ([Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md),
+   [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md))
+2. **Choosing how Agent Harbor runs on this computer** — two checkboxes, both
    on by default: whether it starts with the computer, and whether work can be
    sent to it from anywhere
-7. Persisting user preferences to configuration file
+3. **Detecting available tools and configuring platform-specific components** (terminal multiplexers
+   in TUI; snapshot daemon and FSKit extension on macOS in GUI)
+4. **Setting up agent authentication and credentials** — inspecting the freshly synced credential
+   vault and local registry (`accounts.toml`) and **automatically skipping credential import** for
+   any coding agent whose credentials were already imported and synced from the user's account
+5. **Migrating browser credentials (AI service cookies) to the agent browser profile** — inspecting
+   synced browser sessions (`BrowserProfileVaultPayload` / `SessionBundle`) and **automatically
+   skipping** AI services or browser profiles whose cookies were already imported and synced (or
+   skipping this step entirely when all detected local AI service sessions are already present in
+   the synced vault)
+6. **Persisting user preferences and completion metadata** (`[onboarding].completed = true`,
+   `completed_at`, `version`) to the configuration file and sealing any newly imported local
+   credentials into the vault
 
-Steps 5 and 6 replace what used to be an explicit executor-enrollment ceremony.
-There is no "enroll this machine" step in onboarding and no bootstrap token to
-paste: once the user is signed in, the running daemon enrolls the host
-automatically.
+Steps 1 and 2 replace what used to be an explicit executor-enrollment ceremony, and placing them
+**before** tool and credential setup ensures that signing in on a second workstation (or after a
+reinstall) immediately pulls the user's existing coding-agent credentials and browser sessions from
+the E2E-encrypted vault. There is no "enroll this machine" step in onboarding and no bootstrap token
+to paste: once the user is signed in, the running daemon enrolls the host automatically and the
+onboarding wizard materializes the user's synced credentials into the local registry.
 
-Note what step 6 is **not**: it does not install anything. Service artifacts are
+Note what step 2 is **not**: it does not install anything. Service artifacts are
 laid down by the installer and the OS package with the privileges that step
 already has ([Packaging.md](Packaging.md)); the wizard activates _modes_ of
 already-installed software, which is why neither checkbox costs a password
@@ -38,10 +55,66 @@ enrollment_ and §_Resident modes_.
 
 Agent Harbor provides two onboarding experiences:
 
-- **TUI Onboarding** (`ah onboard`): Terminal-based interactive wizard for CLI users
-- **GUI Onboarding**: Graphical multi-step wizard for Electron app users
+- **TUI Onboarding** (`ah onboard`, or automatic on first interactive `ah` / `ah tui` run): Terminal-based interactive wizard for CLI users
+- **GUI Onboarding**: Graphical multi-step wizard for Electron Desktop App and local WebUI users, launched automatically on first run
 
 Both experiences share the same backend logic in `ah-core` and differ only in presentation and platform-specific requirements.
+
+---
+
+## Automatic First-Use Trigger (CLI & Desktop App)
+
+### First-Use Detection Rule
+
+Onboarding completion is tracked in the resolved user configuration file
+(`~/.config/agent-harbor/config.toml`, honoring `user-config-location` per
+[Configuration.md](Configuration.md)):
+
+```toml
+[onboarding]
+completed = true
+completed_at = "2026-10-22T10:35:00Z"
+version = "0.1.0"
+```
+
+`ah_core::onboard::is_onboarding_completed()` returns `true` when `[onboarding].completed == true`
+in the resolved configuration. For backwards compatibility with configurations written before the
+`[onboarding]` table was persisted, if `[general].agents` is non-empty and `[onboarding].completed`
+is absent, the configuration is treated as already onboarded unless the user explicitly invokes
+`ah onboard`.
+
+### Automatic CLI Trigger
+
+When a user invokes `ah` with an interactive user-facing entrypoint:
+
+- `ah` (no subcommand — default `tui` or `webui` entrypoint),
+- `ah tui`, or
+- `ah webui`,
+
+and **all** of the following hold:
+
+1. `is_onboarding_completed(&config_result)` is `false`,
+2. `stdin` and `stdout` are interactive terminals (`std::io::IsTerminal`),
+3. `--non-interactive` and `--json` are **not** passed, and
+4. `AH_SKIP_ONBOARDING` is not set to a truthy value (`1` or `true`),
+
+`ah` **automatically runs the onboarding wizard** (`OnboardArgs.run(&config_result).await`) before
+starting the TUI or WebUI. Once the wizard completes and persists the new configuration, `ah`
+reloads `ConfigResult` from disk and seamlessly enters the requested TUI or WebUI session without
+requiring the user to re-run `ah`. If the user cancels the onboarding wizard (`Esc` / `Ctrl-C`),
+`ah` exits cleanly without launching an unconfigured TUI.
+
+> **Non-interactive and automation safety:** Direct subcommands (`ah agent start`, `ah task`,
+> `ah server`, `ah daemon`, `ah config`, `ah lint`, `ah credentials`, etc.) and any invocation with
+> `--non-interactive`, `--json`, or non-TTY stdio **never** auto-trigger the interactive onboarding
+> wizard, ensuring scripts, CI harnesses, and remote daemon spawns never hang waiting for terminal
+> input.
+
+### Automatic Desktop App & WebUI Trigger
+
+When the Electron Desktop App launches (or the local WebUI initializes), it queries
+`GET /api/onboard/status`. When `onboarding_completed` is `false`, the app automatically presents
+the GUI onboarding wizard before opening the main workspace view.
 
 ---
 
@@ -56,35 +129,48 @@ Onboarding logic is centralized in `ah-core` and exposed via:
 
 This architecture provides:
 
-- **Consistency**: Same detection logic, same configuration format
+- **Consistency**: Same detection logic, same vault-sync materialization, same configuration format
 - **Testability**: Test backend once, not each frontend
-- **Maintainability**: Single source of truth for tool detection and config persistence
+- **Maintainability**: Single source of truth for tool detection, credential skip detection, and config persistence
 - **Reusability**: Future frontends (web UI, mobile) use same backend
 
 ### Shared Components
 
 Located in `crates/ah-core/src/onboard.rs`:
 
-#### Detection Functions
+#### Detection & Sync Functions
 
 ```rust
+/// Check whether onboarding has already been completed in the user configuration
+pub fn is_onboarding_completed() -> bool;
+
 /// Detect installed terminal multiplexers (tmux, zellij, screen)
 pub fn detect_multiplexers() -> Result<Vec<MultiplexerInfo>>;
 
-/// Detect installed AI coding agents with authentication status
+/// Detect installed AI coding agents with authentication and vault-sync status,
+/// checking both the Agent Harbor credential registry (`accounts.toml` + `keys/`)
+/// and system credential locations
 pub fn detect_agents() -> Result<Vec<AgentInfo>>;
 
-/// Discover browser profiles with active AI service sessions
+/// Discover browser profiles with active AI service sessions, marking services
+/// whose cookies are already present in synced Agent Harbor browser profiles
 pub fn detect_browser_profiles() -> Vec<DetectedBrowserProfile>;
 
-/// Migrate cookies from a browser profile to the agent browser profile
+/// Migrate cookies from a browser profile to the agent browser profile, skipping
+/// services already satisfied by vault-synced browser profiles unless forced
 pub fn migrate_browser_cookies(source: &Path) -> Result<BrowserMigrationResult>;
 
 /// Check macOS LaunchDaemon installation status (macOS only)
 pub fn detect_daemon_status() -> Result<DaemonStatus>;
 
-/// Report whether a platform session exists and what fleet it connects to
+/// Report whether a platform session exists, what fleet it connects to, and
+/// what credentials/browser sessions were synchronized from the user's vault
 pub fn detect_platform_connection() -> Result<PlatformConnectionStatus>;
+
+/// Synchronize the user's E2E-encrypted credential vault immediately after login,
+/// materializing synced agent credentials into `accounts.toml` and synced browser
+/// sessions into managed browser profiles, then returning a summary of synced items
+pub async fn sync_account_vault_after_sign_in() -> Result<VaultSyncSummary>;
 
 /// Report the state and availability of every user-facing resident mode
 pub fn detect_modes() -> Result<ResidentModes>;
@@ -99,8 +185,11 @@ pub fn detect_fskit_extension() -> Result<FskitStatus>;
 #### Configuration Functions
 
 ```rust
-/// Persist user selections to config file
+/// Persist user selections and `[onboarding].completed = true` metadata to config file
 pub fn persist_selections(config: OnboardingConfig) -> Result<()>;
+
+/// Mark onboarding as completed in the user configuration file
+pub fn mark_onboarding_completed() -> Result<String>;
 
 /// Read existing onboarding selections from config
 pub fn read_existing_selections() -> Result<Option<OnboardingConfig>>;
@@ -115,11 +204,30 @@ pub struct MultiplexerInfo {
     pub version: Option<String>,   // "3.3a"
 }
 
+/// How an agent's authentication state was satisfied or can be satisfied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CredentialSource {
+    /// Credential was already imported and synced from the user's E2E vault (`accounts.toml`).
+    /// Onboarding automatically pre-selects the agent and skips importing local credentials.
+    VaultSynced,
+    /// Credential is already present in the local Agent Harbor registry (`accounts.toml`).
+    /// Onboarding automatically pre-selects the agent and skips importing local credentials.
+    LocalRegistry,
+    /// Not yet in Agent Harbor's registry, but importable from a local system path
+    /// (e.g. `~/.codex/auth.json`, `~/.claude/.credentials.json`).
+    SystemImportable,
+    /// No credential found locally or in the vault; requires provider web re-auth or import.
+    None,
+}
+
 pub struct AgentInfo {
-    pub name: String,              // "codex", "claude-code", etc.
-    pub installed: bool,           // Binary found on system
-    pub authenticated: bool,       // Valid credentials available
-    pub config_path: Option<PathBuf>, // Where credentials are stored
+    pub name: String,                        // "codex", "claude-code", etc.
+    pub installed: bool,                     // Binary found on system
+    pub authenticated: bool,                 // Valid credentials available (vault, registry, or system)
+    pub already_synced: bool,                // True when satisfied by VaultSynced / LocalRegistry
+    pub credential_source: CredentialSource, // Provenance of credentials for smart-skipping
+    pub config_path: Option<PathBuf>,        // Where system/registry credentials are stored
 }
 
 pub struct DaemonStatus {
@@ -137,6 +245,7 @@ pub struct OnboardingConfig {
     pub multiplexer: Option<String>,  // TUI only
     pub agents: Vec<String>,          // Selected agent names
     pub autostart: bool,              // Start Agent Harbor when the computer starts
+    pub completed: bool,              // Marks `[onboarding].completed = true`
 }
 
 pub struct PlatformConnectionStatus {
@@ -145,6 +254,15 @@ pub struct PlatformConnectionStatus {
     pub account: Option<String>,      // Display name / email of the signed-in user
     pub device_name: String,          // Human-readable name this machine advertises
     pub enrollment: EnrollmentSummary,
+    pub vault_sync: Option<VaultSyncSummary>, // Populated after login vault synchronization
+}
+
+pub struct VaultSyncSummary {
+    pub synced: bool,                        // Whether vault pull + materialization succeeded
+    pub synced_agents: Vec<String>,          // Agent IDs materialized from vault (e.g. ["claude-code", "codex"])
+    pub synced_browser_profiles: Vec<String>,// Managed browser profile names materialized from vault
+    pub synced_services: Vec<String>,        // AI services with active cookies in synced browser profiles
+    pub error: Option<String>,               // Non-fatal warning if vault is locked or unreachable
 }
 
 pub struct EnrollmentSummary {
@@ -199,13 +317,14 @@ pub struct DetectedBrowserProfile {
 
 pub struct ServiceCookieStatus {
     pub service: String,               // "ChatGPT", "Claude", "Gemini", "Grok"
-    pub has_cookies: bool,             // Active session cookies found
+    pub has_cookies: bool,             // Active session cookies found in local browser
+    pub already_synced: bool,          // True if already present in synced AH browser profile
 }
 
 pub struct BrowserMigrationResult {
     pub source: String,                // Source profile display name
     pub cookies_written: usize,        // Cookies successfully migrated
-    pub cookies_skipped: usize,        // Cookies already present
+    pub cookies_skipped: usize,        // Cookies already present (including vault-synced)
     pub warnings: Vec<String>,         // Any warnings during migration
 }
 ```
@@ -228,6 +347,23 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 {
   "onboarding_completed": false,
   "platform": "darwin",
+  "platformConnection": {
+    "signedIn": true,
+    "server": "https://agent-harbor.com",
+    "account": "alice@example.com",
+    "deviceName": "alice-mbp",
+    "enrollment": {
+      "state": "connected",
+      "executorId": "byo-9f2c…-alice-mbp",
+      "fleetSize": 4
+    },
+    "vaultSync": {
+      "synced": true,
+      "syncedAgents": ["codex"],
+      "syncedBrowserProfiles": ["default"],
+      "syncedServices": ["ChatGPT", "Claude"]
+    }
+  },
 
   // macOS-specific system setup status
   "daemon": {
@@ -256,13 +392,17 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
       "name": "codex",
       "installed": true,
       "authenticated": true,
-      "config_path": "/Users/alice/.codex/auth.json"
+      "already_synced": true,
+      "credential_source": "vault-synced",
+      "config_path": "/Users/alice/.config/agent-harbor/credentials/keys/default/codex.json"
     },
     {
       "name": "claude-code",
       "installed": true,
       "authenticated": false,
-      "config_path": null
+      "already_synced": false,
+      "credential_source": "system-importable",
+      "config_path": "/Users/alice/.claude/.credentials.json"
     }
   ],
 
@@ -278,18 +418,18 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 
 **Apply user selections/actions at each wizard step:**
 
-| Method | Endpoint                          | Description                                         |
-| ------ | --------------------------------- | --------------------------------------------------- |
-| POST   | `/api/onboard/system-setup`       | Install daemon and/or create CLI symlink (macOS)    |
-| POST   | `/api/onboard/select-tools`       | Persist multiplexer and agent selections            |
-| POST   | `/api/onboard/import-credentials` | Import credentials from system locations            |
-| POST   | `/api/onboard/reauth-provider`    | Start provider web re-auth for a credential         |
-| GET    | `/api/onboard/browser-profiles`   | Discover browser profiles with AI service cookies   |
-| POST   | `/api/onboard/migrate-cookies`    | Migrate browser cookies to agent profile            |
-| POST   | `/api/onboard/sign-in`            | Start a platform login (device or browser flow)     |
-| GET    | `/api/onboard/sign-in/status`     | Poll the in-flight login + resulting enrollment     |
-| POST   | `/api/onboard/modes`              | Activate/deactivate resident modes (never elevates) |
-| POST   | `/api/onboard/complete`           | Mark onboarding as completed                        |
+| Method | Endpoint                          | Description                                                       |
+| ------ | --------------------------------- | ----------------------------------------------------------------- |
+| POST   | `/api/onboard/sign-in`            | Start a platform login (device or browser flow)                   |
+| GET    | `/api/onboard/sign-in/status`     | Poll the in-flight login + resulting enrollment + vault sync      |
+| POST   | `/api/onboard/modes`              | Activate/deactivate resident modes (never elevates)               |
+| POST   | `/api/onboard/system-setup`       | Install daemon and/or create CLI symlink (macOS)                  |
+| POST   | `/api/onboard/select-tools`       | Persist multiplexer and agent selections                          |
+| POST   | `/api/onboard/import-credentials` | Import credentials from system locations (and seal into vault)    |
+| POST   | `/api/onboard/reauth-provider`    | Start provider web re-auth for a credential (and seal into vault) |
+| GET    | `/api/onboard/browser-profiles`   | Discover browser profiles with unsynced AI service cookies        |
+| POST   | `/api/onboard/migrate-cookies`    | Migrate browser cookies to agent profile (and seal into vault)    |
+| POST   | `/api/onboard/complete`           | Mark onboarding as completed in `config.toml`                     |
 
 ```json
 // POST /api/onboard/sign-in
@@ -309,7 +449,7 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 }
 
 // GET /api/onboard/sign-in/status?flow_id=01JB…
-// Response:
+// Response (once sign-in completes, immediately pulls vault + refreshes detection):
 {
   "signed_in": true,
   "account": "alice@example.com",
@@ -317,6 +457,12 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
     "state": "connected",
     "executor_id": "byo-9f2c…-alice-mbp",
     "fleet_size": 4
+  },
+  "vault_sync": {
+    "synced": true,
+    "synced_agents": ["codex", "claude-code"],
+    "synced_browser_profiles": ["default"],
+    "synced_services": ["ChatGPT", "Claude"]
   }
 }
 
@@ -336,11 +482,15 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 }
 ```
 
-`POST /api/onboard/sign-in` does **not** carry an enrollment step of its own.
+`POST /api/onboard/sign-in` does **not** carry a manual enrollment ceremony of its own.
 Signing in is sufficient: the daemon's fleet reconciliation notices the new
-platform session and enrolls the host, and `sign-in/status` simply reports what
-that reconciliation produced. There is no onboarding endpoint that mints or
-redeems a bootstrap token, because onboarding never needs one.
+platform session and enrolls the host, and the onboarding backend immediately
+executes a vault pull (`VaultSyncClient::sync_once(..., SyncDirection::Pull)`) and
+materializes synced credentials (`vault_bridge::materialize_into_registry`) and
+synced browser profiles (`vault_bridge::materialize_browser_profiles_from_vault`).
+`sign-in/status` reports both the fleet enrollment state and the `vault_sync`
+summary so subsequent onboarding steps skip importing credentials that were
+already synced from the user's account.
 
 **Request/Response Examples:**
 
@@ -406,10 +556,10 @@ redeems a bootstrap token, because onboarding never needs one.
       "profile_name": "Default",
       "profile_path": "/home/alice/.config/google-chrome/Default",
       "services": [
-        { "service": "ChatGPT", "has_cookies": true },
-        { "service": "Claude", "has_cookies": true },
-        { "service": "Gemini", "has_cookies": false },
-        { "service": "Grok", "has_cookies": false }
+        { "service": "ChatGPT", "has_cookies": true, "already_synced": true },
+        { "service": "Claude", "has_cookies": true, "already_synced": true },
+        { "service": "Gemini", "has_cookies": true, "already_synced": false },
+        { "service": "Grok", "has_cookies": false, "already_synced": false }
       ]
     }
   ]
@@ -425,8 +575,8 @@ redeems a bootstrap token, because onboarding never needs one.
   "results": [
     {
       "source": "Default",
-      "cookies_written": 12,
-      "cookies_skipped": 0,
+      "cookies_written": 4,
+      "cookies_skipped": 8,
       "warnings": []
     }
   ]
@@ -436,7 +586,7 @@ redeems a bootstrap token, because onboarding never needs one.
 // Response:
 {
   "success": true,
-  "onboarding_completed_at": "2026-03-11T10:35:00Z"
+  "onboarding_completed_at": "2026-10-22T10:35:00Z"
 }
 ```
 
@@ -450,13 +600,18 @@ redeems a bootstrap token, because onboarding never needs one.
 ah onboard
 ```
 
-**Purpose:** Configure Agent Harbor for first-time use via interactive terminal wizard.
+**Purpose:** Configure Agent Harbor for first-time use (or reconfiguration) via interactive
+terminal wizard. Also invoked automatically on first interactive launch of `ah`, `ah tui`, or
+`ah webui` when `[onboarding].completed` is not yet set in `config.toml`.
 
 **Requirements:**
 
 - Terminal with UTF-8 support
-- At least one terminal multiplexer installed (tmux, zellij, screen)
-- At least one AI coding agent installed (claude-code, codex, copilot, gemini, opencode)
+- At least one terminal multiplexer installed (`tmux`, `zellij`, `screen`)
+- At least one AI coding agent installed (`claude-code`, `codex`, `copilot`, `gemini`, `amp`, `opencode`).
+  **Note:** Agents do **not** need to be pre-authenticated before `ah onboard` starts, because Step 1
+  (Sign In & Vault Sync) pulls the user's existing credentials from their vault and Step 4 (Agent
+  Selection) supports importing or authenticating credentials inside the wizard.
 
 ### Wizard Implementation
 
@@ -469,8 +624,9 @@ ah onboard
 
 **Detection Rules:**
 
-- Reuses `ah health` detection routines
-- Operates offline (no network access required for `ah` itself)
+- Reuses `ah health` and `ah-credentials` detection routines
+- Re-runs credential and browser-profile detection immediately after Step 1 login + vault sync so
+  freshly pulled vault credentials and browser sessions are reflected in Steps 4 and 5
 - All diagnostic logs routed to log file (no DEBUG/INFO/WARN in wizard UI)
 
 ### Wizard Flow
@@ -499,267 +655,72 @@ The onboarding wizard displays an ASCII logo and version information on stdout b
 
 **Implementation:** `crates/ah-cli/src/onboard/mod.rs` - `print_header()` function
 
-#### Step 1: Terminal Multiplexer Selection (Mandatory)
-
-**Display:**
-
-The wizard opens in a centered modal with rounded borders. Title shows current step and requirement.
-
-```text
-┌─ Onboarding — Step 1/3 (required) ──────────────────┐
-│                                                      │
-│  Choose a terminal multiplexer                       │
-│                                                      │
-│  Select the multiplexer to use with Agent Harbor.   │
-│                                                      │
-│                                                      │
-│  ❯ ○ tmux (v3.3a)                                    │
-│    ◉ Zellij (v0.39.2)                                │
-│    ○ GNU Screen (v4.9.0)                             │
-│                                                      │
-│                                                      │
-│  ↑/↓ navigate  Enter select  Esc cancel              │
-└──────────────────────────────────────────────────────┘
-```
-
-**Visual Elements:**
-
-- **Cursor:** ❯ indicates current selection (Cyan, bold)
-- **Radio buttons:** ○ (unselected), ◉ (selected)
-- **Installed items:** White text when available
-- **Not installed:** Gray text with "(not installed)" suffix
-- **Version:** Displayed in DarkGray when available
-
-**Behavior:**
-
-- Detect installed multiplexers via `detect_multiplexers()` (reuses `ah health` logic)
-- Only installed multiplexers are navigable
-- Radio selection (exactly one required)
-- Cursor wraps through available items only
-- Enter/Space advances to Step 2
-- If none installed: Fails before wizard with actionable guidance
-
-**Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_mux_step()` function
-
-**Error Case (No Multiplexers):**
-
-If no multiplexer is detected, the command fails before the wizard launches:
-
-```text
-Error: No supported terminal multiplexer found.
-
-Agent Harbor requires one of: tmux, zellij, or GNU Screen.
-Please install at least one and re-run `ah onboard`.
-
-Install guides:
- • tmux:   https://github.com/tmux/tmux/wiki/Installing
- • zellij: https://zellij.dev/documentation/installation
- • screen: available via your system package manager (e.g. apt install screen)
-```
-
-**Implementation:** `crates/ah-cli/src/onboard/mod.rs:56-67` - Precondition check
-
-**Config Persistence:**
-
-Saves to `~/.config/agent-harbor/config.toml`:
-
-```toml
-[general]
-multiplexer = "zellij"
-```
-
-#### Step 2: Agent Selection (Mandatory)
+#### Step 1: Connect to Agent Harbor & Sync Account Data (Recommended, First Step)
 
 **Display:**
 
 ```text
-┌─ Onboarding — Step 2/3 (required) ──────────────────┐
-│                                                      │
-│  Set up your coding agents                           │
-│                                                      │
-│  Select one or more agents to use with Agent Harbor.│
-│                                                      │
-│                                                      │
-│  ❯ ☑ Claude Code (v1.0) ✓ authenticated             │
-│    ☐ Codex ✓ authenticated                          │
-│    ☐ Copilot (v1.2.3) ✓ authenticated               │
-│      Gemini ✗ not authenticated                      │
-│                                                      │
-│                                                      │
-│  ↑/↓ navigate  Space toggle  Enter confirm  Backspace back │
-└──────────────────────────────────────────────────────┘
-```
-
-**Visual Elements:**
-
-- **Cursor:** ❯ indicates current selection (Cyan, bold)
-- **Checkboxes:** ☐ (unselected), ☑ (selected)
-- **Selected agents:** Green text, bold
-- **Cursor on unselected:** Cyan text, bold
-- **Not cursor, not selected:** White text
-- **Authenticated:** " ✓ authenticated" suffix in Green
-- **Not authenticated:** " ✗ not authenticated" suffix in Yellow, not selectable
-- **Not installed:** Gray text with "(not installed)" suffix, not selectable
-- **Version:** Displayed in DarkGray when available
-
-**Behavior:**
-
-- Detect agents via `detect_agents()` (checks both installation and authentication)
-- Authenticated agents are selectable immediately
-- Installed but not authenticated agents are selectable only after a successful import or
-  provider re-auth action in this step
-- Multi-select with Space bar (checkboxes)
-- At least one agent must be selected to proceed
-- Enter with no selection shows error: "Please select at least one agent (use Space to toggle)"
-- Backspace returns to Step 1
-- Cursor navigation skips not-installed agents; unauthenticated installed agents remain reachable so
-  the user can import or authenticate credentials
-
-**Authentication Workflow:**
-
-Onboarding must no longer require users to pre-authenticate agents outside Agent Harbor. If no
-authenticated agents are found, the wizard lists installed unauthenticated agents and offers:
-
-1. Import from the user's system credential locations.
-2. Re-authenticate through the provider web flow.
-3. Skip the agent for now.
-
-If no authenticated agents remain after the user skips or fails all authentication options, the
-command fails with:
-
-```text
-Error: No authenticated coding agent found.
-
-The following agents are installed but not authenticated:
-  • Codex
-  • Gemini
-
-Use Import or Authenticate in the onboarding wizard, or run:
-  ah credentials reauth <account> --method web
-```
-
-**Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_agent_step()`, `is_agent_selectable()`
-
-**Config Persistence:**
-
-```toml
-[general]
-agents = ["codex", "claude-code"]
-```
-
-#### Step 3: Browser Credential Migration (Optional)
-
-**Display:**
-
-This step is shown only when browser profiles with active AI service sessions
-are discovered. The step counter adjusts dynamically: when no browser profiles
-are found, Steps 1 and 2 show "1/2" and "2/2" instead of "1/3" and "2/3".
-
-```text
-┌─ Onboarding — Step 3/3 (optional) ─────────────────┐
-│                                                      │
-│  Import browser credentials                          │
-│                                                      │
-│  Select browser profiles to migrate AI service       │
-│  cookies from.                                       │
-│                                                      │
-│                                                      │
-│  ❯ ☑ Google Chrome / Default  [ChatGPT, Claude]      │
-│    ☐ Firefox / default-release  [Gemini]             │
-│                                                      │
-│                                                      │
-│  ↑/↓ navigate  Space toggle  Enter confirm/skip      │
-│  Backspace back                                      │
-└──────────────────────────────────────────────────────┘
-```
-
-**Visual Elements:**
-
-- **Cursor:** ❯ indicates current selection (Cyan, bold)
-- **Checkboxes:** ☐ (unselected), ☑ (selected, Green + bold)
-- **Browser/Profile name:** White text (Cyan+bold when cursor is on it)
-- **Service tags:** DarkGray text in brackets showing which AI services have active cookies
-- All profiles are selectable (no disabled state)
-
-**Behavior:**
-
-- Scans installed browsers via `discover_browsers()` from `browser-credentials-migration`
-- For each profile, reads cookies using `CookieReader` to detect active AI sessions
-- Checks four AI service domain groups:
-  - **ChatGPT**: `.chatgpt.com`, `.openai.com`
-  - **Claude**: `.claude.ai`
-  - **Gemini**: `.google.com`
-  - **Grok**: `.x.com`, `.twitter.com`, `.grok.com`
-- Only profiles with at least one active service are shown
-- Multi-select with Space bar (checkboxes)
-- Enter with no selection skips migration (step is optional)
-- Enter with selections performs migration and advances to Completion
-- Backspace returns to Step 2
-- Migration target is always the default agent browser profile at
-  `~/.local/share/agent-browser-profiles/default/browsers/chromium/Default/`
-
-**Migration Process:**
-
-When the user confirms selected profiles:
-
-1. For each selected profile, determine the source browser family (Chromium or Firefox)
-2. Create a `CookieReader` for the source profile
-3. Create a `ChromiumCookieWriter` for the agent browser profile
-4. Call `migrate_cookies()` with AI service domains
-5. Collect `MigrationReport` results (cookies written, skipped, warnings)
-6. Display results on the Completion screen
-
-**Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_browser_step()`, `handle_browser_key()`
-
-**Shared Backend:** `crates/ah-core/src/onboard/detection.rs` - `detect_browser_profiles()`, `migrate_browser_cookies()`
-
-#### Step 4: Connect to Agent Harbor (Optional, Strongly Suggested)
-
-**Display:**
-
-```text
-┌─ Onboarding — Step 4/5 (recommended) ───────────────┐
+┌─ Onboarding — Step 1/5 (recommended) ───────────────┐
 │                                                      │
 │  Connect to Agent Harbor                             │
 │                                                      │
-│  Sign in to control every agent you run — on this    │
-│  machine and on every other machine you use — from   │
-│  one web dashboard. You can attach to any running    │
-│  session from any terminal.                          │
+│  Sign in first to sync your existing account data,   │
+│  coding-agent credentials, and browser sessions,     │
+│  and to reach this machine from one web dashboard.   │
 │                                                      │
 │  ❯ Sign in / create an account                       │
 │    Use a different server…                           │
 │    Skip — stay local-only                            │
 │                                                      │
-│  ↑/↓ navigate  Enter select  Backspace back          │
+│  ↑/↓ navigate  Enter select  Esc cancel              │
 └──────────────────────────────────────────────────────┘
 ```
 
+**Why Connect is Step 1:**
+
+Placing login as the first step ensures that an existing user setting up a new workstation (or
+running `ah` for the first time on an additional fleet host) immediately pulls their existing
+account data and E2E-encrypted credential vault (`ah-vault-sync-client`) **before** the wizard asks
+about coding-agent credentials or browser cookies. Any credentials or browser sessions already
+imported into the user's account are materialized locally right after sign-in and automatically
+skipped in Steps 4 and 5.
+
 **Behavior:**
 
-- Defaults to the hosted control plane at `https://agent-harbor.com`.
-  "Use a different server…" prompts for a URL and is how self-hosted and
-  enterprise users point at their own deployment.
-- "Sign in / create an account" runs the same `ah login` flow the CLI command
-  runs — browser + PKCE when a browser and TTY are available, device code
-  otherwise. In device-code mode the wizard displays the verification URL and
-  user code and polls until approval or timeout, with Esc to cancel.
-  Account **creation** is not a separate branch: the platform sign-in page
-  offers it, so the wizard has one door.
-- On success the wizard shows what the user just gained, with real numbers
-  rather than a promise:
+- Defaults to the hosted control plane at `https://agent-harbor.com` (or the configured
+  `remote-server` if one is already set). "Use a different server…" prompts for a URL or
+  `[servers.<name>]` catalog entry and is how self-hosted and enterprise users point at their own
+  deployment.
+- "Sign in / create an account" runs the shared `ah login` flow (`crate::login::sign_in`). In the
+  TUI alternate screen it uses the OAuth 2.0 Device Authorization Grant (displaying the verification
+  URL and user code and polling until approval or timeout, with `Esc` to cancel) or API-key session
+  exchange when targeting an OSS single-user server with a configured API key. Account **creation**
+  is offered on the platform sign-in page, so the wizard has one door.
+- **Immediate Account Data & Vault Sync on Sign-In:**
+  Immediately after the platform session is established:
+  1. The daemon is poked (`ReconcileFleet`, spawning if absent) so this machine self-enrolls into
+     the user's fleet ([Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)).
+  2. If a vault exists for the account and is unlocked (via OS keystore, passkey, or passphrase),
+     onboarding runs an immediate pull sync (`VaultSyncClient::sync_once(&mut vault, SyncDirection::Pull)`)
+     and materializes:
+     - Synced CLI coding-agent credentials (`vault_bridge::materialize_into_registry`) into
+       `accounts.toml` and `keys/{account}/{agent}.json`.
+     - Synced browser profiles and AI service session cookies
+       (`vault_bridge::materialize_browser_profiles_from_vault`) into
+       `~/.local/share/agent-browser-profiles/`.
+  3. Onboarding **re-runs** `detect_agents()`, `detect_browser_profiles()`, and `detect_modes()`
+     against the freshly materialized state and recomputes `StepPlan` so Steps 4 and 5 reflect the
+     synced vault!
+- On success the wizard shows what the user just gained, including synced credentials:
 
   ```text
   ✓ Signed in as alice@example.com
   ✓ This machine (alice-mbp) joined your fleet — 4 machines connected
+  ✓ Synced 2 agent credentials (Claude Code, Codex) and 1 browser profile from your vault
   ```
 
-- The enrollment is **not** a user action here. It is the automatic consequence
-  of being signed in ([Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)),
-  performed by the daemon in the background. The wizard only reports its state;
-  it never asks the user to enroll, name, or tokenize anything.
 - If enrollment is refused by tenant policy (`executor.self_enroll` not
-  granted), the wizard says so plainly and continues — sign-in still succeeded
+  granted), the wizard says so plainly and continues — sign-in and vault sync still succeeded
   and the user can still reach the fleet's other machines; they simply cannot
   contribute this one:
 
@@ -767,23 +728,24 @@ When the user confirms selected profiles:
   ✓ Signed in as alice@example.com
   ⚠ Your organization does not allow personal machines in the fleet.
     You can still view and attach to sessions on shared executors.
+  ✓ Synced 2 agent credentials (Claude Code, Codex) from your vault
   ```
 
-- "Skip" is always available and is not penalized: everything in Agent Harbor
-  works local-only. The wizard records the skip so it does not nag on the next
-  run, and the option remains reachable later via `ah login`.
+- "Skip — stay local-only" is always available and is not penalized: everything in Agent Harbor
+  works local-only. The wizard records the skip (`general.sign-in-skipped = true`) so it does not
+  nag on the next run, and the option remains reachable later via `ah login`.
 
-**Config persistence:** none here. The platform session is written to the
+**Config persistence:** The platform session is written to the
 credentials store (`{config-dir}/credentials/vault/session.json`, mode 0600) by
 the shared login code, and `remote-server` is set in `config.toml` only if it
 was previously unset.
 
-#### Step 5: How Agent Harbor Runs on This Computer (Two Checkboxes, Both On)
+#### Step 2: How Agent Harbor Runs on This Computer (Two Checkboxes, Both On)
 
 **Display:**
 
 ```text
-┌─ Onboarding — Step 5/5 ─────────────────────────────┐
+┌─ Onboarding — Step 2/5 ─────────────────────────────┐
 │                                                      │
 │  How should Agent Harbor run on this computer?       │
 │                                                      │
@@ -839,7 +801,7 @@ much of a fleet if the machine they are sitting at contributes nothing to it.
   which sets `daemon.accept-remote-tasks` and pokes the daemon to reconcile.
   The daemon then keeps an automatic enrollment live with the signed-in server
   ([Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)).
-- When the user skipped sign-in (Step 4), the checkbox is shown **disabled**
+- When the user skipped sign-in (Step 1), the checkbox is shown **disabled**
   with "Sign in to enable" — not hidden. The capability stays discoverable and
   the reason it is unavailable stays visible.
 - Turning it off does not reduce the machine to local-only: the platform
@@ -881,18 +843,266 @@ effect, reported by `ah server autostart status`; for `accept-remote-tasks` the
 live enrollment state is, reported by `ah server remote-tasks status` and
 `ah enroll status`.
 
+#### Step 3: Terminal Multiplexer Selection (Mandatory)
+
+**Display:**
+
+The wizard shows available terminal multiplexers in a centered modal with rounded borders.
+
+```text
+┌─ Onboarding — Step 3/5 (required) ──────────────────┐
+│                                                      │
+│  Choose a terminal multiplexer                       │
+│                                                      │
+│  Select the multiplexer to use with Agent Harbor.   │
+│                                                      │
+│                                                      │
+│  ❯ ○ tmux (v3.3a)                                    │
+│    ◉ Zellij (v0.39.2)                                │
+│    ○ GNU Screen (v4.9.0)                             │
+│                                                      │
+│                                                      │
+│  ↑/↓ navigate  Enter select  Backspace back          │
+└──────────────────────────────────────────────────────┘
+```
+
+**Visual Elements:**
+
+- **Cursor:** ❯ indicates current selection (Cyan, bold)
+- **Radio buttons:** ○ (unselected), ◉ (selected)
+- **Installed items:** White text when available
+- **Not installed:** Gray text with "(not installed)" suffix
+- **Version:** Displayed in DarkGray when available
+
+**Behavior:**
+
+- Detect installed multiplexers via `detect_multiplexers()` (reuses `ah health` logic)
+- Only installed multiplexers are navigable
+- Radio selection (exactly one required)
+- Cursor wraps through available items only
+- Enter/Space advances to Step 4
+- Backspace returns to Step 2 (or Step 1 if Step 2 was skipped)
+- If none installed: Fails before wizard with actionable guidance
+
+**Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_mux_step()` function
+
+**Error Case (No Multiplexers):**
+
+If no multiplexer is detected, the command fails before the wizard launches:
+
+```text
+Error: No supported terminal multiplexer found.
+
+Agent Harbor requires one of: tmux, zellij, or GNU Screen.
+Please install at least one and re-run `ah onboard`.
+
+Install guides:
+ • tmux:   https://github.com/tmux/tmux/wiki/Installing
+ • zellij: https://zellij.dev/documentation/installation
+ • screen: available via your system package manager (e.g. apt install screen)
+```
+
+**Implementation:** `crates/ah-cli/src/onboard/mod.rs` - Precondition check
+
+**Config Persistence:**
+
+Saves to `~/.config/agent-harbor/config.toml`:
+
+```toml
+[general]
+multiplexer = "zellij"
+```
+
+#### Step 4: Agent Selection & Credential Setup (Mandatory, Skips Already-Synced Credentials)
+
+**Display:**
+
+```text
+┌─ Onboarding — Step 4/5 (required) ──────────────────┐
+│                                                      │
+│  Set up your coding agents                           │
+│                                                      │
+│  Select one or more agents to use with Agent Harbor.│
+│  Credentials synced from your vault are ready.       │
+│                                                      │
+│  ❯ ☑ Claude Code (v1.0) ✓ synced from vault          │
+│    ☑ Codex ✓ synced from vault                       │
+│    ☐ Copilot (v1.2.3) ✓ authenticated (local)        │
+│    ☐ Gemini ✗ not authenticated [i: import / a: auth]│
+│                                                      │
+│  ↑/↓ navigate  Space toggle  Enter confirm           │
+│  Backspace back                                      │
+└──────────────────────────────────────────────────────┘
+```
+
+**Visual Elements:**
+
+- **Cursor:** ❯ indicates current selection (Cyan, bold)
+- **Checkboxes:** ☐ (unselected), ☑ (selected)
+- **Selected agents:** Green text, bold
+- **Cursor on unselected:** Cyan text, bold
+- **Not cursor, not selected:** White text
+- **Synced from vault (`CredentialSource::VaultSynced`):** `" ✓ synced from vault"` suffix in Green, **pre-selected by default**
+- **Already in local registry (`CredentialSource::LocalRegistry`):** `" ✓ authenticated"` suffix in Green, **pre-selected by default**
+- **System credential available (`CredentialSource::SystemImportable`):** `" • local credentials found (press i to import)"` in Cyan/Yellow
+- **Not authenticated (`CredentialSource::None`):** `" ✗ not authenticated (press a to authenticate)"` suffix in Yellow, not selectable until authenticated
+- **Not installed:** Gray text with `"(not installed)"` suffix, not selectable
+- **Version:** Displayed in DarkGray when available
+
+**Smart-Skip Behavior for Already-Synced Credentials:**
+
+1. `detect_agents()` checks the Agent Harbor credential registry (`accounts.toml` + `keys/`) first,
+   which Step 1's post-login vault sync just populated via `vault_bridge::materialize_into_registry`.
+2. Any installed agent that already has a valid credential in the synced vault (`VaultSynced`) or
+   local registry (`LocalRegistry`) is marked `authenticated = true`, `already_synced = true`, and
+   **automatically pre-selected**.
+3. **No redundant import prompt:** For agents where `already_synced == true`, onboarding **skips**
+   importing from `~/.codex/auth.json`, `~/.claude/.credentials.json`, etc., even if those files
+   also exist on disk — avoiding duplicate account entries or unnecessary OS Keychain prompts for
+   credentials that were already imported and synced.
+4. For installed agents that are **not** yet in the synced vault (`already_synced == false`):
+   - If local system credentials exist (`CredentialSource::SystemImportable`), the user can import
+     them (`i`) or auto-import on toggle; the imported credential is also sealed into the vault
+     (`vault_bridge::seal_account_after_store`) so it syncs to the user's other machines.
+   - If no local system credentials exist (`CredentialSource::None`), the user can authenticate via
+     the provider web flow (`a`) or skip that agent.
+5. Multi-select with Space bar (checkboxes); at least one authenticated agent must be selected to
+   proceed.
+6. Backspace returns to Step 3.
+
+**Authentication Workflow (for Unsynced Agents Only):**
+
+Onboarding never requires users to pre-authenticate agents outside Agent Harbor before running
+`ah onboard`. When an installed agent is not already satisfied by Step 1's vault sync, the user can
+configure it directly in Step 4:
+
+1. Import from the user's system credential locations (only offered when `already_synced == false`
+   and system credentials exist).
+2. Re-authenticate through the provider web flow.
+3. Skip the agent for now.
+
+If no authenticated agents remain selected after the user skips or fails all authentication options,
+confirming Step 4 shows an inline error or, if the user exits without any authenticated agent:
+
+```text
+Error: No authenticated coding agent selected.
+
+The following agents are installed but not authenticated:
+  • Codex
+  • Gemini
+
+Sign in during Step 1 to sync your existing vault credentials, use Import / Authenticate in Step 4, or run:
+  ah credentials reauth <account> --method web
+```
+
+**Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_agent_step()`, `is_agent_selectable()`
+
+**Config Persistence:**
+
+```toml
+[general]
+agents = ["codex", "claude-code"]
+```
+
+#### Step 5: Browser Credential Migration (Optional, Skips Already-Synced Sessions)
+
+**Display:**
+
+This step is shown **only** when local browser profiles contain active AI service sessions that
+have **not** already been imported and synced via the user's vault.
+
+- When Step 1's vault sync materializes managed browser profiles (`default/browser-profile` or
+  account-specific profiles) that already hold active cookies for all AI services discovered in
+  local browsers, **Step 5 is automatically skipped** and the step counter adjusts dynamically
+  (e.g., Steps 1–4 show `1/4`..`4/4`).
+- When a local browser profile has a mix of already-synced services and newly discovered unsynced
+  services, already-synced services are annotated `(synced ✓)` and skipped during cookie migration,
+  while unsynced services remain selectable:
+
+```text
+┌─ Onboarding — Step 5/5 (optional) ─────────────────┐
+│                                                      │
+│  Import browser credentials                          │
+│                                                      │
+│  Select browser profiles to migrate new AI service   │
+│  cookies from (already-synced services are skipped). │
+│                                                      │
+│  ❯ ☑ Google Chrome / Default  [Gemini]               │
+│      (ChatGPT, Claude already synced from vault ✓)   │
+│    ☐ Firefox / default-release  [Grok]               │
+│                                                      │
+│  ↑/↓ navigate  Space toggle  Enter confirm/skip      │
+│  Backspace back                                      │
+└──────────────────────────────────────────────────────┘
+```
+
+**Visual Elements:**
+
+- **Cursor:** ❯ indicates current selection (Cyan, bold)
+- **Checkboxes:** ☐ (unselected), ☑ (selected, Green + bold)
+- **Browser/Profile name:** White text (Cyan+bold when cursor is on it)
+- **Unsynced service tags:** Cyan/White text in brackets showing AI services with new local cookies not yet in the synced vault
+- **Already-synced note:** DarkGray/Green note listing services skipped because they are already present in the synced agent browser profile
+
+**Smart-Skip Behavior for Browser Credentials:**
+
+- Scans installed browsers via `discover_browsers()` from `browser-credentials-migration`
+- For each profile, reads cookies using `CookieReader` to detect active AI sessions across four AI
+  service domain groups:
+  - **ChatGPT**: `.chatgpt.com`, `.openai.com`
+  - **Claude**: `.claude.ai`
+  - **Gemini**: `.google.com`
+  - **Grok**: `.x.com`, `.twitter.com`, `.grok.com`
+- Compares discovered service domains against the cookies already present in Agent Harbor's managed
+  browser profiles (`~/.local/share/agent-browser-profiles/`) materialized by Step 1's vault sync:
+  - Any service that already has valid session cookies in the synced agent browser profile sets
+    `ServiceCookieStatus { service, has_cookies: true, already_synced: true }`.
+  - Only profiles with at least one service where `has_cookies && !already_synced` are shown in
+    Step 5.
+  - If zero profiles have unsynced services, Step 5 is omitted from `StepPlan` altogether.
+- Multi-select with Space bar (checkboxes)
+- Enter with no selection skips migration (step is optional)
+- Enter with selections migrates only unsynced service cookies to
+  `~/.local/share/agent-browser-profiles/default/browsers/chromium/Default/`, seals the updated
+  browser profile into the vault (`vault_bridge::seal_browser_profile`), and advances to Completion
+- Backspace returns to Step 4
+
+**Migration Process:**
+
+When the user confirms selected profiles:
+
+1. For each selected profile, determine the source browser family (Chromium or Firefox)
+2. Create a `CookieReader` for the source profile
+3. Create a `ChromiumCookieWriter` for the agent browser profile
+4. Call `migrate_cookies()` with the unsynced AI service domains
+5. If the user is signed in with an unlocked vault, seal and push the updated browser profile into
+   the vault so other machines receive the newly imported cookies too
+6. Collect `MigrationReport` results (cookies written, skipped, warnings)
+7. Display results on the Completion screen
+
+**Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_browser_step()`, `handle_browser_key()`
+
+**Shared Backend:** `crates/ah-core/src/onboard/detection.rs` - `detect_browser_profiles()`, `migrate_browser_cookies()`
+
 #### Step Numbering
 
-Steps 1 and 2 are always shown. Step 3 (browser credentials) is shown only when
-profiles with AI-service cookies exist. Step 4 is shown unless a platform
-session already exists (a re-run after signing in skips it). Step 5 is shown
-unless **both** of its checkboxes would be unavailable — that is, autostart is
-`unsupported` on this platform _and_ the user is not signed in. A single
-unavailable checkbox is rendered in its disabled form with the reason rather
-than silently dropped, because a hidden control is indistinguishable from a
-missing feature. The counter is computed from the steps that will actually run,
-so a Linux user with no browser profiles who skipped sign-in on a platform
-without autostart support sees "1/2" and "2/2".
+The step plan (`StepPlan`) is computed in the following canonical order and dynamically re-evaluated
+after Step 1 (Connect & Vault Sync) completes:
+
+1. **Step 1 (Connect to Agent Harbor & Sync Vault):** Shown unless a platform session already
+   exists (or the user previously skipped sign-in on an earlier run).
+2. **Step 2 (How Agent Harbor Runs on This Computer):** Shown unless **both** of its checkboxes
+   would be unavailable (i.e. autostart is `unsupported` on this platform _and_ the user is not
+   signed in). A single unavailable checkbox is rendered in its disabled form with the reason rather
+   than silently dropped.
+3. **Step 3 (Terminal Multiplexer Selection):** Always shown in TUI onboarding.
+4. **Step 4 (Agent Selection & Credential Setup):** Always shown in TUI onboarding (with
+   vault-synced agents pre-selected and their local credential import skipped).
+5. **Step 5 (Browser Credential Migration):** Shown only when local browser profiles have AI
+   service cookies that are **not** already present in the synced agent browser profile.
+
+Because Step 1's vault sync can materialize browser profiles that cover all local browser cookies,
+`StepPlan` recomputes the remaining step count immediately after Step 1 settles.
 
 #### Completion Screen
 
@@ -905,21 +1115,22 @@ After selections are confirmed, the wizard shows a completion screen:
 │  You are all set! ✅                                 │
 │                                                      │
 │                                                      │
+│     Agent Harbor Account                             │
+│        alice@example.com — 4 machines in your fleet  │
+│        2 agent credentials & 1 browser profile synced│
+│                                                      │
+│     This Computer                                    │
+│        Starts automatically · accepts remote tasks   │
+│                                                      │
 │     Multiplexer                                      │
 │        tmux                                          │
 │                                                      │
 │     Agents                                           │
-│        Claude Code                                   │
-│        Codex                                         │
+│        Claude Code (synced from vault)               │
+│        Codex (synced from vault)                     │
 │                                                      │
 │     Browser Credentials                              │
-│        12 cookies migrated, 0 skipped                │
-│                                                      │
-│     Agent Harbor Account                             │
-│        alice@example.com — 4 machines in your fleet  │
-│                                                      │
-│     This Computer                                    │
-│        Starts automatically · accepts remote tasks   │
+│        Already synced from vault (0 local migrated)  │
 │                                                      │
 │  Next steps:                                         │
 │     Run `ah tui`                                     │
@@ -942,36 +1153,39 @@ You are all set! ✅
 Next steps: Run `ah tui`
 ```
 
-**Implementation:** `crates/ah-cli/src/onboard/wizard.rs:673-762` - `render_complete()`
+When onboarding was triggered automatically on first use of `ah`, `ah tui`, or `ah webui`, exiting
+the completion screen immediately launches the requested TUI or WebUI session.
+
+**Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_complete()`
 
 ### Re-Running Behavior
 
 Running `ah onboard` after initial configuration exists:
 
 - Reads existing config and pre-selects previous choices
+- If already signed in, runs a non-blocking vault pull before entering the wizard so any credentials
+  added on other machines are reflected immediately, and skips Step 1 (Connect)
 - Multiplexer: Pre-selected with ◉ indicator
-- Agents: Previously selected agents have ☑ checkboxes
+- Agents: Previously selected and vault-synced agents have ☑ checkboxes
 - User can change selections freely
-- Updates config file on completion (overwrites previous)
-- Shows same wizard flow with current selections highlighted
+- Updates config file and `[onboarding]` completion timestamp on completion
 
-**Implementation:** `crates/ah-cli/src/onboard/wizard.rs:58-94` - `WizardState::new()` with defaults
+**Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `WizardState::new()` with defaults
 
 ### Error Handling
 
-| Error Condition                  | Behavior                                                                                                  |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| No multiplexer installed         | Fail before wizard with install guidance (tmux/zellij/screen) - `mod.rs:56-67`                            |
-| No agents installed              | Fail before wizard with install guidance (list supported agents) - `mod.rs:69-82`                         |
-| No authenticated agents          | Fail before wizard, list installed-but-not-authenticated agents - `mod.rs:84-101`                         |
-| User selects zero agents         | Show error message in red: "Please select at least one agent (use Space to toggle)" - `wizard.rs:298-301` |
-| User presses Esc/Ctrl-C          | Cancel wizard, print "Onboarding cancelled." and exit - `wizard.rs:196-202`, `mod.rs:116-119`             |
-| User presses Backspace on Step 2 | Return to Step 1 (multiplexer selection) - `wizard.rs:307-310`                                            |
-| Config write fails               | Show error with config path and manual edit instructions - `mod.rs:124-130`                               |
-| Terminal too small               | Wizard still renders but may truncate (ratatui handles gracefully)                                        |
-| Non-interactive terminal         | Wizard requires interactive TTY - will fail if stdin is not a terminal                                    |
-| Config write failure             | Fail with actionable error (check permissions)                                                            |
-| User presses Esc                 | Cancel wizard, exit with message "Setup cancelled"                                                        |
+| Error Condition                            | Behavior                                                                                                      |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| No multiplexer installed                   | Fail before wizard with install guidance (tmux/zellij/screen) - `mod.rs`                                      |
+| No agents installed                        | Fail before wizard with install guidance (list supported agents) - `mod.rs`                                   |
+| Zero agents authenticated before Step 1    | **Allowed** — wizard starts at Step 1 (Connect & Vault Sync) so vault sync or Step 4 in-wizard auth can run   |
+| Vault sync fails or vault locked on Step 1 | Non-fatal warning shown; sign-in still succeeds and Steps 4–5 fall back to local credential detection/import  |
+| User selects zero agents in Step 4         | Show error message in red: "Please select at least one agent (use Space to toggle)"                           |
+| User presses Esc/Ctrl-C                    | Cancel wizard, print "Onboarding cancelled." and exit without setting `[onboarding].completed`                |
+| User presses Backspace                     | Return to the previous active step in `StepPlan`                                                              |
+| Config write fails                         | Show error with config path and manual edit instructions                                                      |
+| Terminal too small                         | Wizard still renders but may truncate (ratatui handles gracefully)                                            |
+| Non-interactive terminal                   | `ah onboard` requires interactive TTY; automatic first-use trigger is bypassed when stdin/stdout is not a TTY |
 
 ---
 
@@ -979,7 +1193,7 @@ Running `ah onboard` after initial configuration exists:
 
 ### Overview
 
-The Electron GUI wizard provides a graphical onboarding experience for users who install via DMG download or `brew install --cask`. It handles platform-specific setup (daemon, FSKit) in addition to agent configuration.
+The Electron GUI wizard provides a graphical onboarding experience for users who install via DMG download or `brew install --cask`. On first launch (`onboarding_completed == false`), it opens automatically and guides the user through signing in and syncing their vault first, configuring resident modes and platform components (daemon, FSKit on macOS), and setting up any remaining unsynced agent or browser credentials.
 
 **Key Differences from TUI:**
 
@@ -990,7 +1204,7 @@ The Electron GUI wizard provides a graphical onboarding experience for users who
 
 ### Wizard Module Structure
 
-**Location:** `electron-app/src/main/onboarding-wizard/`
+**Location:** `electron-app/src/main/onboarding-wizard/` (and commercial WebUI onboarding components)
 
 **Files:**
 
@@ -999,67 +1213,203 @@ The Electron GUI wizard provides a graphical onboarding experience for users who
 - `wizard-api-client.ts` - REST API client for backend calls
 - **Renderer components (SolidJS):**
   - `welcome-screen.tsx`
+  - `connect-account-screen.tsx` (Sign In + immediate Vault Sync)
+  - `run-modes-screen.tsx` (Autostart + Accept Remote Tasks)
   - `system-setup-screen.tsx` (macOS only - daemon + CLI symlink)
   - `fskit-activation-screen.tsx` (macOS only)
-  - `agent-setup-screen.tsx`
+  - `agent-setup-screen.tsx` (skips importing credentials already synced from vault)
+  - `browser-migration-screen.tsx` (skips cookies/profiles already synced from vault)
   - `completion-screen.tsx`
 
 ### Wizard Flow
 
-The wizard adapts based on platform and existing state:
+The wizard adapts based on platform, login/vault-sync state, and existing configuration:
 
-| Step               | Platform | Condition                                      | Skippable                 |
-| ------------------ | -------- | ---------------------------------------------- | ------------------------- |
-| 1. Welcome         | All      | Always shown                                   | No                        |
-| 2. System Setup    | macOS    | If daemon not installed OR CLI symlink missing | No                        |
-| 3. FSKit Activate  | macOS    | If extension not activated                     | No                        |
-| 4. Agent Setup     | All      | Always shown                                   | No                        |
-| 5. Connect Account | All      | If no platform session exists                  | Yes (recommended)         |
-| 6. Run Modes       | All      | If either resident-mode control is available   | Yes (both default **on**) |
-| 7. Completion      | All      | Always shown                                   | No                        |
+| Step                        | Platform | Condition                                                          | Skippable                 |
+| --------------------------- | -------- | ------------------------------------------------------------------ | ------------------------- |
+| 1. Welcome                  | All      | Always shown                                                       | No                        |
+| 2. Connect Account & Sync   | All      | If no platform session exists                                      | Yes (recommended)         |
+| 3. Run Modes                | All      | If either resident-mode control is available                       | Yes (both default **on**) |
+| 4. System Setup             | macOS    | If daemon not installed OR CLI symlink missing                     | No                        |
+| 5. FSKit Activate           | macOS    | If extension not activated                                         | No                        |
+| 6. Agent Setup              | All      | Always shown (pre-selects vault-synced agents, skips their import) | No                        |
+| 7. Browser Cookie Migration | All      | If local browser profiles have AI cookies not yet in synced vault  | Yes (optional)            |
+| 8. Completion               | All      | Always shown                                                       | No                        |
 
 **Progress Indicator:**
 
-Displays "Step X of Y" where Y is calculated dynamically based on platform and skip conditions.
+Displays "Step X of Y" where Y is calculated dynamically based on platform and skip conditions (and updated after Step 2's vault sync if synced browser sessions make Step 7 unnecessary).
 
 Example:
 
-- macOS (full flow): "Step 1 of 7", "Step 2 of 7", ..., "Step 7 of 7"
-- macOS (daemon already installed): "Step 1 of 6", ..., "Step 6 of 6" (skips daemon)
-- macOS (already signed in, both modes already on): "Step 1 of 5" (skips both new steps)
-- Linux: "Step 1 of 5" (skips daemon and FSKit)
+- macOS (fresh install, local browser has unsynced cookies): "Step 1 of 8", ..., "Step 8 of 8"
+- macOS (user signs in at Step 2 and vault sync already covers all browser cookies, daemon installed by pkg): skips Daemon and Browser Migration → "Step 1 of 6", ..., "Step 6 of 6"
+- Linux (user signs in at Step 2, vault sync covers browser cookies): skips macOS steps and Browser Migration → "Step 1 of 5", ..., "Step 5 of 5"
 
 ### Step-by-Step Details
 
 #### Step 1: Welcome Screen
 
-**Purpose:** Introduce Agent Harbor and explain setup process.
+**Purpose:** Introduce Agent Harbor and explain the setup process.
 
 **UI Elements:**
 
 - Agent Harbor logo (centered)
 - Welcome message: "Welcome to Agent Harbor"
 - Brief description: "Let's set up your AI coding environment. This wizard will guide you through:"
+  - Connecting your Agent Harbor account and syncing your credential vault
+  - Choosing how Agent Harbor runs on this computer
   - Platform setup (macOS only)
-  - Agent configuration
-  - Credential management
+  - Coding agent & browser credential setup (automatically skipping credentials already in your vault)
 - "Get Started" button (primary action)
 - "Exit" button (secondary action)
 
 **Behavior:**
 
-- No detection or configuration
-- "Get Started" → Proceed to next step
+- No blocking detection or configuration
+- "Get Started" → Proceed to Step 2 (Connect Account & Sync)
 - "Exit" → Close wizard window
 
-#### Step 2: System Setup (macOS only)
+#### Step 2: Connect Account & Sync Vault
+
+**Purpose:** Sign the user in to Agent Harbor as the very first configuration action so this machine
+joins their fleet, becomes reachable from the central WebUI, and **immediately synchronizes their
+existing account data and E2E-encrypted credential vault** before agent or browser setup runs.
+
+**Trigger Condition:** No platform session exists
+(`GET /api/onboard/status` → `platformConnection.signedIn == false`). If a platform session already
+exists when the wizard starts, the backend triggers a background vault pull on initialization and
+skips directly to Step 3.
+
+**UI Elements:**
+
+- **Title:** "Connect your Agent Harbor account"
+- **Description:**
+
+  > Sign in to sync your existing coding-agent credentials and browser sessions from your
+  > end-to-end encrypted vault, and to control every agent you run — on this machine and on every
+  > other machine you use — from one web dashboard.
+  >
+  > This machine joins your fleet automatically once you sign in, and any credentials already in
+  > your account will be configured automatically.
+
+- **Server selector:** collapsed by default, showing `agent-harbor.com`.
+  Expanding it reveals a URL field for self-hosted and enterprise deployments.
+- **Buttons:**
+  - "Sign in or create an account" (primary)
+  - "Not now — set up locally" (secondary — proceeds local-only)
+
+**Flow:**
+
+1. User clicks the primary button.
+2. Renderer calls `POST /api/onboard/sign-in`. In `browser` mode the main
+   process opens a dedicated provider-auth `BrowserWindow` on the platform
+   sign-in page (the same primitive and profile rules as
+   §_Provider Auth Windows and Browser Profiles_); in `device-code` mode the
+   wizard displays the verification URL and user code with a copy button.
+3. Renderer polls `GET /api/onboard/sign-in/status` until `signed_in` or the
+   flow expires, showing a spinner and a "Cancel" affordance.
+4. As soon as sign-in completes, the backend unlocks the vault (using OS keystore / passkey /
+   passphrase) and executes `sync_account_vault_after_sign_in()`, pulling and materializing all
+   synced agent credentials (`accounts.toml` + `keys/`) and browser session bundles (`default` and
+   named Agent Browser Profiles).
+5. On success, the step swaps to a confirmation panel reporting the account, the fleet state, and
+   the vault sync summary:
+   - `Signed in as <account> — this machine joined your fleet (N machines connected).`
+   - `Synced M agent credentials (Codex, Claude Code) and K browser sessions from your vault.`
+6. If `enrollment.state` is `denied`, show the policy explanation
+   (see the TUI step above) and continue; sign-in and vault sync still succeeded.
+7. If `enrollment.state` is `connecting` after ~10 s, continue anyway and let
+   the main window's connection indicator carry the rest. Onboarding must not
+   block on a background network operation.
+
+**Anti-requirement:** the GUI MUST NOT display an executor id, a bootstrap
+token, a QUIC URL, or an "enroll this machine" button anywhere in this flow.
+Those are implementation details of
+[Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)
+and surfacing them reintroduces exactly the ceremony this design removes. The
+fleet view in the main window is where machines are managed after the fact.
+
+**State Persistence:**
+
+```json
+{
+  "onboarding": {
+    "signInAttempted": true,
+    "signedIn": true,
+    "signInSkipped": false,
+    "vaultSynced": true
+  }
+}
+```
+
+#### Step 3: How Agent Harbor Runs on This Computer
+
+**Purpose:** Present the two resident-mode choices — whether Agent Harbor starts
+with the computer, and whether work can be sent to this computer — on one
+screen, both on by default.
+
+**Trigger Condition:** at least one of the two controls is available. That is,
+`autostart.supported == true` **or** a platform session exists. Neither control
+is silently omitted when merely unavailable; see the disabled states below.
+
+**UI Elements:**
+
+- **Title:** "How should Agent Harbor run on this computer?"
+- **Toggle 1 — on by default:** "Start Agent Harbor automatically when this
+  computer starts"
+  - Helper: "Keeps your shortcuts, the menu-bar icon, and your running sessions
+    available without opening a terminal first."
+  - Disabled state (`autostart.supported == false`): shown greyed with "Not
+    available on this system."
+- **Toggle 2 — on by default:** "Let me start tasks on this computer from
+  anywhere"
+  - Helper: "Adds this computer to your fleet on agent-harbor.com, so you can
+    start and attach to agent sessions here from the web dashboard or from
+    another machine. Only you can do this, until you choose to share the
+    computer with a team."
+  - Disabled state (not signed in): shown greyed with "Sign in to enable", plus
+    a link back to Step 2.
+- **Footer note:** "You can change both of these later in Settings."
+- **Buttons:** "Continue" (primary), "Back" (secondary)
+
+**Behavior:**
+
+1. "Continue" posts the resolved mode set once to `POST /api/onboard/modes`.
+2. **No elevation.** Neither toggle triggers an admin prompt. A platform that would require
+   elevation for a per-user login registration reports `supported: false` and
+   the first toggle renders disabled rather than escalating.
+3. On Linux with lingering disabled, an inline note explains that Agent Harbor
+   will start at login rather than at boot, and shows `loginctl enable-linger`
+   as copyable text. The wizard does not run it.
+4. A failure on either mode is surfaced, leaves that toggle off, and still
+   allows "Continue". On-demand spawn keeps every local feature working, so
+   both-off is a supported configuration and no later screen may nag about it.
+
+**Anti-requirement:** this step MUST NOT describe the second toggle in terms of
+remote control of the machine, and MUST NOT surface the enrollment mechanism
+(executor id, bootstrap token, QUIC gateway, SVID). The rationale is the same
+one that governs the TUI wording — see §_Wording requirements_ under TUI Step 2.
+
+**State Persistence:**
+
+```json
+{
+  "onboarding": {
+    "autostartEnabled": true,
+    "acceptRemoteTasksEnabled": true
+  }
+}
+```
+
+#### Step 4: System Setup (macOS only)
 
 **Purpose:** Install `ah-fs-snapshots-daemon` as a LaunchDaemon and create CLI symlink.
 
 **Trigger Conditions:**
 
 - Platform is macOS
-- Daemon not installed OR CLI symlink missing (checked via REST API: `GET /api/onboard/daemon-status`)
+- Daemon not installed OR CLI symlink missing (checked via REST API: `GET /api/onboard/status`)
 
 **Detection:**
 
@@ -1136,19 +1486,19 @@ Stored in electron-store:
   "onboarding": {
     "daemonInstallAttempted": true,
     "daemonInstallSucceeded": true,
-    "lastCheckTime": "2026-03-11T10:30:00Z"
+    "lastCheckTime": "2026-10-22T10:30:00Z"
   }
 }
 ```
 
-#### Step 3: FSKit Extension Activation (macOS only)
+#### Step 5: FSKit Extension Activation (macOS only)
 
 **Purpose:** Guide user through FSKit system extension activation.
 
 **Trigger Conditions:**
 
 - Platform is macOS 15.4+
-- FSKit extension not activated (checked via REST API: `GET /api/onboard/fskit-status`)
+- FSKit extension not activated (checked via REST API: `GET /api/onboard/status`)
 
 **UI Elements:**
 
@@ -1168,14 +1518,14 @@ Stored in electron-store:
   4. Return to this wizard once approved
 
 - **Buttons:**
-  - "Activate Extension" (primary action, spawns activation utility)
+  - "Activate Extension" (primary action, calls `POST /api/onboard/enable-fskit` or spawns activation utility)
   - "Learn More" (opens documentation)
   - "I've Already Activated" (re-checks activation status)
 
 **Activation Flow:**
 
 1. User clicks "Activate Extension"
-2. Spawn activation utility: `<app-bundle>/Contents/MacOS/activate-system-extension`
+2. Call `POST /api/onboard/enable-fskit` (or spawn activation utility)
 3. Show polling UI: "Waiting for extension activation..."
 4. Poll activation status every 2 seconds (up to 5 minutes timeout)
 5. Display visual feedback:
@@ -1186,10 +1536,6 @@ Stored in electron-store:
    - Proceed to next step
 7. On timeout:
    - Offer "Continue Checking" or "Skip for Now"
-
-**Why Manual Activation?**
-
-macOS security model prevents programmatic activation of system extensions. Even with `sudo`, user must manually approve in System Settings. This is by design (Apple security requirement).
 
 **State Persistence:**
 
@@ -1202,9 +1548,11 @@ macOS security model prevents programmatic activation of system extensions. Even
 }
 ```
 
-#### Step 4: Agent Setup
+#### Step 6: Agent Setup (Skips Already-Synced Credentials)
 
-**Purpose:** Detect and configure AI coding agents.
+**Purpose:** Detect and configure AI coding agents, automatically pre-selecting agents whose
+credentials were already synced from the user's vault in Step 2 and skipping redundant local
+credential imports.
 
 **UI Elements:**
 
@@ -1212,32 +1560,35 @@ macOS security model prevents programmatic activation of system extensions. Even
 - **Description:**
 
   > Select the AI coding agents you want to use with Agent Harbor.
-  > At least one agent is required.
+  > Agents whose credentials were synced from your vault are already authenticated and selected.
 
 - **Agent List (Multiselect Checkboxes):**
 
   For each detected agent:
 
-  ```
-  ☑ Codex                           [Authenticated ✓]
-  ☐ Claude Code                     [Not authenticated] [Import Credentials]
+  ```text
+  ☑ Codex                           [Synced from Vault ✓]
+  ☑ Claude Code                     [Synced from Vault ✓]
   ☐ GitHub Copilot                  [Not installed]
-  ☐ Gemini Code Assist              [Not authenticated] [Authenticate]
+  ☐ Gemini Code Assist              [Not authenticated] [Import Credentials] [Authenticate]
   ```
 
   **Status Indicators:**
-  - **Authenticated ✓** (green): Agent installed and credentials available
-  - **Not authenticated**: Agent installed but no credentials
+  - **Synced from Vault ✓** (`credential_source == "vault-synced"`, green): Agent installed and credentials already synchronized from the user's vault; **Import Credentials** is hidden/skipped automatically
+  - **Authenticated ✓** (`credential_source == "local-registry"`, green): Agent installed and credentials already present in local AH registry; **Import Credentials** is hidden/skipped automatically
+  - **Not authenticated**: Agent installed but not yet in Agent Harbor's credential registry
   - **Not installed** (gray): Agent binary not found on system
 
-- **Action Buttons (Per Agent):**
-  - **Import Credentials**: Shows if agent not authenticated and credentials exist in system
+- **Action Buttons (Per Unsynced Agent Only):**
+  - **Import Credentials**: Shown **only** when `already_synced == false` and credentials exist in
+    local system locations (`credential_source == "system-importable"`):
     - Codex: Check `~/.codex/auth.json` or `$CODEX_HOME`
-    - Claude: Check macOS Keychain or `~/.config/claude/`
+    - Claude: Check macOS Keychain or `~/.config/claude/` / `~/.claude/.credentials.json`
     - Cursor: Check application database
     - Gemini: Check `~/.gemini/google_accounts.json`, `~/.gemini/oauth_creds.json`, and
       `~/.gemini/settings.json`
-  - **Authenticate**: Shows if agent not authenticated and no system credentials
+  - **Authenticate**: Shown when `already_synced == false` (or as secondary "Add another account"
+    action):
     - Starts `ah credentials reauth <account> --method web --browser-profile <profile>` through
       `POST /api/onboard/reauth-provider`
     - Shows a provider-auth browser window when the user is not logged in or a 2FA/CAPTCHA/account
@@ -1250,20 +1601,20 @@ macOS security model prevents programmatic activation of system extensions. Even
 
 **Behavior:**
 
-1. On load: Call `GET /api/onboard/agents` to populate list
-2. Pre-select agents that are already authenticated
+1. On load: Call `GET /api/onboard/status` to populate the agent list (which reflects any
+   credentials materialized during Step 2's vault sync)
+2. Pre-select agents that are already authenticated (`already_synced == true`)
 3. User toggles checkboxes to select agents
-4. For unauthenticated agents:
-   - **Import Credentials** button: Calls `POST /api/onboard/import-credentials`
-     - Success: Updates checkbox to show "Authenticated ✓"
+4. For agents not yet synced (`already_synced == false`):
+   - **Import Credentials** button: Calls `POST /api/onboard/import-credentials`, which imports the
+     local credential into `accounts.toml` and seals it into the vault (`seal_account_after_store`)
+     so it syncs to the user's other machines
+     - Success: Updates badge to show "Authenticated ✓"
      - Failure: Shows error dialog with manual auth instructions
-   - **Authenticate** button: Opens agent's authentication flow
-     - Runs the agent's native login command in an isolated acquisition HOME
-     - Routes provider browser pages through the selected Agent Harbor browser profile
-     - On return: Re-query `GET /api/onboard/agents` to check if now authenticated
+   - **Authenticate** button: Opens agent's authentication flow via `POST /api/onboard/reauth-provider`
 5. User clicks "Continue": Validate at least one agent selected
-6. Call `POST /api/onboard/select` with selected agent list
-7. Proceed to completion screen
+6. Call `POST /api/onboard/select-tools` with selected agent list
+7. Proceed to Step 7 (if unsynced browser cookies exist) or Step 8 (Completion)
 
 **Credential Import Details:**
 
@@ -1304,10 +1655,11 @@ pair is being authenticated or create a new profile per account. A profile must 
 shared between unrelated provider accounts, because cookies can make the provider issue tokens for
 the wrong subscription account.
 
-When the selected profile is already logged in, the provider-auth window may remain hidden and
-close automatically after the native login callback succeeds. When the provider requires password,
-SSO, 2FA, CAPTCHA, account selection, or consent, the same window is shown to the user and remains
-interactive until the native login command exits or the timeout elapses.
+When the selected profile is already logged in (for example, because Step 2's vault sync
+materialized the user's `SessionBundle` / browser profile cookies), the provider-auth window may
+remain hidden and close automatically after the native login callback succeeds. When the provider
+requires password, SSO, 2FA, CAPTCHA, account selection, or consent, the same window is shown to the
+user and remains interactive until the native login command exits or the timeout elapses.
 
 **State Persistence:**
 
@@ -1320,133 +1672,25 @@ interactive until the native login command exits or the timeout elapses.
 }
 ```
 
-#### Step 5: Connect Account
+#### Step 7: Browser Credential Migration (Optional, Skips Already-Synced Sessions)
 
-**Purpose:** Sign the user in to Agent Harbor so this machine joins their fleet
-and every session they run becomes reachable from the central WebUI.
+**Purpose:** Migrate AI service cookies (`ChatGPT`, `Claude`, `Gemini`, `Grok`) from local browsers
+into the Agent Harbor browser profile, **automatically skipping** any services or profiles whose
+sessions were already imported and synced from the user's vault in Step 2.
 
-**Trigger Condition:** No platform session exists
-(`GET /api/onboard/status` → `platform.signed_in == false`).
-
-**UI Elements:**
-
-- **Title:** "Control every agent from one place"
-- **Description:**
-
-  > Sign in to Agent Harbor to reach every agent you run — on this machine and
-  > on every other machine you use — from one web dashboard. You can start a
-  > task from your phone, watch it from your laptop, and attach to its terminal
-  > from anywhere.
-  >
-  > This machine joins your fleet automatically once you sign in. There is
-  > nothing to configure.
-
-- **Server selector:** collapsed by default, showing `agent-harbor.com`.
-  Expanding it reveals a URL field for self-hosted and enterprise deployments.
-- **Buttons:**
-  - "Sign in or create an account" (primary)
-  - "Not now" (secondary — proceeds local-only)
+**Trigger Condition:** `GET /api/onboard/browser-profiles` returns at least one profile with an AI
+service where `has_cookies == true && already_synced == false`. If all discovered local browser
+cookies are already covered by synced vault browser profiles, **this step is skipped automatically**.
 
 **Flow:**
 
-1. User clicks the primary button.
-2. Renderer calls `POST /api/onboard/sign-in`. In `browser` mode the main
-   process opens a dedicated provider-auth `BrowserWindow` on the platform
-   sign-in page (the same primitive and profile rules as
-   §_Provider Auth Windows and Browser Profiles_); in `device-code` mode the
-   wizard displays the verification URL and user code with a copy button.
-3. Renderer polls `GET /api/onboard/sign-in/status` until `signed_in` or the
-   flow expires, showing a spinner and a "Cancel" affordance.
-4. On success, the step swaps to a confirmation panel reporting the account and
-   the fleet state the daemon's reconciliation produced:
-   `Signed in as <account> — this machine joined your fleet (N machines connected).`
-5. If `enrollment.state` is `denied`, show the policy explanation
-   (see the TUI step above) and continue; sign-in still succeeded.
-6. If `enrollment.state` is `connecting` after ~10 s, continue anyway and let
-   the main window's connection indicator carry the rest. Onboarding must not
-   block on a background network operation.
+1. Displays discovered browser profiles and highlights only unsynced AI services (while noting any
+   services already synced from the vault).
+2. Confirming calls `POST /api/onboard/migrate-cookies` for selected profiles, which migrates only
+   unsynced service cookies and seals the updated browser profile into the vault.
+3. "Skip" advances directly to Step 8 (Completion).
 
-**Anti-requirement:** the GUI MUST NOT display an executor id, a bootstrap
-token, a QUIC URL, or an "enroll this machine" button anywhere in this flow.
-Those are implementation details of
-[Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)
-and surfacing them reintroduces exactly the ceremony this design removes. The
-fleet view in the main window is where machines are managed after the fact.
-
-**State Persistence:**
-
-```json
-{
-  "onboarding": {
-    "signInAttempted": true,
-    "signedIn": true,
-    "signInSkipped": false
-  }
-}
-```
-
-#### Step 6: How Agent Harbor Runs on This Computer
-
-**Purpose:** Present the two resident-mode choices — whether Agent Harbor starts
-with the computer, and whether work can be sent to this computer — on one
-screen, both on by default.
-
-**Trigger Condition:** at least one of the two controls is available. That is,
-`autostart.supported == true` **or** a platform session exists. Neither control
-is silently omitted when merely unavailable; see the disabled states below.
-
-**UI Elements:**
-
-- **Title:** "How should Agent Harbor run on this computer?"
-- **Toggle 1 — on by default:** "Start Agent Harbor automatically when this
-  computer starts"
-  - Helper: "Keeps your shortcuts, the menu-bar icon, and your running sessions
-    available without opening a terminal first."
-  - Disabled state (`autostart.supported == false`): shown greyed with "Not
-    available on this system."
-- **Toggle 2 — on by default:** "Let me start tasks on this computer from
-  anywhere"
-  - Helper: "Adds this computer to your fleet on agent-harbor.com, so you can
-    start and attach to agent sessions here from the web dashboard or from
-    another machine. Only you can do this, until you choose to share the
-    computer with a team."
-  - Disabled state (not signed in): shown greyed with "Sign in to enable", plus
-    a link back to Step 5.
-- **Footer note:** "You can change both of these later in Settings."
-- **Buttons:** "Continue" (primary), "Back" (secondary)
-
-**Behavior:**
-
-1. "Continue" posts the resolved mode set once to `POST /api/onboard/modes`.
-2. **No elevation.** Neither toggle triggers an admin prompt. The privileged
-   work — system services, the snapshot daemon, the FSKit extension — already
-   happened during install or in Steps 2–3. A platform that would require
-   elevation for a per-user login registration reports `supported: false` and
-   the first toggle renders disabled rather than escalating.
-3. On Linux with lingering disabled, an inline note explains that Agent Harbor
-   will start at login rather than at boot, and shows `loginctl enable-linger`
-   as copyable text. The wizard does not run it.
-4. A failure on either mode is surfaced, leaves that toggle off, and still
-   allows "Continue". On-demand spawn keeps every local feature working, so
-   both-off is a supported configuration and no later screen may nag about it.
-
-**Anti-requirement:** this step MUST NOT describe the second toggle in terms of
-remote control of the machine, and MUST NOT surface the enrollment mechanism
-(executor id, bootstrap token, QUIC gateway, SVID). The rationale is the same
-one that governs the TUI wording — see §_Wording requirements_ under TUI Step 5.
-
-**State Persistence:**
-
-```json
-{
-  "onboarding": {
-    "autostartEnabled": true,
-    "acceptRemoteTasksEnabled": true
-  }
-}
-```
-
-#### Step 7: Completion Screen
+#### Step 8: Completion Screen
 
 **Purpose:** Confirm setup complete and suggest next actions.
 
@@ -1461,9 +1705,12 @@ one that governs the TUI wording — see §_Wording requirements_ under TUI Step
   > Configuration saved to:
   > `~/.config/agent-harbor/config.toml`
   >
+  > Account & Vault:
+  > • `alice@example.com` (2 agent credentials & 1 browser profile synced)
+  >
   > Selected agents:
-  > • Codex (authenticated)
-  > • Claude Code (authenticated)
+  > • Codex (synced from vault)
+  > • Claude Code (synced from vault)
 
 - **Next Steps:**
 
@@ -1473,12 +1720,14 @@ one that governs the TUI wording — see §_Wording requirements_ under TUI Step
   > • Explore the documentation
 
 - **Buttons:**
-  - "Launch Agent Harbor" (primary action, opens main window)
-  - "Close" (secondary action, closes wizard window)
+  - "Launch Agent Harbor" (primary action, calls `POST /api/onboard/complete` and opens main window)
+  - "Close" (secondary action, calls `POST /api/onboard/complete` and closes wizard window)
 
 **Behavior:**
 
-- Mark onboarding as complete in electron-store
+- Calls `POST /api/onboard/complete`, which writes `[onboarding].completed = true`, `completed_at`,
+  and `version` to `~/.config/agent-harbor/config.toml`
+- Marks onboarding as complete in electron-store
 - "Launch Agent Harbor" → Close wizard, open main window
 - "Close" → Close wizard window only
 
@@ -1488,37 +1737,42 @@ one that governs the TUI wording — see §_Wording requirements_ under TUI Step
 {
   "onboarding": {
     "completed": true,
-    "completedAt": "2026-03-11T10:35:00Z"
+    "completedAt": "2026-10-22T10:35:00Z"
   }
 }
 ```
 
 ### Design Principles
 
-1. **Smart Skipping**: Already-completed steps are automatically skipped
+1. **Login & Vault Sync First**: Sign in at the start of onboarding so existing account data,
+   coding-agent credentials, and browser sessions are synchronized before local credential import steps run
+2. **Smart Skipping**: Already-completed steps and already-synced credentials are automatically skipped
+   - Already signed in → Skip Connect step (still runs background vault pull)
+   - Credentials already in synced vault → Pre-select agents and skip local credential import
+   - Browser cookies already in synced vault → Skip those services (and skip Browser Migration step if all services are covered)
    - Daemon installed → Skip daemon step
    - FSKit activated → Skip FSKit step
    - Config exists → Pre-populate selections
 
-2. **Platform-Aware**: macOS-only steps hidden on Linux/Windows
+3. **Platform-Aware**: macOS-only steps hidden on Linux/Windows
    - Daemon installation: macOS only
    - FSKit activation: macOS 15.4+ only
 
-3. **Resumable**: Wizard state persisted in electron-store
+4. **Resumable**: Wizard state persisted in electron-store
    - User can close wizard and resume later
    - Progress preserved across app restarts
    - "Resume Setup" option in Settings
 
-4. **Manual Trigger**: Wizard can be re-launched
-   - Settings → Help → "Run Setup Wizard"
+5. **Manual Trigger**: Wizard can be re-launched
+   - Settings → Help → "Run Setup Wizard" (or `ah onboard` in CLI)
    - Re-runs wizard with current config as defaults
    - Allows changing selections
 
-5. **Progress Indication**: Clear "Step X of Y" display
-   - Dynamic step count based on platform and skip conditions
+6. **Progress Indication**: Clear "Step X of Y" display
+   - Dynamic step count based on platform and vault-sync skip conditions
    - Visual progress bar optional
 
-6. **Error Recovery**: Graceful handling of failures
+7. **Error Recovery**: Graceful handling of failures
    - Non-fatal errors allow retry or skip
    - Fatal errors provide troubleshooting guidance
    - Logs written to app data directory
@@ -1527,11 +1781,11 @@ one that governs the TUI wording — see §_Wording requirements_ under TUI Step
 
 The wizard launches automatically when:
 
-1. **First Launch**: App launched from `/Applications/` with no user config
-   - Check: `~/.config/agent-harbor/config.toml` does not exist
-   - Check: Onboarding not marked complete in electron-store
+1. **First Use (CLI or Desktop App)**:
+   - CLI: `ah`, `ah tui`, or `ah webui` launched interactively when `[onboarding].completed` is not `true` in `config.toml`
+   - Desktop App: App launched with `GET /api/onboard/status` reporting `onboarding_completed == false`
 
-2. **Manual Trigger**: User clicks "Run Setup Wizard" in Settings
+2. **Manual Trigger**: User runs `ah onboard` or clicks "Run Setup Wizard" in Settings
    - Always launches regardless of completion status
    - Allows reconfiguration
 
@@ -1549,26 +1803,28 @@ interface WizardState {
   totalSteps: number;
   completed: boolean;
   completedAt?: string;
+  signInAttempted: boolean;
+  signedIn: boolean;
+  signInSkipped: boolean;
+  vaultSynced: boolean;
+  syncedAgents: string[];
+  syncedServices: string[];
+  autostartEnabled: boolean;
+  acceptRemoteTasksEnabled: boolean;
   daemonInstallAttempted: boolean;
   daemonInstallSucceeded: boolean;
   fskitActivationAttempted: boolean;
   fskitActivated: boolean;
   selectedAgents: string[];
   agentSetupComplete: boolean;
-  signInAttempted: boolean;
-  signedIn: boolean;
-  signInSkipped: boolean;
-  autostartEnabled: boolean;
-  acceptRemoteTasksEnabled: boolean;
   lastCheckTime?: string;
 }
 ```
 
 **Persistence:**
 
-- Stored in electron-store (JSON file in app data directory)
-- Survives app restarts
-- Cleared on successful completion (optional retention for debugging)
+- Canonical completion marker stored in `~/.config/agent-harbor/config.toml` (`[onboarding].completed = true`)
+- Transient GUI step state stored in electron-store (JSON file in app data directory) and survives app restarts
 
 ---
 
@@ -1617,9 +1873,9 @@ Users who install via `curl | bash` already provide `sudo` access. The install s
 The Electron GUI wizard checks daemon status on first launch:
 
 ```typescript
-const daemonStatus = await fetch('/api/onboard/daemon-status').then(r => r.json());
+const status = await fetch('/api/onboard/status').then(r => r.json());
 
-if (daemonStatus.installed && daemonStatus.running) {
+if (status.daemon?.installed && status.daemon?.running) {
   // Skip daemon installation step
   // Show brief notification: "✓ Daemon configured by install script"
 } else {
@@ -1634,17 +1890,27 @@ if (daemonStatus.installed && daemonStatus.running) {
 
 ---
 
-## Credential Management Integration
+## Credential Management & Vault Sync Integration
 
 ### Overview
 
-Onboarding integrates with Agent Harbor's credential management system (see [Credentials-Management.md](Credentials-Management.md)) to:
+Onboarding integrates with Agent Harbor's E2E-encrypted credential vault
+([Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md),
+[Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md)) and local credential registry
+([Credentials-Management.md](Credentials-Management.md)) to:
 
-1. Import existing credentials from system locations
-2. Avoid re-authentication when credentials already exist
-3. Provide seamless onboarding for users switching from standalone agents
+1. **Pull and materialize existing credentials first:** Immediately after the user signs in during
+   Step 1 (TUI) or Step 2 (GUI), onboarding pulls the user's vault objects and materializes both
+   CLI agent credentials (`accounts.toml` + `keys/`) and managed browser profiles
+   (`~/.local/share/agent-browser-profiles/`).
+2. **Skip importing credentials that were already imported:** Any agent or browser service whose
+   credentials were already imported and synced via the vault is marked `already_synced = true` and
+   skipped during local import steps.
+3. **Import and seal new local credentials:** For agents or browser profiles that are _not_ yet in
+   the vault, onboarding imports them from local system locations (or runs provider web re-auth) and
+   seals the newly imported credentials into the vault so subsequent machines skip them too.
 
-### Import Sources
+### Import Sources (Used Only When Not Already Synced from Vault)
 
 | Agent       | System Location                                     | Command                        |
 | ----------- | --------------------------------------------------- | ------------------------------ |
@@ -1657,17 +1923,19 @@ Onboarding integrates with Agent Harbor's credential management system (see [Cre
 
 #### TUI Onboarding
 
-After agent selection, for each unauthenticated agent:
+In Step 4 (Agent Selection), agents with `already_synced == true` (`✓ synced from vault` or
+`✓ authenticated`) are pre-selected and require no import action. For an unauthenticated agent that
+was **not** satisfied by vault sync:
 
 ```text
-╭─ Agent: claude-code ─────────────────────────────────╮
+╭─ Agent: gemini ──────────────────────────────────────╮
 │                                                      │
-│  Claude Code requires authentication.               │
+│  Gemini is not in your synced vault yet.             │
 │                                                      │
 │  Options:                                            │
-│    1. Import existing credentials from system       │
-│    2. Authenticate now (opens browser)              │
-│    3. Skip for now (configure later)                │
+│    1. Import existing credentials from system        │
+│    2. Authenticate now (opens browser)               │
+│    3. Skip for now (configure later)                 │
 │                                                      │
 │  Enter choice [1-3]: _                               │
 ╰──────────────────────────────────────────────────────╯
@@ -1677,7 +1945,8 @@ After agent selection, for each unauthenticated agent:
 
 ```bash
 # Internally runs:
-ah credentials import claude-code default
+ah credentials import gemini default
+# And if signed in with an unlocked vault, seals and pushes the object to the vault
 
 # On success: Marks agent as authenticated, proceeds
 # On failure: Offers option 2 or 3
@@ -1687,29 +1956,33 @@ ah credentials import claude-code default
 
 ```bash
 # Internally runs:
-ah credentials reauth claude-code-default --method web --browser-profile default
+ah credentials reauth gemini-default --method web --browser-profile default
 
-# On success: Extracts native subscription credentials, imports them into AH storage, proceeds
+# On success: Extracts native subscription credentials, imports them into AH storage,
+# seals them into the vault, and proceeds
 # On timeout/failure: Keeps the agent unauthenticated and offers retry or skip
 ```
 
-Provider web re-auth is required during onboarding because subscription-limit recovery depends on
+Provider web re-auth is used during onboarding because subscription-limit recovery depends on
 the native subscription credential path. API keys can be imported or added later, but onboarding
 must not steer users toward metered API-key setup when they intend to use Codex ChatGPT, Claude.ai,
 Cursor, or Gemini subscription entitlements.
 
 #### GUI Onboarding
 
-In Agent Setup step, each unauthenticated agent shows:
+In Step 6 (Agent Setup):
 
-- **Import Credentials** button (if system credentials detected)
-- **Authenticate** button (if no system credentials)
+- Agents with `already_synced == true` display **Synced from Vault ✓** (or **Authenticated ✓**), are
+  pre-selected, and **do not** show an "Import Credentials" button.
+- Unauthenticated agents (`already_synced == false`) show:
+  - **Import Credentials** button (if local system credentials are detected)
+  - **Authenticate** button (if no system credentials, or to sign in via browser)
 
 **Import flow:**
 
 1. User clicks "Import Credentials"
-2. Call `POST /api/onboard/import-credentials` with `{ "agent": "claude-code", "account_name": "default" }`
-3. Backend delegates to `ah credentials import claude-code default`
+2. Call `POST /api/onboard/import-credentials` with `{ "agent": "gemini", "account_name": "default" }`
+3. Backend delegates to `ah credentials import gemini default` and seals the credential into the vault
 4. On success:
    - Update UI: Show "Authenticated ✓"
    - Mark agent as authenticated in state
@@ -1720,20 +1993,24 @@ In Agent Setup step, each unauthenticated agent shows:
 **Authenticate flow:**
 
 1. User clicks "Authenticate".
-2. UI chooses or creates an Agent Browser Profile for the account being authenticated.
+2. UI chooses or creates an Agent Browser Profile for the account being authenticated (reusing a
+   vault-synced browser profile when one matches).
 3. Call `POST /api/onboard/reauth-provider` with `{ "agent": "...", "account_name": "...",
 "browser_profile": "...", "timeout_seconds": 1800 }`.
-4. Backend delegates to `ah credentials reauth <account> --method web --browser-profile
-<profile>`.
+4. Backend delegates to `ah credentials reauth <account> --method web --browser-profile <profile>`
+   and seals the resulting credential into the vault.
 5. Electron opens a provider-auth `BrowserWindow` bound to the requested profile/session if user
    interaction is required.
-6. On success, re-query `GET /api/onboard/agents` and mark the agent authenticated.
+6. On success, re-query `GET /api/onboard/status` and mark the agent authenticated.
 
 ### Benefits
 
-- **Zero-friction onboarding**: Users with existing agent installs don't re-authenticate
-- **Unified credential storage**: All credentials in Agent Harbor's registry
-- **Cross-platform**: Works on macOS (Keychain) and Linux (config files)
+- **Single sign-in across machines**: Signing in on a second machine immediately brings down synced
+  agent credentials and browser sessions without re-importing or re-authenticating
+- **Zero-friction local onboarding**: First-time users with existing local agent installs import once,
+  seal into the vault, and never repeat the ceremony on future hosts
+- **Unified credential storage**: All credentials live in Agent Harbor's registry and E2E vault
+- **Cross-platform**: Works on macOS (Keychain), Linux (config files / Secret Service), and Windows
 
 ---
 
@@ -1741,19 +2018,28 @@ In Agent Setup step, each unauthenticated agent shows:
 
 ### TUI Onboarding Tests
 
-**Unit Tests** (`crates/ah-core/src/onboard.rs`):
+**Unit Tests** (`crates/ah-core/src/onboard.rs`, `crates/ah-cli/src/onboard/wizard.rs`):
 
 - `test_detect_multiplexers_returns_expected_format`
-- `test_detect_agents_with_authentication_check`
-- `test_persist_selections_writes_config_file`
+- `test_detect_agents_checks_registry_and_marks_vault_synced`
+- `test_detect_browser_profiles_marks_already_synced_services`
+- `test_step_plan_puts_connect_and_modes_first_and_skips_synced_browser_step`
+- `test_persist_selections_writes_config_file_and_onboarding_completed_metadata`
 - `test_config_roundtrip_idempotent`
 
-**Integration Tests** (`tests/integration/cli_onboard_test.rs`):
+**Integration Tests** (`crates/ah-cli/tests/onboard_wizard_e2e.rs`):
 
+- `test_first_use_auto_triggers_onboarding_wizard` — launching `ah` / `ah tui` interactively when
+  `[onboarding].completed` is unset automatically runs the onboarding wizard first
 - `test_onboard_wizard_completes_without_crash`
 - `test_onboard_with_no_multiplexers_fails_gracefully`
 - `test_onboard_with_no_agents_fails_gracefully`
-- `test_onboard_config_persistence`
+- `test_onboard_allows_unauthenticated_agents_before_login_step`
+- `e2e_onboard_login_syncs_vault_and_skips_already_imported_credentials` — drives Step 1 sign-in
+  against a server holding sealed agent credentials and browser profile cookies, verifies that vault
+  sync materializes them into `accounts.toml` and `agent-browser-profiles`, and asserts that Step 4
+  pre-selects the synced agents without prompting for local import and Step 5 skips the already-synced
+  browser cookies
 - `e2e_onboard_sign_in_enrolls_machine` — drives the wizard against a **real**
   `ah server` and a real daemon (only the LLM is mocked), completes the device
   flow, and asserts the machine appears in `GET /api/v1/executors` without any
@@ -1772,48 +2058,42 @@ In Agent Setup step, each unauthenticated agent shows:
 **Manual Testing:**
 
 1. Fresh install on Linux/macOS
-2. Run `ah onboard`
-3. Verify wizard completes
-4. Check `~/.config/agent-harbor/config.toml` written correctly
-5. Re-run `ah onboard` → Verify defaults pre-selected
+2. Run `ah` (verify onboarding launches automatically on first use)
+3. Sign in at Step 1 → Verify existing vault credentials and browser sessions sync immediately
+4. Verify Step 4 pre-selects synced agents and Step 5 skips already-synced browser cookies
+5. Check `~/.config/agent-harbor/config.toml` has `[onboarding].completed = true`
+6. Run `ah` again → Verify it goes straight to TUI without re-prompting
 
 ### GUI Onboarding Tests
 
 **Unit Tests** (TypeScript):
 
-- `wizard-state.test.ts` - State transitions, persistence
-- `wizard-api-client.test.ts` - API client calls, error handling
+- `wizard-state.test.ts` - Login-first step ordering, dynamic skip after vault sync, persistence
+- `wizard-api-client.test.ts` - API client calls, `vault_sync` status handling, error handling
 
 **Integration Tests** (Playwright E2E):
 
 - `test_wizard_flow_macos_fresh_install`
   - Launch app → Wizard opens automatically
-  - Navigate through all steps
-  - Verify daemon installation dialog
-  - Verify FSKit activation polling
-  - Complete agent setup
-  - Check config file written
+  - Step 2 Sign In syncs vault credentials
+  - Step 3 Run Modes configures autostart and remote tasks
+  - Verify daemon installation and FSKit activation steps
+  - Verify Agent Setup pre-selects vault-synced agents and hides redundant Import buttons
+  - Check config file written with `[onboarding].completed = true`
 - `test_wizard_skip_completed_steps`
-  - Pre-install daemon manually
-  - Launch wizard → Daemon step skipped
+  - Pre-install daemon manually and pre-populate synced browser cookies
+  - Launch wizard → Daemon step and Browser Migration step skipped
   - Verify step numbering adjusted
 - `test_wizard_resume_after_restart`
-  - Start wizard, complete daemon step
+  - Start wizard, complete Connect and Run Modes steps
   - Close app
-  - Reopen → Wizard resumes at FSKit step
+  - Reopen → Wizard resumes at next incomplete step
 
 **Mock Backend Tests:**
 
 - Mock REST API responses (`/api/onboard/*`)
-- Test UI rendering for various agent states (installed, authenticated, missing)
+- Test UI rendering for `vault-synced`, `local-registry`, `system-importable`, and unauthenticated agent states
 - Test error handling (network failure, timeout, invalid response)
-
-**Manual Testing:**
-
-1. Fresh install via DMG on macOS
-2. Complete wizard → Verify daemon + FSKit + agents configured
-3. Re-run wizard from Settings → Verify current config pre-populated
-4. Test "Not Now" on daemon step → Verify wizard doesn't prompt again
 
 ### Install Script Tests
 
@@ -1829,13 +2109,6 @@ In Agent Setup step, each unauthenticated agent shows:
   - Run install script
   - Check daemon process running
   - Verify socket exists
-
-**Manual Testing:**
-
-1. Fresh macOS VM
-2. Run `curl -fsSL https://install.agent-harbor.com | bash`
-3. Verify daemon installed during script execution
-4. Launch Electron app → Verify wizard skips daemon step
 
 ---
 
@@ -1867,9 +2140,9 @@ autostart = true
 accept-remote-tasks = true
 
 [onboarding]
-# Metadata for tracking onboarding completion
+# Metadata for tracking onboarding completion (prevents re-prompting on `ah` launch)
 completed = true
-completed_at = "2026-03-11T10:35:00Z"
+completed_at = "2026-10-22T10:35:00Z"
 version = "0.1.0"
 ```
 
@@ -1880,7 +2153,7 @@ version = "0.1.0"
 - `remote-server`: String — central control plane URL; see [Configuration.md](Configuration.md)
 - `daemon.autostart`: Boolean — whether Agent Harbor starts with the computer
 - `daemon.accept-remote-tasks`: Boolean — whether work may be placed on this computer
-- `onboarding.completed`: Boolean flag (prevents re-prompting)
+- `onboarding.completed`: Boolean flag (triggers automatic first-use onboarding when `false` or absent)
 - `onboarding.completed_at`: ISO 8601 timestamp
 - `onboarding.version`: Config schema version (for future migrations)
 
@@ -1888,22 +2161,29 @@ version = "0.1.0"
 
 ## UX Design Principles
 
-### 1. **Progressive Disclosure**
+### 1. **Login & Vault Sync First**
 
-Don't overwhelm users with all options at once:
+Ask the user to sign in at the beginning of onboarding so existing account data, E2E-encrypted
+agent credentials, and browser sessions are pulled immediately — turning multi-machine setup into a
+single sign-in rather than a repeated per-agent import ceremony.
 
-- TUI: Two clear steps (multiplexer, agents)
-- GUI: Guided flow with distinct screens for each concern
-
-### 2. **Smart Defaults**
+### 2. **Smart Defaults & Smart Skipping**
 
 Reduce cognitive load:
 
-- Pre-select authenticated agents
+- Pre-select agents whose credentials were synced from the vault or already exist locally
+- Automatically skip importing agent credentials or browser cookies that were already imported and synced
 - Pre-select most popular multiplexer if multiple installed
 - Re-running wizard: Use current config as defaults
 
-### 3. **Actionable Errors**
+### 3. **Progressive Disclosure**
+
+Don't overwhelm users with all options at once:
+
+- TUI: Focused modal steps with dynamic step count
+- GUI: Guided flow with distinct screens for each concern
+
+### 4. **Actionable Errors**
 
 Every error provides next steps:
 
@@ -1913,7 +2193,7 @@ Every error provides next steps:
 → Then run: ah onboard
 ```
 
-### 4. **Platform Awareness**
+### 5. **Platform Awareness**
 
 Respect platform conventions:
 
@@ -1921,29 +2201,22 @@ Respect platform conventions:
 - Linux: Use systemd for daemon management
 - Terminology: "LaunchDaemon" on macOS, "systemd service" on Linux
 
-### 5. **Resumability**
+### 6. **Resumability & Skippability**
 
-Respect user's time:
+Respect user's time and don't block progress unnecessarily:
 
 - Save progress automatically
-- Allow wizard to be closed and resumed
-- Don't force re-completion if interrupted
-
-### 6. **Skippability**
-
-Don't block progress unnecessarily:
-
-- Daemon installation: Can skip on first launch (prompt again later)
-- FSKit activation: Can skip (limits functionality but doesn't block)
-- Authentication: Can skip per agent (configure later)
+- Sign-in: Can skip to stay local-only
+- Daemon installation & FSKit activation: Can skip on first launch
+- Per-agent authentication: Can skip individual agents (configure later)
 
 ### 7. **Consistency**
 
 Same backend logic, different presentation:
 
-- TUI and GUI use identical detection routines
-- Same configuration file format
-- Same credential import mechanism
+- TUI and GUI use identical detection, vault-sync, and smart-skip routines
+- Same configuration file format (`[onboarding].completed = true`)
+- Same credential import and vault-sealing mechanism
 
 ---
 
@@ -1966,11 +2239,7 @@ Same backend logic, different presentation:
    - Detect agent versions
    - Warn about outdated agents
 
-4. **Credential Sync**
-   - Sync credentials across machines (encrypted cloud storage)
-   - Team credential sharing (with access control)
-
-5. **Telemetry** (opt-in)
+4. **Telemetry** (opt-in)
    - Track onboarding completion rates
    - Identify common failure points
    - Improve wizard based on data
@@ -1986,6 +2255,9 @@ Same backend logic, different presentation:
 ## References
 
 - [CLI.md](CLI.md) - `ah onboard` command specification
+- [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md) - `ah login` and E2E credential vault sync
+- [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md) - Registry & browser session vault sealing and materialization
 - [Credentials-Management.md](Credentials-Management.md) - Credential import details
 - [Packaging.md](Packaging.md) - Installation methods and packaging
-- [Packaging.plan.org](../milestones/Packaging.plan.org) - Implementation milestones (M27-M30)
+- [2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org](../milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org) - Login-first onboarding and vault sync milestones
+- [Packaging.plan.org](../milestones/Packaging.plan.org) - Packaging implementation milestones (M27-M30)

@@ -138,9 +138,12 @@ async fn seed_registry(credentials: &CredentialsConfig) {
     let mut api_key = account("api-key", AgentSoftware::Gemini);
     api_key.credential_kind = Some(CredentialKind::StaticKey);
     let idle = account("idle", AgentSoftware::Claude);
+    // A registry account with no stored credential: only the store knows
+    // anything about it (a stale window).
+    let quiet = account("quiet", AgentSoftware::Codex);
 
     let mut registry = AccountRegistry::new();
-    for account in [&work_a, &work_b, &api_key, &idle] {
+    for account in [&work_a, &work_b, &api_key, &idle, &quiet] {
         registry.add_account(account.clone());
     }
     ah_credentials::storage::save_registry(credentials, &registry)
@@ -234,6 +237,58 @@ async fn record(db: &Database, spec: WindowSpec<'_>) {
         .expect("record a window from the proxy connection");
 }
 
+/// An account with stored rows that is not in the registry (it was removed
+/// from it): never listed while the server holds a registry.
+const REMOVED_ACCOUNT: &str = "codex:removed";
+
+/// The removed account's credential facts and collector row.
+async fn seed_removed_account_facts_and_collector(db: &Database, now: i64) {
+    let store = AccountLimitStore::new(db.pool());
+    store
+        .upsert_credential_facts(
+            DEFAULT_TENANT_ID,
+            &CredentialFacts {
+                account_id: REMOVED_ACCOUNT.into(),
+                device_id: PROXY_DEVICE.into(),
+                signed_in: SignedInState::SignedIn,
+                credential_kind: Some(CredentialKindFact::RotatingToken),
+                access_expires_at_ms: Some(now + HOUR_MS),
+                refresh_expires_at_ms: None,
+                issued_token_expires_at_ms: None,
+                session_expires_at_ms: None,
+                plan_tier: Some("plus".into()),
+                last_verified_at_ms: None,
+                last_verify_result: None,
+                refresh_urgency: None,
+                factors: Vec::new(),
+                observed_at_ms: now - MINUTE_MS,
+                source: LimitSource::CredentialMetadata,
+                observation_id: ObservationId::generate(now - MINUTE_MS),
+            },
+            now,
+        )
+        .await
+        .expect("seed the removed account's facts");
+    store
+        .upsert_collector_state(
+            DEFAULT_TENANT_ID,
+            &CollectorStateRow {
+                account_id: REMOVED_ACCOUNT.into(),
+                collector: "openai-chatgpt-usage".into(),
+                next_due_at_ms: Some(now + 30 * MINUTE_MS),
+                last_attempt_at_ms: Some(now - MINUTE_MS),
+                last_success_at_ms: Some(now - MINUTE_MS),
+                consecutive_failures: 0,
+                backoff_until_ms: None,
+                last_outcome: Some(CollectorOutcome::Ok),
+                last_error_code: None,
+                updated_at_ms: now,
+            },
+        )
+        .await
+        .expect("seed the removed account's collector");
+}
+
 /// The fixture windows, facts and collector state, as the proxy (and later
 /// collectors) would write them. Times are relative to `now`.
 async fn seed_store(db: &Database, now: i64) {
@@ -282,12 +337,11 @@ async fn seed_store(db: &Database, now: i64) {
         },
     )
     .await;
-    // codex:retired: not in the registry, last seen two hours ago with no
-    // reset time (stale).
+    // codex:quiet: last seen two hours ago with no reset time (stale).
     record(
         db,
         WindowSpec {
-            account_id: "codex:retired",
+            account_id: "codex:quiet",
             agent: "codex",
             provider: LimitProvider::OpenAiChatgpt,
             kind: WindowKind::Rolling5h,
@@ -298,6 +352,24 @@ async fn seed_store(db: &Database, now: i64) {
         },
     )
     .await;
+    // codex:removed: removed from the registry. Its window, facts and
+    // collector row stay in the store, which never deletes them, and the
+    // dashboard does not list it.
+    record(
+        db,
+        WindowSpec {
+            account_id: REMOVED_ACCOUNT,
+            agent: "codex",
+            provider: LimitProvider::OpenAiChatgpt,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Limited,
+            used_percent: Some(100.0),
+            reset_at_ms: Some(now + HOUR_MS),
+            observed_at_ms: now - MINUTE_MS,
+        },
+    )
+    .await;
+    seed_removed_account_facts_and_collector(db, now).await;
 
     let store = AccountLimitStore::new(db.pool());
     store
@@ -641,7 +713,7 @@ async fn e2e_account_limits_list_and_account_over_rest() {
         account_ids(&list),
         [
             "codex:work-b",
-            "codex:retired",
+            "codex:quiet",
             "claude:work-a",
             "claude:idle",
             "gemini:api-key"
@@ -737,12 +809,12 @@ async fn e2e_account_limits_list_and_account_over_rest() {
     );
 
     // Only the store knows this account; it is stale, still available.
-    let retired = find(&list, "codex:retired");
-    assert_eq!(retired["agent"], "codex");
-    assert_eq!(retired["name"], "retired");
-    assert_eq!(window(retired, "rolling_5h")["freshness"], "stale");
+    let quiet = find(&list, "codex:quiet");
+    assert_eq!(quiet["agent"], "codex");
+    assert_eq!(quiet["name"], "quiet");
+    assert_eq!(window(quiet, "rolling_5h")["freshness"], "stale");
     assert_eq!(
-        retired["availability"],
+        quiet["availability"],
         serde_json::json!({"state": "now", "available_at_ms": null, "reason": "stale", "stale": true})
     );
 
@@ -765,7 +837,7 @@ async fn e2e_account_limits_list_and_account_over_rest() {
     let anthropic = get_json(&http, &server.url("?provider=anthropic"), &auth).await;
     assert_eq!(account_ids(&anthropic), ["claude:work-a", "claude:idle"]);
     let codex = get_json(&http, &server.url("?agent=codex&sort=provider"), &auth).await;
-    assert_eq!(account_ids(&codex), ["codex:retired", "codex:work-b"]);
+    assert_eq!(account_ids(&codex), ["codex:quiet", "codex:work-b"]);
     let by_provider = get_json(&http, &server.url("?sort=provider"), &auth).await;
     assert_eq!(
         account_ids(&by_provider),
@@ -773,7 +845,7 @@ async fn e2e_account_limits_list_and_account_over_rest() {
             "claude:idle",
             "claude:work-a",
             "gemini:api-key",
-            "codex:retired",
+            "codex:quiet",
             "codex:work-b"
         ]
     );
@@ -795,7 +867,7 @@ async fn e2e_account_limits_list_and_account_over_rest() {
     .await;
     assert_eq!(
         account_ids(&since_seed),
-        ["codex:work-b", "codex:retired", "claude:work-a"],
+        ["codex:work-b", "codex:quiet", "claude:work-a"],
         "only accounts with stored rows written since"
     );
     let (status, _, _) = read(
@@ -832,6 +904,102 @@ async fn e2e_account_limits_list_and_account_over_rest() {
     assert!(problem.is_some(), "a problem document: {body}");
 }
 
+/// An account removed from the registry leaves the dashboard although its
+/// rows stay in the store, comes back with them when it is added again, and
+/// a server that holds no registry still lists every account the store
+/// knows (spec § REST API, "Which accounts are listed"; AL6's review left
+/// this to AL7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_removed_from_the_registry_leaves_the_dashboard() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "removed_account");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+
+    // The fixture's store-only account: its window, facts and collector row
+    // are stored, and none of them is listed, filtered or fetchable.
+    let store = AccountLimitStore::new(server.proxy_db.pool());
+    let stored_windows = store.latest_windows(DEFAULT_TENANT_ID, None).await.expect("windows");
+    assert!(
+        stored_windows.iter().any(|row| row.values.account_id == REMOVED_ACCOUNT),
+        "vacuity guard: the removed account has a stored window"
+    );
+    let list = get_json(&http, &server.url(""), &auth).await;
+    log.record(format_args!("list: {list:#}"));
+    assert!(!account_ids(&list).contains(&REMOVED_ACCOUNT.to_string()));
+    assert!(
+        !list.to_string().contains(REMOVED_ACCOUNT),
+        "no window, fact or collector of the removed account is served"
+    );
+    let codex = get_json(&http, &server.url("?agent=codex"), &auth).await;
+    assert_eq!(account_ids(&codex), ["codex:work-b", "codex:quiet"]);
+    let (status, body, _) = read(
+        http.get(server.url("/codex%3Aremoved"))
+            .header(header::AUTHORIZATION, &auth)
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Remove a listed account from the registry: it leaves the list, and its
+    // rows stay in the store.
+    let mut registry = ah_credentials::storage::load_registry(&server.credentials)
+        .await
+        .expect("load the registry");
+    let work_b = registry
+        .accounts
+        .iter()
+        .position(|account| account.name == "work-b")
+        .map(|index| registry.accounts.remove(index))
+        .expect("work-b is in the fixture registry");
+    ah_credentials::storage::save_registry(&server.credentials, &registry)
+        .await
+        .expect("remove work-b");
+    let without = get_json(&http, &server.url(""), &auth).await;
+    log.record(format_args!("without work-b: {without:#}"));
+    assert!(!account_ids(&without).contains(&"codex:work-b".to_string()));
+    assert_eq!(
+        account_ids(&without).len(),
+        account_ids(&list).len() - 1,
+        "only work-b left"
+    );
+    let windows = store.latest_windows(DEFAULT_TENANT_ID, None).await.expect("windows");
+    assert!(
+        windows.iter().any(|row| row.values.account_id == "codex:work-b"),
+        "the store keeps a removed account's rows"
+    );
+
+    // Added back, it is listed again with its stored window.
+    registry.add_account(work_b);
+    ah_credentials::storage::save_registry(&server.credentials, &registry)
+        .await
+        .expect("add work-b back");
+    let again = get_json(&http, &server.url("/codex%3Awork-b"), &auth).await;
+    assert_eq!(window(&again, "rolling_5h")["used_percent"], 17.0);
+
+    // A reader that holds no registry (a server, or the CLI's offline reading
+    // without one) lists every account the store has rows for.
+    let unregistered = ah_rest_server::handlers::account_limits::read_account_limits_list(
+        server.proxy_db.pool(),
+        None,
+        DEFAULT_TENANT_ID,
+        &ah_rest_api_contract::AccountLimitsQuery::default(),
+        now_ms(),
+    )
+    .await
+    .expect("read without a registry");
+    let ids: Vec<&str> = unregistered
+        .accounts
+        .iter()
+        .map(|account| account.account_id.as_str())
+        .collect();
+    log.record(format_args!("without a registry: {ids:?}"));
+    assert!(ids.contains(&REMOVED_ACCOUNT), "{ids:?}");
+    assert!(ids.contains(&"codex:work-b"), "{ids:?}");
+}
+
 /// The first SSE frame is the snapshot. A window recorded through the second,
 /// independent database (the proxy's process) arrives as `window_updated`
 /// within 3 s, and changed credential facts as `credentials_updated`. An
@@ -854,8 +1022,26 @@ async fn e2e_account_limits_sse_sees_writes_from_another_process() {
         17.0
     );
 
-    // The proxy records a new reading of codex:work-b.
+    // A reading of an account removed from the registry sends nothing: had
+    // it, its `window_updated` would arrive before work-b's (an earlier
+    // write, and an earlier account id).
     let observed = now_ms();
+    record(
+        &server.proxy_db,
+        WindowSpec {
+            account_id: REMOVED_ACCOUNT,
+            agent: "codex",
+            provider: LimitProvider::OpenAiChatgpt,
+            kind: WindowKind::Weekly,
+            status: WindowStatus::Ok,
+            used_percent: Some(12.0),
+            reset_at_ms: Some(observed + DAY_MS),
+            observed_at_ms: observed,
+        },
+    )
+    .await;
+
+    // The proxy records a new reading of codex:work-b.
     record(
         &server.proxy_db,
         WindowSpec {
@@ -1123,7 +1309,7 @@ async fn e2e_account_limits_responses_contain_no_secret_bytes() {
         "/codex%3Awork-b",
         "/gemini%3Aapi-key",
         "/claude%3Aidle",
-        "/codex%3Aretired",
+        "/codex%3Aquiet",
     ] {
         let (status, body, _) = read(
             http.get(server.url(route))
@@ -1199,7 +1385,7 @@ async fn e2e_account_limits_responses_contain_no_secret_bytes() {
         "codex:work-b",
         "gemini:api-key",
         "claude:idle",
-        "codex:retired",
+        "codex:quiet",
         "\"used_percent\":42.5",
         "\"used_percent\":17.0",
         "\"plan_tier\":\"max\"",

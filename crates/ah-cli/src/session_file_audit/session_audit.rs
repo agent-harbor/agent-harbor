@@ -42,6 +42,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ah_agents::agy_session::overlay as agy_overlay;
+use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
     CodexNoEventReason, SessionEntryType, SessionFileEvent, SessionWatcherError,
@@ -231,6 +233,27 @@ impl ScannedSession {
 
 /// Read the structure of the job's file. A failure is a parse-failure class.
 pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
+    if job.agent == SessionFileAgent::AntiGravity && AgyStoreKind::of_path(&job.path).is_some() {
+        // A conversation read from its trajectory store: its records are the
+        // steps, rendered as the transcript records the converter parses and
+        // filled from the transcript beside the store as the converter fills
+        // them, so they are scanned like transcript lines and every step is
+        // accounted for by signature.
+        let (read, _) = agy_overlay::read_store_filled(&job.path)
+            .map_err(|error| format!("store:{}", agy_store_error_class(&error)))?;
+        let mut text = String::new();
+        for record in &read.records {
+            text.push_str(&record.json);
+            text.push('\n');
+        }
+        let structure = scan_jsonl(job.agent, text.as_bytes()).map_err(|error| io_class(&error))?;
+        return Ok(ScannedSession {
+            version: structure.version.clone(),
+            pollution: structure.pollution.clone(),
+            provenance: structure.provenance.clone(),
+            structure: Some(structure),
+        });
+    }
     if job.sqlite_session_id.is_some() || is_sqlite_store(&job.path) {
         // A SQLite store has no lines; its records are rows the converter
         // reads. Its session row names the working directory.
@@ -270,6 +293,20 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
 
 fn is_sqlite_store(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "db")
+}
+
+/// A class for a trajectory store that cannot be read, without its message
+/// (which names the file).
+fn agy_store_error_class(error: &agy_trajectory::AgyStoreError) -> &'static str {
+    use agy_trajectory::AgyStoreError;
+    match error {
+        AgyStoreError::NotAStore(_) => "not-a-store",
+        AgyStoreError::Io { .. } => "io",
+        AgyStoreError::Open { .. } => "open",
+        AgyStoreError::Query { .. } => "query",
+        AgyStoreError::Decrypt(_) => "undecryptable",
+        AgyStoreError::Decode { .. } => "undecodable",
+    }
 }
 
 /// Dry-run the import of one session (§6): parse, provenance, AHR
@@ -436,13 +473,16 @@ fn event_kind(event: &SessionFileEvent, orphan: bool) -> RecordKind {
     }
 }
 
-/// The best kind of a record that produced events of `a` and `b`: one event
-/// that reaches the timeline accounts for the record.
+/// The kind of a record that produced events of `a` and `b`: one event that
+/// reaches the timeline accounts for the record. An orphan tool result
+/// reaches it too, and outranks a converted event, so that the orphans a
+/// multi-block record holds (one of several results) are still counted
+/// apart (FSA2 round C2).
 fn better(a: RecordKind, b: RecordKind) -> RecordKind {
     let rank = |kind| match kind {
-        RecordKind::Converted => 0,
-        RecordKind::Unknown => 1,
-        RecordKind::OrphanToolResult => 2,
+        RecordKind::OrphanToolResult => 0,
+        RecordKind::Converted => 1,
+        RecordKind::Unknown => 2,
         _ => 3,
     };
     if rank(b) < rank(a) { b } else { a }
@@ -1033,6 +1073,53 @@ mod tests {
             !RecordKind::OrphanToolResult.is_unaccounted(),
             "the AHR keeps an orphan result"
         );
+    }
+
+    /// FSA2 round C2: a record with several results, of which one pairs with
+    /// its call and one with nothing, still counts as an orphan tool result.
+    /// The paired result accounts for the record in the AHR, but so does the
+    /// orphan, and the audit counts orphans apart; ranking the record as
+    /// converted would hide the orphan.
+    #[test]
+    fn a_record_with_a_paired_and_an_orphan_result_counts_as_an_orphan() {
+        let lines = [
+            r#"{"type":"assistant","uuid":"a1","parentUuid":null,"ids":["toolu_seen"]}"#,
+            r#"{"type":"user","uuid":"r1","parentUuid":"a1","ids":["toolu_seen","toolu_gone"]}"#,
+        ];
+        let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let structure = scan_jsonl(SessionFileAgent::ClaudeCode, input.as_bytes())
+            .expect("scan synthetic input");
+        let result = |id: &str| {
+            event(
+                SessionEntryType::ToolResult {
+                    tool_id: id.into(),
+                    content: String::new(),
+                    is_error: false,
+                },
+                lines[1],
+            )
+        };
+        let session = session(
+            vec![
+                event(
+                    SessionEntryType::ToolUse {
+                        tool_name: "Bash".into(),
+                        tool_id: Some("toolu_seen".into()),
+                        args: serde_json::Value::Null,
+                    },
+                    lines[0],
+                ),
+                result("toolu_seen"),
+                result("toolu_gone"),
+            ],
+            vec![2],
+            vec![],
+        );
+        let (counts, classes) = account_records(Some(&structure), &session);
+        assert_eq!(counts.get(&RecordKind::OrphanToolResult), Some(&1));
+        assert_eq!(counts.get(&RecordKind::Converted), Some(&1));
+        let signatures: Vec<&str> = classes.iter().map(|class| class.signature.as_str()).collect();
+        assert_eq!(signatures, vec!["type=user call=absent"]);
     }
 
     #[test]

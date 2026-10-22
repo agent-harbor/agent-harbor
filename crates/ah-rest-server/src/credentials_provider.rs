@@ -97,7 +97,7 @@ pub struct ExecutorHealthEntry {
 }
 
 /// The per-credential health view returned by `GET /api/v1/credentials`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CredentialHealthView {
     /// Stable credential id (opaque; safe to place in a URL path).
     pub id: String,
@@ -112,6 +112,36 @@ pub struct CredentialHealthView {
     pub shared: bool,
     /// Per-executor lineage health (one entry for a shared kind).
     pub executors: Vec<ExecutorHealthEntry>,
+    /// The account's usage-limit state, as the account limits dashboard shows
+    /// it (`specs/Account-Limits-Dashboard.md` § REST API, milestone AL7).
+    /// Present only from a provider that knows the dashboard's accounts (the
+    /// registry-backed provider); absent from the in-memory test double.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits_summary: Option<LimitsSummary>,
+}
+
+/// An account's usage-limit state in one line: its availability and the
+/// window that constrains it most. The full state is the account's card on
+/// the dashboard, `/portal/account-limits#<account_id>`.
+///
+/// Built from the same rendering as `GET /api/v1/account-limits` (freshness
+/// and availability at the response time), so the two never disagree. Like
+/// that route it carries no secret: usage shares, reset times, labels and
+/// fixed-vocabulary provenance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LimitsSummary {
+    /// The dashboard's account id, `<agent>:<name>` (the card's anchor).
+    pub account_id: String,
+    /// Whether the account can be used now, and if not, when.
+    pub availability: ah_rest_api_contract::AccountAvailability,
+    /// The window that constrains the account most: a limited window (the
+    /// one whose reset is latest, or one with no known reset), else the one
+    /// with the highest used share. `None` when the account has no window
+    /// with a share or a limit (none observed, or only a credits balance).
+    pub worst_window: Option<ah_rest_api_contract::AccountLimitWindow>,
+    /// The provider exposes no usage limits to read (an API key of a provider
+    /// with no limit source), so an empty summary is not a missing reading.
+    pub no_limit_source: bool,
 }
 
 /// A 2FA factor as rendered to a client — metadata ONLY. A seed, secret key, or
@@ -367,6 +397,7 @@ impl CredentialRecord {
             kind: self.kind,
             shared: self.kind.is_shared(),
             executors: self.lineages.iter().map(|l| l.to_entry(self.kind, now)).collect(),
+            limits_summary: None,
         }
     }
 }

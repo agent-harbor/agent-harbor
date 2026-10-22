@@ -1067,6 +1067,13 @@
           pkgs.zlib
           pkgs.libseccomp
           pkgs.alsa-lib
+          # The same build compiles a vendored, static OpenSSL for SQLCipher
+          # (ah-local-db's libsqlite3-sys `bundled-sqlcipher-vendored-openssl`),
+          # whose Configure is a perl script. The 0.6.15 release failed both
+          # Linux jobs with "Command 'perl' not found" on runner hosts that do
+          # not install perl system-wide. (Windows gets Strawberry Perl from
+          # .github/actions/setup-strawberry-perl; macOS links CommonCrypto.)
+          pkgs.perl
           # What scripts/verify-package-deps.sh unpacks the Linux packages
           # with (`just verify-lightweight-packages-m25`, run in this shell by
           # the Linux packages job): dpkg-deb for .deb, bsdtar or

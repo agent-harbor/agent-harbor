@@ -1,0 +1,123 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The SDK release job (TPWI M13 residual 1).
+#
+# M13 shipped the decision and measurement layer for the embed SDK's release
+# supply chain and nothing that RAN it: no job built `js-libs/embed`, fed the
+# resulting `dist/` through the bundler, or published the record the deployment
+# plan reads. This workflow is that job. `just sdk-release` is the whole of it,
+# so the local and the CI invocation are the same invocation.
+#
+# WHAT THIS JOB CANNOT DO YET, stated here rather than discovered at run time:
+#
+#   * It cannot publish a PRODUCTION record, because a production record must
+#     carry an ES256 signature over the release manifest and over the tree head,
+#     and no P-256 release key is provisioned. The governance inventory lives in
+#     the workspace-SIBLING `infra` repository, NOT in this repository's own
+#     `infra/` directory (which holds only devcontainer and packer files), and
+#     the root matters because the wrong one returns the confirming answer for
+#     the wrong reason. From `<workspace>/infra`:
+#     `grep -cE 'name = "' bootstrap/github/agent-harbor-governance-prod/secrets/manifest.nix`
+#     is 33 (31 distinct names, 12 rotation groups) and
+#     `grep -rniIE 'es256|p256|secp256r1|prime256' .` is 0, while the same grep
+#     shape does find `GPG_SIGNING_KEY` (2 files), `PROD_MACOS_CERTIFICATE` (1)
+#     and `NOTARY_API_KEY` (1), and a known-absent control reads 0.
+#     `release-gpg-signing` is a GPG key for the CLI release artifacts, which
+#     `p256::ecdsa::SigningKey` cannot be built from. Dispatching with
+#     `channel: production` therefore FAILS with `ManifestNotSigned` /
+#     `TreeHeadNotSigned`, which is the measurement of what is missing rather
+#     than a green job that shipped nothing.
+#   * It does not append to a PERSISTENT log. `--log` exists and the job
+#     captures the head it extended, but there is no deployed log store to read
+#     the previous entries from, so each run starts an empty log and publishes a
+#     tree head with no earlier head to be consistent with. Serving the log is a
+#     deployment, not a workflow.
+#
+# The `pull_request` leg is the part that is real today: it proves the SDK
+# builds, that every file the build emits is a declared bundle input, and that
+# the measured record is admissible on `preview`.
+name: SDK release
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Which channel the measured record must be admissible on
+        required: true
+        default: preview
+        type: choice
+        options:
+          - preview
+          - production
+      release-id:
+        description: 'Release id to publish (default: ah-embed@<package version>)'
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - js-libs/embed/**
+      - platform/crates/ah-platform-api/src/third_party/sdk/**
+      - platform/crates/ah-platform-api/src/bin/ah-sdk-release.rs
+      - .github/workflows/sdk-release.yml
+
+concurrency:
+  group: sdk-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: Build and measure the SDK bundle
+    # Pinned to bare-metal for the reason ten other jobs are: this job compiles
+    # the Rust workspace with cargo rather than `nix build`, so only a
+    # persistent CARGO_TARGET_DIR caches it.
+    runs-on: [self-hosted, linux, x64, bare-metal]
+    timeout-minutes: 45
+
+    steps:
+      # The platform submodule is a private cross-repository checkout, and the
+      # measurer lives in it; the default repository-scoped GITHUB_TOKEN cannot
+      # clone it.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
+
+      # `yarn.lock` lists the private `platform` workspace, so this install is
+      # immutable rather than the submodule-absent `YARN_ENABLE_IMMUTABLE_INSTALLS=false`
+      # shape: this job needs the submodule anyway.
+      - name: Install JS deps
+        run: yarn install --immutable
+
+      - name: Build the SDK and measure the bundle
+        run: just sdk-release target/sdk-release ${{ inputs.channel || 'preview' }} '${{ inputs.release-id }}'
+
+      - name: Upload the release record, tree head and bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-release
+          path: target/sdk-release/
+          if-no-files-found: error

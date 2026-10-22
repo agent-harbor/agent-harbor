@@ -21,10 +21,13 @@
  *   SDS5) shows the sign-in notice naming `ah webui --open`, never an empty
  *   list. The Electron app's window presents its GUI token instead
  *   (`electron-app/src/main/daemon-ui-token.ts`).
+ * - A fragment `#<account_id>` (the Credentials page links each account so,
+ *   AL7) marks that account's card and scrolls to it once the list is drawn.
  */
 
 import { Title } from '@solidjs/meta';
-import { createMemo, createSignal, onCleanup, onMount, Show } from 'solid-js';
+import { useLocation } from '@solidjs/router';
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from 'solid-js';
 import type { AccountLimitsEvent } from '@agent-harbor/rest-client';
 
 import { AccountLimitsDashboard, type LiveMode } from '~/components/portal';
@@ -34,6 +37,7 @@ import {
   COUNTDOWN_TICK_MS,
   DEFAULT_FILTERS,
   POLL_FALLBACK_INTERVAL_MS,
+  accountIdFromHash,
   applyCredentialsUpdated,
   applyWindowUpdated,
   serverNowMs,
@@ -54,6 +58,14 @@ export default function PortalAccountLimitsPage() {
   const [sort, setSort] = createSignal<AccountLimitsSortMode>('provider');
   const [filters, setFilters] = createSignal<AccountLimitsFilters>(DEFAULT_FILTERS);
   const [localNow, setLocalNow] = createSignal(Date.now());
+  // The account a link opened the page on (`#<account_id>`, from the
+  // Credentials page, AL7). Its card is marked, and scrolled to once it is
+  // drawn: the list arrives after the browser looked for the fragment. Read
+  // from the router's location, which a client-side navigation updates
+  // before `window.location` (the page mounts first).
+  const location = useLocation();
+  const focusAccountId = createMemo(() => accountIdFromHash(location.hash));
+  let scrolledTo: string | null = null;
 
   let stream: EventSource | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -170,6 +182,20 @@ export default function PortalAccountLimitsPage() {
     return toDashboardModel(state.accounts, sort(), filters(), serverNowMs(state, localNow()));
   });
 
+  createEffect(() => {
+    const target = focusAccountId();
+    if (model() === null || target === null || target === scrolledTo) return;
+    // After this render, so the card exists. An account the page does not
+    // list (removed from the registry, or filtered out) is not scrolled to.
+    queueMicrotask(() => {
+      const card = document.getElementById(target);
+      if (card === null) return;
+      scrolledTo = target;
+      card.scrollIntoView({ block: 'center' });
+      card.focus({ preventScroll: true });
+    });
+  });
+
   return (
     <>
       <Title>Account limits - Agent Harbor Portal</Title>
@@ -221,6 +247,7 @@ export default function PortalAccountLimitsPage() {
               filters={filters()}
               onFiltersChange={setFilters}
               live={live()}
+              focusAccountId={focusAccountId()}
             />
           )}
         </Show>

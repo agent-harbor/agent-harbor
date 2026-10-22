@@ -10,7 +10,7 @@
 | ------------------------------------------------------------------------ | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Per-row zstd + AEAD payloads, HKDF key hierarchy                         | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                                                                            |
 | Blind word/trigram index, BM25 ranking, encrypted FTS snapshot           | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                                                                               |
-| Master key in the OS Keychain                                            | ✓      | OS store first, no fallback key (SDS1); see [Key storage](#key-storage)                                                                                                                             |
+| Master key in the OS Keychain                                            | ✓      | OS store first, no fallback key (SDS1); bounded keystore waits ([Keystore prompts](#keystore-prompts-and-updates))                                                                                  |
 | `.ahr` `AHRE` envelope                                                   | ⚠     | Library functions only; the recorder does not call them yet                                                                                                                                         |
 | Backfill sweep outcomes and stale-session report (§6.5)                  | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                      |
 | Paced, resumable reads; fallback reported `partial` (§6.6)               | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                   |
@@ -18,7 +18,7 @@
 | Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                            |
 | Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                 |
 | History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                            |
-| Per-conversation sync state (envelopes, body states, early-stop listing) | ☐      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) (HBR6)                                                                                                                                   |
+| Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                      |
 
 ## Known Defects
 
@@ -167,6 +167,128 @@ key-storage = "file"   # "os-store" (default) or "file"; "file" is honoured on L
 
 The daemon reads it at startup (`ServerConfig::chat_history_key_storage`), and
 the `ah chat-history` commands read it on each run.
+
+##### Keystore prompts and updates
+
+Recorded in
+[issues/2026-10-22-a-keychain-prompt-after-an-update-blocks-the-chat-history-key-loader-indefinitely.org](../issues/2026-10-22-a-keychain-prompt-after-an-update-blocks-the-chat-history-key-loader-indefinitely.org).
+
+**Why an update prompts.** On macOS the key is a generic password in the
+login Keychain, written through the legacy file-keychain API
+(`apple-native-keyring-store`'s `keychain` store; the Data Protection keychain
+needs a provisioning profile that no ad-hoc-signed binary has). The item's
+access list trusts the application that created it, recorded by its
+designated requirement. A Developer ID build's requirement names its team, so
+every later release matches and is not asked. An ad-hoc-signed build (every
+Nix build: the standalone `ah` and the app's bundled daemon) has no team, and
+its designated requirement is its cdhash. Every rebuild, and so every pin
+bump, is a new application to the Keychain, whatever its path, and macOS asks
+the user again.
+
+**No wait is unbounded.** `ChatHistoryMasterKeyLoader` calls the store on a
+worker thread (`ah_vault::keystore_prompt::PendingKeystoreCall`) and waits a
+bounded time. The caller decides whether the store may ask the user:
+
+| Caller                                                    | May the store ask?                                                                 | Bound       |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------- | ----------- |
+| `ah` command whose standard input and error are terminals | Yes: a person typed the command and can answer the dialog                          | 120 seconds |
+| Any other `ah` command                                    | No: scripts, pipelines, schedulers, agents' tool calls, GUI-spawned commands       | 10 seconds  |
+| The daemon (`ah-rest-server`)                             | Yes: it runs in the user's login session and serves the GUI, whose user can answer | 120 seconds |
+
+- When the store may not ask, the loader turns the Keychain's user interface
+  off for the call (`SecKeychainSetUserInteractionAllowed(false)`, reference
+  counted so that concurrent calls do not turn it back on early). A read that
+  needs approval then fails at once with `errSecInteractionNotAllowed`, as
+  does a read of a locked keychain, which would otherwise ask for the login
+  password; the error names both causes. The 10-second bound covers a store that waits anyway, such as a locked Secret
+  Service collection.
+- A refusal (`errSecInteractionNotAllowed`) or a denial (`errSecAuthFailed`,
+  `errSecUserCanceled`) is reported as `KeyUnavailable`. The message names the
+  entry and the remedy: run `ah chat-history status` in a terminal and choose
+  "Always Allow". It is never treated as a missing key: no new key is
+  provisioned and no key file is used, because either would split the history.
+- A wait that reaches its bound is reported the same way. The store call
+  keeps running, because a blocked Security-framework call cannot be
+  cancelled. Later loads through the same loader wait on that call rather
+  than raising a second dialog. The daemon's loader is shared by every
+  request. An answer that arrives after the bound is handed to the next load.
+  A finished call that failed is not reused, so the next load asks the store
+  again.
+- The daemon's history endpoints answer `503 history-unavailable` with that
+  reason (§7.1) instead of holding the request.
+
+**Decision: the item stays bound to the approved builds.** Six alternatives
+were weighed against the goal of stopping the prompt at a pin bump:
+
+1. _Route the CLI through the daemon_ (SDS8 for reads, SDS22 for key custody
+   by the daemon). This removes the CLI's own prompt but not the update
+   prompt: at a pin bump the daemon is rebuilt too, and it is just as new to
+   the Keychain. It reduces the prompts to one per update, answered in the GUI
+   session. It is the planned direction and is not implemented here; its
+   reads arrive with SDS8.
+2. _An access list that trusts any application_ (`SecAccessCreate` with a
+   decrypt entry that has no trusted-application list). No prompt ever, but
+   then any process of the user reads the key silently, for example with
+   `security find-generic-password -w`. That is the exposure of the Linux key
+   file, which SDS1 rules out on macOS, and it fails KC-AREQ1
+   ([Sensitive-Store-Key-Custody.md](./Sensitive-Store-Key-Custody.md)).
+   Rejected.
+3. _A key file_, readable by every process of the user. Rejected for the same
+   reason: macOS keeps the key in the OS store only.
+4. _Trust carried over from the previous build_, with the old daemon vouching
+   for the new CLI. The old binary cannot know the new one's cdhash, and
+   trusting a `/nix/store` location admits any code that a local user adds
+   there (the reasoning in
+   [Sensitive-Data-Sources.md § Same-build CLI](./Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)).
+   Rejected.
+5. _A stable signing identity._ A Developer ID build with the hardened
+   runtime, whose designated requirement names the team, is the only identity
+   that survives an update and still makes every other binary prompt. Release
+   builds already have it. A Nix build cannot, because no signing key is
+   available to a sandboxed build
+   ([Packaging.md § Same-build CLI](./Packaging.md#same-build-cli)).
+6. _A local signing identity applied outside the Nix build._ An install or
+   activation step (home-manager, nix-darwin, the app installer) creates a
+   self-signed code-signing certificate once, keeps its private key in the
+   user's login Keychain, and re-signs a copy of each new build with it. The
+   copy cannot stay in the read-only store, so it lives outside `/nix/store`.
+   Its designated requirement then names the certificate
+   (`certificate leaf = H"…"`), which stays the same across updates, so the
+   history item would not prompt again. It was weighed against the threat model and not adopted:
+   - The signing key becomes the thing to protect. The activation step can
+     run unattended at every update only if `codesign` may use the key
+     without asking. Then any same-user process can sign its own binary with
+     the identity and read the history key silently, which fails KC-AREQ1.
+     If `codesign` must ask each time, the prompt moves to activation time
+     rather than going away, and a user who chooses "Always Allow" for
+     `/usr/bin/codesign` (a stable system binary) opens the same hole for
+     good.
+   - The cdhash changes when the copy is re-signed, so the same-build CLI
+     record that the app computes at build time
+     ([Packaging.md § Same-build CLI](./Packaging.md#same-build-cli)) no
+     longer matches. The record, and the daemon's check of it, would have to
+     move to the activation step too.
+   - What it would gain is real: a real identity can carry the hardened
+     runtime, which closes the `DYLD_INSERT_LIBRARIES` weakness described
+     below. That gain needs library validation to be relaxed for the
+     ad-hoc-signed `/nix/store` libraries the binary loads.
+
+   It stays an option for a later milestone, acceptable only with a signing
+   key that cannot be used without a confirmation the user sees on every use
+   (for example a hardware token that needs a touch or a PIN for each
+   signature, so `codesign` cannot be pre-approved), and only once the
+   same-build CLI record is produced by the same step.
+
+So an ad-hoc-signed install asks once per update for each of its binaries
+that reads the key: the standalone `ah` and the app's daemon. That cost is
+accepted, in exchange for keeping other same-user binaries behind a visible
+prompt. What this section changes is that the prompt never blocks a caller
+indefinitely, and that a caller that cannot ask fails at once with the
+remedy. An ad-hoc pair also has a known weakness that the access list does
+not cover: neither binary has the hardened runtime, so a same-user process
+can inject code into either one (`DYLD_INSERT_LIBRARIES`) and run under an
+approved identity
+([Sensitive-Data-Sources.md § Same-build CLI](./Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)).
 
 2. **Database-Instance Salt (`db_salt`):**
    - A 32-byte random salt generated once when the SQLite chat history tables are initialized and stored in `chat_history_meta (key = 'db_salt')`.
@@ -944,8 +1066,8 @@ already captured.
   read again and its turns and source capture are replaced. It is still
   paced. It never stores a page-scraped copy over a captured row (§3.4), and
   it does not override the throttle window.
-- **Planned replacement.** [Chat-History-Sync-State.md](./Chat-History-Sync-State.md)
-  (HBR6) replaces these resume rules with a per-conversation sync state
+- **Replaced (HBR6).** [Chat-History-Sync-State.md](./Chat-History-Sync-State.md)
+  replaces these resume rules with a per-conversation sync state
   keyed by provider, account and conversation id: each run lists once,
   stops early where the provider's listing allows it (an unchanged page
   below the last clean listing's watermark), re-reads only conversations
@@ -1539,7 +1661,9 @@ Windows, Linux file storage and the removal of the fallback key are delivered
   through the trusted-application ACL. Any other same-user binary that asks
   triggers a visible prompt. Dev builds are re-signed on every build, so they
   use separate `-dev` items rather than training the user to click "Always
-  Allow".
+  Allow". An ad-hoc-signed install (a Nix build) is asked once per update for
+  the same reason; that is accepted, and bounded
+  ([Keystore prompts and updates](#keystore-prompts-and-updates)).
 
 ### Lockable history key
 
@@ -1898,10 +2022,14 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
      for the same session id or provider conversation, else `bad-entry`.
 
   The first failure is reported and nothing is written. Then each entry is
-  matched to a stored session as the upsert matches it (same provider,
-  profile and provider conversation id, or the same session id), and decided,
-  for all entries before any write:
-  1. Nothing stored: **inserted**.
+  matched to a stored session as the upsert matches it (an alias resolved,
+  then the same provider and conversation id under the account-email rule,
+  whatever the profile; [Chat-History-Sync-State.md](Chat-History-Sync-State.md)
+  §6.4), and decided, for all entries before any write:
+  1. Nothing stored: **inserted**. But when a session the email rule did not
+     match (another account's) holds the entry's session id, or its
+     provider, profile and conversation id, the entry cannot be inserted
+     without overwriting that session: **skipped, account-conflict**.
   2. The stored session has a source capture and the entry has none (a
      page-scraped copy): **skipped, kept-captured**. A page-scraped copy never
      replaces a captured one.
@@ -1922,8 +2050,9 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
   decisions and writes nothing. A write that fails part-way leaves the
   entries before it written (`write-failed` names the session and how many
   were written); importing again completes the rest. Import reports
-  inserted, updated and skipped counts (unchanged, older, kept-captured) and
-  each session's decision. It does not touch the backfill cursors; a later
+  inserted, updated and skipped counts (unchanged, older, kept-captured,
+  account-conflict) and each session's decision with its skip reason. It
+  does not touch the backfill cursors; a later
   backfill on this device skips the captured conversations it received.
 
 - **Not a sync protocol.** One-way and explicit, for running a backfill

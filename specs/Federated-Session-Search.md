@@ -205,18 +205,18 @@ As each executor finishes or streams back hits, the server immediately forwards 
 
 Every node in Agent Harbor—whether the local developer workstation running the local resident daemon or a remote enrolled executor running `ah server enrollment-agent`—executes the exact same native discovery logic:
 
-| Agent Software         | Standard Discovery Locations                                                                                                               | Format         |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------- |
-| **Claude Code**        | `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl` (sub-agents) | JSONL events   |
-| **OpenAI Codex CLI**   | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl` (archived threads)                               | JSONL records  |
-| **OpenCode**           | `~/.local/share/opencode/opencode{,-<channel>}.db`<br>`~/.local/share/opencode/storage/session/**/*.json`                                  | SQLite / JSON  |
-| **Google Gemini CLI**  | `~/.gemini/tmp/<project-id>/chats/session-*.jsonl`                                                                                         | JSONL          |
-| **Goose**              | `~/.local/share/goose/sessions/sessions.db`<br>`~/.local/share/goose/sessions/*.jsonl` (legacy)                                            | SQLite / JSONL |
-| **Grok (xAI)**         | `~/.grok/sessions/<url-encoded-cwd>/<session-id>/chat_history.jsonl`                                                                       | JSONL          |
-| **Qwen Code**          | `~/.qwen/projects/<cwd-slug>/chats/<session-uuid>.jsonl`                                                                                   | JSONL          |
-| **GitHub Copilot CLI** | `~/.copilot/session-state/<session-uuid>/events.jsonl`<br>`~/.copilot/session-state/<session-uuid>.jsonl` (older layout)                   | JSONL          |
-| **AntiGravity**        | `~/.gemini/antigravity{,-cli}/brain/*/…/transcript{_full,}.jsonl`                                                                          | JSONL          |
-| **Cursor CLI**         | `~/.cursor/` (not parsed: `ah session-file` has no Cursor agent yet)                                                                       | n/a            |
+| Agent Software         | Standard Discovery Locations                                                                                                                                                                                                                                         | Format         |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| **Claude Code**        | `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl` (sub-agents)<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/workflows/<workflow>/agent-<id>.jsonl` (a workflow's sub-agents) | JSONL events   |
+| **OpenAI Codex CLI**   | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl` (archived threads)                                                                                                                                                         | JSONL records  |
+| **OpenCode**           | `~/.local/share/opencode/opencode{,-<channel>}.db`<br>`~/.local/share/opencode/storage/session/**/*.json`                                                                                                                                                            | SQLite / JSON  |
+| **Google Gemini CLI**  | `~/.gemini/tmp/<project-id>/chats/session-*.jsonl`                                                                                                                                                                                                                   | JSONL          |
+| **Goose**              | `~/.local/share/goose/sessions/sessions.db`<br>`~/.local/share/goose/sessions/*.jsonl` (legacy)                                                                                                                                                                      | SQLite / JSONL |
+| **Grok (xAI)**         | `~/.grok/sessions/<url-encoded-cwd>/<session-id>/chat_history.jsonl`                                                                                                                                                                                                 | JSONL          |
+| **Qwen Code**          | `~/.qwen/projects/<cwd-slug>/chats/<session-uuid>.jsonl`                                                                                                                                                                                                             | JSONL          |
+| **GitHub Copilot CLI** | `~/.copilot/session-state/<session-uuid>/events.jsonl`<br>`~/.copilot/session-state/<session-uuid>.jsonl` (older layout)                                                                                                                                             | JSONL          |
+| **AntiGravity**        | `~/.gemini/antigravity{,-cli}/brain/*/…/transcript{_full,}.jsonl`                                                                                                                                                                                                    | JSONL          |
+| **Cursor CLI**         | `~/.cursor/` (not parsed: `ah session-file` has no Cursor agent yet)                                                                                                                                                                                                 | n/a            |
 
 These are the default paths. The parsers honour each agent's own overrides:
 `CLAUDE_CONFIG_DIR` replaces `~/.claude`, `CODEX_HOME` replaces `~/.codex`,
@@ -247,6 +247,31 @@ reads one copy (`OpenCodeSessionIndex` in
 as a store. A JSON session without messages is empty too. Of the overrides above, the audit honours
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` and `GEMINI_DIR`; it reads
 the other agents' default paths.
+
+Some store files are no sessions, although they sit among the session files
+or share their extension. Discovery recognizes them by name and place
+(`non_session_store_file` in
+`crates/ah-agents/src/session_watchers/store_layout.rs`) and never lists,
+watches or converts them:
+
+- Claude Code's workflow tool journal,
+  `<cwd-slug>/<session-id>/subagents/workflows/<workflow>/journal.jsonl`
+  (records `launched`, `started`, `result`). The workflow's sub-agent
+  transcripts beside it are sessions.
+- Grok's search index, `~/.grok/sessions/session_search.sqlite`. Grok
+  derives it from its transcripts, and it holds no transcript of its own.
+- Gemini CLI's `~/.gemini/tmp/<project>/.project_root`, which Gemini CLI
+  writes for every project directory, whether or not a chat is ever saved
+  under `chats/`.
+
+A Grok session directory has a `summary.json` from the moment the session
+starts, and a `chat_history.jsonl` only once it has a message. A directory
+with only the summary has nothing to search or convert, so discovery does
+not list it. A whole-store reader counts it from its summary: as an empty
+session when the summary counts no message, and as a missing transcript
+otherwise (Fleet-Session-Archive.md §6). The layouts are recorded in the
+Claude and Grok research docs and in
+[Gemini-CLI.md](3rd-Party-Agents/Gemini-CLI.md).
 
 ### 4.1 Format-Optimized Search Strategies
 

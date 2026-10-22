@@ -39,8 +39,9 @@ pub(crate) const TOOL_OUTPUT_INDEX_BYTES: usize = 4096;
 
 /// Where the formats record an event's original time. Claude Code, Codex,
 /// Qwen Code, Copilot and Gemini CLI records carry `timestamp`; Gemini CLI's
-/// metadata line `startTime`/`lastUpdated`.
-const TIMESTAMP_POINTERS: &[&str] = &["/timestamp", "/startTime", "/lastUpdated"];
+/// metadata line `startTime`/`lastUpdated`; every AntiGravity step
+/// `created_at` (the transcript's, and a trajectory store's rendering).
+const TIMESTAMP_POINTERS: &[&str] = &["/timestamp", "/startTime", "/lastUpdated", "/created_at"];
 
 /// Where the formats record the git branch: Claude Code `gitBranch`, Codex
 /// `session_meta.payload.git.branch`, and `git.branch` of the untyped header

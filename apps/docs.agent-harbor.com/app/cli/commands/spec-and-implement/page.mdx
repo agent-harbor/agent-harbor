@@ -1,50 +1,76 @@
 ---
 title: ah ask / research / spec / plan / implement
-description: CLI reference for querying online web LLMs (ah ask) and driving the end-to-end feature map, specification, planning, and implementation workflows.
+description: Consult web-only frontier models from the CLI (ah ask) and plan and implement entire software products from a single prompt (ah research -> ah spec -> ah plan -> ah implement).
 ---
 
-# AI Ask & End-to-End Product Workflows (`ah ask`, `ah research`, `ah spec`, `ah plan`, `ah implement`)
+# Online Web LLMs (`ah ask`) & End-to-End Product Workflows (`ah research` → `ah spec` → `ah plan` → `ah implement`)
 
-Agent Harbor connects your CLI directly to online web LLM services (**ChatGPT Pro**, **OpenAI Deep Research**, **Gemini Deep Research**, **Claude Web**, **Grok**) and provides a uniform phase workflow (`new`, `refine`, `consolidate`, `status`) that can take a single product prompt from feature discovery all the way to a verified multi-milestone implementation.
+Agent Harbor bridges your terminal directly to authenticated online web LLM services — including **ChatGPT Pro**, **OpenAI Deep Research**, **Gemini Deep Research**, **Claude Web**, and **Grok** — and layers a structured four-phase product workflow on top so you can **plan and implement entire software products from a single prompt**.
 
-## Commands
+---
 
-| Command                                          | Artifact & Convergence Goal                                                                                                                                                                |
-| :----------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah ask [OPTIONS] [QUESTION]`                    | Queries browser-automated web LLM services (`--service chatgpt\|claude\|gemini\|grok`, `--all`) with `--deep-research`, `--deep-think`, `--think`, and `--attach-bundle <name>`.           |
-| `ah bundle <NAME> \| --list`                     | Packs the files and primers declared under `[bundles.<name>]` into a reusable context bundle for `ah ask`, `ah research`, and `ah spec`.                                                   |
-| `ah research [new\|refine\|consolidate\|status]` | **Feature Map Discovery & Completeness**: Fans out deep-research queries across facets and providers to build and refine a structured feature catalog (`Feature-Index.org` + facet files). |
-| `ah spec [new\|refine\|consolidate\|status]`     | **Specification Soundness**: Synthesizes and refines engineering specifications using Pro / Deep-Think multi-model critique loops until soundness converges.                               |
-| `ah plan [new\|refine\|consolidate\|status]`     | **Milestone-Graph Coherence**: Decomposes specifications into a dependency-ordered milestone graph and refines it to coherence.                                                            |
-| `ah implement [OPTIONS] [<plan-or-milestone>]`   | **Milestone Completion**: Drives multi-milestone implementation and adversarial verification inside isolated copy-on-write workspaces.                                                     |
-| `ah review [OPTIONS]`                            | Fans out parallel adversarial code and spec-compliance reviews across multiple models in cheap copy-on-write workspace snapshots.                                                          |
+## Direct Web LLM Consultation (`ah ask`) vs. Phase Workflows
 
-## Example: Querying Online Web LLMs (`ah ask`)
+| Layer                                 | Command                                          | When to Use It                                                                                                                                                                                                                                           |
+| :------------------------------------ | :----------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Ad-Hoc Frontier Query**             | `ah ask [OPTIONS] "<question>"`                  | Query one or all (`--all`) web-only frontier models directly from your CLI using standard chat, extended reasoning (`--deep-think`), or deep web research (`--deep-research`), optionally attaching a curated context bundle (`--attach-bundle <name>`). |
+| **Phase 1: Feature Map Synthesis**    | `ah research [new\|refine\|consolidate\|status]` | Fan out coordinated deep-research queries across multiple providers and facets (`market`, `technical`, `competitive`, `user`) to synthesize and iteratively refine a comprehensive **feature map** (`Feature-Index.org` + facet catalogs).               |
+| **Phase 2: Specification Refinement** | `ah spec [new\|refine\|consolidate\|status]`     | Author and refine architectural and engineering specifications (`specs/*.md`) using Pro / Deep-Think multi-model critique loops until specification soundness converges.                                                                                 |
+| **Phase 3: Milestone Planning**       | `ah plan [new\|refine\|consolidate\|status]`     | Decompose the converged specifications into a dependency-ordered milestone graph (`milestones/*.org`) with concrete deliverables and verification gates.                                                                                                 |
+| **Phase 4: Parallel Implementation**  | `ah implement [OPTIONS] [<plan-or-milestone>]`   | Execute the multi-milestone campaign across parallel coding agents running in isolated copy-on-write workspaces across one or multiple computers, paired with adversarial cross-vendor reviews (`ah review`).                                            |
+
+---
+
+## 1. Consulting Web-Only Frontier Models from the CLI (`ah ask`)
+
+Many of the most capable reasoning and research models (such as ChatGPT Pro Deep Think and OpenAI / Gemini Deep Research) are available primarily through web interfaces or require rich repository context bundles. `ah ask` drives your authenticated browser profiles and API bridges from the command line:
 
 ```bash
-# Ask ChatGPT Pro / Claude / Gemini / Grok with maximum reasoning depth
-ah ask --deep-think --attach-bundle commercial-model "Review the seat-charge model for contradictions"
+# Ask a Pro / Deep-Think question with an attached repository context bundle
+ah ask --deep-think --attach-bundle commercial-model \
+  "Review our seat-charge and usage-metering design for edge cases and contradictions"
 
-# Run multi-provider Deep Research from the CLI
+# Fan out the same Deep Research query across all configured web LLM services
 ah ask --deep-research --all --topic "quic-nat-traversal" --output-dir ./research/
+
+# Target a specific service and account profile
+ah ask --service chatgpt --deep-think "Derive a lock-free ring buffer proof sketch"
 ```
 
-## Example: From a Single Prompt to a Complete Product
+### Reusable Context Bundles (`ah bundle`)
+
+Define named file sets and architectural primers in your configuration (`[bundles.<name>]`) so online web LLMs receive full project context in a single flag:
 
 ```bash
-# 1. Discover and refine a comprehensive feature map using Deep Research
+# List configured context bundles or inspect a bundle's contents
+ah bundle --list
+ah bundle commercial-model
+```
+
+---
+
+## 2. Planning and Implementing Entire Products (`ah research` → `ah spec` → `ah plan` → `ah implement`)
+
+Every phase command shares a uniform lifecycle (`new`, `refine`, `consolidate`, `status`) that drives artifacts to convergence before handing off to the next stage:
+
+```bash
+# Phase 1: Synthesize and refine an exhaustive feature map via multi-provider Deep Research
 ah research "Build a distributed time-series telemetry service with SQL and PromQL query engines"
 ah research refine --facets market,technical,competitive,user
+ah research consolidate
 
-# 2. Author and refine the engineering specifications with Pro / Deep-Think models
+# Phase 2: Author and refine engineering specifications with Pro / Deep-Think models
 ah spec new
 ah spec refine --until-converged
+ah spec status
 
-# 3. Generate and refine the multi-milestone execution plan
+# Phase 3: Decompose specifications into a verified multi-milestone execution plan
 ah plan new
 ah plan refine --until-converged
 
-# 4. Execute the multi-milestone implementation and parallel cross-vendor reviews
-ah implement
-ah review
+# Phase 4: Execute the multi-milestone campaign with parallel agents across your fleet
+ah implement --parallel 4
+
+# Run parallel adversarial cross-vendor code reviews on the completed work
+ah review changes
 ```

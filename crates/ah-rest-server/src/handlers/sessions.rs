@@ -11573,6 +11573,7 @@ async fn record_attach_decision(
         access_epoch: policy.access_epoch,
         trace_id: String::new(),
         decided_at: chrono::Utc::now().timestamp(),
+        detail: None,
     };
     if let Err(error) = ah_local_db::PolicyDecisionLogStore::new(&state.db).append(&decision).await
     {

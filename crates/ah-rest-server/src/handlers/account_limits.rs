@@ -19,10 +19,12 @@
 //!
 //! **Accounts.** The accounts of the credential registry
 //! ([`crate::config::ServerConfig::credential_registry`]; only their names
-//! and agents are read, never a stored credential), joined with every
-//! account that has a stored window, credential fact or collector row. A
-//! registry account with nothing stored is listed with no windows, and with
-//! availability `unknown`/`no_source`.
+//! and agents are read, never a stored credential), with their stored
+//! windows, credential facts and collector rows. A registry account with
+//! nothing stored is listed with no windows, and with availability
+//! `unknown`/`no_source`. Stored rows of an account that is not in the
+//! registry (one removed from it) are not listed; a server that holds no
+//! registry lists every account the store has rows for (`read_accounts_from`).
 //!
 //! **Values as shown.** Freshness and availability are computed at the
 //! response's `now_ms` with `ah_account_limits` (spec § Staleness and
@@ -144,8 +146,7 @@ async fn registry_accounts(
     Ok(accounts)
 }
 
-/// Every account of `org_id`: the registry's, joined with every account the
-/// store has rows for.
+/// Every account of `org_id` (see [`read_accounts_from`]).
 async fn read_accounts(
     state: &AppState,
     org_id: &str,
@@ -158,43 +159,65 @@ async fn read_accounts(
     .await
 }
 
-/// [`read_accounts`] over any pool and registry.
+/// Every account of `org_id`, with its stored rows, over any pool and
+/// registry.
+///
+/// **Which accounts.** With a registry (the daemon, and the CLI's offline
+/// reading of the daemon database), exactly the registry's accounts: the
+/// dashboard shows the operator's current accounts. The rows of an account
+/// removed from the registry stay in the store, where nothing deletes them,
+/// but are not listed; adding the account back shows them again
+/// (`specs/Account-Limits-Dashboard.md` § REST API, "Which accounts are
+/// listed"). Without a registry (a server that holds none), every account the
+/// store has rows for.
 async fn read_accounts_from(
     pool: &AnyPool,
     registry: Option<&ah_credentials::CredentialsConfig>,
     org_id: &str,
 ) -> ServerResult<BTreeMap<String, AccountRows>> {
     let mut accounts = registry_accounts(registry).await?;
+    let registry_only = registry.is_some();
     let store = AccountLimitStore::new(pool);
     let windows = store.latest_windows(org_id, None).await?;
     let facts = store.credential_facts(org_id, None).await?;
     let collectors = store.collector_states(org_id).await?;
 
     for row in windows {
-        account_entry(&mut accounts, &row.values.account_id).windows.push(row);
+        if let Some(entry) = account_entry(&mut accounts, &row.values.account_id, registry_only) {
+            entry.windows.push(row);
+        }
     }
     for row in facts {
-        account_entry(&mut accounts, &row.account_id).facts.push(row);
+        if let Some(entry) = account_entry(&mut accounts, &row.account_id, registry_only) {
+            entry.facts.push(row);
+        }
     }
     for row in collectors {
-        account_entry(&mut accounts, &row.account_id).collectors.push(row);
+        if let Some(entry) = account_entry(&mut accounts, &row.account_id, registry_only) {
+            entry.collectors.push(row);
+        }
     }
     Ok(accounts)
 }
 
-/// The rows of `account_id`, added with no registry entry when absent.
+/// The rows of `account_id`. An account with no registry entry is added when
+/// `registry_only` is false, and is `None` (not listed) when it is true.
 fn account_entry<'a>(
     accounts: &'a mut BTreeMap<String, AccountRows>,
     account_id: &str,
-) -> &'a mut AccountRows {
-    accounts.entry(account_id.to_string()).or_insert_with(|| {
+    registry_only: bool,
+) -> Option<&'a mut AccountRows> {
+    if registry_only {
+        return accounts.get_mut(account_id);
+    }
+    Some(accounts.entry(account_id.to_string()).or_insert_with(|| {
         let (agent, name) = split_account_id(account_id);
         AccountRows {
             agent,
             name,
             ..AccountRows::default()
         }
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -471,6 +494,23 @@ pub async fn read_account_limits_list(
 ) -> ServerResult<AccountLimitsList> {
     let accounts = read_accounts_from(pool, registry, org_id).await?;
     Ok(list_view(&accounts, query, now_ms))
+}
+
+/// Every listed account (the same accounts as `GET /api/v1/account-limits`)
+/// as that route renders it at `now_ms`, by account id. For the summary the
+/// credentials REST API attaches to each registry account (milestone AL7,
+/// `crate::registry_credentials_provider`), so both surfaces agree.
+pub(crate) async fn read_account_limits_by_id(
+    pool: &AnyPool,
+    registry: Option<&ah_credentials::CredentialsConfig>,
+    org_id: &str,
+    now_ms: i64,
+) -> ServerResult<BTreeMap<String, AccountLimits>> {
+    let accounts = read_accounts_from(pool, registry, org_id).await?;
+    Ok(accounts
+        .iter()
+        .map(|(account_id, rows)| (account_id.clone(), account_view(account_id, rows, now_ms)))
+        .collect())
 }
 
 // ---------------------------------------------------------------------------

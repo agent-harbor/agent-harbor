@@ -1376,7 +1376,9 @@ struct ServeRemoteArgs {
     advertised_url: Option<String>,
 
     /// Override the upstream of an intercepted provider host, in HOST=URL
-    /// form (for simulated providers). Cannot add a host. Repeatable.
+    /// form (for simulated providers). Cannot add a host. Also accepted for
+    /// the token endpoint hosts of held logins (`auth.openai.com`,
+    /// `auth.x.ai`), which only the proxy's own refreshes use. Repeatable.
     #[arg(long = "route", value_name = "HOST=URL", action = clap::ArgAction::Append)]
     routes: Vec<llm_api_proxy::remote::RouteOverride>,
 
@@ -1466,6 +1468,10 @@ impl std::str::FromStr for TokenVerifierSpec {
     }
 }
 
+/// How often `serve-remote` re-reads its registry for changes of the held
+/// logins it reports, when `--ca-watch-interval` is 0.
+const CUSTODY_WATCH_INTERVAL: Duration = Duration::from_secs(5);
+
 /// A duration flag where 0 means "off".
 fn optional_interval(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
@@ -1536,8 +1542,33 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     // Upstream credentials come from this host's own registry (never from
     // the requests). A configuration that does not load is a start failure,
     // not a proxy that later refuses everything.
-    let credentials = RegistryCredentialSource::new(args.credentials_config, args.credentials_dir);
+    // Held logins are refreshed by this proxy against the token endpoint
+    // hosts; a `--route` for one of them (a simulated provider) redirects
+    // those refreshes and is not an intercepted route.
+    let (auth_routes, routes): (Vec<_>, Vec<_>) = args.routes.into_iter().partition(|route| {
+        ah_credentials::held::HELD_LOGIN_AUTH_HOSTS.contains(&route.host.as_str())
+    });
+    let upstream_ca_pem = match &args.upstream_ca_cert {
+        Some(path) => Some(
+            std::fs::read(path)
+                .map_err(|error| format!("read --upstream-ca-cert {}: {error}", path.display()))?,
+        ),
+        None => None,
+    };
+    let mut refresh_endpoints =
+        ah_credentials::held::RefreshEndpoints::new(upstream_ca_pem.as_deref())?;
+    for route in &auth_routes {
+        refresh_endpoints =
+            refresh_endpoints.with_override(&route.host, &route.upstream_base_url)?;
+    }
+    let credentials = RegistryCredentialSource::new(args.credentials_config, args.credentials_dir)
+        .with_refresh_endpoints(refresh_endpoints);
     let credentials_config = credentials.load_config()?;
+    let credentials = Arc::new(credentials);
+    // Mark the store this proxy serves, so `ah credentials add` / `import` /
+    // `pull` on this host take rotating logins into custody there
+    // (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host).
+    llm_api_proxy::remote::mark_store(&credentials_config).await;
     tracing::info!(
         registry = %credentials_config
             .storage_dir()
@@ -1551,10 +1582,10 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         listen_addr: args.listen,
         state_dir,
         public_names: args.public_names,
-        route_overrides: args.routes,
+        route_overrides: routes,
         upstream_ca_cert_path: args.upstream_ca_cert,
         verifier,
-        credentials: Arc::new(credentials),
+        credentials: credentials.clone(),
         capture_session_limits: llm_api_proxy::remote::CaptureSessionLimits {
             idle_ttl: Duration::from_secs(args.capture_session_idle_ttl),
             max_age: Duration::from_secs(args.capture_session_max_age),
@@ -1574,7 +1605,27 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
             (None, None) => return Err("serve-remote needs a --public-name".into()),
         };
         tracing::info!(%advertised, "pushing the CA fingerprint report to the Agent Harbor server");
-        server.set_ca_change_sink(RegistrationPusher::start(client, advertised));
+        let tracker = Arc::new(llm_api_proxy::remote::CustodyTracker::new());
+        let custody = tracker.snapshot(&credentials_config).await;
+        let pusher = RegistrationPusher::start(client, advertised, custody);
+        server.set_ca_change_sink(pusher.clone());
+        // Push again when a held login is added or removed or its state
+        // changes (`specs/Remote-LLM-Proxy.md` § Sync of held logins). The
+        // registry and its configuration are re-read on every check, as for
+        // every connection.
+        let interval = optional_interval(args.ca_watch_interval).unwrap_or(CUSTODY_WATCH_INTERVAL);
+        let credentials = credentials.clone();
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(interval);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let Ok(config) = credentials.load_config() else {
+                    continue;
+                };
+                pusher.custody_changed(tracker.snapshot(&config).await);
+            }
+        });
     }
     let metadata = server.ca_metadata();
     tracing::info!(
@@ -1589,6 +1640,12 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
             "[llm-api-proxy] serve-remote listening on {addr} ca_sha256={}",
             metadata.sha256
         );
+    }
+    // A refresh journal left by a crash is recovered before the account is
+    // served again; requests meanwhile wait for the recovery.
+    {
+        let credentials = credentials.clone();
+        tokio::spawn(async move { credentials.recover_held_logins().await });
     }
     server.run().await?;
     Ok(())

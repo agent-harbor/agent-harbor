@@ -136,6 +136,9 @@ pub use replay::{
     interleave_with_terminal_state, replay_ahr_events, replay_ahr_file,
 };
 
+#[cfg(all(test, unix))]
+mod permissive_umask_test;
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {

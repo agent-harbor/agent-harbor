@@ -285,6 +285,71 @@ pub struct LlmProxyRegistrationRequest {
     pub rotated_at: DateTime<Utc>,
     /// The CA's name constraints.
     pub name_constraints: LlmProxyNameConstraints,
+    /// The vault device id of the credential store the proxy serves
+    /// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host);
+    /// devices of the same vault hand their rotating logins over to it.
+    /// Absent when the store does not belong to an enrolled vault device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_device: Option<String>,
+    /// Lowercase hex SHA-256 of that vault's identity Ed25519 public key.
+    /// A device compares `held_accounts` with its own accounts, and hands
+    /// logins over, only when this is its own vault's fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_fingerprint: Option<String>,
+    /// The rotating logins the proxy host holds (§ Sync of held logins):
+    /// names and states only, never a token or a token hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_accounts: Vec<LlmProxyHeldAccount>,
+}
+
+/// One rotating login a proxy host holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LlmProxyHeldAccount {
+    /// The agent (`codex`, `grok`).
+    pub agent: String,
+    /// The account name in the proxy host's registry.
+    pub account: String,
+    /// The vault device that holds it.
+    pub holder_device: String,
+    /// When custody started.
+    pub since: DateTime<Utc>,
+    /// The state of its refreshes.
+    pub state: LlmProxyHeldState,
+    /// When the proxy first reported this state.
+    pub state_changed_at: DateTime<Utc>,
+}
+
+/// The refresh state of a held login
+/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LlmProxyHeldState {
+    /// Served; the last refresh (if any) succeeded.
+    Ok,
+    /// A refresh is in flight.
+    Refreshing,
+    /// The last refresh failed transiently; retried on the next request.
+    RefreshUnavailable,
+    /// The refresh was rejected; the operator must log in again.
+    NeedsLogin,
+    /// The provider reported refresh-token reuse.
+    ReuseDetected,
+}
+
+impl LlmProxyHeldState {
+    /// The wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Refreshing => "refreshing",
+            Self::RefreshUnavailable => "refresh_unavailable",
+            Self::NeedsLogin => "needs_login",
+            Self::ReuseDetected => "reuse_detected",
+        }
+    }
 }
 
 /// The fingerprint report devices verify the proxy's CA against.
@@ -303,6 +368,21 @@ pub struct LlmProxyRegistration {
     pub name_constraints: LlmProxyNameConstraints,
     /// When the proxy pushed this report.
     pub updated_at: DateTime<Utc>,
+    /// The vault device id of the credential store the proxy serves
+    /// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host);
+    /// devices of the same vault hand their rotating logins over to it.
+    /// Absent when the store does not belong to an enrolled vault device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_device: Option<String>,
+    /// Lowercase hex SHA-256 of that vault's identity Ed25519 public key.
+    /// A device compares `held_accounts` with its own accounts, and hands
+    /// logins over, only when this is its own vault's fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_fingerprint: Option<String>,
+    /// The rotating logins the proxy host holds (§ Sync of held logins):
+    /// names and states only, never a token or a token hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_accounts: Vec<LlmProxyHeldAccount>,
 }
 
 #[cfg(test)]
@@ -350,5 +430,47 @@ mod tests {
             "ca_key": "never"
         });
         assert!(serde_json::from_value::<LlmProxyRegistrationRequest>(body).is_err());
+    }
+
+    #[test]
+    fn registration_custody_fields_are_optional_and_round_trip() {
+        let base = serde_json::json!({
+            "url": "https://proxy.example.com:18443",
+            "sha256": "0".repeat(64),
+            "not_after": "2036-01-01T00:00:00Z",
+            "rotated_at": "2026-01-01T00:00:00Z",
+            "name_constraints": {
+                "permitted_dns": ["chatgpt.com"],
+                "permitted_ip": [],
+                "excluded_dns": [],
+                "excluded_ip": []
+            }
+        });
+        let plain: LlmProxyRegistrationRequest =
+            serde_json::from_value(base.clone()).expect("an old proxy's body parses");
+        assert!(plain.vault_device.is_none() && plain.held_accounts.is_empty());
+        let value = serde_json::to_value(&plain).expect("serialize");
+        assert!(value.get("vault_device").is_none() && value.get("held_accounts").is_none());
+
+        let mut with_custody = base;
+        with_custody["vault_device"] = "0a1b".into();
+        with_custody["vault_fingerprint"] = "f".repeat(64).into();
+        with_custody["held_accounts"] = serde_json::json!([{
+            "agent": "codex", "account": "work", "holder_device": "0a1b",
+            "since": "2026-10-22T09:00:00Z", "state": "needs_login",
+            "state_changed_at": "2026-10-22T10:00:00Z"
+        }]);
+        let parsed: LlmProxyRegistrationRequest =
+            serde_json::from_value(with_custody.clone()).expect("custody parses");
+        assert_eq!(parsed.held_accounts[0].state, LlmProxyHeldState::NeedsLogin);
+        assert_eq!(
+            serde_json::to_value(&parsed).expect("serialize"),
+            with_custody
+        );
+        with_custody["held_accounts"][0]["refresh_token_sha256"] = "x".into();
+        assert!(
+            serde_json::from_value::<LlmProxyRegistrationRequest>(with_custody).is_err(),
+            "a held account carries no other field"
+        );
     }
 }

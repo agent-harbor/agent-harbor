@@ -1,0 +1,303 @@
+{
+ "label": "P1",
+ "provider": "grok",
+ "mode": "discover",
+ "startedAt": "2026-10-22T01:46:02.251Z",
+ "requests": [],
+ "notes": [],
+ "sessionPath": "root",
+ "providerCookieCount": 10,
+ "pageRequestsAtLoad": [
+  {
+   "at": "2026-10-22T01:46:03.226Z",
+   "method": "GET",
+   "url": "grok.com/cdn-cgi/speculation",
+   "status": 200,
+   "type": "other"
+  },
+  {
+   "at": "2026-10-22T01:46:03.738Z",
+   "method": "POST",
+   "url": "grok.com/cdn-cgi/challenge-platform/h/b/jsd/oneshot/#f6abf6a6/#72e98182/#45437910",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:03.997Z",
+   "method": "POST",
+   "url": "grok.com/monitoring?o=#71621cf0&p=#20810d1a&r=us",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.001Z",
+   "method": "POST",
+   "url": "grok.com/monitoring?o=#71621cf0&p=#20810d1a&r=us",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.008Z",
+   "method": "POST",
+   "url": "grok.com/monitoring?o=#71621cf0&p=#20810d1a&r=us",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.226Z",
+   "method": "POST",
+   "url": "grok.com/rest/grok-business/personal-team-conversion",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.235Z",
+   "method": "POST",
+   "url": "grok.com/rest/connectors/finance/connections",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.244Z",
+   "method": "POST",
+   "url": "grok.com/rest/connectors/list-v2",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.262Z",
+   "method": "POST",
+   "url": "grok.com/grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.263Z",
+   "method": "POST",
+   "url": "grok.com/auth_mgmt.AuthManagement/GetCursorLinkState",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.269Z",
+   "method": "GET",
+   "url": "grok.com/api/auth/session",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.299Z",
+   "method": "GET",
+   "url": "grok.com/rest/workspaces?pageSize=50&orderBy=ORDER_BY_LAST_USE_TIME&kind=WORKSPACE_KIND_ALL",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.301Z",
+   "method": "POST",
+   "url": "grok.com/rest/system-prompt/list",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.302Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=60&filterIsStarred=true&excludeProjects=true",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.304Z",
+   "method": "GET",
+   "url": "grok.com/rest/suggestions/profile",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.306Z",
+   "method": "POST",
+   "url": "grok.com/rest/skills",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.309Z",
+   "method": "GET",
+   "url": "grok.com/rest/notifications/list?pageSize=50",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.310Z",
+   "method": "GET",
+   "url": "grok.com/rest/workspaces/shared?pageSize=50&orderBy=ORDER_BY_LAST_USE_TIME",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.316Z",
+   "method": "GET",
+   "url": "grok.com/rest/user-settings",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.317Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=1",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.318Z",
+   "method": "GET",
+   "url": "grok.com/rest/products?provider=#dde78f03",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.318Z",
+   "method": "GET",
+   "url": "grok.com/rest/user-skills",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.319Z",
+   "method": "GET",
+   "url": "grok.com/auth/user/notification-preferences",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.331Z",
+   "method": "GET",
+   "url": "grok.com/rest/assets?pageSize=9&orderBy=ORDER_BY_CREATE_TIME",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.344Z",
+   "method": "GET",
+   "url": "grok.com/rest/grok-business/manageable-admin-teams",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.348Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=60&excludeProjects=true",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.356Z",
+   "method": "POST",
+   "url": "grok.com/rest/connectors/list-available-v2",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.418Z",
+   "method": "POST",
+   "url": "grok.com/#7c5519d3/CreateCheckoutSession",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.463Z",
+   "method": "POST",
+   "url": "grok.com/#111e6d39/GetXGrantOffer",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:04.694Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=60",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:05.019Z",
+   "method": "POST",
+   "url": "grok.com/cdn-cgi/rum",
+   "status": 204,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:05.070Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=30&workspaceId=#db79a2ed&filterIsStarred=true",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:05.071Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=4&workspaceId=#29210ce3",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:05.072Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=30&workspaceId=#83e852cd&filterIsStarred=true",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:05.073Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=30&workspaceId=#29210ce3&filterIsStarred=true",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:05.073Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=4&workspaceId=#5a2f0d79",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:05.075Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=30&workspaceId=#a8f0e110&filterIsStarred=true",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:05.075Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=4&workspaceId=#83e852cd",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:05.076Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=30&workspaceId=#5a2f0d79&filterIsStarred=true",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:05.076Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=4&workspaceId=#a8f0e110",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:46:05.078Z",
+   "method": "GET",
+   "url": "grok.com/rest/app-chat/conversations?pageSize=4&workspaceId=#db79a2ed",
+   "status": 200,
+   "type": "xhr"
+  }
+ ],
+ "savedAt": "2026-10-22T01:46:32.998Z",
+ "pageRequestsAfter": [],
+ "outcome": "ok",
+ "requestCount": 0
+}

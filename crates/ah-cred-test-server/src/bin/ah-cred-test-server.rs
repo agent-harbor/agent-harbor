@@ -55,6 +55,29 @@ struct Cli {
     /// non-attested software passkey).
     #[arg(long)]
     attestation_required: bool,
+
+    /// Print the registry's `secret_ref` names of one tier (`soft`, `hard` or
+    /// `all`), one per line, and exit without serving. The cred-live workflow
+    /// uses this so a Tier-2a job decrypts ONLY the soft references. Prints
+    /// names only; never reads a secret.
+    #[arg(long, value_name = "TIER", value_parser = ["soft", "hard", "all"])]
+    print_secret_refs: Option<String>,
+
+    /// With `--print-secret-refs soft`: include rotating soft lineages
+    /// (`*-consumer-lineage`), the `push --include-rotating` opt-in.
+    #[arg(long)]
+    include_rotating: bool,
+}
+
+/// The reference names `--print-secret-refs` prints, in registry order.
+fn secret_refs_for(tier: &str, include_rotating: bool) -> Vec<String> {
+    use ah_cred_test_server::registry::{SecretTier, TestAccountsRegistry};
+    let registry = TestAccountsRegistry::embedded();
+    match tier {
+        "soft" => registry.eligible_soft_secret_refs(include_rotating),
+        "hard" => registry.secret_refs_of(SecretTier::Hard),
+        _ => registry.all_secret_refs(),
+    }
 }
 
 #[tokio::main]
@@ -67,6 +90,12 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if let Some(tier) = cli.print_secret_refs.as_deref() {
+        for name in secret_refs_for(tier, cli.include_rotating) {
+            println!("{name}");
+        }
+        return Ok(());
+    }
     let config = ServerConfig {
         expired: cli.expired,
         require_2fa: cli.require_2fa,

@@ -35,10 +35,14 @@
 //! before any upstream connection:
 //!
 //! - a credential that rotates on use (OAuth refresh-token logins, browser
-//!   sessions) — `remote_proxy_rotating_credential_unsupported`. Presenting
-//!   it from the proxy host as well as from the device that refreshes it
-//!   would trip refresh-token reuse detection (RFC 9700 §4.14.2) and
-//!   invalidate the token family (decision Q10);
+//!   sessions) and that this host does not hold —
+//!   `remote_proxy_rotating_credential_unsupported`. Presenting it from the
+//!   proxy host as well as from the device that refreshes it would trip
+//!   refresh-token reuse detection (RFC 9700 §4.14.2) and invalidate the
+//!   token family (decision Q10);
+//! - a held login that cannot be served now —
+//!   `remote_proxy_held_credential_needs_login`, `..._reuse_detected`
+//!   (`502`) or `..._refresh_unavailable` (`503` with `Retry-After`);
 //! - an encrypted account (the service holds no passphrase), an inactive
 //!   one, one that is missing, or a payload the mapping cannot present;
 //! - a request to a provider host the credential does not belong to
@@ -48,6 +52,19 @@
 //! - a request to an intercepted host no stored credential belongs to
 //!   ([`has_injection_rule`]) — `remote_proxy_no_injection_rule`.
 //!
+//! # Held logins
+//!
+//! A Codex ChatGPT or `grok login` OIDC login whose registry entry carries a
+//! holder record naming this host (`ah_credentials::held`) is the one
+//! rotating credential the proxy serves (`specs/Remote-LLM-Proxy.md`
+//! § Planned Changes, Q17-Q27). This host is its only holder: the proxy
+//! refreshes it itself, one refresh in flight per account, under the
+//! credential-file lock and through the write-ahead refresh journal
+//! ([`ah_credentials::held::HeldLogins`]). Its credential is looked up **per
+//! request** from that cache, not once per connection, because a tunnel can
+//! outlive an access token; an upstream `401` answered to the current access
+//! token triggers a refresh before the `401` is passed on (Q21).
+//!
 //! Credential values are never logged or formatted: [`UpstreamCredential`]
 //! redacts them in `Debug`, and error messages carry account and agent names
 //! only.
@@ -56,17 +73,18 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ah_credentials::held::{HeldFailure, HeldLoginShape, HeldLogins, RefreshEndpoints};
 use ah_credentials::provider_headers::{
     AuthMode, ProviderKind, credential_info_from_stored, opencode_provider_key_info,
     provider_headers,
 };
-use ah_credentials::{AccountRegistry, AccountStatus, CredentialKind, CredentialsConfig};
+use ah_credentials::{Account, AccountRegistry, AccountStatus, CredentialKind, CredentialsConfig};
 use ah_domain_types::AgentSoftware;
 use futures::future::BoxFuture;
 
 use super::capture::CaptureSession;
 use crate::account_cache::ACCOUNT_BOUND_HEADERS;
-use crate::mitm::{MitmCapture, UpstreamRequestHooks};
+use crate::mitm::{MitmCapture, UpstreamHeaders, UpstreamRefusal, UpstreamRequestHooks};
 use crate::subscription_mode::ANTHROPIC_OAUTH_BETA_FEATURE;
 
 /// Error code of a refused rotating credential (decision Q10).
@@ -229,6 +247,10 @@ pub struct AccountSelection {
 
 /// A resolved upstream credential: the account's provider headers and the
 /// hosts they may be presented to. `Debug` redacts the header values.
+///
+/// The credential of a held login is bound to the in-process cache of held
+/// logins: [`UpstreamCredential::for_request`] looks its current access token
+/// up for every request.
 #[derive(Clone)]
 pub struct UpstreamCredential {
     account_name: String,
@@ -237,6 +259,7 @@ pub struct UpstreamCredential {
     auth_mode: AuthMode,
     headers: Vec<(String, String)>,
     hosts: Vec<&'static str>,
+    held: Option<Arc<HeldBinding>>,
 }
 
 impl std::fmt::Debug for UpstreamCredential {
@@ -248,7 +271,30 @@ impl std::fmt::Debug for UpstreamCredential {
             .field("auth_mode", &self.auth_mode)
             .field("header_names", &self.header_names())
             .field("hosts", &self.hosts)
+            .field("held", &self.held.is_some())
             .finish()
+    }
+}
+
+/// A held login's account and the cache it is refreshed through.
+struct HeldBinding {
+    logins: Arc<HeldLogins>,
+    config: CredentialsConfig,
+    account: Account,
+}
+
+impl HeldBinding {
+    /// The login's current credential (refreshed first when due) and its
+    /// generation.
+    async fn current(self: &Arc<Self>) -> Result<(UpstreamCredential, u64), InjectionError> {
+        let snapshot = self
+            .logins
+            .current(&self.config, &self.account)
+            .await
+            .map_err(|failure| InjectionError::held(&self.account, &failure))?;
+        let mut credential = credential_from_payload(&self.account, &snapshot.payload)?;
+        credential.held = Some(self.clone());
+        Ok((credential, snapshot.generation))
     }
 }
 
@@ -299,7 +345,43 @@ impl UpstreamCredential {
             auth_mode: credential.auth_mode,
             headers,
             hosts,
+            held: None,
         })
+    }
+
+    /// Whether this is the credential of a login this host holds.
+    pub fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// The credential to present for one request, and for a held login the
+    /// generation of the token pair it carries: a held login's current
+    /// access token (refreshed first when due), else this credential.
+    pub async fn for_request(&self) -> Result<(UpstreamCredential, Option<u64>), InjectionError> {
+        match &self.held {
+            Some(binding) => {
+                let (credential, generation) = binding.current().await?;
+                Ok((credential, Some(generation)))
+            }
+            None => Ok((self.clone(), None)),
+        }
+    }
+
+    /// An upstream answer with `status` was given to a request this
+    /// credential presented at `generation`: a `401` to a held login's
+    /// current access token refreshes the login (Q21) before returning.
+    pub async fn observe_status(&self, status: u16, generation: Option<u64>) {
+        if let (401, Some(binding), Some(generation)) = (status, &self.held, generation) {
+            tracing::info!(
+                agent = binding.account.agent.cli_arg(),
+                account = %binding.account.name,
+                "upstream answered 401 to a held login; refreshing it before passing the 401 on"
+            );
+            binding
+                .logins
+                .upstream_rejected(&binding.config, &binding.account, generation)
+                .await;
+        }
     }
 
     /// The registry account the credential belongs to.
@@ -397,10 +479,12 @@ pub enum InjectionError {
         /// The account name.
         account: String,
     },
-    /// The credential rotates on use (decision Q10).
+    /// The credential rotates on use and this host does not hold it
+    /// (decision Q10).
     #[error(
-        "the proxy host's account {account:?} holds a credential that rotates on use; the \
-         remote proxy serves static API keys and long-lived issued tokens only"
+        "the proxy host's account {account:?} holds a credential that rotates on use and that \
+         this host does not hold; the remote proxy serves static API keys, long-lived issued \
+         tokens, and the Codex ChatGPT and grok logins this host holds"
     )]
     RotatingCredentialUnsupported {
         /// The account name.
@@ -438,12 +522,84 @@ pub enum InjectionError {
         /// The requested host.
         host: String,
     },
+    /// A held login's refresh was rejected; a new login is needed on the
+    /// proxy host.
+    #[error("{message}")]
+    HeldNeedsLogin {
+        /// The account name.
+        account: String,
+        /// Names the agent, the account, the reason and the fix.
+        message: String,
+    },
+    /// The provider reported refresh-token reuse for a held login.
+    #[error("{message}")]
+    HeldReuseDetected {
+        /// The account name.
+        account: String,
+        /// Names the agent, the account and the fix.
+        message: String,
+    },
+    /// A held login cannot be refreshed now; retry later.
+    #[error("{message}")]
+    HeldRefreshUnavailable {
+        /// The account name.
+        account: String,
+        /// Seconds until the next attempt.
+        retry_after_secs: u64,
+        /// Names the agent, the account and the reason.
+        message: String,
+    },
 }
 
 impl InjectionError {
+    /// The refusal of a held login that cannot be served
+    /// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins).
+    pub fn held(account: &Account, failure: &HeldFailure) -> Self {
+        let message = failure.message(account.agent, &account.name);
+        let account = account.name.clone();
+        match failure {
+            HeldFailure::NeedsLogin { .. } => Self::HeldNeedsLogin { account, message },
+            HeldFailure::ReuseDetected => Self::HeldReuseDetected { account, message },
+            HeldFailure::RefreshUnavailable { retry_after, .. } => Self::HeldRefreshUnavailable {
+                account,
+                // Rounded up: an agent that retries at once is refused again.
+                retry_after_secs: retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0),
+                message,
+            },
+        }
+    }
+
+    /// The HTTP status the refusal is answered with: `503` for a held login
+    /// that cannot be refreshed now (with [`InjectionError::retry_after_secs`]),
+    /// `502` for everything else.
+    pub fn http_status(&self) -> u16 {
+        match self {
+            Self::HeldRefreshUnavailable { .. } => 503,
+            _ => 502,
+        }
+    }
+
+    /// The `Retry-After` of the refusal, in seconds.
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::HeldRefreshUnavailable {
+                retry_after_secs, ..
+            } => Some((*retry_after_secs).max(1)),
+            _ => None,
+        }
+    }
+
+    /// The JSON body `{"error": "<code>", "message": "..."}` of the refusal.
+    pub fn json_body(&self) -> String {
+        serde_json::json!({ "error": self.code(), "message": self.to_string() }).to_string()
+    }
+
     /// The stable, machine-readable code of the refusal.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::HeldNeedsLogin { .. } => ah_credentials::held::NEEDS_LOGIN,
+            Self::HeldReuseDetected { .. } => ah_credentials::held::REUSE_DETECTED,
+            Self::HeldRefreshUnavailable { .. } => ah_credentials::held::REFRESH_UNAVAILABLE,
             Self::NoAccount { .. } => "remote_proxy_no_account",
             Self::AccountNotFound { .. } => "remote_proxy_account_not_found",
             Self::AccountInactive { .. } => "remote_proxy_account_inactive",
@@ -476,10 +632,14 @@ pub trait UpstreamCredentialSource: Send + Sync {
 /// The configuration (registry location and per-agent default accounts) is
 /// re-read on every resolution, like the registry itself, so an operator's
 /// change to either applies to the next connection without a restart.
+///
+/// Held logins (module documentation, "Held logins") are refreshed through
+/// one [`HeldLogins`] cache shared by every connection.
 #[derive(Debug, Clone)]
 pub struct RegistryCredentialSource {
     config_file: Option<PathBuf>,
     storage_dir: Option<PathBuf>,
+    held: Option<Arc<HeldLogins>>,
 }
 
 impl RegistryCredentialSource {
@@ -489,11 +649,29 @@ impl RegistryCredentialSource {
     /// when given. With neither, the host's standard credentials directory
     /// (`AH_HOME`, else the platform configuration directory) and no default
     /// accounts.
+    ///
+    /// Held logins are refreshed against the real token endpoints; see
+    /// [`RegistryCredentialSource::with_refresh_endpoints`].
     pub fn new(config_file: Option<PathBuf>, storage_dir: Option<PathBuf>) -> Self {
+        let held = match RefreshEndpoints::new(None) {
+            Ok(endpoints) => Some(Arc::new(HeldLogins::new(endpoints))),
+            Err(error) => {
+                tracing::warn!(%error, "cannot build the held-login refresh client");
+                None
+            }
+        };
         Self {
             config_file,
             storage_dir,
+            held,
         }
+    }
+
+    /// Refresh held logins through `endpoints` (for example with the token
+    /// endpoint hosts redirected to simulated providers).
+    pub fn with_refresh_endpoints(mut self, endpoints: RefreshEndpoints) -> Self {
+        self.held = Some(Arc::new(HeldLogins::new(endpoints)));
+        self
     }
 
     /// Load the credentials configuration. Errors name the file, never its
@@ -507,6 +685,33 @@ impl RegistryCredentialSource {
             config.storage_path = Some(dir.clone());
         }
         Ok(config)
+    }
+
+    /// Recover the refresh journal of every login this host holds (at
+    /// `serve-remote` start; `specs/Remote-LLM-Proxy.md` § Refreshing a held
+    /// login, "Recovery runs under the lock whenever a journal is found").
+    /// Failures are logged; the next request for the account retries.
+    pub async fn recover_held_logins(&self) {
+        let Some(held) = &self.held else {
+            return;
+        };
+        let Ok(config) = self.load_config() else {
+            return;
+        };
+        let Some(this_device) = ah_credentials::held::this_host_device_id(&config) else {
+            return;
+        };
+        let Ok(registry) = ah_credentials::storage::load_registry(&config).await else {
+            tracing::warn!("cannot read the registry to recover held-login refresh journals");
+            return;
+        };
+        for account in registry.accounts.iter().filter(|account| {
+            account.status == AccountStatus::Active
+                && !account.encrypted
+                && ah_credentials::held::is_held_by(account, Some(&this_device))
+        }) {
+            held.recover(&config, account).await;
+        }
     }
 
     async fn resolve_selection(
@@ -535,6 +740,13 @@ impl RegistryCredentialSource {
                 agent: agent_name.clone(),
                 account: account_name.clone(),
             })?;
+        let this_device = ah_credentials::held::this_host_device_id(&config);
+        let held_here = ah_credentials::held::is_held_by(&account, this_device.as_deref());
+        // A held login whose refresh was rejected is `expired`; its own code
+        // says why, rather than "inactive".
+        if let Some(failure) = HeldFailure::recorded(&account).filter(|_| held_here) {
+            return Err(InjectionError::held(&account, &failure));
+        }
         if account.status != AccountStatus::Active {
             return Err(InjectionError::AccountInactive {
                 account: account.name,
@@ -550,24 +762,64 @@ impl RegistryCredentialSource {
             .await
             .map_err(|_| InjectionError::CredentialStoreUnavailable)?;
         if CredentialKind::rotates_on_use(account.credential_kind, &payload) {
-            return Err(InjectionError::RotatingCredentialUnsupported {
-                account: account.name,
-            });
+            let holdable = HeldLoginShape::of(account.agent, &payload).is_some();
+            return match (&self.held, held_here && holdable) {
+                (Some(held), true) => self.resolve_held(held, config, account).await,
+                (None, true) => Err(InjectionError::held(
+                    &account,
+                    &HeldFailure::RefreshUnavailable {
+                        retry_after: ah_credentials::held::TRANSIENT_RETRY_INTERVAL,
+                        reason: "the refresh client is unavailable".into(),
+                    },
+                )),
+                (_, false) => Err(InjectionError::RotatingCredentialUnsupported {
+                    account: account.name,
+                }),
+            };
         }
-        let (provider, credential) = credential_info_from_stored(account.agent, &payload).ok_or(
-            InjectionError::UnsupportedCredential {
-                account: account.name.clone(),
-            },
-        )?;
-        let audience = CredentialAudience::of_stored(account.agent, provider, &payload);
-        UpstreamCredential::for_audience(
-            account.name,
-            account.agent,
-            provider,
-            audience,
-            &credential,
-        )
+        credential_from_payload(&account, &payload)
     }
+
+    /// The credential of a login this host holds: the cache is brought in
+    /// line with the registry entry and the key file (this is a new
+    /// connection), then the current token pair is looked up, refreshed
+    /// first when due.
+    async fn resolve_held(
+        &self,
+        held: &Arc<HeldLogins>,
+        config: CredentialsConfig,
+        account: Account,
+    ) -> Result<UpstreamCredential, InjectionError> {
+        held.sync(&config, &account)
+            .await
+            .map_err(|failure| InjectionError::held(&account, &failure))?;
+        let binding = Arc::new(HeldBinding {
+            logins: held.clone(),
+            config,
+            account,
+        });
+        binding.current().await.map(|(credential, _)| credential)
+    }
+}
+
+/// The upstream credential a stored `account` payload presents.
+fn credential_from_payload(
+    account: &Account,
+    payload: &serde_json::Value,
+) -> Result<UpstreamCredential, InjectionError> {
+    let (provider, credential) = credential_info_from_stored(account.agent, payload).ok_or(
+        InjectionError::UnsupportedCredential {
+            account: account.name.clone(),
+        },
+    )?;
+    let audience = CredentialAudience::of_stored(account.agent, provider, payload);
+    UpstreamCredential::for_audience(
+        account.name.clone(),
+        account.agent,
+        provider,
+        audience,
+        &credential,
+    )
 }
 
 impl UpstreamCredentialSource for RegistryCredentialSource {
@@ -600,6 +852,10 @@ fn read_credentials_config(path: &Path) -> anyhow::Result<CredentialsConfig> {
 
 /// The upstream rewriting of one authenticated connection: a resolved
 /// credential and the capture session its requests are attributed to.
+///
+/// A held login's credential is looked up again for every request
+/// ([`UpstreamCredential::for_request`]), so a token refreshed while the
+/// tunnel is open is used by the next request in it.
 pub(crate) struct ConnectionInjection {
     credential: UpstreamCredential,
     session: Arc<CaptureSession>,
@@ -612,6 +868,23 @@ impl ConnectionInjection {
             session,
         }
     }
+
+    /// A refusal answered inside the tunnel: the error's status, its
+    /// `Retry-After` and the JSON body `{"error", "message"}`.
+    fn refusal(&self, error: &InjectionError) -> UpstreamRefusal {
+        tracing::info!(
+            capture_session_id = %self.session.id(),
+            code = error.code(),
+            error = %error,
+            "refused a proxied request"
+        );
+        UpstreamRefusal {
+            status: error.http_status(),
+            retry_after_secs: error.retry_after_secs(),
+            content_type: "application/json",
+            body: error.json_body(),
+        }
+    }
 }
 
 impl UpstreamRequestHooks for ConnectionInjection {
@@ -619,26 +892,47 @@ impl UpstreamRequestHooks for ConnectionInjection {
         strip_query_credentials(url);
     }
 
-    fn rewrite_upstream_headers(
-        &self,
-        origin_host: &str,
-        headers: &[(String, String)],
-    ) -> Result<Vec<(String, String)>, String> {
-        // Every request a tunnel carries (HTTP/1.1, each HTTP/2 stream, a
-        // WebSocket upgrade) uses the session: one that expired or was
-        // evicted while the tunnel was open carries nothing more.
-        self.session.touch().map_err(|error| format!("{}: {error}", error.code()))?;
-        // The listener checked the CONNECT / base-URL host already and the
-        // tunnel is bound to it; this re-check keeps the rule local to the
-        // credential.
-        if !self.credential.serves_host(origin_host) {
-            let refusal = InjectionError::HostNotServed {
-                account: self.credential.account_name().to_string(),
-                host: origin_host.to_string(),
-            };
-            return Err(format!("{}: {refusal}", refusal.code()));
-        }
-        Ok(self.credential.apply(headers))
+    fn rewrite_upstream_headers<'a>(
+        &'a self,
+        origin_host: &'a str,
+        headers: &'a [(String, String)],
+    ) -> BoxFuture<'a, Result<UpstreamHeaders, UpstreamRefusal>> {
+        Box::pin(async move {
+            // Every request a tunnel carries (HTTP/1.1, each HTTP/2 stream, a
+            // WebSocket upgrade) uses the session: one that expired or was
+            // evicted while the tunnel was open carries nothing more.
+            self.session.touch().map_err(|error| UpstreamRefusal {
+                status: 502,
+                retry_after_secs: None,
+                content_type: "application/json",
+                body: serde_json::json!({ "error": error.code(), "message": error.to_string() })
+                    .to_string(),
+            })?;
+            // The listener checked the CONNECT / base-URL host already and
+            // the tunnel is bound to it; this re-check keeps the rule local
+            // to the credential.
+            if !self.credential.serves_host(origin_host) {
+                return Err(self.refusal(&InjectionError::HostNotServed {
+                    account: self.credential.account_name().to_string(),
+                    host: origin_host.to_string(),
+                }));
+            }
+            let (credential, credential_generation) =
+                self.credential.for_request().await.map_err(|error| self.refusal(&error))?;
+            Ok(UpstreamHeaders {
+                headers: credential.apply(headers),
+                credential_generation,
+            })
+        })
+    }
+
+    fn observe_upstream_status<'a>(
+        &'a self,
+        _origin_host: &'a str,
+        status: u16,
+        credential_generation: Option<u64>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(self.credential.observe_status(status, credential_generation))
     }
 
     fn record_exchange(&self, capture: &MitmCapture) {

@@ -94,8 +94,31 @@ sudo rm -rf "/Applications/Agent Harbor.app"
 sudo ditto "/tmp/agent-harbor-app/Applications/Agent Harbor.app" "/Applications/Agent Harbor.app"
 ```
 
-To upgrade, repeat the commands with the new revision. Quit the app, and stop
-any `ah` daemon or session started from the bundle, before you replace it.
+To upgrade, repeat the commands with the new revision, but first stop every
+process that runs from the bundle. Quitting the app is not enough. The app
+starts the per-user daemon (`ah server start`, which owns `acp.sock` and the
+daemon's other sockets) from `Contents/Resources/cli/ah` as a detached
+process. By design that daemon outlives the GUI: every `ah` client shares
+it, and it exits by itself only after 24 hours without activity (its
+default idle timeout). See
+[Auto-Daemonization](../specs/Auto-Daemonization.md). Before you replace the
+bundle:
+
+1. Let the sessions that the bundled `ah` runs finish, or stop them with
+   `ah session stop <id>` (`ah session list` shows them).
+2. Quit the app, so that it does not start the daemon again.
+3. Stop the daemon. `ah server status` prints its `pid=`. `kill <pid>` sends
+   SIGTERM, and the daemon shuts down gracefully. Do not run other `ah`
+   commands after this step, because a command that needs the daemon starts
+   a new one.
+4. If you let the app install its privileged sandbox LaunchDaemon, unload it
+   with `sudo launchctl bootout system/com.agentharbor.daemon`, because it
+   also runs from the bundle. Load it again after the copy with
+   `sudo launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist`.
+5. Wait until
+   `pgrep -fl "/Applications/Agent Harbor.app/Contents/"` prints nothing.
+   Only then run the `rm -rf` and `ditto` commands above.
+
 Like the DMG, this bundle is meant to be only the package source for the
 activation model above. On macOS that model is still the intended behavior
 (see the previous section): today the app runs `ah` straight from
@@ -108,6 +131,39 @@ activation snippet that keeps `/Applications` in step with the pin is in
 [Packaging § Nix-Built macOS App](../specs/Packaging.md#nix-built-macos-app),
 which also explains these limits and how to add Developer ID signing and
 notarization.
+
+### Using the flake `ah` with the flake app
+
+Install the standalone CLI from the **same revision** as the app, so the app's
+daemon accepts it:
+
+```bash
+rev=<revision>
+nix profile install "github:agent-harbor/agent-harbor/$rev#ah"
+nix build "github:agent-harbor/agent-harbor/$rev#agent-harbor-macos-app" --out-link /tmp/agent-harbor-app
+sudo rm -rf "/Applications/Agent Harbor.app"
+sudo ditto "/tmp/agent-harbor-app/Applications/Agent Harbor.app" "/Applications/Agent Harbor.app"
+```
+
+On nix-darwin, put `packages.aarch64-darwin.ah` in
+`environment.systemPackages` and copy the app with the activation snippet
+linked above, both from the same flake input.
+
+Both are ad-hoc signed, without a team identity to compare. The app therefore
+records, when it is built, the exact store path and code hash (cdhash) of the
+standalone `ah` of its revision in
+`Contents/Resources/cli/same-build-cli`. The daemon started from the app
+accepts its own executable and that one recorded CLI; it refuses any other
+binary, including an `ah` from another revision or a copy at another path.
+Commands such as `ah credentials status` that ask the daemon for a credential
+then work from the `ah` on `PATH`. If they fail with "this unsigned build
+accepts only its own executable and its same-build CLI", the app and the CLI
+come from different revisions; move both to the same one.
+
+The trust goes one way. If the daemon is the standalone `ah` instead (for
+example a nix-darwin service), it accepts only itself, and the app's bundled
+CLI is refused credentials. The design and its alternatives are in
+[Packaging § Same-build CLI](../specs/Packaging.md#same-build-cli).
 
 ## Docker
 
