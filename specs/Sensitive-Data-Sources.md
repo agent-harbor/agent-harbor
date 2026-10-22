@@ -470,8 +470,21 @@ which serves two sources at once: `llm-chat-history` and `session-history`;
 and `/api/v1/account-limits` and everything under it, which serves the
 `account-limits` source (account names, plan tiers and credential expiry;
 [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) § REST API).
-Every future source endpoint registers its path prefix and sources in the same
-classifier (`data_endpoint_sources`). On a single-user daemon a data endpoint
+The `GET` and `HEAD` requests of `/api/v1/credentials` and everything under
+it are data endpoints of the same `account-limits` source: since
+Account-Limits-Dashboard AL7 they serve the daemon's credential registry
+(account names, credential kinds and expiry, enrolled factor labels,
+browser-session origins and each account's `limits_summary`), the same
+account data as `/api/v1/account-limits`, and a separate source would grant
+the same names twice. A request with any other method on that tree is not a
+data endpoint: it keeps the owner model of
+[Credential-Automation.md](Credential-Automation.md) M12, and the daemon's
+registry-backed provider refuses every such action (`400`). A data credential
+admitted on these reads carries the cooperative `X-User-Id` as its owner, as
+the unauthenticated single-user path does, because the M12 handlers scope by
+it. Every future source endpoint registers its path prefix, sources and, for
+a read-only tree, the read methods in the same classifier
+(`data_endpoint_sources`). On a single-user daemon a data endpoint
 accepts only these credentials, and answers `401` with problem type
 `data-auth-required` when none is present:
 

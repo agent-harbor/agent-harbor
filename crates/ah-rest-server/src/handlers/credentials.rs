@@ -15,6 +15,15 @@
 //! unauthenticated request is refused with `401`), and every operation is scoped
 //! to that `(tenant, user)` owner so a principal never observes or mutates
 //! another principal's credentials.
+//!
+//! The reads (`GET`, `HEAD`) are also SDS5 data endpoints of the
+//! `account-limits` source (`crate::data_auth::data_endpoint_sources`): since
+//! Account-Limits-Dashboard AL7 a daemon serves its real credential registry
+//! here, the same accounts `/api/v1/account-limits` serves, so on a single-user
+//! daemon they need a data credential (a UI credential, a REST credential, or a
+//! session token granted `account-limits`) and never take the unauthenticated
+//! tenant-zero path. The data gate carries the cooperative `X-User-Id` as the
+//! principal's `user_id`, so the owner scoping below is unchanged.
 
 use ah_local_db::TeamContext;
 use axum::{

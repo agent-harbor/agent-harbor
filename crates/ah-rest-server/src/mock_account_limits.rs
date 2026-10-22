@@ -15,8 +15,13 @@
 //!   the proxy and collectors do. Writes made while a page is subscribed are
 //!   announced on the store's change notification, so the real SSE stream
 //!   sends `window_updated` / `credentials_updated` for them.
+//!   Its `registry` list adds accounts to the mock's credential registry
+//!   (the `mock_server` binary gives it one in a temporary directory), with
+//!   the real `ah_credentials::storage`: a daemon lists only its registry's
+//!   accounts, and the Credentials page (AL7) reads them through the
+//!   production `RegistryCredentialsProvider`.
 //! * `DELETE /__mock__/account-limits` removes every account limits row of
-//!   the default organization, so a spec starts from nothing.
+//!   the default organization and empties the registry, so a spec starts from nothing.
 //! * `POST /__mock__/ui-login-code` mints a single-use WebUI login code, which
 //!   the browser redeems through the real `GET /api/v1/auth/ui-login`. On a
 //!   real daemon only the attested control socket mints (`ah webui --open`);
@@ -91,6 +96,19 @@ pub struct AccountLimitsSeed {
     pub credentials: Vec<serde_json::Value>,
     #[serde(default)]
     pub collectors: Vec<CollectorSeed>,
+    /// Accounts to add to the mock's credential registry (AL7), when it has
+    /// one; an account already listed is left as it is.
+    #[serde(default)]
+    pub registry: Vec<RegistryAccountSeed>,
+}
+
+/// One credential registry account to seed: the agent's CLI name and the
+/// account name. Nothing is stored for it, as for an account whose login
+/// has not been captured yet.
+#[derive(Debug, Deserialize)]
+pub struct RegistryAccountSeed {
+    pub agent: String,
+    pub name: String,
 }
 
 /// What a seed stored.
@@ -99,6 +117,7 @@ pub struct AccountLimitsSeeded {
     pub windows: usize,
     pub credentials: usize,
     pub collectors: usize,
+    pub registry: usize,
 }
 
 /// A login code for `GET /api/v1/auth/ui-login?code=`.
@@ -147,6 +166,12 @@ async fn seed_account_limits(
     let now_ms = chrono::Utc::now().timestamp_millis();
     // `for_database` announces each write, so a subscribed page sees it.
     let store = AccountLimitStore::for_database(&state.db);
+    // The registry first, so that a page re-reading the list on the store's
+    // notifications already finds the accounts.
+    let registry = match seed_registry(&state, &seed.registry).await {
+        Ok(added) => added,
+        Err(response) => return response,
+    };
 
     let mut observations = Vec::with_capacity(seed.windows.len());
     for value in seed.windows {
@@ -201,8 +226,48 @@ async fn seed_account_limits(
         windows: observations.len(),
         credentials: facts.len(),
         collectors,
+        registry,
     })
     .into_response()
+}
+
+/// Add `accounts` to the mock's credential registry with the real
+/// `ah_credentials::storage`, as `ah credentials add` would; returns how many
+/// were new. A mock without a registry refuses a non-empty list.
+async fn seed_registry(
+    state: &AppState,
+    accounts: &[RegistryAccountSeed],
+) -> Result<usize, Response> {
+    if accounts.is_empty() {
+        return Ok(0);
+    }
+    let Some(config) = state.config.credential_registry.as_ref() else {
+        return Err(bad_request(
+            "this mock server holds no credential registry".to_string(),
+        ));
+    };
+    let mut registry = ah_credentials::storage::load_registry(config)
+        .await
+        .map_err(|error| internal(format!("load the registry: {error}")))?;
+    let mut added = 0;
+    for seed in accounts {
+        let agent = seed
+            .agent
+            .parse::<ah_domain_types::AgentSoftware>()
+            .map_err(|_| bad_request(format!("unknown agent `{}`", seed.agent)))?;
+        let exists = registry
+            .accounts
+            .iter()
+            .any(|account| account.agent == agent && account.name == seed.name);
+        if !exists {
+            registry.add_account(ah_credentials::Account::new(seed.name.clone(), agent));
+            added += 1;
+        }
+    }
+    ah_credentials::storage::save_registry(config, &registry)
+        .await
+        .map_err(|error| internal(format!("save the registry: {error}")))?;
+    Ok(added)
 }
 
 async fn reset_account_limits(State(state): State<AppState>) -> Response {
@@ -212,6 +277,13 @@ async fn reset_account_limits(State(state): State<AppState>) -> Response {
         let sql = format!("DELETE FROM {table} WHERE org_id = ?");
         if let Err(error) = sqlx::query(&sql).bind(&org_id).execute(state.db.pool()).await {
             return internal(format!("clear {table}: {error}"));
+        }
+    }
+    // And the registry, so a spec starts with no account at all.
+    if let Some(config) = state.config.credential_registry.as_ref() {
+        let empty = ah_credentials::types::AccountRegistry::new();
+        if let Err(error) = ah_credentials::storage::save_registry(config, &empty).await {
+            return internal(format!("clear the registry: {error}"));
         }
     }
     StatusCode::NO_CONTENT.into_response()

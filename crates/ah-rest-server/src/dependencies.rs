@@ -4514,15 +4514,14 @@ impl DefaultServerDependencies {
 
         let chat_history_keys =
             crate::state::production_chat_history_keys(config.chat_history_key_storage);
+        let credentials = crate::registry_credentials_provider::provider_for(&config, &db);
         let state = AppState {
             db,
             background_db,
             config,
             chat_history_keys,
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
-            credentials: Some(Arc::new(
-                crate::credentials_provider::InMemoryCredentialsProvider::new(),
-            )),
+            credentials,
             session_store: session_store_trait,
             background_session_store: background_session_store_trait,
             agentharborfs_snapshots,

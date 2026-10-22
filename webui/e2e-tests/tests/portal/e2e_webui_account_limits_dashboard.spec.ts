@@ -4,7 +4,8 @@
  */
 
 /**
- * Account-Limits-Dashboard AL5 — the `/portal/account-limits` page end to end.
+ * Account-Limits-Dashboard AL5 — the `/portal/account-limits` page end to end,
+ * and AL7 — the Credentials page's limits summary and its link to the card.
  *
  * The page runs in a real browser against the SSR dev server, whose
  * `/api/v1` proxy forwards to the mock REST server. Nothing on the account
@@ -14,9 +15,13 @@
  * that database through `/__mock__/account-limits`, which writes with the real
  * `AccountLimitStore`, and signs the browser in through the real
  * `/api/v1/auth/ui-login` exchange with a code from `/__mock__/ui-login-code`.
+ * The mock server holds a credential registry in a temporary directory, as a
+ * daemon holds `accounts.toml`; the seed adds the fixture accounts to it with
+ * the real `ah_credentials::storage`, and the Credentials page reads them
+ * through the production registry-backed provider (AL7).
  *
- * Why the mock server at all: the e2e harness has no daemon, no credential
- * registry and no provider traffic. The seed stands in for the proxy's
+ * Why the mock server at all: the e2e harness has no daemon, no real
+ * credential and no provider traffic. The seed stands in for the proxy's
  * recorder (AL2) and the mint for the daemon's control socket, which a
  * browser test cannot reach; both are documented in
  * `crates/ah-rest-server/src/mock_account_limits.rs`. The live check against
@@ -74,6 +79,13 @@ function codexWindow(overrides: Partial<WindowSeed>): WindowSeed {
 async function seedFixture(): Promise<void> {
   const now = Date.now();
   await seedAccountLimits({
+    // A daemon lists only its registry's accounts (AL7).
+    registry: [
+      { agent: 'claude', name: 'work-a' },
+      { agent: 'claude', name: 'work-b' },
+      { agent: 'codex', name: 'work-a' },
+      { agent: 'opencode', name: 'work-a' },
+    ],
     windows: [
       claudeWindow('work-a', {
         used_percent: 40,
@@ -289,5 +301,80 @@ test.describe('Account limits dashboard', () => {
     await expect(page.locator('[data-testid^="account-limits-card-"]')).toHaveCount(0);
     await expect(page.getByTestId('account-limits-empty')).toHaveCount(0);
     expect(new URL(page.url()).pathname).toBe('/portal/account-limits');
+  });
+
+  test('e2e_webui_credentials_page_shows_sign_in_notice_on_401', async ({ page }) => {
+    // The registry holds accounts, but this browser context never signed in:
+    // the credentials reads are data endpoints of the `account-limits` source
+    // (AL7 review), so the list answers 401 data-auth-required and the page
+    // says how to sign in instead of listing nothing.
+    await seedFixture();
+    const refused = page.waitForResponse(
+      response =>
+        new URL(response.url()).pathname === '/api/v1/credentials' && response.status() === 401,
+    );
+    await page.goto('/portal/credentials');
+    await refused;
+
+    const notice = page.getByTestId('credentials-sign-in-required');
+    await expect(notice).toBeVisible({ timeout: 30_000 });
+    await expect(notice).toContainText('ah webui --open');
+    await expect(page.getByTestId('credentials-matrix')).toHaveCount(0);
+    await expect(page.locator('[data-testid^="limits-summary-"]')).toHaveCount(0);
+    const body = (await page.textContent('body')) ?? '';
+    expect(body).not.toContain('work-a');
+  });
+
+  test('e2e_webui_credentials_page_links_to_account_limits_card', async ({ page, baseURL }) => {
+    // A short window, so the last card is below the fold until the page
+    // scrolls to it.
+    await page.setViewportSize({ width: 900, height: 480 });
+    await seedFixture();
+    await signInWebUi(page.context(), baseURL!);
+
+    // Vacuity guard: opened without a fragment, the target card is drawn
+    // below the fold and nothing is marked.
+    await page.goto('/portal/account-limits');
+    const target = page.getByTestId('account-limits-card-opencode-work-a');
+    await expect(target).toBeVisible({ timeout: 30_000 });
+    await expect(target).not.toBeInViewport();
+    await expect(page.locator('[data-focused="true"]')).toHaveCount(0);
+
+    // The Credentials page lists the registry's accounts through the
+    // production provider, each with its limits summary.
+    await page.goto('/portal/credentials');
+    await expect(page.getByTestId('credentials-matrix')).toBeVisible({ timeout: 30_000 });
+    for (const id of ['claude:work-a', 'claude:work-b', 'codex:work-a', 'opencode:work-a']) {
+      await expect(page.getByTestId(`credential-${id}`)).toBeVisible();
+    }
+    const held = page.getByTestId('limits-summary-claude:work-b');
+    await expect(held).toHaveAttribute('data-state', 'at');
+    await expect(held).toContainText(/Available in (29|30)m/);
+    await expect(page.getByTestId('limits-summary-window-claude:work-b')).toContainText(
+      'Weekly 100%',
+    );
+    const workA = page.getByTestId('limits-summary-claude:work-a');
+    await expect(workA).toContainText('Available now');
+    // The worst window is the fuller weekly one (62 %), not the 5-hour one.
+    await expect(page.getByTestId('limits-summary-window-claude:work-a')).toContainText(
+      'Weekly 62%',
+    );
+    const noSource = page.getByTestId('limits-summary-opencode:work-a');
+    await expect(noSource).toContainText('Unknown (no limit source)');
+    await expect(page.getByTestId('limits-summary-window-opencode:work-a')).toHaveCount(0);
+    await expect(noSource).toHaveAttribute('href', '/portal/account-limits#opencode%3Awork-a');
+
+    // The link opens the dashboard on that account's card: scrolled into
+    // view and marked, and no other card is.
+    await noSource.click();
+    await expect(page).toHaveURL(/\/portal\/account-limits#opencode%3Awork-a$/);
+    const card = page.getByTestId('account-limits-card-opencode-work-a');
+    await expect(card).toHaveAttribute('data-focused', 'true', { timeout: 30_000 });
+    await expect(card).toBeInViewport();
+    await expect(page.locator('[data-focused="true"]')).toHaveCount(1);
+
+    // Neither page shows a secret-looking value.
+    const body = (await page.textContent('body')) ?? '';
+    expect(body).not.toMatch(/sk-ant-|Bearer |ah_ui_session/);
   });
 });

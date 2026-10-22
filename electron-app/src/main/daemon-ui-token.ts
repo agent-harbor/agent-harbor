@@ -6,14 +6,15 @@
  * `specs/Sensitive-Data-Sources.md` § "Daemon authentication as implemented").
  *
  * The daemon's data endpoints (`/api/v1/chat-history/*`,
- * `/api/v1/account-limits/*`) refuse callers that
- * present no credential, even on loopback. The GUI obtains a token over IPC:
- * the main process runs `ah webui --gui-token`, whose control-socket request
- * the daemon answers only for an attested, unsandboxed Agent Harbor process,
- * and reads `{"url": …, "token": …}` from the child's stdout pipe. The token is
- * then added as `Authorization: AhUiToken …` to the window's requests to the
- * daemon's data endpoints (`session.webRequest.onBeforeSendHeaders`), so it
- * never enters the renderer, where page script could read it.
+ * `/api/v1/account-limits/*`, and the reads of `/api/v1/credentials/*`)
+ * refuse callers that present no credential, even on loopback. The GUI obtains
+ * a token over IPC: the main process runs `ah webui --gui-token`, whose
+ * control-socket request the daemon answers only for an attested, unsandboxed
+ * Agent Harbor process, and reads `{"url": …, "token": …}` from the child's
+ * stdout pipe. The token is then added as `Authorization: AhUiToken …` to the
+ * window's requests to the daemon's data endpoints
+ * (`session.webRequest.onBeforeSendHeaders`), so it never enters the renderer,
+ * where page script could read it.
  *
  * This module has no `electron` import, so it is unit-tested directly
  * (`__tests__/daemon-ui-token.test.ts`). The token is never logged.
@@ -38,6 +39,25 @@ export interface GuiCredential {
  * app's window would show the dashboard's sign-in notice.
  */
 export const DATA_ENDPOINT_PATH_PREFIXES = ['/api/v1/chat-history', '/api/v1/account-limits'];
+
+/**
+ * Path prefixes whose `GET` and `HEAD` requests only are data endpoints,
+ * mirroring the read-only trees of `data_endpoint_sources`. The Credentials
+ * page's reads of `/api/v1/credentials` serve the `account-limits` source
+ * (Account-Limits-Dashboard AL7); its actions (`POST`, `DELETE`) are not data
+ * endpoints, so they are sent as before.
+ */
+export const READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES = ['/api/v1/credentials'];
+
+/** Whether `method` is a read (`GET`, `HEAD`), as the daemon classifies it. */
+function isReadMethod(method: string | undefined): boolean {
+  const upper = (method ?? '').toUpperCase();
+  return upper === 'GET' || upper === 'HEAD';
+}
+
+function underPrefix(pathname: string, prefix: string): boolean {
+  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
 
 /** The `Authorization` scheme of the GUI token. */
 export const UI_TOKEN_SCHEME = 'AhUiToken';
@@ -117,7 +137,12 @@ export interface HeaderHook {
   onBeforeSendHeaders(
     filter: { urls: string[] },
     listener: (
-      details: { url: string; requestHeaders: Record<string, string>; webContentsId?: number },
+      details: {
+        url: string;
+        method?: string;
+        requestHeaders: Record<string, string>;
+        webContentsId?: number;
+      },
       callback: (response: { requestHeaders: Record<string, string> }) => void,
     ) => void,
   ): void;
@@ -126,11 +151,21 @@ export interface HeaderHook {
 /** The URL patterns of the daemon's data endpoints under `credential.url`. */
 export function dataEndpointPatterns(credential: GuiCredential): string[] {
   const origin = new URL(credential.url).origin;
-  return DATA_ENDPOINT_PATH_PREFIXES.map(prefix => `${origin}${prefix}*`);
+  return [...DATA_ENDPOINT_PATH_PREFIXES, ...READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES].map(
+    prefix => `${origin}${prefix}*`,
+  );
 }
 
-/** Whether `requestUrl` is one of the daemon's data endpoints. */
-export function isDataEndpointRequest(credential: GuiCredential, requestUrl: string): boolean {
+/**
+ * Whether a `method` request to `requestUrl` is one of the daemon's data
+ * endpoints. `method` matters only for the read-only trees, whose requests
+ * other than `GET` and `HEAD` (or of no known method) are not.
+ */
+export function isDataEndpointRequest(
+  credential: GuiCredential,
+  requestUrl: string,
+  method?: string,
+): boolean {
   let url: URL;
   try {
     url = new URL(requestUrl);
@@ -140,8 +175,11 @@ export function isDataEndpointRequest(credential: GuiCredential, requestUrl: str
   if (url.origin !== new URL(credential.url).origin) {
     return false;
   }
-  return DATA_ENDPOINT_PATH_PREFIXES.some(
-    prefix => url.pathname === prefix || url.pathname.startsWith(`${prefix}/`),
+  const { pathname } = url;
+  return (
+    DATA_ENDPOINT_PATH_PREFIXES.some(prefix => underPrefix(pathname, prefix)) ||
+    (isReadMethod(method) &&
+      READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES.some(prefix => underPrefix(pathname, prefix)))
   );
 }
 
@@ -171,7 +209,7 @@ export function installDaemonAuthorization(
     if (
       !hasAuthorization &&
       details.webContentsId === webContentsId &&
-      isDataEndpointRequest(credential, details.url)
+      isDataEndpointRequest(credential, details.url, details.method)
     ) {
       requestHeaders.Authorization = `${UI_TOKEN_SCHEME} ${credential.token}`;
     }

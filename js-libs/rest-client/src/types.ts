@@ -4460,6 +4460,31 @@ export interface CredentialHealthView {
   shared: boolean;
   /** Per-executor lineage health (one entry for a shared kind). */
   executors: ExecutorHealthEntry[];
+  /**
+   * The account's usage-limit state, as the account limits dashboard shows it
+   * (Account-Limits-Dashboard AL7). Served for registry accounts; absent from
+   * a provider that does not know the dashboard's accounts.
+   */
+  limits_summary?: CredentialLimitsSummary;
+}
+
+/**
+ * An account's usage-limit state in one line: its availability and the window
+ * that constrains it most. Its full state is the dashboard card
+ * `/portal/account-limits#<account_id>`.
+ */
+export interface CredentialLimitsSummary {
+  /** The dashboard's account id, `<agent>:<name>`. */
+  account_id: string;
+  /** Whether the account can be used now, and if not, when. */
+  availability: AccountAvailability;
+  /**
+   * The most constraining window: a limited one (latest reset), else the one
+   * with the highest used share. `null` when there is none.
+   */
+  worst_window: AccountLimitWindow | null;
+  /** The provider exposes no usage limits to read. */
+  no_limit_source: boolean;
 }
 
 /**

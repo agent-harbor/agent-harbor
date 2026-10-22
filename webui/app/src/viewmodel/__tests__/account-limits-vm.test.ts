@@ -18,9 +18,12 @@ import type {
   AccountLimitWindow,
   AccountLimits,
   AccountLimitsList,
+  CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
 import {
+  accountIdFromHash,
+  accountLimitsCardHref,
   applyCredentialsUpdated,
   applyWindowUpdated,
   availabilityAt,
@@ -38,6 +41,7 @@ import {
   stateFromList,
   toAccountCardModel,
   toDashboardModel,
+  toLimitsSummaryModel,
   toWindowMeterModel,
   windowFreshnessAt,
 } from '../account-limits-vm';
@@ -840,5 +844,114 @@ describe('account-limits view model never renders secret-looking fields', () => 
       { kindLabel: 'Authenticator (TOTP)', label: 'authenticator', enrolledLabel: '2026-10-20' },
     ]);
     expect(card.collectorNotes).toEqual(['Backoff until 13:00 (provider throttled)']);
+  });
+});
+
+// =============================================================================
+// The Credentials page's limits summary and its link (AL7)
+// =============================================================================
+
+describe('account-limits view model summarizes an account for the Credentials page', () => {
+  const summary = (overrides: Partial<CredentialLimitsSummary> = {}): CredentialLimitsSummary => ({
+    account_id: 'claude:work-a',
+    availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+    worst_window: window({ window_kind: 'weekly', used_percent: 85, status: 'warning' }),
+    no_limit_source: false,
+    ...overrides,
+  });
+
+  it('links to the account card and reads the id back from the hash', () => {
+    expect(accountLimitsCardHref('claude:work-a')).toBe('/portal/account-limits#claude%3Awork-a');
+    expect(accountLimitsCardHref('codex:a b/c#d')).toBe(
+      '/portal/account-limits#codex%3Aa%20b%2Fc%23d',
+    );
+    expect(accountIdFromHash('#claude%3Awork-a')).toBe('claude:work-a');
+    expect(accountIdFromHash('#claude:work-a')).toBe('claude:work-a');
+    expect(accountIdFromHash('#codex%3Aa%20b%2Fc%23d')).toBe('codex:a b/c#d');
+    expect(accountIdFromHash('')).toBeNull();
+    expect(accountIdFromHash('#')).toBeNull();
+    expect(accountIdFromHash('#%E0%A4%A')).toBeNull();
+  });
+
+  it('uses the dashboard wording for the availability and the worst window', () => {
+    const now = toLimitsSummaryModel(summary(), NOW, UTC);
+    expect(now.href).toBe('/portal/account-limits#claude%3Awork-a');
+    expect(now.availability).toEqual({
+      state: 'now',
+      label: 'Available now',
+      tone: 'ok',
+      stale: false,
+    });
+    expect(now.worstWindow).toEqual({
+      label: 'Weekly',
+      percentLabel: '85%',
+      tone: 'warning',
+      resetLabel: 'resets in 2h 00m',
+    });
+
+    const held = toLimitsSummaryModel(
+      summary({
+        availability: {
+          state: 'at',
+          available_at_ms: NOW + 30 * MINUTE,
+          reason: null,
+          stale: false,
+        },
+        worst_window: window({
+          status: 'limited',
+          used_percent: 100,
+          freshness: 'held',
+          reset_at_ms: NOW + 30 * MINUTE,
+        }),
+      }),
+      NOW,
+      UTC,
+    );
+    expect(held.availability.label).toBe('Available in 30m 00s');
+    expect(held.availability.tone).toBe('limited');
+    expect(held.worstWindow?.tone).toBe('limited');
+    // Once the reset passes, the account is available again without a reload.
+    const later = toLimitsSummaryModel(
+      summary({
+        availability: {
+          state: 'at',
+          available_at_ms: NOW + 30 * MINUTE,
+          reason: null,
+          stale: false,
+        },
+      }),
+      NOW + 31 * MINUTE,
+      UTC,
+    );
+    expect(later.availability.label).toBe('Available now');
+
+    const noSource = toLimitsSummaryModel(
+      summary({
+        account_id: 'gemini:api-key',
+        availability: {
+          state: 'unknown',
+          available_at_ms: null,
+          reason: 'no_source',
+          stale: false,
+        },
+        worst_window: null,
+        no_limit_source: true,
+      }),
+      NOW,
+      UTC,
+    );
+    expect(noSource.availability.label).toBe('Unknown (no limit source)');
+    expect(noSource.worstWindow).toBeNull();
+  });
+
+  it('never carries a field of the wire object it does not name', () => {
+    const polluted = {
+      ...summary(),
+      token: 'invented-access-token-al7',
+      worst_window: { ...window(), cookie: 'invented-cookie-al7' },
+    } as unknown as CredentialLimitsSummary;
+    const rendered = JSON.stringify(toLimitsSummaryModel(polluted, NOW, UTC));
+    expect(rendered).not.toContain('invented-access-token-al7');
+    expect(rendered).not.toContain('invented-cookie-al7');
   });
 });

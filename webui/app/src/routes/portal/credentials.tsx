@@ -8,6 +8,13 @@
  * per-executor health/urgency/expiry (never plaintext), Refresh-now / Verify /
  * Rotate / Share / Delete / Use-reset, 2FA factor enrollment, and browser
  * session capture/migrate/re-login.
+ *
+ * The read routes of `/api/v1/credentials` are SDS5 data endpoints of the
+ * `account-limits` source (`specs/Sensitive-Data-Sources.md`), because they
+ * serve the registry's account names, expiry and limit summaries
+ * (Account-Limits-Dashboard AL7). A `401 data-auth-required` therefore shows
+ * the sign-in notice naming `ah webui --open`, as the Account limits page
+ * does, never an empty list that reads as "no accounts".
  */
 
 import { Title } from '@solidjs/meta';
@@ -32,12 +39,19 @@ import type {
 
 import { CredentialsManager } from '~/components/portal';
 import { apiClient } from '~/lib/api';
+import { SIGN_IN_COMMAND, isSignInRequiredError } from '~/lib/chat-history-access';
 
 export default function PortalCredentialsPage() {
+  // Whether the daemon refused the list for want of a data credential (this
+  // window has not signed in): the page then says how to sign in.
+  const [signInRequired, setSignInRequired] = createSignal(false);
   const [credentials, { refetch }] = createResource<CredentialHealthView[]>(async () => {
     try {
-      return await apiClient.listCredentialHealth();
-    } catch {
+      const list = await apiClient.listCredentialHealth();
+      setSignInRequired(false);
+      return list;
+    } catch (caught) {
+      setSignInRequired(isSignInRequiredError(caught));
       return [];
     }
   });
@@ -352,6 +366,21 @@ export default function PortalCredentialsPage() {
           </button>
         </div>
 
+        <Show when={signInRequired()}>
+          <div
+            role="status"
+            data-testid="credentials-sign-in-required"
+            class="rounded-lg border border-bdr bg-surface-card px-4 py-3 text-sm text-secondary"
+          >
+            <p class="font-medium text-primary">Sign in to see your accounts</p>
+            <p class="mt-1">
+              This window is not signed in to the Agent Harbor daemon, so it cannot show your
+              accounts. Run <code class="font-mono">{SIGN_IN_COMMAND}</code> in a terminal to open a
+              signed-in window.
+            </p>
+          </div>
+        </Show>
+
         <Show when={error()}>
           <div
             class="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2 text-xs text-red-300"
@@ -660,7 +689,12 @@ export default function PortalCredentialsPage() {
           )}
         </Show>
 
-        <Show when={credentials.state === 'ready' || credentials.state === 'refreshing'}>
+        <Show
+          when={
+            !signInRequired() &&
+            (credentials.state === 'ready' || credentials.state === 'refreshing')
+          }
+        >
           <CredentialsManager
             credentials={credentials() ?? []}
             factorsByCredential={factors()}
