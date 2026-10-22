@@ -217,11 +217,21 @@ impl WritePlan {
 
 /// True when `path` is absolute and has no `..` components (interior `.`
 /// components are folded away by [`Path::components`]).
+///
+/// An absolute Windows path starts with a [`Component::Prefix`] (the drive
+/// `C:` or a UNC share) before its root, so a prefix belongs to a normalized
+/// absolute path too; on Unix there is never one. Without it every Windows
+/// path was refused, and a caller that runs on every platform (the developer
+/// caches an agent in an AH-managed home inherits, `ah-cli`'s
+/// `managed_home_env`) silently dropped every value there.
 pub fn is_normalized_absolute(path: &Path) -> bool {
     path.is_absolute()
-        && path
-            .components()
-            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        && path.components().all(|c| {
+            matches!(
+                c,
+                Component::Prefix(_) | Component::RootDir | Component::Normal(_)
+            )
+        })
 }
 
 fn check_normalized(path: &Path) -> Result<(), PolicyError> {
@@ -938,5 +948,28 @@ mod tests {
         assert!(!is_normalized_absolute(Path::new("/a/../b")));
         // `Path::components` folds interior `.` away; the path is unambiguous.
         assert!(is_normalized_absolute(Path::new("/a/./b")));
+    }
+}
+
+// The tests above are Unix-only (their inputs are POSIX paths). This is the
+// Windows half of `is_normalized_absolute`, which the agent launcher uses on
+// every platform (`ah-cli`'s `agent::managed_home_env`).
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// A Windows path is absolute with its drive or share, and is normalized
+    /// under the same rule as a Unix one. Fails if the prefix component is
+    /// refused (every Windows path then counts as not normalized).
+    #[test]
+    fn normalized_absolute_windows_paths_keep_their_prefix() {
+        assert!(is_normalized_absolute(Path::new(r"C:\Users\dev\.cache")));
+        assert!(is_normalized_absolute(Path::new("C:/Users/dev/.cache")));
+        assert!(is_normalized_absolute(Path::new(r"\\server\share\cache")));
+        assert!(!is_normalized_absolute(Path::new(r"C:\Users\..\cache")));
+        // A drive-relative path and a rooted path without a drive are not
+        // absolute on Windows.
+        assert!(!is_normalized_absolute(Path::new("C:cache")));
+        assert!(!is_normalized_absolute(Path::new(r"\Users\dev")));
     }
 }
