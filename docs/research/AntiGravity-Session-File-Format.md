@@ -104,10 +104,11 @@ counts only) in the one conversation that has `transcript.jsonl` without
 `transcript_full.jsonl`, an `antigravity` conversation written by an older
 `agy` in 2026-05:
 
-- **Long fields are cut.** 55 `content` values end at 4,096 to 4,121
-  characters, with an elision marker appended to the text; no line carries
-  `truncated_fields`, so that release did not list what it cut. The cap was
-  not seen on `thinking` (longest 1,801 characters).
+- **Long fields are cut.** 57 `content` values and 14 call arguments were
+  cut, and no line carries `truncated_fields`, so that release did not list
+  what it cut. The cap was not seen on `thinking` (longest 1,801
+  characters). The cut has one exact shape (below), the same in that
+  release and in the two newer ones on m4 that do list what they cut.
 - **A step is written more than once.** 294 lines hold 241 distinct
   `step_index` values: 53 steps were appended again as they progressed
   (`RUNNING`, then `DONE`, 2 `CLEARED`).
@@ -116,6 +117,33 @@ counts only) in the one conversation that has `transcript.jsonl` without
   conversations with both transcripts lacks the same `CHECKPOINT` in both
   (158 and 115 lines against 159 and 116 store steps; the third, 2 steps,
   lacks none).
+
+**The exact cut.** Measured in bytes of the UTF-8 text, on every cut field
+of the three m4 conversations that have a lossy transcript (57 + 17 +
+6 text fields, 14 + 3 call arguments), and checked against the store where
+the store renders the same text (8 text fields, all 17 arguments: the head
+and tail are the original's, and N is exactly the bytes removed):
+
+- A **text field** (`content`, and by the same code `thinking` and `error`)
+  longer than 4,096 bytes keeps its first 2,048 bytes and its last 2,048,
+  joined by `\n<truncated N bytes>\n`, N being the bytes elided. A cut that
+  would split a character falls back to the character boundary (one of 80
+  kept 2,046 bytes); the cut fields observed are 4,118 to 4,121 bytes, fewer
+  characters when they hold multi-byte ones. The `agy` 1.3.6 binary holds the
+  `<truncated %d bytes>` format string.
+- A **call argument** (one value of `tool_calls[].args`, itself
+  JSON-encoded) keeps its first 2,048 bytes, followed by
+  `\n<truncated N bytes>` and nothing else.
+
+That shape is recognized exactly (`is_cut_text` and `is_cut_argument` in
+`crates/ah-agents/src/agy_session/overlay.rs`: the marker at byte 2,045 to
+2,048, N a positive number, and, for a text, 2,045 to 2,048 bytes after
+it), so a field an older release cut silently is marked as truncated by
+its content, not by a release number; no `possibly_truncated` guess by
+`agy` version is needed. A text that held such a marker at exactly that
+offset by itself would be mistaken for a cut, which the 80 + 17 observed
+cuts, and no other marker at that offset in the m4 transcripts, make
+negligible (a tool's own `<truncated …>` notes do occur elsewhere in a text).
 
 And what the store loses: 42 of its 242 steps are `CLEARED` (their payloads
 are 159 to about 2,300 bytes, the rest of the content gone). For those steps
@@ -459,11 +487,53 @@ transcript is folded to one record per `step_index` (a field a later line
 leaves blank keeps its earlier value). For each store step of the same
 `type`, a text field the store lacks (`content`, `thinking`, `error`) is
 taken from the transcript; a cleared planner step gets back the
-`tool_calls` that no later store step names in its own `tool_call`, so a
-call is never announced twice. The record then carries
+`tool_calls` that no store step answering it (up to the next planner or
+user step) names in its own `tool_call`, so a call is never announced
+twice. Which transcript call a store step names is decided exactly, in
+three passes, each over what the earlier ones left:
+
+1. **By the step that executed it.** `agy` answers a planner step's calls
+   in call order, one result step each, and the transcript's result steps
+   share their `step_index` with the store. When the transcript holds
+   exactly one result step per call there (else, when the store does: the
+   transcript may lag the store by those steps), the store step at call
+   _k_'s result index that names the call's tool records call _k_.
+2. **By its arguments**: a store step naming the tool with the same
+   arguments (a transcript argument cut at 2 KiB matches a stored one that
+   starts with what was kept).
+3. **By its order among the calls of its tool**: the recorded calls of a
+   tool still unmatched pair, in step order, with that tool's transcript
+   calls still unmatched, in call order.
+
+Each pass pairs one transcript call with one recorded call of the same
+tool, and pass 3 pairs as many as both sides have left, so a tool with _t_
+transcript calls and _r_ recorded ones regains exactly max(_t_ − _r_, 0):
+every call is announced once, never twice and never lost, however the
+passes paired them (a unit test enumerates every planner step of up to
+three calls of two tools against every set of up to two recorded calls).
+Only which of a tool's calls is regained can be wrong, when neither
+alignment holds and the arguments differ. A step whose `tool_call` ID
+another store planner step announces (a background command an earlier
+step started) answers that step and records none of the cleared step's
+calls. Counting by name alone, as the first version did, regained the
+wrong one of two calls of one tool when only the second was recorded, and
+paired it with the first call's result; the version before pass 3 regained
+both when the recorded call matched neither by position nor by arguments,
+announcing it twice. A regained call gets the positional ID
+`agy:<planner step>:<ordinal>`, and when pass 1's alignment holds and the
+store step that executed it names no call, that step gets the call as its
+`tool_call` (listed in `transcript_fill`), so its result is paired with its
+own call by ID. The record then carries
 `transcript_fill: {"file": "transcript.jsonl", "fields": [...]}`, and
-`truncated_fields` names the filled fields the transcript elided. A step
-whose type differs between the two is left alone. In a complete read, a
+`truncated_fields` names the filled fields the transcript elided: those its
+line lists, and, when the transcript is the lossy `transcript.jsonl`
+(`transcript_full.jsonl` is never cut, so the same characters there would
+be the step's own), those that carry the cut above, which an older release
+wrote without listing them (`tool_calls` when a regained call holds a cut
+argument, `tool_call` when the attached call does). A transcript-only step
+added in a complete read gets the cut fields its line does not list added
+to its `truncated_fields` the same way. A step whose type differs between
+the two is left alone. In a complete read, a
 transcript step the store does not hold is added with `record_origin`
 `transcript`, which covers a store that lags its mirror. A store that cannot
 be read at all (a `.db` that does not open) is replaced by the transcript
@@ -474,8 +544,23 @@ held, and the provenance is at least as good: the workspace and
 conversation ID still come from the store's metadata, step times from the
 store, and the store adds the call IDs and sub-agent links.
 
+The calls a planner step regains are decided from the store steps read
+with it. Every reader in the tree reads a store completely (`ah
+session-file convert|inspect|audit`, `ah session migrate`), so the whole
+turn is seen. A live store watcher reads each poll's new steps, and would
+regain the calls of a cleared planner step that ends one poll while its
+result steps arrive in the next; nothing watches a store live (the live
+recorder and the in-VM uploader discover only transcripts), and `agy`
+clears older steps, not the turn it is running, so such a step already has
+its result steps. A live store consumer added later has to hold such a
+step back until a planner or user step closes its turn.
+
 On m4 this moved the one conversation above from the lossy transcript to its
-`.db`: `lossy inputs` in the audit went from 1 to 0.
+`.db`: `lossy inputs` in the audit went from 1 to 0. Of the 24 store steps
+filled there (23 contents, one thinking), 10 hold a content the older
+release cut silently and now list it in `truncated_fields` (none did
+before); no call is regained, since the store records every call of its 19
+cleared planner steps on the step that ran it.
 
 **Across roots** the copy with the smallest rank is read: the most complete
 first, then one outside `antigravity-backup`, then the most recently
@@ -484,9 +569,15 @@ bare conversation ID that matches two distinct transcripts tying on the
 first two keys is refused as ambiguous rather than picked. A path reference
 (a transcript, `brain/<id>/` or a store) resolves in its own data root first,
 and a more complete copy in another root replaces it; a named store is never
-swapped for another store. The merge reads the transcript in the store's own
-data root: the demo-mode backup is a renamed copy of a whole root, so its
-stores and transcripts move together.
+swapped for another store. The merge reads the best transcript of the
+conversation in any AntiGravity root beside the store's (the store's own
+root, `antigravity`, `antigravity-cli`, `antigravity-ide` and
+`antigravity-backup` under the same Gemini home), ranked by the same
+`AgyCopyRank` (`transcript_full.jsonl` first, then a copy outside the
+backup, then the newest; `transcript_beside_store` in `source.rs`), so a
+store whose transcript `agy` wrote under another `--app_data_dir` is still
+filled. A store in a root not named `antigravity*` (an operator's
+`--agy-data-dir`) is filled only from its own root.
 
 ### Steps that convert to no event
 
@@ -815,8 +906,11 @@ confined to one module and gated on a tested-version allowlist.
   `--conversation <ID>` and `--continue` for resuming, so that spelling is not
   known to work with a real `agy`.
 - `truncated_fields` marks content elided in `transcript.jsonl`, but the
-  older release observed on m4 cut content without writing it. A session
-  converted or forked from that file alone is lossy; `transcript_full.jsonl`
+  older release observed on m4 cut content without writing it. The reader
+  lists such fields itself where it fills a store from that file (the cut
+  has one exact shape, "Which transcript is lossy"); the lossy transcript
+  read on its own is converted as it is. A session converted or forked from
+  that file alone is lossy; `transcript_full.jsonl`
   carries the same steps without elision, and the store carries them
   complete except for the steps it cleared, which the reader fills from the
   transcript. Whether a current `agy` still clears store steps that

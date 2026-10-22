@@ -1792,7 +1792,9 @@ impl CodexSessionWatcher {
                         running.store(false, Ordering::Relaxed);
                         return;
                     }
-                    match reopen_session_file_if_size_changed(&session_path, current_offset).await {
+                    match reopen_session_file_if_size_changed(&session_path, &file, current_offset)
+                        .await
+                    {
                         Ok(Some((reopened, resume_offset))) => {
                             file = reopened;
                             offset.store(resume_offset, Ordering::Relaxed);
