@@ -2429,11 +2429,14 @@ mod tests {
     fn vm_starting_point_help_describes_delta_dirty_mode() {
         use clap::CommandFactory;
 
-        let mut command = crate::Cli::command();
-        let vm = command.find_subcommand_mut("vm").expect("vm subcommand");
-        let starting_point =
-            vm.find_subcommand_mut("starting-point").expect("starting-point subcommand");
-        let help = starting_point.render_long_help().to_string();
+        // Built on the stack `ah` runs Clap on (`crate::on_ah_main_stack`).
+        let help = crate::on_ah_main_stack(|| {
+            let mut command = crate::Cli::command();
+            let vm = command.find_subcommand_mut("vm").expect("vm subcommand");
+            let starting_point =
+                vm.find_subcommand_mut("starting-point").expect("starting-point subcommand");
+            starting_point.render_long_help().to_string()
+        });
 
         assert!(
             help.contains("Materialize a per-commit starting point"),
