@@ -735,8 +735,11 @@ file names or working directories. Options:
 - `--agents`: only these formats (comma-separated or repeated); default all.
 - `--root <DIR>`: read the stores under `DIR`, laid out as a home directory
   (`DIR/.claude/projects`, `DIR/.codex/sessions`, …), instead of the user's;
-  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` and `GEMINI_DIR` are then
-  ignored.
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_DIR`,
+  `XDG_DATA_HOME` and `LOCALAPPDATA` are then ignored, and the Windows
+  per-user directories take their default places under `DIR`
+  (`%LOCALAPPDATA%` is `DIR\AppData\Local`, `%APPDATA%` is
+  `DIR\AppData\Roaming`).
 - `--jobs <N>` (default 4): sessions read at once, each in its own worker
   process, so that a converter panic costs one session even in builds that
   abort on panic.
@@ -744,6 +747,16 @@ file names or working directories. Options:
   conversion take longer is counted as a timeout.
 - `--json`: the report as one JSON document (schema
   `ah.session-file-audit.v1`).
+
+Without `--root`, OpenCode's stores are read from `$XDG_DATA_HOME/opencode`
+when `XDG_DATA_HOME` is set, from `~/.local/share/opencode` (OpenCode's
+default on every platform), and on Windows also from
+`%LOCALAPPDATA%\opencode`, where OpenCode writes under the conventional
+`XDG_DATA_HOME=%LOCALAPPDATA%`, even when the audit runs without that setting
+(from a service, say); a directory reached twice is read once. A store that
+OpenCode wrote under some other `XDG_DATA_HOME` (a per-project value set by
+direnv, say) is read by running the audit with `XDG_DATA_HOME` set to that
+value.
 
 The report gives, per agent and agent version, sessions (and empty ones),
 files, bytes, records, the failures of each phase (refused sessions, rejected

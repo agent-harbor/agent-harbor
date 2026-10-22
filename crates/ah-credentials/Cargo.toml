@@ -90,8 +90,19 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+# CM3 CDP consent mint (`cdp_mint`): a minimal DevTools client over a WebSocket.
+futures-util = "0.3"
+tokio-tungstenite = "0.24"
+
 # File system operations
-tokio = { workspace = true, features = ["fs", "io-util", "rt", "time"] }
+tokio = { workspace = true, features = [
+  "fs",
+  "io-util",
+  "rt",
+  "time",
+  "net",
+  "process",
+] }
 toml = { workspace = true }
 # Format-preserving edits of accounts.toml (the AL9 snapshot removal).
 toml_edit = { workspace = true }

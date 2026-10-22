@@ -75,13 +75,26 @@ pub enum CredentialCommands {
         /// `oauth_creds.json` or a `.gemini` directory for gemini.
         #[arg(long)]
         from_file: Option<PathBuf>,
-        /// Store the account's key file encrypted at rest with the vault
-        /// passphrase. Note: `ah agent start` cannot read encrypted accounts yet.
+        /// Refused: a mint's encrypted copy is the `ah-vault` object (create the
+        /// vault with `ah credentials init`), never the legacy passphrase-only
+        /// `.enc` file. The flag stays so the error can name the remedy.
         #[arg(long)]
         encrypted: bool,
         /// Browser command for the provider login (passed as `$BROWSER`).
         #[arg(long)]
         browser_cmd: Option<String>,
+        /// CDP-attached consent mint (claude): attach to this managed Agent
+        /// Browser Profile (e.g. one created by `import --from-browser`) and
+        /// approve the provider's CLI-token consent page for the account it is
+        /// signed in to, with no paste. Needs `--consent-url`.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["from_stdin", "from_file", "profile_dir"])]
+        browser_profile: Option<String>,
+        /// Like `--browser-profile`, for a Chromium-family user-data directory
+        /// (refused while a browser has it open).
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["from_stdin", "from_file"])]
+        profile_dir: Option<PathBuf>,
+        #[command(flatten)]
+        cdp: crate::credentials::cdp_consent::CdpMintSettings,
     },
     /// Survey this machine's personal browser profiles (read-only): per
     /// profile, its directory, display name, signed-in email, and the
@@ -196,6 +209,14 @@ pub enum CredentialCommands {
         /// With `--from-browser`: show what would be imported without writing.
         #[arg(long)]
         dry_run: bool,
+        /// With `--from-browser`: after the import, mint a CLI token for each
+        /// newly imported claude pair by driving the consent page in that
+        /// pair's own managed profile over CDP (one profile at a time), probe
+        /// it, and report duplicate organizations. Needs `--consent-url`.
+        #[arg(long)]
+        mint_tokens: bool,
+        #[command(flatten)]
+        mint_cdp: crate::credentials::cdp_consent::CdpMintSettings,
         /// With `--from-browser`: emit the `ah-browser-import/v1` JSON document.
         /// Accepted here as well as before the subcommand, like `scan --json`.
         #[arg(long)]
@@ -820,7 +841,21 @@ impl CredentialsArgs {
                 from_file,
                 encrypted,
                 browser_cmd,
+                browser_profile,
+                profile_dir,
+                cdp,
             } => {
+                let cdp = match (browser_profile, profile_dir) {
+                    (Some(name), _) => Some(crate::credentials::mint::CdpMintRequest {
+                        source: crate::credentials::cdp_consent::ProfileSource::Managed(name),
+                        settings: cdp,
+                    }),
+                    (None, Some(dir)) => Some(crate::credentials::mint::CdpMintRequest {
+                        source: crate::credentials::cdp_consent::ProfileSource::Dir(dir),
+                        settings: cdp,
+                    }),
+                    (None, None) => None,
+                };
                 crate::credentials::mint::run_mint(
                     &credentials_config,
                     crate::credentials::mint::MintArgs {
@@ -832,6 +867,7 @@ impl CredentialsArgs {
                         from_file,
                         encrypted,
                         browser_cmd,
+                        cdp,
                     },
                 )
                 .await?;
@@ -908,6 +944,8 @@ impl CredentialsArgs {
                 refresh,
                 browser_home,
                 dry_run,
+                mint_tokens,
+                mint_cdp,
                 json,
             } => {
                 if let Some(from_browser) = from_browser {
@@ -930,6 +968,8 @@ impl CredentialsArgs {
                             browser_home,
                             vault_passphrase,
                             dry_run,
+                            mint_tokens,
+                            mint_cdp,
                             json: json || self.json,
                         },
                     )

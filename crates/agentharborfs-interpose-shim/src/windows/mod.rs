@@ -28,6 +28,7 @@ pub mod error_map;
 pub mod file_identity;
 pub mod handle_hooks;
 pub mod handle_map;
+pub mod handle_query;
 pub mod hooks;
 pub mod kbp_fallback;
 pub mod links;

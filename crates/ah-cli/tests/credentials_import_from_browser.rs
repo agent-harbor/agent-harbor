@@ -424,6 +424,187 @@ fn e2e_import_selector_and_refresh_round_trip() {
     );
 }
 
+/// Read `(creation_utc, last_access_utc)` of a `(host, name)` cookie from a
+/// managed store, in Chromium's microseconds since 1601.
+fn read_cookie_times(store: &Path, host: &str, name: &str) -> Option<(i64, i64)> {
+    let conn = Connection::open(store).ok()?;
+    conn.query_row(
+        "SELECT creation_utc, last_access_utc FROM cookies WHERE host_key = ?1 AND name = ?2",
+        rusqlite::params![host, name],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )
+    .ok()
+}
+
+/// Regression for `issues/2026-10-22-imported-browser-cookies-carry-a-null-
+/// creation-time-and-restart-chromiums-network-service.org`: the source cookies
+/// here carry `creation_utc = 0` (as a capture without a creation time does),
+/// and a real Chromium restarts its network service on such a cookie. The import
+/// and the refresh must therefore write an import-time stamp, never zero. Fails
+/// if `bundle_cookies` goes back to `created: 0`.
+#[test]
+fn e2e_imported_and_refreshed_cookies_carry_a_nonzero_creation_time() {
+    let fixture = TempDir::new().unwrap();
+    let decoy = TempDir::new().unwrap();
+    let ah_home = TempDir::new().unwrap();
+    let profiles = TempDir::new().unwrap();
+    build_two_claude_profiles(fixture.path());
+
+    // The fixture really has the null creation time the bug needs.
+    let source = chrome_dir(fixture.path()).join("Default/Network/Cookies");
+    assert_eq!(
+        read_cookie_times(&source, ".claude.ai", "sessionKey"),
+        Some((0, 0))
+    );
+
+    let before = (chrono::Utc::now().timestamp() + CHROMIUM_EPOCH_OFFSET) * 1_000_000;
+    let output = ah(decoy.path(), ah_home.path(), profiles.path())
+        .args([
+            "credentials",
+            "import",
+            "--from-browser",
+            "Chrome:Default",
+            "--browser-home",
+        ])
+        .arg(fixture.path())
+        .output()
+        .expect("run ah");
+    let _log = FailureLog::write("creation-time-import", &output);
+    assert!(
+        output.status.success(),
+        "import failed: {:?}",
+        output.status
+    );
+    let store = profile_cookie_store(profiles.path(), "claude-personal").unwrap();
+    let assert_stamped = |phase: &str| {
+        let (created, accessed) = read_cookie_times(&store, ".claude.ai", "sessionKey")
+            .unwrap_or_else(|| panic!("{phase}: cookie missing"));
+        let after = (chrono::Utc::now().timestamp() + CHROMIUM_EPOCH_OFFSET) * 1_000_000;
+        for (label, value) in [("creation_utc", created), ("last_access_utc", accessed)] {
+            assert!(
+                (before - 1_000_000..=after + 1_000_000).contains(&value),
+                "{phase}: {label} {value} is not an import-time stamp in [{before}, {after}]"
+            );
+        }
+    };
+    assert_stamped("import");
+
+    let output = ah(decoy.path(), ah_home.path(), profiles.path())
+        .args(["credentials", "import", "--from-browser", "--refresh"])
+        .output()
+        .expect("run ah");
+    let _log2 = FailureLog::write("creation-time-refresh", &output);
+    assert!(
+        output.status.success(),
+        "refresh failed: {:?}",
+        output.status
+    );
+    assert_stamped("refresh");
+}
+
+/// Copy a directory tree (the test's way to clone a managed profile).
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Regression for the chunk-2 review fix: `--refresh` matched a refreshed
+/// profile directory to its outcome with `dir.ends_with(slug)`, so the profile
+/// `work` was attributed the sealed object of `claude-work` (its directory sorts
+/// first and also ends with `work`). The directory's final path component must
+/// equal the slug. Both profiles exist here, both are refreshed and sealed, and
+/// each outcome must name ITS OWN object. Fails with the old suffix matching.
+#[test]
+fn e2e_refresh_attributes_each_sealed_object_to_its_own_profile_not_a_suffix_match() {
+    const PASSPHRASE: &str = "correct horse battery staple";
+    let fixture = TempDir::new().unwrap();
+    let decoy = TempDir::new().unwrap();
+    let ah_home = TempDir::new().unwrap();
+    let profiles = TempDir::new().unwrap();
+    build_two_claude_profiles(fixture.path());
+    let creds_dir = ah_home.path().join("credentials");
+    std::fs::create_dir_all(&creds_dir).unwrap();
+    ah_vault::Vault::open(&creds_dir)
+        .create_first_device(PASSPHRASE, "refresh-test-device")
+        .expect("create hermetic vault");
+
+    let output = ah(decoy.path(), ah_home.path(), profiles.path())
+        .args([
+            "credentials",
+            "import",
+            "--from-browser",
+            "Chrome:Profile 1",
+            "--browser-home",
+        ])
+        .arg(fixture.path())
+        .output()
+        .expect("run ah");
+    let _log = FailureLog::write("suffix-import", &output);
+    assert!(
+        output.status.success(),
+        "import failed: {:?}",
+        output.status
+    );
+
+    // A second managed profile whose NAME is a proper suffix of the first's:
+    // `work` next to `claude-work`, same recorded source.
+    copy_dir(
+        &profiles.path().join("claude-work"),
+        &profiles.path().join("work"),
+    );
+    let metadata_path = profiles.path().join("work/metadata.json");
+    let mut metadata: Value =
+        serde_json::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
+    metadata["profileName"] = json!("work");
+    std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    let output = ah(decoy.path(), ah_home.path(), profiles.path())
+        .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
+        .args([
+            "credentials",
+            "import",
+            "--from-browser",
+            "--refresh",
+            "--json",
+        ])
+        .output()
+        .expect("run ah");
+    let _log2 = FailureLog::write("suffix-refresh", &output);
+    assert!(
+        output.status.success(),
+        "refresh failed: {:?}",
+        output.status
+    );
+    let doc: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    let refreshed: Vec<&Value> = doc["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["status"] == "refreshed")
+        .collect();
+    let accounts: Vec<&str> = refreshed.iter().filter_map(|r| r["account"].as_str()).collect();
+    assert_eq!(accounts.len(), 2, "both profiles must be refreshed: {doc}");
+    for slug in ["claude-work", "work"] {
+        let result = refreshed
+            .iter()
+            .find(|r| r["account"] == slug)
+            .unwrap_or_else(|| panic!("{slug} not refreshed: {doc}"));
+        assert_eq!(
+            result["vaultObject"],
+            json!(ah_vault::object_id(slug, "browser-profile")),
+            "{slug} was attributed another profile's sealed object: {doc}"
+        );
+    }
+}
+
 #[test]
 fn e2e_import_without_selection_errors() {
     let decoy = TempDir::new().unwrap();

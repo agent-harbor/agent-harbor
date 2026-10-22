@@ -9,7 +9,11 @@
 > (holder record, refresh, journal, per-request injection, failure codes),
 > taking custody through the existing commands, the retirement of copies,
 > sync and `held_accounts`, the device placeholder and the auth-host
-> interception, verified against the real Codex and grok CLIs.
+> interception, verified against the real Codex and grok CLIs. ✓ Three
+> fleet-deployment gaps are closed (decisions Q28-Q30): launches use the
+> token `ah servers proxy register` stores, proxy tokens are not issued
+> over plain HTTP across a network, and a proxy may have several public
+> names.
 
 ## Overview
 
@@ -87,6 +91,48 @@ token**:
 - The proxy rejects missing, expired or revoked tokens before any upstream
   connection.
 
+**One token per device (decision Q28).** A device holds one device proxy
+token per vouching server, in its **device token store**
+(`$XDG_STATE_HOME/agent-harbor/llm-proxy/<server>/device-token.json`, mode
+`0600`, see [Configuration.md § `[llm-proxy]`](Configuration.md#llm-proxy-section)).
+`ah servers proxy register` issues the device's token into that store, and
+every launch in remote mode reads it from there:
+
+- A launch that finds a token for this server and device uses it and issues
+  nothing.
+- A launch that finds no token registers the device itself, with the same
+  request and into the same store, so a device that never ran `register`
+  still ends up with exactly one token. A token the store records as expired
+  (or within five minutes of expiry) is renewed the same way.
+- A token the proxy refuses (revoked with `ah servers proxy tokens revoke`, or
+  expired early on the server) fails the launch with a diagnostic that names
+  the token id and `ah servers proxy register`. It is **not** replaced
+  automatically: an automatic replacement would make revoking a token
+  meaningless, because the next launch would mint a new one over the same
+  user session. The refused token stays in the store, so every later launch
+  fails the same way until the operator registers again (or, for a revoked
+  device, until the device is allowed again and registered).
+- `register` replaces the stored token and revokes the token it replaces, so
+  re-registering never leaves a second active token behind.
+
+**Device tokens never cross a network in plain HTTP (decision Q29).** The
+token issue response carries the token value. `ah` refuses to request a
+device token (`register`, a launch's own registration) or a proxy service
+token (`service-token mint`) from a server URL that is plain `http://` to a
+host other than a loopback host (`localhost`, `127.0.0.0/8`, `::1`). The
+server refuses to issue either kind to a request that reached it in plain
+HTTP from a non-loopback peer address (`403` `llm_proxy_plain_http_refused`;
+the server itself never terminates TLS, so a request from a non-loopback
+peer crossed a network without it; a front end on the same host that
+reports `X-Forwarded-Proto: http` for a non-loopback client counts the same
+way). Both refusals can be lifted for a network the operator trusts to
+protect the traffic (a WireGuard or similar overlay) with one setting on each
+side, `llm-proxy.allow-plain-http = true`: in the device's configuration, and
+in the server's TOML file (`ah-rest-server --config`). The proxy's own
+introspection client keeps its stricter rule (`https://`, or `http://` to a
+loopback host, with no override), because it sends the service token and a
+device token in every request.
+
 ### Certificate distribution
 
 The proxy publishes its CA **certificate** (never the key):
@@ -103,6 +149,49 @@ The fingerprint may also be pinned in configuration. A mismatch fails closed.
 Devices cache the verified certificate under Agent Harbor's state directory.
 Before each launch, a device fetches it again it when the cache is older than its
 `rotated_at` or the fingerprint changed.
+
+**Which name constraints a device accepts (decision Q30).** A proxy may be
+reachable under several public names (`serve-remote --public-name` repeated:
+a LAN name, an overlay name, an address), and its CA permits all of them. A
+device accepts the CA when, beyond the fingerprint check:
+
+- it is a CA with a critical name-constraints extension that permits at least
+  one DNS subtree and no subtree of another kind;
+- the host of the configured proxy URL is permitted: a DNS host equal to (or
+  under) a permitted DNS subtree, an IP host as a single-address permitted
+  iPAddress subtree;
+- every other permitted DNS subtree is an intercepted provider host (or a
+  name under one) or a public name the server's report declares
+  (`name_constraints.permitted_dns`), and has at least two labels (or is
+  `localhost`): a one-label subtree such as `internal` or `lan` would cover a
+  whole namespace;
+- no permitted DNS subtree other than an intercepted host is a parent domain
+  of one (`openai.com` above `auth.openai.com`): it would cover the
+  provider's other hosts, which the proxy never intercepts;
+- every permitted iPAddress subtree is a single address that is the URL's IP
+  host or that the report declares (`name_constraints.permitted_ip`);
+- each address family is either excluded as a whole (`0.0.0.0/0`, `::/0`) or
+  restricted to such single addresses.
+
+_Rationale._ The name constraint protects devices against a **leaked CA
+key**: whoever holds it can impersonate exactly the permitted names to the
+agents that trust the CA. The proxy's own public names are names of the
+proxy, which a leaked key can already impersonate under the URL host; adding
+the proxy's other names adds no host outside the operator's own service. The
+names a device accepts are the ones the server reports for the proxy (and
+`ah servers proxy status` shows to the operator), never ones only the served
+certificate claims, so a proxy cannot widen the set without that showing at
+the server. IP subtrees stay single addresses, because a subnet would cover
+other machines. A server that reported an unrelated name (another
+service's domain) would widen what a leaked key impersonates to that name;
+this is accepted because the server is already trusted to vouch for the CA
+itself, the agent's traffic to non-intercepted hosts never passes through the
+proxy (the relay tunnels it from the device), so exploiting the name also
+needs a position on the device's network path, and a provider's own domain,
+the valuable target, is refused as above. The relay (`raw-tls-mitm-launch --remote-proxy`), which
+receives a certificate `ah` already verified against the report and pins by
+fingerprint, re-checks the same structure with the certificate's own extra
+names as the declared ones.
 
 ### Client side
 
@@ -1041,6 +1130,54 @@ credentials remove`. Moving custody to another proxy host is the same
   carries `user_id` `ah-proxy-managed` rather than the held login's
   principal, and still no `email` or name.
 
+- **Which device token a launch uses.** A fleet deployment found that
+  `ah servers proxy register` issued a token that no launch read: launches
+  issued and cached their own, so every device held two tokens and revoking
+  the registered one changed nothing.
+
+  _Resolved (Q28, 2026-10-22):_ one token per device and vouching server, in
+  the device token store that launches already used
+  ([§ Device authentication](#device-authentication)). `register` (for this
+  device, without `--output`) writes the token there instead of printing it,
+  and revokes the token it replaces; `--output` and `--device-id` of another
+  device keep their behaviour (a file, or a value printed once, for use
+  elsewhere). A launch with an empty store registers the device itself; an
+  expired token is renewed; a token the proxy refuses fails the launch with a
+  diagnostic and is never replaced automatically (previously exactly one
+  replacement was issued), so revoking a token stops the device until it
+  registers again. Without `--server`, `ah servers proxy` uses
+  `llm-proxy.server` when it is set (the server launches use), else the
+  server `ah login` resolves. No flag is added.
+
+- **Device tokens over plain HTTP.** The issue response carries the token, so
+  a hub reached at `http://` over a network puts it on the wire in clear text.
+
+  _Resolved (Q29, 2026-10-22):_ refused on both sides unless the operator
+  allows it ([§ Device authentication](#device-authentication)): `ah` will not
+  request a device or service token from a non-loopback `http://` server, and
+  the server will not issue one over plain HTTP to a non-loopback peer. The
+  setting is a configuration key, not a flag, and the same key on both
+  sides: `llm-proxy.allow-plain-http` (device configuration; server TOML).
+  _Rationale._ The server has no TLS listener of its own, so "not TLS" on the
+  server means "a non-loopback peer, or a same-host front end that says the
+  client used `http`". Introspection is not refused by the server: the token
+  is in the request, so a refusal would come after it crossed; the proxy's
+  client already refuses a non-loopback `http://` server.
+
+- **A proxy with several public names.** `serve-remote` accepts several
+  `--public-name` values, but devices refused any CA permitting more than the
+  proxy URL's host, or permitting an IP address, so a proxy reachable under a
+  LAN name and an overlay name could not be used.
+
+  _Resolved (Q30, 2026-10-22):_ a device accepts a CA whose extra permitted
+  names are the public names the server's report declares, provided the URL
+  host is among the permitted names, every IP subtree is a single declared
+  address and no extra DNS subtree has fewer than two labels (except
+  `localhost`); an unconstrained CA is still refused
+  ([§ Certificate distribution](#certificate-distribution), with the
+  rationale). The auth hosts and LLM hosts stay permitted as intercepted
+  hosts.
+
 ## Key Integration Tests
 
 Implemented (the processes run on separate `127.0.0.1` ports rather than in
@@ -1076,3 +1213,27 @@ separate network namespaces, decision Q16):
   `--account` selects an account that exists only on the proxy host while an
   account the proxy does not have fails the launch before the agent starts
   (`e2e_remote_proxy_account_resolved_on_proxy_host`).
+- A launch after `ah servers proxy register` uses exactly the registered
+  token and mints none; revoking it fails every later launch with a
+  diagnostic naming the token and `register`, again without minting; a
+  second `register` replaces and revokes the stored token (Q28:
+  `e2e_remote_proxy_launch_uses_registered_token_and_revocation_holds`;
+  `remote_proxy_launch_uses_registered_device_token`,
+  `remote_proxy_token_store_is_owner_only_and_revocation_holds`,
+  `crates/ah-cli/tests/remote_proxy_client.rs`).
+- A proxy token is refused over plain HTTP to a non-loopback server on the
+  device and on the server, and issued when `llm-proxy.allow-plain-http`
+  allows it on both; loopback HTTP and `https://` are unaffected (Q29:
+  `remote_proxy_token_refused_over_plain_http_to_non_loopback_server`,
+  `remote_proxy_token_channel_decision`;
+  `llm_proxy_token_issue_refused_over_plain_http_from_another_host`,
+  `crates/ah-rest-server/tests/llm_proxy_tokens.rs`).
+- A CA with several public names (two DNS names; a DNS name and addresses)
+  is accepted when the URL host is one of them and the server's report
+  declares the others, and refused when the URL host is not permitted, a
+  name is undeclared, an IP subtree is a subnet, an extra name has one
+  label, or the CA is unconstrained (Q30:
+  `proxy_ca_with_several_public_names`,
+  `crates/llm-api-proxy/src/remote/ca.rs`;
+  `remote_proxy_ca_with_several_public_names_is_accepted`,
+  `remote_proxy_ca_with_several_public_names_refusals`).

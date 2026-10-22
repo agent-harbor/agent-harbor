@@ -55,15 +55,11 @@ use agentharborfs_proto::volume_features::{
 use windows_sys::Win32::Foundation::HANDLE;
 
 use super::error_map::{
-    STATUS_BUFFER_OVERFLOW, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
-    STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED,
+    STATUS_BUFFER_OVERFLOW, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_INFO_CLASS,
+    STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED,
 };
 use super::log::{Outcome, log_hook_str};
 use super::nt_hooks::{IO_STATUS_BLOCK, NTSTATUS, OBJECT_ATTRIBUTES, UNICODE_STRING};
-
-/// `STATUS_INVALID_DEVICE_REQUEST`: what WinFsp answers for a class it does
-/// not implement.
-const STATUS_INVALID_DEVICE_REQUEST: NTSTATUS = 0xC000_0010_u32 as i32;
 
 /// Statuses with which the volume serving a handle declines a class it does
 /// not implement, where the host volume may well answer it. Anything else

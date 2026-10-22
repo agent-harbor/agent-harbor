@@ -706,6 +706,7 @@ mod tests {
             url: Some(url.to_string()),
             server: Some("home".to_string()),
             ca_sha256: None,
+            allow_plain_http: false,
         }
     }
 

@@ -57,12 +57,10 @@
 ## what provision a Windows checkout now. The nix flake remains the
 ## supported path on Linux and macOS and is untouched.
 ##
-## **No ``build:`` block yet, deliberately.** Agent Harbor's build is a
-## Cargo workspace plus a yarn PnP tree plus an Electron packaging step, all
-## driven from a 7142-line ``Justfile``. Modelling that as engine edges is a
-## separate question from provisioning the tools it needs, and doing both at
-## once would make the provisioning change impossible to review. M0 provides
-## the environment; the Justfile keeps driving the work inside it.
+## The local CLI has a producing ``build:`` edge below. The wider Cargo,
+## WebUI and Electron workflows remain in the Justfile. The CLI graph edge
+## reuses that producer policy and exports its artifact for sibling consumers.
+
 
 import std/[os, osproc, strutils]
 import repro_project_dsl
@@ -168,6 +166,12 @@ import "../reprobuild-llm-agent-packages/packages/interfaces/codex-acp/repro" as
 import "../reprobuild-llm-agent-packages/packages/vendor/opencode/repro" as opencodeVendor
 import "../reprobuild-llm-agent-packages/packages/vendor/copilot/repro" as copilotVendor
 import "../reprobuild-llm-agent-packages/packages/vendor/codex-acp/repro" as codexAcpVendor
+
+# A typed invocation keeps the CLI build on the existing python3 realization
+# without changing provisioning for the rest of Harbor's development tools.
+defineCliInterface harborBuildPython, "python3":
+  call:
+    pos script is string, position = 0, role = input, required = true
 
 package agentHarbor:
   ## Pinned, content-addressed realizations out of the Reprobuild store.
@@ -1051,3 +1055,21 @@ package agentHarbor:
         "will skip the commercial workspace. Run " &
         "`git submodule update --init --remote platform` to populate it.",
         dedsWarning)
+
+
+  # The local CLI is a source-built executable export. The producer owns Cargo
+  # flags, its pinned development environment, and the published artifact.
+  executable ah:
+    name: "ah"
+
+  build:
+    # Nix activation and Cargo's mutable registry/target caches cross the
+    # monitor boundary. Do not assert complete cache evidence for this opaque
+    # action. Cargo still validates every input and reuses unchanged crates.
+    let cli = harborBuildPython(
+      script = "scripts/build-cli-repro.py",
+      actionId = "agent-harbor.cli",
+      extraInputs = @["Cargo.toml", "Cargo.lock", "Justfile", "flake.nix", "flake.lock"],
+      extraOutputs = @[(when defined(windows): "build/bin/ah.exe" else: "build/bin/ah")],
+      cacheable = false)
+    discard collect("cli", @[cli])
