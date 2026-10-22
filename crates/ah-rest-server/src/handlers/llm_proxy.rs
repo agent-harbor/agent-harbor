@@ -29,6 +29,10 @@
 //! refuse a deployment without REST authentication (`403`
 //! `llm_proxy_requires_authentication`): on such a server anyone who reaches
 //! the port could mint tokens for the proxy, which injects real credentials.
+//! The two issuing routes also refuse a request that reached the server over
+//! plain HTTP from another host (`403` `llm_proxy_plain_http_refused`,
+//! [`require_token_channel`], decision Q29), because the response carries
+//! the token, unless `[llm-proxy] allow-plain-http` is set.
 //!
 //! The two service routes (`POST /llm-proxy/tokens/introspect`,
 //! `PUT /llm-proxy/registration`) are exempt from tenant resolution
@@ -55,7 +59,7 @@
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
 };
 use base64::Engine as _;
 use chrono::{DateTime, SecondsFormat, TimeZone as _, Utc};
@@ -166,6 +170,90 @@ fn require_authenticated_deployment(state: &AppState) -> ServerResult<()> {
     }
 }
 
+/// Decision Q29 (`specs/Remote-LLM-Proxy.md` § Device authentication): refuse
+/// to put a token value in a response that would cross a network in plain
+/// HTTP, unless the server's `[llm-proxy] allow-plain-http` allows it.
+///
+/// This server never terminates TLS itself, so a request is taken to have
+/// arrived in plain HTTP from another host when
+///
+/// - its peer address is not a loopback address (or is unknown), or
+/// - its peer is a loopback front end (a reverse proxy on this host) that
+///   reports `http` in any `X-Forwarded-Proto` entry and whose
+///   `X-Forwarded-For` is missing or has any entry that is not a loopback
+///   address.
+///
+/// A loopback peer that reports nothing, or only `https`, is a local client
+/// or a same-host front end that terminated TLS. Forwarding headers are
+/// consulted only from a loopback peer (anyone else could set them), and
+/// only to refuse: every `X-Forwarded-Proto` entry counts, so a client that
+/// sends its own `https` cannot hide the front end's `http`; and every
+/// `X-Forwarded-For` entry counts, because a front end appends the real
+/// client to whatever the client sent, so a client's own `127.0.0.1` entry
+/// cannot make it pass as local
+/// (<https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Forwarded-For#security_and_privacy_concerns>).
+pub fn require_token_channel(
+    peer: Option<std::net::SocketAddr>,
+    headers: &HeaderMap,
+    allow_plain_http: bool,
+) -> ServerResult<()> {
+    if allow_plain_http {
+        return Ok(());
+    }
+    let refused = |why: &str| {
+        ServerError::Forbidden(format!(
+            "llm_proxy_plain_http_refused: {why}, so the token in the response would cross the \
+             network in clear text; reach the server over https:// (a TLS front end on this \
+             host), or set [llm-proxy] allow-plain-http = true in the server configuration for \
+             a network that protects the traffic itself"
+        ))
+    };
+    let Some(peer) = peer else {
+        return Err(refused("the request's peer address is unknown"));
+    };
+    if !peer.ip().to_canonical().is_loopback() {
+        return Err(refused(
+            "the request reached the server over plain HTTP from another host",
+        ));
+    }
+    // Every comma-separated entry of every instance of a header, in order. A
+    // value that is not visible ASCII yields one entry that matches nothing.
+    let entries = |name: &str| -> Vec<String> {
+        headers
+            .get_all(name)
+            .iter()
+            .flat_map(|value| {
+                value
+                    .to_str()
+                    .unwrap_or("\u{fffd}")
+                    .split(',')
+                    .map(|entry| entry.trim().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    if entries("x-forwarded-proto")
+        .iter()
+        .any(|proto| proto.eq_ignore_ascii_case("http"))
+    {
+        let hops = entries("x-forwarded-for");
+        let client_is_loopback = !hops.is_empty()
+            && hops.iter().all(|hop| {
+                hop.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|hop| hop.to_canonical().is_loopback())
+            });
+        if !client_is_loopback {
+            return Err(refused(
+                "a front end on this host forwarded the request from a plain HTTP connection of \
+                 another host",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn require_org_admin(principal: &AuthenticatedTenantPrincipal) -> ServerResult<()> {
     if principal.can_access_org_level_resources() {
         Ok(())
@@ -245,7 +333,7 @@ fn may_manage(principal: &AuthenticatedTenantPrincipal, row: &ProxyTokenRow) -> 
         (status = 201, description = "The token; its value appears in this response only", body = IssuedLlmProxyToken),
         (status = 400, description = "Malformed device id, label or lifetime"),
         (status = 401, description = "No authenticated session"),
-        (status = 403, description = "The device is revoked (llm_proxy_device_revoked), or the server has no REST authentication")
+        (status = 403, description = "The device is revoked (llm_proxy_device_revoked), the server has no REST authentication, or the request arrived over plain HTTP from another host (llm_proxy_plain_http_refused)")
     ),
     tag = "llm-proxy"
 )]
@@ -254,9 +342,16 @@ pub async fn issue_device_token(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
     Json(request): Json<IssueDeviceTokenRequest>,
 ) -> ServerResult<(StatusCode, Json<IssuedLlmProxyToken>)> {
     require_authenticated_deployment(&state)?;
+    require_token_channel(
+        peer.map(|ConnectInfo(addr)| addr),
+        &headers,
+        state.config.llm_proxy_allow_plain_http,
+    )?;
     let device_id = parse_device_id(&request.device_id)?;
     let label = optional_text(request.label.as_deref(), "label", MAX_LABEL_LEN)?;
     let ttl = request.expires_in_seconds.unwrap_or(DEFAULT_DEVICE_TOKEN_TTL_SECS);
@@ -316,7 +411,7 @@ pub async fn issue_device_token(
         (status = 201, description = "The proxy service token; its value appears in this response only", body = IssuedLlmProxyToken),
         (status = 400, description = "Malformed name or lifetime"),
         (status = 401, description = "No authenticated session"),
-        (status = 403, description = "Not an organization owner or operator, or the server has no REST authentication")
+        (status = 403, description = "Not an organization owner or operator, the server has no REST authentication, or the request arrived over plain HTTP from another host (llm_proxy_plain_http_refused)")
     ),
     tag = "llm-proxy"
 )]
@@ -325,9 +420,16 @@ pub async fn issue_service_token(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
     Json(request): Json<IssueServiceTokenRequest>,
 ) -> ServerResult<(StatusCode, Json<IssuedLlmProxyToken>)> {
     require_authenticated_deployment(&state)?;
+    require_token_channel(
+        peer.map(|ConnectInfo(addr)| addr),
+        &headers,
+        state.config.llm_proxy_allow_plain_http,
+    )?;
     require_org_admin(&principal)?;
     let name = optional_text(Some(&request.name), "name", MAX_LABEL_LEN)?
         .ok_or_else(|| ServerError::BadRequest("name must not be empty".to_string()))?;
@@ -878,6 +980,112 @@ pub async fn get_registration(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decision Q29: the token-issuing routes' channel rule.
+    #[test]
+    fn token_channel_refuses_plain_http_from_another_host() {
+        let none = HeaderMap::new();
+        let peer = |addr: &str| Some(addr.parse::<std::net::SocketAddr>().expect("addr"));
+        let refused = |result: ServerResult<()>| {
+            matches!(result, Err(ServerError::Forbidden(message))
+                if message.starts_with("llm_proxy_plain_http_refused"))
+        };
+        // Loopback peers (IPv4, IPv6, IPv4-mapped) are local clients or a
+        // same-host TLS front end.
+        for addr in [
+            "127.0.0.1:5000",
+            "127.8.9.10:5000",
+            "[::1]:5000",
+            "[::ffff:127.0.0.1]:5000",
+        ] {
+            assert!(
+                require_token_channel(peer(addr), &none, false).is_ok(),
+                "{addr}"
+            );
+        }
+        // Another host, or an unknown peer, is refused...
+        for addr in [
+            "198.51.100.7:5000",
+            "[2001:db8::7]:5000",
+            "[::ffff:198.51.100.7]:5000",
+        ] {
+            assert!(
+                refused(require_token_channel(peer(addr), &none, false)),
+                "{addr}"
+            );
+        }
+        assert!(refused(require_token_channel(None, &none, false)));
+        // ...unless the operator allows plain HTTP.
+        assert!(require_token_channel(peer("198.51.100.7:5000"), &none, true).is_ok());
+        assert!(require_token_channel(None, &none, true).is_ok());
+
+        // A same-host front end that says the client used plain HTTP from
+        // another host is refused; from a loopback client, or over https,
+        // it is not.
+        let forwarded = |proto: &str, client: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-proto", proto.parse().expect("header"));
+            if let Some(client) = client {
+                headers.insert("x-forwarded-for", client.parse().expect("header"));
+            }
+            headers
+        };
+        let local = peer("127.0.0.1:5000");
+        assert!(refused(require_token_channel(
+            local,
+            &forwarded("http", Some("198.51.100.7, 127.0.0.1")),
+            false
+        )));
+        assert!(refused(require_token_channel(
+            local,
+            &forwarded("HTTP", None),
+            false
+        )));
+        // A remote client cannot pass as local by sending its own
+        // `X-Forwarded-For: 127.0.0.1`: the front end appends the real client
+        // (to the same value or as another header instance).
+        assert!(refused(require_token_channel(
+            local,
+            &forwarded("http", Some("127.0.0.1, 198.51.100.7")),
+            false
+        )));
+        let mut spoofed = forwarded("http", Some("127.0.0.1"));
+        spoofed.append("x-forwarded-for", "198.51.100.7".parse().expect("header"));
+        assert!(refused(require_token_channel(local, &spoofed, false)));
+        assert!(refused(require_token_channel(
+            local,
+            &forwarded("http", Some("127.0.0.1, not-an-address")),
+            false
+        )));
+        // Nor hide the front end's `http` behind an `https` of its own, in
+        // the same value or another header instance.
+        assert!(refused(require_token_channel(
+            local,
+            &forwarded("https, http", Some("198.51.100.7")),
+            false
+        )));
+        let mut hidden = forwarded("https", Some("198.51.100.7"));
+        hidden.append("x-forwarded-proto", "http".parse().expect("header"));
+        assert!(refused(require_token_channel(local, &hidden, false)));
+        // A chain of local hops is local.
+        assert!(
+            require_token_channel(local, &forwarded("http", Some("127.0.0.1, ::1")), false).is_ok()
+        );
+        assert!(require_token_channel(local, &forwarded("http", Some("127.0.0.1")), false).is_ok());
+        assert!(require_token_channel(local, &forwarded("http", Some("[::1]")), false).is_ok());
+        assert!(
+            require_token_channel(local, &forwarded("https", Some("198.51.100.7")), false).is_ok()
+        );
+        assert!(
+            require_token_channel(local, &forwarded("http", Some("198.51.100.7")), true).is_ok()
+        );
+        // Forwarding headers from a non-loopback peer change nothing.
+        assert!(refused(require_token_channel(
+            peer("198.51.100.7:5000"),
+            &forwarded("https", Some("127.0.0.1")),
+            false
+        )));
+    }
 
     #[test]
     fn minted_tokens_have_the_prefix_and_256_bits() {

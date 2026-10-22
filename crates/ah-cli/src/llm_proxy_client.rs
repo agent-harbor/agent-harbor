@@ -22,9 +22,9 @@
 //!    the client fetches `GET /.well-known/agent-harbor/proxy-ca.pem` from the
 //!    proxy with a dedicated HTTP client that carries **no** credential of any
 //!    kind, checks the served certificate's fingerprint against the report,
-//!    requires it to be name-constrained
-//!    ([`llm_api_proxy::remote::ca::require_name_constrained`]), and only then
-//!    writes it to the cache. A failed verification never touches the cache.
+//!    requires it to be name-constrained for the proxy's host and the public
+//!    names the report declares ([`llm_api_proxy::remote::ca::require_proxy_ca`],
+//!    decision Q30), and only then writes it to the cache. A failed verification never touches the cache.
 //!    The cache is invalidated by a fingerprint change, not by timestamps: a
 //!    rotation always changes the fingerprint (new key), and a timestamp can
 //!    neither prove nor disprove which certificate the bytes are.
@@ -34,12 +34,17 @@
 //!    longer matches the listener); the fetched bytes are authenticated by the
 //!    fingerprint the server vouches for, and nothing secret crosses that
 //!    connection.
-//! 3. **The device proxy token.** Issued once by the server
-//!    (`POST /api/v1/llm-proxy/device-tokens`) and cached in an owner-only
-//!    (`0600`) file; reused until it expires. When the proxy refuses the cached
-//!    token (revoked server-side), the client issues exactly one new token and
-//!    retries once. A revoked *device* cannot be issued a token (Q13) and the
-//!    launch fails.
+//! 3. **The device proxy token** (decision Q28). One token per device and
+//!    vouching server, in the owner-only (`0600`) [`DeviceTokenStore`] that
+//!    `ah servers proxy register` writes. A launch uses the stored token; with
+//!    none stored (or one that expired) it registers the device itself
+//!    (`POST /api/v1/llm-proxy/device-tokens`) into the same store. When the
+//!    proxy refuses the stored token (revoked server-side) the launch fails
+//!    with [`TokenRefusal::StoredTokenRefused`] and nothing is issued: an
+//!    automatic replacement would make revoking a token meaningless. A
+//!    revoked *device* cannot be issued a token (Q13). A token is never
+//!    requested over plain HTTP from a non-loopback server unless
+//!    `llm-proxy.allow-plain-http` allows it (Q29).
 //! 4. **The capture session.** `POST /.well-known/agent-harbor/capture-sessions`
 //!    with `Proxy-Authorization: Bearer <token>`, over TLS that trusts **only**
 //!    the verified CA (Q15). Its id is what the launch records.
@@ -52,7 +57,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_config_types::llm_proxy::{RemoteLlmProxy, parse_ca_sha256};
-use ah_rest_api_contract::{IssueDeviceTokenRequest, IssuedLlmProxyToken, LlmProxyRegistration};
+use ah_rest_api_contract::{
+    IssueDeviceTokenRequest, IssuedLlmProxyToken, LlmProxyNameConstraints, LlmProxyRegistration,
+};
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use llm_api_proxy::remote::ca::{self, CaError, PublicName};
@@ -77,6 +84,9 @@ pub const CA_CACHE_FILE: &str = "proxy-ca.pem";
 /// File name of the device token cache in a server's cache directory.
 pub const TOKEN_CACHE_FILE: &str = "device-token.json";
 
+/// File name of the device token store's advisory lock, beside the store.
+const TOKEN_LOCK_FILE: &str = "device-token.lock";
+
 /// Largest CA certificate response accepted from a proxy. A CA certificate is
 /// a few kilobytes; anything far larger is not one.
 const MAX_CA_PEM_BYTES: usize = 64 * 1024;
@@ -92,25 +102,38 @@ const TOKEN_EXPIRY_MARGIN: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 const PROXY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why the token step failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenRefusal {
     /// The server refuses to issue a token for this device: the device is
     /// revoked (decision Q13) until an operator allows it again.
     DeviceRevoked,
-    /// The proxy refused a token the server had just issued (also after the
-    /// one re-issue that follows a refused cached token).
-    RejectedAfterReissue,
+    /// The proxy refused the device's stored token (revoked, or expired on
+    /// the server). It is not replaced automatically (decision Q28).
+    StoredTokenRefused {
+        /// The refused token's non-secret id.
+        token_id: String,
+    },
+    /// The proxy refused a token the server had just issued.
+    RejectedNewlyIssued,
 }
 
 impl std::fmt::Display for TokenRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::DeviceRevoked => {
+        match self {
+            Self::DeviceRevoked => f.write_str(
                 "the server refuses to issue a proxy token: this device's proxy access is \
-                 revoked (an operator can allow it again with `ah servers proxy devices allow`)"
+                 revoked (an operator can allow it again with `ah servers proxy devices allow`)",
+            ),
+            Self::StoredTokenRefused { token_id } => write!(
+                f,
+                "the proxy refused this device's proxy token {token_id} (revoked, or expired on \
+                 the server); it is not replaced automatically, so that revoking it takes \
+                 effect. Run `ah servers proxy register` to issue a new one"
+            ),
+            Self::RejectedNewlyIssued => {
+                f.write_str("the proxy refused a device token the server had just issued")
             }
-            Self::RejectedAfterReissue => "the proxy refused a newly issued device token",
-        })
+        }
     }
 }
 
@@ -187,6 +210,17 @@ pub enum RemoteProxyClientError {
     /// The device token could not be used.
     #[error("device proxy token refused: {0}")]
     TokenRefused(TokenRefusal),
+    /// A proxy token would be requested over plain HTTP from a non-loopback
+    /// server, which puts it on the wire in clear text (decision Q29).
+    #[error(
+        "refusing to request a proxy token from {server} over plain HTTP: the response carries \
+         the token in clear text. Use the server's https:// URL, or set \
+         `llm-proxy.allow-plain-http = true` if this network protects the traffic itself"
+    )]
+    PlainHttpRefused {
+        /// The server's URL.
+        server: String,
+    },
     /// The proxy refused the capture session for another reason.
     #[error("the remote LLM proxy refused the capture session ({status}): {code}")]
     ProxyRefused {
@@ -272,7 +306,7 @@ pub struct PreparedRemoteProxy {
     pub capture_session: CaptureSessionIssued,
 }
 
-/// The token cache file's contents.
+/// The token store file's contents.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CachedToken {
@@ -288,13 +322,519 @@ struct CachedToken {
     expires_at: Option<DateTime<Utc>>,
 }
 
+/// A device token read from (or just written to) the [`DeviceTokenStore`].
+#[derive(Debug, Clone)]
+pub struct StoredToken {
+    /// Its non-secret id.
+    pub token_id: String,
+    /// The value (redacted in `Debug`).
+    pub token: DeviceProxyToken,
+    /// Its expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// What became of the token a registration replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacedToken {
+    /// It was revoked on the server.
+    Revoked {
+        /// Its id.
+        token_id: String,
+    },
+    /// It could not be revoked; it stays active until it expires unless an
+    /// operator revokes it (`ah servers proxy tokens revoke`).
+    NotRevoked {
+        /// Its id.
+        token_id: String,
+        /// Why.
+        detail: String,
+    },
+}
+
+/// The outcome of [`DeviceTokenStore::register`].
+#[derive(Debug, Clone)]
+pub struct Registration {
+    /// The new token.
+    pub token: StoredToken,
+    /// The device it was issued for.
+    pub device_id: String,
+    /// The store file holding it.
+    pub path: PathBuf,
+    /// The token it replaced, if the store held one for this device.
+    pub replaced: Option<ReplacedToken>,
+}
+
+/// Decision Q29: refuse to request a proxy token from `server` over plain
+/// HTTP unless its host is a loopback host (`localhost`, `127.0.0.0/8`,
+/// `::1`) or `allow_plain_http` (`llm-proxy.allow-plain-http`) is set. The
+/// issue response carries the token, so plain HTTP across a network would put
+/// it on the wire in clear text. `https://` is always accepted; any other
+/// scheme is refused.
+pub fn require_token_channel(server: &reqwest::Url, allow_plain_http: bool) -> ClientResult<()> {
+    let refused = || RemoteProxyClientError::PlainHttpRefused {
+        server: server.as_str().trim_end_matches('/').to_string(),
+    };
+    match server.scheme() {
+        "https" => Ok(()),
+        "http" if url_host_is_loopback(server) => Ok(()),
+        "http" if allow_plain_http => {
+            tracing::warn!(
+                server = %server,
+                "requesting a proxy token over plain HTTP because llm-proxy.allow-plain-http is set"
+            );
+            Ok(())
+        }
+        _ => Err(refused()),
+    }
+}
+
+/// Whether `url` names a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
+/// Only literal addresses and the name `localhost` count: a name that merely
+/// resolves to a loopback address today could resolve elsewhere tomorrow.
+fn url_host_is_loopback(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// The owner-only cache directory of one vouching server.
+#[derive(Debug, Clone)]
+struct CacheDir {
+    dir: PathBuf,
+}
+
+impl CacheDir {
+    /// The directory for the server at `server_url` under `state_dir` (the
+    /// first 16 hex digits of the SHA-256 of its URL).
+    fn for_server(state_dir: &Path, server_url: &str) -> Self {
+        let key = hex::encode(Sha256::digest(server_url.trim_end_matches('/').as_bytes()));
+        Self {
+            dir: state_dir.join(&key[..16]),
+        }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    /// Read a cache file, refusing a symlink, a non-regular file and (on
+    /// Unix) one that group or others can access or another user owns.
+    fn read(&self, path: &Path) -> ClientResult<Option<String>> {
+        let cache_error = |detail: String| RemoteProxyClientError::Cache {
+            path: path.to_path_buf(),
+            detail,
+        };
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(cache_error(format!("stat: {error}"))),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(cache_error("not a regular file".to_string()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if metadata.uid() != effective_uid() {
+                return Err(cache_error("owned by another user".to_string()));
+            }
+            if path.ends_with(TOKEN_CACHE_FILE) && metadata.mode() & 0o077 != 0 {
+                return Err(cache_error(format!(
+                    "mode {:o} lets other users read the device token; it must be 0600",
+                    metadata.mode() & 0o777
+                )));
+            }
+            if metadata.mode() & 0o022 != 0 {
+                return Err(cache_error("writable by group or others".to_string()));
+            }
+        }
+        std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|error| cache_error(format!("read: {error}")))
+    }
+
+    /// Atomically replace a cache file (`mode` for a new file; the token file
+    /// is additionally stripped of group/other bits). The cache directory is
+    /// created owner-only. A symlink in place of the file is refused rather
+    /// than followed.
+    fn write(&self, path: &Path, content: &str, mode: u32) -> ClientResult<()> {
+        let cache_error = |detail: String| RemoteProxyClientError::Cache {
+            path: path.to_path_buf(),
+            detail,
+        };
+        self.ensure()?;
+        if std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
+            return Err(cache_error(
+                "not a regular file; refusing to replace it".to_string(),
+            ));
+        }
+        config_core::writer::write_text_atomically_with(
+            path,
+            content,
+            &config_core::writer::AtomicWriteOptions {
+                new_file_mode: Some(mode),
+                private: mode & 0o077 == 0,
+            },
+        )
+        .map_err(|error| cache_error(format!("write: {error:#}")))
+    }
+
+    fn ensure(&self) -> ClientResult<()> {
+        let dir = &self.dir;
+        let cache_error = |detail: String| RemoteProxyClientError::Cache {
+            path: dir.clone(),
+            detail,
+        };
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| cache_error(format!("create: {error}")))?;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => return Err(cache_error("not a directory".to_string())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg_attr(not(unix), allow(unused_mut))]
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    builder.mode(0o700);
+                }
+                builder.create(dir).map_err(|error| cache_error(format!("create: {error}")))?;
+            }
+            Err(error) => return Err(cache_error(format!("stat: {error}"))),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata =
+                std::fs::metadata(dir).map_err(|error| cache_error(format!("stat: {error}")))?;
+            if metadata.uid() != effective_uid() || metadata.mode() & 0o077 != 0 {
+                return Err(cache_error(format!(
+                    "must be owned by this user with mode 0700 (found {:o})",
+                    metadata.mode() & 0o777
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One server-side call of the remote-proxy API, shared by the token store
+/// and the client.
+async fn server_call<B: Serialize>(
+    server: &RestTarget,
+    server_url: &str,
+    method: Method,
+    route: &str,
+    body: Option<&B>,
+) -> ClientResult<(StatusCode, String)> {
+    server
+        .send_json_status(method, &format!("{API}/{route}"), body)
+        .await
+        .map_err(|error| RemoteProxyClientError::ServerUnreachable {
+            server: server_url.to_string(),
+            detail: format!("{error:#}"),
+        })
+}
+
+fn server_refused(server_url: &str, status: StatusCode, text: String) -> RemoteProxyClientError {
+    RemoteProxyClientError::ServerRefused {
+        server: server_url.to_string(),
+        status: status.as_u16(),
+        detail: text.chars().take(512).collect(),
+    }
+}
+
+/// The device's proxy token for one vouching server (decision Q28,
+/// `specs/Remote-LLM-Proxy.md` § Device authentication): one owner-only file,
+/// `<state>/<server key>/device-token.json`, written by
+/// `ah servers proxy register` ([`DeviceTokenStore::register`]) and read by
+/// every remote-mode launch ([`DeviceTokenStore::usable_or_register`]).
+pub struct DeviceTokenStore {
+    server_url: String,
+    server: RestTarget,
+    device_id: String,
+    cache: CacheDir,
+    allow_plain_http: bool,
+}
+
+impl DeviceTokenStore {
+    /// The store of device `device_id` for the server `server` reaches
+    /// (`server_url` is its base URL, which keys the directory under
+    /// `state_dir`).
+    pub fn new(
+        server_url: String,
+        server: RestTarget,
+        device_id: String,
+        state_dir: &Path,
+    ) -> Self {
+        Self {
+            cache: CacheDir::for_server(state_dir, &server_url),
+            server_url,
+            server,
+            device_id,
+            allow_plain_http: false,
+        }
+    }
+
+    /// Allow requesting a token over plain HTTP from a non-loopback server
+    /// (`llm-proxy.allow-plain-http`, decision Q29).
+    pub fn with_plain_http_allowed(mut self, allow: bool) -> Self {
+        self.allow_plain_http = allow;
+        self
+    }
+
+    /// The store file.
+    pub fn path(&self) -> PathBuf {
+        self.cache.file(TOKEN_CACHE_FILE)
+    }
+
+    /// The store's directory (one per vouching server).
+    pub fn dir(&self) -> &Path {
+        &self.cache.dir
+    }
+
+    /// The stored token for this server and device, whatever its expiry.
+    /// `None` when the store is empty, unreadable as JSON, or holds a token
+    /// of another server or device.
+    pub fn stored(&self) -> ClientResult<Option<StoredToken>> {
+        let path = self.path();
+        let Some(text) = self.cache.read(&path)? else {
+            return Ok(None);
+        };
+        match serde_json::from_str::<CachedToken>(&text) {
+            Ok(cached)
+                if cached.server == self.server_url && cached.device_id == self.device_id =>
+            {
+                Ok(Some(StoredToken {
+                    token_id: cached.token_id,
+                    token: DeviceProxyToken(cached.token),
+                    expires_at: cached.expires_at,
+                }))
+            }
+            Ok(_) => {
+                tracing::info!(
+                    path = %path.display(),
+                    "the stored device proxy token belongs to another server or device"
+                );
+                Ok(None)
+            }
+            Err(_) => {
+                // Not the parse error: it could quote the token.
+                tracing::warn!(path = %path.display(), "ignoring an unreadable device token store");
+                Ok(None)
+            }
+        }
+    }
+
+    /// The token a launch uses: the stored one while it is not about to
+    /// expire, else a new registration into the store (a first launch, or a
+    /// renewal). The flag says whether this call issued it.
+    ///
+    /// The store is read again under its lock before registering, so
+    /// launches that start together on a device with an empty store issue
+    /// one token between them, not one each.
+    pub async fn usable_or_register(&self) -> ClientResult<(StoredToken, bool)> {
+        let usable = |stored: &StoredToken| {
+            stored
+                .expires_at
+                .is_none_or(|expires| expires - TOKEN_EXPIRY_MARGIN > Utc::now())
+        };
+        if let Some(stored) = self.stored()?.filter(usable) {
+            return Ok((stored, false));
+        }
+        let _lock = self.lock().await?;
+        if let Some(stored) = self.stored()? {
+            if usable(&stored) {
+                // Another launch registered while this one waited.
+                return Ok((stored, false));
+            }
+            tracing::info!(
+                token_id = %stored.token_id,
+                "the stored device proxy token has expired; registering this device again"
+            );
+        }
+        let registration = self.register_locked(Some("ah remote LLM proxy client"), None).await?;
+        Ok((registration.token, true))
+    }
+
+    /// Issue a device token for this device, store it (mode `0600`) and
+    /// revoke the token it replaces, so the device never holds two
+    /// (`ah servers proxy register`; decision Q28).
+    pub async fn register(
+        &self,
+        label: Option<&str>,
+        expires_in_seconds: Option<u64>,
+    ) -> ClientResult<Registration> {
+        let _lock = self.lock().await?;
+        self.register_locked(label, expires_in_seconds).await
+    }
+
+    /// The store's exclusive advisory lock (`device-token.lock`, mode
+    /// `0600`, beside the store), held while a registration reads, replaces
+    /// and revokes, so concurrent `register` runs and first launches never
+    /// leave two active tokens. Released when the returned file is dropped.
+    async fn lock(&self) -> ClientResult<std::fs::File> {
+        self.cache.ensure()?;
+        let path = self.cache.file(TOKEN_LOCK_FILE);
+        tokio::task::spawn_blocking(move || {
+            use fs2::FileExt as _;
+            let cache_error = |detail: String| RemoteProxyClientError::Cache {
+                path: path.clone(),
+                detail,
+            };
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).truncate(false).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let file =
+                options.open(&path).map_err(|error| cache_error(format!("open: {error}")))?;
+            file.lock_exclusive().map_err(|error| cache_error(format!("lock: {error}")))?;
+            Ok(file)
+        })
+        .await
+        .map_err(|error| RemoteProxyClientError::Cache {
+            path: self.cache.file(TOKEN_LOCK_FILE),
+            detail: format!("lock task: {error}"),
+        })?
+    }
+
+    /// [`Self::register`] with the store's lock already held.
+    async fn register_locked(
+        &self,
+        label: Option<&str>,
+        expires_in_seconds: Option<u64>,
+    ) -> ClientResult<Registration> {
+        let previous = self.stored()?;
+        let issued = self.issue(label, expires_in_seconds).await?;
+        let cached = CachedToken {
+            server: self.server_url.clone(),
+            device_id: self.device_id.clone(),
+            token_id: issued.token_id,
+            token: issued.token,
+            expires_at: issued.expires_at,
+        };
+        let path = self.path();
+        let stored = serde_json::to_string_pretty(&cached)
+            .map_err(|error| RemoteProxyClientError::Cache {
+                path: path.clone(),
+                detail: format!("serialise: {error}"),
+            })
+            .and_then(|text| self.cache.write(&path, &text, 0o600));
+        if let Err(error) = stored {
+            // A token nobody holds must not stay active.
+            if let Err(ReplacedToken::NotRevoked { detail, .. }) =
+                self.revoke(&cached.token_id).await
+            {
+                tracing::warn!(
+                    token_id = %cached.token_id,
+                    %detail,
+                    "could not revoke a device token that could not be stored"
+                );
+            }
+            return Err(error);
+        }
+        let replaced = match previous {
+            Some(previous) if previous.token_id != cached.token_id => {
+                Some(match self.revoke(&previous.token_id).await {
+                    Ok(revoked) | Err(revoked) => revoked,
+                })
+            }
+            _ => None,
+        };
+        Ok(Registration {
+            token: StoredToken {
+                token_id: cached.token_id,
+                token: DeviceProxyToken(cached.token),
+                expires_at: cached.expires_at,
+            },
+            device_id: cached.device_id,
+            path,
+            replaced,
+        })
+    }
+
+    /// `POST /api/v1/llm-proxy/device-tokens` for this device, over a channel
+    /// [`require_token_channel`] accepts.
+    async fn issue(
+        &self,
+        label: Option<&str>,
+        expires_in_seconds: Option<u64>,
+    ) -> ClientResult<IssuedLlmProxyToken> {
+        require_token_channel(self.server.base_url(), self.allow_plain_http)?;
+        let request = IssueDeviceTokenRequest {
+            device_id: self.device_id.clone(),
+            label: label.map(str::to_string),
+            expires_in_seconds,
+        };
+        let (status, text) = server_call(
+            &self.server,
+            &self.server_url,
+            Method::POST,
+            "device-tokens",
+            Some(&request),
+        )
+        .await?;
+        if status == StatusCode::FORBIDDEN && text.contains("llm_proxy_device_revoked") {
+            return Err(RemoteProxyClientError::TokenRefused(
+                TokenRefusal::DeviceRevoked,
+            ));
+        }
+        if !status.is_success() {
+            return Err(server_refused(&self.server_url, status, text));
+        }
+        serde_json::from_str(&text).map_err(|_| RemoteProxyClientError::InvalidResponse {
+            from: self.server_url.clone(),
+            // Not the parse error: it could quote the token.
+            detail: "the issued device token response does not parse".to_string(),
+        })
+    }
+
+    /// `DELETE /api/v1/llm-proxy/tokens/{token_id}`.
+    async fn revoke(&self, token_id: &str) -> Result<ReplacedToken, ReplacedToken> {
+        let not_revoked = |detail: String| ReplacedToken::NotRevoked {
+            token_id: token_id.to_string(),
+            detail,
+        };
+        let route = format!(
+            "tokens/{}",
+            crate::rest_cli::encode_path_segment_path(token_id).replace('/', "%2F")
+        );
+        match server_call(
+            &self.server,
+            &self.server_url,
+            Method::DELETE,
+            &route,
+            None::<&()>,
+        )
+        .await
+        {
+            Ok((status, _)) if status.is_success() => Ok(ReplacedToken::Revoked {
+                token_id: token_id.to_string(),
+            }),
+            Ok((status, text)) => Err(not_revoked(format!(
+                "the server answered {status}: {}",
+                text.chars().take(256).collect::<String>()
+            ))),
+            Err(error) => Err(not_revoked(error.to_string())),
+        }
+    }
+}
+
 /// The device side of the remote LLM proxy (see the module documentation).
 pub struct RemoteProxyClient {
     proxy: RemoteLlmProxy,
     server_url: String,
     server: RestTarget,
-    device_id: String,
-    cache_dir: PathBuf,
+    cache: CacheDir,
+    tokens: DeviceTokenStore,
 }
 
 impl RemoteProxyClient {
@@ -312,20 +852,26 @@ impl RemoteProxyClient {
         device_id: String,
         state_dir: &Path,
     ) -> Self {
-        let key = hex::encode(Sha256::digest(server_url.trim_end_matches('/').as_bytes()));
         Self {
             proxy,
-            cache_dir: state_dir.join(&key[..16]),
+            cache: CacheDir::for_server(state_dir, &server_url),
+            tokens: DeviceTokenStore::new(server_url.clone(), server.clone(), device_id, state_dir),
             server_url,
             server,
-            device_id,
         }
+    }
+
+    /// Allow requesting a device token over plain HTTP from a non-loopback
+    /// server (`llm-proxy.allow-plain-http`, decision Q29).
+    pub fn with_plain_http_allowed(mut self, allow: bool) -> Self {
+        self.tokens = self.tokens.with_plain_http_allowed(allow);
+        self
     }
 
     /// A client resolved from the user's configuration: the server named by
     /// `[llm-proxy] server` (else the server `ah login` resolves) through the
-    /// shared server resolution, this host's device id, and the default
-    /// state directory ([`default_state_dir`]).
+    /// shared server resolution, this host's device id, the default state
+    /// directory ([`default_state_dir`]) and `llm-proxy.allow-plain-http`.
     pub fn for_config(
         proxy: RemoteLlmProxy,
         config: &crate::config::ConfigResult,
@@ -340,89 +886,82 @@ impl RemoteProxyClient {
         let target =
             crate::rest_cli::RestTargetArgs::default().client_for_server_in(&server, &ctx)?;
         let device_id = crate::servers_proxy::this_device_id(config)?;
-        Ok(Self::new(
-            proxy,
-            access.url,
-            target,
-            device_id,
-            &default_state_dir()?,
-        ))
+        Ok(
+            Self::new(proxy, access.url, target, device_id, &default_state_dir()?)
+                .with_plain_http_allowed(allow_plain_http(config)),
+        )
     }
 
     /// This client's cache directory (one per vouching server).
     pub fn cache_dir(&self) -> &Path {
-        &self.cache_dir
+        &self.cache.dir
     }
 
     /// The path the verified CA certificate is cached at.
     pub fn ca_cache_path(&self) -> PathBuf {
-        self.cache_dir.join(CA_CACHE_FILE)
+        self.cache.file(CA_CACHE_FILE)
     }
 
-    /// The path of the device token cache.
+    /// The path of the device token store.
     pub fn token_cache_path(&self) -> PathBuf {
-        self.cache_dir.join(TOKEN_CACHE_FILE)
+        self.tokens.path()
     }
 
-    /// Prepare a launch: the verified CA, a device token the proxy accepts,
-    /// and a capture session (module documentation, steps 1-4).
+    /// The device token store this client reads.
+    pub fn token_store(&self) -> &DeviceTokenStore {
+        &self.tokens
+    }
+
+    /// Prepare a launch: the verified CA, the device's token and a capture
+    /// session (module documentation, steps 1-4).
     pub async fn prepare(
         &self,
         params: &CaptureSessionParams,
     ) -> ClientResult<PreparedRemoteProxy> {
         let ca = self.verified_ca().await?;
-        let (mut token, mut fresh) = self.load_or_issue_token().await?;
-        loop {
-            match self.request_capture_session(&ca, &token, params).await? {
-                CaptureOutcome::Issued(capture_session) => {
-                    return Ok(PreparedRemoteProxy {
-                        proxy_url: self.proxy.url.origin().to_string(),
-                        ca,
-                        token,
-                        capture_session,
-                    });
-                }
-                CaptureOutcome::TokenRejected if fresh => {
-                    return Err(RemoteProxyClientError::TokenRefused(
-                        TokenRefusal::RejectedAfterReissue,
-                    ));
-                }
-                CaptureOutcome::TokenRejected => {
-                    // The cached token was revoked (or expired) server-side:
-                    // forget it and issue exactly one replacement.
-                    tracing::info!(
-                        server = %self.server_url,
-                        "the remote LLM proxy refused the cached device token; issuing a new one"
-                    );
-                    self.discard_token()?;
-                    token = self.issue_token().await?;
-                    fresh = true;
-                }
-            }
+        let (stored, fresh) = self.tokens.usable_or_register().await?;
+        match self.request_capture_session(&ca, &stored.token, params).await? {
+            CaptureOutcome::Issued(capture_session) => Ok(PreparedRemoteProxy {
+                proxy_url: self.proxy.url.origin().to_string(),
+                ca,
+                token: stored.token,
+                capture_session,
+            }),
+            CaptureOutcome::TokenRejected if fresh => Err(RemoteProxyClientError::TokenRefused(
+                TokenRefusal::RejectedNewlyIssued,
+            )),
+            // Decision Q28: the stored token stays where it is and nothing is
+            // issued, so a revocation holds until the device registers again.
+            CaptureOutcome::TokenRejected => Err(RemoteProxyClientError::TokenRefused(
+                TokenRefusal::StoredTokenRefused {
+                    token_id: stored.token_id,
+                },
+            )),
         }
     }
 
     /// Prepare a launch that joins a capture session an earlier step of the
     /// same launch opened with [`RemoteProxyClient::prepare`] (the recorded
     /// launcher opens it before the recorder starts, so the recording names
-    /// it): the verified CA (steps 1-2) and the cached device token (step 3),
+    /// it): the verified CA (steps 1-2) and the stored device token (step 3),
     /// without opening a second session.
     ///
     /// The token is the one that opened the session, read back from the
-    /// owner-only cache. When the cache no longer holds a token (it was
-    /// discarded in between), a new one is issued; the proxy then refuses
-    /// the session, because it is bound to the token that opened it, and the
-    /// agent's requests fail closed.
+    /// owner-only store. When the store no longer holds a usable token, the
+    /// device registers again; the proxy then refuses the session, because
+    /// it is bound to the token that opened it, and the agent's requests
+    /// fail closed.
     pub async fn verified_ca_and_token(&self) -> ClientResult<(VerifiedCa, DeviceProxyToken)> {
         let ca = self.verified_ca().await?;
-        let (token, _) = self.load_or_issue_token().await?;
-        Ok((ca, token))
+        let (stored, _) = self.tokens.usable_or_register().await?;
+        Ok((ca, stored.token))
     }
 
     /// The proxy's CA certificate, verified against the server's report and
     /// the optional pin, from the cache when the report still names it.
     pub async fn verified_ca(&self) -> ClientResult<VerifiedCa> {
-        let reported = self.fingerprint_report().await?;
+        let registration = self.fingerprint_report().await?;
+        let reported = registration.sha256.clone();
         if let Some(pinned) = &self.proxy.ca_sha256 {
             // Q14: the pin can only add a refusal. It is compared with the
             // report before anything is fetched or read from the cache.
@@ -433,7 +972,7 @@ impl RemoteProxyClient {
                 });
             }
         }
-        if let Some(cached) = self.cached_ca(&reported)? {
+        if let Some(cached) = self.cached_ca(&registration)? {
             return Ok(cached);
         }
         let pem = self.fetch_ca_pem().await?;
@@ -449,10 +988,10 @@ impl RemoteProxyClient {
                 reported,
             });
         }
-        self.require_constrained(&inspected)?;
+        self.require_constrained(&inspected, &registration)?;
         // Only a fully verified certificate reaches the cache.
         let path = self.ca_cache_path();
-        self.write_cache_file(&path, &pem, 0o644)?;
+        self.cache.write(&path, &pem, 0o644)?;
         Ok(VerifiedCa {
             pem,
             sha256: reported,
@@ -461,45 +1000,57 @@ impl RemoteProxyClient {
         })
     }
 
-    /// `GET /api/v1/llm-proxy/registration`: the fingerprint the server
-    /// vouches for, lowercase hex.
-    async fn fingerprint_report(&self) -> ClientResult<String> {
-        let (status, text) = self.server_call(Method::GET, "registration", None::<&()>).await?;
+    /// `GET /api/v1/llm-proxy/registration`: the report the server vouches
+    /// for, its fingerprint normalised to lowercase hex.
+    async fn fingerprint_report(&self) -> ClientResult<LlmProxyRegistration> {
+        let (status, text) = server_call(
+            &self.server,
+            &self.server_url,
+            Method::GET,
+            "registration",
+            None::<&()>,
+        )
+        .await?;
         if status == StatusCode::NOT_FOUND {
             return Err(RemoteProxyClientError::NotRegistered {
                 server: self.server_url.clone(),
             });
         }
         if !status.is_success() {
-            return Err(self.server_refused(status, text));
+            return Err(server_refused(&self.server_url, status, text));
         }
-        let registration: LlmProxyRegistration = serde_json::from_str(&text).map_err(|error| {
+        let mut registration: LlmProxyRegistration =
+            serde_json::from_str(&text).map_err(|error| {
+                RemoteProxyClientError::InvalidResponse {
+                    from: self.server_url.clone(),
+                    detail: format!("the proxy registration does not parse: {error}"),
+                }
+            })?;
+        registration.sha256 = parse_ca_sha256(&registration.sha256).map_err(|_| {
             RemoteProxyClientError::InvalidResponse {
                 from: self.server_url.clone(),
-                detail: format!("the proxy registration does not parse: {error}"),
+                detail: "the reported CA fingerprint is not a SHA-256 hex digest".to_string(),
             }
         })?;
-        parse_ca_sha256(&registration.sha256).map_err(|_| RemoteProxyClientError::InvalidResponse {
-            from: self.server_url.clone(),
-            detail: "the reported CA fingerprint is not a SHA-256 hex digest".to_string(),
-        })
+        Ok(registration)
     }
 
-    /// The cached certificate when its own fingerprint equals `reported` and
-    /// it still passes the constraint check; `None` when it must be fetched.
-    fn cached_ca(&self, reported: &str) -> ClientResult<Option<VerifiedCa>> {
+    /// The cached certificate when its own fingerprint equals the report's
+    /// and it still passes the constraint check; `None` when it must be
+    /// fetched.
+    fn cached_ca(&self, registration: &LlmProxyRegistration) -> ClientResult<Option<VerifiedCa>> {
         let path = self.ca_cache_path();
-        let Some(pem) = self.read_cache_file(&path)? else {
+        let Some(pem) = self.cache.read(&path)? else {
             return Ok(None);
         };
         let Ok(inspected) = ca::inspect(&pem) else {
             tracing::warn!(path = %path.display(), "ignoring an unparsable cached proxy CA");
             return Ok(None);
         };
-        if inspected.sha256 != reported {
+        if inspected.sha256 != registration.sha256 {
             return Ok(None);
         }
-        self.require_constrained(&inspected)?;
+        self.require_constrained(&inspected, registration)?;
         Ok(Some(VerifiedCa {
             pem,
             sha256: inspected.sha256,
@@ -508,16 +1059,23 @@ impl RemoteProxyClient {
         }))
     }
 
-    /// The constraint check, with the proxy's own host as the one public name
-    /// its CA may permit beyond the intercepted provider hosts.
-    fn require_constrained(&self, inspected: &ca::InspectedCa) -> ClientResult<()> {
-        let public_name: PublicName = self
+    /// The constraint check (decision Q30): the proxy URL's host must be
+    /// permitted, and the only other names the CA may permit beyond the
+    /// intercepted provider hosts are the public names the server's report
+    /// declares.
+    fn require_constrained(
+        &self,
+        inspected: &ca::InspectedCa,
+        registration: &LlmProxyRegistration,
+    ) -> ClientResult<()> {
+        let proxy_host: PublicName = self
             .proxy
             .url
             .bare_host()
             .parse()
             .map_err(RemoteProxyClientError::UnconstrainedCa)?;
-        ca::require_name_constrained(inspected, &[public_name])
+        let declared = declared_public_names(&registration.name_constraints);
+        ca::require_proxy_ca(inspected, &proxy_host, &declared)
             .map_err(RemoteProxyClientError::UnconstrainedCa)
     }
 
@@ -540,86 +1098,6 @@ impl RemoteProxyClient {
             return Err(self.proxy_invalid(format!("the CA endpoint answered {status}")));
         }
         String::from_utf8(body).map_err(|_| self.proxy_invalid("the CA certificate is not UTF-8"))
-    }
-
-    /// The cached token if usable, else a newly issued one. The flag says
-    /// whether it was issued by this call.
-    async fn load_or_issue_token(&self) -> ClientResult<(DeviceProxyToken, bool)> {
-        let path = self.token_cache_path();
-        if let Some(text) = self.read_cache_file(&path)? {
-            match serde_json::from_str::<CachedToken>(&text) {
-                Ok(cached)
-                    if cached.server == self.server_url
-                        && cached.device_id == self.device_id
-                        && cached
-                            .expires_at
-                            .is_none_or(|expires| expires - TOKEN_EXPIRY_MARGIN > Utc::now()) =>
-                {
-                    return Ok((DeviceProxyToken(cached.token), false));
-                }
-                Ok(_) => {
-                    tracing::info!("the cached device proxy token is stale; issuing a new one")
-                }
-                Err(_) => tracing::warn!(
-                    path = %path.display(),
-                    "ignoring an unreadable device proxy token cache"
-                ),
-            }
-        }
-        Ok((self.issue_token().await?, true))
-    }
-
-    /// Issue a device token and cache it (mode `0600`).
-    async fn issue_token(&self) -> ClientResult<DeviceProxyToken> {
-        let request = IssueDeviceTokenRequest {
-            device_id: self.device_id.clone(),
-            label: Some("ah remote LLM proxy client".to_string()),
-            expires_in_seconds: None,
-        };
-        let (status, text) =
-            self.server_call(Method::POST, "device-tokens", Some(&request)).await?;
-        if status == StatusCode::FORBIDDEN && text.contains("llm_proxy_device_revoked") {
-            return Err(RemoteProxyClientError::TokenRefused(
-                TokenRefusal::DeviceRevoked,
-            ));
-        }
-        if !status.is_success() {
-            return Err(self.server_refused(status, text));
-        }
-        let issued: IssuedLlmProxyToken =
-            serde_json::from_str(&text).map_err(|_| RemoteProxyClientError::InvalidResponse {
-                from: self.server_url.clone(),
-                // Not the parse error: it could quote the token.
-                detail: "the issued device token response does not parse".to_string(),
-            })?;
-        let cached = CachedToken {
-            server: self.server_url.clone(),
-            device_id: self.device_id.clone(),
-            token_id: issued.token_id,
-            token: issued.token,
-            expires_at: issued.expires_at,
-        };
-        let text = serde_json::to_string_pretty(&cached).map_err(|error| {
-            RemoteProxyClientError::Cache {
-                path: self.token_cache_path(),
-                detail: format!("serialise: {error}"),
-            }
-        })?;
-        self.write_cache_file(&self.token_cache_path(), &text, 0o600)?;
-        Ok(DeviceProxyToken(cached.token))
-    }
-
-    /// Forget the cached token.
-    fn discard_token(&self) -> ClientResult<()> {
-        let path = self.token_cache_path();
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(RemoteProxyClientError::Cache {
-                path,
-                detail: format!("remove: {error}"),
-            }),
-        }
     }
 
     /// `POST /.well-known/agent-harbor/capture-sessions` with the token, over
@@ -674,30 +1152,6 @@ impl RemoteProxyClient {
         }
     }
 
-    /// One call to the server's remote-proxy API.
-    async fn server_call<B: Serialize>(
-        &self,
-        method: Method,
-        route: &str,
-        body: Option<&B>,
-    ) -> ClientResult<(StatusCode, String)> {
-        self.server
-            .send_json_status(method, &format!("{API}/{route}"), body)
-            .await
-            .map_err(|error| RemoteProxyClientError::ServerUnreachable {
-                server: self.server_url.clone(),
-                detail: format!("{error:#}"),
-            })
-    }
-
-    fn server_refused(&self, status: StatusCode, text: String) -> RemoteProxyClientError {
-        RemoteProxyClientError::ServerRefused {
-            server: self.server_url.clone(),
-            status: status.as_u16(),
-            detail: text.chars().take(512).collect(),
-        }
-    }
-
     fn unreachable(&self, error: &reqwest::Error) -> RemoteProxyClientError {
         // `{:#}`-style chain without the URL's query (there is none) or any
         // header: reqwest errors never carry request headers.
@@ -720,108 +1174,29 @@ impl RemoteProxyClient {
             detail: detail.into(),
         }
     }
+}
 
-    /// Read a cache file, refusing a symlink, a non-regular file and (on
-    /// Unix) one that group or others can access or another user owns.
-    fn read_cache_file(&self, path: &Path) -> ClientResult<Option<String>> {
-        let cache_error = |detail: String| RemoteProxyClientError::Cache {
-            path: path.to_path_buf(),
-            detail,
-        };
-        let metadata = match std::fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(cache_error(format!("stat: {error}"))),
-        };
-        if !metadata.file_type().is_file() {
-            return Err(cache_error("not a regular file".to_string()));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            if metadata.uid() != effective_uid() {
-                return Err(cache_error("owned by another user".to_string()));
-            }
-            if path.ends_with(TOKEN_CACHE_FILE) && metadata.mode() & 0o077 != 0 {
-                return Err(cache_error(format!(
-                    "mode {:o} lets other users read the device token; it must be 0600",
-                    metadata.mode() & 0o777
-                )));
-            }
-            if metadata.mode() & 0o022 != 0 {
-                return Err(cache_error("writable by group or others".to_string()));
-            }
-        }
-        std::fs::read_to_string(path)
-            .map(Some)
-            .map_err(|error| cache_error(format!("read: {error}")))
-    }
+/// The public names the server's report declares for the proxy
+/// ([`ca::declared_public_names`] of its `name_constraints`). Entries that do
+/// not parse are left out, so a CA that permits them is refused.
+fn declared_public_names(report: &LlmProxyNameConstraints) -> Vec<PublicName> {
+    let constraints = ca::NameConstraintSet {
+        permitted_dns: report.permitted_dns.clone(),
+        permitted_ip: report
+            .permitted_ip
+            .iter()
+            .filter_map(|subnet| subnet.parse::<ca::IpSubnet>().ok())
+            .collect(),
+        excluded_dns: Vec::new(),
+        excluded_ip: Vec::new(),
+    };
+    ca::declared_public_names(&constraints)
+}
 
-    /// Atomically replace a cache file (`mode` for a new file; the token file
-    /// is additionally stripped of group/other bits). The cache directory is
-    /// created owner-only. A symlink in place of the file is refused rather
-    /// than followed.
-    fn write_cache_file(&self, path: &Path, content: &str, mode: u32) -> ClientResult<()> {
-        let cache_error = |detail: String| RemoteProxyClientError::Cache {
-            path: path.to_path_buf(),
-            detail,
-        };
-        self.ensure_cache_dir()?;
-        if std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
-            return Err(cache_error(
-                "not a regular file; refusing to replace it".to_string(),
-            ));
-        }
-        config_core::writer::write_text_atomically_with(
-            path,
-            content,
-            &config_core::writer::AtomicWriteOptions {
-                new_file_mode: Some(mode),
-                private: mode & 0o077 == 0,
-            },
-        )
-        .map_err(|error| cache_error(format!("write: {error:#}")))
-    }
-
-    fn ensure_cache_dir(&self) -> ClientResult<()> {
-        let dir = &self.cache_dir;
-        let cache_error = |detail: String| RemoteProxyClientError::Cache {
-            path: dir.clone(),
-            detail,
-        };
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| cache_error(format!("create: {error}")))?;
-        }
-        match std::fs::symlink_metadata(dir) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => return Err(cache_error("not a directory".to_string())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                #[cfg_attr(not(unix), allow(unused_mut))]
-                let mut builder = std::fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt as _;
-                    builder.mode(0o700);
-                }
-                builder.create(dir).map_err(|error| cache_error(format!("create: {error}")))?;
-            }
-            Err(error) => return Err(cache_error(format!("stat: {error}"))),
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let metadata =
-                std::fs::metadata(dir).map_err(|error| cache_error(format!("stat: {error}")))?;
-            if metadata.uid() != effective_uid() || metadata.mode() & 0o077 != 0 {
-                return Err(cache_error(format!(
-                    "must be owned by this user with mode 0700 (found {:o})",
-                    metadata.mode() & 0o777
-                )));
-            }
-        }
-        Ok(())
-    }
+/// `llm-proxy.allow-plain-http` from the merged configuration (decision Q29;
+/// `false` when unset).
+pub fn allow_plain_http(config: &crate::config::ConfigResult) -> bool {
+    config.config.llm_proxy().is_some_and(|section| section.allow_plain_http)
 }
 
 /// The capture-session step's two non-error outcomes.

@@ -728,6 +728,13 @@
       "additionalProperties": false,
       "description": "Minimal remote LLM proxy section for schema generation (mirrors `ah_config_types::llm_proxy::LlmProxyConfig`).",
       "properties": {
+        "allow-plain-http": {
+          "description": "Allow requesting a device or service proxy token from a server whose URL is plain http:// to a non-loopback host (default false).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "ca-sha256": {
           "description": "Optional pin of the proxy CA certificate's fingerprint (hex SHA-256 of its DER encoding); it must agree with the fingerprint the server reports.",
           "pattern": "^[0-9A-Fa-f]{64}$",
