@@ -1299,6 +1299,7 @@ dependencies = [
  "ah-tui",
  "ah-tui-multiplexer",
  "ah-vault",
+ "ah-vault-crypto",
  "ah-vault-sync-client",
  "ah-vm",
  "ah-vm-recipe",

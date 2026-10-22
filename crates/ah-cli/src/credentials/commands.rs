@@ -75,8 +75,9 @@ pub enum CredentialCommands {
         /// `oauth_creds.json` or a `.gemini` directory for gemini.
         #[arg(long)]
         from_file: Option<PathBuf>,
-        /// Store the account's key file encrypted at rest with the vault
-        /// passphrase. Note: `ah agent start` cannot read encrypted accounts yet.
+        /// Refused: a mint's encrypted copy is the `ah-vault` object (create the
+        /// vault with `ah credentials init`), never the legacy passphrase-only
+        /// `.enc` file. The flag stays so the error can name the remedy.
         #[arg(long)]
         encrypted: bool,
         /// Browser command for the provider login (passed as `$BROWSER`).

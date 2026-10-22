@@ -36,9 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use ah_agents::{AcquisitionOptions, codex::CodexAgent, gemini::GeminiAgent, run_acquisition};
-use ah_credentials::storage::{
-    credential_file_path, load_registry, save_registry, write_account_credentials,
-};
+use ah_credentials::storage::{load_registry, save_registry, write_account_credentials};
 use ah_credentials::validation::validate_account_name;
 use ah_credentials::{
     Account, AccountStatus, AgentSoftware, CapturedCredential, CredentialKind, CredentialsConfig,
@@ -50,7 +48,6 @@ use serde_json::Value;
 
 use crate::credentials::cdp_consent::{CdpMintSettings, ProfileSource, mint_in_profile};
 use crate::credentials::vault_bridge;
-use crate::credentials::vault_unlock::resolve_vault_passphrase;
 
 /// Approximate lifetime stamped on a freshly minted Claude setup-token (the real
 /// expiry is embedded in the token; this metadata just drives refresh urgency).
@@ -216,7 +213,10 @@ pub struct MintArgs {
     pub from_stdin: bool,
     /// Read the credential from this file (or, for codex/gemini, directory).
     pub from_file: Option<PathBuf>,
-    /// Store the registry key file encrypted at rest (with the vault passphrase).
+    /// Rejected by [`run_mint`]: a mint's encrypted copy is the `ah-vault`
+    /// object, never the legacy passphrase-only `.enc` envelope (see
+    /// [`ENCRYPTED_MINT_REFUSAL`]). Kept on the struct so the CLI flag can
+    /// answer with the remedy instead of a bare "unknown flag".
     pub encrypted: bool,
     /// Browser command handed to the provider login as `$BROWSER`.
     pub browser_cmd: Option<String>,
@@ -265,16 +265,15 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
     validate_account_name(&args.account)
         .map_err(|e| anyhow::anyhow!("invalid account name '{}': {e}", args.account))?;
 
-    // The at-rest passphrase is needed up front when encrypting (it encrypts the
-    // registry entry itself, which an OS-keystore unlock cannot provide), so the
-    // user is prompted once and the same passphrase then unlocks the vault for
-    // sealing. Without `--encrypted` sealing goes through the shared unlock flow
-    // (OS keystore when enrolled).
-    let vault_passphrase = if args.encrypted {
-        Some(resolve_vault_passphrase(args.vault_passphrase.clone())?)
-    } else {
-        args.vault_passphrase.clone()
-    };
+    // The registry entry is never encrypted by a mint (the vault object is the
+    // encrypted copy), so refuse the legacy envelope up front, before a browser
+    // is driven or a token is spent, and the same for an account that already
+    // holds one.
+    if args.encrypted {
+        bail!("{ENCRYPTED_MINT_REFUSAL}");
+    }
+    refuse_legacy_encrypted_account(config, provider, &args.account).await?;
+    let vault_passphrase = args.vault_passphrase.clone();
 
     let credential = match provider {
         MintProvider::Claude => mint_claude(&args).await?,
@@ -283,16 +282,8 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
         }
     };
 
-    let (account, key_path) = store_minted_account(
-        config,
-        provider,
-        &args.account,
-        &credential,
-        args.encrypted,
-        vault_passphrase.as_deref(),
-        None,
-    )
-    .await?;
+    let (account, key_path) =
+        store_minted_account(config, provider, &args.account, &credential, None).await?;
 
     let seal = vault_bridge::seal_after_store(
         config,
@@ -311,6 +302,17 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
     )?;
     let mut err = std::io::stderr().lock();
     writeln!(err, "  {}", vault_bridge::seal_after_store_note(&seal))?;
+    if seal == vault_bridge::SealAfterStore::NoVault {
+        // Say what the fallback means: without a vault the launch file is the
+        // only copy and it is not encrypted (the stronger store does not exist
+        // yet), so the user can decide to create the vault now.
+        writeln!(
+            err,
+            "  The token is held only in the registry launch file {} (permissions 0600, not \
+             encrypted). `ah credentials init` creates the vault that seals it.",
+            key_path.display()
+        )?;
+    }
     let envelope = ah_credentials::RegistryVaultPayload::from_account(&account, credential, None);
     if envelope.is_rotating() {
         writeln!(
@@ -538,6 +540,39 @@ fn normalize_provider_credential(provider: MintProvider, value: Value) -> Result
     }
 }
 
+/// Why `mint --encrypted` is refused (see `specs/Credential-Minting-and-Sync.md`
+/// § Minting Flow, "Seal convergence").
+const ENCRYPTED_MINT_REFUSAL: &str = "`ah credentials mint --encrypted` is not available: the encrypted copy of a minted \
+     credential is the ah-vault object (committing XChaCha20-Poly1305, UMK + 2SKD), and the \
+     legacy passphrase-only registry envelope is no longer written. Run `ah credentials init` \
+     once to create the vault; the mint then seals the credential into it.";
+
+fn legacy_encrypted_account_refusal(account: &str) -> String {
+    format!(
+        "account '{account}' is stored in the legacy passphrase-only encrypted envelope, which a \
+         mint no longer writes or rewrites. Mint under a new account name, or run `ah credentials \
+         decrypt {account}` first to move it to the registry launch file explicitly."
+    )
+}
+
+/// Fail if `account_name` already exists in the registry stored encrypted at rest
+/// (the legacy envelope), so a mint is refused before it spends a token.
+async fn refuse_legacy_encrypted_account(
+    config: &CredentialsConfig,
+    provider: MintProvider,
+    account_name: &str,
+) -> Result<()> {
+    let registry = load_registry(config).await.context("load the credential registry")?;
+    let agent = provider.agent();
+    if registry
+        .find_account_by_name_and_agent(account_name, &agent)
+        .is_some_and(|account| account.encrypted)
+    {
+        bail!("{}", legacy_encrypted_account_refusal(account_name));
+    }
+    Ok(())
+}
+
 /// Create or update the registry account for a minted credential and write its
 /// key file. Returns the stored account and the key-file path.
 pub(crate) async fn store_minted_account(
@@ -545,14 +580,12 @@ pub(crate) async fn store_minted_account(
     provider: MintProvider,
     account_name: &str,
     credential: &Value,
-    encrypted: bool,
-    passphrase: Option<&str>,
     browser_profile: Option<&str>,
 ) -> Result<(Account, PathBuf)> {
     let agent = provider.agent();
     let mut registry = load_registry(config).await.context("load the credential registry")?;
     let existing = registry.find_account_by_name_and_agent(account_name, &agent).cloned();
-    let mut account = match existing.clone() {
+    let mut account = match existing {
         Some(account) => account,
         None => {
             if registry.is_alias_taken(account_name) {
@@ -561,8 +594,12 @@ pub(crate) async fn store_minted_account(
             Account::new(account_name.to_string(), agent)
         }
     };
-    // Re-minting keeps an existing account's encryption unless asked to add it.
-    account.encrypted = account.encrypted || encrypted;
+    // A mint never writes the legacy envelope; an account already stored in it
+    // is refused rather than rewritten (checked again here because import
+    // reaches this function without going through `run_mint`).
+    if account.encrypted {
+        bail!("{}", legacy_encrypted_account_refusal(account_name));
+    }
     account.status = AccountStatus::Active;
     account.last_used = Utc::now();
     if provider == MintProvider::Claude {
@@ -572,28 +609,9 @@ pub(crate) async fn store_minted_account(
         // Links the token account to the managed profile it was minted in.
         account.browser_profile = Some(profile.to_string());
     }
-    if account.encrypted && passphrase.is_none() {
-        bail!("account '{account_name}' is encrypted at rest; a vault passphrase is required");
-    }
-    let kdf = if account.encrypted {
-        Some(config.kdf_params()?)
-    } else {
-        None
-    };
-    let key_path = write_account_credentials(config, &account, credential, passphrase, kdf)
+    let key_path = write_account_credentials(config, &account, credential, None, None)
         .await
         .context("write the minted credential")?;
-    // Switching an existing plaintext entry to encrypted must not leave the old
-    // plaintext key file behind.
-    if let Some(previous) = &existing {
-        if !previous.encrypted && account.encrypted {
-            let stale = credential_file_path(config, account_name, &agent, false)?;
-            if stale.is_file() {
-                std::fs::remove_file(&stale)
-                    .with_context(|| format!("remove stale plaintext {}", stale.display()))?;
-            }
-        }
-    }
     registry
         .accounts
         .retain(|a| !(a.name == account.name && a.agent == account.agent));

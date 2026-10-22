@@ -833,8 +833,6 @@ async fn mint_one(
         MintProvider::Claude,
         &account,
         &credential,
-        false,
-        None,
         Some(slug),
     )
     .await
