@@ -388,8 +388,11 @@ impl Vault {
         let wrapped_umk = wrap_umk_under_ruk(&ruk, &umk)?;
 
         config.upsert(
-            WrappedUnlockEntry::new(UnlockMethod::Tpm, wrapped_umk)
-                .with_tpm_blob(sealed.public, sealed.private),
+            WrappedUnlockEntry::new(UnlockMethod::Tpm, wrapped_umk).with_tpm_blob(
+                sealed.public,
+                sealed.private,
+                sealed.pcrs,
+            ),
         );
         UnlockConfig::check_coenrollment(&config.all_methods())?;
         self.ensure_vault_dir()?;
@@ -427,6 +430,7 @@ impl Vault {
             UnlockMethod::Tpm => crate::unlock::TpmBackend::new(
                 entry.tpm_sealed_public.clone(),
                 entry.tpm_sealed_private.clone(),
+                entry.tpm_pcr_binding.clone(),
             )
             .root_unlock_key()?,
             UnlockMethod::Password | UnlockMethod::Auto => {

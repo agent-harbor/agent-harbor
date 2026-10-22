@@ -85,11 +85,11 @@ pub use unlock::{
     AUTHORIZATION_RP_ID, AppBoundPrfGuarantee, CapabilityProbe, CeremonyPurpose, ClientRoot,
     CredentialRegistry, CredentialRole, DeviceSecretRequest, HostCapabilities,
     LOCAL_DEVICE_SECRET_LEN, LocalDeviceSecretSource, NATIVE_KEYSTORE_LINKED,
-    OperatorPrivacyDefect, OsKeychainBackend, PasskeyPrfBackend, PasskeyUnlockContext,
-    PrfDerivation, PrfEvaluator, PrfOutput, PrfRequest, PrfUnlockDisposition, REENROLL_REMEDY,
-    RealCapabilityProbe, RegisteredCredential, RpId, TpmBackend, UnlockConfig, UnlockMethod,
-    VAULT_RP_ID, WEB_APPLICATION_HOSTS, WebOriginDeviceSecretSource, WrappedUnlockEntry,
-    deliver_unlocked_key, ensure_keystore_installed, install_native_keystore,
+    OperatorPrivacyDefect, OsKeychainBackend, PasskeyPrfBackend, PasskeyUnlockContext, PcrBank,
+    PcrBinding, PrfDerivation, PrfEvaluator, PrfOutput, PrfRequest, PrfUnlockDisposition,
+    REENROLL_REMEDY, RealCapabilityProbe, RegisteredCredential, RpId, TpmBackend, UnlockConfig,
+    UnlockMethod, VAULT_RP_ID, WEB_APPLICATION_HOSTS, WebOriginDeviceSecretSource,
+    WrappedUnlockEntry, deliver_unlocked_key, ensure_keystore_installed, install_native_keystore,
     os_keychain_available, passkey_prf_disposition, release_local_device_secret, tpm_available,
 };
 pub use vault::{LocalObject, Vault};
