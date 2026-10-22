@@ -486,7 +486,11 @@ still the best way to find their bugs, so:
     must be found in another file. Records are matched to events by their
     line, which every line-oriented converter keeps as the event's
     `raw_json`; a SQLite store's session counts each parsed entry as a
-    record.
+    record. A record that produced several events (a Claude Code record
+    with several content blocks) is `orphan-tool-result` when one of them
+    is an orphan tool result, so that an orphan is never hidden behind a
+    sibling that converted; otherwise `converted` when any of them
+    converted, and `unknown` when all of them are `Unknown`.
   - **Report.** Per agent and agent version: sessions (empty ones apart),
     files, bytes, records and the counts above; then each failure or
     unaccounted class with its structural signature. A record's signature is
@@ -504,7 +508,8 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     call with its ID converted and took another result (a duplicate
     result), `call=absent` when no record that produced a call holds its
     call ID (the call is in another file), and `call=unread-block` when one
-    does (the reader skipped the block that carries it), plus
+    does (the reader skipped the block that carries it; since every block
+    converts, FSA2 round C2, this marks a reader defect), plus
     `parentUuid-chain=broken` as above. A `no-event` record that the
     converter skips by design says `reason=<name>`, the converter's fixed
     name for the decision

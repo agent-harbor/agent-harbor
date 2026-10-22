@@ -247,7 +247,8 @@ async fn collect_credential_health_for(
         match account.status {
             AccountStatus::Active => entry.0 += 1,
             AccountStatus::Expired => entry.1 += 1,
-            AccountStatus::Inactive => entry.2 += 1,
+            // A retired copy is unusable here, as an inactive account is.
+            AccountStatus::Inactive | AccountStatus::Retired => entry.2 += 1,
             AccountStatus::Error => entry.3 += 1,
         }
 

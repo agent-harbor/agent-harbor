@@ -190,6 +190,26 @@ the channel until it closes. So the records the causal gate still holds at
 stop reach the recording, in file order
 ([AHR-Event-Fusion.md](AHR-Event-Fusion.md), "Ending a watch").
 
+A record can hold several events, and a reader yields every one of them,
+in the record's order. A Claude Code record's `message.content` holds any
+number of blocks: each `tool_use` is a call, each `tool_result` a result,
+non-empty thinking a thinking message and text a message; adjacent text
+blocks join, as do adjacent thinking blocks. Blocks the reader does not
+know (an image) and redacted thinking (no text) yield nothing. The events
+of one record keep the record's position, and the causal gate holds and
+releases them as a unit, before the records that hang from it. A consumer
+that tells events apart across reads (the in-VM recording, which replays a
+file it partly uploaded live) does so by the record's position and the
+event's place in the record, not by the position alone
+([docs/research/Claude-Session-File-Format.md](../docs/research/Claude-Session-File-Format.md),
+"Records with several content blocks").
+
+A failed call's result carries the failure message and is marked failed
+(`ToolResult.is_error`), wherever the source keeps the message: OpenCode
+keeps it in a tool part's `state.error`, not in `state.output`
+([docs/research/OpenCode-Session-File-Format.md](../docs/research/OpenCode-Session-File-Format.md),
+"Tool parts"). A writer writes a failed call in its target's own shape.
+
 A tool result completes the call that has its ID, wherever the call stands
 in the read. Every parser gives a call and its result the same ID, the
 source's own call ID (OpenCode: the part's `callID`; Claude Code:

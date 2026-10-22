@@ -19,3 +19,6 @@ self-hosted-runner:
     - eph-linux-arm64
     - eph-win-x64
     - eph-win-arm64
+    # Trusted single-tenant runner holding the cred-live agenix identity
+    # (Credential-Automation M15, cred-live-nightly.yml).
+    - cred-live

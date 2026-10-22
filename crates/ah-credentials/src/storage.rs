@@ -469,7 +469,10 @@ pub async fn write_account_credentials(
     write_account_credentials_while_locked(config, account, data, passphrase, kdf_params).await
 }
 
-pub(crate) async fn write_account_credentials_while_locked(
+/// [`write_account_credentials`] for a caller that already holds the
+/// account's credential-file lock ([`lock_account_credentials`]), for
+/// example to re-read, decide and write in one critical section.
+pub async fn write_account_credentials_while_locked(
     config: &CredentialsConfig,
     account: &Account,
     data: &serde_json::Value,
@@ -489,7 +492,16 @@ pub(crate) async fn write_account_credentials_while_locked(
     }
 }
 
-pub(crate) struct CredentialFileLock(std::fs::File);
+/// An exclusive advisory lock on one credential file (the sibling
+/// `.<file>.lock`), released when dropped. Every process that rewrites the
+/// file takes it, so writers serialize across processes.
+pub struct CredentialFileLock(std::fs::File);
+
+impl std::fmt::Debug for CredentialFileLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CredentialFileLock")
+    }
+}
 
 impl Drop for CredentialFileLock {
     fn drop(&mut self) {
@@ -497,7 +509,18 @@ impl Drop for CredentialFileLock {
     }
 }
 
-pub(crate) async fn lock_account_credentials(
+/// How long [`lock_account_credentials`] waits for another holder before it
+/// fails with [`std::io::ErrorKind::TimedOut`]. Work done under the lock must
+/// stay well below this bound, or waiters time out (the remote LLM proxy
+/// bounds its provider call by it, `specs/Remote-LLM-Proxy.md` § Refreshing a
+/// held login).
+pub const CREDENTIAL_LOCK_WAIT: Duration = CREDENTIAL_LOCK_TIMEOUT;
+
+/// Take the cross-process lock on `account`'s credential file, waiting at
+/// most [`CREDENTIAL_LOCK_WAIT`]. Exported for the remote LLM proxy, which
+/// holds it for a whole refresh of a held login so that no other process
+/// refreshes (or rewrites) the same login meanwhile.
+pub async fn lock_account_credentials(
     config: &CredentialsConfig,
     account: &Account,
 ) -> Result<CredentialFileLock> {
@@ -624,7 +647,11 @@ async fn write_credential_file_while_locked(
     Ok(path)
 }
 
-pub(crate) async fn atomic_write_private_file(path: &Path, data: &[u8]) -> Result<()> {
+/// Write `data` to `path` atomically with mode `0600`: a writer-unique
+/// temporary file, `fsync`, rename over `path`, then `fsync` of the directory
+/// (unix), so a crash leaves either the old or the new content, never a torn
+/// file. Refuses to replace a symlink or a non-regular file.
+pub async fn atomic_write_private_file(path: &Path, data: &[u8]) -> Result<()> {
     reject_unsafe_existing_file(path)?;
     let temp_path = credential_temp_file_path(path)?;
     write_private_temp_file(&temp_path, data).await?;

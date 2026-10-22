@@ -4140,6 +4140,135 @@ mod tests {
         Ok(())
     }
 
+    /// The conversation of a timeline, one line per event: what a
+    /// conversion keeps of each block. Session metadata is left out.
+    fn timeline_conversation(timeline: &ObservedEventTimeline) -> Vec<String> {
+        timeline
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                ObservedEventKind::UserMessage { content } => Some(format!("user:{content}")),
+                ObservedEventKind::AgentMessage {
+                    content,
+                    is_thinking,
+                } => Some(format!(
+                    "{}:{content}",
+                    if *is_thinking {
+                        "thinking"
+                    } else {
+                        "assistant"
+                    }
+                )),
+                ObservedEventKind::ToolExecution {
+                    tool_name, result, ..
+                } => Some(format!(
+                    "{tool_name}:{}:{}",
+                    if result.is_error { "failed" } else { "ok" },
+                    result.content
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// FSA2 round C2: a Claude Code record holding several content blocks
+    /// converts every block, in block order: the assistant record's thinking,
+    /// text and both calls, and the user record's two results (the second a
+    /// failure) and its text. Each result pairs with its own call. Before
+    /// the fix the reader kept only the first call and the first result, and
+    /// dropped the thinking and both texts.
+    #[tokio::test]
+    async fn c2_every_block_of_a_multi_block_record_converts() -> Result<()> {
+        let log = SessionFileTestLog::new("c2-multi-block-records")?;
+        let session = read_claude_fixture("multi-block-records.jsonl", &log).await?;
+
+        assert!(
+            session.orphan_tool_results.is_empty(),
+            "every result pairs with its call; {}",
+            log.hint()
+        );
+        assert_eq!(
+            timeline_conversation(&session.timeline),
+            vec![
+                "user:Compare the two files.",
+                "thinking:Both files are needed.",
+                "assistant:Reading both.",
+                "Read:ok:alpha",
+                "Read:failed:no such file",
+                "user:Use the first one.",
+                "assistant:Done.",
+            ],
+            "{}",
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// FSA2 round C2: the multi-block fixture converted by Agent Harbor's own
+    /// Claude Code writer and read back keeps its conversation. The writer
+    /// gives every block a record of its own and leaves out thinking, which
+    /// it never writes; the calls keep their results and their failure.
+    #[tokio::test]
+    async fn c2_multi_block_records_survive_a_claude_code_round_trip() -> Result<()> {
+        let log = SessionFileTestLog::new("c2-multi-block-round-trip")?;
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude-code/multi-block-records.jsonl");
+        let temp = TempDir::new()?;
+        // Claude Code finds a session by its file stem, the session ID.
+        let output = temp.path().join("0b0e2f8e-c2c2-4c2c-8c2c-0000000000c2.jsonl");
+        let identity = IdentityOverrides {
+            allow_missing_cwd: true,
+            ..IdentityOverrides::default()
+        };
+        convert_native_session_file(
+            &source,
+            ConvertOutput::File(output.clone()),
+            ConvertNativeSessionOptions {
+                prepare: PrepareConversionOptions {
+                    read: NativeReadOptions {
+                        source_agent: Some(SessionFileAgent::ClaudeCode),
+                        ..NativeReadOptions::default()
+                    },
+                    identity: &identity,
+                    lossy_fallback: None,
+                    target_agent: SessionFileAgent::ClaudeCode,
+                    up_to_event_index: None,
+                    message: None,
+                    target_version: None,
+                },
+                overwrite: false,
+            },
+        )
+        .await
+        .with_context(|| format!("convert; {}", log.hint()))?;
+        log.append(format!("written={}", std::fs::read_to_string(&output)?))?;
+        let read_back = read_native_session(
+            &output,
+            NativeReadOptions {
+                source_agent: Some(SessionFileAgent::ClaudeCode),
+                ..NativeReadOptions::default()
+            },
+        )
+        .await
+        .with_context(|| format!("read back; {}", log.hint()))?;
+
+        assert!(read_back.orphan_tool_results.is_empty(), "{}", log.hint());
+        assert_eq!(
+            timeline_conversation(&read_back.timeline),
+            vec![
+                "user:Compare the two files.",
+                "assistant:Reading both.",
+                "Read:ok:alpha",
+                "Read:failed:no such file",
+                "user:Use the first one.",
+                "assistant:Done.",
+            ],
+            "{}",
+            log.hint()
+        );
+        Ok(())
+    }
+
     #[test]
     fn explicit_agent_directory_discovery_ignores_unrelated_files() {
         let temp = TempDir::new().expect("temp dir");

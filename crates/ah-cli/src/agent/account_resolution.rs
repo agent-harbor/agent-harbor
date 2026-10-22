@@ -548,6 +548,7 @@ async fn prompt_account_selection(accounts: &[Account]) -> Result<ResolvedCreden
             AccountStatus::Expired => "\x1b[33m[expired]\x1b[0m",
             AccountStatus::Inactive => "\x1b[90m[inactive]\x1b[0m",
             AccountStatus::Error => "\x1b[31m[error]\x1b[0m",
+            AccountStatus::Retired => "\x1b[90m[retired]\x1b[0m",
         };
         eprintln!(
             "  {}) {} {} (last used: {})",

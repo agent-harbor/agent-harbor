@@ -42,6 +42,8 @@
 //! - tool part:      `{"type":"tool","tool":"bash","callID":"…",
 //!                     "state":{"status":"completed","input":{…},
 //!                              "output":"…","time":{"start":…,"end":…}}}`
+//! - failed tool:    `{"type":"tool",…,"state":{"status":"error","input":{…},
+//!                     "error":"…","time":{…}}}` (no `output`; `ToolStateError`)
 //!
 //! # Version-exact schema via template
 //!
@@ -267,7 +269,10 @@ fn text_part(text: &str) -> serde_json::Value {
     serde_json::json!({ "type": "text", "text": text })
 }
 
-/// Build a completed `tool` part block in opencode's shape.
+/// Build a finished `tool` part block in opencode's shape: `completed` with
+/// its `output`, or, for a failed call, `error` with the message in `error`
+/// and no `output` (`ToolStateError` in opencode's `message-v2.ts`, which
+/// opencode validates a stored part against).
 fn tool_part(
     call_id: &str,
     tool_name: &str,
@@ -277,18 +282,29 @@ fn tool_part(
     start_ms: i64,
     end_ms: i64,
 ) -> serde_json::Value {
-    serde_json::json!({
-        "type": "tool",
-        "tool": tool_name,
-        "callID": call_id,
-        "state": {
-            "status": if is_error { "error" } else { "completed" },
+    let state = if is_error {
+        serde_json::json!({
+            "status": "error",
+            "input": input,
+            "error": output,
+            "metadata": {},
+            "time": { "start": start_ms, "end": end_ms },
+        })
+    } else {
+        serde_json::json!({
+            "status": "completed",
             "input": input,
             "output": output,
             "metadata": {},
             "title": "",
             "time": { "start": start_ms, "end": end_ms },
-        },
+        })
+    };
+    serde_json::json!({
+        "type": "tool",
+        "tool": tool_name,
+        "callID": call_id,
+        "state": state,
     })
 }
 
@@ -1243,7 +1259,55 @@ mod tests {
         let part = &messages[0].1[0];
         assert_eq!(part["type"], "tool");
         assert_eq!(part["state"]["status"], "error");
-        assert_eq!(part["state"]["output"], "No such file or directory");
+        // OpenCode's `ToolStateError` (`message-v2.ts`) keeps the failure
+        // message in `error` and has no `output`; OpenCode validates a part
+        // against that schema when it loads the session (FSA2 round C2).
+        assert_eq!(part["state"]["error"], "No such file or directory");
+        assert!(part["state"].get("output").is_none(), "{part:#}");
+    }
+
+    /// FSA2 round C2: a failed call written by this writer and read back by
+    /// the production reader is a failed result with its message, paired
+    /// with its call.
+    #[tokio::test]
+    async fn c2_a_failed_call_round_trips_as_a_failed_result() {
+        use crate::session_watchers::{OpenCodeSessionWatcher, SessionEntryType};
+
+        let metadata = SessionMetadata::new("ses_x".to_string(), PathBuf::from("/workspace"));
+        let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
+        timeline.push_event(ObservedEvent::new(
+            "e0".to_string(),
+            ObservedEventKind::ToolExecution {
+                tool_name: "Bash".to_string(),
+                args: serde_json::json!({ "command": "cat /nope" }),
+                result: AhToolResult::error("No such file or directory"),
+                duration_ms: 5,
+            },
+            0,
+        ));
+        let content = OpenCodeSessionWriter::new()
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        let temp = tempfile::tempdir().expect("temp dir");
+        let db_path = temp.path().join("opencode.db");
+        std::fs::write(&db_path, &content.bytes).expect("write db");
+
+        let mut watcher = OpenCodeSessionWatcher::new(db_path);
+        let events = crate::session_watchers::read_complete_session_file(&mut watcher)
+            .await
+            .expect("read back");
+        let entries: Vec<_> = events.into_iter().map(|event| event.entry_type).collect();
+
+        assert!(
+            matches!(
+                entries.as_slice(),
+                [
+                    SessionEntryType::ToolUse { tool_id: Some(call), .. },
+                    SessionEntryType::ToolResult { tool_id, content, is_error: true },
+                ] if tool_id == call && content == "No such file or directory"
+            ),
+            "{entries:#?}"
+        );
     }
 
     #[test]

@@ -960,12 +960,27 @@ activation script whenever the pinned revision changes. `Info.plist` carries
 ```nix
 system.activationScripts.postActivation.text = ''
   app="${inputs.agent-harbor.packages.aarch64-darwin.agent-harbor-macos-app}/Applications/Agent Harbor.app"
-  if ! cmp -s "$app/Contents/Info.plist" "/Applications/Agent Harbor.app/Contents/Info.plist"; then
-    rm -rf "/Applications/Agent Harbor.app"
-    ditto "$app" "/Applications/Agent Harbor.app"
+  dest="/Applications/Agent Harbor.app"
+  if ! cmp -s "$app/Contents/Info.plist" "$dest/Contents/Info.plist"; then
+    if pgrep -f "$dest/Contents/" >/dev/null; then
+      echo "warning: processes are running from $dest; not replacing it." >&2
+      echo "warning: stop them and run the activation again." >&2
+    else
+      rm -rf "$dest"
+      ditto "$app" "$dest"
+    fi
   fi
 '';
 ```
+
+The `pgrep` guard defers the copy while any process runs from the bundle:
+the app, its helpers, the bundled daemon and session runners started by
+`Contents/Resources/cli/ah`, and the sandbox LaunchDaemon if the app installed
+it. The bundle stays at the old revision, the `Info.plist` comparison still
+differs, and the next activation copies the bundle once those processes have
+stopped. The sandbox LaunchDaemon never stops by itself (its plist sets
+`RunAtLoad` and `KeepAlive`), so on a Mac that has it the operator boots it out
+before that activation and bootstraps it again after the copy.
 
 In the [hot-upgrade model](Daemon-Hot-Upgrades.md#macos) the bundle is a
 package source only, and daemons and runners execute from the activated
@@ -973,8 +988,23 @@ payload under `~/Library/Application Support/Agent Harbor/`. That macOS
 activation step is not implemented yet: the app starts `ah` directly from
 `Contents/Resources/cli/` (`electron-app/src/main/ah-webui-subprocess.ts`), so
 an `ah` process started from the bundle may still need files at its path.
-Until activation lands, quit the app and stop such processes before replacing
-the bundle; the `rm -rf` above (and in the snippet) is the interim manual path,
+Quitting the app does not stop these processes. The app runs `ah webui`, which
+starts the per-user daemon (`ah server start --no-access-point-loop`, which owns
+`acp.sock`) as a detached process and then exits. By design
+([Auto-Daemonization.md](Auto-Daemonization.md)), that daemon is shared with
+every `ah` client and exits by itself only after its idle timeout (24 h by
+default; the `daemon.idleTimeoutSecs` key that spec names is not read yet, so
+the spawned daemon always takes the `--idle-timeout` default). The app's quit
+handler (`stopAhWebui`) signals only the `ah webui` child it spawned, and that
+child has already exited, so quitting stops nothing. Until activation lands, a
+replacement must stop and wait for every process that runs from the bundle,
+in this order: stop or finish its sessions, quit the app, send SIGTERM to the
+daemon (`kill` the `pid=` that `ah server status` prints; the daemon
+has no stop subcommand), unload the sandbox LaunchDaemon if it is installed
+(`launchctl bootout system/com.agentharbor.daemon`), and wait until
+`pgrep -f "/Applications/Agent Harbor.app/Contents/"` finds nothing. The steps
+are in [Installing and Upgrading](../docs/Installing-And-Upgrading.md#macos-app-from-the-nix-flake).
+The `rm -rf` above (and in the snippet) is the interim manual path,
 not the staged, deferred-cleanup install that
 [Daemon-Hot-Upgrades.md § macOS](Daemon-Hot-Upgrades.md#macos) requires of a
 production installer. The CLI that nix-darwin's `services.agent-harbor`

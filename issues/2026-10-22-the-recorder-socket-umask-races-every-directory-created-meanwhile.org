@@ -1,0 +1,78 @@
+#+TITLE: The recorder's socket-bind umask races every directory another thread creates meanwhile
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ fc19e6cf06, macOS, plain `cargo test -p ah-agents --lib`
+  :area: `crates/ah-recorder/src/passthrough_recorder.rs` (`bind_session_socket`), `crates/ah-recorder/src/ipc.rs` (`bind_ipc_socket`)
+  :END:
+
+* Observed
+
+  Under a plain `cargo test -p ah-agents --lib` on macOS (all tests in one
+  process), =session_watchers::recorder_ingest::tests::gemini_recorder_watcher_projects_one_owned_turn_and_fails_closed_on_ambiguity=
+  failed once in two runs: it could not open a file in a directory it had just
+  created (Evidence).
+
+* Expected
+
+  Creating a directory on one thread is not affected by a socket another
+  thread binds: a directory the process creates is enterable by its owner.
+
+* Evidence
+
+  #+begin_example
+  Error: open native session ownership lock
+  /private/tmp/nix-shell.WfdDNb/.tmpXqJAFt/ambiguous-home/.gemini/tmp/.ah-recorder-workspace-….lock:
+  Permission denied (os error 13)
+  #+end_example
+
+  The test had just created =.gemini/tmp= itself (=create_dir_all= in
+  =prepare_recorder_session_watcher=), so it could not open a file there only if
+  the directory was created without its owner's execute bit.
+
+  The 4 other =recorder_ingest= Gemini/Qwen failures seen in the same runs were a
+  different cause (a fixture root behind the =/tmp= symlink) and are fixed.
+
+* Related
+
+  - =crates/ah-recorder/src/passthrough_recorder.rs= =bind_session_socket=
+  - =crates/ah-recorder/src/ipc.rs= =bind_ipc_socket=
+
+* Cause
+
+  =bind_session_socket= and =bind_ipc_socket= set the **process-wide** umask to
+  =0o177= around the socket =bind=, so the socket file is born owner-only. Each
+  has its own mutex, which serializes only its own binders; nothing else in the
+  process takes either. Every =mkdir= any other thread makes in that window gets
+  mode =0777 & !0177 = 0600=: a directory its owner cannot enter. The
+  =ah-agents= tests start passthrough recorders (=terminal_executor=,
+  =acp_session=) beside tests that create directories, so a test can lose. The
+  same holds in production: a multi-threaded process that starts a recorder
+  (the REST server's executor, `ah agent start`) can create a broken directory
+  on another thread while a session socket binds.
+
+* Why it is not fixed here
+
+  The umask closes a real window for the session socket: its parent directory is
+  not restricted to =0700= before the bind, so without the umask another local
+  user could connect between the =bind= and the =chmod 0600=. Removing it would
+  open that window. The fix that keeps the property without process-global state
+  is a change to security-sensitive socket setup in another crate, beyond this
+  change's scope:
+
+  - bind the socket in a fresh =0700= directory beside its final path
+    (=mkdtemp=, same filesystem), =chmod 0600= it there, then =rename(2)= it
+    onto the final path (a Unix socket's listener follows its inode across a
+    rename on Linux and macOS); or
+  - restrict the parent to =0700= before binding, as =IpcServer::start= already
+    does (for =ipc.rs= the umask is then redundant and can simply go).
+
+* Reproduction
+
+  #+begin_src sh
+  cargo test -p ah-agents --lib   # plain, not nextest; repeat; intermittent
+  #+end_src
+
+  Nextest runs each test in its own process, so it never shows this.
