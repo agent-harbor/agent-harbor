@@ -37,17 +37,17 @@ so the body is in the session that opened the PR.
 
 ## Implementation Status
 
-| Component                                                              | Status | Notes                                         |
-| ---------------------------------------------------------------------- | ------ | --------------------------------------------- |
-| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21 |
-| Converter fixes found by importing real stores                         | ☐      | Planned (FSA2, FSA2m, FSA2w)                  |
-| Faithful import: provenance metadata, sub-agents, original timestamps  | ☐      | Planned (FSA3)                                |
-| Server: imported-session registration + recording upload               | ☐      | Planned (FSA4)                                |
-| Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                |
-| Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                |
-| Resume an archived session on any executor (`resume-ahr`)              | ☐      | Planned (FSA7)                                |
-| Resume a native session in place on the executor that holds it         | ☐      | Planned (FSA7b)                               |
-| Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                |
+| Component                                                              | Status | Notes                                                       |
+| ---------------------------------------------------------------------- | ------ | ----------------------------------------------------------- |
+| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21               |
+| Converter fixes found by importing real stores                         | ☐      | FSA2 (Linux) completed 2026-10-22; FSA2m, FSA2w in progress |
+| Faithful import: provenance metadata, sub-agents, original timestamps  | ☐      | Planned (FSA3)                                              |
+| Server: imported-session registration + recording upload               | ☐      | Planned (FSA4)                                              |
+| Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                              |
+| Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                              |
+| Resume an archived session on any executor (`resume-ahr`)              | ☐      | Planned (FSA7)                                              |
+| Resume a native session in place on the executor that holds it         | ☐      | Planned (FSA7b)                                             |
+| Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                              |
 
 Plan: [2026-10-21-Fleet-Session-Archive.milestones.org](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
 
