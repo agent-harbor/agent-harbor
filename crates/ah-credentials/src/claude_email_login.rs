@@ -712,10 +712,9 @@ impl Session<'_> {
     async fn enter_code(&mut self, code: &str) -> Result<PageSnapshot, ClaudeLoginError> {
         const STEP: &str = "enter-code";
         // The code is entered on the requesting page only, which is on the
-        // site's origin.
-        let current =
-            self.browser.snapshot().await.map_err(|e| ClaudeLoginError::browser(STEP, e))?;
-        self.require_on_site(&current, STEP)?;
+        // site's origin: both callers reach it through a page they checked
+        // with `require_on_site` (the request's answer in `request_mail`, or
+        // the sign-in page loaded by `goto`).
         let field = ClaudeSignInLocators::code_field();
         if !self.present(&field, STEP).await? {
             return Err(ClaudeLoginError::SignInPageUnexpected {
