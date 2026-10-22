@@ -1094,6 +1094,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     );
                 })
                 .ok(),
+            // Account limits (AL6): the registry's credential expiry facts
+            // are derived and kept current under this host's device id.
+            account_limits_device_id: crate::daemon::account_limits_import::daemon_device_id()
+                .inspect_err(|err| {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "account limits: no device id; credential facts are not derived"
+                    );
+                })
+                .ok(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())

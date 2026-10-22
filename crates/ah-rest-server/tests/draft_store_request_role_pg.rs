@@ -1860,6 +1860,93 @@ async fn seed_cloud_image_intent(
     .expect("seed a cloud image intent through the migration identity");
 }
 
+/// Batch E2: the registry of executor-held snapshots through the actual
+/// non-owner request login under forced RLS. `list_by_provider` lists only the
+/// signed organization's entries of that provider, and `delete_by_ref` (the
+/// request role's `DELETE` on `fs_snapshots`, granted for this) removes only
+/// the signed organization's entries: naming another organization's snapshot
+/// deletes nothing, and an unsigned request deletes nothing either.
+#[tokio::test]
+async fn executor_snapshot_registry_entries_are_listed_and_deleted_per_org() {
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "executor-snapshot-registry-entries",
+    );
+    let fixture = executor_policy_fixture("fs_reg").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+    let tenant_a = TenantContext::new(TenantId::new(org_a.clone()).expect("org A id"));
+    let tenant_b = TenantContext::new(TenantId::new(org_b.clone()).expect("org B id"));
+    seed_session(&fixture.owner, "session-a", &org_a).await;
+    seed_session(&fixture.owner, "session-b", &org_b).await;
+    let held = |session_id: &str, reference: &str| FsSnapshotRecord {
+        provider: "agentharborfs-executor".to_string(),
+        ..fs_snapshot_record(session_id, "2026-10-20T10:00:00Z", reference)
+    };
+    let store_a = FsSnapshotStore::new(&fixture.request_db, &tenant_a);
+    let store_b = FsSnapshotStore::new(&fixture.request_db, &tenant_b);
+    for reference in ["a-one", "a-two"] {
+        store_a
+            .insert(&held("session-a", reference))
+            .await
+            .expect("org A records an entry");
+    }
+    store_a
+        .insert(&fs_snapshot_record(
+            "session-a",
+            "2026-10-20T10:00:00Z",
+            "a-local",
+        ))
+        .await
+        .expect("org A records a server-held snapshot");
+    store_b
+        .insert(&held("session-b", "b-one"))
+        .await
+        .expect("org B records an entry");
+
+    let refs = |records: Vec<FsSnapshotRecord>| -> Vec<String> {
+        records.into_iter().filter_map(|record| record.ref_).collect()
+    };
+    let listed_a = refs(store_a.list_by_provider("agentharborfs-executor").await.unwrap());
+    let listed_b = refs(store_b.list_by_provider("agentharborfs-executor").await.unwrap());
+    let b_deletes_a = store_b
+        .delete_by_ref("agentharborfs-executor", "a-one")
+        .await
+        .expect("org B's delete runs");
+    let unsigned = sqlx::query("DELETE FROM fs_snapshots WHERE ref = 'a-one'")
+        .execute(fixture.request_db.pool())
+        .await
+        .map(|done| done.rows_affected());
+    let a_deletes_own = store_a
+        .delete_by_ref("agentharborfs-executor", "a-one")
+        .await
+        .expect("org A deletes its own entry");
+    let after_a = refs(store_a.list_by_provider("agentharborfs-executor").await.unwrap());
+    let after_b = refs(store_b.list_by_provider("agentharborfs-executor").await.unwrap());
+    let local_kept = store_a.find_by_ref("agentharborfs", "a-local").await.unwrap().is_some();
+    log.record(format_args!(
+        "listed_a={listed_a:?} listed_b={listed_b:?} b_deletes_a={b_deletes_a} \
+         unsigned={unsigned:?} a_deletes_own={a_deletes_own} after_a={after_a:?} \
+         after_b={after_b:?} local_kept={local_kept}"
+    ));
+    assert_eq!(
+        listed_a,
+        ["a-one", "a-two"],
+        "org A lists exactly its executor entries"
+    );
+    assert_eq!(listed_b, ["b-one"], "org B lists exactly its own");
+    assert_eq!(b_deletes_a, 0, "org B cannot delete org A's entry");
+    assert_eq!(
+        unsigned.ok(),
+        Some(0),
+        "an unsigned request deletes nothing"
+    );
+    assert_eq!(a_deletes_own, 1, "org A deletes its own entry");
+    assert_eq!(after_a, ["a-two"]);
+    assert_eq!(after_b, ["b-one"]);
+    assert!(local_kept, "an entry of another provider is untouched");
+    fixture.release().await;
+}
+
 /// Count every row of `table` on the request login with no org context.
 async fn unsigned_request_row_count(request_db: &Database, table: &str) -> i64 {
     sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))

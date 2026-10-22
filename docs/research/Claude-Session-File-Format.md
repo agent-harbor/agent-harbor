@@ -347,6 +347,44 @@ file, so such a record passes at once, in file order. A live watcher cannot
 know whether the parent is still to come, so it holds the record for up to
 5 s (`CAUSAL_HOLD_LIMIT`).
 
+### Tool results and their calls
+
+A `tool_result` block names its call by `tool_use_id`, the `id` of a
+`tool_use` block. In 2.1.170 and later a result record also carries
+`sourceToolAssistantUUID`, the `uuid` of the assistant record that holds
+the call. In the 2.1.280 and 2.1.300 transcripts of one host (335 files,
+33,000 results; FSA2 round C), every assistant record carries one
+content block and every user record at most one `tool_result`, a result's
+`parentUuid` is that assistant record, and that record comes before it
+(record structure only, counted with `jq`).
+
+Two things still separate a result from its call in a read:
+
+- The causal gate orders records only along `parentUuid`. A result that
+  does not hang from the record carrying its call can be handed over first,
+  and a live gate releases a call whose own parent is in another file only
+  after its hold limit, while the result passes at once.
+- The call is in another file. A sub-agent or forked transcript can open
+  with the result of the call its parent session made (2.1.280 and later
+  forks copy that call into the fork file, after a `fork-context-ref`
+  record with `agentId`, `parentSessionId`, `parentLastUuid` and
+  `contextLength`), and a resumed or compacted session can continue a call
+  the earlier file made.
+
+Agent Harbor's conversion pairs a result with a later call of the same ID,
+and keeps a result whose call is in no record of the file as a tool result
+without its call, with the call's ID (Native-Session-Migration.md R2). The
+import audit found ~120 unpaired results in 2.1.170–2.1.300 (mostly 2.1.220)
+on four hosts; its signatures now say whether the call is absent
+(`call=absent`), in a block the reader did not convert
+(`call=unread-block`), or converted and already paired with another result
+(`call=already-paired`, a duplicate result). The reader converts only the
+first `tool_use` of an assistant record, so a record with several calls
+would show as
+`call=unread-block`. It also converts only the first `tool_result` of a user
+record; a second one is lost without a trace in the audit. No transcript
+on that host holds either shape.
+
 ## Non-message records
 
 <!-- cspell:ignore atis -->

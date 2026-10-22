@@ -1,0 +1,251 @@
+#+TITLE: Spend Circuit-Breakers Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1 — define the declarative [spend], [spend.departments.<dept>], and [org.roles.<role>.budget] configuration schema in ah-config-types and ah-org-context with monotonic tightening across configuration layers and fail-closed unknown-key rejection.
+  :last_updated: 2026-10-22
+  :current_milestone: M1
+  :executive_summary: Planned: hierarchical per-organization, per-department, per-campaign, per-role, and per-branch dollar and token spend circuit-breakers with real-time proxy turn gating, soft warnings, graceful PausedByBudget state transitions, and Smart Inbox approval workflows.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Enforce declarative daily, weekly, monthly, per-campaign, and per-branch USD and token budgets (plus subscription quota equivalents) at the llm-api-proxy, ah-active-proxy, and ah-manager-agent boundaries using ah-llm-cost pricing tables, transitioning capped sessions cleanly to PausedByBudget after in-flight turns finish and escalating to the Smart Inbox for one-command human approval (ah session resume --approve-budget +$50).
+  :related_specs: [[file:../specs/Spend-Circuit-Breakers.md][Spend-Circuit-Breakers.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]], [[file:../specs/Organizational-Context.md][Organizational-Context.md]], [[file:../specs/Organizations-and-Teams.md][Organizations-and-Teams.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]], [[file:../specs/Session-Lifecycle.md][Session-Lifecycle.md]]
+  :END:
+
+  This campaign closes Competitor Analysis Gap #3 by extending Agent Harbor's existing
+  per-request cost calculator (=crates/ah-llm-cost=), task admission budget
+  (=crates/ah-rest-server/src/budget.rs=), and organizational spend envelopes
+  (=crates/ah-org-context=) into a continuous, real-time hierarchical spend circuit-breaker
+  system across the coding-agent fleet.
+
+* Milestones
+
+** M0: Plan committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] Author the normative specification in =specs/Spend-Circuit-Breakers.md= covering declarative configuration (=[spend]=, =[spend.departments.<dept>]=, =[org.roles.<role>.budget]=, =[org.spend]=), monotonic layer precedence, real-time proxy and manager dispatch enforcement, graceful =PausedByBudget= transitions, and Smart Inbox escalation.
+    - [X] Record the milestone execution plan in =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= and verify clean linting via =prek=.
+
+*** Verification
+    - test_name: prek run --files specs/Spend-Circuit-Breakers.md milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org
+      description: Specification and milestone plan pass cspell, markdownlint, and ah lint with zero errors.
+      status: passing
+      vacuity_guard: Runs both markdownlint-cli2 and ah lint against the newly authored specification and milestone files and asserts exit status 0.
+      negative_control: A milestone missing required :PROPERTIES: keys or a spec containing unknown spelling tokens fails the hook with a non-zero exit code.
+      falsifying_mutation: Removing :current_milestone: from the * Document drawer causes ah lint to fail.
+      allowed_mocks: None. Runs the real repository linters.
+
+*** Implementation Details
+    Specification and milestone plan authored and verified on 2026-10-22.
+
+*** Key Source Files
+    - =specs/Spend-Circuit-Breakers.md= — authoritative specification for hierarchical spend circuit-breakers
+    - =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= — milestone campaign ledger
+
+** M1: Hierarchical Spend Policy Schema & Layered Config Resolution
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Define typed configuration structures (=SpendPolicyConfig=, =DepartmentBudgetConfig=, =RoleBudgetConfig=, =SubscriptionAccountingMode=, =UnpricedModelPolicy=) with =#[serde(deny_unknown_fields)]= in =crates/ah-config-types= and =crates/ah-org-context=.
+    - [ ] Support daily, weekly, monthly, per-campaign, and per-branch caps in both USD (normalized to integer microdollars) and tokens, plus =soft_warn_percent= (default 80), =hard_limit_percent= (default 100), and =subscription_window_max_percent=.
+    - [ ] Implement monotonic layer merging across System, Org DB, Team DB, Repo (=.agents/config.toml=), User, and CLI scopes so lower-trust layers can only tighten (=min(ancestor_cap, local_cap)=) and never widen a pinned ancestor ceiling.
+    - [ ] Reject misspelled or unknown keys in =[spend]=, =[spend.departments.*]=, and =[org.roles.*.budget]= fail-closed at config load and task creation time.
+    - [ ] Expose =ah config --explain spend= and REST routes =GET /api/v1/spend/policies= and =PUT /api/v1/spend/policies= showing effective ceilings and the pinning layer for each scope.
+
+*** Verification
+    - test_name: test_spend_policy_config_parses_and_rejects_unknown_fields
+      description: Valid [spend], [spend.departments.<dept>], and [org.roles.<role>.budget] TOML fragments deserialize into exact microdollar and token ceilings while any unknown or misspelled key is rejected fail-closed.
+      status: pending
+      file: crates/ah-config-types/src/lib.rs
+      vacuity_guard: Asserts exact non-zero microdollar and token values across all five windows (daily, weekly, monthly, per_campaign, per_branch) on the parsed struct.
+      negative_control: A TOML snippet with a typo such as `per_campain_usd = 50.0` or `daily_usdd = 10.0` returns an explicit parse error instead of an uncapped policy.
+      falsifying_mutation: Removing `#[serde(deny_unknown_fields)]` from `SpendPolicyConfig` causes the negative-control typo test to fail.
+      allowed_mocks: None. Pure TOML and config-layer resolution.
+
+    - test_name: test_spend_policy_monotonic_layer_tightening
+      description: Merging a repo or CLI [spend] layer against a pinned Org DB or Team DB layer tightens lower caps and refuses attempts to raise an ancestor ceiling.
+      status: pending
+      file: crates/ah-org-context/src/lib.rs
+      vacuity_guard: Verifies that when Org DB pins `monthly_usd = 1000` and Repo sets `monthly_usd = 500`, the resolved cap is `500`, and when Repo sets `monthly_usd = 2000`, the resolved cap remains `1000` with a pin diagnostic.
+      negative_control: Unpinned lower-layer defaults can be raised by a higher-priority unpinned user override when no ancestor pin exists.
+      falsifying_mutation: Replacing `min(pinned_cap, candidate_cap)` with ordinary last-writer-wins layer overwrite causes the test to fail.
+      allowed_mocks: None.
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - =crates/ah-config-types/src/lib.rs= — layered configuration types for =[spend]= policies
+    - =crates/ah-org-context/src/lib.rs= — role and department spend policy resolution and =[org.spend]= envelopes
+    - =crates/ah-rest-server/src/budget.rs= — fail-closed budget validation and REST policy projection
+
+** M2: Spend Ledger Store, Rolling Window Rollups & Subscription Quota Equivalence
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] Add dual-backend (SQLite and PostgreSQL) migrations creating =spend_ledger_entries=, =spend_window_rollups=, and =spend_budget_overrides= with idempotent =(session_id, request_id)= uniqueness and org-keyed RLS on PostgreSQL.
+    - [ ] Implement =SpendLedgerStore= in =crates/ah-local-db= recording per-turn =UsageBreakdown= (=uncached_input=, =cache_read=, =cache_write_5m=, =cache_write_1h=, =cache_write_default=, =output=) and integer microdollar cost computed via =ah_llm_cost::PriceTable::cost=.
+    - [ ] Update =spend_window_rollups= atomically in the same transaction across all five scope kinds (=branch=, =campaign=, =role=, =department=, =org=) and five windows (=per_branch=, =per_campaign=, =daily=, =weekly=, =monthly=).
+    - [ ] Integrate =ah_account_limits::AccountLimitStore= so subscription-backed turns evaluate both API-equivalent microdollar spend and live provider window utilization (=used_percent= against =subscription_window_max_percent=).
+    - [ ] Unify =crates/ah-delegated-agent-session/src/quota_gate.rs= cost accounting with =SpendLedgerStore= so delegated agents and coding sessions share one ledger.
+
+*** Verification
+    - test_name: test_spend_ledger_migrations_and_atomic_window_rollups
+      description: Recording turn spend atomically populates spend_ledger_entries and increments daily, weekly, monthly, per_campaign, and per_branch rollups across branch, campaign, role, department, and org scopes on both SQLite and PostgreSQL.
+      status: pending
+      file: crates/ah-local-db/src/lib.rs
+      vacuity_guard: Queries all five scope rows after committing two turns (including 5m/1h cache writes and reasoning output tokens) and asserts exact microdollar and token sums.
+      negative_control: Replaying the same `(session_id, request_id)` is a no-op and does not double-count tokens or microdollars.
+      falsifying_mutation: Omitting the `ON CONFLICT (session_id, request_id) DO NOTHING` guard or skipping the department rollup update fails the test.
+      allowed_mocks: None. Tested against real SQLite and ephemeral PostgreSQL.
+
+    - test_name: test_spend_enforcer_evaluates_subscription_quota_and_unpriced_models
+      description: Subscription turns check both API-equivalent USD from PriceTable and live window used_percent from AccountLimitStore; unpriced models are refused under a USD cap when unpriced_model_policy is refuse.
+      status: pending
+      file: crates/ah-llm-cost/src/prices.rs
+      vacuity_guard: Asserts that a subscription account at 92% window utilization trips a 90% `subscription_window_max_percent` cap even when USD spend is under limit.
+      negative_control: The same subscription account at 50% window utilization and under the USD cap is admitted.
+      falsifying_mutation: Ignoring `AccountLimitStore` window utilization in `subscription_accounting = "both"` mode causes the test to fail.
+      allowed_mocks: None.
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - =crates/ah-local-db/src/lib.rs= — =SpendLedgerStore= implementation and rollup queries
+    - =crates/ah-llm-cost/src/prices.rs= — microdollar conversion and model price resolution
+    - =crates/ah-llm-cost/src/quota.rs= — subscription quota status projection
+    - =crates/ah-account-limits/src/model.rs= — live provider rate-limit window readings
+    - =crates/ah-delegated-agent-session/src/quota_gate.rs= — delegated-agent cost gate bridge
+
+** M3: Real-Time Proxy Turn Gate & Post-Turn Settlement in llm-api-proxy and ah-active-proxy
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] Wire =SpendEnforcer::check_turn_admission= into both the explicit base-URL proxy path (=crates/llm-api-proxy/src/proxy.rs=) and the transparent TLS MITM path (=crates/llm-api-proxy/src/mitm.rs=) before forwarding any upstream LLM request.
+    - [ ] Guarantee in-flight turn completion: once a request is admitted, streaming SSE, HTTP/1.1, HTTP/2, and WebSocket responses — including =crates/ah-active-proxy= item transactions — run to completion without mid-stream truncation when a turn crosses 100% of a cap.
+    - [ ] Wire =SpendEnforcer::commit_turn_spend= on response completion using =ah_llm_cost::normalize_usage= and =PriceTable::cost=, emitting =SessionEvent::SpendWarning= on the first crossing of =soft_warn_percent= (80%) and arming the circuit breaker on reaching =hard_limit_percent= (100%).
+    - [ ] Return a structured =429 Too Many Requests= (=budget_circuit_breaker_tripped= / =budget_exhausted=) naming the tripped scope, window, unit, limit, and spent amount on the subsequent turn attempt, and notify the local recorder/supervisor socket immediately so the agent harness parks without blind retries.
+
+*** Verification
+    - test_name: test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn
+      description: A streaming SSE turn whose token usage pushes role or campaign spend past 100% streams cleanly to completion and records its full AHR LlmRequest event, while the immediately following turn is blocked pre-upstream with 429 budget_circuit_breaker_tripped.
+      status: pending
+      file: crates/llm-api-proxy/src/proxy.rs
+      vacuity_guard: Asserts that the upstream mock server receives exactly 1 request (not 0 and not 2), the client receives 100% of turn 1's SSE chunks, and turn 2 receives HTTP 429 with `scope`, `window`, `limit`, and `spent` populated.
+      negative_control: When the cap is higher than turn 1 + turn 2 combined, both turns reach the upstream server and return HTTP 200.
+      falsifying_mutation: Moving the hard-cap rejection inside the SSE chunk loop (severing turn 1) or omitting `check_turn_admission` on turn 2 causes the test to fail.
+      allowed_mocks: Local provider-shaped SSE upstream mock server.
+
+    - test_name: test_active_proxy_item_transaction_preserves_turn_cost_settlement
+      description: When ah-active-proxy rewrites a tool call on an admitted turn, post-turn cost settlement still records the provider-reported token usage and arms the circuit breaker if the turn crossed the ceiling.
+      status: pending
+      file: crates/ah-active-proxy/src/pipeline.rs
+      vacuity_guard: Asserts both the corrected tool-call payload and the exact microdollar ledger entry in SpendLedgerStore after the turn completes.
+      negative_control: An unmodified passthrough turn records the identical token and microdollar usage.
+      falsifying_mutation: Skipping cost settlement when `ah-active-proxy` commits a rewritten item causes the ledger assertion to fail.
+      allowed_mocks: None.
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - =crates/llm-api-proxy/src/proxy.rs= — pre-turn spend gate and post-turn settlement on base-URL proxy routes
+    - =crates/llm-api-proxy/src/mitm.rs= — pre-turn spend gate and post-turn settlement on TLS MITM routes
+    - =crates/ah-active-proxy/src/pipeline.rs= — completion settlement across Active Proxy item transactions
+    - =crates/llm-api-proxy/src/notification_socket.rs= — immediate circuit-breaker signal to the session recorder and supervisor
+
+** M4: Manager Agent & Task Orchestration SDK Dispatch Gate and Soft Warnings
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M3
+   :END:
+
+*** Deliverables
+    - [ ] Extend =crates/ah-rest-server/src/budget.rs= and =crates/ah-manager-agent= so =spawnSession=, =ask=, and Manager tool calls check =SpendEnforcer::check_dispatch_admission= across all hierarchical scopes (branch, campaign, role, department, org) combining committed spend and active sub-session reservations.
+    - [ ] Enrich =GET /api/v1/tasks/{taskId}/budget= (=sdk.budget()=) with hierarchical scope status, active soft warnings (=warning: { scope, window, usedPercent, remainingUsd, remainingTokens }=), and cache-hit efficiency stats.
+    - [ ] Inject a structured spend-warning notice into the Manager Agent's context reconstruction when any scope crosses =soft_warn_percent= (80%), guiding the Manager to avoid speculative forks and request a human budget top-up early.
+    - [ ] Coordinate campaign-wide pause when a campaign, role, department, or org ceiling trips: allow running sibling sub-sessions to finish their current turns, transition them to =PausedByBudget=, and mark pending SDK graph operations as =deferred= with =error: "budget_exhausted"=.
+
+*** Verification
+    - test_name: test_manager_dispatch_enforces_department_and_role_caps_with_reservations
+      description: Concurrent spawnSession and ask calls against a role or department budget serialize admission, account for in-flight reservations, and return 429 budget_exhausted when remaining minus reserved is insufficient.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Spawns two sub-sessions under a role daily cap with room for only one reservation and asserts one succeeds (201) and the second fails (429) with `scope: "role:implementer"`.
+      negative_control: Once the first sub-session completes with actual spend well below its initial reservation, a subsequent `spawnSession` that fits within the remaining actual budget succeeds.
+      falsifying_mutation: Checking only the task-local `TaskBudget` while ignoring the role or department rollup causes the second concurrent spawn to be erroneously admitted.
+      allowed_mocks: None.
+
+    - test_name: test_soft_warning_threshold_emits_once_and_informs_manager_context
+      description: Crossing the 80% soft warning threshold emits exactly one SessionEvent::SpendWarning for that window epoch and populates the warning block in sdk.budget() and Manager context reconstruction.
+      status: pending
+      file: crates/ah-manager-agent/src/lib.rs
+      vacuity_guard: Verifies that `sdk.budget()` returns `warning.usedPercent >= 80` and that three subsequent turns between 80% and 99% do not emit duplicate `SpendWarning` events.
+      negative_control: At 79% utilization, no `SpendWarning` event is emitted and `warning` is `None`.
+      falsifying_mutation: Removing `last_warned_percent` tracking emits duplicate warnings on every turn between 80% and 99%, failing the idempotency assertion.
+      allowed_mocks: None.
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - =crates/ah-rest-server/src/budget.rs= — hierarchical admission checks and =GET /api/v1/tasks/{taskId}/budget= response
+    - =crates/ah-rest-server/tests/sdk_budget.rs= — integration tests for hierarchical SDK budget enforcement
+    - =crates/ah-manager-agent/src/lib.rs= — Manager tool dispatch gate and soft-warning prompt injection
+
+** M5: Graceful Pause (PausedByBudget), Smart Inbox Escalation & CLI/WebUI Budget Approval
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M4
+   :END:
+
+*** Deliverables
+    - [ ] Add =SessionStatus::PausedByBudget= (=paused_by_budget=), =BudgetPauseState=, =SessionEvent::BudgetCircuitBreakerTripped=, and =SessionEvent::BudgetOverrideApproved= to =crates/ah-rest-api-contract=.
+    - [ ] Create a high-priority Smart Inbox item (=InboxItemKind::BudgetApprovalRequired=) when a session or campaign enters =PausedByBudget=, integrating with =crates/ah-llm-cost= prompt-cache expiry prediction so warm-cache sessions receive the cache-warmth priority boost and display time remaining before cache expiry.
+    - [ ] Route escalation notifications through =NotificationRouter= using =ah_org_context::OrgContext::escalation_people(RequestCategory::SpendApprove)= filtered by each candidate's remaining =[org.spend]= monthly approval envelope.
+    - [ ] Implement =POST /api/v1/sessions/{id}/approve-budget=, =POST /api/v1/tasks/{taskId}/approve-budget=, and CLI =ah session resume <id> --approve-budget <delta> [--reason <note>]= (supporting =+$50=, =$150=, =+2M-tokens=) with transactional =spend.approve= RBAC verification, =spend_budget_overrides= audit logging, and automatic resumption of paused sessions.
+    - [ ] Render the =PausedByBudget= banner, cost breakdown card, cache-warmth countdown, and one-click **Approve +$10 / +$50 & Resume** actions in the WebUI Smart Inbox and session detail view.
+
+*** Verification
+    - test_name: test_paused_by_budget_creates_smart_inbox_item_and_routes_escalation
+      description: Tripping a hard cap transitions the session to PausedByBudget, inserts a high-priority BudgetApprovalRequired item in the Smart Inbox with warm-cache countdown metadata, and routes a notification to the [org.escalation] spend.approve role.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts `session.status == SessionStatus::PausedByBudget`, non-empty `BudgetPauseState`, a matching Smart Inbox item with cache-warmth boost active, and delivery to the `founder` / `product-owner` recipient configured in `[org.escalation]`.
+      negative_control: A contributor not in the `spend.approve` escalation chain does not receive the approval prompt.
+      falsifying_mutation: Omitting the transition to `SessionStatus::PausedByBudget` or routing to the default channel instead of `RequestCategory::SpendApprove` fails the test.
+      allowed_mocks: None.
+
+    - test_name: test_ah_session_resume_approve_budget_enforces_org_envelope_and_resumes
+      description: Running `ah session resume <id> --approve-budget +$50` succeeds when the caller holds spend.approve within their [org.spend] monthly envelope, writes a spend_budget_overrides audit row, raises the effective ceiling by $50, and transitions the session back to Running so the next turn succeeds.
+      status: pending
+      file: crates/ah-cli/src/session_cmd.rs
+      vacuity_guard: Verifies that a caller with a $30 monthly envelope is rejected with 403 `spend_envelope_exceeded` when attempting `--approve-budget +$50`, whereas a caller with a $500 envelope succeeds, persists the audit row, and unblocks the paused session.
+      negative_control: Attempting `ah session resume <id>` without `--approve-budget` while the budget remains exhausted refuses to resume and explains the required `--approve-budget` flag.
+      falsifying_mutation: Skipping the `[org.spend]` cumulative monthly envelope check allows the $30-capped role to approve +$50, failing the authorization assertion.
+      allowed_mocks: None.
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - =crates/ah-rest-api-contract/src/types.rs= — =SessionStatus::PausedByBudget=, =BudgetPauseState=, and budget lifecycle events
+    - =crates/ah-cli/src/session_cmd.rs= — =ah session resume <id> --approve-budget <delta>= CLI implementation
+    - =crates/ah-notification-routing/src/lib.rs= — Smart Inbox item creation and =spend.approve= escalation routing
+    - =crates/ah-rest-server/src/budget.rs= — =approve-budget= REST handlers and transactional override audit persistence

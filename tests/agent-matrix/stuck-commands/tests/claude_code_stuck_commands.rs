@@ -606,6 +606,7 @@ fn test_scenarios_have_recovery_responses() {
 /// tested is Agent Harbor's side of that contract, and a test that skipped
 /// when the real binary was absent would prove nothing on a machine that
 /// does not have it.
+#[cfg(unix)]
 mod live {
     use anti_halting_recorded_harness::HarnessShape;
     use anti_halting_recorded_harness::stuck_commands::{

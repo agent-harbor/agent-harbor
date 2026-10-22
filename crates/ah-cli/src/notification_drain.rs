@@ -1269,7 +1269,11 @@ mod tests {
     fn a_sandbox_job_never_takes_its_drain_scope_from_the_request_environment() {
         let job = ah_rest_server::sandbox_jobs::JOB_ID_ENV;
         let request_org = || "org-from-request".to_string();
-        let request_db = || Some(PathBuf::from("/request/chosen.sqlite"));
+        // Absolute on every platform (`ah_test_paths::platform_absolute`):
+        // the scope takes only an absolute database.
+        let request_database = ah_test_paths::platform_absolute("/request/chosen.sqlite");
+        let server_database = ah_test_paths::platform_absolute("/srv/ah/daemon.sqlite");
+        let request_db = || Some(PathBuf::from(&request_database));
 
         // Interactive, with a declared session: the caller's own environment
         // is its own authority for the organization and the database.
@@ -1284,10 +1288,7 @@ mod tests {
         .expect("an interactive launch with a declared session binds an endpoint");
         assert_eq!(interactive.session_id, "ses-1");
         assert_eq!(interactive.org_id, "org-from-request");
-        assert_eq!(
-            interactive.database,
-            PathBuf::from("/request/chosen.sqlite")
-        );
+        assert_eq!(interactive.database, PathBuf::from(&request_database));
 
         // An ambient `AH_SESSION_ID` (the enclosing agent's) is never a
         // declaration, interactively or in a job.
@@ -1300,7 +1301,7 @@ mod tests {
                     lookup(variables),
                     None,
                     Some("tenant-authenticated"),
-                    Some(Path::new("/srv/ah/daemon.sqlite")),
+                    Some(Path::new(&server_database)),
                     request_org,
                     request_db,
                 )
@@ -1329,13 +1330,13 @@ mod tests {
             lookup(&[(job, "sbj_1")]),
             Some("ses-1"),
             Some("tenant-authenticated"),
-            Some(Path::new("/srv/ah/daemon.sqlite")),
+            Some(Path::new(&server_database)),
             request_org,
             request_db,
         )
         .expect("a job with the server's scope binds an endpoint");
         assert_eq!(scoped.org_id, "tenant-authenticated");
-        assert_eq!(scoped.database, PathBuf::from("/srv/ah/daemon.sqlite"));
+        assert_eq!(scoped.database, PathBuf::from(&server_database));
         assert!(
             sandbox_drain_scope(
                 lookup(&[(job, "sbj_1")]),
@@ -1347,6 +1348,20 @@ mod tests {
             )
             .is_none(),
             "a relative database is not a scope"
+        );
+        // A rooted path without a drive is relative on Windows.
+        #[cfg(windows)]
+        assert!(
+            sandbox_drain_scope(
+                lookup(&[(job, "sbj_1")]),
+                Some("ses-1"),
+                Some("tenant-authenticated"),
+                Some(Path::new("/srv/ah/daemon.sqlite")),
+                request_org,
+                request_db,
+            )
+            .is_none(),
+            "a drive-relative database is not a scope"
         );
     }
 
@@ -1362,16 +1377,14 @@ mod tests {
     /// @tag unit
     #[test]
     fn an_inherited_endpoint_is_reused_only_for_its_own_session() {
+        let socket = ah_test_paths::platform_absolute("/run/user/1/ah/drn-x/drain.sock");
         let handed = [
-            (
-                ENV_NOTIFICATION_DRAIN_SOCKET,
-                "/run/user/1/ah/drn-x/drain.sock",
-            ),
+            (ENV_NOTIFICATION_DRAIN_SOCKET, socket.as_str()),
             (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
         ];
         assert_eq!(
             inherited_endpoint("ses-1", lookup(&handed)),
-            Some(PathBuf::from("/run/user/1/ah/drn-x/drain.sock"))
+            Some(PathBuf::from(&socket))
         );
         assert_eq!(inherited_endpoint("ses-2", lookup(&handed)), None);
         assert_eq!(
@@ -1385,10 +1398,27 @@ mod tests {
             None,
             "a relative socket path is not reused"
         );
+        // A rooted path without a drive is relative on Windows.
+        #[cfg(windows)]
         assert_eq!(
             inherited_endpoint(
                 "ses-1",
-                lookup(&[(ENV_NOTIFICATION_DRAIN_SOCKET, "/run/x/drain.sock")])
+                lookup(&[
+                    (
+                        ENV_NOTIFICATION_DRAIN_SOCKET,
+                        "/run/user/1/ah/drn-x/drain.sock"
+                    ),
+                    (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
+                ])
+            ),
+            None,
+            "a drive-relative socket path is not reused"
+        );
+        let unscoped = ah_test_paths::platform_absolute("/run/x/drain.sock");
+        assert_eq!(
+            inherited_endpoint(
+                "ses-1",
+                lookup(&[(ENV_NOTIFICATION_DRAIN_SOCKET, unscoped.as_str())])
             ),
             None,
             "an endpoint that names no session is not reused"
@@ -1406,13 +1436,14 @@ mod tests {
     /// @tag unit
     #[test]
     fn each_reader_is_handed_its_own_endpoint() {
+        let proxy = ah_test_paths::platform_absolute("/run/x/proxy.sock");
         let handed = [
-            (ENV_NOTIFICATION_PROXY_DRAIN_SOCKET, "/run/x/proxy.sock"),
+            (ENV_NOTIFICATION_PROXY_DRAIN_SOCKET, proxy.as_str()),
             (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
         ];
         assert_eq!(
             inherited_endpoint_for(DrainReader::ProxyInject, "ses-1", lookup(&handed)),
-            Some(PathBuf::from("/run/x/proxy.sock"))
+            Some(PathBuf::from(&proxy))
         );
         assert_eq!(
             inherited_endpoint("ses-1", lookup(&handed)),
@@ -1437,26 +1468,28 @@ mod tests {
             4,
             "each reader has its own hand-off variable"
         );
+        let monitor_socket = ah_test_paths::platform_absolute("/run/x/monitor.sock");
         let monitor = [
-            (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/x/monitor.sock"),
+            (ENV_NOTIFICATION_MONITOR_SOCKET, monitor_socket.as_str()),
             (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
         ];
         assert_eq!(
             inherited_endpoint_for(DrainReader::Monitor, "ses-1", lookup(&monitor)),
-            Some(PathBuf::from("/run/x/monitor.sock"))
+            Some(PathBuf::from(&monitor_socket))
         );
         assert_eq!(
             inherited_endpoint_for(DrainReader::ProxyInject, "ses-1", lookup(&monitor)),
             None,
             "the monitor's endpoint is not the note's"
         );
+        let tui_socket = ah_test_paths::platform_absolute("/run/x/tui.sock");
         let tui = [
-            (ENV_NOTIFICATION_TUI_DRAIN_SOCKET, "/run/x/tui.sock"),
+            (ENV_NOTIFICATION_TUI_DRAIN_SOCKET, tui_socket.as_str()),
             (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
         ];
         assert_eq!(
             inherited_endpoint_for(DrainReader::TuiInject, "ses-1", lookup(&tui)),
-            Some(PathBuf::from("/run/x/tui.sock"))
+            Some(PathBuf::from(&tui_socket))
         );
         assert_eq!(
             inherited_endpoint_for(DrainReader::ProxyInject, "ses-1", lookup(&tui)),

@@ -42,6 +42,8 @@ pub enum RefusalReason {
     AuditCorrupt,
     EvidenceUnknown,
     ProviderNotAdmitted,
+    /// Another plan is executing on the host; retry after it finishes.
+    Busy,
 }
 
 impl RefusalReason {
@@ -96,6 +98,7 @@ impl RefusalReason {
         (RefusalReason::AuditCorrupt, "audit-corrupt"),
         (RefusalReason::EvidenceUnknown, "evidence-unknown"),
         (RefusalReason::ProviderNotAdmitted, "provider-not-admitted"),
+        (RefusalReason::Busy, "busy"),
     ];
 
     /// The normative wire spelling.

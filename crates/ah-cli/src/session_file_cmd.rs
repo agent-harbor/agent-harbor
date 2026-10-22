@@ -22,7 +22,7 @@
 //! and that tool names are the source agent's.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
@@ -40,9 +40,10 @@ use ah_agents::session_live_state;
 use ah_agents::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
-    OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType, SessionFileEvent,
-    SessionFileWatcher, create_watcher_for_path, holds_recognized_records,
-    infer_agent_type_from_path, read_complete_session_file,
+    OpenCodeSessionIndex, OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType,
+    SessionFileEvent, SessionFileWatcher, create_watcher_for_path, holds_recognized_records,
+    infer_agent_type_from_path, opencode_index::json_session_storage_dir,
+    read_complete_session_file,
 };
 use ah_agents::{
     AntiGravitySessionWriter, ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter,
@@ -1208,6 +1209,18 @@ fn event_kind_tag(kind: &ObservedEventKind) -> u8 {
     }
 }
 
+/// The observed timeline of the AHR recording at `path`: what this host's
+/// recorder captured of a session's run, as the native-session exporter reads
+/// it. A hosted branch's child is launched with the user turns of its parent's
+/// timeline, read on the parent's executor
+/// (`crate::server::executor_workspace`, `SessionConversation`).
+pub(crate) fn recorded_timeline(path: &Path) -> Result<ObservedEventTimeline> {
+    let events = read_ahr_events(path)?;
+    let (timeline, _) =
+        ahr_events_to_timeline(path, AgentType::Unknown("recorded".to_string()), &events)?;
+    Ok(timeline)
+}
+
 /// The timeline of an AHR recording, and what its `SessionInfo` events and
 /// path say about its identity. The process working directory is never
 /// consulted (R4): without a recorded cwd the timeline's is empty.
@@ -1341,18 +1354,15 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
             result: ToolResult::success(""),
             duration_ms: 0,
         }),
-        SessionEvent::ToolResult(tool) => Some(ObservedEventKind::ToolExecution {
-            tool_name: bytes_to_string(tool.tool_name),
-            args: serde_json::json!({
-                "tool_execution_id": bytes_to_string(tool.tool_execution_id)
-            }),
-            result: if matches!(tool.status, SessionToolStatus::Failed) {
+        SessionEvent::ToolResult(tool) => Some(ObservedEventKind::tool_result_without_call(
+            bytes_to_string(tool.tool_name),
+            bytes_to_string(tool.tool_execution_id),
+            if matches!(tool.status, SessionToolStatus::Failed) {
                 ToolResult::error(bytes_to_string(tool.tool_output))
             } else {
                 ToolResult::success(bytes_to_string(tool.tool_output))
             },
-            duration_ms: 0,
-        }),
+        )),
         SessionEvent::FileEdit(edit) => Some(ObservedEventKind::FileModification {
             path: PathBuf::from(bytes_to_string(edit.file_path)),
             modification_type: FileModificationType::Modified,
@@ -1903,9 +1913,13 @@ async fn create_watcher(
 /// process working directory is never used (R4, trap T5), and the file stem
 /// is never the session ID (R3, trap T4).
 ///
-/// Also returned: the indices (into `events`) of the tool results that
-/// completed no pending call. Those results reach no AHR event;
-/// `ah session-file audit` reports them.
+/// Also returned: the indices (into `events`) of the tool results whose call
+/// is not among `events` at all (a Claude Code sub-agent or forked
+/// transcript opens with the result of a call its parent session made). Each
+/// is kept as a tool result without its call
+/// ([`ObservedEventKind::tool_result_without_call`]), so its output still
+/// reaches the AHR; `ah session-file audit` reports them as
+/// `orphan-tool-result`.
 fn events_to_timeline_with_orphans(
     source_agent: SessionFileAgent,
     events: &[SessionFileEvent],
@@ -1938,10 +1952,8 @@ fn events_to_timeline_with_orphans(
     // A tool result completes the `ToolExecution` its call produced; it is not
     // an event of its own (`SessionEntryType::to_observed_event_kind`).
     // Without this pairing a conversion drops every tool output.
-    let mut pending_calls = ToolCallPairing {
-        positional_fallback: source_agent == SessionFileAgent::AntiGravity,
-        ..ToolCallPairing::default()
-    };
+    let mut pending_calls =
+        ToolCallPairing::new(events, source_agent == SessionFileAgent::AntiGravity);
     let mut orphans = Vec::new();
     for (event_index, event) in events.iter().enumerate() {
         if let SessionEntryType::ToolResult {
@@ -1950,28 +1962,49 @@ fn events_to_timeline_with_orphans(
             is_error,
         } = &event.entry_type
         {
-            let completed = pending_calls.complete(tool_id);
-            if completed.is_none() {
-                orphans.push(event_index);
-            }
-            if let Some(index) = completed {
-                if let Some(ObservedEventKind::ToolExecution { result, .. }) =
-                    timeline.events.get_mut(index).map(|event| &mut event.kind)
-                {
-                    *result = if *is_error {
-                        ToolResult::error(content.clone())
-                    } else {
-                        ToolResult::success(content.clone())
-                    };
+            let result = if *is_error {
+                ToolResult::error(content.clone())
+            } else {
+                ToolResult::success(content.clone())
+            };
+            match pending_calls.complete(tool_id, result) {
+                Completion::Paired(index, result) => {
+                    if let Some(ObservedEventKind::ToolExecution { result: slot, .. }) =
+                        timeline.events.get_mut(index).map(|event| &mut event.kind)
+                    {
+                        *slot = result;
+                    }
+                }
+                Completion::Deferred => {}
+                Completion::Unpaired(result) => {
+                    // Its call is in no file this read holds. Keep the output
+                    // where the result stands, with the call's ID.
+                    orphans.push(event_index);
+                    timeline.push_event(ObservedEvent::with_timestamps(
+                        event.event_id.clone(),
+                        ObservedEventKind::tool_result_without_call(
+                            ah_core::UNNAMED_TOOL,
+                            tool_id.clone(),
+                            result,
+                        ),
+                        event.detected_at,
+                        None,
+                        event.file_offset,
+                    ));
                 }
             }
             continue;
         }
-        let Some(kind) = event.entry_type.to_observed_event_kind() else {
+        let Some(mut kind) = event.entry_type.to_observed_event_kind() else {
             continue;
         };
         if let SessionEntryType::ToolUse { tool_id, .. } = &event.entry_type {
-            pending_calls.call(tool_id.clone(), timeline.events.len());
+            // A result that came before its call completes it at once.
+            if let Some(early) = pending_calls.call(tool_id.clone(), timeline.events.len()) {
+                if let ObservedEventKind::ToolExecution { result, .. } = &mut kind {
+                    *result = early;
+                }
+            }
         }
         timeline.push_event(ObservedEvent::with_timestamps(
             event.event_id.clone(),
@@ -1984,33 +2017,115 @@ fn events_to_timeline_with_orphans(
     (timeline, orphans)
 }
 
+/// What [`ToolCallPairing::complete`] did with a result.
+#[derive(Debug)]
+enum Completion {
+    /// It completes the call at this timeline index.
+    Paired(usize, ToolResult),
+    /// Its call comes later; the call takes it when it arrives.
+    Deferred,
+    /// No call in the events has its ID: the call is in another file.
+    Unpaired(ToolResult),
+}
+
 /// Pairs tool results with the timeline index of the call they complete.
 ///
-/// A result pairs with the pending call that has its tool ID. AntiGravity has
-/// no native call IDs; its watcher synthesizes positional ones
-/// (`agy:<step_index>:<ordinal>`, where a result points at the step before
-/// it), which do not match for the second call of a multi-call step. With
-/// `positional_fallback` such a result pairs with the oldest pending call of
-/// the latest step that made calls, the order `agy` writes results in.
+/// A result pairs with the pending call that has its tool ID. A result can
+/// come before its call: Claude Code's causal gate restores order only along
+/// `parentUuid`, and a result need not hang from the record that carries its
+/// call, and a live gate releases a call whose parent is in another file only
+/// after its hold limit. Such a result waits for the call with its ID that
+/// comes later in the events, and the call takes it on arrival. A result
+/// whose ID no call in the events has is unpaired: its call is in another
+/// file.
+///
+/// AntiGravity has no native call IDs; its watcher synthesizes positional
+/// ones (`agy:<step_index>:<ordinal>`, where a result points at the step
+/// before it), which do not match for the second call of a multi-call step.
+/// With `positional_fallback` such a result pairs with the oldest pending
+/// call of the latest step that made calls, the order `agy` writes results
+/// in.
 #[derive(Debug, Default)]
 struct ToolCallPairing {
     /// `(tool ID, timeline index)` of calls without a result yet, in order.
     pending: Vec<(Option<String>, usize)>,
+    /// How many calls with each ID the events still hold ahead of the
+    /// current position.
+    calls_ahead: HashMap<String, usize>,
+    /// Results that came before their call, in arrival order, by call ID.
+    early_results: HashMap<String, VecDeque<ToolResult>>,
     positional_fallback: bool,
 }
 
 impl ToolCallPairing {
-    fn call(&mut self, tool_id: Option<String>, index: usize) {
-        self.pending.push((tool_id, index));
+    /// A pairing for `events`, which it scans for the IDs of their calls.
+    ///
+    /// With `positional_fallback` no result waits for a later call: an
+    /// AntiGravity result always follows its step's calls, and its
+    /// synthesized IDs repeat (`agy:unknown:<ordinal>` for steps without an
+    /// index), so a later call with the same ID is a different call.
+    ///
+    /// Nor does a result with an empty ID: a reader gives a call and its
+    /// result `""` when the source names neither (a Gemini or Qwen call
+    /// without an `id`), and every such call would share it, so a later one
+    /// is not the call an early result belongs to.
+    fn new(events: &[SessionFileEvent], positional_fallback: bool) -> Self {
+        let mut calls_ahead: HashMap<String, usize> = HashMap::new();
+        for event in events.iter().filter(|_| !positional_fallback) {
+            if let SessionEntryType::ToolUse {
+                tool_id: Some(id), ..
+            } = &event.entry_type
+            {
+                if id.is_empty() {
+                    continue;
+                }
+                *calls_ahead.entry(id.clone()).or_default() += 1;
+            }
+        }
+        Self {
+            calls_ahead,
+            positional_fallback,
+            ..Self::default()
+        }
     }
 
-    /// The timeline index of the call `tool_id` completes, if any is pending.
-    fn complete(&mut self, tool_id: &str) -> Option<usize> {
-        let position =
-            self.pending.iter().position(|(id, _)| id.as_deref() == Some(tool_id)).or_else(
-                || self.positional_fallback.then(|| self.oldest_of_latest_step()).flatten(),
-            )?;
-        Some(self.pending.remove(position).1)
+    /// Register a call at timeline index `index`. Returns the result it takes
+    /// at once when its result came first; otherwise the call waits for it.
+    fn call(&mut self, tool_id: Option<String>, index: usize) -> Option<ToolResult> {
+        if let Some(id) = &tool_id {
+            if let Some(ahead) = self.calls_ahead.get_mut(id) {
+                *ahead = ahead.saturating_sub(1);
+            }
+            if let Some(early) = self.early_results.get_mut(id).and_then(VecDeque::pop_front) {
+                return Some(early);
+            }
+        }
+        self.pending.push((tool_id, index));
+        None
+    }
+
+    /// Pair `result` with the call `tool_id` names: a pending one, else one
+    /// still ahead, else (AntiGravity) by position; otherwise it is unpaired.
+    fn complete(&mut self, tool_id: &str, result: ToolResult) -> Completion {
+        if let Some(position) =
+            self.pending.iter().position(|(id, _)| id.as_deref() == Some(tool_id))
+        {
+            return Completion::Paired(self.pending.remove(position).1, result);
+        }
+        // Only as many results wait as there are calls ahead to take them, so
+        // a duplicate result never strands a later call's own result.
+        let ahead = self.calls_ahead.get(tool_id).copied().unwrap_or(0);
+        let waiting = self.early_results.get(tool_id).map_or(0, VecDeque::len);
+        if waiting < ahead {
+            self.early_results.entry(tool_id.to_string()).or_default().push_back(result);
+            return Completion::Deferred;
+        }
+        if let Some(position) =
+            self.positional_fallback.then(|| self.oldest_of_latest_step()).flatten()
+        {
+            return Completion::Paired(self.pending.remove(position).1, result);
+        }
+        Completion::Unpaired(result)
     }
 
     /// The oldest pending call of the step that made the most recent pending
@@ -2096,16 +2211,48 @@ pub fn resolve_session_inputs(
             input.display()
         );
     }
-    Ok(discover_session_files_with(
+    let discovered = discover_session_files_with(
         input,
         agent,
         &roots,
         source.agy_options(),
         Some(MAX_DISCOVERY_FILES),
-    )?
-    .into_iter()
-    .map(ResolvedSessionInput::from)
-    .collect())
+    )?;
+    Ok(drop_shadowed_opencode_json_sessions(discovered)
+        .into_iter()
+        .map(ResolvedSessionInput::from)
+        .collect())
+}
+
+/// `discovered` without the OpenCode JSON session files whose session is
+/// read from another file found with them: usually the store row that
+/// OpenCode's JSON-to-SQLite migration copied it into, or whichever copy
+/// [`OpenCodeSessionIndex`] chooses (the same choice the audit and the
+/// import make). Store files are kept: a store holds other sessions
+/// too. Discovery that finds no legacy JSON session file returns
+/// `discovered` without reading any store.
+pub(crate) fn drop_shadowed_opencode_json_sessions(
+    discovered: Vec<DiscoveredSessionFile>,
+) -> Vec<DiscoveredSessionFile> {
+    let opencode = |file: &&DiscoveredSessionFile| file.agent == SessionFileAgent::Opencode;
+    if !discovered
+        .iter()
+        .filter(opencode)
+        .any(|file| json_session_storage_dir(&file.path).is_some())
+    {
+        return discovered;
+    }
+    let index = OpenCodeSessionIndex::build(
+        discovered.iter().filter(opencode).map(|file| file.path.clone()),
+    );
+    let shadowed = index.shadowed_json_files();
+    discovered
+        .iter()
+        .filter(|file| {
+            !(file.agent == SessionFileAgent::Opencode && shadowed.contains(file.path.as_path()))
+        })
+        .cloned()
+        .collect()
 }
 
 /// The error for a directory that holds no file the agent's discovery
@@ -2297,8 +2444,14 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
             file_name.ends_with(".rollout.jsonl")
                 || (file_name.starts_with("rollout-") && extension == "jsonl")
         }
+        // Any store, and a JSON session file, but not the message, part,
+        // project, … files of OpenCode's legacy JSON storage, which are no
+        // sessions of their own.
         SessionFileAgent::Opencode => {
-            file_name == "opencode-stable.db" || extension == "json" || extension == "db"
+            extension == "db"
+                || (extension == "json"
+                    && (json_session_storage_dir(path).is_some()
+                        || !is_inside_opencode_json_storage(path)))
         }
         SessionFileAgent::Grok => file_name == "chat_history.jsonl",
         SessionFileAgent::Gemini => file_name.starts_with("session-") && extension == "jsonl",
@@ -2308,6 +2461,16 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
         SessionFileAgent::Copilot => file_name == "events.jsonl",
         SessionFileAgent::AntiGravity => agy_source::is_transcript_file_name(file_name),
     }
+}
+
+/// Whether `path` is a file of OpenCode's legacy JSON storage
+/// (`storage/<kind>/<file>.json` or `storage/<kind>/<id>/<file>.json`,
+/// `kind` being `message`, `part`, `project`, `session_diff`, `todo`, …).
+fn is_inside_opencode_json_storage(path: &Path) -> bool {
+    path.ancestors()
+        .skip(2)
+        .take(2)
+        .any(|ancestor| ancestor.file_name().is_some_and(|name| name == "storage"))
 }
 
 /// The writer for `agent`, stamping `target_version` where the format
@@ -3158,6 +3321,161 @@ mod tests {
         assert!(agents.contains(&SessionFileAgent::AntiGravity));
     }
 
+    /// A pre-0.32 Codex rollout (no `session_meta`; FSA2m class M1) is read,
+    /// not refused with `no-events`: the untyped header names the session,
+    /// and its bare items become messages and paired tool executions.
+    #[tokio::test]
+    async fn legacy_codex_rollout_without_session_meta_is_read() -> Result<()> {
+        let log = SessionFileTestLog::new("codex-legacy-pre-session-meta")?;
+        let temp = TempDir::new().context("create legacy Codex fixture")?;
+        let session_id = "0b0e2f8e-1111-4111-8111-00000000c0de";
+        let path = temp
+            .path()
+            .join(".codex/sessions/2025/07/01")
+            .join(format!("rollout-2025-07-01T10-00-00-{session_id}.jsonl"));
+        std::fs::create_dir_all(path.parent().context("fixture parent")?)?;
+        let records = [
+            serde_json::json!({"id": session_id, "timestamp": "2025-07-01T10:00:00.000Z",
+                "instructions": null, "git": {"branch": "main"}}),
+            serde_json::json!({"record_type": "state"}),
+            serde_json::json!({"type": "message", "id": null, "role": "user",
+                "content": [{"type": "input_text", "text": "Show a.txt."}]}),
+            serde_json::json!({"type": "reasoning", "id": "rs_1", "content": null,
+                "summary": [{"type": "summary_text", "text": "Reading it."}],
+                "encrypted_content": "ZW5j"}),
+            serde_json::json!({"type": "function_call", "id": "fc_1", "name": "shell",
+                "arguments": "{\"command\":[\"cat\",\"a.txt\"]}", "call_id": "call_1"}),
+            serde_json::json!({"type": "function_call_output", "call_id": "call_1",
+                "output": "hello"}),
+            serde_json::json!({"type": "message", "id": "msg_1", "role": "assistant",
+                "content": [{"type": "output_text", "text": "It says hello."}]}),
+        ];
+        let content: String = records.iter().map(|record| format!("{record}\n")).collect();
+        std::fs::write(&path, content)?;
+
+        let session = read_native_session(
+            &path,
+            NativeReadOptions {
+                source_agent: Some(SessionFileAgent::Codex),
+                ..NativeReadOptions::default()
+            },
+        )
+        .await;
+        match &session {
+            Ok(session) => log.append(format!("{:#?}", session.events))?,
+            Err(error) => log.append(format!("refused: {error:#}"))?,
+        }
+        let session = session.with_context(|| format!("legacy rollout refused; {}", log.hint()))?;
+
+        assert_eq!(session.skipped_lines, 0, "{}", log.hint());
+        assert_eq!(
+            session.identity.metadata_session_id.as_deref(),
+            Some(session_id),
+            "the header names the session; {}",
+            log.hint()
+        );
+        assert!(session.orphan_tool_results.is_empty(), "{}", log.hint());
+        let kinds: Vec<_> = session.timeline.events.iter().map(|event| &event.kind).collect();
+        assert!(
+            matches!(
+                kinds.as_slice(),
+                [
+                    ObservedEventKind::SessionInfo { .. },
+                    ObservedEventKind::UserMessage { .. },
+                    ObservedEventKind::AgentMessage {
+                        is_thinking: true,
+                        ..
+                    },
+                    ObservedEventKind::ToolExecution { tool_name, result, .. },
+                    ObservedEventKind::AgentMessage {
+                        is_thinking: false,
+                        ..
+                    },
+                ] if tool_name == "shell" && result.content == "hello"
+            ),
+            "timeline {kinds:?}; {}",
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// A pre-0.32 Codex rollout records its working directory only in the
+    /// `<environment_context>` message Codex injected after the header (FSA2m
+    /// class M1). The read takes the cwd from it, so the source identity
+    /// (which the audit's provenance phase and the import read), the
+    /// timeline and its `SessionInfo` all carry it; the injected
+    /// `<user_instructions>` are not a user prompt.
+    #[tokio::test]
+    async fn legacy_codex_environment_context_names_the_cwd() -> Result<()> {
+        let log = SessionFileTestLog::new("codex-legacy-environment-context-cwd")?;
+        let temp = TempDir::new().context("create legacy Codex fixture")?;
+        let session_id = "0b0e2f8e-5555-4555-8555-00000000c0de";
+        let path = temp
+            .path()
+            .join(".codex/sessions/2025/08/25")
+            .join(format!("rollout-2025-08-25T10-00-00-{session_id}.jsonl"));
+        std::fs::create_dir_all(path.parent().context("fixture parent")?)?;
+        let records = [
+            serde_json::json!({"id": session_id, "timestamp": "2025-08-25T10:00:00.000Z",
+                "instructions": null, "git": {"branch": "main"}}),
+            serde_json::json!({"record_type": "state"}),
+            serde_json::json!({"type": "message", "id": null, "role": "user",
+                "content": [{"type": "input_text",
+                    "text": "<user_instructions>\n\nBe terse.\n\n</user_instructions>"}]}),
+            serde_json::json!({"type": "message", "id": null, "role": "user",
+                "content": [{"type": "input_text", "text":
+                    "<environment_context>\n  <cwd>/workspace/legacy</cwd>\n  \
+                     <approval_policy>on-request</approval_policy>\n</environment_context>"}]}),
+            serde_json::json!({"record_type": "state"}),
+            serde_json::json!({"type": "message", "id": null, "role": "user",
+                "content": [{"type": "input_text", "text": "Show a.txt."}]}),
+            serde_json::json!({"type": "message", "id": "msg_1", "role": "assistant",
+                "content": [{"type": "output_text", "text": "It says hello."}]}),
+        ];
+        let content: String = records.iter().map(|record| format!("{record}\n")).collect();
+        std::fs::write(&path, content)?;
+
+        let session = read_native_session(
+            &path,
+            NativeReadOptions {
+                source_agent: Some(SessionFileAgent::Codex),
+                ..NativeReadOptions::default()
+            },
+        )
+        .await;
+        match &session {
+            Ok(session) => log.append(format!(
+                "identity={:#?}\nevents={:#?}",
+                session.identity, session.timeline.events
+            ))?,
+            Err(error) => log.append(format!("refused: {error:#}"))?,
+        }
+        let session = session.with_context(|| format!("legacy rollout refused; {}", log.hint()))?;
+
+        let cwd = PathBuf::from("/workspace/legacy");
+        assert_eq!(
+            session.identity.metadata_cwds,
+            vec![cwd.clone()],
+            "the source identity names the cwd; {}",
+            log.hint()
+        );
+        assert_eq!(session.timeline.session.cwd, cwd, "{}", log.hint());
+        let kinds: Vec<_> = session.timeline.events.iter().map(|event| &event.kind).collect();
+        assert!(
+            matches!(
+                kinds.as_slice(),
+                [
+                    ObservedEventKind::SessionInfo { cwd: info_cwd, .. },
+                    ObservedEventKind::UserMessage { content },
+                    ObservedEventKind::AgentMessage { .. },
+                ] if info_cwd == "/workspace/legacy" && content == "Show a.txt."
+            ),
+            "timeline {kinds:?}; {}",
+            log.hint()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn copilot_events_jsonl_is_discoverable_readable_and_explicitly_read_only() -> Result<()>
     {
@@ -3358,6 +3676,73 @@ mod tests {
         }
     }
 
+    /// FSA2m class M2: `ah session-file list` over an OpenCode data
+    /// directory lists a session OpenCode's JSON-to-SQLite migration left in
+    /// both places once, as the store that holds it, and keeps the JSON
+    /// session no store holds. With `--agent opencode` it also leaves out the
+    /// message and part files of the JSON storage, which are no sessions.
+    #[test]
+    fn opencode_listing_shows_each_session_once() -> Result<()> {
+        let log = SessionFileTestLog::new("opencode-listing-dedup")?;
+        let temp = TempDir::new()?;
+        let data = temp.path().join(".local/share/opencode");
+        let storage = data.join("storage");
+        let write = |path: PathBuf, content: String| -> Result<PathBuf> {
+            std::fs::create_dir_all(path.parent().context("parent")?)?;
+            std::fs::write(&path, content)?;
+            Ok(path)
+        };
+        for id in ["ses_A", "ses_J"] {
+            write(
+                storage.join("session/prj_1").join(format!("{id}.json")),
+                serde_json::json!({"id": id, "version": "1.1.23", "projectID": "prj_1",
+                    "directory": "/work/synthetic", "time": {"created": 1, "updated": 2}})
+                .to_string(),
+            )?;
+            write(
+                storage.join("message").join(id).join("msg_1.json"),
+                "{}".into(),
+            )?;
+            write(storage.join("part/msg_1/prt_1.json"), "{}".into())?;
+        }
+        let store = data.join("opencode-stable.db");
+        let conn = rusqlite::Connection::open(&store)?;
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, \
+             time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, \
+             data TEXT NOT NULL, time_created INTEGER NOT NULL);
+             INSERT INTO session VALUES ('ses_A', '/work/synthetic', 1, 2);
+             INSERT INTO message VALUES ('msg_1', 'ses_A', '{}', 1);",
+        )?;
+        drop(conn);
+
+        for agent in [None, Some(SessionFileAgent::Opencode)] {
+            let inputs = resolve_session_inputs(
+                &data,
+                agent,
+                &SessionSourceArgs::default(),
+                InputScope::DiscoverDirectories,
+            )?;
+            let mut listed: Vec<_> = inputs
+                .iter()
+                .map(|input| input.path.strip_prefix(&data).unwrap_or(&input.path).to_path_buf())
+                .collect();
+            listed.sort();
+            log.append(format!("agent={agent:?} listed={listed:#?}"))?;
+            assert_eq!(
+                listed,
+                vec![
+                    PathBuf::from("opencode-stable.db"),
+                    PathBuf::from("storage/session/prj_1/ses_J.json"),
+                ],
+                "agent={agent:?}; {}",
+                log.hint()
+            );
+        }
+        Ok(())
+    }
+
     /// R1: a logs directory with both transcripts is one conversation, listed
     /// under `transcript_full.jsonl`; one with only `transcript.jsonl` is
     /// listed as a lossy fallback.
@@ -3491,11 +3876,268 @@ mod tests {
             results(SessionFileAgent::AntiGravity),
             vec!["zeroth output", "", "first output", "second output"]
         );
-        // Formats with real call IDs never pair a result with another call.
+        // Formats with real call IDs never pair a result with another call:
+        // the result with no call of its ID is kept apart, after the calls.
         assert_eq!(
             results(SessionFileAgent::ClaudeCode),
-            vec!["zeroth output", "", "first output", ""]
+            vec!["zeroth output", "", "first output", "", "second output"]
         );
+    }
+
+    /// A result before its call waits for it; only as many results wait as
+    /// there are calls ahead, so a duplicate result is unpaired instead of
+    /// taking a later call's own result, and AntiGravity never waits.
+    #[test]
+    fn early_results_wait_only_for_calls_still_ahead() {
+        let event = |entry_type: SessionEntryType| {
+            SessionFileEvent::new(
+                uuid::Uuid::new_v4().to_string(),
+                entry_type,
+                0,
+                AgentType::ClaudeCode,
+            )
+        };
+        let call = |id: &str| {
+            event(SessionEntryType::ToolUse {
+                tool_name: "Bash".to_string(),
+                tool_id: Some(id.to_string()),
+                args: serde_json::json!({}),
+            })
+        };
+        let result = |id: &str, content: &str| {
+            event(SessionEntryType::ToolResult {
+                tool_id: id.to_string(),
+                content: content.to_string(),
+                is_error: false,
+            })
+        };
+        let events = vec![
+            result("toolu_a", "early a"),
+            result("toolu_a", "duplicate a"),
+            call("toolu_a"),
+            call("toolu_b"),
+            result("toolu_b", "b"),
+        ];
+        let timeline = |agent| {
+            let (timeline, orphans) = events_to_timeline_with_orphans(agent, &events);
+            let kinds = timeline
+                .events
+                .into_iter()
+                .map(|event| match event.kind {
+                    ObservedEventKind::ToolExecution {
+                        ref tool_name,
+                        ref result,
+                        ..
+                    } => (
+                        tool_name.clone(),
+                        event.kind.tool_result_call_id().map(str::to_string),
+                        result.content.clone(),
+                    ),
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            (kinds, orphans)
+        };
+        let unpaired = |id: &str, content: &str| {
+            (
+                ah_core::UNNAMED_TOOL.to_string(),
+                Some(id.to_string()),
+                content.to_string(),
+            )
+        };
+        let paired = |content: &str| ("Bash".to_string(), None, content.to_string());
+        assert_eq!(
+            timeline(SessionFileAgent::ClaudeCode),
+            (
+                vec![
+                    unpaired("toolu_a", "duplicate a"),
+                    paired("early a"),
+                    paired("b")
+                ],
+                vec![1]
+            )
+        );
+        assert_eq!(
+            timeline(SessionFileAgent::AntiGravity),
+            (
+                vec![
+                    unpaired("toolu_a", "early a"),
+                    unpaired("toolu_a", "duplicate a"),
+                    paired(""),
+                    paired("b")
+                ],
+                vec![0, 1]
+            )
+        );
+    }
+
+    /// A result with an empty ID (a Gemini or Qwen call without an `id`)
+    /// never waits for a later call: every call without an ID shares it, so
+    /// the later call would take a result that is not its own and lose its
+    /// own. The early result is kept apart; the later call keeps its result.
+    #[test]
+    fn results_without_an_id_never_wait() {
+        let event = |entry_type: SessionEntryType| {
+            SessionFileEvent::new(
+                uuid::Uuid::new_v4().to_string(),
+                entry_type,
+                0,
+                AgentType::Gemini,
+            )
+        };
+        let events = vec![
+            event(SessionEntryType::ToolResult {
+                tool_id: String::new(),
+                content: "unrelated".to_string(),
+                is_error: false,
+            }),
+            event(SessionEntryType::ToolUse {
+                tool_name: "run_shell_command".to_string(),
+                tool_id: Some(String::new()),
+                args: serde_json::json!({}),
+            }),
+            event(SessionEntryType::ToolResult {
+                tool_id: String::new(),
+                content: "own".to_string(),
+                is_error: false,
+            }),
+        ];
+        let (timeline, orphans) =
+            events_to_timeline_with_orphans(SessionFileAgent::Gemini, &events);
+        let kinds: Vec<_> = timeline
+            .events
+            .iter()
+            .map(|event| match &event.kind {
+                ObservedEventKind::ToolExecution {
+                    tool_name, result, ..
+                } => (tool_name.as_str(), result.content.as_str()),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            (kinds, orphans),
+            (
+                vec![
+                    (ah_core::UNNAMED_TOOL, "unrelated"),
+                    ("run_shell_command", "own")
+                ],
+                vec![0]
+            )
+        );
+    }
+
+    /// Read one of the synthetic class 8 fixtures in
+    /// `tests/fixtures/claude-code/` as a Claude Code session.
+    async fn read_claude_fixture(
+        name: &str,
+        log: &SessionFileTestLog,
+    ) -> Result<NativeSessionRead> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude-code")
+            .join(name);
+        let session = read_native_session(
+            &path,
+            NativeReadOptions {
+                source_agent: Some(SessionFileAgent::ClaudeCode),
+                ..NativeReadOptions::default()
+            },
+        )
+        .await;
+        match &session {
+            Ok(session) => log.append(format!(
+                "events={:#?}\ntimeline={:#?}\norphans={:?}",
+                session.events, session.timeline.events, session.orphan_tool_results
+            ))?,
+            Err(error) => log.append(format!("refused: {error:#}"))?,
+        }
+        session.with_context(|| format!("{name} refused; {}", log.hint()))
+    }
+
+    /// FSA1 class 8: a Claude Code tool result whose call comes LATER in the
+    /// event stream pairs with it. The causal gate restores order only along
+    /// `parentUuid`, and this result hangs from the prompt, not from the
+    /// record that carries its call, so the reader hands the result over
+    /// first. Before the fix the result completed no call (an orphan whose
+    /// output was dropped) and the call kept an empty result.
+    #[tokio::test]
+    async fn class8_a_call_later_in_the_file_pairs_with_its_result() -> Result<()> {
+        let log = SessionFileTestLog::new("class8-call-later-in-the-file")?;
+        let session = read_claude_fixture("tool-result-before-its-call.jsonl", &log).await?;
+
+        assert!(
+            session.orphan_tool_results.is_empty(),
+            "the result pairs with the later call; {}",
+            log.hint()
+        );
+        let tools: Vec<_> = session
+            .timeline
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                ObservedEventKind::ToolExecution {
+                    tool_name, result, ..
+                } => Some((tool_name.as_str(), result.content.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            vec![("Bash", "check passed")],
+            "one execution, with its output; {}",
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// FSA1 class 8: a Claude Code sub-agent (or forked) transcript opens
+    /// with the result of a call its parent session made, so the call is in
+    /// another file. The result is kept as a tool result without its call,
+    /// carrying the call's ID for a reader to reconcile, and still reported
+    /// as an orphan. Before the fix its output reached no event.
+    #[tokio::test]
+    async fn class8_a_result_whose_call_is_in_another_file_is_kept() -> Result<()> {
+        let log = SessionFileTestLog::new("class8-call-in-another-file")?;
+        let session = read_claude_fixture("subagent-result-of-a-parent-call.jsonl", &log).await?;
+
+        assert_eq!(
+            session.orphan_tool_results.len(),
+            1,
+            "the result is still reported as unpaired; {}",
+            log.hint()
+        );
+        let kept: Vec<_> = session
+            .timeline
+            .events
+            .iter()
+            .filter_map(|event| {
+                let call = event.kind.tool_result_call_id()?;
+                let ObservedEventKind::ToolExecution {
+                    tool_name, result, ..
+                } = &event.kind
+                else {
+                    return None;
+                };
+                Some((call, tool_name.as_str(), result.content.as_str()))
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            vec![("toolu_c8_parent", ah_core::UNNAMED_TOOL, "Fork started.")],
+            "the output is kept with its call's ID; {}",
+            log.hint()
+        );
+        let first_conversational = session
+            .timeline
+            .events
+            .iter()
+            .find(|event| !matches!(event.kind, ObservedEventKind::SessionInfo { .. }))
+            .map(|event| &event.kind);
+        assert!(
+            first_conversational.is_some_and(|kind| kind.tool_result_call_id().is_some()),
+            "the result keeps its place, before the answer; {}",
+            log.hint()
+        );
+        Ok(())
     }
 
     #[test]

@@ -10258,7 +10258,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         bridge.shutdown().await;
     }
     // The monitor's shutdown terminated the commands it took over; their
-    // takeover transport goes after it.
+    // takeover transport goes after it. (Off Unix the transport holds nothing,
+    // so the explicit drop only orders an empty value.)
+    #[cfg_attr(not(unix), allow(clippy::drop_non_drop))]
     drop(takeover_transport);
     if let Some(rx) = anti_halting_events_rx.as_mut() {
         while let Ok(event) = rx.try_recv() {

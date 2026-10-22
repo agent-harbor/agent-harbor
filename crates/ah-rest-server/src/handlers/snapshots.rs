@@ -76,11 +76,25 @@ async fn list_snapshots_scoped(
             .map_err(|err| ServerError::BadRequest(format!("Invalid workspace path: {}", err)))?;
     }
 
-    let response = state.agentharborfs_snapshots.list_snapshots_for_tenant(
+    let mut response = state.agentharborfs_snapshots.list_snapshots_for_tenant(
         &query,
         &tenant_id_string(tenant_ctx),
         allow_unscoped_agentharborfs(state),
     )?;
+    if crate::hosted_workspace::served_by_executors(state) {
+        // A hosted session's snapshots are held by its executor: listed from
+        // their registry entries, as the session's timeline is.
+        response.snapshots.extend(
+            crate::handlers::sessions::list_executor_held_snapshots(
+                state,
+                tenant_ctx,
+                query.session_id.as_deref(),
+                query.branch_id.as_deref(),
+            )
+            .await?,
+        );
+        response.snapshots.sort_by_key(|snapshot| snapshot.created_at);
+    }
     Ok(redacted_json_response(response, policy))
 }
 
@@ -178,6 +192,13 @@ async fn get_snapshot_scoped(
     id: String,
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
+    if crate::hosted_workspace::served_by_executors(state) {
+        if let Some((_, snapshot)) =
+            crate::handlers::sessions::executor_held_snapshot(state, tenant_ctx, &id).await?
+        {
+            return Ok(redacted_json_response(snapshot, policy));
+        }
+    }
     require_agentharborfs_snapshot_access(state, tenant_ctx, &id)?;
     Ok(redacted_json_response(
         state.agentharborfs_snapshots.get_snapshot(&id)?,
@@ -190,6 +211,14 @@ pub async fn delete_snapshot(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<DeleteSnapshotResponse>> {
+    if crate::hosted_workspace::served_by_executors(&state) {
+        if let Some(deleted) =
+            crate::handlers::sessions::delete_executor_held_snapshot(&state, &tenant_ctx, &id)
+                .await?
+        {
+            return Ok(Json(deleted));
+        }
+    }
     require_agentharborfs_snapshot_access(&state, &tenant_ctx, &id)?;
     Ok(Json(state.agentharborfs_snapshots.delete_snapshot(&id)?))
 }
@@ -228,6 +257,18 @@ async fn diff_snapshots_scoped(
     query: SnapshotDiffQuery,
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
+    if crate::hosted_workspace::served_by_executors(state) {
+        if let Some(diff) = crate::handlers::sessions::diff_executor_held_snapshots(
+            state,
+            tenant_ctx,
+            &id,
+            &query.against,
+        )
+        .await?
+        {
+            return Ok(redacted_json_response(diff, policy));
+        }
+    }
     require_agentharborfs_snapshot_access(state, tenant_ctx, &id)?;
     require_agentharborfs_snapshot_access(state, tenant_ctx, &query.against)?;
     Ok(redacted_json_response(

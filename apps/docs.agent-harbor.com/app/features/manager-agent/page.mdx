@@ -13,6 +13,17 @@ Agent Harbor includes a persistent **Manager Agent** alongside declarative **Rol
 
 ---
 
+## Organizational Philosophy: One Human Owns Entire Departments
+
+Agent Harbor is designed around two core operating principles:
+
+1. **One Human Per Department**: Rather than coordinating dozens of humans across engineering, marketing, finance, and legal — where $O(N^2)$ meetings and handoffs bottleneck velocity — a solo developer or a small team assigns **one human owner to an entire department**. That human directs a fleet of concurrent agents through the Manager Agent, allowing the company to execute near the maximum speed the agents are capable of.
+2. **Async, Text-Driven Collaboration Mediated by Agents**: Every specification, milestone transition, defect report, financial ledger, legal redline, and code review is recorded as a **durable textual artifact** (`specs/*.md`, `milestones/*.org`, `issues/*.md`, commits, and `.ahr` session recordings). Persistent oracle agents (`@coordinator` and `@spec-index`) and the Manager Agent continuously index these artifacts and synthesize high-signal reports for other humans on demand (`ah session prompt @coordinator`, `ah spec ask`), eliminating routine verbal status meetings.
+
+For teams that want unattended closed-loop execution, **Workspace Templates** (`ah workspace init --template <name>`) provide both **Department-Owner** presets (`solo-full-company`, `engineering-department`, `marketing-and-docs`, `finance-and-legal`) and **Zero-Human Autonomous** presets (`zero-human-company`, `zero-human-maintainer`) where oracle question automation, multi-vendor consensus review, and hard budget circuit-breakers govern execution automatically.
+
+---
+
 ## Your Autonomous C-Suite
 
 The Manager Agent operates as a coordinated C-suite of specialist executives that share organizational memory, decompose high-level objectives, dispatch specialist worker agents across your fleet, and verify deliverables:
@@ -66,7 +77,7 @@ A role configures the agent's system instructions, tool permissions, verificatio
 
 ```bash
 ah claude --role vp-engineering "Review the milestone plan for v2.4 and identify critical-path bottlenecks"
-ah gemini --role cmo "Draft the announcement guide and migration docs for Minimal-Impact Mode"
+ah agy --role cmo "Draft the announcement guide and migration docs for Minimal-Impact Mode"
 ah codex --role general-counsel "Audit all Cargo.lock dependencies added in the last 30 days for copyleft licences"
 ```
 

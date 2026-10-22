@@ -158,8 +158,96 @@ export const MAX_TOOL_NAME_BYTES = 128;
 /** Largest `max_result_bytes` a tool may declare. */
 export const MAX_RESULT_BYTES = 1024 * 1024;
 
-/** The schema-registry version this grammar implements. */
+/** The schema-registry version a **new** consent is taken under. */
 export const SCHEMA_REGISTRY_VERSION = 1;
+
+/**
+ * The second schema-registry version (TPWI M22; transcribed here by M28 closing
+ * M22 residual 2).
+ *
+ * Two differences from version 1, and they are different *kinds* of difference
+ * on purpose:
+ *
+ * 1. **A new required member**, {@link MAX_TOOL_TIMEOUT_MS}-bounded
+ *    `timeout_ms`. A manifest cannot declare it under version 1 and must
+ *    declare it under version 2 — refused in **both** directions, because an
+ *    ignored member would hash to a value that version's own parser cannot
+ *    reproduce, so the manifest's freeze would not round-trip.
+ * 2. **A changed MEANING for an existing keyword.** Under version 1
+ *    `max_result_bytes` bounds the JSON payload bytes of a result; under
+ *    version 2 it bounds the payload **plus every attachment's declared byte
+ *    count**. Same keyword, same number, same ceiling, strictly less admitted —
+ *    see {@link maxResultBytesCountsAttachmentBytes}.
+ *
+ * The second is why a version mismatch is a **re-consent** rather than a
+ * relabelling, and it is unsafe in both directions: a version-1 grant read with
+ * version-2 meaning refuses results the user consented to, and a version-2
+ * grant read with version-1 meaning admits **more bytes than the user consented
+ * to**, which is the security direction. This transcription therefore refuses to
+ * reinterpret: the version is read from the document and every rule below is
+ * selected by it.
+ */
+export const SCHEMA_REGISTRY_VERSION_2 = 2;
+
+/**
+ * Every schema-registry version this transcription implements, ascending.
+ *
+ * The version check is a **match against this list**, not a floor: a manifest
+ * declaring 0 and a manifest declaring 3 are both refused, because "at least
+ * version N" would admit a newer registry whose keyword meanings nobody here
+ * knows. M14's transcription compared for equality with
+ * {@link SCHEMA_REGISTRY_VERSION}, which was the same rule while there was one
+ * version and became "version 2 is not implemented here" when there were two.
+ */
+export const IMPLEMENTED_SCHEMA_REGISTRY_VERSIONS: readonly number[] = Object.freeze([
+  SCHEMA_REGISTRY_VERSION,
+  SCHEMA_REGISTRY_VERSION_2,
+]);
+
+/**
+ * The per-tool call timeout version 1 enforces, which no version-1 manifest can
+ * declare.
+ *
+ * Exported and named because it is the **fallback** the canonical writer uses
+ * for a tool assembled outside the parser, and because it is the value a
+ * version-2 conformance vector must deliberately avoid: a vector declaring
+ * 30 000 would carry the same canonical bytes as a parser that dropped the
+ * member and defaulted, which is a non-distinguishing fixture inside the one
+ * property the version-2 vectors exist to establish.
+ */
+export const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
+
+/**
+ * The smallest per-tool timeout a manifest may declare, **inclusive**.
+ *
+ * Zero and every negative value are outside it because a call whose budget has
+ * already elapsed is not a timeout a user can consent to.
+ */
+export const MIN_TOOL_TIMEOUT_MS = 1;
+
+/**
+ * The largest per-tool timeout a manifest may declare, **inclusive** — so a
+ * declaration of exactly this value is admitted and the ceiling is reachable.
+ */
+export const MAX_TOOL_TIMEOUT_MS = 120_000;
+
+/**
+ * Whether `max_result_bytes` counts declared attachment bytes at `version`.
+ *
+ * Version 2's changed keyword meaning, as a predicate rather than as a sentence
+ * in a comment: the keyword, the type and the ceiling are identical in both
+ * versions and only what the number bounds has moved, which no member list can
+ * express. The value is diffed against the generated artifact's
+ * `max_result_bytes_counts_attachment_bytes`, so the two implementations cannot
+ * part over it quietly.
+ *
+ * Nothing in *this* file consumes it: the bound a page applies to a result is
+ * the enforcement layer's, not the parser's. It is exported so the enforcement
+ * layer and the tests read the version's meaning from one place.
+ */
+export function maxResultBytesCountsAttachmentBytes(version: number): boolean {
+  return version >= SCHEMA_REGISTRY_VERSION_2;
+}
 
 /** `Number.MAX_SAFE_INTEGER`, spelled out so the bound is visible. */
 export const MAX_SAFE_MANIFEST_INTEGER = 9_007_199_254_740_991;
@@ -216,17 +304,63 @@ export const SCRIPT_INHERITED: Script = 'Zinh';
 export const SCRIPT_UNKNOWN: Script = 'Zzzz';
 
 /**
+ * How many range comparisons {@link inRanges} has performed.
+ *
+ * The **cost instrument** for the resource axis on this side (TPWI M27 unit 3;
+ * M27 unit 2's `R01`). That row degraded this function's binary search to a
+ * linear scan and did **not** time out — 43.2 s against a 44.7 s baseline —
+ * because a wall clock over a 33 820-code-point sweep on a loaded 32-core host
+ * cannot separate `O(log r)` from `O(r)` with a factor of 160 hidden under
+ * normalization and allocation. So the axis is measured as a **count of probes**
+ * instead: deterministic, load-independent, and the same move as the counting
+ * `#[global_allocator]` that made the reorder rows observable in M26 unit 4.
+ *
+ * One integer increment per probe, inside a loop that already indexes the array
+ * twice. It is not free, and a counter nobody reads would be decoration — which
+ * is why `t_range_membership_costs_log_r_probes_not_r` asserts against it, and
+ * asserts a reference linear scan **exceeds** the same bound, so the bound is
+ * known to separate the two implementations rather than merely to hold.
+ */
+let rangeProbes = 0;
+
+/** The probe count since the last {@link resetRangeProbeCount}. */
+export function rangeProbeCount(): number {
+  return rangeProbes;
+}
+
+/** Zero the probe counter. */
+export function resetRangeProbeCount(): void {
+  rangeProbes = 0;
+}
+
+/**
+ * The most probes a binary search over `ranges` may take: `floor(log2(r)) + 1`.
+ *
+ * DERIVED from the table rather than typed, so it cannot drift when the Unicode
+ * revision moves a range count. `t_range_membership_costs_log_r_probes_not_r`
+ * also carries the two bare literals (10 and 11) transcribed independently,
+ * placed after this derivation so they cannot be shadowed by it.
+ */
+export function maxRangeProbes(ranges: readonly number[]): number {
+  return Math.floor(Math.log2(ranges.length / 2)) + 1;
+}
+
+/**
  * Membership in a flat `[first, last, …]` range table, by binary search.
  *
  * The same shape as the Rust side's `in_ranges`, over the same generated table.
  * Linear scanning 741 or 1 608 ranges per character would make every string
  * screen O(n·r); this is the reason the artifact carries sorted ranges and the
  * reason {@link rangeTableIsSorted} exists to assert they are.
+ *
+ * Every probe is counted into {@link rangeProbeCount}, which is how that O(n·r)
+ * sentence became a checked property rather than a comment.
  */
 function inRanges(ranges: readonly number[], codePoint: number): boolean {
   let low = 0;
   let high = ranges.length / 2 - 1;
   while (low <= high) {
+    rangeProbes += 1;
     const middle = (low + high) >> 1;
     const first = ranges[middle * 2] as number;
     const last = ranges[middle * 2 + 1] as number;
@@ -318,6 +452,14 @@ export function scriptDataOf(codePoint: number): ScriptData | undefined {
   let low = 0;
   let high = MANIFEST_SCRIPT_RUNS.length - 1;
   while (low <= high) {
+    // Counted into the SAME instrument as `inRanges`, because this is the
+    // module's SECOND binary search over attacker-reachable input and the
+    // first draft of the probe counter covered only the first. Found by this
+    // unit's census-row generator refusing to emit a row whose replacement text
+    // already existed in the file -- the duplicate being the uninstrumented
+    // loop right here. `identifierScripts` calls this per character, so the
+    // O(log n) claim has to cover both or it covers half the walk.
+    rangeProbes += 1;
     const middle = (low + high) >> 1;
     const run = MANIFEST_SCRIPT_RUNS[middle] as readonly [number, number, string, number];
     if (codePoint < run[0]) {
@@ -1431,15 +1573,65 @@ export const DOCUMENT_MEMBERS: readonly string[] = Object.freeze([
   'tools',
 ]);
 
-/** The members every tool object must carry. */
-export const TOOL_MEMBERS: readonly string[] = Object.freeze([
-  'egress_class',
-  'idempotent',
-  'max_result_bytes',
-  'name',
-  'read_write_class',
-  'schema',
+/**
+ * The members every tool object must carry, with the first schema-registry
+ * version that carries each one.
+ *
+ * Transcribed from `ToolCommitmentField::since_registry_version`, which is the
+ * **algorithm** half of this file's split: the Rust side derives its member set
+ * from this same per-member version and nothing on either side carries a
+ * hand-written per-version list. Seven members over two versions is a thing a
+ * person can transcribe correctly — unlike the 1 608-range character screen,
+ * which is generated — but it is still *a* transcription, so it is diffed as a
+ * SET against the generated artifact's `tool_members` in both directions by
+ * `t_tool_manifest_parser_differential`, never against the Rust source and
+ * never against the other implementation.
+ *
+ * # Why a member filtered out must be ABSENT rather than `null`
+ *
+ * A `null` member is a member: it occupies a key in the canonical object and
+ * therefore changes the bytes `tool_manifest_hash` is taken over. Emitting
+ * `"timeout_ms":null` under version 1 would move **every existing grant's
+ * hash**, which is a forced re-consent for every live grant over a change that
+ * does not affect them.
+ */
+export const TOOL_COMMITMENT_FIELDS: readonly {
+  readonly id: string;
+  readonly since: number;
+}[] = Object.freeze([
+  Object.freeze({ id: 'egress_class', since: SCHEMA_REGISTRY_VERSION }),
+  Object.freeze({ id: 'idempotent', since: SCHEMA_REGISTRY_VERSION }),
+  Object.freeze({ id: 'max_result_bytes', since: SCHEMA_REGISTRY_VERSION }),
+  Object.freeze({ id: 'name', since: SCHEMA_REGISTRY_VERSION }),
+  Object.freeze({ id: 'read_write_class', since: SCHEMA_REGISTRY_VERSION }),
+  Object.freeze({ id: 'schema', since: SCHEMA_REGISTRY_VERSION }),
+  Object.freeze({ id: 'timeout_ms', since: SCHEMA_REGISTRY_VERSION_2 }),
 ]);
+
+/**
+ * The members `version` requires and hashes, in canonical (code-point) order.
+ *
+ * Both halves of "explicit defaults only" run off this one list, so a manifest
+ * that declares `timeout_ms` under version 1 is an `unknown_member` and one
+ * that omits it under version 2 is a `missing_member` — the same precedence the
+ * Rust grammar has, where the member-set check runs before the typed read.
+ */
+export function toolMembersForVersion(version: number): readonly string[] {
+  return TOOL_COMMITMENT_FIELDS.filter(field => version >= field.since)
+    .map(field => field.id)
+    .sort(compareByCodePoint);
+}
+
+/**
+ * The members every tool object must carry under version 1.
+ *
+ * Kept as a named export because M14 published it, and **derived** from
+ * {@link toolMembersForVersion} rather than re-listed: two spellings of the
+ * version-1 member set is the drift this file's own header warns about.
+ */
+export const TOOL_MEMBERS: readonly string[] = Object.freeze(
+  toolMembersForVersion(SCHEMA_REGISTRY_VERSION),
+);
 
 /** The read/write classes a tool may declare. */
 export const READ_WRITE_CLASSES: readonly string[] = Object.freeze(['read', 'write', 'read_write']);
@@ -1518,13 +1710,45 @@ export interface ParsedTool {
   readonly schemaJson: string;
   readonly readWriteClass: string;
   readonly egressClass: string;
+  /**
+   * The maximum size of one result, in bytes.
+   *
+   * **Its meaning depends on the schema-registry version** the manifest was
+   * frozen under: version 1 counts the JSON payload only, version 2 counts the
+   * payload plus every attachment's declared bytes
+   * ({@link maxResultBytesCountsAttachmentBytes}). The *ceiling* is the same in
+   * both.
+   */
   readonly maxResultBytes: number;
   readonly idempotent: boolean;
+  /**
+   * The per-tool call timeout, in milliseconds — schema-registry version 2 and
+   * later.
+   *
+   * `undefined` under version 1, where the grammar refuses the member outright,
+   * so a version-1 manifest's canonical bytes and hash are **unchanged** by
+   * version 2 existing.
+   *
+   * Spelled `?: number | undefined` rather than `?: number` because this
+   * package compiles under `exactOptionalPropertyTypes`: with the shorter
+   * spelling the member may be *absent* but may not be *present and undefined*,
+   * and the parser produces exactly the latter for a version-1 tool. Writing
+   * the union is what keeps one construction site for both versions — the
+   * alternative is two object literals, which is two places for a member to be
+   * forgotten.
+   */
+  readonly timeoutMs?: number | undefined;
 }
 
 /** A manifest that parsed, validated and froze. */
 export interface ParsedManifest {
   readonly tools: readonly ParsedTool[];
+  /**
+   * The schema-registry version the **document declared**, which is inside the
+   * freeze: a schema whose meaning changed between registry versions must
+   * re-consent, and a hash that omitted the version could not say so.
+   */
+  readonly schemaRegistryVersion: number;
   /** The deterministic canonical serialization `tool_manifest_hash` is over. */
   readonly canonicalJson: string;
 }
@@ -1567,16 +1791,24 @@ export function parseToolManifest(
     return memberRefusal;
   }
 
-  const version = document.members.get('schema_registry_version');
-  if (version === undefined || version.type !== 'integer') {
+  const declaredVersion = document.members.get('schema_registry_version');
+  if (declaredVersion === undefined || declaredVersion.type !== 'integer') {
     return refuse('wrong_type', 'manifest.schema_registry_version must be an integer');
   }
-  if (version.value !== SCHEMA_REGISTRY_VERSION) {
+  // A MATCH against the implemented list, never a floor: version 0 and version
+  // 3 are both refused, because "at least version N" would admit a registry
+  // whose keyword meanings this build does not know. M14 compared for equality
+  // with the DEFAULT version, which silently meant "version 2 is unimplemented
+  // here" once M22 implemented it on the Rust side (M22 residual 2).
+  if (!IMPLEMENTED_SCHEMA_REGISTRY_VERSIONS.includes(declaredVersion.value)) {
     return refuse(
       'unsupported_schema_registry_version',
-      `declared ${version.value}, supported ${SCHEMA_REGISTRY_VERSION}`,
+      `declared ${declaredVersion.value}, implemented ${IMPLEMENTED_SCHEMA_REGISTRY_VERSIONS.join(
+        ', ',
+      )}`,
     );
   }
+  const version = declaredVersion.value;
 
   const toolsValue = document.members.get('tools');
   if (toolsValue === undefined || toolsValue.type !== 'array') {
@@ -1591,7 +1823,7 @@ export function parseToolManifest(
 
   const tools: ParsedTool[] = [];
   for (let index = 0; index < toolsValue.items.length; index += 1) {
-    const parsed = parseTool(toolsValue.items[index] as CanonicalValue, index);
+    const parsed = parseTool(toolsValue.items[index] as CanonicalValue, index, version);
     if (isRefusal(parsed as ParsedManifest | ManifestRefusal)) {
       return parsed as ManifestRefusal;
     }
@@ -1637,6 +1869,24 @@ export function parseToolManifest(
         `tool \`${tool.name}\` declares ${tool.maxResultBytes} bytes, over ${MAX_RESULT_BYTES}`,
       );
     }
+    // The timeout range, at the SEMANTIC layer rather than in `parseTool`, for
+    // the reason the Rust side gives: the member's presence and type are the
+    // member set's and the typed read's business, and its VALUE is a defect the
+    // consent surface must be able to report beside every other defect of the
+    // same manifest.
+    //
+    // An INCLUSIVE range at both ends. The `!== undefined` guard is what makes
+    // the check version-selected without a second version test: `timeout_ms` is
+    // read only when the version carries it, and the member set has already
+    // refused a version-1 manifest that declared one.
+    if (tool.timeoutMs !== undefined) {
+      if (tool.timeoutMs < MIN_TOOL_TIMEOUT_MS || tool.timeoutMs > MAX_TOOL_TIMEOUT_MS) {
+        defects.push(
+          `tool \`${tool.name}\` declares a timeout of ${tool.timeoutMs} ms, outside the ` +
+            `inclusive range ${MIN_TOOL_TIMEOUT_MS}..=${MAX_TOOL_TIMEOUT_MS}`,
+        );
+      }
+    }
   }
   if (defects.length > 0) {
     return refuse('semantics', defects.join('; '));
@@ -1651,7 +1901,12 @@ export function parseToolManifest(
   const sorted = [...tools].sort((left, right) => compareByCodePoint(left.name, right.name));
   return {
     tools: sorted,
-    canonicalJson: canonicalDocument(sorted),
+    schemaRegistryVersion: version,
+    // The version the DOCUMENT declared, never the default: a version-2
+    // manifest re-canonicalized as version 1 drops `timeout_ms` from the bytes
+    // the hash is taken over, which is a hash the user's consent was never
+    // bound to.
+    canonicalJson: canonicalDocument(sorted, version),
   };
 }
 
@@ -1677,12 +1932,16 @@ function checkMemberSet(
   return undefined;
 }
 
-function parseTool(value: CanonicalValue, index: number): ParsedTool | ManifestRefusal {
+function parseTool(
+  value: CanonicalValue,
+  index: number,
+  version: number,
+): ParsedTool | ManifestRefusal {
   const path = `manifest.tools[${index}]`;
   if (value.type !== 'object') {
     return refuse('wrong_type', `${path} must be an object, got ${value.type}`);
   }
-  const memberRefusal = checkMemberSet(value.members, path, TOOL_MEMBERS);
+  const memberRefusal = checkMemberSet(value.members, path, toolMembersForVersion(version));
   if (memberRefusal !== undefined) {
     return memberRefusal;
   }
@@ -1719,6 +1978,18 @@ function parseTool(value: CanonicalValue, index: number): ParsedTool | ManifestR
   if (idempotent === undefined || idempotent.type !== 'boolean') {
     return refuse('wrong_type', `${path}.idempotent must be a boolean`);
   }
+  // Version-gated, and the gate is the member set above rather than a second
+  // rule here: under version 1 `timeout_ms` is already an `unknown_member`, so
+  // this lookup cannot find one. `undefined` under version 1 is therefore an
+  // ABSENCE the canonical writer must reproduce, not a missing value to default.
+  let timeoutMs: number | undefined;
+  if (version >= SCHEMA_REGISTRY_VERSION_2) {
+    const declared = value.members.get('timeout_ms');
+    if (declared === undefined || declared.type !== 'integer') {
+      return refuse('wrong_type', `${path}.timeout_ms must be an integer`);
+    }
+    timeoutMs = declared.value;
+  }
   return {
     name: name.value,
     schemaJson: toCanonicalJson(schema),
@@ -1726,6 +1997,7 @@ function parseTool(value: CanonicalValue, index: number): ParsedTool | ManifestR
     egressClass: egress.value,
     maxResultBytes: maxResult.value,
     idempotent: idempotent.value,
+    timeoutMs,
   };
 }
 
@@ -1827,7 +2099,11 @@ function screenSchema(tool: string, schema: CanonicalValue): string[] {
  * {@link toCanonicalJson} so the escape policy and the key order have one
  * implementation on this side too.
  */
-export function canonicalDocument(tools: readonly ParsedTool[]): string {
+export function canonicalDocument(tools: readonly ParsedTool[], version: number): string {
+  // Which members this version hashes, read from the ONE per-member version
+  // table the member-set check also reads. A second list here would be a second
+  // answer to "does version 1 hash `timeout_ms`", and the two would part.
+  const hashed = new Set(toolMembersForVersion(version));
   const toolValues: CanonicalValue[] = tools.map(tool => {
     const members = new Map<string, CanonicalValue>();
     members.set('egress_class', { type: 'string', value: tool.egressClass });
@@ -1840,12 +2116,24 @@ export function canonicalDocument(tools: readonly ParsedTool[]): string {
     // canonical form and therefore cannot silently collide with a real schema.
     const schema = parseJson(tool.schemaJson, SHIPPED_LIMITS, 'manifest_repertoire');
     members.set('schema', isCanonicalValue(schema) ? schema : { type: 'null' });
+    if (hashed.has('timeout_ms')) {
+      // `DEFAULT_TOOL_TIMEOUT_MS`'s counterpart on the Rust side, and the same
+      // reasoning: the fallback is for a tool assembled outside the parser,
+      // because under version 2 the grammar requires the member and
+      // `undefined` cannot reach here from a parsed manifest. Hashing a NUMBER
+      // rather than `null` keeps the canonical form one the parser could
+      // itself emit.
+      members.set('timeout_ms', {
+        type: 'integer',
+        value: tool.timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
+      });
+    }
     return { type: 'object', members };
   });
   const document = new Map<string, CanonicalValue>();
   document.set('schema_registry_version', {
     type: 'integer',
-    value: SCHEMA_REGISTRY_VERSION,
+    value: version,
   });
   document.set('tools', { type: 'array', items: toolValues });
   return toCanonicalJson({ type: 'object', members: document });

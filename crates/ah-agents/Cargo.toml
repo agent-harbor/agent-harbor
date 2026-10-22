@@ -178,6 +178,9 @@ sqlx = { version = "0.8", default-features = false, features = [
   "chrono",
 ] }
 tempfile = "3.8"
+# `test-util` pauses tokio's clock: the recorder's drain-at-stop test lets the
+# drain deadline pass while the causal gate's wall-clock hold has not.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 tracing-subscriber = { workspace = true }
 

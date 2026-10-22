@@ -240,7 +240,10 @@ pub struct NegativeProbeRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActivateLoginMailboxRequest {
-    /// `agent-interactive`.
+    /// What ran the gate: `agent-interactive` (Tier 2) or `verify`
+    /// (`ah credentials email-forwarding verify`, which confirms the
+    /// operator's own rule without a read-back;
+    /// `specs/Email-Login-Link-Forwarding.md` § 6).
     pub mode: String,
     /// The login sender profiles the rule forwards.
     pub sender_profiles: Vec<String>,

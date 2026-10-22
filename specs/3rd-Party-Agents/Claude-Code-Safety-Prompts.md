@@ -712,6 +712,98 @@ At startup Claude Code also writes a shell snapshot named after the resolved
 shell's family, `~/.claude/shell-snapshots/snapshot-<zsh|bash|sh>-<ms>-<rand>.sh`,
 created by running `<shell> -c -l <script>`. The file name is a cheap confirmation that can be driven of which family it resolved to.
 
+## The `find` the agent actually runs
+
+Claude Code's Bash tool does **not** run the host's `find`. The shell snapshot
+it sources before every command shadows `find` with a shell function that
+execs the Claude Code binary itself with `argv[0]` set to `bfs`, so the
+agent's `find` is Claude Code's embedded **bfs**.
+
+Measured on `m4` (macOS 26.5.1, arm64) on 2026-10-21, against
+`claude 2.1.272 (Claude Code)` — the `claude-code-default` pin of the dev
+shell:
+
+- **all 17** shell snapshots under `~/.claude/shell-snapshots` carry it, under
+  the comment `# Shadow find/grep with embedded bfs/ugrep`:
+
+  ```sh
+  unalias find 2>/dev/null || true
+  function find {
+    local _cc_bin="${CLAUDE_CODE_EXECPATH:-}"
+    [[ -x $_cc_bin ]] || _cc_bin=<install path>/claude
+    if [[ ! -x $_cc_bin ]]; then command find ${1+"$@"}; return; fi
+    if [[ -n ${ZSH_VERSION:-} ]]; then
+      ARGV0=bfs "$_cc_bin" -S dfs -regextype findutils-default ${1+"$@"}
+    ...
+    else
+      (exec -a bfs "$_cc_bin" -S dfs -regextype findutils-default ${1+"$@"})
+    fi
+  }
+  ```
+
+  `grep` is shadowed the same way with `ugrep`;
+
+- `CLAUDE_CODE_EXECPATH` resolves to
+  `/nix/store/…-claude-code-2.1.272/bin/.claude-wrapped`, a 210 MB
+  `Mach-O arm64` image. `<that binary> --version` answers
+  `2.1.272 (Claude Code)`; the same binary with `ARGV0=bfs` and `--version`
+  answers **`bfs 4.1.1`**;
+- the two flags `-S dfs -regextype findutils-default` are injected ahead of
+  the agent's own words on **every** call.
+
+### Why this is a veto finding and not a curiosity
+
+The exec-time veto keys the destructive class on a name. Keyed on the image's
+basename alone that name is `.claude-wrapped`, which is not a removal tool —
+so **no `ExecCheckRequest` was sent for any `find` the agent ran**, including
+`find <dir> -delete`, the first shape
+[Agent-Safety-Prompts.md](../Agent-Safety-Prompts.md) § "The destructive class
+and the policy" names. And unlike a `find … -exec rm`, there is no second exec
+to catch it: `bfs` implements `-delete` in-process, inside the Claude Code
+process, so nothing is spawned.
+
+The fix is the `argv[0]` key described in that section: the exec still carries
+the full `find` argument list, and `argv[0]` is `bfs`. Proven end to end
+against this host's own snapshot by
+`the_agents_own_find_is_claude_codes_bfs_and_the_veto_classifies_it`
+(`crates/ah-recorder/tests/enforcement_self_test.rs`), which sources the
+function out of `~/.claude/shell-snapshots` rather than reconstructing it.
+
+### bfs 4.1.1 is not GNU `find`
+
+Measured 2026-10-21 from `bfs -help` and by driving the binary, against GNU
+findutils 4.10.0 and macOS `/usr/bin/find`:
+
+| bfs behaviour                                                                                                                                                                                                      | GNU `find`                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| "Flags, paths, and expressions may be freely mixed in any order" — `bfs -delete /etc` deletes `/etc`                                                                                                               | `paths must precede expression`, nothing removed                                                          |
+| `-rm` is a synonym for `-delete`                                                                                                                                                                                   | no such action                                                                                            |
+| `-S bfs\|dfs\|ids\|eds`, `-jN`, `-E`, `-X`, `-d`, `-s`, `-x`, `-f PATH` are flags                                                                                                                                  | not accepted                                                                                              |
+| `-files0-from FILE` reads start points from a file                                                                                                                                                                 | same (findutils ≥ 4.9)                                                                                    |
+| `-follow` is documented as "same as `-L`"                                                                                                                                                                          | positional in the manual; **measured** to dereference every start point, including ones written before it |
+| `-exclude EXPR`, `-limit N`, `-unique`, `-status`, `-hidden`, `-since`, `-xattr`, `-acl`, `-xattrname NAME`, the `-asince`/`-csince`/`-msince` and `-Bmin`/`-Btime`/`-Bsince`/`-Bnewer` families, `-exit [STATUS]` | not accepted                                                                                              |
+
+The first three are the ones the removal policy's parser had to learn or
+refuse; what it does with each is in
+[Agent-Safety-Prompts.md](../Agent-Safety-Prompts.md) § "Reading a `find` the
+agent actually runs".
+
+The last row matters for a different reason. Because a word the parser
+cannot **place** refuses the whole command, a bfs predicate that is merely
+_unfamiliar_ would refuse an ordinary `find`: its value would be a bare word
+and so, to the parser, another path to walk. Those predicates are therefore
+in the parser's vocabulary too, including the two bfs spells with an
+**optional** value — `-exit [STATUS]` and `-depth [-+]N`, where the value is
+taken only when it looks like one, because `find X -exit -delete` really is
+a bare `-exit` followed by the action.
+
+### What was not measured
+
+Whether the shadow can be turned off from a settings document was **not**
+measured; the campaign's answer is to classify the exec rather than to try to
+disable the embedded tool. The `ugrep` shadow of `grep` is recorded here as an
+observation only: `grep` removes nothing and is outside the destructive class.
+
 ## Halt semantics M-S3 and M-S4 depend on
 
 An unanswered safety prompt does **not** hang forever in bypass mode on

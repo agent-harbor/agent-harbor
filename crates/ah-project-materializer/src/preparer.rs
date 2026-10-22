@@ -347,6 +347,8 @@ impl ProjectMaterializerPreparer {
             }
             _ => None,
         };
+        // Only the Unix broker below fills in `env`/`endpoint_dirs`.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut sandbox = FetchSandbox {
             writable,
             readable: self.options.readable_paths.iter().cloned().chain(readable).collect(),

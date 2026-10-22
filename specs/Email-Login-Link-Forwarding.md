@@ -58,7 +58,7 @@ alternative** and its **automated multi-provider setup**:
 | Tier-1 playbooks: Outlook/M365, Yahoo Mail                                                                                        | ◐      | Outlook (Outlook on the web and Microsoft Graph) and Yahoo Mail (mostly the refusal with the fallbacks) implemented and tested against hermetic mocks, with the visible-window hardening; not yet run against a real account (M23 / CM5 part B)                                                                                                                                          |
 | Tier-1 playbooks: Fastmail, Proton Mail                                                                                           | ◐      | Fastmail (a "Send a copy to" rule per sender domain, Settings → Filters & Rules) and Proton Mail (a forwarding rule with sender conditions, accepted through the login mailbox) implemented and tested against hermetic mocks, browser only; not yet run against a real account (M23 / CM5 part C)                                                                                       |
 | Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                                                    | ◐      | Parts T2A and T2B implemented and tested against a hermetic custom web-mail (harness, tools, gate, arrival record, activation, scripted policy, and the LLM policy through the LLM API proxy; also in a headed real Chromium); the live-model evaluation and a run against a real web-mail are pending. Web-mail only ([§ 5](#5-tier-2-interactive-setup-agent-contract-cm5); M23 / CM5) |
-| Fallbacks: manual forwarding with per-provider filter text and `verify`; opt-in IMAP read                                         | ☐      | Specified, not implemented ([§ 6](#6-fallbacks-cm5); M23 / CM5 part T2C)                                                                                                                                                                                                                                                                                                                 |
+| Fallbacks: manual forwarding with per-provider filter text and `verify`; opt-in IMAP read                                         | ◐      | Part T2C implemented and tested hermetically (recipes from the playbooks' label tables, `--copy`, `verify` over the gate, IMAP read over an embedded IMAP server); not yet checked against a real provider ([§ 6](#6-fallbacks-cm5); M23 / CM5 part T2C)                                                                                                                                 |
 
 ## Runtime Login-Link Flow
 
@@ -1572,7 +1572,7 @@ the inbound bridge accepting unsigned mail.
 > chat-completions transcript and, in a headed real Chromium, against the proxy's scenario
 > playback; without a configured proxy a run stops with `no-llm-endpoint` before anything is
 > created. The operator-run live-model evaluation (part T2B step 4) and a run against a real
-> web-mail are pending. Part T2C (fallbacks, § 6) is pending. The operator decisions are at the
+> web-mail are pending. Part T2C (fallbacks, § 6) is implemented (hermetic). The operator decisions are at the
 > end of this section; where the implementation settles details, see
 > [Part T2A implementation notes](#part-t2a-implementation-notes) and
 > [Part T2B implementation notes](#part-t2b-implementation-notes).
@@ -2072,7 +2072,9 @@ open:
 
 ### 6. Fallbacks (CM5)
 
-> **Status:** ☐ Specified (Credential-Automation M23 part T2C, 2026-10-21); nothing is implemented.
+> **Status:** ◐ Implemented and tested hermetically (Credential-Automation M23 part T2C,
+> 2026-10-21); not yet checked against a real provider. See
+> [Part T2C implementation notes](#part-t2c-implementation-notes).
 > The playbooks already list the fallbacks in their reports (`Fallback::{ManualRelay,
 ChangeLoginAddress, ImapRead}` in `forwarding_setup/runner.rs`); this section adds what the
 > operator runs for two of them.
@@ -2088,8 +2090,8 @@ ah credentials email-forwarding setup <ACCOUNT> --mode manual
     [--provider <gmail|google-workspace|outlook|yahoo|fastmail|proton|other>]
     [--sender-profile <NAME>]... [--copy] [--slug <SLUG>] [--server <NAME|URL>] [--json]
 ah credentials email-forwarding verify <ACCOUNT> [--account-email <EMAIL>]
-    [--probe-timeout-seconds <N>] [--negative-window-seconds <N>]
-    [--server <NAME|URL>] [--json]
+    [--sender-profile <NAME>]... [--probe-timeout-seconds <N>] [--negative-window-seconds <N>]
+    [--imap-read [--vault-passphrase <P>]] [--server <NAME|URL>] [--json]
 ```
 
 - **Filter text per provider.** `--mode manual` resolves the sender profiles and prints, after the
@@ -2124,8 +2126,9 @@ with it.
 
 ```text
 ah credentials email-forwarding setup <ACCOUNT> --mode imap-read --accept-whole-mailbox-read
-    --imap-host <HOST> [--imap-port <PORT>] --imap-user <USER> --imap-password-file <FILE>
-    [--imap-folder <FOLDER>]... [--sender-profile <NAME>]... [--json]
+    --imap-host <HOST> [--imap-port <PORT>] [--imap-tls <implicit|none>] --imap-user <USER>
+    --imap-password-file <FILE> [--imap-folder <FOLDER>]... [--sender-profile <NAME>]...
+    [--vault-passphrase <P>] [--json]
 ```
 
 - **Consent.** `--accept-whole-mailbox-read` is required and is refused with every other mode. At
@@ -2174,6 +2177,93 @@ Decided by the operator on 2026-10-21 (part T2C implements them):
    stays on the machine where it was entered.
 9. **IMAP OAuth.** No `XOAUTH2` in this round (Gmail and Microsoft OAuth scopes are also
    whole-mailbox scopes, so it would change the credential's lifetime, not its reach).
+
+#### Part T2C implementation notes
+
+Where the implementation (2026-10-21) settles details the contract above leaves open, or refines
+it:
+
+- **Recipes.** `forwarding_setup::manual_recipe(provider, domains)` picks the provider module's
+  `manual_recipe` (`gmail`, shared by Gmail and Google Workspace; `outlook`, `yahoo`, `fastmail`,
+  `proton`) or `generic_recipe` for `other`. Every label a recipe quotes comes from the module's
+  locator table through `Locator::accessible_name`, and every value from the constants the
+  playbook types (`sender_criterion`, `CONDITION_SENDER_INCLUDES`, `ACTION_REDIRECT`,
+  `COMPARISON_CONTAINS`, `ACTION_SEND_COPY`, `CONDITION_SENDER`, Yahoo's new `FROM_CONTAINS`).
+  Yahoo and Fastmail get one filter or rule per sender domain, as their playbooks create; Proton
+  one rule with a condition per domain and "Match" "any". Outlook's recipe names both the
+  Outlook.com and the Microsoft 365 settings URLs (`--mode manual` has no
+  `--microsoft-account`). A recipe never holds the address (the steps say "the forwarding
+  address above"). The text form prints `Condition:`, `Action:` and numbered steps after the
+  address, then the `verify` command. `other` is a new `--provider` value; `--mode playbook
+--provider other` is refused. `--mode manual` accepts `--provider` and `--sender-profile`;
+  every other playbook option still needs `--mode playbook`, and an unknown or
+  forwarding-confirmation profile is refused before the mailbox exists.
+- **`--copy`.** OSC 52 (`ESC ] 52 ; c ; <base64> BEL`) goes to stdout only when stdout is a
+  terminal; otherwise nothing is written and stderr says so. At a terminal `setup` then waits
+  60 seconds (Enter ends the wait), asks the terminal for the clipboard (the OSC 52 `?` query on
+  the controlling terminal, read in raw mode for at most 0.5 seconds), and clears it
+  (`ESC ] 52 ; c ; ! BEL`) when it still holds the address **or the terminal does not answer**:
+  most terminals refuse clipboard reads, and leaving a secret on the clipboard is the worse
+  failure. A clipboard the terminal reports as changed is kept. tmux and screen need their own
+  OSC 52 passthrough setting.
+- **`verify`** needs a terminal (the operator confirms the rule and requests the sign-in mail)
+  and takes `--sender-profile` (default `claude`). Part (a) is the question
+  `expected_rule_question` renders from the domains; a no ends with `operator-rejected-rule`
+  before anything is opened. The probes are Tier 2's (`run_positive_probe`,
+  `run_negative_probe`); the expected arrivals are the sender domains only (`verify` has no
+  setup-scoped confirmation domain). The verification record has `mode: "verify"` (the server
+  now accepts `agent-interactive` and `verify`), no `confirmationSenderDomain`, and as
+  `ruleDigest` the SHA-256 of the confirmed question. **Operator decision 4:** on an `active`
+  mailbox (one set up by `--mode manual` or `--mode playbook`, or before this change) `verify`
+  runs the same probes as a re-verification and reports `"activation": "already-active"`; a
+  failed probe there is reported but does not demote the mailbox (no route demotes one; the
+  report names `revoke`). The `--json` document is `{action, account, error?, gate: {readBack:
+null, operatorConfirmed, positiveProbe, negativeProbe, channelState, activation}}`.
+- **IMAP-read options.** `--imap-tls <implicit|none>` (default `implicit`) makes the transport
+  explicit; `none` is refused unless the host is a loopback address (`localhost`, `127.0.0.0/8`,
+  `::1`), and the default port follows it (993, or 143). `--vault-passphrase` (flag →
+  `AH_VAULT_PASSPHRASE` → prompt, as in the other `ah credentials` commands) unlocks the factor
+  store; the environment variable or the prompt is preferable, because an argument shows in the
+  process list. Every refusal (no `--accept-whole-mailbox-read`, plaintext off loopback, a
+  playbook or setup-agent option, `--slug` or `--server` (IMAP read uses no login mailbox), a
+  missing or empty password file, more than two `--imap-folder`s) comes before anything is
+  connected or stored. Without a terminal the flag is the consent and the risks still go to
+  stderr.
+- **The credential check** is the new `ImapEndpoint::validate` (one `LOGIN` and `LOGOUT` over the
+  endpoint's transport) instead of `validate_imap_credentials`, which speaks plaintext only. TLS
+  is the server's `RustlsImapTls` over the platform's roots.
+- **The factor** is sealed by `VaultTwoFactorStore::enroll_local_secret` at
+  `keys/<account>/two-factor/imap-app-password.enc` under the passphrase (the settings and the
+  password); its metadata has `local_only: true` (operator decision 8: whatever moves an
+  account's factors to another machine must skip it) and `verified_at`.
+- **Gate and activation.** `setup --mode imap-read` leaves the channel `pending-verification`:
+  until `verify <ACCOUNT> --imap-read` passes the positive probe (through the inbox, as a
+  `LoginMailChannel`; its link or code wiped there), the inbox opens probes only, not logins.
+  The pass is recorded as the factor's `verified_at`. The negative probe is reported
+  `"not-applicable"`.
+- **The inbox** (`ImapLoginLinkInbox` in `crates/ah-cli/src/credentials/email_forwarding_imap.rs`)
+  is a `LoginLinkInbox` and a `LoginMailChannel`, so both the `EmailLinkAuthenticator` and
+  `drive_email_login` can take links from it. When a pending login opens, it connects (one
+  `EXAMINE` session per folder, kept for that login's reads and logged out when it is consumed,
+  closed, expired or superseded, or after an error), searches, and records the matches already
+  there as the **baseline**, which it never fetches for that login: mail that was in the mailbox
+  before the login was triggered is not its mail (an earlier, still valid sign-in link
+  included). `SINCE` is the day before the login opened (the server's date; the window is
+  checked per message), one `UID SEARCH` per sender domain and folder. Each read fetches at
+  most three of the newest new matches (folders in order: `INBOX`, then the `--imap-folder`s)
+  with `UID FETCH <uid> (UID INTERNALDATE BODY.PEEK[])`; a match refused once is not fetched
+  again. A message is accepted only through `email_link::accept_for_request` (the door's sender,
+  subject and window rules) after `ah-bot-manager`'s whole-body DKIM and DMARC check, and only
+  when its `INTERNALDATE` (the receiving server's arrival time) is no earlier than 60 seconds
+  before the login opened. `mark_seen` is refused on an `EXAMINE` session.
+- **Audit.** `imap-read-audit.jsonl` in the credentials directory, one line per read
+  (`opened` for the baseline search, `consumed`, `probe-taken`, `no-match`, `failed`) with the
+  account, the folders and the numbers of matches and fetched messages only.
+- **Revocation.** `revoke` deletes the factor first and prints the provider-side hint; an account
+  with the IMAP factor and no recorded login mailbox needs no server.
+- **Still open.** The broker's live login flow takes links from the inbox once the live Claude
+  email-login driver of CM5 exists; a check of the recipes' labels and of IMAP read against real
+  providers is part of the live verification.
 
 ## Threat Model and Security Invariants
 
@@ -2427,15 +2517,15 @@ ah credentials email-forwarding receive <ACCOUNT> --profile <NAME> [--timeout-se
   is the platform session's server) and authenticates with the same session.
 - `setup` requires `<ACCOUNT>` to exist in the local credential registry. It records the server in
   the account's metadata (`login-mailbox-server`, which is not secret) so that removal can find the
-  server later. It prints the address once, followed by the filter to create (`from:` the profile's
-  sender domains); `--json` includes the address. `--mode playbook` (CM5) is specified in
+  server later. It prints the address once, followed by the recipe for the rule (§ 6: per
+  `--provider`, for the `--sender-profile` domains); `--json` includes the address and the
+  recipe as `filter`. `--mode playbook` (CM5) is specified in
   [§ 4 Tier-1 Playbook Contract](#4-tier-1-playbook-contract-cm5). `--mode agent-interactive`
   validates its options and resolves the setup agent's model (part T2B), stopping with
   `no-llm-endpoint` before anything is created when no LLM API proxy is configured; its contract is
   [§ 5](#5-tier-2-interactive-setup-agent-contract-cm5). `--mode auto` exits non-zero with "not
-  implemented yet (CM5)". The planned additions to `--mode manual`
-  (`--provider`, `--copy`), the `verify` command and `--mode imap-read` are in
-  [§ 6](#6-fallbacks-cm5).
+  implemented yet (CM5)". `--mode manual`'s `--provider` and `--copy`, the `verify` command and
+  `--mode imap-read` are in [§ 6](#6-fallbacks-cm5).
 - `status` prints metadata only. The address is not stored anywhere after `setup` prints it: the
   server keeps only the hash. An owner who loses the address rotates.
 - `receive` opens a pending login, prints its nonce and expiry, polls `take` every 2 seconds, and
@@ -2615,7 +2705,13 @@ setup|status|rotate|revoke|receive`, the `LoginMailChannel` driver seam and revo
   chat-completions reader `ah_manager_agent::openai_chat`, and its two tests
   (`crates/ah-cli/tests/setup_agent_llm_m23.rs`, and the proxy scenario
   `tests/scenarios/credentials/setup_agent_custom_webmail.yaml` in
-  `crates/ah-cli/tests/forwarding_setup_browser_m23.rs`). Part T2C is pending.
+  `crates/ah-cli/tests/forwarding_setup_browser_m23.rs`). Part T2C is implemented (2026-10-21):
+  `forwarding_setup::manual` and each provider module's `manual_recipe`, `verify`
+  (`crates/ah-cli/src/credentials/email_forwarding_manual.rs`), the IMAP-read fallback
+  (`crates/ah-cli/src/credentials/email_forwarding_imap.rs`, over `ah-bot-manager`'s
+  `ImapEndpoint::examine`, `search_uids` and `fetch_peek`), tested in
+  `crates/ah-cli/tests/credentials_email_forwarding.rs`; the checks against real providers are
+  pending.
 
 ---
 

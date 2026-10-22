@@ -145,6 +145,70 @@ impl YahooUiLocators {
     }
 }
 
+/// The comparison the playbook chooses for the "From" criterion.
+pub const FROM_CONTAINS: &str = "contains";
+
+/// The Yahoo recipe's warning: only a per-sender filter may forward.
+pub const YAHOO_PER_SENDER_ONLY: &str = "Yahoo can forward one sender's mail only through a \
+     filter's forward action. Never turn on Mailboxes → Forwarding: it forwards all mail. If \
+     the filter editor offers no forward action that takes an address, use another fallback \
+     (`--mode imap-read`, or a login address at another provider).";
+
+/// A locator's label for a recipe (every locator used here is named).
+fn label(locator: Locator) -> String {
+    locator.accessible_name().unwrap_or_default().to_string()
+}
+
+/// The manual forwarding recipe (§ 6 of the spec; [`super::manual`]) for
+/// Yahoo Mail, in the labels of [`YahooUiLocators`]: one filter per sender
+/// domain, "From" "contains" `@domain`, forwarding to the login address;
+/// never the mailbox-wide forwarding ([`YAHOO_PER_SENDER_ONLY`]).
+pub fn manual_recipe(domains: &[String]) -> super::manual::ManualRecipe {
+    let values = super::manual::at_domains(domains);
+    let from = label(YahooUiLocators::from_operator());
+    let forward = label(YahooUiLocators::forward_option());
+    super::manual::ManualRecipe::new(
+        MailProvider::YahooMail.id(),
+        domains,
+        Some(START_URL.to_string()),
+        vec![
+            YAHOO_PER_SENDER_ONLY.to_string(),
+            format!(
+                "Open {START_URL}, then \"{}\" → \"{}\" → \"{}\", and choose \"{}\" once for \
+                 each sender domain ({}).",
+                label(YahooUiLocators::settings()),
+                label(YahooUiLocators::more_settings()),
+                label(YahooUiLocators::filters()),
+                label(YahooUiLocators::add_new_filters()),
+                values.join(", ")
+            ),
+            format!(
+                "In \"{}\" enter {YAHOO_FILTER_NAME}; set \"{from}\" to \"{FROM_CONTAINS}\" and \
+                 enter the domain with its @ (for example {}). Leave the other criteria empty.",
+                label(YahooUiLocators::filter_name()),
+                values.first().map_or("", String::as_str)
+            ),
+            format!(
+                "Choose \"{forward}\", enter the forwarding address above in \"{}\", and choose \
+                 \"{}\". Yahoo mails a verification to that address first.",
+                label(YahooUiLocators::forward_address()),
+                label(YahooUiLocators::save())
+            ),
+            format!(
+                "On \"{}\" leave \"{}\" off.",
+                label(YahooUiLocators::mailboxes()),
+                label(YahooUiLocators::forwarding_switch())
+            ),
+        ],
+        values
+            .iter()
+            .map(|value| format!("{from} {FROM_CONTAINS} {value}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+        forward,
+    )
+}
+
 /// What the filter editor offers (module documentation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorProbe {
@@ -591,7 +655,7 @@ impl Playbook for YahooUiPlaybook {
                     cx.fill(&YahooUiLocators::filter_name(), YAHOO_FILTER_NAME)
                         .await
                         .map_err(missing("the filter editor has no single \"Filter name\""))?;
-                    cx.select(&YahooUiLocators::from_operator(), "contains")
+                    cx.select(&YahooUiLocators::from_operator(), FROM_CONTAINS)
                         .await
                         .map_err(missing("the filter editor offers no \"From contains\""))?;
                     cx.fill(&YahooUiLocators::from_value(), &format!("@{domain}"))

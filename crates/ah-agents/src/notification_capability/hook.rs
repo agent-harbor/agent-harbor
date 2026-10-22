@@ -719,6 +719,7 @@ pub fn install_cline_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_test_paths::platform_absolute as absolute;
 
     fn notice(id: u64, trust: NoticeTrust, summary: &str) -> HookNotice {
         HookNotice {
@@ -919,12 +920,17 @@ mod tests {
     /// Session ids and database paths an attacker (or an unlucky operator)
     /// could hand the launcher: shell metacharacters, both quote kinds, a
     /// command substitution, a newline, TOML's forbidden DEL, a leading dash.
+    ///
+    /// Unix-only, like the one test that uses it (it runs the hook through
+    /// `/bin/sh`): ungated, `-D warnings` failed the Windows test build on it.
+    #[cfg(unix)]
     const HOSTILE_SESSION_IDS: [&str; 4] = [
         "ses_01JD8Z",
         "-ses'; touch /tmp/pwned; echo '",
         "ses $(id) `id` \"q\" \\",
         "ses=a&b|c>d<e",
     ];
+    #[cfg(unix)]
     const HOSTILE_DATABASES: [&str; 4] = [
         "/var/lib/ah home/daemon.sqlite",
         "/tmp/it's \"quoted\"/$HOME/daemon.sqlite",
@@ -938,6 +944,7 @@ mod tests {
     }
 
     /// The arguments `ah` receives when the hook command runs.
+    #[cfg(unix)]
     fn expected_argv(format: HookFormat, session: &str, database: &str) -> Vec<String> {
         vec![
             "agent".to_string(),
@@ -1068,12 +1075,13 @@ mod tests {
     #[test]
     fn the_gemini_settings_do_not_depend_on_the_session() {
         let ah = Path::new("/opt/ah/bin/ah");
+        let (a, b) = (absolute("/db/a.sqlite"), absolute("/db/b.sqlite"));
         assert_eq!(
-            gemini_hook_settings(&bound_launch(ah, "ses_a", "/db/a.sqlite")),
-            gemini_hook_settings(&bound_launch(ah, "ses_b", "/db/b.sqlite")),
+            gemini_hook_settings(&bound_launch(ah, "ses_a", &a)),
+            gemini_hook_settings(&bound_launch(ah, "ses_b", &b)),
         );
         assert_eq!(
-            gemini_hook_settings(&bound_launch(ah, "ses_a", "/db/a.sqlite")),
+            gemini_hook_settings(&bound_launch(ah, "ses_a", &a)),
             gemini_hook_settings(&NotificationHookLaunch::new(ah, Some("1".into()))),
         );
         assert!(NotificationHookLaunch::new(ah, None).binding_environment().is_empty());
@@ -1083,6 +1091,7 @@ mod tests {
     /// unbound hook instead of binding to the wrong place.
     #[test]
     fn unbindable_sessions_and_paths_are_refused() {
+        let database = absolute("/db.sqlite");
         for session in [
             "",
             " ses",
@@ -1093,19 +1102,27 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    HookBinding::new(session, "/db.sqlite"),
+                    HookBinding::new(session, database.as_str()),
                     Err(InvalidHookBinding::SessionId(_))
                 ),
                 "{session:?}"
             );
         }
-        for database in ["daemon.sqlite", "./daemon.sqlite", "", "/tmp/nul\0byte"] {
+        // On Windows a rooted path without a drive is relative too: it
+        // resolves against whichever drive is current where the hook runs.
+        let rooted_without_drive = cfg!(windows).then_some("/db.sqlite".to_string());
+        for unbindable in ["daemon.sqlite", "./daemon.sqlite", ""]
+            .into_iter()
+            .map(str::to_string)
+            .chain([absolute("/tmp/nul\0byte")])
+            .chain(rooted_without_drive)
+        {
             assert!(
                 matches!(
-                    HookBinding::new("ses", database),
+                    HookBinding::new("ses", unbindable.as_str()),
                     Err(InvalidHookBinding::Database(_))
                 ),
-                "{database:?}"
+                "{unbindable:?}"
             );
         }
         #[cfg(unix)]
@@ -1117,9 +1134,9 @@ mod tests {
                 Err(InvalidHookBinding::Database(_))
             ));
         }
-        let binding = HookBinding::new("ses_01", "/db.sqlite").unwrap();
+        let binding = HookBinding::new("ses_01", database.as_str()).unwrap();
         assert_eq!(binding.session_id(), "ses_01");
-        assert_eq!(binding.database(), Path::new("/db.sqlite"));
+        assert_eq!(binding.database(), Path::new(&database));
         assert_eq!(binding.tenant(), None);
         for tenant in ["", " org", "org\n", &"o".repeat(257)] {
             assert!(
@@ -1138,8 +1155,9 @@ mod tests {
     #[test]
     fn the_tenant_is_bound_in_the_environment_and_never_on_a_command_line() {
         let ah = Path::new("/opt/ah/bin/ah");
+        let database = absolute("/db/a.sqlite");
         let launch = NotificationHookLaunch::new(ah, Some("1".into())).bound_to(
-            HookBinding::new("ses_a", "/db/a.sqlite")
+            HookBinding::new("ses_a", database.as_str())
                 .unwrap()
                 .with_tenant("44444444-4444-4444-4444-444444444444")
                 .expect("valid tenant"),
@@ -1148,7 +1166,7 @@ mod tests {
             launch.binding_environment(),
             vec![
                 (BOUND_SESSION_ENV, "ses_a".to_string()),
-                (BOUND_DATABASE_ENV, "/db/a.sqlite".to_string()),
+                (BOUND_DATABASE_ENV, database.clone()),
                 (
                     BOUND_TENANT_ENV,
                     "44444444-4444-4444-4444-444444444444".to_string()
@@ -1184,11 +1202,12 @@ mod tests {
     #[test]
     fn the_drain_endpoint_travels_with_the_binding() {
         let ah = Path::new("/opt/ah/bin/ah");
-        let socket = "/run/user/1000/ah/drain-x/drain.sock";
+        let socket = absolute("/run/user/1000/ah/drain-x/drain.sock");
+        let database = absolute("/db/a.sqlite");
         let launch = NotificationHookLaunch::new(ah, Some("1".into())).bound_to(
-            HookBinding::new("ses_a", "/db/a.sqlite")
+            HookBinding::new("ses_a", database.as_str())
                 .unwrap()
-                .with_endpoint(socket)
+                .with_endpoint(socket.as_str())
                 .expect("valid endpoint"),
         );
         for format in [HookFormat::Codex, HookFormat::Cline] {
@@ -1199,18 +1218,22 @@ mod tests {
             );
         }
         assert!(
-            launch.binding_environment().contains(&(BOUND_ENDPOINT_ENV, socket.to_string())),
+            launch.binding_environment().contains(&(BOUND_ENDPOINT_ENV, socket.clone())),
             "{:?}",
             launch.binding_environment()
         );
         assert!(!gemini_hook_settings(&launch).to_string().contains("drain.sock"));
         assert!(BOUND_ENDPOINT_ENV.starts_with("GEMINI_CLI_"));
-        let unbound = HookBinding::new("ses_a", "/db/a.sqlite").unwrap();
+        let unbound = HookBinding::new("ses_a", database.as_str()).unwrap();
         assert_eq!(unbound.endpoint(), None);
-        for endpoint in ["drain.sock", "", "/tmp/nul\0byte"] {
+        for endpoint in [
+            "drain.sock".to_string(),
+            String::new(),
+            absolute("/tmp/nul\0byte"),
+        ] {
             assert!(
                 matches!(
-                    unbound.clone().with_endpoint(endpoint),
+                    unbound.clone().with_endpoint(endpoint.as_str()),
                     Err(InvalidHookBinding::Endpoint(_))
                 ),
                 "{endpoint:?}"

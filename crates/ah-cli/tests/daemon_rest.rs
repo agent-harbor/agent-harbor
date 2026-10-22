@@ -2130,7 +2130,8 @@ async fn webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none()
 /// its own configuration names (`run_unified_server` sets
 /// `ServerConfig::credential_registry` from it), before any limit was
 /// observed, behind the SDS5 data-endpoint guard, and never with a stored
-/// credential.
+/// credential. AL6: it also derives each account's credential expiry facts
+/// under this host's device id (`ServerConfig::account_limits_device_id`).
 ///
 /// `AH_HOME` points the configuration and the registry at a temporary
 /// directory holding two invented accounts, each with a marker "secret" in
@@ -2271,6 +2272,44 @@ async fn daemon_lists_its_credential_registry_on_the_account_limits_endpoint() {
     assert!(
         !body.contains(MARKER),
         "a stored credential reached the account"
+    );
+
+    // AL6: `run_unified_server` also sets `account_limits_device_id`, so the
+    // daemon derives the registry's credential facts on this host's device.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let derived = loop {
+        let response = http
+            .get(format!("{url}/claude%3Aal3-daemon-work"))
+            .header(reqwest::header::AUTHORIZATION, &authorization)
+            .send()
+            .await
+            .expect("account request");
+        let body = response.text().await.expect("body");
+        assert!(
+            !body.contains(MARKER),
+            "a stored credential reached the account's facts"
+        );
+        let account: Value = serde_json::from_str(&body).expect("JSON account");
+        let derived = account["credentials"].as_array().and_then(|credentials| {
+            credentials
+                .iter()
+                .find(|facts| facts["source"] == "credential_metadata")
+                .cloned()
+        });
+        if let Some(derived) = derived {
+            break derived;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon derives its registry's credential facts: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(derived["access_expires_at_ms"], 4_102_444_800_000_i64);
+    let device_id = derived["device_id"].as_str().expect("device id");
+    assert!(
+        device_id.len() == 32 && device_id.chars().all(|c| c.is_ascii_hexdigit()),
+        "the facts carry this host's device id"
     );
 
     daemon.abort();

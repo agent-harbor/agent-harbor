@@ -930,6 +930,7 @@ RECOMMENDED ACTIONS:
 /// the process group when the call's handle drops. No Codex binary is
 /// involved and none is needed — what is under test is Agent Harbor's side
 /// of that contract.
+#[cfg(unix)]
 mod live {
     use anti_halting_recorded_harness::HarnessShape;
     use anti_halting_recorded_harness::stuck_commands::{

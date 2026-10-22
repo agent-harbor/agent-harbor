@@ -3029,15 +3029,19 @@ async fn home_isolation_host_uses_real_home_without_copying_credentials() {
 }
 
 /// A fake ChatGPT-login `auth.json` (no real token anywhere in it).
+#[cfg(unix)]
 const FAKE_CODEX_CHATGPT_AUTH: &str = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"fake-access-token-for-tests","id_token":"fake-id-token-for-tests","refresh_token":"fake-refresh-token-for-tests","account_id":"fake-account-for-tests"}}"#;
 /// A fake API-key `auth.json`.
+#[cfg(unix)]
 const FAKE_CODEX_API_KEY_AUTH: &str =
     r#"{"auth_mode":"apikey","OPENAI_API_KEY":"fake-openai-key-for-tests"}"#;
 /// An `auth.json` holding only a known placeholder, which is no credential.
+#[cfg(unix)]
 const PLACEHOLDER_ONLY_CODEX_AUTH: &str = r#"{"OPENAI_API_KEY":"ah-mock-api-key"}"#;
 
 /// How a captured Codex launch must authenticate in one
 /// `codex_capture_preserves_native_auth_and_codex_home` case.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExpectedCodexCaptureAuth {
     /// The caller's credential and Codex home are kept.
@@ -3047,6 +3051,7 @@ enum ExpectedCodexCaptureAuth {
 }
 
 /// One case of `codex_capture_preserves_native_auth_and_codex_home`.
+#[cfg(unix)]
 struct CodexCaptureCase {
     name: &'static str,
     home_isolation: &'static str,

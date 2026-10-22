@@ -253,7 +253,7 @@ fn intrinsic_expiry(credential: &Value) -> Option<DateTime<Utc>> {
 /// Parse an RFC 3339 string or an epoch number (seconds or milliseconds —
 /// anything above 10^12 is taken as milliseconds, which covers every date past
 /// 2001 in millis and every plausible date in seconds).
-fn parse_timestamp(value: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_timestamp(value: &Value) -> Option<DateTime<Utc>> {
     match value {
         Value::String(s) => DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.with_timezone(&Utc)),
         Value::Number(n) => {

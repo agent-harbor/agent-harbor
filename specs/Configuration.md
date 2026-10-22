@@ -779,7 +779,7 @@ Examples:
 - `daemon.autostart`: boolean (default `true` after onboarding, `false` on a machine that never ran onboarding) — whether the per-user daemon starts when the computer starts. Records the user's **intent**; the platform supervisor's own registration is the source of truth for whether it is in effect, reported by `ah server autostart status`. The mechanism is a per-user LaunchAgent / `systemd --user` unit / logon task and never requires elevation. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Autostart_.
 - `daemon.accept-remote-tasks`: boolean (default `true` after onboarding) — the "Let me start tasks on this computer from anywhere" mode. When true and a platform session exists, the daemon keeps an automatic executor enrollment live so work can be placed on this machine. When false, the platform session, credential sync, and remote-fleet access (including attaching to sessions on other machines) all keep working; this machine simply contributes no capacity. It does not affect `ah enroll install` rows. Toggled with `ah server remote-tasks`. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
 - `enrollment.state-dir`: string (absolute path; default `$STATE/agent-harbor/enrollment-daemon`) — the host's enrollment state directory: `enrollments.toml`, the per-enrollment identity subdirectories, and the daemon's `config.toml`. Declared here rather than only as a `--state-dir` flag because two processes share that directory: the per-host enrollment daemon owns the `operator` rows in it and the per-user daemon owns the `auto` rows (see [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)), and a per-invocation flag leaves no record the other process can read. `ah enroll --state-dir` and `ah server enrollment-agent --state-dir` still override it for one invocation; an enrollment daemon started with a `--state-dir` that disagrees with this key logs a warning naming both paths, because the result is two registries rather than one. The value must be absolute: a relative path would resolve against each reading process's working directory, which is the divergence this key exists to prevent, so a relative value is logged and ignored.
-- `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the daemon's own home when sessions run as the daemon; nothing for a Windows service, whose sessions' identities are resolved per session) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
+- `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the user's home for a user's own daemon, whose sessions run as that user; nothing for a service daemon whose sessions' identities are resolved per session: a Windows service, or a Unix one with neither `agent-session-user` nor the `agent` account) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `editor`: string — editor command.
@@ -2384,12 +2384,13 @@ deliberate: the value it guards can come from a repository-scoped
 `.agents/config.toml`, and a refusal that the same untrusted layer could turn
 off would not be a refusal. It is enforced in four places, so no single caller
 can skip it — the identity resolver, the `run-as-user` wrapper, the
-`drop-privs-exec` wrapper, and the privilege-drop target used by the daemon's
-ancillary `git` invocations, which narrows to the built-in `agent` account
-rather than honouring a denied name.
+`drop-privs-exec` wrapper, and the Unix session-account decision, which the
+daemon's ancillary `git` invocations and session-file reads share with the
+agent: they are refused with it rather than run as anyone else.
 
 **An account equivalent to the executor daemon is refused too.** On an
-executor, a configured `agent-session-user` must not be the account the
+executor, the session account — a configured `agent-session-user`, the built-in
+`agent` account or one the lower sources name — must not be the account the
 executor daemon itself runs as (`ah-enroll`, or the account a user-mode daemon
 runs as: on Unix the privilege drop would see "already running as the target"
 and drop nothing), nor an account that can read the daemon's identity key or
@@ -2407,7 +2408,11 @@ logon token can actually read the daemon's identity (an unfiltered token); a
 UAC-filtered one passes, as above. The refusal is checked before an agent or a
 hosted workspace operation runs, answers `session_identity_refused` (terminal:
 a redelivery is refused the same way), and, like the deny-list, has no
-configuration switch.
+configuration switch. It asks what the account can read, not what it can become:
+the executor images give the `agent` account passwordless `sudo`, so on them
+the key is not yet out of an agent's reach; the key moves out of root's reach
+in a later batch
+([Executor-Enrollment.md §2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)).
 
 The deny-list bounds the damage; it does not replace the pin. A repo-scoped
 value naming another _ordinary_ account on the host is still a redirection, and
@@ -2420,9 +2425,20 @@ value naming another _ordinary_ account on the host is still a redirection, and
   `%USERPROFILE%` / `%APPDATA%` resolve to the user's home rather than
   `C:\Windows\System32\config\systemprofile`), and creates the agent with
   `CreateProcessAsUserW`.
-- **Unix** — the resolved identity replaces the hard-coded `agent` account the
-  existing `ah server drop-privs-exec` wrapper drops to. With the key unset the
-  Unix path is unchanged.
+- **Unix** — `ah server drop-privs-exec` switches to the session account. With
+  the key unset, source 1 names the built-in `agent` account when the host has
+  one (the executor images and the NixOS module provision it). A daemon running
+  as root or `ah-enroll` on a host without it goes on to sources 2 and 3 —
+  never to its own account: when they name nothing it may run as, the session
+  is refused with `session_identity_refused` and a diagnostic naming both
+  remedies (set the key, or create the account)
+  ([Executor-Enrollment.md §2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)).
+  The daemon is a service when it runs as uid 0, as `ah-enroll`, or as the
+  account its unit declares in `AH_ENROLLMENT_SERVICE_USER` (the NixOS module's
+  `user`). Any other daemon is a user's own: it runs its sessions as its user,
+  and it refuses a configured account, which it cannot switch to: the session
+  fails with `session_identity_refused` (since Batch E2; before, such a daemon
+  ignored the key and ran the session as its user).
 
 ### `[branch]` Section
 

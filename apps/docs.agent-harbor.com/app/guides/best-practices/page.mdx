@@ -1,28 +1,269 @@
----
-title: Best Practices
-description: Recommended patterns for daily Minimal-Impact Mode, Copy-on-Write branching, Secret Shielding, and C-suite Manager Agent workflows.
----
-
 # Best Practices
 
-Follow these operational patterns to get maximum safety and throughput from Agent Harbor.
+Guidelines for getting the most out of Agent Harbor based on real-world usage patterns.
 
-## 1. Alias or Prepend `ah` for Everyday Terminal Work
+## Writing Effective Prompts
 
-Start by running `ah claude`, `ah codex`, or `ah gemini` in place of bare agent binaries. Minimal-Impact Mode keeps your native TUI and in-place edits while immediately protecting your home directory (`~/.ssh`, `~/.aws`) and streaming `events.ahr` backups.
+### Be Specific
 
-## 2. Use `--branch` Whenever Running Unattended or Parallel Tasks
+```bash
+# Too vague
+ah agent start --agent claude --prompt "Fix the bug"
 
-When running an agent in the background (`--detach`) or testing multiple approaches in parallel, always pass `--branch <name>` (for example, `ah claude --branch feat/auth-refactor`). CoW branches clone your build cache in milliseconds and ensure two agents never overwrite each other's files or lock the same Cargo/npm build directory.
+# Better - specific location and behavior
+ah agent start --agent claude --prompt "Fix the null pointer exception in auth.ts line 42 when user email is empty"
+```
 
-## 3. Combine `--secret-shield` with `--allow-dynamic-domains`
+### Provide Context
 
-Whenever your workspace contains `.env` files or API credentials, pass `--secret-shield` so plaintext tokens are replaced with `<AH_SECRET:NAME>` placeholders before the agent process starts. Pair it with `--allow-dynamic-domains` so you receive an interactive approval prompt if the agent needs to contact a new external host.
+Include relevant context in your prompts:
 
-## 4. Scope `sudo` Explicitly with `--allowed-sudo-commands`
+```bash
+ah agent start --agent claude --prompt "Add input validation to the UserForm component. The form has email, password, and name fields. Use the existing ValidationUtils from src/utils."
+```
 
-Avoid running agents as root or granting passwordless `ALL=(ALL) NOPASSWD: ALL` inside containers. Instead, grant only the exact administrative commands the task requires via `--allowed-sudo-commands "systemctl restart nginx,apt-get install -y ..."` and use `--allow-dynamic-sudo` for unexpected elevation requests.
+### Break Down Large Tasks
 
-## 5. Ground Multi-Step Campaigns in `specs/` Before Running `ah implement`
+Instead of one massive prompt, use follow-up tasks:
 
-For features that span multiple crates, services, or repositories, run `ah spec` and `ah plan` first, commit or review the Markdown specification, and then execute `ah implement` followed by `ah review --against-spec`. Having a written specification allows the supervisor and reviewer agents to verify objective completion criteria automatically.
+```bash
+# First task: design
+ah task create feature/auth --agent claude --prompt "Design the authentication flow for JWT-based auth"
+
+# Follow-up: implementation
+ah task create --prompt "Implement the login endpoint based on the design"
+
+# Follow-up: tests
+ah task create --prompt "Add unit tests for the login endpoint"
+```
+
+## Project Configuration
+
+### Create a Project Config
+
+Add `.agents/config.toml` to your repository:
+
+```toml
+# .agents/config.toml
+default-agent = "claude"
+fs-snapshots = "auto"
+
+[sandbox]
+type = "local"
+allow-network = true
+```
+
+### Separate Personal Settings
+
+Keep personal preferences in `.agents/config.user.toml` (gitignored):
+
+```toml
+# .agents/config.user.toml
+log-level = "debug"
+claude-model = "opus"
+```
+
+### Document Agent Instructions
+
+Similar to Claude's `CLAUDE.md` or Codex's `AGENTS.md`, create project-specific guidance:
+
+```markdown
+# .agents/INSTRUCTIONS.md
+
+## Project Overview
+
+This is a TypeScript React application using Next.js 14.
+
+## Coding Standards
+
+- Use functional components with hooks
+- Prefer named exports
+- Use Tailwind CSS for styling
+
+## Testing
+
+- Run `npm test` before committing
+- Minimum 80% code coverage
+
+## Common Commands
+
+- `npm run dev` - Start development server
+- `npm run build` - Production build
+- `npm run lint` - Run ESLint
+```
+
+## Using Sandboxing Effectively
+
+### Always Sandbox Untrusted Tasks
+
+```bash
+# For tasks that install dependencies or run arbitrary code
+ah agent start --agent claude --sandbox local --prompt "Install and configure the new auth library"
+```
+
+### Enable Network Only When Needed
+
+```bash
+# Default: no network (safer)
+ah agent start --agent claude --sandbox local --prompt "Refactor the utils module"
+
+# With network for package installation
+ah agent start --agent claude --sandbox local --allow-network true --prompt "Add axios and configure API client"
+```
+
+### Configure Writable Paths for Build Caches
+
+```toml
+# .agents/config.toml
+[sandbox.writable_paths]
+paths = [
+  "~/.cargo/registry",
+  "~/.cache/pip",
+  "~/.npm/_cacache",
+  "node_modules"
+]
+```
+
+## Parallel Agent Execution
+
+### Compare Multiple Approaches
+
+Launch multiple agents to explore different solutions:
+
+```bash
+ah task create --agent claude --agent codex --prompt "Implement a caching layer for the API"
+```
+
+Review both results and cherry-pick the best parts.
+
+### Scale for Complex Tasks
+
+Use multiple instances for thorough exploration:
+
+```bash
+ah task create --agent claude --instances 3 --prompt "Find and fix all memory leaks in the application"
+```
+
+## Filesystem Snapshots
+
+### Choose the Right Provider
+
+| Scenario                   | Recommended Provider |
+| -------------------------- | -------------------- |
+| Linux with ZFS             | `zfs`                |
+| Linux with Btrfs           | `btrfs`              |
+| Cross-platform consistency | `agentharborfs`      |
+| Simple/universal fallback  | `git`                |
+
+### Use Eager Mode on User Machines
+
+When working on your development machine with background processes:
+
+```bash
+ah agent start --agent claude --fs-snapshots agentharborfs --overlay-materialization eager --prompt "Task"
+```
+
+This prevents background file sync or IDE indexing from affecting the agent's view.
+
+### Use Lazy Mode in CI
+
+In controlled environments, lazy mode is faster:
+
+```toml
+# CI configuration
+overlay-materialization = "lazy"
+```
+
+## Session Recording
+
+### Record Important Sessions
+
+```bash
+ah agent record -o feature-auth.ahr -- ah agent start --agent claude --prompt "Implement OAuth2"
+```
+
+### Use Headless for CI
+
+```bash
+ah agent record --headless -o ci-run.ahr -- ah agent start --agent claude --non-interactive --prompt "Run full test suite"
+```
+
+### Extract Branch Points for Review
+
+```bash
+ah agent branch-points session.ahr
+```
+
+## Time Travel Debugging
+
+### Branch When Agent Goes Wrong
+
+When an agent takes a wrong turn, branch from an earlier point:
+
+```bash
+# Find where it went wrong
+ah agent branch-points session.ahr
+
+# Start fresh from that point
+ah agent start --agent claude --from-snapshot <snapshot-id> --prompt "Instead of that approach, try using the existing AuthService"
+```
+
+### Compare Different Approaches
+
+Create branches to explore alternatives:
+
+```bash
+# Approach 1
+ah agent start --from-snapshot <id> --prompt "Use Redis for caching"
+
+# Approach 2
+ah agent start --from-snapshot <id> --prompt "Use in-memory LRU cache"
+```
+
+## MCP Integration
+
+### Configure Useful Tools
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "mcp-server-github",
+      "args": [],
+      "env": {
+        "GITHUB_TOKEN": "${GITHUB_TOKEN}"
+      }
+    },
+    "filesystem": {
+      "command": "mcp-server-filesystem",
+      "args": ["--root", "/path/to/docs"]
+    }
+  }
+}
+```
+
+### Use Project-Specific MCP Config
+
+```bash
+# Create per-project MCP configuration
+ah agent start --agent claude --mcp-config .agents/mcp.json --prompt "Create GitHub issue for the bug"
+```
+
+## Terminal Multiplexer Integration
+
+### Match Your Existing Setup
+
+Configure Agent Harbor to use your preferred multiplexer:
+
+```toml
+# ~/.config/agent-harbor/config.toml
+multiplexer = "tmux"
+```
+
+### Use Named Sessions
+
+```bash
+ah tui --multiplexer tmux
+```
+
+Agent Harbor creates and manages sessions automatically.

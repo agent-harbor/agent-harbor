@@ -360,6 +360,14 @@ impl GeminiSessionWatcher {
     }
 }
 
+/// Dropping a running watcher ends its watch task; see
+/// [`super::signal_watch_task_stop`].
+impl Drop for GeminiSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
+    }
+}
+
 #[async_trait]
 impl SessionFileWatcher for GeminiSessionWatcher {
     fn agent_type(&self) -> AgentType {

@@ -577,6 +577,23 @@ impl Server {
             );
             dependency_tasks.push(tokio::spawn(worker.run()).abort_handle());
         }
+        // Account limits (AL6): keep this device's credential expiry facts
+        // current from the registry's local metadata. Only the open server
+        // serves the account limits tables (see `account_limits_routes`).
+        if !is_real_hosted(&config) {
+            if let (Some(registry), Some(device_id)) = (
+                config.credential_registry.clone(),
+                config.account_limits_device_id.clone(),
+            ) {
+                let deriver = crate::account_limits_facts::spawn_credential_facts_deriver(
+                    std::sync::Arc::clone(&state.db),
+                    registry,
+                    device_id,
+                    ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                );
+                dependency_tasks.push(deriver.abort_handle());
+            }
+        }
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);

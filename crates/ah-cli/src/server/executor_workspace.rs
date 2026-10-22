@@ -364,18 +364,18 @@ pub fn served_directories(
 ///
 /// Roots: [`served_directories`] (the override variable, the
 /// `enrollment.workspace-roots` key, else the session identity's own home:
-/// the `drop-privs-exec` target's home on Unix, the daemon's own home when
-/// sessions run as the daemon, none for a Windows service, whose sessions'
-/// identities are resolved per session), plus `default_cwd`, the daemon's
-/// default agent workspace.
+/// the `drop-privs-exec` target's home on Unix, the user's home for a user's
+/// own daemon, whose sessions run as that user, none for a service daemon
+/// whose sessions' identities are resolved per session), plus `default_cwd`,
+/// the daemon's default agent workspace.
 ///
 /// Protected: the enrollment state directory and the control socket's
 /// directory (the SVID private key and `enrollments.toml` live there), the
 /// durable database's directory (and with it the daemon's snapshot store), the
 /// recordings directories, the configuration files, and the daemon's own home
-/// when sessions do not run as the daemon. A directory that is the daemon's
-/// home when sessions run as the daemon is never protected as a whole (its
-/// files are), so the workspaces in it stay servable.
+/// unless it is a user's own daemon. A user's own daemon's home is never
+/// protected as a whole (its files are), so the workspaces in it stay
+/// servable.
 pub fn production_policy(default_cwd: Option<&Path>) -> WorkspaceRootPolicy {
     let mut policy = WorkspaceRootPolicy::default();
     let resolved_config = crate::config::load_config(None, None, None)
@@ -496,6 +496,10 @@ pub struct ExecutorWorkspaceState {
     /// is a separate process opening the same store.
     snapshot_lock: tokio::sync::Mutex<()>,
     snapshots: StdMutex<Option<Arc<AgentHarborFsSnapshotService>>>,
+    /// Where this executor's recorder keeps each session's recording
+    /// (`<root>/<session>/events.ahr`). `None` looks where the recorder writes
+    /// by default ([`default_recording_roots`]).
+    recordings_root: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ExecutorWorkspaceState {
@@ -507,6 +511,21 @@ impl std::fmt::Debug for ExecutorWorkspaceState {
             .finish_non_exhaustive()
     }
 }
+
+/// Where the executor's recorder keeps session recordings by default, in the
+/// order it tries them (`in_vm_local_services::pick_recordings_dir`): the
+/// system recordings directory, else the temporary directory's.
+pub fn default_recording_roots() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/var/lib/ah/recordings"),
+        std::env::temp_dir().join("ah-recordings"),
+    ]
+}
+
+/// The most text of a recorded conversation one
+/// [`WorkspaceOp::SessionConversation`] answers; older turns beyond it are
+/// left out (and the answer says so), the newest kept.
+pub const MAX_SESSION_CONVERSATION_BYTES: usize = 1024 * 1024;
 
 /// The snapshot store an executor uses when none is configured: below the
 /// platform's local data directory of the identity it runs as, or the
@@ -580,6 +599,31 @@ impl ExecutorWorkspaceState {
     pub fn with_identity(mut self, identity: IdentityMode) -> Self {
         self.identity = identity;
         self
+    }
+
+    /// This state, reading session recordings below `recordings_root`
+    /// (`<root>/<session>/events.ahr`).
+    #[must_use]
+    pub fn with_recordings_root(mut self, recordings_root: PathBuf) -> Self {
+        self.recordings_root = Some(recordings_root);
+        self
+    }
+
+    /// The recording this executor's recorder wrote for `session_id`, if
+    /// there is one. Located by the session id alone (a safe path component),
+    /// never by a path a request names.
+    fn session_recording(&self, session_id: &str) -> Result<Option<PathBuf>, PullRpcError> {
+        let session = safe_component("session", session_id)?;
+        let roots = match self.recordings_root.as_ref() {
+            Some(root) => vec![root.clone()],
+            None => default_recording_roots(),
+        };
+        Ok(roots
+            .into_iter()
+            .map(|root| root.join(&session).join("events.ahr"))
+            .find(|path| {
+                std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+            }))
     }
 
     /// The directory this executor's in-process snapshots are stored below.
@@ -743,11 +787,18 @@ pub async fn serve_from(
     // operation runs, as the session identity, so a link swapped in between
     // gains nothing.
     let lexical = lexical_root(root)?;
-    match &op {
-        WorkspaceOp::SnapshotManifest { .. } | WorkspaceOp::SnapshotBlob { .. } => {
-            policy.check_not_protected(lexical)?;
-        }
-        _ => policy.check_named_path(root)?,
+    if reads_only_the_snapshot_store(&op) {
+        policy.check_not_protected(lexical)?;
+    } else {
+        policy.check_named_path(root)?;
+    }
+    // The executor's own recording of the session's run is the daemon's,
+    // in one of its protected directories: it is read here, by the daemon,
+    // from the session id alone, and no helper (nor path the request names) is
+    // involved.
+    if matches!(op, WorkspaceOp::SessionConversation {}) {
+        let recording = state.session_recording(session_id)?;
+        return run_blocking(move || session_conversation(recording.as_deref())).await;
     }
     // The daemon serializes what must be atomic across every operation it
     // serves, whichever process performs it. Keyed by the root's canonical
@@ -755,7 +806,9 @@ pub async fn serve_from(
     // (another case on Windows, a link) share one lock.
     let lock_root = dunce::canonicalize(lexical).unwrap_or_else(|_| lexical.to_path_buf());
     let lock_key = match &op {
-        WorkspaceOp::Write { path, .. } => Some(lock_root.join(path)),
+        WorkspaceOp::Write { path, .. } | WorkspaceOp::Remove { path, .. } => {
+            Some(lock_root.join(path))
+        }
         WorkspaceOp::AppendMilestoneEntry { .. } => Some(lock_root.join(".milestones")),
         _ => None,
     };
@@ -770,6 +823,9 @@ pub async fn serve_from(
             | WorkspaceOp::SnapshotManifest { .. }
             | WorkspaceOp::SnapshotBlob { .. }
             | WorkspaceOp::SnapshotMaterialize { .. }
+            | WorkspaceOp::SnapshotDiff { .. }
+            | WorkspaceOp::SnapshotDelete { .. }
+            | WorkspaceOp::ForkDiscard { .. }
     );
     let _snapshot_guard = if snapshot_op {
         Some(state.snapshot_lock.lock().await)
@@ -902,7 +958,7 @@ async fn perform(
     // the served roots is refused, not reported missing), resolves it, and
     // checks the canonical root it resolved to.
     let canonical_root = match &op {
-        WorkspaceOp::SnapshotManifest { .. } | WorkspaceOp::SnapshotBlob { .. } => {
+        op if reads_only_the_snapshot_store(op) => {
             policy.check_not_protected(lexical_root(root)?)?;
             PathBuf::new()
         }
@@ -960,7 +1016,66 @@ async fn perform(
         } => {
             let max_depth = max_depth.clamp(1, MAX_WORKSPACE_LIST_DEPTH);
             let max_entries = max_entries.min(MAX_WORKSPACE_LIST_ENTRIES) as usize;
-            run_blocking(move || list(&canonical_root, scope, &path, max_depth, max_entries)).await
+            run_blocking(move || list(&canonical_root, scope, &path, max_depth, max_entries, false))
+                .await
+        }
+        WorkspaceOp::ListHashed {
+            scope,
+            path,
+            max_depth,
+            max_entries,
+        } => {
+            let max_depth = max_depth.clamp(1, MAX_WORKSPACE_LIST_DEPTH);
+            let max_entries = max_entries.min(MAX_WORKSPACE_LIST_ENTRIES) as usize;
+            run_blocking(move || list(&canonical_root, scope, &path, max_depth, max_entries, true))
+                .await
+        }
+        WorkspaceOp::Remove { path, expect } => {
+            let components = validate_relative_path(&path, WorkspaceScope::TaskState)
+                .map_err(|refusal| PullRpcError::path_refused(refusal.to_string()))?;
+            let relative: PathBuf = components.iter().collect();
+            run_blocking(move || remove(&canonical_root, &path, &relative, expect.as_ref())).await
+        }
+        WorkspaceOp::SessionConversation {} => Err(PullRpcError::bad_request(
+            "a session's recorded conversation is read by the executor daemon, never by the \
+             workspace operation helper",
+        )),
+        WorkspaceOp::SnapshotDiff {
+            snapshot_id,
+            against,
+        } => {
+            let service = state.snapshot_service()?;
+            let session_id = session_id.to_string();
+            run_blocking(move || {
+                require_session_snapshot(service.as_ref(), &session_id, &snapshot_id)?;
+                require_session_snapshot(service.as_ref(), &session_id, &against)?;
+                let diff =
+                    service.diff_snapshots(&snapshot_id, &against).map_err(snapshot_error)?;
+                json_result(&diff)
+            })
+            .await
+        }
+        WorkspaceOp::SnapshotDelete { snapshot_id } => {
+            let service = state.snapshot_service()?;
+            let session_id = session_id.to_string();
+            run_blocking(move || {
+                require_session_snapshot(service.as_ref(), &session_id, &snapshot_id)?;
+                let deleted = service.delete_snapshot(&snapshot_id).map_err(snapshot_error)?;
+                json_result(&deleted)
+            })
+            .await
+        }
+        WorkspaceOp::ForkDiscard { child_session_id } => {
+            let service = state.snapshot_service()?;
+            run_blocking(move || {
+                discard_fork(
+                    service.as_ref(),
+                    &policy,
+                    &canonical_root,
+                    &child_session_id,
+                )
+            })
+            .await
         }
         WorkspaceOp::Inspect { inspection } => inspect(&policy, &canonical_root, inspection).await,
         WorkspaceOp::AppendMilestoneEntry {
@@ -1365,12 +1480,213 @@ fn write(
     Ok(WorkspaceResult::Entry(entry))
 }
 
+/// Remove the regular file `relative` below `.ah/`, compare-and-set against
+/// `expect`. Nothing on the way to it, nor the file itself, may be a link: a
+/// removal never acts through one.
+fn remove(
+    root: &Path,
+    path: &str,
+    relative: &Path,
+    expect: Option<&WorkspaceExpectation>,
+) -> Result<WorkspaceResult, PullRpcError> {
+    let dir = open_root(root)?;
+    let missing = || {
+        Ok(WorkspaceResult::Missing {
+            path: path.to_string(),
+        })
+    };
+    if let Some(parent) = relative.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        let mut prefix = PathBuf::new();
+        for component in parent.components() {
+            prefix.push(component);
+            match dir.symlink_metadata(&prefix) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(PullRpcError::path_refused(format!(
+                        "{path:?} goes through the link {}; a workspace removal never follows one",
+                        prefix.display()
+                    )));
+                }
+                Ok(metadata) if !metadata.is_dir() => {
+                    return Err(PullRpcError::bad_request(format!(
+                        "{path:?}: {} is not a directory",
+                        prefix.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return match expect {
+                        Some(WorkspaceExpectation::Blake3 { .. }) => {
+                            Err(PullRpcError::precondition_failed(format!(
+                                "{path:?} does not exist, and the removal expected content"
+                            )))
+                        }
+                        _ => missing(),
+                    };
+                }
+                Err(err) => return Err(io_error(path, err)),
+            }
+        }
+    }
+    let metadata = match dir.symlink_metadata(relative) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return match expect {
+                Some(WorkspaceExpectation::Blake3 { .. }) => {
+                    Err(PullRpcError::precondition_failed(format!(
+                        "{path:?} does not exist, and the removal expected content"
+                    )))
+                }
+                _ => missing(),
+            };
+        }
+        Err(err) => return Err(io_error(path, err)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(PullRpcError::path_refused(format!(
+            "{path:?} is a link; a workspace removal never acts on one"
+        )));
+    }
+    if !metadata.is_file() {
+        return Err(PullRpcError::bad_request(format!(
+            "{path:?} is not a regular file"
+        )));
+    }
+    match expect {
+        None => {}
+        Some(WorkspaceExpectation::Absent) => {
+            return Err(PullRpcError::precondition_failed(format!(
+                "{path:?} exists, and the removal expected it not to"
+            )));
+        }
+        Some(WorkspaceExpectation::Blake3 { hash }) => {
+            let (current, _) = read_regular_file(&dir, path, relative, MAX_WORKSPACE_WRITE_BYTES)?;
+            if blake3::hash(&current).to_hex().as_str() != hash.as_str() {
+                return Err(PullRpcError::precondition_failed(format!(
+                    "{path:?} does not hold the content the removal expected"
+                )));
+            }
+        }
+    }
+    dir.remove_file(relative).map_err(|err| io_error(path, err))?;
+    missing()
+}
+
+/// The user turns of the session recording at `recording` (none when there is
+/// no recording), newest kept within [`MAX_SESSION_CONVERSATION_BYTES`].
+fn session_conversation(recording: Option<&Path>) -> Result<WorkspaceResult, PullRpcError> {
+    let Some(recording) = recording else {
+        return json_result(&serde_json::json!({ "turns": [], "events": 0 }));
+    };
+    let timeline = crate::session_file_cmd::recorded_timeline(recording).map_err(|err| {
+        PullRpcError::internal(format!(
+            "this executor's recording of the session cannot be read: {err:#}"
+        ))
+    })?;
+    let turns = ah_core::replay_turns(&timeline, timeline.len(), &[]);
+    let (turns, truncated) = newest_turns_within(turns, MAX_SESSION_CONVERSATION_BYTES);
+    json_result(&serde_json::json!({
+        "turns": turns,
+        "events": timeline.len(),
+        "truncated": truncated,
+    }))
+}
+
+/// The newest of `turns` whose text fits in `limit` bytes, in their order, and
+/// whether any older one was left out.
+fn newest_turns_within(turns: Vec<String>, limit: usize) -> (Vec<String>, bool) {
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    let total = turns.len();
+    for turn in turns.into_iter().rev() {
+        if used.saturating_add(turn.len()) > limit {
+            break;
+        }
+        used += turn.len();
+        kept.push(turn);
+    }
+    kept.reverse();
+    let truncated = kept.len() < total;
+    (kept, truncated)
+}
+
+/// Discard the fork a [`MaterializePurpose::Fork`] made for `child_session_id`
+/// beside the workspace at `root`: the AgentHarborFS branch registered for it,
+/// then its directory. The directories on the way are opened as real
+/// directories ([`real_subdir`]), and a link in the fork's place is removed as
+/// the link, never followed; `remove_dir_all` removes a link inside the fork
+/// as the link.
+fn discard_fork(
+    service: &AgentHarborFsSnapshotService,
+    policy: &WorkspaceRootPolicy,
+    root: &Path,
+    child_session_id: &str,
+) -> Result<WorkspaceResult, PullRpcError> {
+    let child = safe_component("child session", child_session_id)?;
+    let base = root.parent().ok_or_else(|| {
+        PullRpcError::path_refused(format!(
+            "the workspace root '{}' has no parent to discard a fork beside",
+            root.display()
+        ))
+    })?;
+    policy.check_materialization_base(base)?;
+    let branches = service
+        .list_branches(&ah_rest_api_contract::ListAgentHarborFsBranchesQuery {
+            workspace_path: None,
+            session_id: Some(child_session_id.to_string()),
+        })
+        .map_err(snapshot_error)?;
+    let mut discarded = false;
+    for branch in branches.branches {
+        match service.delete_branch(&branch.id) {
+            Ok(_) => discarded = true,
+            Err(ServerError::NotFound(_)) => {}
+            Err(err) => return Err(snapshot_error(err)),
+        }
+    }
+    let base_dir = Dir::open_ambient_dir(base, cap_std::ambient_authority())
+        .map_err(|err| materialize_io(&base.display().to_string(), err))?;
+    let area = match base_dir.symlink_metadata(".ah-session-branches") {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return json_result(&serde_json::json!({ "discarded": discarded }));
+        }
+        Err(err) => return Err(materialize_io(".ah-session-branches", err)),
+        Ok(_) => real_subdir(&base_dir, ".ah-session-branches")?,
+    };
+    match area.symlink_metadata(&child) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            area.remove_dir_all(&child).map_err(|err| materialize_io(&child, err))?;
+            discarded = true;
+        }
+        Ok(_) => {
+            area.remove_file_or_symlink(&child).map_err(|err| materialize_io(&child, err))?;
+            discarded = true;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(materialize_io(&child, err)),
+    }
+    json_result(&serde_json::json!({ "discarded": discarded }))
+}
+
+/// Whether `op` reads only this executor's snapshot store, not the workspace:
+/// its root is checked as spelled (never one of the daemon's directories), and
+/// need not exist any more.
+fn reads_only_the_snapshot_store(op: &WorkspaceOp) -> bool {
+    matches!(
+        op,
+        WorkspaceOp::SnapshotManifest { .. }
+            | WorkspaceOp::SnapshotBlob { .. }
+            | WorkspaceOp::SnapshotDiff { .. }
+            | WorkspaceOp::SnapshotDelete { .. }
+    )
+}
+
 fn list(
     root: &Path,
     scope: WorkspaceScope,
     path: &str,
     max_depth: u32,
     max_entries: usize,
+    hash: bool,
 ) -> Result<WorkspaceResult, PullRpcError> {
     let dir = open_root(root)?;
     let (base, prefix) = if path.is_empty() {
@@ -1409,9 +1725,12 @@ fn list(
     walk(
         &base,
         &prefix,
-        1,
-        max_depth,
-        max_entries,
+        Walk {
+            depth: 1,
+            max_depth,
+            max_entries,
+            hash,
+        },
         &mut entries,
         &mut truncated,
     )
@@ -1420,15 +1739,41 @@ fn list(
     Ok(WorkspaceResult::Listing { entries, truncated })
 }
 
-fn walk(
-    dir: &Dir,
-    prefix: &str,
+/// How deep a listing is, and what it records.
+#[derive(Clone, Copy)]
+struct Walk {
     depth: u32,
     max_depth: u32,
     max_entries: usize,
+    /// Record each regular file's BLAKE3 ([`WorkspaceOp::ListHashed`]).
+    hash: bool,
+}
+
+/// The BLAKE3 of the regular file `name` below `dir`, opened without
+/// following a link; `None` for a file over [`MAX_WORKSPACE_READ_BYTES`].
+fn file_blake3(dir: &Dir, name: &std::ffi::OsStr) -> std::io::Result<Option<String>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    options.follow(FollowSymlinks::No);
+    let file = dir.open_with(name, &options)?;
+    let mut hasher = blake3::Hasher::new();
+    let copied = std::io::copy(&mut file.take(MAX_WORKSPACE_READ_BYTES + 1), &mut hasher)?;
+    Ok((copied <= MAX_WORKSPACE_READ_BYTES).then(|| hasher.finalize().to_hex().to_string()))
+}
+
+fn walk(
+    dir: &Dir,
+    prefix: &str,
+    walk_at: Walk,
     out: &mut Vec<WorkspaceEntry>,
     truncated: &mut bool,
 ) -> std::io::Result<()> {
+    let Walk {
+        depth,
+        max_depth,
+        max_entries,
+        hash,
+    } = walk_at;
     for entry in dir.entries()? {
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else {
@@ -1444,15 +1789,19 @@ fn walk(
         let metadata = entry.metadata()?;
         let mut workspace_entry = entry_from_metadata(&path, &metadata);
         workspace_entry.kind = entry_kind(file_type);
+        if hash && workspace_entry.kind == WorkspaceEntryKind::File {
+            workspace_entry.blake3 = file_blake3(dir, &entry.file_name())?;
+        }
         out.push(workspace_entry);
         if file_type.is_dir() && !file_type.is_symlink() && depth < max_depth {
             let child = entry.open_dir()?;
             walk(
                 &child,
                 &format!("{path}/"),
-                depth + 1,
-                max_depth,
-                max_entries,
+                Walk {
+                    depth: depth + 1,
+                    ..walk_at
+                },
                 out,
                 truncated,
             )?;
@@ -2159,6 +2508,408 @@ mod tests {
             b"at the snapshot"
         );
         assert!(forked["branch"]["id"].is_string(), "{forked}");
+    }
+
+    /// Batch E2: a hashed listing carries each regular file's BLAKE3 (none for
+    /// a file over the read limit), and a removal is a compare-and-set below
+    /// `.ah/` that never acts on or through a link.
+    #[tokio::test]
+    async fn a_hashed_listing_and_a_removal_are_confined_compare_and_sets() {
+        let outer = tempfile::tempdir().expect("outer");
+        let workspace = outer.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".ah/memory")).expect("memory");
+        std::fs::write(workspace.join(".ah/memory/a.md"), b"alpha").expect("a");
+        std::fs::write(workspace.join("src.rs"), b"outside the task state").expect("src");
+        let large = vec![b'x'; usize::try_from(MAX_WORKSPACE_READ_BYTES).unwrap() + 1];
+        std::fs::write(workspace.join(".ah/memory/large.bin"), &large).expect("large");
+        let state = workspace_state(&workspace);
+        let root = workspace.to_string_lossy().into_owned();
+        let listing = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::ListHashed {
+                scope: WorkspaceScope::TaskState,
+                path: ".ah".to_string(),
+                max_depth: 4,
+                max_entries: 100,
+            },
+        )
+        .await
+        .expect("hashed listing");
+        let WorkspaceResult::Listing { entries, truncated } = listing else {
+            panic!("a listing answers entries: {listing:?}");
+        };
+        assert!(!truncated);
+        let hash_of = |path: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .unwrap_or_else(|| panic!("{path} is listed: {entries:?}"))
+                .blake3
+                .clone()
+        };
+        assert_eq!(
+            hash_of(".ah/memory/a.md"),
+            Some(blake3::hash(b"alpha").to_hex().to_string())
+        );
+        assert_eq!(
+            hash_of(".ah/memory/large.bin"),
+            None,
+            "over the limit: no hash"
+        );
+        assert_eq!(hash_of(".ah/memory"), None, "a directory has no hash");
+        let plain = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::List {
+                scope: WorkspaceScope::TaskState,
+                path: ".ah".to_string(),
+                max_depth: 4,
+                max_entries: 100,
+            },
+        )
+        .await
+        .expect("plain listing");
+        let WorkspaceResult::Listing { entries, .. } = plain else {
+            panic!("a listing answers entries");
+        };
+        assert!(
+            entries.iter().all(|entry| entry.blake3.is_none()),
+            "a plain listing hashes nothing"
+        );
+
+        let remove = |path: &str, expect: Option<WorkspaceExpectation>| WorkspaceOp::Remove {
+            path: path.to_string(),
+            expect,
+        };
+        let stale = serve(
+            &state,
+            "s",
+            &root,
+            remove(
+                ".ah/memory/a.md",
+                Some(WorkspaceExpectation::Blake3 {
+                    hash: blake3::hash(b"not alpha").to_hex().to_string(),
+                }),
+            ),
+        )
+        .await
+        .expect_err("a removal expecting other content is refused");
+        assert_eq!(
+            stale.code,
+            ah_executor_control_proto::workspace::PRECONDITION_FAILED_CODE
+        );
+        assert!(workspace.join(".ah/memory/a.md").exists());
+        let absent = serve(
+            &state,
+            "s",
+            &root,
+            remove(".ah/memory/a.md", Some(WorkspaceExpectation::Absent)),
+        )
+        .await
+        .expect_err("a removal expecting no file is refused when there is one");
+        assert_eq!(
+            absent.code,
+            ah_executor_control_proto::workspace::PRECONDITION_FAILED_CODE
+        );
+        let removed = serve(
+            &state,
+            "s",
+            &root,
+            remove(
+                ".ah/memory/a.md",
+                Some(WorkspaceExpectation::Blake3 {
+                    hash: blake3::hash(b"alpha").to_hex().to_string(),
+                }),
+            ),
+        )
+        .await
+        .expect("the expected content is removed");
+        assert!(
+            matches!(removed, WorkspaceResult::Missing { .. }),
+            "{removed:?}"
+        );
+        assert!(!workspace.join(".ah/memory/a.md").exists());
+        let again = serve(&state, "s", &root, remove(".ah/memory/a.md", None))
+            .await
+            .expect("a file already gone is not an error");
+        assert!(matches!(again, WorkspaceResult::Missing { .. }));
+        let expected_gone = serve(
+            &state,
+            "s",
+            &root,
+            remove(
+                ".ah/memory/a.md",
+                Some(WorkspaceExpectation::Blake3 {
+                    hash: blake3::hash(b"alpha").to_hex().to_string(),
+                }),
+            ),
+        )
+        .await
+        .expect_err("a removal expecting content of a file that is gone is refused");
+        assert_eq!(
+            expected_gone.code,
+            ah_executor_control_proto::workspace::PRECONDITION_FAILED_CODE
+        );
+        for outside in ["src.rs", "../outside", ".ah/../src.rs"] {
+            let refused = serve(&state, "s", &root, remove(outside, None))
+                .await
+                .expect_err("a removal outside .ah/ is refused");
+            assert_eq!(refused.code, "path_refused", "{outside}: {refused:?}");
+        }
+        assert!(workspace.join("src.rs").exists());
+        let directory = serve(&state, "s", &root, remove(".ah/memory", None))
+            .await
+            .expect_err("a directory is not removed");
+        assert_eq!(directory.code, "bad_request", "{directory:?}");
+        assert!(workspace.join(".ah/memory/large.bin").exists());
+    }
+
+    /// Batch E2 (Unix, where a test can make a symbolic link): a removal never
+    /// acts on a link or goes through one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removal_never_acts_on_or_through_a_link() {
+        let outer = tempfile::tempdir().expect("outer");
+        let workspace = outer.path().join("workspace");
+        let elsewhere = outer.path().join("elsewhere");
+        std::fs::create_dir_all(workspace.join(".ah")).expect("workspace");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::fs::write(elsewhere.join("victim.md"), b"outside").expect("victim");
+        std::os::unix::fs::symlink(&elsewhere, workspace.join(".ah/linked")).expect("dir link");
+        std::os::unix::fs::symlink(elsewhere.join("victim.md"), workspace.join(".ah/file-link"))
+            .expect("file link");
+        let state = workspace_state(&workspace);
+        let root = workspace.to_string_lossy().into_owned();
+        for path in [".ah/linked/victim.md", ".ah/file-link"] {
+            let refused = serve(
+                &state,
+                "s",
+                &root,
+                WorkspaceOp::Remove {
+                    path: path.to_string(),
+                    expect: None,
+                },
+            )
+            .await
+            .expect_err("a link is never acted on");
+            assert_eq!(refused.code, "path_refused", "{path}: {refused:?}");
+        }
+        assert!(elsewhere.join("victim.md").exists());
+        assert!(workspace.join(".ah/file-link").exists());
+    }
+
+    /// Batch E2: the executor answers the user turns of its own recording of
+    /// the session the request acts for, located by the session id below its
+    /// recordings directory, never by a path; a session it recorded nothing
+    /// for has no turns; and the helper never reads a recording.
+    #[tokio::test]
+    async fn a_session_conversation_comes_from_the_executors_own_recording() {
+        let outer = tempfile::tempdir().expect("outer");
+        let workspace = outer.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let recordings = outer.path().join("recordings");
+        let recording = recordings.join("parent-1").join("events.ahr");
+        std::fs::create_dir_all(recording.parent().unwrap()).expect("recording directory");
+        {
+            use ah_recorder::format::RecAgentEvent;
+            let mut writer =
+                ah_recorder::AhrWriter::create(&recording, ah_recorder::WriterConfig::default())
+                    .expect("create a recording");
+            for (index, event) in [
+                ah_core::ObservedEventKind::UserMessage {
+                    content: "first turn".to_string(),
+                },
+                ah_core::ObservedEventKind::AgentMessage {
+                    content: "a reply".to_string(),
+                    is_thinking: false,
+                },
+                ah_core::ObservedEventKind::UserMessage {
+                    content: "second turn".to_string(),
+                },
+            ]
+            .iter()
+            .enumerate()
+            {
+                writer
+                    .append_record_sync(ah_recorder::Record::AgentEvent(RecAgentEvent::new(
+                        (index as u64 + 1) * 1_000,
+                        index as u32,
+                        0,
+                        serde_json::to_vec(event).unwrap(),
+                    )))
+                    .expect("append");
+            }
+        }
+        let state = workspace_state(&workspace).with_recordings_root(recordings.clone());
+        let root = workspace.to_string_lossy().into_owned();
+        let turns = |result: WorkspaceResult| -> Vec<String> {
+            let WorkspaceResult::Json { body_json } = result else {
+                panic!("a conversation answers JSON: {result:?}");
+            };
+            let body: serde_json::Value = serde_json::from_str(&body_json).unwrap();
+            serde_json::from_value(body["turns"].clone()).unwrap()
+        };
+        let answer = serve(
+            &state,
+            "parent-1",
+            &root,
+            WorkspaceOp::SessionConversation {},
+        )
+        .await
+        .expect("the parent's conversation");
+        assert_eq!(turns(answer), ["first turn", "second turn"]);
+        let none = serve(
+            &state,
+            "never-recorded",
+            &root,
+            WorkspaceOp::SessionConversation {},
+        )
+        .await
+        .expect("no recording is no turns");
+        assert!(turns(none).is_empty());
+        let unsafe_id = serve(
+            &state,
+            "../parent-1",
+            &root,
+            WorkspaceOp::SessionConversation {},
+        )
+        .await
+        .expect_err("a session id is a path component");
+        assert_eq!(unsafe_id.code, "path_refused");
+        let helper = perform(
+            &state,
+            "parent-1",
+            &root,
+            WorkspaceOp::SessionConversation {},
+        )
+        .await
+        .expect_err("the helper never reads a recording");
+        assert_eq!(helper.code, "bad_request");
+        let (kept, truncated) = newest_turns_within(
+            vec!["aaaa".to_string(), "bb".to_string(), "cc".to_string()],
+            5,
+        );
+        assert_eq!(kept, ["bb", "cc"], "the newest turns that fit are kept");
+        assert!(truncated);
+    }
+
+    /// Batch E2: a diff and a deletion act only on the session's own
+    /// snapshots, and a fork discard removes the fork and its AgentHarborFS
+    /// branch (a fork already gone is no error), never following a link in
+    /// the fork's place.
+    #[tokio::test]
+    async fn snapshot_diffs_deletions_and_fork_discards_belong_to_their_session() {
+        let outer = tempfile::tempdir().expect("outer");
+        let workspace = outer.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(workspace.join("state.txt"), b"one").expect("state");
+        let state = test_state(outer.path());
+        let root = workspace.to_string_lossy().into_owned();
+        let snapshot = |name: &str| WorkspaceOp::SnapshotCreate {
+            name: Some(name.to_string()),
+        };
+        let id_of = |result: WorkspaceResult| -> String {
+            let WorkspaceResult::Json { body_json } = result else {
+                panic!("a snapshot answers JSON");
+            };
+            serde_json::from_str::<ah_rest_api_contract::SnapshotMetadata>(&body_json)
+                .expect("snapshot metadata")
+                .id
+        };
+        let first = id_of(serve(&state, "session-a", &root, snapshot("one")).await.unwrap());
+        std::fs::write(workspace.join("state.txt"), b"two").expect("move on");
+        let second = id_of(serve(&state, "session-a", &root, snapshot("two")).await.unwrap());
+        let other = id_of(serve(&state, "session-b", &root, snapshot("b")).await.unwrap());
+
+        let diff = |id: &str, against: &str| WorkspaceOp::SnapshotDiff {
+            snapshot_id: id.to_string(),
+            against: against.to_string(),
+        };
+        let WorkspaceResult::Json { body_json } =
+            serve(&state, "session-a", &root, diff(&second, &first)).await.expect("diff")
+        else {
+            panic!("a diff answers JSON");
+        };
+        assert!(body_json.contains("state.txt"), "{body_json}");
+        for (session, id, against) in [
+            ("session-b", second.as_str(), first.as_str()),
+            ("session-a", second.as_str(), other.as_str()),
+        ] {
+            let refused = serve(&state, session, &root, diff(id, against))
+                .await
+                .expect_err("only the session's own snapshots are compared");
+            assert_eq!(refused.code, "not_found", "{refused:?}");
+        }
+        let refused = serve(
+            &state,
+            "session-b",
+            &root,
+            WorkspaceOp::SnapshotDelete {
+                snapshot_id: first.clone(),
+            },
+        )
+        .await
+        .expect_err("another session's snapshot is not deleted");
+        assert_eq!(refused.code, "not_found");
+        serve(
+            &state,
+            "session-a",
+            &root,
+            WorkspaceOp::SnapshotDelete {
+                snapshot_id: first.clone(),
+            },
+        )
+        .await
+        .expect("the session's snapshot is deleted");
+        let gone = serve(&state, "session-a", &root, diff(&second, &first))
+            .await
+            .expect_err("a deleted snapshot is gone");
+        assert_eq!(gone.code, "not_found");
+
+        let fork = WorkspaceOp::SnapshotMaterialize {
+            snapshot_id: second.clone(),
+            purpose: MaterializePurpose::Fork {
+                child_session_id: "child-1".to_string(),
+                branch_name: None,
+            },
+        };
+        serve(&state, "session-a", &root, fork).await.expect("fork");
+        let forks = outer.path().join(".ah-session-branches");
+        assert!(forks.join("child-1").join("state.txt").exists());
+        let discard = |child: &str| WorkspaceOp::ForkDiscard {
+            child_session_id: child.to_string(),
+        };
+        let discarded = |result: WorkspaceResult| -> bool {
+            let WorkspaceResult::Json { body_json } = result else {
+                panic!("a discard answers JSON");
+            };
+            serde_json::from_str::<serde_json::Value>(&body_json).unwrap()["discarded"]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(discarded(
+            serve(&state, "session-a", &root, discard("child-1")).await.expect("discard")
+        ));
+        assert!(!forks.join("child-1").exists(), "the fork is gone");
+        let service = state.snapshot_service().expect("the snapshot service");
+        let branches = service
+            .list_branches(&ah_rest_api_contract::ListAgentHarborFsBranchesQuery {
+                workspace_path: None,
+                session_id: Some("child-1".to_string()),
+            })
+            .expect("branches");
+        assert!(branches.branches.is_empty(), "the fork's branch is gone");
+        assert!(
+            !discarded(serve(&state, "session-a", &root, discard("child-1")).await.expect("again")),
+            "a fork already gone is no error"
+        );
+        let refused = serve(&state, "session-a", &root, discard("../escape"))
+            .await
+            .expect_err("a child id is a path component");
+        assert_eq!(refused.code, "path_refused");
     }
 
     #[tokio::test]
@@ -3624,6 +4375,64 @@ mod tests {
             "{refused:?}; log: {}",
             log.display()
         );
+    }
+
+    /// A service daemon (root or `ah-enroll`; here, a user daemon made to
+    /// report one) with no `agent` account and no `agent-session-user`, whose
+    /// workspace the daemon itself owns, has no session identity but its own,
+    /// so it refuses the workspace operation rather than performing it as
+    /// itself (`specs/Executor-Enrollment.md` §2.3.3).
+    #[tokio::test]
+    async fn a_service_daemon_with_no_session_identity_refuses_workspace_operations() {
+        let log = review_log("service-daemon-without-a-session-identity");
+        #[cfg(unix)]
+        if crate::server::session_identity::unix_account_named(
+            crate::server::session_identity::BUILT_IN_SESSION_ACCOUNT,
+        )
+        .is_some()
+        {
+            append_log(&log, "skipped: this host has the built-in session account");
+            return;
+        }
+        let machine = DaemonMachine::new();
+        let state = ExecutorWorkspaceState::new(machine.policy())
+            .with_snapshot_root(machine.served.join("snapshots"));
+        std::fs::create_dir_all(machine.workspace.join(".ah")).expect(".ah");
+        std::fs::write(machine.workspace.join(".ah").join("x"), "x").expect("file");
+        let answer = {
+            let _service = crate::server::session_identity::service_daemon_for_test();
+            serve(
+                &state,
+                "s",
+                &machine.workspace.to_string_lossy(),
+                op_read(".ah/x"),
+            )
+            .await
+        };
+        append_log(&log, &format!("{answer:?}"));
+        let refused = answer.expect_err("a service daemon with no session identity refuses");
+        assert_eq!(
+            refused.code,
+            ah_executor_control_proto::SESSION_IDENTITY_REFUSED_CODE,
+            "{refused:?}; log: {}",
+            log.display()
+        );
+        assert!(
+            refused.message.contains("refusing to run an agent session as"),
+            "the workspace owner (the daemon's own account) was not refused as such: \
+             {refused:?}; log: {}",
+            log.display()
+        );
+        // Control: the same daemon, as the user's own, serves the operation.
+        let served = serve(
+            &state,
+            "s",
+            &machine.workspace.to_string_lossy(),
+            op_read(".ah/x"),
+        )
+        .await;
+        append_log(&log, &format!("{served:?}"));
+        assert!(served.is_ok(), "{served:?}; log: {}", log.display());
     }
 
     /// The account this test process runs as: the daemon's own, here.

@@ -31,10 +31,11 @@
 //!   - Linux keeps them apart (`F_GETLK` never sees a `flock`), but lists
 //!     every lock in `/proc/locks` by device and inode, which is read
 //!     instead;
-//!   - elsewhere (Windows, the BSDs) a shared non-blocking lock is tried and released
-//!     at once (`std::fs::File::try_lock_shared`, `LockFileEx` as
-//!     `gofrs/flock` uses there); only there could an `agy` acquiring the
-//!     conversation in that microsecond window see it held once.
+//!   - elsewhere (Windows, the BSDs) an exclusive non-blocking lock is tried
+//!     and released at once (`std::fs::File::try_lock`, `LockFileEx` as
+//!     `gofrs/flock` uses there) — exclusive, so a holder of a shared lock
+//!     is seen too; only there could an `agy` acquiring the conversation in
+//!     that microsecond window see it held once.
 //!
 //! The lock is looked for under every data root given (the conversation's own
 //! root and every known root: an `agy` started without `--app_data_dir` that
@@ -174,10 +175,17 @@ fn probe_lock(file: &std::fs::File) -> PresenceLockState {
     }
 }
 
-/// Elsewhere: try a shared lock and release it at once.
+/// Elsewhere: try an exclusive lock and release it at once.
+///
+/// Exclusive, because only an exclusive request conflicts with **every**
+/// holder: a shared request is granted alongside another shared holder
+/// (`LockFileEx` on Windows, `flock(2)` on the BSDs), so it would report a
+/// lock held shared as unheld. It interferes no more than a shared probe
+/// would with what `agy` itself takes — an exclusive lock, which conflicts
+/// with either.
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn probe_lock(file: &std::fs::File) -> PresenceLockState {
-    match file.try_lock_shared() {
+    match file.try_lock() {
         Ok(()) => {
             let _ = file.unlock();
             PresenceLockState::Unheld

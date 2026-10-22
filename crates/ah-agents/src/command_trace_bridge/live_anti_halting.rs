@@ -1712,7 +1712,7 @@ impl LiveCommands {
                 members: Vec::new(),
                 gone_since: None,
                 stdout_probe: Some(Vec::new()),
-                exit_watch: exit_watch::ExitWatch::open(pid),
+                exit_watch: exit_watch::ExitWatch::open(pid, started_at),
                 args: args.to_vec(),
                 launch: CommandLaunch::Foreground,
                 capability: reported_agent.map(ReportedAgent::foreground_delivery),
@@ -3642,7 +3642,15 @@ fn speaks_protocol(head: &[u8], complete: bool) -> Option<bool> {
 /// Holding the handle keeps the exit code readable after the process ends,
 /// even if nothing else holds one. Elsewhere the shim reports every end (the
 /// process's exit hook and its parent's `wait` hook) and nothing is opened.
+///
+/// The handle must name **the** process monitoring started on, never just a
+/// process behind the same number: its exit ends the command. So the opened
+/// process is checked against that identity — its id, and its creation time
+/// when the inspection engine read one — exactly as [`still_running`] checks
+/// a process it inspects, and a watch that names another process is not kept.
 mod exit_watch {
+    use std::time::SystemTime;
+
     #[cfg(windows)]
     pub(super) struct ExitWatch(windows::Win32::Foundation::HANDLE);
 
@@ -3653,15 +3661,65 @@ mod exit_watch {
         /// until a check finds its pid gone.
         const STILL_ACTIVE: u32 = 259;
 
-        pub(super) fn open(pid: u32) -> Option<Self> {
+        /// Open a watch on the process `pid`, which started at `started_at`
+        /// when that is known; `None` when no such process can be opened.
+        ///
+        /// Two ways an open by id reaches another process are refused:
+        ///
+        /// * **Another id.** Windows process ids are multiples of four and
+        ///   `OpenProcess` ignores an id's two low bits, so `pid + 1` opens
+        ///   `pid`'s process (observed on Windows 11; the id is a handle-table
+        ///   index, <https://devblogs.microsoft.com/oldnewthing/20080228-00/?p=23283>).
+        ///   `GetProcessId` reads back the id the handle really names.
+        /// * **A recycled id.** A process object outlives its process while
+        ///   anything holds a handle to it, and its id is reused once nothing
+        ///   does, so the process behind `pid` now may not be the one that
+        ///   started: `GetProcessTimes`' creation time must be `started_at`.
+        pub(super) fn open(pid: u32, started_at: Option<SystemTime>) -> Option<Self> {
             use windows::Win32::Foundation::FALSE;
             use windows::Win32::System::Threading::{
-                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             };
             // SAFETY: a plain query-rights open of a process by id.
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) }
+            let watch = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) }
                 .ok()
-                .map(Self)
+                .map(Self)?;
+            // SAFETY: `watch.0` is an open process handle. A failed call
+            // answers 0, which is never `pid` (the idle process is not traced).
+            if unsafe { GetProcessId(watch.0) } != pid {
+                return None;
+            }
+            match started_at {
+                Some(started) if watch.creation_time() != Some(started) => None,
+                _ => Some(watch),
+            }
+        }
+
+        /// When the watched process was created, as `GetProcessTimes` reports
+        /// it (<https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes>).
+        pub(super) fn creation_time(&self) -> Option<SystemTime> {
+            use windows::Win32::Foundation::FILETIME;
+            let (mut created, mut exited, mut kernel, mut user) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            // SAFETY: `self.0` is an open process handle with query rights;
+            // the four out-pointers are valid, writable FILETIMEs.
+            unsafe {
+                windows::Win32::System::Threading::GetProcessTimes(
+                    self.0,
+                    &mut created,
+                    &mut exited,
+                    &mut kernel,
+                    &mut user,
+                )
+            }
+            .ok()?;
+            filetime_to_system_time(
+                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+            )
         }
 
         /// The exit code, once the process has exited.
@@ -3684,12 +3742,26 @@ mod exit_watch {
         }
     }
 
+    /// A Windows `FILETIME` value — 100-nanosecond intervals since
+    /// 1601-01-01 UTC — as a [`SystemTime`]; `None` before the Unix epoch,
+    /// which no process start is
+    /// (<https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-filetime>).
+    #[cfg(any(windows, test))]
+    fn filetime_to_system_time(intervals: u64) -> Option<SystemTime> {
+        /// 1601-01-01 to 1970-01-01, in 100-nanosecond intervals.
+        const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+        let since_epoch = intervals.checked_sub(UNIX_EPOCH_AS_FILETIME)?;
+        SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(
+            since_epoch.checked_mul(100)?,
+        ))
+    }
+
     #[cfg(not(windows))]
     pub(super) struct ExitWatch;
 
     #[cfg(not(windows))]
     impl ExitWatch {
-        pub(super) fn open(_pid: u32) -> Option<Self> {
+        pub(super) fn open(_pid: u32, _started_at: Option<SystemTime>) -> Option<Self> {
             None
         }
 
@@ -3697,11 +3769,76 @@ mod exit_watch {
             None
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The conversion lands on the documented epoch offset.
+        #[test]
+        fn filetimes_convert_from_their_1601_epoch() {
+            assert_eq!(
+                filetime_to_system_time(116_444_736_000_000_000),
+                Some(SystemTime::UNIX_EPOCH)
+            );
+            assert_eq!(
+                filetime_to_system_time(116_444_736_000_000_000 + 15),
+                Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(1_500))
+            );
+            assert_eq!(filetime_to_system_time(0), None, "before the Unix epoch");
+        }
+
+        /// A watch follows only the process monitoring started on: not one
+        /// an aliased id opens, not one whose creation time is another's —
+        /// and the process it does follow reports its exit code.
+        ///
+        /// Fails without the identity checks in [`ExitWatch::open`]: `pid + 1`
+        /// opens the child (Windows ignores an id's low two bits), and a
+        /// watch whose creation time disagrees is kept, so a command could be
+        /// ended by the exit of a process that is not it.
+        #[cfg(windows)]
+        #[test]
+        fn a_watch_follows_only_the_process_monitoring_started_on() {
+            // The child exits with a known code; `child` keeps its handle
+            // open, so its process object (and id) stay reserved for it.
+            let mut child = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "exit 7"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn cmd.exe");
+            let pid = child.id();
+            let status = child.wait().expect("wait for the child");
+            assert_eq!(status.code(), Some(7));
+
+            let watch = ExitWatch::open(pid, None).expect("a watch on the child");
+            assert_eq!(watch.exit_code(), Some(7));
+            let created = watch.creation_time().expect("the child's creation time");
+            assert!(
+                ExitWatch::open(pid, Some(created)).is_some(),
+                "the creation time the engine read is the child's"
+            );
+            for alias in [pid + 1, pid + 2, pid + 3] {
+                assert!(
+                    ExitWatch::open(alias, None).is_none(),
+                    "id {alias} must not open the process {pid}"
+                );
+            }
+            assert!(
+                ExitWatch::open(pid, Some(SystemTime::UNIX_EPOCH)).is_none(),
+                "a process created at another time is not the one monitored"
+            );
+            drop(child);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Every test that uses it is `cfg(unix)`.
+    #[cfg(unix)]
     use ah_command_trace_server::anti_halting::InteractiveBackgroundSettings;
     use std::path::Path;
 
@@ -4016,23 +4153,28 @@ mod tests {
             "a shell the host starts is the recorded command"
         );
 
-        start(
-            &mut live,
-            SUPERVISOR,
-            HOST,
-            &[
-                "/usr/bin/ah",
-                ah_proc_contain::command_supervisor::ARGUMENT,
-                "/bin/sh",
-                "-c",
-                "agent",
-            ],
-        );
-        start(&mut live, 5_002, SUPERVISOR, &["/bin/sh", "-c", "agent"]);
-        assert!(
-            monitored(&live).is_empty(),
-            "so is the recorded command behind the supervisor"
-        );
+        // The command supervisor exists only on Unix
+        // (`ah_proc_contain::command_supervisor`).
+        #[cfg(unix)]
+        {
+            start(
+                &mut live,
+                SUPERVISOR,
+                HOST,
+                &[
+                    "/usr/bin/ah",
+                    ah_proc_contain::command_supervisor::ARGUMENT,
+                    "/bin/sh",
+                    "-c",
+                    "agent",
+                ],
+            );
+            start(&mut live, 5_002, SUPERVISOR, &["/bin/sh", "-c", "agent"]);
+            assert!(
+                monitored(&live).is_empty(),
+                "so is the recorded command behind the supervisor"
+            );
+        }
 
         // The recorded agent: the shells it starts ARE its commands.
         start(&mut live, AGENT, HOST, &["/usr/bin/node", "claude.js"]);

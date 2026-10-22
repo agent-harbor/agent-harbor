@@ -1,19 +1,68 @@
----
-title: Multi-Host & Fleet Workflows
-description: End-to-end guides for running autonomous coding campaigns across local workstations, headless servers, and cloud VMs.
----
+# Workflows
 
-# Multi-Host & Fleet Workflows
+Advanced workflows for getting the most out of Agent Harbor.
 
-Agent Harbor separates **control surfaces** (your laptop, browser, phone, or chat channel) from **execution hosts** (workstations, headless Linux/macOS/Windows servers, and cloud VMs).
+## Overview
 
-Explore the workflow guides below to configure and operate your fleet:
+Agent Harbor supports sophisticated workflows for complex development tasks:
 
-| Guide                                                                   | What You Will Learn                                                                                                                    |
-| :---------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------- |
-| **[Fleet Quick Start](/guides/workflows/fleet-quick-start)**            | Log in with `ah login`, enlist a second machine, and dispatch your first remote `ah claude` session.                                   |
-| **[Enrolling Executors](/guides/workflows/enrollment)**                 | Mint capability-tagged tokens (`ah executors mint-token`) and install persistent system services with `ah enroll install`.             |
-| **[Parallel Agents & CoW Branches](/guides/workflows/parallel-agents)** | Fan out competing implementations across isolated Copy-on-Write branches (`ah branch`, `ah implement --parallel`) and compare results. |
-| **[Long-Horizon Tasks](/guides/workflows/long-horizon-tasks)**          | Run multi-hour autonomous specifications (`ah spec`, `ah plan`, `ah implement`) with anti-halting supervision and checkpoint recovery. |
-| **[Multi-OS Testing](/guides/workflows/multi-os-testing)**              | Dispatch verification runs across macOS, Linux, and Windows executors (`--requires os=...`) from a single terminal.                    |
-| **[Delegated Tasking & Chat Ops](/guides/workflows/delegated-tasking)** | Steer the C-suite Manager Agent and approve Egress/Sudo Broker requests from Slack, Discord, Telegram, Teams, or `ah voice`.           |
+| Workflow                                                   | Description                                                                                   |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| [Long-Horizon Tasks](/guides/workflows/long-horizon-tasks) | Multi-day autonomous development with status files, code review, and supervisor orchestration |
+| [Parallel Agents](/guides/workflows/parallel-agents)       | Run multiple agents simultaneously to explore different approaches                            |
+| [Multi-OS Testing](/guides/workflows/multi-os-testing)     | Validate builds and tests across Linux, macOS, and Windows                                    |
+| [Delegated Tasking](/guides/workflows/delegated-tasking)   | Break down complex tasks with supervisor-worker patterns and automated code review            |
+
+## Quick Examples
+
+### Long-Horizon Task Execution
+
+Use status files to define milestones and let agents work autonomously:
+
+```bash
+ah task create --agent claude --long-horizon --status-file ./feature.status.org
+```
+
+[Learn more about Long-Horizon Tasks](/guides/workflows/long-horizon-tasks)
+
+### Parallel Agent Execution
+
+Launch multiple agents on the same task:
+
+```bash
+ah task create --agent claude --agent codex --prompt "Implement caching layer"
+```
+
+Or multiple instances of the same agent:
+
+```bash
+ah task create --agent claude --instances 3 --prompt "Find security issues"
+```
+
+[Learn more about Parallel Agents](/guides/workflows/parallel-agents)
+
+### Multi-OS Testing
+
+Run tests across all platforms:
+
+```bash
+ah task create --agent claude --fleet cross-platform --prompt "Add feature and verify on all OS"
+```
+
+[Learn more about Multi-OS Testing](/guides/workflows/multi-os-testing)
+
+### Delegated Tasking
+
+Enable automated code review:
+
+```bash
+ah task create --agent claude --allow-delegation --prompt "Build REST API with proper security"
+```
+
+[Learn more about Delegated Tasking](/guides/workflows/delegated-tasking)
+
+### Fleet Quick Start, Host Enrollment & Programmatic Agent Supervision
+
+- [Fleet Quick Start](/guides/workflows/fleet-quick-start): Configure multi-host leader/follower clusters and dispatch tasks across OSes.
+- [Host Enrollment](/guides/workflows/enrollment): Enroll headless Linux, macOS, and Windows executors into your fleet.
+- [Using Agent Harbor from an AI Agent](/guides/agent-supervision): Supervise child agents programmatically via `IN_AGENT_SHELL`, `--detach`, and `ah session prompt`.
