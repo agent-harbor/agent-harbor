@@ -713,7 +713,7 @@ pub use chat_history::{
 /// § "Key storage").
 pub use chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
-    KeyStoreSource, UnavailableKeySource,
+    KeyStoreSource, KeystoreInteraction, UnavailableKeySource,
 };
 
 #[cfg(test)]

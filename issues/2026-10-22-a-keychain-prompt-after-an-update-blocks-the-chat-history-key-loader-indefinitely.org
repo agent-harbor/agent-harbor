@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- bounded keystore waits for the history key; the per-update prompt of ad-hoc builds is kept by decision; the vault's os-keychain unlock is not covered yet
   :recorded: 2026-10-22
   :observed_in: a Nix-built (ad-hoc-signed) =ah= on macOS, right after a flake pin bump; code cited from agent-harbor @ e3bf3fd315
   :area: =crates/ah-local-db/src/chat_history_keys.rs= (=ChatHistoryMasterKeyLoader::load_or_provision=), =crates/ah-local-db/src/chat_history.rs= (=open_with_key_source=), =crates/ah-cli/src/chat_history_cmd.rs= (=history_key_source=), =crates/ah-rest-server/src/state.rs= (=production_chat_history_keys=)

@@ -88,6 +88,14 @@ ceremony the user confirms.
 | Windows  | DPAPI, Credential Manager                               | **No.** DPAPI protects data to the user's logon credentials: any process of the same user can decrypt it ([CryptProtectData](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)). Optional entropy is just another secret to store.                                       | Options, none free: (a) **VBS enclaves**: a signed enclave inside the app's address space holds the key and releases data only after its own checks; needs Windows 11 24H2-class builds with VBS/HVCI and a Trusted Signing certificate ([VBS enclaves](https://learn.microsoft.com/windows/win32/trusted-execution/vbs-enclaves)). This is how Recall protects its store. (b) **A separate-account broker service**: the key lives in a service running as another account; it checks the caller's process image signature (Authenticode) before serving. (c) **Packaged app identity** (MSIX/AppContainer): storage isolated per package; to be verified for the daemon and CLI shapes we ship. |
 | Linux    | Secret Service (GNOME Keyring, KWallet), kernel keyring | **No.** Any client on the user's session bus can request any item once the collection is unlocked ([Secret Service API](https://specifications.freedesktop.org/secret-service-spec/latest/)).                                                                                                               | (a) **A broker running as a separate uid** (a system service) holds the key, accepts requests on a Unix socket, identifies the peer with `SO_PEERCRED` / a pidfd, and serves only when the peer's executable is a root-owned, immutable path (a `/nix/store` path of a known Agent Harbor build) and `ptrace` of it is restricted (Yama `ptrace_scope` ≥ 1, [Yama](https://www.kernel.org/doc/html/latest/admin-guide/LSM/Yama.html)). Same-user malware can then still drive the real binary (confused deputy) but cannot read the key. (b) TPM-sealed key with the broker as the only unsealer. (c) Without either, Linux meets KC-AREQ1 only through step-up (a passphrase per unlock).        |
 
+On macOS the app binding is only as stable as the binary's designated
+requirement. A Developer ID build's names its team, so updates keep their
+access. An ad-hoc-signed build (a Nix build) has its cdhash as its
+requirement, so every update is a new application to the Keychain and is
+asked again. How Agent Harbor bounds that prompt, and why it keeps the
+binding rather than trusting any application, is in
+[Encrypted-Chat-History-Database.md § Keystore prompts and updates](Encrypted-Chat-History-Database.md#keystore-prompts-and-updates).
+
 What none of these stop: malware that drives the real Agent Harbor binary or
 UI (the confused deputy, T4b-1). That is why reads are also gated by the
 daemon's grants, read budgets, step-up and audit
