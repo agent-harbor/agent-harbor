@@ -35,6 +35,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::Duration;
 
+use ah_credentials::claude_email_login::DriverProbeTrigger;
 use ah_credentials::forwarding_setup::agent::harness::{
     AgentBudget, AgentConfig, AgentTask, ApprovalMode, SetupAgentHarness,
 };
@@ -69,7 +70,8 @@ pub enum ProbeTriggerArg {
     /// The operator requests the sign-in mail (operator decision 3).
     #[default]
     Operator,
-    /// The live login driver requests it (not available yet).
+    /// The live Claude email-login driver requests it in a visible window
+    /// (`claude` profile only; needs `--account-email`).
     Driver,
 }
 
@@ -135,6 +137,8 @@ pub struct AgentPlanned {
     pub llm_model: Option<String>,
     /// `--allow-page-content-to-model`.
     pub egress_flag: bool,
+    /// `--probe-trigger`.
+    pub probe_trigger: ProbeTriggerArg,
 }
 
 /// The bounds of `--probe-timeout-seconds` (the server caps a pending
@@ -159,15 +163,27 @@ pub fn plan_agent_interactive(
     let webmail_url = options.webmail_url.clone().ok_or_else(|| {
         AgentSetupError::Invalid("--mode agent-interactive needs --webmail-url".to_string())
     })?;
-    if options.probe_trigger == ProbeTriggerArg::Driver {
-        return Err(AgentSetupError::Invalid(
-            "--probe-trigger driver needs the live email-login driver, which is not available \
-             yet; use --probe-trigger operator"
-                .to_string(),
-        ));
-    }
     let (sender_profiles, sender_domains) = resolve_sender_profiles(&options.sender_profiles)
         .map_err(|e| AgentSetupError::Invalid(e.to_string()))?;
+    if options.probe_trigger == ProbeTriggerArg::Driver {
+        // The live Claude email-login driver requests Claude's sign-in mail
+        // only, at the address Claude mails (`specs/Email-Login-Link-
+        // Forwarding.md` § "Claude Email-Login Driver (CM5)", "The Tier-2
+        // probe trigger").
+        if sender_profiles.iter().any(|p| p != "claude") {
+            return Err(AgentSetupError::Invalid(
+                "--probe-trigger driver requests Claude's sign-in mail only; use it with \
+                 --sender-profile claude, or --probe-trigger operator"
+                    .to_string(),
+            ));
+        }
+        if options.account_email.is_none() {
+            return Err(AgentSetupError::Invalid(
+                "--probe-trigger driver needs --account-email (the address Claude mails)"
+                    .to_string(),
+            ));
+        }
+    }
     let plan = AgentSetupPlan {
         surface,
         webmail_url,
@@ -222,6 +238,7 @@ pub fn plan_agent_interactive(
         account_email: options.account_email.clone(),
         llm_model: options.llm_model.clone(),
         egress_flag: options.allow_page_content_to_model,
+        probe_trigger: options.probe_trigger,
     })
 }
 
@@ -371,8 +388,23 @@ where
         .await
         .map_err(|e| anyhow::anyhow!("{e} ({})", e.code()))?;
     let browser = open_window.await?;
+    // `--probe-trigger driver`: the gate's "request a sign-in mail" question
+    // is answered by the live Claude email-login driver in its own visible
+    // window (`super::email_login::ElectronSignInMailRequester`); every other
+    // prompt still goes to the operator.
+    let requester = match (planned.probe_trigger, planned.account_email.as_deref()) {
+        (ProbeTriggerArg::Driver, Some(email)) => Some(
+            super::email_login::ElectronSignInMailRequester::production(email, operator.clone()),
+        ),
+        _ => None,
+    };
+    let trigger = requester.as_ref().map(|r| DriverProbeTrigger::new(operator, r));
+    let prompter: &dyn OperatorPrompter = match &trigger {
+        Some(trigger) => trigger,
+        None => operator,
+    };
     let outcome = drive_agent_setup(
-        planned, client, account, slug, target, &browser, operator, policy, true,
+        planned, client, account, slug, target, &browser, prompter, policy, true,
     )
     .await;
     Ok((outcome, browser))
@@ -596,6 +628,33 @@ mod tests {
                 code
             );
         }
+        // `--probe-trigger driver` (the live Claude email-login driver):
+        // accepted with the address Claude mails, for the `claude` profile
+        // only; without the address it is the refusal above.
+        let driver = plan_agent_interactive(
+            &AgentInteractiveOptions {
+                probe_trigger: ProbeTriggerArg::Driver,
+                account_email: Some("alice@mail.example.test".into()),
+                ..options()
+            },
+            false,
+        )
+        .expect("the driver may trigger the probe");
+        assert_eq!(driver.probe_trigger, ProbeTriggerArg::Driver);
+        assert_eq!(
+            plan_agent_interactive(
+                &AgentInteractiveOptions {
+                    probe_trigger: ProbeTriggerArg::Driver,
+                    account_email: Some("alice@mail.example.test".into()),
+                    sender_profiles: vec!["openai".into()],
+                    ..options()
+                },
+                false,
+            )
+            .unwrap_err()
+            .code(),
+            "invalid-request"
+        );
         // No model endpoint: refused before anything exists. With one, the
         // run names the model it uses (the deployment's default, or
         // --llm-model).

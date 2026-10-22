@@ -1,7 +1,7 @@
 ---
 title: Scoped Email One-Time Login-Link Forwarding
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-10-22
 related:
   - Credential-Automation.md
   - Credential-Minting-and-Sync.md
@@ -59,6 +59,7 @@ alternative** and its **automated multi-provider setup**:
 | Tier-1 playbooks: Fastmail, Proton Mail                                                                                           | ◐      | Fastmail (a "Send a copy to" rule per sender domain, Settings → Filters & Rules) and Proton Mail (a forwarding rule with sender conditions, accepted through the login mailbox) implemented and tested against hermetic mocks, browser only; not yet run against a real account (M23 / CM5 part C)                                                                                       |
 | Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                                                    | ◐      | Parts T2A and T2B implemented and tested against a hermetic custom web-mail (harness, tools, gate, arrival record, activation, scripted policy, and the LLM policy through the LLM API proxy; also in a headed real Chromium); the live-model evaluation and a run against a real web-mail are pending. Web-mail only ([§ 5](#5-tier-2-interactive-setup-agent-contract-cm5); M23 / CM5) |
 | Fallbacks: manual forwarding with per-provider filter text and `verify`; opt-in IMAP read                                         | ◐      | Part T2C implemented and tested hermetically (recipes from the playbooks' label tables, `--copy`, `verify` over the gate, IMAP read over an embedded IMAP server); not yet checked against a real provider ([§ 6](#6-fallbacks-cm5); M23 / CM5 part T2C)                                                                                                                                 |
+| Live Claude email-login driver (`email-forwarding login`, the orchestrator step, `--probe-trigger driver`)                        | ◐      | Implemented and tested hermetically (mock Claude-like sign-in; link, code and cross-context paths; login mailbox and IMAP read; a headed real Chromium); not yet run against claude.ai; not yet wired into `ah ask` ([§ Claude Email-Login Driver](#claude-email-login-driver-cm5); M23 / CM5)                                                                                           |
 
 ## Runtime Login-Link Flow
 
@@ -1792,8 +1793,9 @@ login-mail request:
    `purpose: probe` (`LoginMailChannel::open`; new parameter).
 2. The login mail is requested: by the operator, following the steps the harness prints (open the
    provider's sign-in page in any browser, enter the account's address, ask for the sign-in email,
-   do not open the mail's link), or, once the live Claude email-login driver of CM5 exists, by that
-   driver (`--probe-trigger driver`; operator decision 3: refused until that driver exists).
+   do not open the mail's link), or by the live Claude email-login driver (`--probe-trigger driver`,
+   for the `claude` profile with `--account-email`; operator decision 3, lifted 2026-10-22: see
+   [The Tier-2 probe trigger](#the-tier-2-probe-trigger)), which only requests the mail.
 3. The harness polls `take` until the probe window (default 10 minutes) ends. A taken probe
    passes. Its link or code is wiped at once, never shown, never followed, and audited as
    `probe`. An unused sign-in link expires at the provider; requesting one changes nothing on the
@@ -1859,8 +1861,9 @@ ah credentials email-forwarding setup <ACCOUNT> --mode agent-interactive --webma
     [--step-up-timeout-seconds <N>] [--slug <SLUG>] [--server <NAME|URL>] [--json]
 ```
 
-(Part T2A: `--surface desktop` is refused with `desktop-client-unsupported`, `--probe-trigger
-driver` until the live login driver exists, and there is no `--enable-email-autonomy`
+(Part T2A: `--surface desktop` is refused with `desktop-client-unsupported`, and there is no
+`--enable-email-autonomy`; `--probe-trigger driver` was refused until the live Claude email-login
+driver existed and is accepted since 2026-10-22, [The Tier-2 probe trigger](#the-tier-2-probe-trigger)
 — see [Part T2A implementation notes](#part-t2a-implementation-notes).)
 
 - The order is Tier 1's ([Playbook CLI](#playbook-cli)): validate the options (including the
@@ -1919,9 +1922,10 @@ Asked open in the design and decided by the operator on 2026-10-21:
    (`model-egress-not-consented`).
 2. **Approval granularity.** Committing actions only, the default; `--approve every-action` stays
    available.
-3. **Positive-probe trigger.** Operator-triggered for now (`--probe-trigger operator`). The seam for
-   the live Claude email-login driver stays: `--probe-trigger driver` is refused until that driver
-   exists.
+3. **Positive-probe trigger.** Operator-triggered by default (`--probe-trigger operator`). The seam
+   for the live Claude email-login driver stayed: `--probe-trigger driver` was refused until that
+   driver existed. Since 2026-10-22 it exists and the trigger is accepted for the `claude` profile
+   ([The Tier-2 probe trigger](#the-tier-2-probe-trigger)), as the decision foresaw.
 4. **Gate for every mode.** Not yet: `--mode manual` and `--mode playbook` registrations stay
    `active` as in M3B. Moving them to the gate is a follow-up after the Tier-1 live verification
    (a deliverable of the M23 milestone).
@@ -2261,8 +2265,9 @@ null, operatorConfirmed, positiveProbe, negativeProbe, channelState, activation}
   account, the folders and the numbers of matches and fetched messages only.
 - **Revocation.** `revoke` deletes the factor first and prints the provider-side hint; an account
   with the IMAP factor and no recorded login mailbox needs no server.
-- **Still open.** The broker's live login flow takes links from the inbox once the live Claude
-  email-login driver of CM5 exists; a check of the recipes' labels and of IMAP read against real
+- **Still open.** The live Claude email-login driver takes links from the inbox
+  (`email-forwarding login --channel imap-read`, [Claude Email-Login Driver](#claude-email-login-driver-cm5);
+  hermetic since 2026-10-22); a check of the recipes' labels and of IMAP read against real
   providers is part of the live verification.
 
 ## Threat Model and Security Invariants
@@ -2359,7 +2364,8 @@ already plans.
   than `manual`. These stay in CM5.
 - Driving the live Claude web login unattended from `ah credentials refresh`. M3B ships the seam
   that a login driver calls and drives the hermetic mock `email` login class through it. Calling
-  the seam from the live Claude flow is the rest of CM5.
+  the seam from the live Claude flow is the rest of CM5, specified in
+  [Claude Email-Login Driver (CM5)](#claude-email-login-driver-cm5).
 
 ### Who Calls What
 
@@ -2659,6 +2665,260 @@ Recorded when M3B was implemented (2026-10-18).
 the user's owner rows through the same atomic revoke. Until then, deleting a credential account
 through the CLI is the only deletion path, and it revokes.
 
+## Claude Email-Login Driver (CM5)
+
+> **Status:** ◐ Implemented and tested hermetically (Credential-Automation M23, CM5 "live Claude
+> email-login driver", 2026-10-22); not yet run against claude.ai (the M23 LIVE item
+> `M23-CLAUDE-EMAIL-LOGIN`). The labels of [Reading Claude's pages](#reading-claudes-pages) are
+> provisional until that run.
+
+Serves: CRED-AREQ4, CRED-AREQ8.
+
+When the Claude browser session of an account's Agent Browser Profile has expired, the driver signs
+that profile in again through Claude's passwordless email sign-in, with no human input unless
+Claude shows a human check. It is the "live Claude flow" that calls the `LoginMailChannel` seam
+([Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point), "Out of scope"),
+the consumer of the IMAP-read inbox ([§ 6](#6-fallbacks-cm5)), and the trigger of `--probe-trigger
+driver` ([§ 5](#5-tier-2-interactive-setup-agent-contract-cm5), operator decision 3). It drives
+the shape the [Per-Provider Login Email Survey](#per-provider-login-email-survey) records for
+Anthropic: the mail carries a magic link and a 6-digit code, and a link opened in a browser context
+other than the requesting one yields a code to enter on the requesting page.
+
+### Inputs
+
+- **The account**: a Claude account of the local registry. Other agents are refused.
+- **Its Agent Browser Profile**: `--browser-profile`, else the account's recorded
+  `browser_profile`. It must exist. A throw-away profile is never used, because the session must
+  outlive the window (`no-browser-profile`).
+- **The address Claude mails**: `--account-email`, else the profile's login expectation
+  (`loginExpectations[].username`) for the sign-in origin (`no-account-email`). It is never logged,
+  printed or reported.
+- **The email channel**: `--channel login-mailbox` (`RestLoginMailChannel` on the server the
+  account's mailbox was set up on), `--channel imap-read` (the verified `ImapLoginLinkInbox`), or
+  `auto` (the default): the login mailbox when the account has one, else the IMAP-read factor when
+  it has one, else `no-email-channel`. An IMAP-read channel still pending verification is refused
+  (`channel-refused`).
+- **The sign-in site**: `https://claude.ai` (sign-in page `/login`, signed-in page `/new`).
+  `--sign-in-url <URL>` names another `https` origin, which becomes the only origin the window
+  loads and the only one a mailed link may be on. Loopback is refused there: a loopback mock is a
+  library-level `ClaudeSignInSite::hermetic`, which only tests construct. No test contacts
+  claude.ai.
+
+### Window
+
+The window rule of [§ 4](#4-tier-1-playbook-contract-cm5) ("Visible-window requirement") applies
+unchanged. For a real site the driver runs in a headed, visible window (`ElectronSetupBrowser` over
+the managed profile, on the operator's display), and it proves the window visible before the first
+page. A hidden window exists only for a loopback mock (`FormBrowser`). The existing policy allows
+no headless mode for a real provider, so the driver has none. Unattended means "no human input",
+not "no window": an orchestrator without a display the operator can see gets `window-not-visible`
+or no window, and falls through to its interactive path.
+
+### Flow
+
+1. **Already signed in.** Load the signed-in page. If the signed-in check (step 6) passes, stop with
+   `already-signed-in`. Nothing is requested or opened.
+2. **Open.** Open a pending login on the channel with the `claude` sender profile
+   (`LoginMailChannel::open`, default window 300 seconds, 60 to 900), **before** the mail is
+   requested, so that the mail the request triggers correlates.
+3. **Request.** Load the sign-in page and clear a human check (below). When the page still waits
+   for an earlier request's code ("Check your email"), press "Use a different email" to start
+   over. Fill the email field, press "Continue with email", clear a human check (a check here
+   re-runs the step), and require the page that waits for the mail: a "Check your email" heading
+   or the code field. Anything else closes the login and fails `sign-in-page-unexpected`, naming
+   the missing label and the page path. A site that redirects the sign-in page to a signed-in page
+   fails in the same way.
+4. **Await.** Take every 2 seconds until the login's `expires_at`. Nothing held yet (`204`) means
+   wait. A gone login (`410`) means it was consumed, closed or superseded by a newer login of the
+   same mailbox (another device's re-login): fail `pending-login-gone`, never retried, nothing
+   closed, because the newer login owns the mailbox. A login the channel let expire with its
+   window counts as a timeout. A missing mailbox (`404`) fails `no-login-mailbox`; a refusal
+   (`400`, `409`) fails `channel-refused`. A transient failure (`503`, a rate limit, transport)
+   is retried until the window ends, and fails `mailbox-unavailable` only if the last take failed
+   too. When the window ends with no mail, the driver closes the login. If attempts remain
+   (`--attempts`, default 2, at most 3), it goes back to step 2 for a new login and a resend.
+   Otherwise it fails `no-login-mail`.
+5. **Complete in the same browser.**
+   - _A link_ (the mail carries one): refuse it unless it is on the site's origin (`https` for
+     production; compared as the serialized origin, so a lookalike host, a host behind userinfo,
+     an IDN homograph or another port is another origin) and carries no userinfo. Such a link is
+     not loaded at all (`link-off-origin`, whose message names the site origin, never the link).
+     Otherwise load it in the same browser, so that the provider sees the context that requested
+     the sign-in. A link that redirects off the site's origin fails `link-off-origin` as well:
+     nothing on the page it led to is read (no code is taken from it) and nothing is entered there.
+     The same rule holds for every page of the flow: the driver types the address or a code, and
+     reads a page, only on the site's origin, and a page that left it fails
+     `sign-in-page-unexpected`. (In production the Electron host also refuses actions and loads off
+     the window's origins; the driver's check does not depend on it.) A page headed "This link has expired" fails
+     `link-rejected`. A page that is the provider's answer to another browser context ("Use this
+     code to sign in") is the cross-context case: take the mail's code, else the 6-digit code in
+     one of that page's headings, load the sign-in page again (which, for the pending sign-in,
+     shows the code entry), enter it, and press "Verify" (`link-then-code`). Without any code it
+     fails `code-unavailable`.
+   - _A code only_: enter it in the code field of the requesting page, which is still the active
+     page, and press "Verify" (`code`).
+   - A rejected code ("That code didn't work") fails `code-rejected`. It is not retried, because a
+     code is single use and another attempt needs another mail.
+6. **Confirm (the authenticated probe).** Load the signed-in page. It must stay on the site's
+   origin, not be the sign-in page, be on a signed-in path (`/new`, `/chat/`, `/project/`,
+   `/settings`, the paths the Electron Claude adapter's `verifyLogin` accepts), and show
+   no email field. Otherwise the run fails `not-signed-in`. The orchestrator then runs its own
+   check as well (below).
+7. **Persist.** The session is the cookie the provider set in the browser's own profile, and the
+   managed profile keeps it. The driver reads no cookie, markup or storage: `SetupBrowser` cannot,
+   [§ 4](#4-tier-1-playbook-contract-cm5) "What the backend never reads". The CLI records in the
+   profile's `metadata.json` `authenticatedOrigins[<origin>] = {lastAuthenticatedAt, method:
+cookie-session}` and, if it is missing, the login expectation (origin and username), and it sets
+   the account's `browser_profile`. Sealing that session into the vault as a `SessionBundle` is the
+   existing collector's job over the profile ([Browser-Session-Migration.md](Browser-Session-Migration.md);
+   `ah credentials push`), unchanged. The driver does not export cookies to build one.
+8. **Close.** The take consumes the login. Every failure before the take closes the login it
+   opened. The CLI closes the window on success and on failure.
+
+Ctrl-C (CLI) or the run's `SetupCancel` cancels between steps (`cancelled`), and the open login is
+closed. The operator closing the window ends the run (`window-closed`).
+
+### Human checks and step-up
+
+Claude, or the Cloudflare interstitial in front of it, may show a human check. Its headings are
+"Verify you are human", "Just a moment" and "Checking your browser"
+(`ClaudeSignInLocators::HUMAN_CHECK_MARKERS`). The driver **never** solves, clicks or types into a
+CAPTCHA or challenge widget. In an attended run (`--step-up-timeout-seconds`, default 600, 30 to 3600) it uses the step-up pause of [§ 4](#4-tier-1-playbook-contract-cm5): it brings the window to
+the front, proves it visible again, tells the operator that the check is theirs to complete, waits
+until the page is no longer a check, and re-runs the interrupted step. A check that does not clear
+in time fails `step-up-timed-out`. An unattended run (the orchestrator under `--non-interactive`,
+or a library caller without a timeout) fails `step-up-required` at once, after closing any login
+it opened. The report lists the checks the operator completed (`stepUps`).
+
+### What is never logged
+
+The account's address, the login address and its token, the link, the code, cookies and page
+markup are never logged. Errors carry a failure code, the step and labels or paths, never a URL's
+query or fragment, and no browser message from loading the link. The `--json` report carries
+`account`, `outcome` (`signed-in` | `already-signed-in`), `shape` (`link` | `code` |
+`link-then-code`), `nonce`, `senderDomain`, `attempts`, `stepUps`, `signedInPath`, `channel` and
+`browserProfile`. The link and the code are wiped from memory after use, and
+`ResolvedLink` and `ClaudeLoginOptions` print redacted in `Debug`.
+
+### Failure codes
+
+`invalid-request`, `no-browser-profile`, `no-account-email`, `no-email-channel`,
+`hidden-window-refused`, `window-not-visible`, `window-closed`, `cancelled`,
+`sign-in-page-unexpected`, `step-up-required`, `step-up-timed-out`, `no-login-mail`,
+`pending-login-gone`, `no-login-mailbox`, `channel-refused`, `mailbox-unavailable`,
+`link-off-origin`, `link-rejected`, `code-unavailable`, `code-rejected`, `not-signed-in`,
+`browser-failed`.
+
+### Reading Claude's pages
+
+As the Tier-1 playbooks do, the driver reads by roles, accessible names, labels and heading text
+only, never by markup only a mock has (`ClaudeSignInLocators`). The email field is labelled
+"Email". The buttons are "Continue with email", "Verify" and "Use a different email". The code
+field is labelled "Verification code". The headings are "Check your email", "Use this code to sign
+in", "That code didn't work" and "This link has expired". **These are provisional** until the live
+run samples claude.ai. Every reader fails closed (`sign-in-page-unexpected`), so a label that
+changed is reported with its name and the page path and is corrected in that table, never guessed
+around.
+
+### CLI
+
+```text
+ah credentials email-forwarding login <ACCOUNT> [--browser-profile <NAME>]
+    [--account-email <EMAIL>] [--channel <auto|login-mailbox|imap-read>]
+    [--window-seconds <N>] [--attempts <N>] [--step-up-timeout-seconds <N>]
+    [--sign-in-url <URL>] [--vault-passphrase <P>] [--server <NAME|URL>] [--json]
+```
+
+Every refusal comes before a window opens or a login is opened: a non-Claude account, a missing
+profile, address or channel, `--server` with `--channel imap-read`, `--vault-passphrase` without
+it, a non-`https` or loopback `--sign-in-url`, and out-of-range numbers. On success it prints one
+line, or the JSON report with `"action": "login"`. On failure it exits non-zero with the message
+and code, and `--json` prints `{"action": "login-failed", "error": <code>, …}`. The command lives
+in the `email-forwarding` group because it is that channel's consumer. `ah credentials reauth`
+re-runs an agent's own credential acquisition, which is a different flow.
+
+### Orchestrator
+
+`LoginAcquisitionOrchestrator::with_email_login(Arc<dyn UnattendedEmailLogin>)` adds a step,
+`email-login`, after the session import and **before** both the `--non-interactive` refusal and
+the interactive login surface. The step needs nobody, unless Claude shows a human check. Its
+attempt returns `Completed`, `NotApplicable(reason)` or `Failed {code, detail}`. Only `Completed`
+followed by the runtime's own `verify_login` of the profile (the authenticated probe independent
+of the driver: the Electron `verifyLogin` in production) ends acquisition. Anything else reports
+the step and falls through, unchanged. The ah-cli implementation, `ProfileEmailLogin`, applies to
+`ChatService::Claude` only. It uses the one Claude account whose `browser_profile` is the
+profile's name (none or several: not applicable) and runs the CLI's plan with the defaults. Under
+`--non-interactive` it never waits at a human check and opens the IMAP-read factor only with
+`AH_VAULT_PASSPHRASE`, so nothing prompts. **Not yet wired** into `ah ask`'s re-acquisition path
+(`cloud_coding.rs`): that path carries no resolved configuration to find the account's server.
+Wiring it is an M23 follow-up deliverable.
+
+### The Tier-2 probe trigger
+
+`setup --mode agent-interactive --probe-trigger driver` (operator decision 3 of
+[§ 5](#5-tier-2-interactive-setup-agent-contract-cm5), lifted 2026-10-22) is accepted for the
+`claude` sender profile only and needs `--account-email`. Both refusals come before anything is
+created. The gate's positive probe opens its probe login as before. Its "request a sign-in mail"
+question (`OperatorQuestion::RequestProbeMail`) is then answered by `DriverProbeTrigger`, which
+runs step 3 only (`request_sign_in_mail`) in a second visible window over a **throw-away**
+profile. A mail request needs no session, and the web-mail window may hold the managed profile's
+lock. The probe take still wipes the mail: the driver never takes, opens or enters it. If the
+request fails, the operator is told the code and the probe fails as not requested. Every other
+prompt still goes to the operator.
+
+### Testing the driver
+
+The tests are hermetic and run with no network. The fakes are justified in each test file's
+header.
+
+- **The mock site** is `ah-cred-test-server`'s `claude_login`: a loopback Claude-like sign-in with
+  the labels above, a browser-context cookie, a mail of each shape (link and code, link only, code
+  only), the cross-context answer, a resend, a human-check interstitial, a link that redirects off the
+  site, a signed-in page, and counters. It renders no `data-*` attribute.
+- **The mail** is relayed by the test, DKIM-signed with the fixture key (or unsigned, or signed for
+  an unaligned domain): through the signed inbound message API of an in-process `ah-rest-server`
+  (SQLite) to the login address, or into the embedded IMAP server.
+- **The browsers** are `FormBrowser::with_cookies()`, the hermetic browser with a cookie jar
+  (following redirects itself, loopback only), and in one test the production
+  `ElectronSetupBrowser` (headed real Chromium over a managed profile, under
+  `./scripts/xvfb-run-test.sh`).
+- **The tests** are in `crates/ah-cli/tests/claude_email_login_m23.rs`:
+  `test_claude_email_login_link_path_over_login_mailbox`, `test_claude_email_login_code_path`,
+  `test_claude_email_login_imap_read_path`, `test_claude_email_login_times_out_and_closes`,
+  `test_claude_email_login_refuses_spoofed_mail`,
+  `test_claude_email_login_superseded_pending_login`,
+  `test_claude_email_login_step_up_pauses_for_human_check`,
+  `test_claude_email_login_never_logs_secrets`,
+  `test_probe_trigger_driver_requests_sign_in_mail` and
+  `test_real_chromium_claude_email_login_end_to_end`. The orchestrator step is covered by
+  `orchestrator_tries_email_login_before_interactive_fallback` and
+  `orchestrator_falls_through_when_email_login_does_not_sign_in`
+  (`crates/ah-cli/src/login_acquisition/tests.rs`), and the CLI refusals by
+  `plans_refuse_before_anything_opens` (`crates/ah-cli/src/credentials/email_login.rs`).
+
+### Decisions
+
+Recorded when the driver was implemented (2026-10-22). Operator review is pending.
+
+1. **Link first, in the same context.** When the mail carries a link, the driver opens it in the
+   requesting browser. This binds the session to that context, as the provider intends. The code
+   is the fallback when the mail carries no link, and the path for the provider's cross-context
+   answer.
+2. **The session stays in the profile.** The driver persists nothing itself and reads no cookie.
+   A `SessionBundle` is the existing collector's output from the managed profile, so this
+   deviates, for that reason, from the request to "persist the session as a `SessionBundle`".
+   Today the new session reaches the vault, and so other executors, at the next
+   `ah credentials push`, which seals every managed profile
+   (`reconcile_browser_profiles_into_vault`). Sealing
+   it right after a sign-in, as [Browser-Session-Migration.md](Browser-Session-Migration.md)
+   § "Collector A" describes for the refresh orchestrator, is an M23 follow-up (reviewed
+   2026-10-22).
+3. **One resend by default.** `--attempts 2`: a sign-in mail lost in transit is retried once, and
+   at most three requests are made, to stay clear of the provider's rate limits.
+4. **A visible window even unattended.** No headless mode for claude.ai, as § 4 requires for every
+   real provider (bot detection, and the operator can see what runs in their profile).
+5. **The probe trigger uses a throw-away profile** (see above).
+
 ## Planned Changes
 
 Tracked in
@@ -2712,6 +2972,13 @@ setup|status|rotate|revoke|receive`, the `LoginMailChannel` driver seam and revo
   `ImapEndpoint::examine`, `search_uids` and `fetch_peek`), tested in
   `crates/ah-cli/tests/credentials_email_forwarding.rs`; the checks against real providers are
   pending.
+- ◐ **M23 (CM5) live Claude email-login driver (2026-10-22)**: `ah_credentials::claude_email_login`
+  (`drive_claude_email_login`, `request_sign_in_mail`, `DriverProbeTrigger`), the CLI
+  `email-forwarding login` and `ProfileEmailLogin` (`crates/ah-cli/src/credentials/email_login.rs`),
+  the orchestrator step `with_email_login`, `--probe-trigger driver`, the mock
+  `ah_cred_test_server::claude_login` and `FormBrowser::with_cookies`, tested hermetically
+  ([§ Claude Email-Login Driver](#claude-email-login-driver-cm5)); the run against claude.ai and the
+  wiring into `ah ask` are pending.
 
 ---
 
@@ -2758,6 +3025,14 @@ remove` runs first.
   [`webmail/outlook.rs`](../crates/ah-cred-test-server/src/webmail/outlook.rs) and
   [`webmail/yahoo.rs`](../crates/ah-cred-test-server/src/webmail/yahoo.rs): the Outlook-on-the-web,
   Microsoft Graph and device-code mock, and the Yahoo-like mock (part B).
+- [`crates/ah-credentials/src/claude_email_login.rs`](../crates/ah-credentials/src/claude_email_login.rs):
+  the live Claude email-login driver (`ClaudeSignInSite`, `ClaudeSignInLocators`,
+  `drive_claude_email_login`, `request_sign_in_mail`, `DriverProbeTrigger`);
+  [`crates/ah-cli/src/credentials/email_login.rs`](../crates/ah-cli/src/credentials/email_login.rs):
+  `email-forwarding login`, the channel choice, `record_signed_in`, `ProfileEmailLogin` (the
+  orchestrator's `UnattendedEmailLogin`) and `ElectronSignInMailRequester`;
+  [`crates/ah-cred-test-server/src/claude_login.rs`](../crates/ah-cred-test-server/src/claude_login.rs):
+  the hermetic Claude-like sign-in site.
 
 ## Key Integration Tests
 
@@ -2814,3 +3089,7 @@ remove` runs first.
   `test_real_browser_backend_drives_mock_yahoo_end_to_end` and
   `test_real_browser_backend_repairs_offscreen_and_refuses_headless`
   (`forwarding_setup_browser_m23.rs`).
+- The live Claude email-login driver (M23 / CM5, 2026-10-22):
+  [`crates/ah-cli/tests/claude_email_login_m23.rs`](../crates/ah-cli/tests/claude_email_login_m23.rs)
+  (the ten tests of [Testing the driver](#testing-the-driver), the last one in a headed real
+  Chromium), and the orchestrator and planning tests named there.

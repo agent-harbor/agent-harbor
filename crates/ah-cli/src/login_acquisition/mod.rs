@@ -69,6 +69,8 @@ pub enum AcquisitionStep {
     StatusCheck,
     BrowserSurvey,
     SessionImport,
+    /// The unattended email sign-in (the live Claude email-login driver).
+    EmailLogin,
     BrowserSelection,
     LoginSurface,
     FinalStatusCheck,
@@ -112,6 +114,7 @@ impl ProgressReporter for StderrProgressReporter {
             AcquisitionStep::StatusCheck => "status",
             AcquisitionStep::BrowserSurvey => "survey",
             AcquisitionStep::SessionImport => "import",
+            AcquisitionStep::EmailLogin => "email-login",
             AcquisitionStep::BrowserSelection => "browser",
             AcquisitionStep::LoginSurface => "surface",
             AcquisitionStep::FinalStatusCheck => "verify",
@@ -296,8 +299,50 @@ pub trait LoginAcquisitionRuntime: Send + Sync {
     ) -> Result<InteractiveLoginResult>;
 }
 
+/// What an unattended email sign-in ([`UnattendedEmailLogin`]) ended with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmailLoginAttempt {
+    /// The driver signed the profile in (the orchestrator still re-checks
+    /// with its own `verify_login`).
+    Completed {
+        /// What happened (metadata only).
+        detail: String,
+    },
+    /// No email sign-in applies (another provider, no account bound to the
+    /// profile, no email channel).
+    NotApplicable(String),
+    /// The driver ran and failed; the stable failure code and a secret-free
+    /// message. The orchestrator falls through to its interactive path.
+    Failed {
+        /// The driver's failure code (`no-login-mail`, `step-up-required`, …).
+        code: String,
+        /// The message.
+        detail: String,
+    },
+}
+
+/// The unattended email sign-in step of [`LoginAcquisitionOrchestrator`]
+/// (`specs/Email-Login-Link-Forwarding.md` § "Claude Email-Login Driver
+/// (CM5)", "Orchestrator"): tried after the session import and before the
+/// non-interactive refusal and the interactive login. The ah-cli
+/// implementation is `credentials::email_login::ProfileEmailLogin`.
+#[async_trait]
+pub trait UnattendedEmailLogin: Send + Sync {
+    /// Try to sign `profile_path` in to `service`. `non_interactive`: nobody
+    /// is there to complete a human check, so one ends the attempt.
+    async fn attempt(
+        &self,
+        service: ChatService,
+        profile_path: &Path,
+        non_interactive: bool,
+    ) -> Result<EmailLoginAttempt>;
+}
+
 pub struct LoginAcquisitionOrchestrator<R> {
     runtime: R,
+    /// When attached, the unattended email sign-in tried before the
+    /// interactive fallback (and before the non-interactive refusal).
+    email_login: Option<Arc<dyn UnattendedEmailLogin>>,
     /// When attached, the interactive fallback tail raises a durable
     /// [`LoginRequest`] through this gateway and blocks on it, instead of driving
     /// the ad-hoc `acquire_interactively` transport inline (Interactive-Login-
@@ -315,10 +360,20 @@ impl<R> LoginAcquisitionOrchestrator<R> {
     pub fn new(runtime: R) -> Self {
         Self {
             runtime,
+            email_login: None,
             login_gateway: None,
             task_id: None,
             session_id: None,
         }
+    }
+
+    /// Attach the unattended email sign-in ([`UnattendedEmailLogin`]): when
+    /// the status check and the session import leave the profile signed
+    /// out, it is tried before the interactive login (and before
+    /// `--non-interactive` gives up).
+    pub fn with_email_login(mut self, email_login: Arc<dyn UnattendedEmailLogin>) -> Self {
+        self.email_login = Some(email_login);
+        self
     }
 
     /// Attach the durable [`LoginRequestGateway`] used to raise a `LoginRequest`
@@ -343,6 +398,85 @@ impl<R> LoginAcquisitionOrchestrator<R>
 where
     R: LoginAcquisitionRuntime,
 {
+    /// The email sign-in step of [`Self::ensure_authenticated`]: `Some`
+    /// outcome when the driver signed the profile in **and** the runtime's
+    /// own `verify_login` agrees; `None` to fall through.
+    #[allow(clippy::too_many_arguments)]
+    async fn try_email_login(
+        &self,
+        email_login: &dyn UnattendedEmailLogin,
+        service: ChatService,
+        profile_path: &Path,
+        provider_class: ProviderLoginClass,
+        imported: bool,
+        trigger: LoginAcquisitionTrigger,
+        non_interactive: bool,
+        reporter: &mut dyn ProgressReporter,
+    ) -> Result<Option<AcquisitionOutcome>> {
+        reporter.report(LoginAcquisitionProgress {
+            step: AcquisitionStep::EmailLogin,
+            state: ProgressState::Started,
+            message: Some(format!("trying the account's email sign-in for {service}")),
+        });
+        let attempt = match email_login.attempt(service, profile_path, non_interactive).await {
+            Ok(attempt) => attempt,
+            Err(error) => EmailLoginAttempt::Failed {
+                code: "email-login-error".to_string(),
+                detail: error.to_string(),
+            },
+        };
+        match attempt {
+            EmailLoginAttempt::Completed { detail } => {
+                reporter.report(LoginAcquisitionProgress {
+                    step: AcquisitionStep::EmailLogin,
+                    state: ProgressState::Succeeded,
+                    message: Some(detail),
+                });
+            }
+            EmailLoginAttempt::NotApplicable(reason) => {
+                reporter.report(LoginAcquisitionProgress {
+                    step: AcquisitionStep::EmailLogin,
+                    state: ProgressState::Skipped,
+                    message: Some(reason),
+                });
+                return Ok(None);
+            }
+            EmailLoginAttempt::Failed { code, detail } => {
+                reporter.report(LoginAcquisitionProgress {
+                    step: AcquisitionStep::EmailLogin,
+                    state: ProgressState::Failed,
+                    message: Some(format!("{code}: {detail}")),
+                });
+                return Ok(None);
+            }
+        }
+        // The authenticated probe independent of the driver: the runtime's
+        // own check of the profile.
+        let status = self.runtime.verify_login(service, profile_path).await?;
+        if !status.authenticated {
+            reporter.report(LoginAcquisitionProgress {
+                step: AcquisitionStep::FinalStatusCheck,
+                state: ProgressState::Failed,
+                message: Some(format!("after the email sign-in: status={}", status.status)),
+            });
+            return Ok(None);
+        }
+        reporter.report(LoginAcquisitionProgress {
+            step: AcquisitionStep::FinalStatusCheck,
+            state: ProgressState::Succeeded,
+            message: Some("email sign-in verified".to_string()),
+        });
+        Ok(Some(AcquisitionOutcome {
+            service,
+            profile_path: profile_path.to_path_buf(),
+            provider_class,
+            browser: None,
+            imported,
+            trigger,
+            username: status.username,
+        }))
+    }
+
     pub async fn ensure_authenticated(
         &self,
         service: ChatService,
@@ -437,6 +571,29 @@ where
             state: ProgressState::Skipped,
             message: Some(format!("status={}", post_import_status.status)),
         });
+
+        // The unattended email sign-in (the live Claude email-login driver):
+        // after the import, before the interactive surface and before the
+        // non-interactive refusal, because it needs nobody unless the
+        // provider shows a human check. Any outcome other than a verified
+        // sign-in falls through to the paths below.
+        if let Some(email_login) = self.email_login.clone() {
+            if let Some(outcome) = self
+                .try_email_login(
+                    email_login.as_ref(),
+                    service,
+                    &profile_path,
+                    provider_class,
+                    import.imported,
+                    trigger,
+                    non_interactive,
+                    reporter,
+                )
+                .await?
+            {
+                return Ok(outcome);
+            }
+        }
 
         // Fail fast under `--non-interactive`: a headless caller cannot complete
         // an interactive login surface (noVNC / local desktop), so bail with the
