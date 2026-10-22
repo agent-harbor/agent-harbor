@@ -320,7 +320,14 @@ for each session file:
     - a working directory inside a test dataset: a path with an
       `AH_test_zfs` or `AH_test_apfs` component, or under
       `.cache/agent-harbor/btrfs_mount` or `.cache/agent-harbor/fskit_mount`
-      (the filesystems of Test-Filesystem.md);
+      (the filesystems of Test-Filesystem.md), or a branch of the Windows
+      AgentHarborFS test drive, `T:\branches\<branch-id>\…` (`T:` and the
+      drive `AH_WIN_TEST_DRIVE` names on the importing host; `<branch-id>`
+      is 16 lower-case hex digits, optionally `@<letter>`). Old transcripts
+      are read offline, so whether the drive was an AgentHarborFS mount
+      cannot be checked; only this AgentHarborFS-specific shape counts, so
+      the operator's own directories on the drive are never excluded, and a
+      test session started outside a branch is not recognized;
     - a working directory inside a temporary root: `/tmp`, `/var/tmp`,
       `/dev/shm`, `/var/folders`, their `/private/…` forms, the importing
       process's own temporary directory, `…\AppData\Local\Temp` or
