@@ -1186,6 +1186,42 @@ pub(super) async fn resolve_write_target(
     ))
 }
 
+/// Whether a write that [`resolve_write_target`] matched to no row would
+/// still collide with a stored row: one holding its `session_id` (the
+/// primary key) or its `(provider, profile_name, provider_conversation_id)`
+/// (the unique index `idx_chat_sessions_provider_conv`). Such a row is one
+/// the email rule refused to match (spec §6.4: another account's
+/// conversation), so writing the session would either overwrite it or fail
+/// on the index. The bundle import plans such an entry as skipped
+/// (`account-conflict`) and `upsert_session` refuses it, both through this
+/// one check, so a dry run reports exactly what the real import does.
+pub(super) async fn unmatched_write_collides(
+    conn: &mut AnyConnection,
+    write: &WriteIdentity<'_>,
+) -> ChatHistoryResult<bool> {
+    let row = match write.provider_conversation_id {
+        Some(conversation) => {
+            sqlx::query(
+                "SELECT 1 AS one FROM chat_sessions WHERE session_id = ? \
+                 OR (provider = ? AND profile_name = ? AND provider_conversation_id = ?) LIMIT 1",
+            )
+            .bind(write.session_id)
+            .bind(write.provider)
+            .bind(write.profile_name)
+            .bind(conversation)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        None => {
+            sqlx::query("SELECT 1 AS one FROM chat_sessions WHERE session_id = ? LIMIT 1")
+                .bind(write.session_id)
+                .fetch_optional(&mut *conn)
+                .await?
+        }
+    };
+    Ok(row.is_some())
+}
+
 /// The email rule of [`resolve_write_target`], over loaded candidates.
 fn pick_write_target(
     candidates: Vec<ExistingSession>,

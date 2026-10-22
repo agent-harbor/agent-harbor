@@ -1847,18 +1847,15 @@ impl EncryptedChatHistoryStore {
         prepared: &PreparedUpsert,
     ) -> ChatHistoryResult<SyncReadStored> {
         let is_chat = prepared.session_kind == SessionKind::Chat;
-        let existing_row = sync::resolve_write_target(
-            conn,
-            &sync::WriteIdentity {
-                session_id: &req.session_id,
-                provider: &req.provider,
-                profile_name: &req.profile_name,
-                provider_conversation_id: req.provider_conversation_id.as_deref(),
-                is_chat,
-                account_email: prepared.account_email.as_deref(),
-            },
-        )
-        .await?;
+        let write_identity = sync::WriteIdentity {
+            session_id: &req.session_id,
+            provider: &req.provider,
+            profile_name: &req.profile_name,
+            provider_conversation_id: req.provider_conversation_id.as_deref(),
+            is_chat,
+            account_email: prepared.account_email.as_deref(),
+        };
+        let existing_row = sync::resolve_write_target(conn, &write_identity).await?;
         let syncs = is_chat && sync::is_sync_provider(&req.provider);
 
         if let (sync::SyncWriteMode::Read(read), Some(existing)) = (mode, &existing_row) {
@@ -1930,16 +1927,15 @@ impl EncryptedChatHistoryStore {
             }
         } else {
             // No row matches. One of another account may still hold this
-            // session id (spec §6.4: never matched); writing over it would
-            // replace that account's conversation.
-            let taken = sqlx::query("SELECT 1 AS one FROM chat_sessions WHERE session_id = ?")
-                .bind(&req.session_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .is_some();
-            if taken {
+            // session id, or this profile's conversation key (spec §6.4:
+            // never matched); writing over it would replace that account's
+            // conversation, and the unique index forbids a second row. The
+            // bundle import plans such an entry as skipped with the same
+            // check (`import_decision`), so an import reaches this only if
+            // another writer changed the store after the import planned.
+            if sync::unmatched_write_collides(conn, &write_identity).await? {
                 return Err(ChatHistoryError::InvalidArgument(format!(
-                    "session {} is stored for another account; not overwriting it",
+                    "session {} or its conversation is stored for another account; not overwriting it",
                     req.session_id
                 )));
             }

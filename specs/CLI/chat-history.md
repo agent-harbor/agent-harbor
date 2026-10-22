@@ -188,7 +188,9 @@ DESCRIPTION
   An entry is matched to the stored session of the same provider,
   conversation and account email, whatever its profile, and an entry whose
   session id a duplicate merge retired updates the session it was merged
-  into (Chat-History-Sync-State.md §6.4).
+  into (Chat-History-Sync-State.md §6.4). An entry that matches no session
+  but whose session id, or provider, profile and conversation, another
+  account's session holds is skipped as account-conflict, in a dry run too.
 
 OPTIONS
   --dry-run   Verify and report the decisions without writing.
@@ -197,14 +199,16 @@ OPTIONS
 OUTPUT
   Text: Imported history.ahh from device 75843d6f… (created
         2026-10-20T09:01:06.735Z): inserted=4 updated=0 skipped=1
-        (unchanged=0 older=0 kept-captured=1)
+        (unchanged=0 older=0 kept-captured=1 account-conflict=0)
         A dry run starts with "Would import".
   JSON: {"file", "dryRun", "sourceDevice", "recipientDevice", "createdAt",
          "sessionCount", "inserted", "updated",
-         "skipped": {"total", "unchanged", "older", "keptCaptured"},
+         "skipped": {"total", "unchanged", "older", "keptCaptured",
+                     "accountConflict"},
          "sessions": [{"sessionId", "action": "inserted" | "updated" |
                        "skipped", "reason": "unchanged" | "older" |
-                       "kept-captured" (skipped only)}]}
+                       "kept-captured" | "account-conflict"
+                       (skipped only)}]}
 ```
 
 ### Errors

@@ -1542,6 +1542,147 @@ fn e2e_sync_state_writes_resolve_to_merged_row() {
     );
 }
 
+/// Spec §6.4, writes that match no row: a bundle entry whose session id is
+/// held by another account's session (the email rule never matches it) is
+/// reported as `skipped`, `account-conflict` by `--dry-run` and by the real
+/// import alike; the real import succeeds, writes the bundle's other entry,
+/// and leaves the other account's row byte-identical.
+#[test]
+fn e2e_sync_state_import_skips_another_accounts_session() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "e2e_sync_state_import_skips_another_accounts_session",
+    );
+    let device = Device::new();
+    let other = Device::with_key([9u8; 32]);
+    let output = device.run(
+        &mut log,
+        "credentials init",
+        &["credentials", "init", "--device-name", "device-a"],
+    );
+    assert!(
+        output.status.success(),
+        "credentials init failed (see the test log)"
+    );
+    let vault_dir = other.home().join("credentials/vault");
+    std::fs::create_dir_all(&vault_dir).expect("mkdir vault");
+    std::fs::copy(
+        device.home().join("credentials/vault/umk.json"),
+        vault_dir.join("umk.json"),
+    )
+    .expect("share the wrapped UMK");
+    let shared = "chatgpt:profile-a:conv-shared";
+    let fresh = "chatgpt:profile-a:conv-fresh";
+    block_on(async {
+        let (db, store) = device.open_store().await;
+        store
+            .upsert_session(&previous_release_session(
+                shared,
+                "profile-a",
+                "conv-shared",
+                Some(AVERY),
+                "2026-10-10T10:00:00.000Z",
+                true,
+                "avery's conversation",
+            ))
+            .await
+            .expect("seed this device");
+        db.pool().close().await;
+    });
+    block_on(async {
+        let (db, store) = other.open_store().await;
+        for (id, conversation) in [(shared, "conv-shared"), (fresh, "conv-fresh")] {
+            store
+                .upsert_session(&previous_release_session(
+                    id,
+                    "profile-a",
+                    conversation,
+                    Some(BLAKE),
+                    "2026-12-01T10:00:00.000Z",
+                    true,
+                    "blake's conversation",
+                ))
+                .await
+                .expect("seed the other device");
+        }
+        db.pool().close().await;
+    });
+    let bundle = other.root.path().join("history.ahh");
+    let exported = other.run_json(
+        &mut log,
+        "export",
+        &[
+            "chat-history",
+            "export",
+            "--to-device",
+            "device-a",
+            "--output",
+            bundle.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(exported["sessionCount"], 2, "{exported}");
+    let stored = || {
+        device.rows(
+            "SELECT session_id, account_email, updated_at, last_synced_at, \
+             hex(content_hash), hex(encrypted_summary_blob), hex(encrypted_payload_blob), \
+             hex(encrypted_source_blob) FROM chat_sessions WHERE session_id = 'chatgpt:profile-a:conv-shared'",
+        )
+    };
+    let before = stored();
+    assert_eq!(before.len(), 1);
+
+    let decisions = |report: &Value| -> Vec<(String, String)> {
+        report["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .map(|s| {
+                (
+                    s["sessionId"].as_str().unwrap_or_default().to_string(),
+                    format!(
+                        "{}:{}",
+                        s["action"].as_str().unwrap_or_default(),
+                        s["reason"].as_str().unwrap_or_default()
+                    ),
+                )
+            })
+            .collect()
+    };
+    let expected = vec![
+        (fresh.to_string(), "inserted:".to_string()),
+        (shared.to_string(), "skipped:account-conflict".to_string()),
+    ];
+    let dry = device.run_json(
+        &mut log,
+        "import --dry-run",
+        &[
+            "chat-history",
+            "import",
+            bundle.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(decisions(&dry), expected, "{dry}");
+    assert_eq!(dry["skipped"]["accountConflict"], 1, "{dry}");
+    // `run_json` asserts the exit status: the real import completes.
+    let real = device.run_json(
+        &mut log,
+        "import",
+        &["chat-history", "import", bundle.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(decisions(&real), expected, "{real}");
+    assert_eq!(real["inserted"], 1, "{real}");
+    assert_eq!(real["skipped"]["accountConflict"], 1, "{real}");
+    assert_eq!(stored(), before, "the other account's row is unchanged");
+    assert_eq!(
+        device.rows("SELECT account_email FROM chat_sessions WHERE session_id = 'chatgpt:profile-a:conv-fresh'"),
+        vec![vec![Some(BLAKE.to_string())]],
+        "the bundle's other entry was written"
+    );
+}
+
 /// Spec §9 test 12: two profiles signed in to two different accounts of one
 /// provider (both in the `default` context) keep separate listings and
 /// completeness; a complete listing of one marks nothing of the other gone.

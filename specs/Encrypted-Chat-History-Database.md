@@ -1898,10 +1898,14 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
      for the same session id or provider conversation, else `bad-entry`.
 
   The first failure is reported and nothing is written. Then each entry is
-  matched to a stored session as the upsert matches it (same provider,
-  profile and provider conversation id, or the same session id), and decided,
-  for all entries before any write:
-  1. Nothing stored: **inserted**.
+  matched to a stored session as the upsert matches it (an alias resolved,
+  then the same provider and conversation id under the account-email rule,
+  whatever the profile; [Chat-History-Sync-State.md](Chat-History-Sync-State.md)
+  §6.4), and decided, for all entries before any write:
+  1. Nothing stored: **inserted**. But when a session the email rule did not
+     match (another account's) holds the entry's session id, or its
+     provider, profile and conversation id, the entry cannot be inserted
+     without overwriting that session: **skipped, account-conflict**.
   2. The stored session has a source capture and the entry has none (a
      page-scraped copy): **skipped, kept-captured**. A page-scraped copy never
      replaces a captured one.
@@ -1922,8 +1926,9 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
   decisions and writes nothing. A write that fails part-way leaves the
   entries before it written (`write-failed` names the session and how many
   were written); importing again completes the rest. Import reports
-  inserted, updated and skipped counts (unchanged, older, kept-captured) and
-  each session's decision. It does not touch the backfill cursors; a later
+  inserted, updated and skipped counts (unchanged, older, kept-captured,
+  account-conflict) and each session's decision with its skip reason. It
+  does not touch the backfill cursors; a later
   backfill on this device skips the captured conversations it received.
 
 - **Not a sync protocol.** One-way and explicit, for running a backfill

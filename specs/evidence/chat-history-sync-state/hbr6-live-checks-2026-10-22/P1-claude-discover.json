@@ -1,0 +1,102 @@
+{
+ "label": "P1",
+ "provider": "claude",
+ "mode": "discover",
+ "startedAt": "2026-10-22T01:55:41.418Z",
+ "requests": [],
+ "notes": [],
+ "sessionPath": "root",
+ "providerCookieCount": 20,
+ "pageRequestsAtLoad": [
+  {
+   "type": "mainFrame",
+   "host": "claude.ai",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:55:41.965Z",
+   "method": "GET",
+   "url": "claude.ai/edge-api/bootstrap/#617bfe72/app_start?statsig_hashing_algorithm=djb2&growthbook_format=sdk&cache_bust=1&include_system_prompts=false",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "mainFrame",
+   "host": "claude.ai",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:55:42.265Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#617bfe72/chat_conversations_v2?limit=30&offset=0&archived=false&consistency=eventual",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:55:42.513Z",
+   "method": "GET",
+   "url": "claude.ai/edge-api/bootstrap/#617bfe72/app_start?statsig_hashing_algorithm=djb2&growthbook_format=sdk&cache_bust=1&include_system_prompts=false",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "claude.ai",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:55:42.652Z",
+   "method": "POST",
+   "url": "claude.ai/cdn-cgi/challenge-platform/h/b/jsd/oneshot/#f6abf6a6/#72e98182/#c35ce2d5",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:55:42.901Z",
+   "method": "GET",
+   "url": "claude.ai/edge-api/bootstrap?statsig_hashing_algorithm=djb2&growthbook_format=sdk&cache_bust=1&include_system_prompts=false",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:55:43.076Z",
+   "method": "POST",
+   "url": "claude.ai/api/auth/logout",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "type": "mainFrame",
+   "host": "claude.ai",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:55:43.324Z",
+   "method": "GET",
+   "url": "claude.ai/edge-api/bootstrap?statsig_hashing_algorithm=djb2&growthbook_format=sdk&cache_bust=1&include_system_prompts=false",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "type": "image",
+   "host": "assets.claude.ai",
+   "status": 200
+  },
+  {
+   "type": "media",
+   "host": "assets.claude.ai",
+   "status": 206
+  },
+  {
+   "at": "2026-10-22T01:55:48.199Z",
+   "method": "GET",
+   "url": "claude.ai/edge-api/client-health/check?platform=web&bundle=#3e1ebdb7&locale=en-US",
+   "status": 200,
+   "type": "xhr"
+  }
+ ],
+ "savedAt": "2026-10-22T01:56:10.162Z",
+ "pageRequestsAfter": [],
+ "outcome": "ok",
+ "requestCount": 0
+}

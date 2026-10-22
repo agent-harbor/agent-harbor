@@ -411,7 +411,7 @@ async fn import(
 }
 
 fn print_import_report(args: &ChatHistoryImportArgs, header: &BundleHeader, report: &ImportReport) {
-    let skipped = report.unchanged + report.older + report.kept_captured;
+    let skipped = report.unchanged + report.older + report.kept_captured + report.account_conflict;
     if args.json {
         let sessions: Vec<Value> = report
             .sessions
@@ -444,13 +444,14 @@ fn print_import_report(args: &ChatHistoryImportArgs, header: &BundleHeader, repo
                     "unchanged": report.unchanged,
                     "older": report.older,
                     "keptCaptured": report.kept_captured,
+                    "accountConflict": report.account_conflict,
                 },
                 "sessions": sessions,
             })
         );
     } else {
         println!(
-            "{} {} from device {} (created {}): inserted={} updated={} skipped={} (unchanged={} older={} kept-captured={})",
+            "{} {} from device {} (created {}): inserted={} updated={} skipped={} (unchanged={} older={} kept-captured={} account-conflict={})",
             if report.dry_run {
                 "Would import"
             } else {
@@ -465,6 +466,7 @@ fn print_import_report(args: &ChatHistoryImportArgs, header: &BundleHeader, repo
             report.unchanged,
             report.older,
             report.kept_captured,
+            report.account_conflict,
         );
     }
 }
