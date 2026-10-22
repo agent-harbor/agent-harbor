@@ -463,8 +463,11 @@ fn imported_agy_account(home: &TempDir, name: &str) -> (Account, serde_json::Val
     })
 }
 
-/// Assert the import succeeded and stored the token with `access`, recorded
-/// as a rotating credential that was kept out of the vault.
+/// Assert the import succeeded and stored the token with `access`. agy signs
+/// in with a Google account, whose refresh tokens do not rotate
+/// (<https://developers.google.com/identity/protocols/oauth2#expiration>), so
+/// the account keeps an unrecorded (shareable) kind and gets none of the
+/// rotating-login notices. These devices have no vault, so nothing is sealed.
 fn assert_agy_imported(
     home: &TempDir,
     output: &std::process::Output,
@@ -475,24 +478,28 @@ fn assert_agy_imported(
     assert!(output.status.success(), "import must succeed");
     let report: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("import --json output");
-    assert_eq!(report["credential_kind"], "rotating-token");
+    assert!(
+        report["credential_kind"].is_null(),
+        "a Google login is not recorded as rotating"
+    );
     assert!(
         report["vault_object"].is_null(),
-        "a rotating import is never sealed"
+        "nothing is sealed on a device without a vault"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("--include-rotating"),
-        "the rotating notice must say how to push it"
+        !stderr.contains("--include-rotating") && !stderr.contains("rotating OAuth credential"),
+        "a Google login must not get the rotating notices"
     );
 
     let (account, stored) = imported_agy_account(home, "agy-work");
     assert_eq!(account.status, AccountStatus::Active);
-    assert_eq!(
-        account.credential_kind,
-        Some(ah_credentials::CredentialKind::RotatingToken)
-    );
+    assert_eq!(account.credential_kind, None);
     assert_eq!(stored["token"]["access_token"], access);
+    assert_eq!(
+        stored["token"]["refresh_token"],
+        "fixture-agy-refresh-token"
+    );
     assert_eq!(stored["auth_method"], "consumer");
 }
 

@@ -460,6 +460,10 @@ struct StandInAgent {
     /// Whether the recorder fuses this agent's native session files (FM1),
     /// which keeps `event_fusion` "full" without request capture.
     has_session_watcher: bool,
+    /// The agent's base-URL variables. One inherited from the caller would
+    /// give the launch an endpoint of its own, which the capture default
+    /// leaves alone, so the launch never inherits them.
+    endpoint_env: &'static [&'static str],
 }
 
 const STAND_IN_CLAUDE: StandInAgent = StandInAgent {
@@ -467,6 +471,7 @@ const STAND_IN_CLAUDE: StandInAgent = StandInAgent {
     binary_env: "AH_CLAUDE_BINARY",
     fake_env: &[("ANTHROPIC_API_KEY", "test-key-not-a-real-credential")],
     has_session_watcher: true,
+    endpoint_env: &["ANTHROPIC_BASE_URL"],
 };
 
 const STAND_IN_AMP: StandInAgent = StandInAgent {
@@ -474,6 +479,7 @@ const STAND_IN_AMP: StandInAgent = StandInAgent {
     binary_env: "AH_AMP_BINARY",
     fake_env: &[("AMP_API_KEY", "test-key-not-a-real-credential")],
     has_session_watcher: false,
+    endpoint_env: &["AMP_URL"],
 };
 
 /// What one recorded host-home launch left behind.
@@ -486,17 +492,26 @@ struct HostHomeLaunch {
 
 /// Run the wrapper's composition, `ah <agent> --no-sandbox --working-copy
 /// in-place --fs-snapshots disable --home-isolation host`, recorded to an AHR,
-/// with request capture requested, against a `fake_agent_cli` stand-in.
+/// against a `fake_agent_cli` stand-in. Request capture is left at its
+/// default: no `AH_REQUEST_CAPTURE` reaches the launch (HL4).
 ///
 /// `env` is added to the launch environment and `removed_env` taken out of it,
 /// on top of the isolation every case gets: temporary HOME (`_AH_TEST_HOME`)
-/// and `AH_HOME`, a fresh git workspace, no inherited capture overrides.
+/// and `AH_HOME`, a fresh git workspace, no inherited capture overrides and no
+/// inherited base URL for the agent.
+///
+/// With `sender`, the stand-in is a Claude Code stand-in that also sends one
+/// provider-shaped exchange: after the fake has logged its invocation, a
+/// launch that was given `ANTHROPIC_BASE_URL` runs `sender`
+/// (`https_origin_client`) against that URL, trusting only the session's MITM
+/// CA. It sends a non-inference probe and one `/v1/messages` request.
 async fn run_recorded_host_home_launch(
     ah: &Path,
     agent: &StandInAgent,
     label: &str,
     env: &[(&str, std::ffi::OsString)],
     removed_env: &[&str],
+    sender: Option<&Path>,
 ) -> HostHomeLaunch {
     let log_path = unique_test_log(&format!("{label}-{}", agent.launcher));
     let temp = tempdir().expect("tempdir");
@@ -559,6 +574,12 @@ async fn run_recorded_host_home_launch(
         },
     )
     .expect("install the stand-in agent");
+    let stand_in = match sender {
+        Some(sender) => {
+            write_request_sending_stand_in(&temp.path().join("sender"), &stand_in, sender)
+        }
+        None => stand_in,
+    };
 
     let ahr_path = temp.path().join("session.ahr");
     let mut cmd = Command::new(ah);
@@ -577,9 +598,9 @@ async fn run_recorded_host_home_launch(
         .current_dir(&workspace)
         .env(agent.binary_env, &stand_in)
         .env("AH_RECORD_OUT_FILE", &ahr_path)
-        .env("AH_REQUEST_CAPTURE", "1")
         .env("NO_COLOR", "1");
     for key in [
+        "AH_REQUEST_CAPTURE",
         "AH_REQUEST_CAPTURE_ACTIVE",
         "AH_REQUEST_CAPTURE_ROUTES",
         "AH_REQUEST_CAPTURE_ROUTE",
@@ -589,6 +610,7 @@ async fn run_recorded_host_home_launch(
         "AH_NOTIFICATION_SOCKET",
     ]
     .iter()
+    .chain(agent.endpoint_env)
     .chain(removed_env)
     {
         cmd.env_remove(key);
@@ -755,6 +777,7 @@ async fn capture_wrapper_unavailable_records_degraded_capability() {
             "installed-without-capture-helpers",
             &[("PATH", path_without_proxy.clone())],
             &no_proxy_anywhere,
+            None,
         )
         .await;
         assert_uncaptured_recording(&launch, agent, "installed-without-capture-helpers");
@@ -767,14 +790,15 @@ async fn capture_wrapper_unavailable_records_degraded_capability() {
         "configured-proxy-missing",
         &[("AH_LLM_API_PROXY_BIN", missing_proxy.into_os_string())],
         &["LLM_API_PROXY"],
+        None,
     )
     .await;
     assert_uncaptured_recording(&launch, &STAND_IN_CLAUDE, "configured-proxy-missing");
 }
 
 /// HL3 (G4): amp has no production capture route (`ampcode.com` speaks amp's
-/// own wire and is `HermeticTestOnly`), so an amp launch with capture
-/// requested and every capture helper available runs without a wrapper. Its
+/// own wire and is `HermeticTestOnly`), so an amp launch with capture on (the
+/// default) and every capture helper available runs without a wrapper. Its
 /// AHR must report exactly that: either it records a captured `LlmRequest`,
 /// or it records the degraded capability; it never claims capture without
 /// events. The stand-in sends no request, so the recording is degraded.
@@ -798,6 +822,7 @@ async fn amp_launch_reports_capture_capability_truthfully() {
             ("AH_CMDTRACE_SHIM_PATH", shim.into_os_string()),
         ],
         &["LLM_API_PROXY"],
+        None,
     )
     .await;
 
@@ -812,6 +837,155 @@ async fn amp_launch_reports_capture_capability_truthfully() {
         launch.log_path.display()
     );
     assert_uncaptured_recording(&launch, &STAND_IN_AMP, "amp-capture-requested");
+}
+
+/// HL4 (G1): request capture is on by default. `ah claude` with no capture
+/// opt-in variable at all wraps the agent in the capture proxy, and the AHR
+/// holds exactly one token-bearing `LlmRequest` with a capture capability.
+///
+/// The stand-in Claude sends its inference request to the `ANTHROPIC_BASE_URL`
+/// the wrapper gives it, as Claude Code does. `AH_REQUEST_CAPTURE_ROUTES`
+/// routes the provider host to local fixtures (a provider-shaped HTTPS
+/// upstream, and an HTTP backend for inference), so no real provider is
+/// reached; `AH_REQUEST_CAPTURE_ORIGINS` names a loopback origin so nothing
+/// resolves the real provider. Neither turns capture on.
+///
+/// Before HL4 the launch ran unwrapped: the stand-in got no base URL, sent
+/// nothing, and the AHR held no `LlmRequest`.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test]
+async fn default_capture_ahr_records_llm_request_without_opt_in_env() {
+    let ah = ah_path();
+    let proxy = llm_api_proxy_path();
+    let shim = ah_command_trace_e2e_tests::find_shim_path();
+    let helper = https_origin_client_path();
+    let temp = tempdir().expect("tempdir");
+
+    let upstream_ca = generate_ca("agent-harbor-hl4-upstream-ca").expect("generate ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &[LOOPBACK_UPSTREAM_HOST.to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join("upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+    let mut upstream = start_upstream_https(
+        upstream_ca,
+        upstream_leaf,
+        br#"{"ok":true,"source":"provider-upstream"}"#,
+    )
+    .await;
+    let case = TRANSPARENT_AHR_CASES
+        .iter()
+        .find(|case| case.agent == "claude")
+        .copied()
+        .expect("the claude capture case");
+    let (backend_addr, mut backend_rx) = start_backend_http(case.response_body.as_bytes()).await;
+    let route = format!(
+        "{}=https://{}:{},backend=http://127.0.0.1:{}",
+        case.origin_host,
+        LOOPBACK_UPSTREAM_HOST,
+        upstream.addr.port(),
+        backend_addr.port()
+    );
+
+    let launch = run_recorded_host_home_launch(
+        &ah,
+        &STAND_IN_CLAUDE,
+        "default-capture",
+        &[
+            ("AH_LLM_API_PROXY_BIN", proxy.into_os_string()),
+            ("AH_CMDTRACE_SHIM_PATH", shim.into_os_string()),
+            ("AH_REQUEST_CAPTURE_ROUTES", route.into()),
+            ("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:9".into()),
+            (
+                "AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT",
+                upstream_ca_path.into_os_string(),
+            ),
+        ],
+        &["LLM_API_PROXY"],
+        Some(&helper),
+    )
+    .await;
+    let context = format!("log={}", launch.log_path.display());
+
+    let backend = timeout(OBSERVE_TIMEOUT, backend_rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("the inference request never reached the backend; {context}"))
+        .unwrap_or_else(|| panic!("backend channel closed; {context}"));
+    assert!(
+        backend.head.starts_with("POST /v1/messages HTTP/1.1"),
+        "inference request was not routed to the backend: {}; {context}",
+        backend.head
+    );
+    let (probe, _) = upstream
+        .receive_request()
+        .await
+        .unwrap_or_else(|error| panic!("{error}; {context}"));
+    assert!(
+        probe.head.starts_with("POST /agent-harbor/non-llm-probe HTTP/1.1"),
+        "the non-inference probe was not forwarded upstream: {}; {context}",
+        probe.head
+    );
+
+    let monitoring = monitoring_capabilities(&launch.events);
+    assert_eq!(monitoring["enabled"], true, "{context}");
+    assert_eq!(
+        monitoring["llm_request_capture"], true,
+        "a default launch is captured; {context}"
+    );
+    let llm_events = llm_request_events(&launch.events);
+    assert_eq!(
+        llm_events.len(),
+        1,
+        "exactly one LlmRequest: the inference request, not the probe; {context}"
+    );
+    let usage = llm_events[0]
+        .usage
+        .as_ref()
+        .unwrap_or_else(|| panic!("the LlmRequest carries no token usage; {context}"));
+    assert_token_usage(case, usage);
+    assert_eq!(
+        launch.agent_capabilities["llm_request_capture"], true,
+        "the agent is told that its requests are captured; {context}"
+    );
+}
+
+/// Write a Claude stand-in at `dir/claude` that runs `fake` with its
+/// arguments (keeping the fake's logs and version output), and then, for a
+/// launch given `ANTHROPIC_BASE_URL`, sends one non-inference probe and one
+/// `/v1/messages` request to that URL with `sender`, trusting only the MITM
+/// CA the capture wrapper provides (`AH_RAW_TLS_MITM_CA_CERT`).
+#[cfg(unix)]
+fn write_request_sending_stand_in(dir: &Path, fake: &Path, sender: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::create_dir_all(dir).expect("create sender stand-in dir");
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let script = format!(
+        r#"#!/bin/sh
+{fake} "$@" || exit $?
+case " $* " in *" --version "*|*" -v "*) exit 0 ;; esac
+[ -n "${{ANTHROPIC_BASE_URL:-}}" ] || exit 0
+addr=${{ANTHROPIC_BASE_URL#https://}}
+addr=${{addr%%/*}}
+exec {sender} "$addr" 127.0.0.1 "${{AH_RAW_TLS_MITM_CA_CERT:?no MITM CA}}" /agent-harbor/non-llm-probe /v1/messages
+"#,
+        fake = quote(fake),
+        sender = quote(sender),
+    );
+    let path = dir.join("claude");
+    std::fs::write(&path, script).expect("write sender stand-in");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make sender stand-in executable");
+    path
+}
+
+#[cfg(not(unix))]
+fn write_request_sending_stand_in(_dir: &Path, fake: &Path, _sender: &Path) -> PathBuf {
+    fake.to_path_buf()
 }
 
 async fn run_transparent_ahr_case(

@@ -1,118 +1,132 @@
-# Under the hood
+# Architecture & Under the Hood
 
-Detailed reference for Agent Harbor: capabilities, supported agents and terminals, filesystem providers, and quick start.
+Agent Harbor is built around a three-tier distributed architecture, an executive Manager Agent layer, and an OS-native isolation and copy-on-write storage engine. This page explains how those components fit together.
 
-## Core capabilities
+## Three-Tier Topology
 
-### Sandboxed execution
-
-Every agent runs in an isolated environment:
-
-- **Read-only baseline** — Host filesystem is protected
-- **Copy-on-write overlay** — Changes are captured, never written to your actual files
-- **Sensitive areas shielded** — Credentials directories blocked by default
-- **Network isolation** — Egress disabled by default, opt-in when needed
-
-### Parallel agent execution
-
-Launch multiple agents on the same task and keep the best result:
-
-- Each agent works in its own filesystem branch
-- No conflicts between concurrent sessions
-- Compare outputs and cherry-pick the best solution
-
-### Time-travel debugging
-
-Rewind to any point in an agent's session:
-
-- **Filesystem snapshots** at logical boundaries (per command, per tool use)
-- **Branch from any snapshot** with new instructions
-- **Compare execution paths** across branches
-
-### Session recording
-
-Every session is captured for replay and analysis:
-
-- Terminal I/O recording with exact visual playback
-- Filesystem state at each snapshot point
-- Branch points for intervention
-
-## Filesystem snapshot providers
-
-| Provider      | Platform | Description                               |
-| ------------- | -------- | ----------------------------------------- |
-| ZFS           | Linux    | Native ZFS snapshots — instant, zero-copy |
-| Btrfs         | Linux    | Native Btrfs subvolume snapshots          |
-| AgentHarborFS | All      | Cross-platform userspace CoW filesystem   |
-| Git           | All      | Git worktree-based isolation (fallback)   |
-
-## Supported agents
-
-| Agent          | Mode       | Maturity     |
-| -------------- | ---------- | ------------ |
-| Claude Code    | CLI        | Production   |
-| OpenAI Codex   | CLI, Cloud | Production   |
-| GitHub Copilot | CLI        | Production   |
-| Google Gemini  | CLI        | Production   |
-| Cursor         | CLI, IDE   | Production   |
-| OpenCode       | CLI        | Experimental |
-| Amp            | CLI        | Experimental |
-
-## Supported terminal environments
-
-### Multiplexers
-
-| Multiplexer | Platform     | Stability |
-| ----------- | ------------ | --------- |
-| tmux        | Linux, macOS | Stable    |
-| zellij      | Linux, macOS | Beta      |
-| GNU Screen  | Linux, macOS | Beta      |
-
-tmux is the recommended multiplexer. Zellij and GNU Screen may have UI rendering issues.
-
-### Terminal emulators
-
-| Emulator         | Platform     |
-| ---------------- | ------------ |
-| kitty            | Linux, macOS |
-| iTerm2           | macOS        |
-| WezTerm          | Linux, macOS |
-| Tilix            | Linux        |
-| Ghostty          | macOS        |
-| Windows Terminal | Windows      |
-
-### Editor terminals
-
-| Editor | Platform     |
-| ------ | ------------ |
-| Neovim | Linux, macOS |
-| Vim    | Linux, macOS |
-| Emacs  | Linux, macOS |
-
-## Quick start
-
-### Install via Nix
-
-```bash
-nix profile install github:agent-harbor/agent-harbor-public
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│  TIER 3: PERSONAL DEVICES & CONTROL SURFACES                            │
+│  Web UI • Desktop App (macOS/Linux/Windows) • Terminal TUI (ah tui)     │
+│  Mobile PWA • Chat Bots (Slack/Discord/Teams/Telegram/Email) • ah voice │
+└───────────────────────────────────┬─────────────────────────────────────┘
+                                    │ HTTPS / WSS / ACP / OAuth2
+                                    ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  TIER 1: CENTRAL HUB (agent-harbor.com or self-hosted `ah server start`)│
+│  • REST & SSE API (/api/v1/*)         • Fleet QUIC Gateway (:4433)      │
+│  • Blind Encrypted Vault Relay        • Session & Branch Routing Table  │
+│  • In-Process SVID Certificate Auth   • Cloud VM Lifecycle Orchestrator │
+└───────────────────────────────────▲─────────────────────────────────────┘
+                                    │ Outbound mTLS QUIC (zero inbound ports)
+            ┌───────────────────────┼───────────────────────┐
+            │                       │                       │
+┌───────────┴───────────┐ ┌─────────┴───────────┐ ┌─────────┴─────────────┐
+│ TIER 2: WORKSTATION   │ │ TIER 2: BUILD HOST  │ │ TIER 2: CLOUD VM      │
+│ Enrolled via ah login │ │ Enrolled via        │ │ Auto-provisioned via  │
+│ • Local OS Sandbox    │ │ ah enroll install   │ │ ah-cloud-<provider>   │
+│ • CoW Branches        │ │ • ZFS / Btrfs CoW   │ │ • Prepared Base Image │
+│ • Secret Shield Proxy │ │ • Multi-OS Runner   │ │ • Crash-Safe TTL      │
+└───────────────────────┘ └─────────────────────┘ └───────────────────────┘
 ```
 
-### Verify installation
+### 1. Central Hub
 
-```bash
-ah health
-```
+The Central Hub is the coordination point for your organisation or personal fleet. You can use the hosted hub at `https://agent-harbor.com` or self-host the unified server binary with `ah server start`.
 
-### Start an agent
+The hub runs as a single consolidated process that owns:
 
-```bash
-ah agent start --agent claude --prompt "Add unit tests"
-```
+- **REST and SSE API**: Serves task feeds, timeline events, diffs, and terminal streams to all control surfaces.
+- **Fleet QUIC Service**: Terminates mTLS QUIC connections from enlisted executors using an internal SPIFFE Verifiable Identity Document (SVID) certificate authority.
+- **Blind Credential Vault Relay**: Synchronises client-side encrypted credential objects (`AES-256-GCM` with `Argon2id` key derivation) across authorised devices without ever possessing plaintext keys.
+- **Recording Aggregator**: Collects streaming `.ahr` (Agent Harbor Recording) events and indexes snapshot branch points.
 
-### Or launch the interactive TUI
+### 2. Enlisted Executors
 
-```bash
-ah
-```
+Executors are the machines where agents, builds, and tests actually run:
 
-See [Installation](/getting-started/installation) for detailed setup and [First Task](/getting-started/first-task) for a complete walkthrough.
+- **Personal Workstations**: When you run `ah login`, the local per-user daemon automatically self-enrols your machine as an owner-scoped executor (`source = "auto"`).
+- **Shared Servers & Headless Hosts**: Administrators mint a short-lived capability token with `ah executors mint-token --server <name>` and register the host with `ah enroll install --remote-server <url> --bootstrap-token-file <path> --unless-enrolled`.
+- **Auto-Scaled Cloud VMs**: Pluggable external adapters (`ah-cloud-aws`, `ah-cloud-gcp`, `ah-cloud-azure`, `ah-cloud-hetzner`, `ah-cloud-digitalocean`, `ah-cloud-oci`, `ah-cloud-kubernetes`, `ah-cloud-nomad`, `ah-cloud-openstack`) boot prepared `agent-harbor-base-<arch>-<version>` images with crash-safe cloud-native TTL timers and first-boot QUIC enrolment.
+
+### 3. Personal Devices as Control Surfaces
+
+Because executors maintain persistent outbound QUIC connections to the hub, you can control any session from any surface without configuring SSH tunnels or port forwarding:
+
+- **Terminal TUI (`ah tui`) & Live Attach (`ah session attach`)**: Attach directly to the live PTY of an agent running on another machine (`ah session attach <id> --split vertical`), repainting the terminal screen from scrollback.
+- **Web UI & Native Desktop App**: Inspect diffs, approve dynamic domain or `sudo` requests, scrub session recordings, and open shared session permalinks (`ah session share`).
+- **Chat & Mobile Channels**: Bind Slack, Discord, Microsoft Teams, Telegram, or Email rooms via `ah manager join` and `ah manager rooms invite`.
+- **Voice Interface (`ah voice`)**: Record, transcribe, and apply domain-dictionary correction built from the repository's Semantic Index.
+
+---
+
+## The C-Suite Manager Agent Model
+
+Rather than treating every task as an isolated code-editing prompt, Agent Harbor provides a stateless-per-turn **Manager Agent** backed by durable external state (`.ah/memory/`, `.ah/org/`, and the **Semantic Index**). Interacting with the Manager Agent works like consulting a C-suite of executives:
+
+- **VP of Engineering**: Translates product goals into specifications (`ah spec`), dependency-ordered milestone plans (`ah plan`), autonomous implementation campaigns (`ah implement`), and 12-lens fix-first code reviews (`ah review`).
+- **Chief Marketing Officer (CMO)**: Drives multi-facet market, user, and competitive discovery sweeps (`ah research new`, `ah research refine`) and manages documentation and content bundles (`ah bundle`).
+- **Chief Financial Officer (CFO)**: Tracks provider rate limits, per-session token expenditure (`ah session cost`), and cloud executor TTL ceilings.
+- **General Counsel**: Enforces repository-scoped LLM provider policies (`[repo.llm-policy]`), manifest-only triage for disjoint multi-tenant workspaces, outbound secret shielding (`--secret-shield strict`), and sandbox audit trails (`ah session audit`).
+
+See [C-Suite Manager Agent, Roles & Extensions](/features/manager-agent) for details.
+
+---
+
+## Storage, Isolation & Security Primitives
+
+### Copy-on-Write Filesystem Providers
+
+Agent Harbor isolates parallel agents using copy-on-write filesystem snapshots so each agent works at the original repository path without duplicating gigabytes of dependencies or build caches:
+
+| Provider        | Platform              | Mechanism                                                                                                                      | Best For                                          |
+| --------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------- |
+| `zfs`           | Linux, macOS          | Native ZFS snapshots and clones                                                                                                | Linux servers and workstations with ZFS pools     |
+| `btrfs`         | Linux                 | Native Btrfs subvolume snapshots                                                                                               | Linux workstations and CI hosts                   |
+| `agentharborfs` | Linux, macOS, Windows | Cross-platform CoW overlay (FUSE / FSKit / DYLD interpose / WinFsp) with APFS, Btrfs/XFS, and ReFS block cloning in eager mode | Workstations without dedicated ZFS or Btrfs pools |
+| `git`           | All                   | Git worktrees and shadow commits                                                                                               | Universal fallback on any Git repository          |
+
+See [Copy-on-Write Branches & Time Travel](/features/time-travel) and [AgentHarborFS](/agentharborfs).
+
+### Defence-in-Depth Sandboxing
+
+Every direct launcher (`ah claude`, `ah codex`, and sibling commands) enables the local OS sandbox by default:
+
+- **Filesystem**: Read-only host view with a copy-on-write workspace overlay; credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`, cloud configs) are blocked by default.
+- **Network & Egress Broker**: Outbound network access is blocked or restricted to LLM provider endpoints unless `--allow-network true` is passed or the human-approved **Egress Broker** (`--allow-dynamic-domains`) is armed.
+- **Sudo Broker**: Privileged commands are blocked unless pre-approved via `--allowed-sudo-commands <patterns>` or mediated live via `--allow-dynamic-sudo`.
+- **Outbound Secret Shielding**: Reversibly tokenises `.env` values, private keys, and declared secrets into `[AH_TKN_...]` placeholders before requests reach external LLM APIs, restoring real values on the response path.
+
+See [Sandboxing, Egress & Sudo Brokers](/features/sandboxing) and [Outbound Secret Shielding](/features/secret-shielding).
+
+---
+
+## Supported Agents and Terminal Environments
+
+### Supported Agents
+
+| Agent           | Direct Launcher              | Modes                                    |
+| --------------- | ---------------------------- | ---------------------------------------- |
+| Claude Code     | `ah claude`                  | CLI, ACP                                 |
+| OpenAI Codex    | `ah codex`                   | CLI, ACP, Cloud (`cloud-codex`)          |
+| Google Gemini   | `ah gemini`                  | CLI                                      |
+| Grok Build      | `ah grok`                    | CLI, ACP                                 |
+| GitHub Copilot  | `ah copilot`                 | CLI, Cloud (`cloud-copilot`)             |
+| Sourcegraph Amp | `ah amp`                     | CLI                                      |
+| Cursor          | `ah cursor`, `ah cursor-gui` | CLI, Desktop GUI, Cloud (`cloud-cursor`) |
+| OpenCode        | `ah opencode`                | CLI, ACP                                 |
+| Qwen Code       | `ah qwen`                    | CLI                                      |
+| Goose           | `ah goose`                   | CLI, ACP                                 |
+| Antigravity     | `ah agy`, `ah antigravity`   | CLI, Desktop GUI                         |
+
+### Supported Terminal Multiplexers and Emulators
+
+- **Multiplexers**: `tmux` (recommended, stable on Linux and macOS), `zellij` (beta), `GNU Screen` (beta).
+- **Terminal Emulators**: `kitty`, `iTerm2`, `WezTerm`, `Ghostty`, `Tilix`, `Windows Terminal`.
+- **Editor Terminals**: [Neovim / Vim](/editor-support/vim/quickstart), [Emacs](/editor-support/emacs/quickstart), [VS Code](/editor-support/vscode/quickstart).
+
+## Next Steps
+
+- Follow the [Quickstart](/getting-started/quickstart) to launch your first session.
+- Read [Direct Agent Launchers & Minimal-Impact Mode](/features/minimal-impact-mode) to use `ah <agent>` in your daily terminal workflow.
+- Explore [Multi-Host Fleet, Cloud Executors & Self-Hosting](/features/fleet-and-cloud) to connect all of your machines.

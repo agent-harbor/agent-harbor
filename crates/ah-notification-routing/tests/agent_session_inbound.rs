@@ -31,7 +31,7 @@ use ah_notification_routing::{
     AdmissionAllowlist, AgentSessionProgress, AnsweredFeedback, CallingUser, FEEDBACK_RESPONDED,
     INBOUND_MESSAGE_SOURCE, MANAGER_CORRECTED, ManagerCorrection, NO_EVENT_SEEN,
     NOTIFICATION_RESPONDED, Notification, NotificationApiState, NotificationEvent,
-    NotificationStore, Responder, SinkRegistry, TenantId, Trust, WebUiInboxSink,
+    NotificationState, NotificationStore, Responder, SinkRegistry, TenantId, Trust, WebUiInboxSink,
     notifications_router, register_inbound_message_producers,
 };
 use axum::Extension;
@@ -386,13 +386,28 @@ async fn test_a_response_reaches_the_queue_only_when_nothing_else_tells_the_agen
             )
             .await
     });
+    // Wait for the state that **means** an awaiter is blocked on it, not
+    // merely for the row to appear. `publish_and_await` persists the
+    // notification first and registers the awaiter only once the publish has
+    // walked the state machine to `AwaitingResponse`, so a response sent
+    // while it is still `Routing` or `Delivering` races the publish — which
+    // is the window `publish_and_await` documents as "the response handler
+    // will return 409 (no awaiter) until publish finishes", and which in
+    // practice answered 404 here about one run in four. Neither is the case
+    // this test is about: it asserts what happens when an awaiter consumed
+    // the response, so it has to wait until there is one.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let pending = loop {
-        if let Some(found) = store
+        match store
             .find_live_by_correlation(ORG, "xam-awaited")
             .await
             .expect("look up the awaited notification")
         {
-            break found;
+            Some(found) if found.state == NotificationState::AwaitingResponse => break found,
+            found => assert!(
+                std::time::Instant::now() < deadline,
+                "the awaited notification never reached AwaitingResponse: {found:?}"
+            ),
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     };

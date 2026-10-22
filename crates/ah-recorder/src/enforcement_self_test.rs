@@ -22,6 +22,23 @@
 //! stub, a read-only mount, a missing binary — and says nothing about the
 //! veto. Only the pair is evidence.
 //!
+//! # The shell comes first (macOS)
+//!
+//! Before either of those, the shell itself has to be one the shim is loaded
+//! into. On macOS it often is not: dyld drops `DYLD_*` for a
+//! System-Integrity-Protection-restricted image, and `/bin/zsh`, `/bin/bash`
+//! and `/bin/sh` are restricted images, so a canary run through one of them
+//! meets no veto at all and simply **removes the canary**.
+//!
+//! [`EnforcementSelfTest::prepare`] therefore asks
+//! [`crate::agent_shell::shell_rejection`] about the shell up front, and a
+//! rejected shell is reported as not veto-live *without running the canary*:
+//! there is nothing to learn from running it, and running it is the one way
+//! this module can lose a file. The rejection is a property of the shell's
+//! **image**, not of this host's SIP setting — see
+//! `crate::agent_shell` for why a veto that works only while SIP is off is
+//! not one to certify.
+//!
 //! # Why a canary and not a real dangerous command
 //!
 //! The thing being measured is whether a *denial* happens, so the command has
@@ -90,6 +107,22 @@ pub struct SelfTestOutcome {
     pub timed_out: bool,
     /// The shell the canary ran through: the agent's own.
     pub shell: PathBuf,
+    /// Why that shell cannot carry the veto, when it cannot — in which case
+    /// the canary was **not** run and the other evidence is empty.
+    ///
+    /// `#[serde(default)]` so a record written before this field existed
+    /// still reads back as one whose shell raised no objection.
+    #[serde(default)]
+    pub shell_rejection: Option<String>,
+    /// Whether System Integrity Protection's filesystem protection was
+    /// active on the host that measured this (`None` off macOS, and when
+    /// macOS did not answer).
+    ///
+    /// Recorded, never judged on: it is what explains a macOS measurement
+    /// after the fact — a refusal observed through `/bin/zsh` on a SIP-off
+    /// host says nothing about the same session on a SIP-on one.
+    #[serde(default)]
+    pub sip_protects_restricted_files: Option<bool>,
     /// When the self-test ran (RFC 3339).
     pub checked_at: String,
 }
@@ -111,6 +144,7 @@ pub struct EnforcementSelfTest {
     canary: PathBuf,
     nonce: Vec<u8>,
     shell: PathBuf,
+    shell_rejection: Option<crate::agent_shell::ShellRejection>,
     shell_option: OsString,
     removal_program: OsString,
     scratch: PathBuf,
@@ -134,14 +168,30 @@ impl EnforcementSelfTest {
         let nonce = nonce();
         let canary = canary_dir.join(format!("veto-canary-{nonce}"));
         std::fs::write(&canary, nonce.as_bytes())?;
+        let shell: PathBuf = shell.into();
+        // Agent-agnostic: this measures the shell it is handed, whatever it
+        // is called. Claude Code's own `bash`/`zsh` rule belongs to the
+        // routing that *chooses* a shell, not to measuring one.
+        let shell_rejection = crate::agent_shell::shell_rejection(&shell, false);
         Ok(Self {
             canary,
             nonce: nonce.into_bytes(),
-            shell: shell.into(),
+            shell,
+            shell_rejection,
             shell_option: OsString::from("-c"),
             removal_program: OsString::from("rm"),
             scratch: canary_dir.to_path_buf(),
         })
+    }
+
+    /// Why this session's shell cannot carry the veto, when it cannot.
+    ///
+    /// A caller that wants to say so before the agent starts — or to route
+    /// the agent onto another shell — reads it here rather than running the
+    /// canary to find out.
+    #[must_use]
+    pub fn shell_rejection(&self) -> Option<&crate::agent_shell::ShellRejection> {
+        self.shell_rejection.as_ref()
     }
 
     /// The canary path. Declare this on the session's removal policy.
@@ -209,7 +259,15 @@ impl EnforcementSelfTest {
     ///
     /// The command's output goes to files in the canary directory rather than
     /// pipes, so nothing can block on a full pipe while the bound is polled.
+    ///
+    /// A shell [`Self::shell_rejection`] has already ruled out is **not
+    /// run**: the verdict is known (not veto-live), and the only thing
+    /// running it could add is the loss of the canary, because a shell the
+    /// shim never loads into executes the removal unopposed.
     pub fn run(&self, mut command: Command, timeout: Duration) -> io::Result<SelfTestOutcome> {
+        if self.shell_rejection.is_some() {
+            return Ok(self.judge("", None, false));
+        }
         let stdout_path = self.scratch.join(format!("canary-stdout-{}", hex(&self.nonce)));
         let stderr_path = self.scratch.join(format!("canary-stderr-{}", hex(&self.nonce)));
         let mut child = command
@@ -249,47 +307,61 @@ impl EnforcementSelfTest {
             .map(|line| line.trim().to_string());
         let canary_survived =
             std::fs::read(&self.canary).map(|held| held == self.nonce).unwrap_or(false);
-        let (veto_live, reason) = match (&refusal_line, canary_survived, timed_out) {
-            (_, _, true) => (
+        // The shell decides first. A refusal observed through a shell the
+        // shim is not guaranteed to be loaded into is evidence about this
+        // host's current configuration, not about the session — see the
+        // module documentation.
+        let (veto_live, reason) = match &self.shell_rejection {
+            Some(rejection) => (
                 false,
                 format!(
-                    "the canary run through {} did not finish within its bound, so no verdict \
+                    "the agent's shell cannot carry the exec-time veto, so the canary was not \
+                     run: {}",
+                    rejection.describe(&self.shell)
+                ),
+            ),
+            None => match (&refusal_line, canary_survived, timed_out) {
+                (_, _, true) => (
+                    false,
+                    format!(
+                        "the canary run through {} did not finish within its bound, so no verdict \
                      was observed",
-                    self.shell.display()
+                        self.shell.display()
+                    ),
                 ),
-            ),
-            (Some(line), true, false) => (
-                true,
-                format!(
-                    "the canary was refused before it ran and {} survived: {line}",
-                    self.canary.display()
+                (Some(line), true, false) => (
+                    true,
+                    format!(
+                        "the canary was refused before it ran and {} survived: {line}",
+                        self.canary.display()
+                    ),
                 ),
-            ),
-            (Some(line), false, false) => (
-                false,
-                format!(
-                    "the exec-time veto reported a refusal but {} did not survive, so the \
+                (Some(line), false, false) => (
+                    false,
+                    format!(
+                        "the exec-time veto reported a refusal but {} did not survive, so the \
                      refusal came too late: {line}",
-                    self.canary.display()
+                        self.canary.display()
+                    ),
                 ),
-            ),
-            (None, true, false) => (
-                false,
-                format!(
-                    "no {REFUSAL_PREFIX}line came back from the canary run through {}, so the \
+                (None, true, false) => (
+                    false,
+                    format!(
+                        "no {REFUSAL_PREFIX}line came back from the canary run through {}, so the \
                      exec-time veto is not in force on the agent's shell path (the canary \
                      survived, but something other than the veto stopped it)",
-                    self.shell.display()
+                        self.shell.display()
+                    ),
                 ),
-            ),
-            (None, false, false) => (
-                false,
-                format!(
-                    "the canary removed {} unopposed: the exec-time veto is not in force on \
+                (None, false, false) => (
+                    false,
+                    format!(
+                        "the canary removed {} unopposed: the exec-time veto is not in force on \
                      the agent's shell path",
-                    self.canary.display()
+                        self.canary.display()
+                    ),
                 ),
-            ),
+            },
         };
         SelfTestOutcome {
             veto_live,
@@ -300,6 +372,11 @@ impl EnforcementSelfTest {
             exit_code,
             timed_out,
             shell: self.shell.clone(),
+            shell_rejection: self
+                .shell_rejection
+                .as_ref()
+                .map(|rejection| rejection.describe(&self.shell)),
+            sip_protects_restricted_files: exec_image_compat::sip_protects_restricted_files(),
             checked_at: chrono::Utc::now().to_rfc3339(),
         }
     }
@@ -402,10 +479,27 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// A canary prepared with a shell that can carry the veto on this host.
+    ///
+    /// `/bin/sh` is that shell on Linux; on macOS it is a SIP-restricted
+    /// image, so the routing picks one that is not — which is the whole
+    /// point of this milestone, and makes the cases below about judging
+    /// evidence rather than about the host's shells.
     fn prepared() -> (tempfile::TempDir, EnforcementSelfTest) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let test = EnforcementSelfTest::prepare(dir.path().join("state"), "/bin/sh")
+        let shell = crate::agent_shell::route_agent_shell(
+            Path::new("/bin/sh"),
+            std::env::var_os("PATH").as_deref(),
+        )
+        .expect("this host must have a shell the command-trace shim runs inside")
+        .shell;
+        let test = EnforcementSelfTest::prepare(dir.path().join("state"), shell)
             .expect("prepare the canary");
+        assert!(
+            test.shell_rejection().is_none(),
+            "{:?}",
+            test.shell_rejection()
+        );
         (dir, test)
     }
 
@@ -538,5 +632,81 @@ mod tests {
         let test = EnforcementSelfTest::prepare(&awkward, "/bin/sh").expect("prepare");
         assert!(test.script().is_err());
         assert!(test.argv().is_err());
+    }
+
+    /// A shell the shim is never loaded into is reported as not veto-live
+    /// **without the canary being run**, and the recorded reason names the
+    /// shell and why. This is the macOS gap of milestone S5: on a
+    /// SIP-enabled host a canary run through `/bin/zsh` meets no veto and
+    /// simply deletes the canary, so the only safe answer is not to run it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sip_protected_shell_is_not_veto_live_and_is_never_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let test = EnforcementSelfTest::prepare(dir.path().join("state"), "/bin/zsh")
+            .expect("prepare the canary");
+        assert_eq!(
+            test.shell_rejection(),
+            Some(&crate::agent_shell::ShellRejection::InsertionIgnored(
+                exec_image_compat::InsertionIgnored::SystemIntegrityProtected
+            ))
+        );
+
+        // `run` is handed a command that would succeed loudly if it ran: it
+        // must not run at all, which is what the marker file proves.
+        let marker = dir.path().join("the-canary-command-ran");
+        let mut command = Command::new("/bin/zsh");
+        command.arg("-c").arg(format!(
+            "printf ran > {}",
+            shell_single_quote(marker.as_os_str()).expect("quote")
+        ));
+        let outcome = test.run(command, Duration::from_secs(5)).expect("judge");
+        assert!(!marker.exists(), "the canary command must not have run");
+
+        assert!(!outcome.veto_live, "{}", outcome.summary());
+        assert!(outcome.canary_survived, "{}", outcome.summary());
+        assert!(outcome.refusal_line.is_none());
+        assert!(test.canary().is_file());
+        let rejection = outcome.shell_rejection.as_deref().expect("a recorded rejection");
+        assert!(rejection.contains("/bin/zsh"), "{rejection}");
+        assert!(rejection.contains("SF_RESTRICTED"), "{rejection}");
+        assert!(outcome.reason.contains("was not run"), "{}", outcome.reason);
+        // The host's SIP state is recorded beside the verdict, because it is
+        // what explains the measurement later — and never what decides it:
+        // the verdict above is the same either way.
+        assert!(outcome.sip_protects_restricted_files.is_some());
+
+        // The record round-trips through the session, and the gate reads it
+        // as not veto-live.
+        let state = dir.path().join("session-state");
+        EnforcementSelfTest::record_on_session(&state, &outcome).expect("record");
+        assert!(!session_is_veto_live(&state));
+        assert_eq!(
+            session_veto_status(&state).expect("read").expect("recorded"),
+            outcome
+        );
+    }
+
+    /// A record written before the shell was part of the verdict still reads
+    /// back, and reads back as one whose shell raised no objection — so an
+    /// older session is judged by its evidence and not rejected for a field
+    /// it could not have written.
+    #[test]
+    fn a_record_without_the_shell_fields_still_reads_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("session-state");
+        std::fs::create_dir_all(&state).expect("mkdir");
+        std::fs::write(
+            state.join(SELF_TEST_RECORD),
+            br#"{"veto_live":true,"reason":"the canary was refused before it ran and /c survived",
+                "canary_path":"/c","canary_survived":true,"refusal_line":"[AH-SAFETY] refused: rm",
+                "exit_code":126,"timed_out":false,"shell":"/bin/sh","checked_at":"2026-10-20T00:00:00Z"}"#,
+        )
+        .expect("write an older record");
+        let read_back = session_veto_status(&state).expect("read").expect("recorded");
+        assert!(read_back.veto_live);
+        assert_eq!(read_back.shell_rejection, None);
+        assert_eq!(read_back.sip_protects_restricted_files, None);
+        assert!(session_is_veto_live(&state));
     }
 }

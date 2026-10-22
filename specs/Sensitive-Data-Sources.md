@@ -470,8 +470,11 @@ and `crates/ah-ipc/src/peer.rs` with `crates/ah-ipc/src/codesign.rs` (peer
 attestation).
 
 **Data endpoints.** A data endpoint is a REST path that serves content of a
-data source. Today that is `/api/v1/chat-history` and everything under it,
-which serves two sources at once: `llm-chat-history` and `session-history`.
+data source. Today these are `/api/v1/chat-history` and everything under it,
+which serves two sources at once: `llm-chat-history` and `session-history`;
+and `/api/v1/account-limits` and everything under it, which serves the
+`account-limits` source (account names, plan tiers and credential expiry;
+[Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) § REST API).
 Every future source endpoint registers its path prefix and sources in the same
 classifier (`data_endpoint_sources`). On a single-user daemon a data endpoint
 accepts only these credentials, and answers `401` with problem type
@@ -505,8 +508,15 @@ sandbox the token is carried explicitly, like `AH_SESSION_ID`.
 **UI credentials are minted only over the control socket.** Loopback TCP is
 reachable by every local user and by browser pages, so no HTTP route mints a
 credential. A client asks the daemon's control socket (`MintUiCredential`) for
-either a **login code** (single use, valid 120 seconds) or a **GUI token**
-(valid 12 hours). The daemon answers only a peer that attests unsandboxed
+a **login code** (single use, valid 120 seconds), a **GUI token** (valid 12
+hours), or a **connection-bound GUI token**: a GUI token that the daemon
+revokes as soon as the control-socket connection that minted it closes,
+however the client ends (exit, error, Ctrl-C, a kill). A short-lived CLI
+reader of a data endpoint (`ah credentials status`) holds that connection
+open while it runs and asks for this kind, so no run leaves a live token
+behind; a 12-hour token per run would let a script that polls every 10
+seconds reach the daemon's cap of 4096 outstanding UI secrets, after which
+every mint is refused and the WebUI and GUI cannot sign in. The daemon answers only a peer that attests unsandboxed
 (`ah_ipc::PeerProcess::sandbox_attestation`: the daemon's PID namespace on
 Linux, no Seatbelt profile on macOS), which keeps sandboxed agents, which can
 reach the control socket, from minting one. On macOS the peer must also pass
@@ -514,7 +524,8 @@ the code-signature check below. Windows cannot attest a named-pipe peer yet
 (`issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`); there
 the pipe's owner-only access is the boundary until it can. The daemon keeps
 only SHA-256 digests of the secrets it issued, in memory, so a daemon restart
-signs every UI out.
+signs every UI out. The connection loop likewise keeps only the digests of
+the connection-bound tokens it must revoke.
 
 - **WebUI.** `ah webui --open` mints a login code and opens
   `/api/v1/auth/ui-login?code=…`. The exchange consumes the code, sets
@@ -562,7 +573,7 @@ executable is the daemon's own executable file. Only credential-minting
 requests require the check: the other control-socket requests are also made by
 agents inside sandboxes, which run the same signed binary and are told apart
 by the sandbox attestation instead. CLI and TUI reads of history over REST
-arrive with SDS8 and will use a credential minted the same way.
+arrive with SDS8 and will use a connection-bound GUI token minted the same way.
 
 **Session listener: the only daemon port a sandbox reaches.** The rest of the
 loopback REST API still takes the tenant-zero path, so exposing the daemon's
@@ -821,10 +832,12 @@ record is written.
 These routes are **human-UI-only** (`data_auth::is_human_ui_route`): the
 data-auth layer admits a GUI token or the WebUI cookie and nothing else, and a
 cookie on a state-changing request needs `Sec-Fetch-Site: same-origin`
-(present, not merely not cross-site). The CLI reaches them with a GUI token
-minted over the control socket, like the Electron GUI, whose main process adds
-its token to these routes as well as to the data endpoints
-(`electron-app/src/main/daemon-ui-token.ts`).
+(present, not merely not cross-site). The CLI (`ah audit data-sources`,
+`ah chat-history passphrase`) reaches them with a connection-bound GUI token
+minted over the control socket and holds that connection for the run, so a
+step-up and the change it authorizes use the same token and nothing outlives
+the command. The Electron GUI's main process adds its token to these routes as
+well as to the data endpoints (`electron-app/src/main/daemon-ui-token.ts`).
 
 **Masking.** The detectors are the Outbound Secret Shielding backstop's
 signatures and entropy heuristic (shared through
@@ -901,6 +914,11 @@ accepted:
   step-up locked out (above).
 - **Restarts.** Budgets, grants and the lockout reset when the daemon
   restarts.
+- **Other data endpoints.** Budgets, masking, `human-access` and the read
+  audit cover the two history sources. The `account-limits` data endpoint,
+  added alongside SDS6, is authenticated like every data endpoint (SDS5) but
+  is not yet budgeted, masked or audited, and `[data-sources]` does not accept
+  it as a source.
 - **Platforms.** The macOS and Windows presence prompts type-check for those
   targets but have not yet run on those platforms (pending CI and a manual
   check).

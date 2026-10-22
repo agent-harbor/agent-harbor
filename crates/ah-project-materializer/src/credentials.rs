@@ -29,7 +29,9 @@
 //! never touches the sandbox's filesystem, argv or environment: it crosses the
 //! socket only in answer to a matching request.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(unix, test))]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
@@ -158,6 +160,9 @@ pub struct ResolveScope {
 /// A URL reduced to what Git's credential protocol describes: scheme, host
 /// (with port) and path, without user info, a trailing slash or a `.git`
 /// suffix difference.
+// Only the Unix broker (and the tests) use the credential protocol helpers;
+// ungated, `-D warnings` failed the Windows build on them.
+#[cfg(any(unix, test))]
 fn credential_key(protocol: &str, host: &str, path: &str) -> String {
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
@@ -171,6 +176,7 @@ fn credential_key(protocol: &str, host: &str, path: &str) -> String {
 
 /// The [`credential_key`] of a repository URL, or `None` for a URL Git does
 /// not ask credentials for in this form (a local path, `file://`, SSH).
+#[cfg(any(unix, test))]
 fn url_key(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -185,6 +191,7 @@ fn url_key(url: &str) -> Option<String> {
 }
 
 /// The credential-cache request the broker answers: its fields.
+#[cfg(any(unix, test))]
 fn parse_request(text: &str) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::new();
     for line in text.lines() {
@@ -200,6 +207,7 @@ fn parse_request(text: &str) -> BTreeMap<String, String> {
 }
 
 /// What the broker answers for a request: the credential lines, or nothing.
+#[cfg(any(unix, test))]
 fn answer(
     request: &BTreeMap<String, String>,
     grants: &BTreeMap<String, String>,

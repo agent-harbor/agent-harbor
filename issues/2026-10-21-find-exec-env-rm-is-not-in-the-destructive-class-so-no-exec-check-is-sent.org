@@ -1,0 +1,123 @@
+#+TITLE: find -exec env rm -rf {} ; is not in the destructive class, so no ExecCheck is sent and the veto never sees it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ d116428fe; macOS 26.5.1 on m4
+  :area: crates/ah-command-trace-proto/src/exec_veto.rs (=find_removes=, =classify=)
+  :END:
+
+* Observed
+
+  =find_removes= decides whether a =find= argv is worth an =ExecCheckRequest= at all.
+  It returns true for =-delete=, and for an =-exec=/=-execdir=/=-ok=/=-okdir= whose
+  *next word* has a basename in ={rm, rmdir, unlink, shred, mv}=. The next word is
+  taken as the utility, with no allowance for a wrapper:
+
+  #+begin_example
+  find <dir> -exec env rm -rf {} \;
+  find <dir> -exec /usr/bin/env rm -rf {} \;
+  find <dir> -exec nice rm -rf {} \;
+  find <dir> -exec timeout 60 rm -rf {} \;
+  find <dir> -exec sudo rm -rf {} \;
+  #+end_example
+
+  In each of these the utility is =env= / =nice= / =timeout= / =sudo= and =rm= is its
+  argument, so =find_removes= returns false, =classify= returns =None=, and the shim
+  execs =find= with **no round trip to the policy at all**. The command then removes
+  whatever it matched. This is not a refusal the policy got wrong; it is a destructive
+  command that never reaches the veto.
+
+  The =env= spelling is the one that matters most, because the same wrapper is already
+  known to this campaign from the other side: the shim's own test drives
+  =/usr/bin/env rm -rf /= to observe =EPERM=, and that case *is* caught — but only
+  because the exec of =rm= itself is hooked, so =env= execs =rm= and the shim asks
+  about that second exec. Inside =-exec=, =find= forks and execs the wrapper directly,
+  so the same second exec happens and *is* seen. Whether the removal is actually
+  stopped therefore depends on the shim being loaded into the wrapper's process, which
+  it is for an ordinary =env= on Linux and is **not** for a SIP-protected image on
+  macOS — exactly the gap S5 exists for. The classifier's miss removes the one check
+  that does not depend on that.
+
+  Closely related and also missed: an =-exec= whose utility is a shell
+  (=-exec sh -c 'rm -rf "$1"' _ {} \;=). That one is explicitly out of scope by the
+  function's own documentation ("an =-exec= running a *script* that removes things is
+  not recognised here, but the =rm= that script execs is"), and the reasoning is the
+  same: the second exec is the safety net, and it is only a net where the shim loads.
+
+  Pre-existing. Nothing in the 2026-10-21 operand-rule change touches =find_removes=;
+  the change does now treat every =-exec= as a removing action *inside the policy*,
+  which is a different question (what the expression proves) and does not affect
+  whether the policy is consulted.
+
+  Measured by reading =find_removes= and =classify= at the revision above. Nothing was
+  executed.
+
+* Expected
+
+  [[file:../specs/Agent-Safety-Prompts.md][Agent-Safety-Prompts.md]] § "The destructive
+  class and the policy": "The first policy covers removal: =rm=, =rmdir=, =unlink=,
+  =find … -delete=, =find … -exec rm= …". A =find … -exec env rm -rf= is a
+  =find … -exec rm= with one word in front of it.
+
+  The module documentation of =exec_veto= also states the design: the class is "keyed
+  on the **basename the exec names**", and the round trip is skipped only for execs
+  outside it. An =-exec= that will remove things belongs inside it.
+
+* Evidence
+
+  Code reading at =d116428fe=, in
+  =crates/ah-command-trace-proto/src/exec_veto.rs=: =find_removes= walks the argv, and
+  on =-exec=/=-execdir=/=-ok=/=-okdir= takes =words.next()= as the utility and tests
+  =basename(utility)= against ={rm, rmdir, unlink, shred, mv}=. For
+  =find <dir> -exec env rm -rf {} \;= that word is =env=, so the match fails, the loop
+  continues, no other word is an action, and =find_removes= returns false. =classify=
+  then returns =None=, and the shim's documented contract for =None= is "exec it
+  without asking anybody".
+
+  The second-exec observation is from the shim's own test
+  (=crates/ah-command-trace-shim/tests/exec_check.rs=), which drives
+  =/usr/bin/env rm -rf /= and expects =EPERM= -- that case is caught at the =rm= exec,
+  not at the =env= one, which is the same mechanism this issue relies on as a partial
+  net and the same mechanism the macOS SIP gap removes.
+
+  Nothing was built or run for this record, and no command was executed.
+
+  A minimized reproduction for the fix: rows in
+  =find_and_git_are_classified_by_what_they_do= asserting
+  =Some(RemovalOp::Find)= for =find . -exec env rm -rf {} ;=,
+  =find . -exec nice rm -rf {} ;= and =find . -exec sh -c 'rm -rf "$1"' _ {} ;=. All
+  three answer =None= today.
+
+* Suggested direction
+
+  Two options, and they are not exclusive.
+
+  - *Widen the utility test.* Skip a known leading wrapper before reading the utility:
+    =env= (and its options and =VAR=VALUE= assignments), =nice=, =ionice=, =timeout=,
+    =stdbuf=, =sudo=, =doas=, =xargs=. This is a list, which is the kind of thing this
+    campaign has avoided elsewhere, and it will always be incomplete.
+  - *Invert the test.* Treat **every** =-exec=/=-execdir=/=-ok=/=-okdir= as putting the
+    =find= in the destructive class, and let the policy decide. The cost is a round
+    trip for every =find -exec grep=, which the function's own comment says it is
+    avoiding ("it runs on **every** exec in a session, so it has to be cheap"); the
+    round trip is one Unix-socket exchange per =find=, not per file, so the cost is
+    small and bounded. The benefit is that no wrapper spelling can escape, and it
+    matches what the policy was just changed to do on the other side of the same
+    question.
+
+  Whichever is chosen, the =find_and_git_are_classified_by_what_they_do= test in
+  =exec_veto.rs= gains rows for the wrapper spellings, and the policy side gains the
+  matching verdict rows.
+
+* Related
+
+  - [[file:2026-10-21-find-follow-is-not-treated-as-dereferencing-the-start-points.org]]:
+    the other =find= parsing gap found at the same time, in the policy rather than in
+    the classifier.
+  - milestones/2026-10-17-Agent-Safety-Prompts.milestones.org S5, § "Coverage gaps the
+    implementation must close or document" in the spec, and the macOS SIP entry: this
+    issue is one of the cases where the second-exec safety net is not a net.
+  - specs/Agent-Safety-Prompts.md § "Testing": a row for a wrapped =-exec= belongs in
+    S4's end-to-end set, where an allowed command is permitted to run.

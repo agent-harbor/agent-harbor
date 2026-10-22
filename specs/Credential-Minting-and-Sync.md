@@ -189,24 +189,36 @@ Two local stores hold credentials on a device:
 
 ### Sync Policy by Credential Tier
 
-| Credential / Factor Kind                           | Tier      | Default Sync Behavior                 | Rationale & Invariants                                                                                                                                                                                                          |
-| -------------------------------------------------- | --------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `LongLivedIssuedToken`, `StaticKey`                | Soft      | **Synced by default**                 | Stateless across machines; gives every executor immediate warm CLI launch with no refresh-token rotation conflict.                                                                                                              |
-| `BrowserSession` (`SessionBundle`, `Migratable`)   | Soft      | **Synced by default**                 | Portable cookies + `localStorage` + `IndexedDB` + `Fingerprint` ([Browser-Session-Migration.md](Browser-Session-Migration.md)); warms target browser profiles so web/chat sessions start without a login ceremony.              |
-| `RotatingToken` (Codex `auth.json`, OAuth refresh) | Soft      | **Opt-in (`--include-rotating`)**     | Synced when minted/added on a vault-enrolled device or pushed with `--include-rotating`; never by `import` (below). `mint`/`push` print `rotating_credential_warning` (single-executor use); `add` prints it when it seals one. |
-| `Totp`, `SoftTokenCredential`, `InboundAddress`    | Soft/Hard | **Synced by default (when enrolled)** | Hard renewal factors (`SecretTier::TwoFactor`) enabling any authorized executor to re-authenticate and mint a fresh soft credential unattended when the active soft credential expires.                                         |
-| `BrowserSession` (`SessionBundle`, `DeviceBound`)  | Soft      | **Structurally excluded (refused)**   | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                                 |
+| Credential / Factor Kind                               | Tier      | Default Sync Behavior                 | Rationale & Invariants                                                                                                                                                                                                          |
+| ------------------------------------------------------ | --------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LongLivedIssuedToken`, `StaticKey`                    | Soft      | **Synced by default**                 | Stateless across machines; gives every executor immediate warm CLI launch with no refresh-token rotation conflict.                                                                                                              |
+| `BrowserSession` (`SessionBundle`, `Migratable`)       | Soft      | **Synced by default**                 | Portable cookies + `localStorage` + `IndexedDB` + `Fingerprint` ([Browser-Session-Migration.md](Browser-Session-Migration.md)); warms target browser profiles so web/chat sessions start without a login ceremony.              |
+| `RotatingToken` (Codex `auth.json`, Claude/Grok OAuth) | Soft      | **Opt-in (`--include-rotating`)**     | Synced when minted/added on a vault-enrolled device or pushed with `--include-rotating`; never by `import` (below). `mint`/`push` print `rotating_credential_warning` (single-executor use); `add` prints it when it seals one. |
+| `Totp`, `SoftTokenCredential`, `InboundAddress`        | Soft/Hard | **Synced by default (when enrolled)** | Hard renewal factors (`SecretTier::TwoFactor`) enabling any authorized executor to re-authenticate and mint a fresh soft credential unattended when the active soft credential expires.                                         |
+| `BrowserSession` (`SessionBundle`, `DeviceBound`)      | Soft      | **Structurally excluded (refused)**   | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                                 |
 
 **Importing a rotating login (✓).** `ah credentials import <agent>` copies an agent's own
 interactive login into Agent Harbor. That act does not say "fan this token out to every
 executor", so an import is never an implicit opt-in:
 
 - When the imported payload carries a non-empty refresh token anywhere in it
-  (`CredentialKind::classify_deep`, which also sees nested tokens such as agy's
-  `token.refresh_token`, Grok's `<issuer>::<client>.refresh_token` and Codex's
-  `tokens.refresh_token`), the account is recorded with `credential_kind = rotating-token`.
-  A payload whose top level carries session cookies is recorded as `browser-session` and is
-  treated the same way.
+  (`CredentialKind::classify_deep`, which also sees nested tokens such as Grok's
+  `<issuer>::<client>.refresh_token` and Codex's `tokens.refresh_token`) **and the provider
+  rotates refresh tokens**, the account is recorded with `credential_kind = rotating-token`.
+  The provider decides, not the presence of the token: one table
+  (`RefreshTokenSemantics::of`, see
+  [Credential-Automation.md](Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy))
+  lists Google (agy/Antigravity, Gemini CLI) as reusable and every other provider, including
+  Codex, Claude Code's interactive login and `grok login`, as rotating. A payload whose top
+  level carries session cookies is recorded as `browser-session` and is treated the same way.
+- A Google login (agy's `token.refresh_token`, Gemini's `oauth_creds.json.refresh_token`) is
+  not rotating: Google refresh tokens are not replaced on refresh and stay valid until revoked
+  or unused for six months
+  ([Google: Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)).
+  It keeps an unrecorded kind like any other shareable import, is sealed at import on a
+  vault-enrolled device without the rotating warning, and a plain `push` uploads it. An
+  account recorded `rotating-token` by an earlier release keeps that kind until it is removed
+  and imported again.
 - Such an account is **not sealed into the vault at import**, even on a vault-enrolled
   device. The import prints `rotating_credential_warning` and a note that the account stays
   on this device unless it is pushed with `ah credentials push --include-rotating`.
@@ -416,7 +428,8 @@ email-forwarding setup|status|rotate|revoke|receive`, revocation by `ah credenti
 
 - [`crates/ah-cli/tests/vault_sync_e2e.rs`](../crates/ah-cli/tests/vault_sync_e2e.rs): verifies
   vault object sealing, blind-relay push/pull round-tripping, and registry materialization across
-  devices; `e2e_imported_rotating_logins_stay_local_until_include_rotating` and
+  devices; `e2e_imported_rotating_logins_stay_local_until_include_rotating` (Codex and
+  `grok login`), `e2e_imported_google_logins_push_without_include_rotating` (agy and Gemini) and
   `e2e_minted_long_lived_claude_token_syncs_without_include_rotating` cover the import rule above.
 - [`crates/ah-cli/tests/credentials_commands.rs`](../crates/ah-cli/tests/credentials_commands.rs):
   verifies `ah credentials mint`, `add`, `import`, `push`, `pull`, and `rotating_credential_warning`

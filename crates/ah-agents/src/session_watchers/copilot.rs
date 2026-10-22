@@ -573,7 +573,11 @@ impl CopilotSessionWatcher {
                                 }
                             }
                             Err(error) => {
-                                parse_failures.record("CopilotSessionWatcher", None, &error);
+                                parse_failures.record(
+                                    "CopilotSessionWatcher",
+                                    error.offset(),
+                                    &error,
+                                );
                             }
                         }
                     }
@@ -587,6 +591,14 @@ impl CopilotSessionWatcher {
                 }
             }
         }
+    }
+}
+
+/// Dropping a running watcher ends its watch task; see
+/// [`super::signal_watch_task_stop`].
+impl Drop for CopilotSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
     }
 }
 
@@ -659,6 +671,13 @@ impl SessionFileWatcher for CopilotSessionWatcher {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
                 Err(_) => false,
             }
+    }
+
+    /// Every byte has been read. A partial last line keeps `is_caught_up`
+    /// waiting for its newline; in a complete file that newline never comes,
+    /// so a one-shot read stops here and the partial line stays unread.
+    fn has_read_to_end(&self) -> bool {
+        super::byte_offset_reached_end(&self.session_path, self.current_offset())
     }
 }
 

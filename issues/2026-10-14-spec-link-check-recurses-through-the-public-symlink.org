@@ -39,3 +39,27 @@
 
   Enumerate tracked Markdown files without following directory symlinks,
   and distinguish local broken links from remote TLS failures.
+
+* Re-observed 2026-10-21
+
+  On =origin/agents= at 65e7af5401 (lychee from the repository's Nix dev
+  shell), =just md-links= exits 2: 132321 links, 19076 errors, nearly all
+  local file URLs under 40 repeated =specs/Public/= components (the
+  =specs/Public -> .= symlink, mode 120000, tracked since 401c94800c).
+  =scripts/lint-specs.sh= swallows that exit with the "external certificate
+  issues" message, so =just lint-specs= still exits 0.
+
+  The cycle is not the only failure. Running the same lychee command over
+  the tracked spec files only (=git ls-files -z -- 'specs/*.md' | xargs -0
+  lychee …=) checks 4482 links and still reports 53 errors: links into the
+  =platform/= submodule when it is not checked out, a few moved files, and
+  external pages. So enumerating tracked files fixes the recursion but would
+  turn md-links into a failing gate until those links are resolved, and the
+  wrapper's swallowing of the exit has to change with it.
+
+  Vale fails the same way in the same run (=vale specs= stops with
+  =EvalSymlinks: too many links= and checks nothing), and =lint-specs.sh=
+  ignores its exit (=|| true=). Run on five spec files directly, Vale reports
+  166 =Vale.Spelling= errors for ordinary technical words (=cron=,
+  =plaintext=, =liveness=), so the Vale step has not been a working check
+  for some time, not only since the symlink.

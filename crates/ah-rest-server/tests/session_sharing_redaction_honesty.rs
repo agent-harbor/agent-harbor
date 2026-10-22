@@ -862,6 +862,7 @@ fn seed_git_worktree(dir: &StdPath) {
 /// change that introduces the secret. A session's diff is what changed since
 /// its recorded baseline; without one the server refuses to reconstruct it
 /// from HEAD and answers 404.
+#[cfg(unix)]
 async fn plant_secret_change(
     store: &Arc<dyn SessionStore>,
     session_id: &str,

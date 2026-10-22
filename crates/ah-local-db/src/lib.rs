@@ -6,6 +6,8 @@
 //! This crate provides persistent storage for tasks, sessions, agent recordings,
 //! and other local state using SQLite as the backing database.
 
+pub mod account_limit_changes;
+pub mod account_limits;
 pub mod active_team;
 pub mod admission;
 pub mod binding_budgets;
@@ -157,15 +159,28 @@ pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
 /// point, Inbound Email M3B): the tenant-scoped owner rows whose mailbox ids
 /// key the tenant-less login tables.
 pub use inbound_login_mailbox_owners::{
-    ClosePendingOutcome, InboundLoginMailboxOwners, LOGIN_MAILBOX_OWNERS_TABLE, LoginMailboxChange,
+    CHANNEL_STATE_ACTIVE, CHANNEL_STATE_PENDING_VERIFICATION, ClosePendingOutcome,
+    InboundLoginMailboxOwners, LOGIN_MAILBOX_OWNERS_TABLE, LoginArrivalRow, LoginMailboxChange,
     LoginMailboxCreateOutcome, LoginMailboxOwnerRow, NewLoginMailbox, NewPendingLogin,
     RotatedAddress,
 };
 /// Shared login-mailbox state of the inbound email bridge: the login address
 /// registry, pending logins and the sealed login mail held for them.
 pub use inbound_login_mailboxes::{
-    HoldOutcome, INBOUND_LOGIN_MAIL_KEY_ENV, InboundLoginMailboxStore, LoginAddressRow,
-    LoginMailKey, LoginRequestRow, NewLoginRequest, TakeOutcome, login_token_sha256,
+    HoldOutcome, INBOUND_LOGIN_MAIL_KEY_ENV, InboundLoginMailboxStore, LOGIN_ARRIVAL_RETENTION_MS,
+    LoginAddressRow, LoginMailKey, LoginRequestRow, NewLoginRequest, TakeOutcome,
+    login_token_sha256,
+};
+
+/// Change notification for the account limits tables (in-process broadcast plus
+/// a watcher for other processes' writes), for the dashboard's SSE stream.
+pub use account_limit_changes::{AccountLimitChange, AccountLimitChanges, ChangeOrigin};
+/// The account limits dashboard store: usage-limit windows, their history,
+/// credential facts and collector bookkeeping
+/// (specs/Account-Limits-Dashboard.md).
+pub use account_limits::{
+    AccountLimitStore, CollectorStateRow, ImportReport, LatestChange, LatestWindowRow,
+    LimitObservationRow, RecordOutcome, WindowKey,
 };
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report

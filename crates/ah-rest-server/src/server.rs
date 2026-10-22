@@ -577,6 +577,23 @@ impl Server {
             );
             dependency_tasks.push(tokio::spawn(worker.run()).abort_handle());
         }
+        // Account limits (AL6): keep this device's credential expiry facts
+        // current from the registry's local metadata. Only the open server
+        // serves the account limits tables (see `account_limits_routes`).
+        if !is_real_hosted(&config) {
+            if let (Some(registry), Some(device_id)) = (
+                config.credential_registry.clone(),
+                config.account_limits_device_id.clone(),
+            ) {
+                let deriver = crate::account_limits_facts::spawn_credential_facts_deriver(
+                    std::sync::Arc::clone(&state.db),
+                    registry,
+                    device_id,
+                    ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                );
+                dependency_tasks.push(deriver.abort_handle());
+            }
+        }
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);
@@ -2485,6 +2502,9 @@ impl Server {
                 )
                 // Remote LLM proxy: open server only (`llm_proxy_routes`).
                 .merge(llm_proxy_routes())
+                // Account limits dashboard: open server only, like the proxy's
+                // tables (`account_limits_routes`).
+                .merge(account_limits_routes())
         } else {
             api_routes
         };
@@ -2632,6 +2652,10 @@ impl Server {
         if let Some(mock_state) = &state.mock_control_state {
             let mock_router = crate::mock_control::mock_control_router();
             router = router.merge(mock_router.with_state(mock_state.clone()));
+            // The account limits seeding and WebUI sign-in routes need the
+            // application state (the real store and UI auth), so they stay
+            // `Router<AppState>` and take it below (AL5).
+            router = router.merge(crate::mock_account_limits::mock_account_limits_router());
             router = router.layer(axum::middleware::from_fn_with_state(
                 mock_state.clone(),
                 crate::mock_control::mock_expectation_middleware,
@@ -3791,6 +3815,30 @@ fn llm_proxy_routes() -> Router<AppState> {
         .route(
             "/llm-proxy/registration",
             get(handlers::llm_proxy::get_registration).put(handlers::llm_proxy::put_registration),
+        )
+}
+
+/// The account limits dashboard's read-only routes, relative to `/api/v1`
+/// (`specs/Account-Limits-Dashboard.md` § REST API, milestone AL3). An SDS5 data
+/// endpoint of the `account-limits` source (`crate::data_auth`). Open server
+/// only: its tables are among the real-hosted posture's unserved tenant
+/// tables (`dependencies::REAL_HOSTED_UNSERVED_TENANT_TABLES`). Built in a
+/// function of its own, like [`llm_proxy_routes`], to keep its router
+/// temporaries out of `build_app`'s frame.
+#[inline(never)]
+fn account_limits_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/account-limits",
+            get(handlers::account_limits::list_account_limits),
+        )
+        .route(
+            "/account-limits/events",
+            get(handlers::account_limits::account_limits_events),
+        )
+        .route(
+            "/account-limits/:account_id",
+            get(handlers::account_limits::get_account_limits),
         )
 }
 

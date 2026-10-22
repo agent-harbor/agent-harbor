@@ -28,6 +28,13 @@ pub struct CreateLoginMailboxRequest {
     /// with `_` mapped to `-`; ignored under a slug-less address template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slug: Option<String>,
+    /// The channel state the mailbox starts in: `active` (the default; a
+    /// manual or playbook registration) or `pending-verification` (a Tier-2
+    /// registration, which consumes no login mail until the scope and
+    /// delivery gate activates it; `specs/Email-Login-Link-Forwarding.md`
+    /// § 5, "Activation").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_state: Option<String>,
 }
 
 /// The answer of setup (`201`) and rotate (`200`): the only responses that
@@ -86,6 +93,16 @@ pub struct LoginMailboxView {
     pub rotated_at: Option<DateTime<Utc>>,
     /// The open pending login, if any.
     pub pending_login: Option<PendingLoginSummary>,
+    /// `active` or `pending-verification` (Tier 2, until activated).
+    #[serde(default = "default_channel_state")]
+    pub channel_state: String,
+    /// When a Tier-2 mailbox was activated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated_at: Option<DateTime<Utc>>,
+}
+
+fn default_channel_state() -> String {
+    "active".to_string()
 }
 
 /// `POST /api/v1/login-mailboxes/{account}/pending-logins`: open a pending
@@ -101,6 +118,18 @@ pub struct OpenPendingLoginRequest {
     /// The login's window in seconds, 60 to 900; default 300.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<u64>,
+    /// `login` (the default) or `probe`: the Tier-2 gate's positive delivery
+    /// probe, whose link or code the take wipes and never returns. On a
+    /// mailbox in `pending-verification` a `login` with a login profile is
+    /// refused (`409 channel-not-active`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    /// With `profile` `custom-forwarding-confirmation` only: the sender
+    /// domain of a Tier-2 setup's forwarding confirmation. Refused when it
+    /// equals, contains or is contained in a login sender domain or the
+    /// deployment's mail domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_sender_domain: Option<String>,
 }
 
 /// The answer of opening a pending login (`201`).
@@ -150,6 +179,89 @@ impl std::fmt::Debug for TakePendingLoginResponse {
     }
 }
 
+/// One row of a login mailbox's arrival record
+/// (`GET /api/v1/login-mailboxes/{account}/arrivals?since=<RFC 3339>`):
+/// metadata only — no subject, body, address, link or code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginMailboxArrival {
+    /// When the message arrived.
+    pub arrived_at: DateTime<Utc>,
+    /// The DKIM-authenticated sender domain, or the `From:` domain when it
+    /// did not authenticate.
+    pub sender_domain: String,
+    /// Whether it authenticated.
+    pub authenticated: bool,
+    /// The dispatch outcome (`delivered`, or the drop reason).
+    pub outcome: String,
+}
+
+/// The positive probe of an activation's verification record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PositiveProbeRecord {
+    /// The probe login's nonce (the server checks it saw it taken).
+    pub nonce: Uuid,
+    /// `passed`.
+    pub outcome: String,
+    /// When the probe login was opened.
+    pub opened_at: DateTime<Utc>,
+    /// When it was taken.
+    pub completed_at: DateTime<Utc>,
+}
+
+/// The negative probe of an activation's verification record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NegativeProbeRecord {
+    /// The check mail's nonce (in its subject).
+    pub check_nonce: String,
+    /// `operator` or `outbound-channel`.
+    pub sent_by: String,
+    /// When it was sent: the start of the watched window.
+    pub sent_at: DateTime<Utc>,
+    /// When the operator confirmed it arrived in the account's inbox.
+    pub confirmed_at: DateTime<Utc>,
+    /// When the watched window ended.
+    pub window_ended_at: DateTime<Utc>,
+    /// `passed`.
+    pub outcome: String,
+}
+
+/// `POST /api/v1/login-mailboxes/{account}/activate`: the verification
+/// record of the Tier-2 gate (`specs/Email-Login-Link-Forwarding.md` § 5,
+/// "Activation"). No address or secret. The server checks it against what
+/// it saw itself — the probe it saw taken and the arrival record of the
+/// negative window — before it sets the mailbox `active`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActivateLoginMailboxRequest {
+    /// `agent-interactive`.
+    pub mode: String,
+    /// The login sender profiles the rule forwards.
+    pub sender_profiles: Vec<String>,
+    /// The setup-scoped forwarding-confirmation sender domain, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_sender_domain: Option<String>,
+    /// SHA-256 (hex) of the rule text the harness read, the address
+    /// redacted.
+    pub rule_digest: String,
+    /// Whether the operator confirmed the harness-read summary.
+    pub operator_confirmed: bool,
+    /// The positive probe.
+    pub positive_probe: PositiveProbeRecord,
+    /// The negative probe.
+    pub negative_probe: NegativeProbeRecord,
+    /// When the agent run started.
+    pub started_at: DateTime<Utc>,
+    /// When the gate completed.
+    pub completed_at: DateTime<Utc>,
+}
+
 /// Problem types of the login-mailbox routes: each is the last path segment
 /// of the problem document's `type`
 /// (`https://docs.example.com/errors/<code>`).
@@ -184,6 +296,19 @@ pub mod login_mailbox_problem {
     pub const UNAUTHENTICATED: &str = "unauthenticated";
     /// `403`: the credential is not a user session.
     pub const FORBIDDEN_CREDENTIAL: &str = "user-session-required";
+    /// `409`: the mailbox is `pending-verification`; only probes and
+    /// forwarding confirmations are opened until the gate activates it.
+    pub const CHANNEL_NOT_ACTIVE: &str = "channel-not-active";
+    /// `409`: activation of a mailbox that is not `pending-verification`.
+    pub const ALREADY_ACTIVE: &str = "login-mailbox-active";
+    /// `400`: the verification record does not show every gate part passed.
+    pub const VERIFICATION_INCOMPLETE: &str = "verification-incomplete";
+    /// `409`: the server's own records contradict the verification record (no
+    /// probe taken with that nonce, or a foreign arrival in the window).
+    pub const VERIFICATION_FAILED: &str = "verification-failed";
+    /// `400`: the custom forwarding-confirmation sender domain overlaps a
+    /// login sender domain or the mail domain.
+    pub const CONFIRMATION_DOMAIN_REFUSED: &str = "confirmation-domain-refused";
     /// The prefix of every problem type of these routes.
     pub const TYPE_PREFIX: &str = "https://docs.example.com/errors/";
 }

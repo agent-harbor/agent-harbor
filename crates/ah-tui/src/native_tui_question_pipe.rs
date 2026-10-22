@@ -1137,6 +1137,8 @@ mod tests {
                 exit_code: Some(1),
                 timed_out: false,
                 shell: std::path::PathBuf::from("/bin/sh"),
+                shell_rejection: None,
+                sip_protects_restricted_files: None,
                 checked_at: chrono::Utc::now().to_rfc3339(),
             },
         )

@@ -272,11 +272,17 @@ Gemini CLI supports multiple authentication methods (as of version 0.8.1):
 - **OAuth tokens**: Stored in `~/.gemini/` directory when using LOGIN_WITH_GOOGLE
 - **.env files**: Supported for environment variable configuration (no reload needed)
 
-**Subscription-backed headless credential (AH).** Google/Gemini offers **no portable subscription
-token**: the consumer terminal agent (Antigravity) reuses **cached OAuth on the enrolled device**,
-and Google binds sessions with **DBSC** (device-bound). AH therefore treats Gemini as
-**escalation-first** — a headed, human-assisted login on the automation host, then reuse there; no
-session migration. (`GEMINI_API_KEY` / Vertex are the static-key exceptions.) Cross-agent comparison:
+**Subscription-backed headless credential (AH).** Google/Gemini offers **no minted subscription
+token**: the CLI (and the consumer terminal agent, Antigravity) reuses a **cached Google OAuth
+login**, and Google binds _browser_ sessions with **DBSC** (device-bound). AH therefore treats the
+Gemini sign-in as **escalation-first** — a headed, human-assisted login, and no browser-session
+migration. The OAuth login itself is portable: Google refresh tokens do not rotate on refresh and
+stay valid until revoked or unused for six months
+([Google: Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)),
+so an imported `oauth_creds.json` is a shareable credential that `ah credentials push` syncs
+without `--include-rotating`
+([Credential-Automation.md](../Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy)).
+(`GEMINI_API_KEY` / Vertex are the static-key exceptions.) Cross-agent comparison:
 [Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
 
 ### Agent Harbor Output Options Mapping

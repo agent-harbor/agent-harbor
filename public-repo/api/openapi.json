@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.14"
+    "version": "0.6.15"
   },
   "servers": [
     {
@@ -20,6 +20,533 @@
   "paths": {},
   "components": {
     "schemas": {
+      "AccountAvailability": {
+        "type": "object",
+        "description": "Whether an account can be used now (spec § Availability).",
+        "required": [
+          "state",
+          "stale"
+        ],
+        "properties": {
+          "available_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For `at`: when the account becomes available (Unix milliseconds)."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the state is `unknown` (`signed_out`, `invalid`, `no_source`,\n`limited_reset_unknown`), or `stale` for a stale `now`."
+          },
+          "stale": {
+            "type": "boolean",
+            "description": "Whether the state rests on stale readings only."
+          },
+          "state": {
+            "type": "string",
+            "description": "`now`, `at` (see `available_at_ms`) or `unknown` (see `reason`)."
+          }
+        }
+      },
+      "AccountCredentialFactor": {
+        "type": "object",
+        "description": "One enrolled factor: never a seed, code or secret.",
+        "required": [
+          "kind",
+          "label",
+          "enrolled_at"
+        ],
+        "properties": {
+          "enrolled_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was enrolled (Unix milliseconds)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`totp` or `passkey`."
+          },
+          "label": {
+            "type": "string",
+            "description": "The enrollment label."
+          }
+        }
+      },
+      "AccountCredentialFacts": {
+        "type": "object",
+        "description": "Credential expiry and health of an account on one device (spec\n§ `account_credential_facts`).",
+        "required": [
+          "device_id",
+          "signed_in",
+          "factors",
+          "observed_at_ms",
+          "source"
+        ],
+        "properties": {
+          "access_expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "OAuth access-token expiry (Unix milliseconds)."
+          },
+          "credential_kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`static-key`, `long-lived-issued-token`, `rotating-token` or\n`browser-session`."
+          },
+          "device_id": {
+            "type": "string",
+            "description": "The device whose credential lineage these facts describe."
+          },
+          "factors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountCredentialFactor"
+            },
+            "description": "Enrolled factors."
+          },
+          "issued_token_expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Long-lived issued token expiry."
+          },
+          "last_verified_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last verification time."
+          },
+          "last_verify_result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`success`, `expired`, `invalid`, `error` or `skipped`."
+          },
+          "observed_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When these facts were observed (Unix milliseconds)."
+          },
+          "plan_tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider plan (`max`, `pro`, …)."
+          },
+          "refresh_expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Refresh-token expiry, when the provider states one; `null` reads as\n\"not stated\"."
+          },
+          "refresh_urgency": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`none`, `rotation-due`, `expiry-re-login` or `reactive-invalidation`."
+          },
+          "session_expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Earliest relevant cookie expiry of the browser session."
+          },
+          "signed_in": {
+            "type": "string",
+            "description": "`signed_in`, `signed_out`, `invalid` or `unknown`."
+          },
+          "source": {
+            "type": "string",
+            "description": "Where they came from: `credential_metadata` (derived on the device\nfrom its registry and stored credential), `legacy_accounts_toml`, or a\ncollector's source (`provider_api`, `browser_page`, …)."
+          }
+        }
+      },
+      "AccountCredentialsUpdated": {
+        "type": "object",
+        "description": "SSE `credentials_updated`: an account's credential facts changed.",
+        "required": [
+          "account_id",
+          "signed_in",
+          "availability",
+          "credentials",
+          "now_ms"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "The account."
+          },
+          "availability": {
+            "$ref": "#/components/schemas/AccountAvailability",
+            "description": "The account's availability after the change."
+          },
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountCredentialFacts"
+            },
+            "description": "Every device's facts, as now stored."
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The server time of the event (Unix milliseconds)."
+          },
+          "plan_tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account's plan tier after the change."
+          },
+          "signed_in": {
+            "type": "string",
+            "description": "The account's signed-in state after the change."
+          }
+        }
+      },
+      "AccountLimitCollector": {
+        "type": "object",
+        "description": "One collector's bookkeeping for an account (spec\n§ `account_limit_collector_state`).",
+        "required": [
+          "collector"
+        ],
+        "properties": {
+          "backoff_until_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "No run before this time."
+          },
+          "collector": {
+            "type": "string",
+            "description": "The collector's name."
+          },
+          "last_outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ok`, `signed_out`, `invalid`, `throttled`, `drift`, `unsupported` or\n`error`."
+          },
+          "last_success_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last successful run (Unix milliseconds)."
+          },
+          "next_due_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Next scheduled run."
+          }
+        }
+      },
+      "AccountLimitWindow": {
+        "type": "object",
+        "description": "One limit window as of the response (spec § `account_limit_windows`).",
+        "required": [
+          "window_kind",
+          "scope",
+          "status",
+          "observed_at_ms",
+          "freshness",
+          "source",
+          "device_id"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "description": "The device that observed it."
+          },
+          "freshness": {
+            "type": "string",
+            "description": "`held`, `rolled_over`, `fresh` or `stale` (spec § Staleness and\npresumed resets)."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider's name for the window."
+          },
+          "limit_value": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The limit (or balance) in `unit`."
+          },
+          "observed_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was last observed (Unix milliseconds, skew-corrected)."
+          },
+          "reset_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Absolute reset time (Unix milliseconds)."
+          },
+          "scope": {
+            "type": "string",
+            "description": "`\"\"` for the account-wide window, else a model family, feature,\nprovider limit id or bucket."
+          },
+          "source": {
+            "type": "string",
+            "description": "`proxy_header`, `proxy_body`, `provider_api`, `browser_page`,\n`agent_output` or `legacy_accounts_toml`."
+          },
+          "source_detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Header family, endpoint path or page; never a query string or an\nidentifier."
+          },
+          "status": {
+            "type": "string",
+            "description": "`ok`, `warning`, `limited` or `unknown`, as shown: `unknown` for a\n`rolled_over` window."
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`messages`, `requests`, `tokens`, `credits`, `usd`, …"
+          },
+          "used": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Used amount in `unit`."
+          },
+          "used_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Used share, 0-100, as shown: the presumed 0 for a `rolled_over`\nwindow."
+          },
+          "window_kind": {
+            "type": "string",
+            "description": "`rolling_5h`, `weekly`, `daily`, `monthly`, `per_minute`, `credits`,\n`overage` or `other`."
+          },
+          "window_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Window length in seconds, when known."
+          }
+        }
+      },
+      "AccountLimitWindowUpdated": {
+        "type": "object",
+        "description": "SSE `window_updated`: a window changed or appeared.",
+        "required": [
+          "account_id",
+          "availability",
+          "window",
+          "now_ms"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "The account."
+          },
+          "availability": {
+            "$ref": "#/components/schemas/AccountAvailability",
+            "description": "The account's availability after the change."
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The server time of the event (Unix milliseconds)."
+          },
+          "window": {
+            "$ref": "#/components/schemas/AccountLimitWindow",
+            "description": "The window as now stored."
+          }
+        }
+      },
+      "AccountLimits": {
+        "type": "object",
+        "description": "One account's limits, as of the response.",
+        "required": [
+          "account_id",
+          "agent",
+          "name",
+          "limit_provider",
+          "signed_in",
+          "availability",
+          "windows",
+          "credentials",
+          "collectors",
+          "no_limit_source"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "`<agent>:<name>`."
+          },
+          "agent": {
+            "type": "string",
+            "description": "The agent's canonical spelling (`claude`, `codex`, …)."
+          },
+          "availability": {
+            "$ref": "#/components/schemas/AccountAvailability",
+            "description": "Whether the account can be used now."
+          },
+          "collectors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitCollector"
+            },
+            "description": "Collector bookkeeping (empty until the refresh scheduler runs)."
+          },
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountCredentialFacts"
+            },
+            "description": "Credential facts, one entry per device."
+          },
+          "limit_provider": {
+            "type": "string",
+            "description": "Who enforces the account's limits (`anthropic`, `openai-chatgpt`, …)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The registry name."
+          },
+          "no_limit_source": {
+            "type": "boolean",
+            "description": "The provider exposes no limits at all (for example a Gemini API key);\nshown as \"no limit source\", which is not an error."
+          },
+          "plan_tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider plan, from the newest credential facts that state one."
+          },
+          "signed_in": {
+            "type": "string",
+            "description": "`signed_in`, `signed_out`, `invalid` or `unknown`, from the newest\ncredential facts of any device."
+          },
+          "windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitWindow"
+            },
+            "description": "The latest state of each window, by kind and scope."
+          }
+        }
+      },
+      "AccountLimitsList": {
+        "type": "object",
+        "description": "`GET /account-limits` and the SSE `snapshot` event.",
+        "required": [
+          "now_ms",
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimits"
+            },
+            "description": "The accounts, in the requested order."
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The server time freshness and availability were computed at (Unix\nmilliseconds)."
+          }
+        }
+      },
+      "AccountLimitsQuery": {
+        "type": "object",
+        "description": "Query of `GET /account-limits` and `GET /account-limits/events`.",
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only accounts of this agent (`claude`, `codex`, …)."
+          },
+          "changed_since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Only accounts with a window, credential fact or collector row written\nafter this time (Unix milliseconds). Accounts with no stored row are\nleft out."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only accounts of this limit provider (`anthropic`, `openai-chatgpt`, …)."
+          },
+          "sort": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitsSort",
+                "description": "The order; `availability` when omitted."
+              }
+            ]
+          }
+        }
+      },
+      "AccountLimitsSort": {
+        "type": "string",
+        "description": "How the list is ordered.",
+        "enum": [
+          "availability",
+          "provider"
+        ]
+      },
       "AccountPortability": {
         "type": "string",
         "description": "How an account's credential can reach another executor, per the\nportability model of `specs/Credential-Automation.md` (§ Credential Kinds\nand Multi-Executor Sync Strategy).",

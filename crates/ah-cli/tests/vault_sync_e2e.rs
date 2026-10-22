@@ -490,8 +490,8 @@ async fn e2e_minted_accounts_materialize_on_a_second_device() {
 // Rotating imports stay local until pushed with --include-rotating
 // =============================================================================
 
-/// Run `ah <args>` like [`run_ah`], with agy and Grok login lookups pinned
-/// inside `ah_home`. `_AH_TEST_HOME` redirects the real-home resolver.
+/// Run `ah <args>` like [`run_ah`], with agy, Gemini, Codex and Grok login
+/// lookups pinned inside `ah_home`. `_AH_TEST_HOME` redirects the real-home resolver.
 /// `AH_DISABLE_KEYCHAIN_FALLBACK` and the cleared session bus keep the OS
 /// keyring out of reach.
 fn run_ah_isolated_logins(ah_home: &std::path::Path, args: &[&str]) -> (bool, String, String) {
@@ -511,6 +511,7 @@ fn run_ah_isolated_logins_with_env(
         .env("HOME", ah_home)
         .env("_AH_TEST_HOME", ah_home)
         .env("GROK_HOME", ah_home.join("grok-home"))
+        .env("CODEX_HOME", ah_home.join("codex-home"))
         .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env_remove("GEMINI_DIR")
@@ -534,12 +535,96 @@ fn run_ah_isolated_logins_with_env(
     )
 }
 
-/// `ah credentials import` of an agent's own OAuth login (agy, `grok login`)
-/// records it as a rotating credential and does not seal it, even when the
-/// device has a vault. A plain `push` therefore leaves it on the device, and
-/// `push --include-rotating` uploads it. Two machines refreshing one such
-/// token can invalidate it (refresh-token reuse detection), so syncing it
-/// must be an explicit choice.
+/// Write agy's token-file fallback (`<home>/.gemini/antigravity-cli/antigravity-oauth-token`),
+/// a Google OAuth `StoredToken` with its refresh token one level down. Every
+/// value is a fake fixture string.
+fn write_agy_login(ah_home: &std::path::Path) {
+    let agy_token = ah_home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(agy_token.parent().expect("parent")).expect("mkdir agy");
+    std::fs::write(
+        &agy_token,
+        json!({
+            "token": {"access_token": "fixture-agy-access", "token_type": "Bearer",
+                      "refresh_token": "fixture-agy-refresh", "expiry": "2099-01-01T00:00:00Z"},
+            "auth_method": "consumer"
+        })
+        .to_string(),
+    )
+    .expect("write agy token");
+}
+
+/// Write a Gemini CLI "Login with Google" `oauth_creds.json` under
+/// `<home>/.gemini`. Every value is a fake fixture string.
+fn write_gemini_login(ah_home: &std::path::Path) {
+    let gemini_dir = ah_home.join(".gemini");
+    std::fs::create_dir_all(&gemini_dir).expect("mkdir gemini");
+    std::fs::write(
+        gemini_dir.join("oauth_creds.json"),
+        json!({
+            "access_token": "fixture-gemini-access", "refresh_token": "fixture-gemini-refresh",
+            "token_type": "Bearer", "expiry_date": 4_070_908_800_000_u64,
+            "scope": "https://www.googleapis.com/auth/cloud-platform"
+        })
+        .to_string(),
+    )
+    .expect("write gemini oauth_creds.json");
+}
+
+/// Write a Codex ChatGPT login (`$CODEX_HOME/auth.json`, refresh token one
+/// level down). Every value is a fake fixture string.
+fn write_codex_login(ah_home: &std::path::Path) {
+    let codex_home = ah_home.join("codex-home");
+    std::fs::create_dir_all(&codex_home).expect("mkdir codex home");
+    std::fs::write(
+        codex_home.join("auth.json"),
+        json!({
+            "OPENAI_API_KEY": null,
+            "tokens": {"id_token": "fixture-codex-id", "access_token": "fixture-codex-access",
+                       "refresh_token": "fixture-codex-refresh", "account_id": "fixture-account"},
+            "last_refresh": "2026-10-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .expect("write codex auth.json");
+}
+
+/// Write a `grok login` `auth.json` under `<home>/grok-home` (keyed by
+/// `<issuer>::<client id>`, refresh token one level down). Every value is a
+/// fake fixture string.
+fn write_grok_login(ah_home: &std::path::Path) {
+    let grok_home = ah_home.join("grok-home");
+    std::fs::create_dir_all(&grok_home).expect("mkdir grok home");
+    std::fs::write(
+        grok_home.join("auth.json"),
+        json!({
+            "https://auth.x.ai::fixture-client": {
+                "key": "fixture-grok-access", "auth_mode": "oidc",
+                "refresh_token": "fixture-grok-refresh", "expires_at": "2099-01-01T00:00:00.000Z"
+            }
+        })
+        .to_string(),
+    )
+    .expect("write grok auth.json");
+}
+
+/// The object ids a `push --json` report lists under `pushed`, sorted.
+fn pushed_ids(report: &Value) -> Vec<String> {
+    let mut pushed: Vec<String> = report["pushed"]
+        .as_array()
+        .expect("pushed")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    pushed.sort();
+    pushed
+}
+
+/// `ah credentials import` of an OAuth login whose provider rotates refresh
+/// tokens (Codex's ChatGPT login, `grok login`) records it as a rotating
+/// credential and does not seal it, even when the device has a vault. A plain
+/// `push` therefore leaves it on the device, and `push --include-rotating`
+/// uploads it. Two machines refreshing one such token can invalidate it
+/// (refresh-token reuse detection), so syncing it must be an explicit choice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
     let log = bridge_test_log();
@@ -567,38 +652,13 @@ async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
         ),
     );
 
-    // agy's token-file fallback and a `grok login` auth.json. Both carry a
-    // refresh token one level down. Every value is a fake fixture string.
-    let agy_token = dev.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
-    std::fs::create_dir_all(agy_token.parent().expect("parent")).expect("mkdir agy");
-    std::fs::write(
-        &agy_token,
-        json!({
-            "token": {"access_token": "fixture-agy-access", "token_type": "Bearer",
-                      "refresh_token": "fixture-agy-refresh", "expiry": "2099-01-01T00:00:00Z"},
-            "auth_method": "consumer"
-        })
-        .to_string(),
-    )
-    .expect("write agy token");
-    let grok_home = dev.path().join("grok-home");
-    std::fs::create_dir_all(&grok_home).expect("mkdir grok home");
-    std::fs::write(
-        grok_home.join("auth.json"),
-        json!({
-            "https://auth.x.ai::fixture-client": {
-                "key": "fixture-grok-access", "auth_mode": "oidc",
-                "refresh_token": "fixture-grok-refresh", "expires_at": "2099-01-01T00:00:00.000Z"
-            }
-        })
-        .to_string(),
-    )
-    .expect("write grok auth.json");
+    write_codex_login(dev.path());
+    write_grok_login(dev.path());
 
-    let agy_id = ah_vault::object_id("agy-login", "agy");
+    let codex_id = ah_vault::object_id("codex-login", "codex");
     let grok_id = ah_vault::object_id("grok-login", "grok");
     for (agent, name, id) in [
-        ("agy", "agy-login", &agy_id),
+        ("codex", "codex-login", &codex_id),
         ("grok", "grok-login", &grok_id),
     ] {
         let (out, err) = check(
@@ -631,7 +691,7 @@ async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
         run_ah_isolated_logins(dev.path(), &["credentials", "--json", "list"]),
     );
     let list: Value = serde_json::from_str(out.trim()).expect("list json");
-    for name in ["agy-login", "grok-login"] {
+    for name in ["codex-login", "grok-login"] {
         let account = list["accounts"]
             .as_array()
             .expect("accounts")
@@ -659,7 +719,7 @@ async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
         "rotating imports must not be uploaded without --include-rotating: {out}"
     );
     let skipped = report["registry"]["skipped"].to_string();
-    for label in ["agy-login/agy", "grok-login/grok"] {
+    for label in ["codex-login/codex", "grok-login/grok"] {
         assert!(
             skipped.contains(label),
             "{label} must be reported skipped: {out}"
@@ -682,16 +742,131 @@ async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
         ),
     );
     let report: Value = serde_json::from_str(out.trim()).expect("push json");
-    let mut pushed: Vec<String> = report["pushed"]
-        .as_array()
-        .expect("pushed")
-        .iter()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect();
-    pushed.sort();
-    let mut expected = vec![agy_id.clone(), grok_id.clone()];
+    let mut expected = vec![codex_id.clone(), grok_id.clone()];
     expected.sort();
-    assert_eq!(pushed, expected, "--include-rotating uploads both: {out}");
+    assert_eq!(
+        pushed_ids(&report),
+        expected,
+        "--include-rotating uploads both: {out}"
+    );
+
+    mock.stop().await;
+    let _ = std::fs::remove_file(&log);
+}
+
+/// Google OAuth refresh tokens do not rotate: a refresh returns no new refresh
+/// token, and one stays valid until it is revoked or unused for six months
+/// (<https://developers.google.com/identity/protocols/oauth2#expiration>), so
+/// several devices can use one login. `ah credentials import` of an agy or a
+/// Gemini CLI Google login is therefore not recorded as rotating: it keeps an
+/// unrecorded kind, is sealed at import on a vault-enrolled device without the
+/// rotating warning, and a plain `push` (no `--include-rotating`) uploads it.
+/// The uploaded envelope records no executor-scoped kind, so a pulling device
+/// treats it as shareable too (`specs/Credential-Minting-and-Sync.md`
+/// §"Sync Policy by Credential Tier").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_imported_google_logins_push_without_include_rotating() {
+    let log = bridge_test_log();
+    let mock = start_mock().await;
+    let dev = tempdir().expect("tempdir");
+    let creds = credentials_dir(dev.path());
+    write_session(dev.path(), &mock.base_url);
+
+    let check = |what: &str, (ok, out, err): (bool, String, String)| -> (String, String) {
+        append_log(&log, &format!("== {what}\nstdout:\n{out}\nstderr:\n{err}"));
+        assert!(
+            ok,
+            "{what} failed; log: {} ({} bytes)",
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        );
+        (out, err)
+    };
+
+    check(
+        "init",
+        run_ah_isolated_logins(
+            dev.path(),
+            &["credentials", "init", "--device-name", "device-a"],
+        ),
+    );
+
+    write_agy_login(dev.path());
+    write_gemini_login(dev.path());
+
+    let agy_id = ah_vault::object_id("agy-login", "agy");
+    let gemini_id = ah_vault::object_id("gemini-login", "gemini");
+    for (agent, name, id) in [
+        ("agy", "agy-login", &agy_id),
+        ("gemini", "gemini-login", &gemini_id),
+    ] {
+        let (out, err) = check(
+            &format!("import {agent}"),
+            run_ah_isolated_logins(
+                dev.path(),
+                &["credentials", "--json", "import", agent, name],
+            ),
+        );
+        let report: Value = serde_json::from_str(out.trim()).expect("import json");
+        assert!(
+            report["credential_kind"].is_null(),
+            "{agent}: a Google login is not rotating: {out}"
+        );
+        assert_eq!(report["vault_object"], id.as_str(), "{agent}: {out}");
+        assert!(
+            !err.contains("rotating OAuth credential") && !err.contains("--include-rotating"),
+            "{agent}: a Google login must not get the rotating notices; log: {}",
+            log.display()
+        );
+        assert!(
+            ah_vault::Vault::open(&creds).read_sealed_object(id).expect("read").is_some(),
+            "a Google login import is sealed ({id}); log: {}",
+            log.display()
+        );
+    }
+
+    // The sealed envelope records no executor-scoped kind.
+    let mut vault = ah_vault::Vault::open(&creds);
+    vault.unlock(PASSPHRASE).expect("unlock vault");
+    let envelope: Value =
+        serde_json::from_slice(&vault.open_object(&agy_id).expect("open sealed agy"))
+            .expect("envelope json");
+    assert!(
+        envelope["account"]["credential_kind"].is_null(),
+        "the sealed agy envelope must not record a rotating kind"
+    );
+    assert_eq!(
+        envelope["credential"]["token"]["refresh_token"], "fixture-agy-refresh",
+        "the sealed agy envelope carries the login unchanged"
+    );
+    drop(vault);
+
+    // A plain push uploads both, with no rotating warning and nothing skipped.
+    let (out, err) = check(
+        "push",
+        run_ah_isolated_logins(
+            dev.path(),
+            &["credentials", "--json", "push", "--server", &mock.base_url],
+        ),
+    );
+    let report: Value = serde_json::from_str(out.trim()).expect("push json");
+    let mut expected = vec![agy_id.clone(), gemini_id.clone()];
+    expected.sort();
+    assert_eq!(
+        pushed_ids(&report),
+        expected,
+        "a plain push uploads both Google logins: {out}"
+    );
+    let skipped = report["registry"]["skipped"].to_string();
+    assert!(
+        !skipped.contains("agy-login") && !skipped.contains("gemini-login"),
+        "no Google login may be skipped: {out}"
+    );
+    assert!(
+        !out.contains("rotating OAuth credential") && !err.contains("rotating OAuth credential"),
+        "a Google login push must not warn about rotation; log: {}",
+        log.display()
+    );
 
     mock.stop().await;
     let _ = std::fs::remove_file(&log);
@@ -797,7 +972,7 @@ async fn e2e_added_rotating_login_is_sealed_with_a_warning_and_pushed() {
 /// a long-lived issued token with no refresh token. It must keep the behaviour
 /// it had before rotating imports were kept local: `mint` records it as
 /// `long-lived-issued-token`, seals it into the vault, and a plain `push`
-/// (without `--include-rotating`) uploads it. A rotating agy import on the
+/// (without `--include-rotating`) uploads it. A rotating Codex import on the
 /// same device is skipped by that push, and must not hold the minted account
 /// back with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -853,24 +1028,13 @@ async fn e2e_minted_long_lived_claude_token_syncs_without_include_rotating() {
         log.display()
     );
 
-    // A rotating agy login imported beside it (token-file fallback).
-    let agy_token = dev.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
-    std::fs::create_dir_all(agy_token.parent().expect("parent")).expect("mkdir agy");
-    std::fs::write(
-        &agy_token,
-        json!({
-            "token": {"access_token": "fixture-agy-access", "token_type": "Bearer",
-                      "refresh_token": "fixture-agy-refresh", "expiry": "2099-01-01T00:00:00Z"},
-            "auth_method": "consumer"
-        })
-        .to_string(),
-    )
-    .expect("write agy token");
+    // A rotating Codex login imported beside it.
+    write_codex_login(dev.path());
     check(
-        "import agy",
+        "import codex",
         run_ah_isolated_logins(
             dev.path(),
-            &["credentials", "--json", "import", "agy", "agy-login"],
+            &["credentials", "--json", "import", "codex", "codex-login"],
         ),
     );
 
@@ -889,7 +1053,7 @@ async fn e2e_minted_long_lived_claude_token_syncs_without_include_rotating() {
             .clone()
     };
     assert_eq!(kind_of("fleet"), "long-lived-issued-token", "{out}");
-    assert_eq!(kind_of("agy-login"), "rotating-token", "{out}");
+    assert_eq!(kind_of("codex-login"), "rotating-token", "{out}");
 
     // A plain push uploads the minted token and only it.
     let out = check(

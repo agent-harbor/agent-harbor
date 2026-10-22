@@ -1,16 +1,11 @@
 /**
- * Copyright 2025 Schelling Point Labs Inc
+ * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: Apache-2.0
  */
 
 export default {
-  'best-practices': {
-    title: 'Best Practices',
-  },
-  workflows: {
-    title: 'Workflows',
-  },
-  troubleshooting: {
-    title: 'Troubleshooting',
-  },
+  'agent-supervision': 'Using Agent Harbor from an AI Agent',
+  workflows: 'Multi-Host & Fleet Workflows',
+  'best-practices': 'Best Practices',
+  troubleshooting: 'Troubleshooting',
 };

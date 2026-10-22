@@ -246,3 +246,6 @@ pub mod retirement;
 mod test_log;
 #[cfg(unix)]
 pub mod walk;
+// Termination signals a launcher passes on to the command it waits for.
+#[cfg(target_os = "linux")]
+pub mod forward_signals;

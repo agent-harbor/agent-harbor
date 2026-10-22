@@ -40,4 +40,15 @@ impl TakenOver {
         self.terminal = None;
         self.containment.terminate(DEFAULT_GRACEFUL_TIMEOUT, DEFAULT_FORCE_TIMEOUT)
     }
+
+    /// Give the tree back without terminating it: the takeover was reserved
+    /// and then not completed, so the command is still the agent's.
+    ///
+    /// Drops the terminal — nothing of this reservation survives it — and
+    /// undoes the containment's own changes to the tree
+    /// ([`TreeContainment::release`]).
+    pub(crate) fn release(mut self) {
+        self.terminal = None;
+        self.containment.release();
+    }
 }

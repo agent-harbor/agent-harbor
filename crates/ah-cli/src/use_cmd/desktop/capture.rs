@@ -106,7 +106,7 @@ fn default_filename(prefix: &str, ext: &str) -> String {
 }
 
 /// Resolve the output path: use the user-supplied value or generate a default.
-fn resolve_output(user: &Option<String>, prefix: &str, ext: &str) -> std::path::PathBuf {
+pub(crate) fn resolve_output(user: &Option<String>, prefix: &str, ext: &str) -> std::path::PathBuf {
     match user {
         Some(p) => std::path::PathBuf::from(p),
         None => std::path::PathBuf::from(default_filename(prefix, ext)),
@@ -360,6 +360,11 @@ fn recorder_output_path_file() -> std::path::PathBuf {
 
 impl ScreenshotArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_screenshot(&ga, &self).await;
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;
@@ -628,7 +633,7 @@ pub(crate) async fn macos_capture_still(
 /// The human rendering reports the *measured* properties rather than what was
 /// asked for, because those are the two numbers a caller checking "did this
 /// work" actually needs.
-fn print_capture_manifest(manifest: &ArtifactManifest, json: bool, noun: &str) {
+pub(crate) fn print_capture_manifest(manifest: &ArtifactManifest, json: bool, noun: &str) {
     if json {
         match serde_json::to_string_pretty(manifest) {
             Ok(text) => println!("{text}"),
@@ -652,6 +657,11 @@ fn print_capture_manifest(manifest: &ArtifactManifest, json: bool, noun: &str) {
 
 impl RecordArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_record(&ga, &self).await;
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;

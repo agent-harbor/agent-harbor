@@ -21,8 +21,12 @@ use std::time::Duration as StdDuration;
 use chrono::Utc;
 use reqwest::Url;
 
-use crate::login_mail_channel::{LoginMailChannel, LoginMailChannelError, PendingLogin};
-use crate::login_sender_profiles::FORWARDING_CONFIRMATION_PROFILE_NAMES;
+use crate::login_mail_channel::{
+    LoginMailChannel, LoginMailChannelError, OpenRequest, PendingLogin, PendingLoginPurpose,
+};
+use crate::login_sender_profiles::{
+    CUSTOM_FORWARDING_CONFIRMATION_PROFILE, FORWARDING_CONFIRMATION_PROFILE_NAMES,
+};
 
 use super::PlaybookError;
 use super::html::{self, FormEdits, FormMethod};
@@ -74,6 +78,21 @@ impl ForwardingConfirmation {
             Some(_) => Err(PlaybookError::UntrustedConfirmationLink),
         }
     }
+
+    /// Tier 2: the link, if it is on one of `origins` (the operator-confirmed
+    /// web-mail origins; the hermetic mock's origin for a hermetic target).
+    pub fn trusted_link_on(
+        &self,
+        origins: &[String],
+        target: &PlaybookTarget,
+    ) -> Result<Option<&str>, PlaybookError> {
+        let origins: Vec<&str> = origins.iter().map(String::as_str).collect();
+        match self.link.as_deref() {
+            None => Ok(None),
+            Some(link) if target.origin_allowed(link, &origins) => Ok(Some(link)),
+            Some(_) => Err(PlaybookError::UntrustedConfirmationLink),
+        }
+    }
 }
 
 /// A setup-time pending login on the account's login mailbox (module
@@ -119,6 +138,32 @@ impl<'c> ForwardingSetupSession<'c> {
             return Err(PlaybookError::NotAConfirmationProfile(profile.to_string()));
         }
         let pending = channel.open(profile, ttl).await.map_err(PlaybookError::Mailbox)?;
+        Ok(Self {
+            channel,
+            pending,
+            open: true,
+        })
+    }
+
+    /// Tier 2: open a session for the setup-scoped forwarding-confirmation
+    /// profile of `sender_domain` (`--confirmation-sender-domain`), which
+    /// lives only for this session. The caller validated the domain against
+    /// every login profile ([`crate::login_sender_profiles::validate_custom_confirmation_domain`]);
+    /// the server refuses it again.
+    pub async fn open_custom(
+        channel: &'c dyn LoginMailChannel,
+        sender_domain: &str,
+        ttl: Option<StdDuration>,
+    ) -> Result<Self, PlaybookError> {
+        let pending = channel
+            .open_with(&OpenRequest {
+                profile: CUSTOM_FORWARDING_CONFIRMATION_PROFILE,
+                ttl,
+                purpose: PendingLoginPurpose::Login,
+                confirmation_sender_domain: Some(sender_domain),
+            })
+            .await
+            .map_err(PlaybookError::Mailbox)?;
         Ok(Self {
             channel,
             pending,
@@ -228,17 +273,17 @@ impl ConfirmationFollower {
     }
 
     /// A cookie-less client that follows at most five redirects, each only
-    /// onto `provider`'s confirmation origins under `target`.
+    /// onto `origins` under `target`.
     fn client(
-        provider: MailProvider,
+        origins: Vec<String>,
         target: &PlaybookTarget,
     ) -> Result<reqwest::Client, PlaybookError> {
         let target = target.clone();
-        let origins = provider.confirmation_origins();
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                let allowed: Vec<&str> = origins.iter().map(String::as_str).collect();
                 if attempt.previous().len() > 5
-                    || !target.origin_allowed(attempt.url().as_str(), origins)
+                    || !target.origin_allowed(attempt.url().as_str(), &allowed)
                 {
                     attempt.stop()
                 } else {
@@ -260,11 +305,25 @@ impl ConfirmationFollower {
         provider: MailProvider,
         target: &PlaybookTarget,
     ) -> Result<(), PlaybookError> {
-        let origins = provider.confirmation_origins();
+        let origins: Vec<String> =
+            provider.confirmation_origins().iter().map(|o| o.to_string()).collect();
+        self.follow_on(link, &origins, target).await
+    }
+
+    /// Tier 2: [`Self::follow`] with the confirmation origins given (the
+    /// operator-confirmed web-mail origins).
+    pub async fn follow_on(
+        &self,
+        link: &str,
+        origins: &[String],
+        target: &PlaybookTarget,
+    ) -> Result<(), PlaybookError> {
+        let allowed: Vec<&str> = origins.iter().map(String::as_str).collect();
+        let origins = allowed.as_slice();
         if !target.origin_allowed(link, origins) {
             return Err(PlaybookError::UntrustedConfirmationLink);
         }
-        let client = Self::client(provider, target)?;
+        let client = Self::client(origins.iter().map(|o| o.to_string()).collect(), target)?;
         let response =
             client.get(link).send().await.map_err(|e| transport_error("open the link", e))?;
         // A redirect the policy stopped leaves its 3xx response here; one it

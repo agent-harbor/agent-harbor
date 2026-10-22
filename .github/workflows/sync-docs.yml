@@ -17,9 +17,13 @@ name: Sync docs to public repo
 
 on:
   push:
-    branches: [dev]
+    branches: [dev, live-docs]
     paths:
       - 'apps/docs.agent-harbor.com/**'
+      - 'README.md'
+      - 'llms.txt'
+      - 'llms-full.txt'
+      - 'docs/assets/**'
 
   workflow_dispatch:
     inputs:
@@ -79,6 +83,13 @@ jobs:
             cp -a private/apps/docs.agent-harbor.com/. public/docs/
             rm -rf public/docs/node_modules public/docs/.next public/docs/out public/docs/.turbo
           fi
+          cp -f private/README.md public/README.md
+          cp -f private/llms.txt public/llms.txt
+          cp -f private/llms-full.txt public/llms-full.txt
+          if [ -d private/docs/assets ]; then
+            mkdir -p public/docs/assets
+            cp -a private/docs/assets/. public/docs/assets/
+          fi
 
           cd public
           if git diff --quiet && git diff --cached --quiet; then
@@ -96,7 +107,7 @@ jobs:
           cd public
           git config user.name "agent-harbor-bot"
           git config user.email "bot@agent-harbor.com"
-          git add docs/
+          git add docs/ README.md llms.txt llms-full.txt
           git commit -m "sync: update docs site content from private repo
 
           Source commit: ${{ github.sha }}

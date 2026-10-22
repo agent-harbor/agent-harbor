@@ -104,7 +104,7 @@ use uuid::Uuid;
 
 use super::{
     DEFAULT_POLL_INTERVAL, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult,
+    SessionWatcherError, SessionWatcherResult, SqliteStoreSession,
 };
 
 // ============================================================================
@@ -366,6 +366,10 @@ pub struct OpenCodeSessionWatcher {
     running: Arc<AtomicBool>,
     /// Progress counters shared with the spawned watch loop.
     progress: WatchProgress,
+    /// Whether the store is read once as a complete source
+    /// ([`SessionFileWatcher::prepare_complete_read`]): a SQLite scan that
+    /// fails then ends the read instead of being retried on the next poll.
+    complete_read: bool,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -397,6 +401,18 @@ struct WatchProgress {
     /// the source has been consumed, and claiming otherwise would let a caller
     /// stop the watcher before it had read anything.
     caught_up: Arc<AtomicBool>,
+    /// Whether the most recently completed scan pass found nothing new to
+    /// emit, records it deferred aside. Backs
+    /// [`SessionFileWatcher::has_read_to_end`]: a deferred record (a part
+    /// OpenCode never finished writing) never completes once the session has
+    /// ended, so a consumer ending the watch stops here instead of waiting for
+    /// `caught_up`.
+    ///
+    /// It describes the LATEST pass, like `caught_up`, and is not sticky: live
+    /// consumers (the recorder, the in-VM replay) end a watch on it while the
+    /// store may still have grown since an earlier empty pass, and a pass that
+    /// emitted rows has not shown that nothing follows them.
+    reached_end: Arc<AtomicBool>,
 }
 
 impl WatchProgress {
@@ -427,7 +443,21 @@ impl WatchProgress {
     /// assistant message it is waiting for is still mid-stream.
     fn scan_completed(&self, emitted: usize, deferred: usize) {
         self.caught_up.store(emitted == 0 && deferred == 0, Ordering::Relaxed);
+        self.reached_end.store(emitted == 0, Ordering::Relaxed);
     }
+
+    fn has_reached_end(&self) -> bool {
+        self.reached_end.load(Ordering::Relaxed)
+    }
+}
+
+/// How the SQLite watch loop reads the store: whether it skips what is
+/// already there, and whether the store is complete
+/// ([`OpenCodeSessionWatcher::complete_read`]).
+#[derive(Debug, Clone, Copy)]
+struct SqliteWatchMode {
+    start_from_end: bool,
+    complete_read: bool,
 }
 
 /// The outcome of one scan of the OpenCode SQLite store.
@@ -539,6 +569,7 @@ impl OpenCodeSessionWatcher {
             session_id,
             running: Arc::new(AtomicBool::new(false)),
             progress: WatchProgress::default(),
+            complete_read: false,
             shutdown_tx: None,
         }
     }
@@ -1198,6 +1229,69 @@ impl OpenCodeSessionWatcher {
     pub fn select_sqlite_session(
         db_path: &Path,
     ) -> SessionWatcherResult<Option<OpenCodeSqliteSession>> {
+        Ok(Self::query_sqlite_sessions(db_path, None)?.into_iter().next())
+    }
+
+    /// The `session` row of `session_id` in the SQLite store `db_path`, for
+    /// a reader that reads one named session of a store holding many (`ah
+    /// session-file audit`, `specs/Fleet-Session-Archive.md` §6). `None`
+    /// when the store has no such session.
+    pub fn sqlite_session_by_id(
+        db_path: &Path,
+        session_id: &str,
+    ) -> SessionWatcherResult<Option<OpenCodeSqliteSession>> {
+        Ok(Self::query_sqlite_sessions(db_path, Some(session_id))?.into_iter().next())
+    }
+
+    /// Every session of the SQLite store `db_path`, most recently updated
+    /// first, with its working directory and how many messages it holds.
+    ///
+    /// A reader that covers the whole store, such as `ah session-file audit`
+    /// (`specs/Fleet-Session-Archive.md` §6), reads each one through a watcher
+    /// pinned to its id ([`Self::new_pinned`]).
+    pub fn list_sqlite_sessions(db_path: &Path) -> SessionWatcherResult<Vec<SqliteStoreSession>> {
+        let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
+        // OpenCode's store is a foreign file; a one-shot read gets the full
+        // untrusted-database hardening, `quick_check` included.
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        let directory_column = Self::sqlite_directory_column(&conn)?;
+        let query = format!(
+            "SELECT id, {directory_column}, \
+             (SELECT COUNT(*) FROM message WHERE message.session_id = session.id) \
+             FROM session {SQLITE_SESSION_RECENCY_ORDER}"
+        );
+        let mut stmt = conn.prepare(&query).map_err(sqlite_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(SqliteStoreSession {
+                    id: row.get(0)?,
+                    cwd: row
+                        .get::<_, Option<String>>(1)?
+                        .filter(|directory| !directory.trim().is_empty()),
+                    message_count: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
+                })
+            })
+            .map_err(sqlite_error)?;
+        rows.map(|row| row.map_err(sqlite_error)).collect()
+    }
+
+    /// `directory` when the store's `session` table has that column, else
+    /// `NULL` (older stores).
+    fn sqlite_directory_column(conn: &rusqlite::Connection) -> SessionWatcherResult<&'static str> {
+        let has_directory = conn
+            .prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = 'directory'")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        Ok(if has_directory { "directory" } else { "NULL" })
+    }
+
+    /// The `session` rows of `db_path` in recency order: the most recent
+    /// one, or the one named `session_id`.
+    fn query_sqlite_sessions(
+        db_path: &Path,
+        session_id: Option<&str>,
+    ) -> SessionWatcherResult<Vec<OpenCodeSqliteSession>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // OpenCode's store is a foreign file; a one-shot read gets the full
         // untrusted-database hardening, `quick_check` included.
@@ -1206,27 +1300,31 @@ impl OpenCodeSessionWatcher {
         let session_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
             .map_err(sqlite_error)?;
-        let has_directory = conn
-            .prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = 'directory'")
-            .and_then(|mut stmt| stmt.exists([]))
-            .map_err(sqlite_error)?;
-        let query = if has_directory {
-            format!("SELECT id, directory FROM session {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1")
-        } else {
-            format!("SELECT id, NULL FROM session {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1")
-        };
-        let row = conn.query_row(&query, [], |row| {
+        let session_count = usize::try_from(session_count).unwrap_or(usize::MAX);
+        let directory_column = Self::sqlite_directory_column(&conn)?;
+        let select = format!("SELECT id, {directory_column} FROM session");
+        let mut stmt = match session_id {
+            Some(_) => conn.prepare(&format!("{select} WHERE id = ?1")),
+            None => conn.prepare(&format!("{select} {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1")),
+        }
+        .map_err(sqlite_error)?;
+        let row = |row: &rusqlite::Row<'_>| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        });
-        match row {
-            Ok((id, directory)) => Ok(Some(OpenCodeSqliteSession {
+        };
+        let rows = match session_id {
+            Some(id) => stmt.query_map([id], row),
+            None => stmt.query_map([], row),
+        }
+        .map_err(sqlite_error)?;
+        rows.map(|row| {
+            let (id, directory) = row.map_err(sqlite_error)?;
+            Ok(OpenCodeSqliteSession {
                 id,
                 directory: directory.filter(|directory| !directory.trim().is_empty()),
-                session_count: usize::try_from(session_count).unwrap_or(usize::MAX),
-            })),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(sqlite_error(e)),
-        }
+                session_count,
+            })
+        })
+        .collect()
     }
 
     fn read_latest_sqlite_events(
@@ -1434,8 +1532,12 @@ impl OpenCodeSessionWatcher {
         progress: WatchProgress,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
+        mode: SqliteWatchMode,
     ) {
+        let SqliteWatchMode {
+            start_from_end,
+            complete_read,
+        } = mode;
         // Logical row/call identity -> the exact payload, highest lifecycle,
         // and whether this watcher actually emitted the call's ToolUse.
         let mut seen_parts: HashMap<SqlitePartIdentity, SeenSqlitePart> = HashMap::new();
@@ -1456,6 +1558,16 @@ impl OpenCodeSessionWatcher {
             }
 
             if !db_path.exists() {
+                if complete_read {
+                    // A complete store that is gone cannot be read to its
+                    // end; closing the channel tells the reader so.
+                    warn!(
+                        path = %db_path.display(),
+                        "OpenCodeSessionWatcher: SQLite store vanished during a complete read"
+                    );
+                    running.store(false, Ordering::Relaxed);
+                    return;
+                }
                 // Nothing to consume yet, and nothing learned about whether we
                 // are caught up — leave the flag as it stands.
                 tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
@@ -1486,6 +1598,17 @@ impl OpenCodeSessionWatcher {
                         progress.set_events_seen(event_index);
                     }
                     progress.scan_completed(emitted, scan.deferred);
+                }
+                Err(e) if complete_read => {
+                    // Nobody writes a complete store, so a failed scan will
+                    // fail again: end the read, which the reader reports as
+                    // incomplete, rather than retry it forever.
+                    warn!(
+                        path = %db_path.display(),
+                        "OpenCodeSessionWatcher: SQLite read failed during a complete read: {e}"
+                    );
+                    running.store(false, Ordering::Relaxed);
+                    return;
                 }
                 Err(e) => {
                     // A single failed read is normal (the store is written
@@ -1767,6 +1890,14 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
+/// Dropping a running watcher ends its watch task; see
+/// [`super::signal_watch_task_stop`].
+impl Drop for OpenCodeSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
+    }
+}
+
 #[async_trait]
 impl SessionFileWatcher for OpenCodeSessionWatcher {
     fn agent_type(&self) -> AgentType {
@@ -1799,6 +1930,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         let session_id = self.session_id.clone();
         let running = self.running.clone();
         let progress = self.progress.clone();
+        let complete_read = self.complete_read;
 
         // Detect format: 1.2.x uses SQLite DBs; 1.1.x uses
         // storage/session/{projectID}/ses_*.json path structure.
@@ -1820,7 +1952,10 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                     progress,
                     event_tx,
                     shutdown_rx,
-                    start_from_end,
+                    SqliteWatchMode {
+                        start_from_end,
+                        complete_read,
+                    },
                 )
                 .await;
             });
@@ -1904,6 +2039,17 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
     fn is_caught_up(&self) -> bool {
         self.progress.is_caught_up()
     }
+
+    fn prepare_complete_read(&mut self) {
+        self.complete_read = true;
+    }
+
+    /// The latest completed scan found nothing new, even if it deferred a part
+    /// that is still streaming: once the session has ended (a complete store,
+    /// or a live one whose agent has exited) that part will never finish.
+    fn has_read_to_end(&self) -> bool {
+        self.progress.has_reached_end()
+    }
 }
 
 #[cfg(test)]
@@ -1913,6 +2059,32 @@ mod tests {
     use tempfile::TempDir;
     use tokio::fs;
     use tokio::time::{Duration, timeout};
+
+    /// `has_read_to_end` reports the latest completed pass, not any earlier
+    /// one. A live consumer ends the watch on it once the session is over
+    /// (FSA2 round A2): if an empty pass early in the session left it set for
+    /// good, a watcher starved after the agent's last write would be stopped
+    /// before any pass had read those rows, and they would be lost.
+    #[test]
+    fn reached_end_describes_the_latest_scan_pass() {
+        let progress = WatchProgress::default();
+        assert!(!progress.has_reached_end(), "no pass has completed yet");
+
+        progress.scan_completed(0, 0);
+        assert!(progress.has_reached_end(), "an empty pass reached the end");
+
+        progress.scan_completed(3, 0);
+        assert!(
+            !progress.has_reached_end(),
+            "a pass that emitted rows has not shown that nothing follows them"
+        );
+
+        progress.scan_completed(0, 1);
+        assert!(
+            progress.has_reached_end() && !progress.is_caught_up(),
+            "a pass that only deferred a streaming part reached the end, but is not caught up"
+        );
+    }
 
     // ========================================================================
     // Test Helpers for 1.1.x Format
@@ -3063,6 +3235,47 @@ mod tests {
         watcher.stop().await.expect("Failed to stop");
     }
 
+    /// A one-shot read of a complete store returns even when the store holds
+    /// a part OpenCode never finished writing (a text part without
+    /// `time.end`): the watcher defers it, so it never reports itself caught
+    /// up, but it has read the store to its end.
+    #[tokio::test]
+    async fn complete_read_returns_when_a_part_never_finished_streaming() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        let unfinished = serde_json::json!({
+            "id": "prt_unfinished", "sessionID": "ses_sqlite", "messageID": "msg_tool",
+            "type": "text", "text": "partial", "time": {"start": 3, "end": null}
+        });
+        conn.execute(
+            "INSERT INTO part (id, session_id, message_id, data, time_created) \
+             VALUES ('prt_unfinished', 'ses_sqlite', 'msg_tool', ?1, 3)",
+            rusqlite::params![unfinished.to_string()],
+        )
+        .expect("insert unfinished part");
+        drop(conn);
+
+        let mut watcher = OpenCodeSessionWatcher::new_pinned(db_path, "ses_sqlite".to_string());
+        let events = timeout(
+            Duration::from_secs(60),
+            crate::session_watchers::read_complete_session_file(&mut watcher),
+        )
+        .await
+        .expect("a complete read must not wait for a part that will never finish")
+        .expect("read");
+
+        assert_eq!(
+            events.len(),
+            3,
+            "the finished parts: the user text, and the tool part as call and result: {events:#?}"
+        );
+        assert!(
+            !watcher.is_caught_up(),
+            "the deferred part still keeps a live drain waiting"
+        );
+    }
+
     /// Regression: `is_caught_up` must be answerable for a watcher whose
     /// progress is not a byte offset.
     ///
@@ -3175,6 +3388,63 @@ mod tests {
             .expect("create empty schema");
         assert_eq!(
             OpenCodeSessionWatcher::select_sqlite_session(&empty).expect("select"),
+            None
+        );
+    }
+
+    /// A store-wide reader lists every session, most recent first, with its
+    /// directory and message count (an empty session has nothing to
+    /// convert), and looks one up by id; an unknown id is `None`.
+    #[test]
+    fn test_list_sqlite_sessions_and_lookup_by_id() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        conn.execute_batch("ALTER TABLE session ADD COLUMN directory TEXT")
+            .expect("add directory column");
+        conn.execute(
+            "INSERT INTO session (id, time_created, time_updated, directory) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["ses_empty", 5_i64, 50_i64, "/work/empty"],
+        )
+        .expect("insert empty session");
+        drop(conn);
+        let messages_of_first = {
+            let conn = Connection::open(&db_path).expect("open sqlite db");
+            conn.query_row(
+                "SELECT COUNT(*) FROM message WHERE session_id = 'ses_sqlite'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("count messages")
+        };
+        assert!(messages_of_first > 0, "the fixture session has messages");
+
+        let sessions = OpenCodeSessionWatcher::list_sqlite_sessions(&db_path).expect("list");
+        assert_eq!(
+            sessions,
+            vec![
+                SqliteStoreSession {
+                    id: "ses_empty".to_string(),
+                    cwd: Some("/work/empty".to_string()),
+                    message_count: 0,
+                },
+                SqliteStoreSession {
+                    id: "ses_sqlite".to_string(),
+                    cwd: None,
+                    message_count: messages_of_first as u64,
+                },
+            ]
+        );
+        assert_eq!(
+            OpenCodeSessionWatcher::sqlite_session_by_id(&db_path, "ses_sqlite").expect("lookup"),
+            Some(OpenCodeSqliteSession {
+                id: "ses_sqlite".to_string(),
+                directory: None,
+                session_count: 2,
+            })
+        );
+        assert_eq!(
+            OpenCodeSessionWatcher::sqlite_session_by_id(&db_path, "ses_missing").expect("lookup"),
             None
         );
     }

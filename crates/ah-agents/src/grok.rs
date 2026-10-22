@@ -118,13 +118,6 @@ impl GrokAgent {
         Self::config_env(config, key).or_else(|| Self::process_env(key))
     }
 
-    fn env_flag_enabled(value: &str) -> bool {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on" | "required"
-        )
-    }
-
     /// Resolve the Grok state directory used for credential discovery.
     ///
     /// Honors `GROK_HOME` when set; otherwise falls back to `~/.grok` under the
@@ -289,10 +282,24 @@ impl GrokAgent {
             .or_else(|| Self::config_or_process_env(config, "GROK_CODE_XAI_API_KEY"))
     }
 
+    /// The base URL of an API-key Grok launch under transparent capture:
+    /// the CLI chat proxy origin, which is a capture route.
+    ///
+    /// Reached only when no base URL was configured (see
+    /// [`Self::proxy_base_url`]), so the launch has no endpoint of its own.
+    /// Whether capture runs is the shared decision
+    /// ([`crate::request_capture::transparent_request_capture_enabled`]);
+    /// `ah agent start` tells the adapter whether monitoring is on through
+    /// `AH_MONITORING` in the launch environment.
     fn transparent_capture_api_key_base_url(config: &AgentLaunchConfig) -> Option<String> {
-        let capture_enabled = Self::config_or_process_env(config, "AH_REQUEST_CAPTURE")
-            .as_deref()
-            .is_some_and(Self::env_flag_enabled);
+        let env = |key: &str| Self::config_or_process_env(config, key);
+        let capture_enabled = crate::request_capture::transparent_request_capture_enabled(
+            crate::request_capture::CaptureLaunch {
+                monitoring_enabled: env("AH_MONITORING").as_deref().map(str::trim) != Some("0"),
+                ..Default::default()
+            },
+            env,
+        );
         if capture_enabled && Self::xai_api_key(config).is_some() {
             Some(PRODUCTION_CLI_CHAT_PROXY_BASE_URL.to_string())
         } else {

@@ -355,12 +355,41 @@ impl ProgressSampler for LinuxProgressSampler {
             }
         }
 
-        // Sample network activity
+        // Sample network activity.
+        //
+        // `ProgressSample::network_bytes` is a **transferred**-bytes counter:
+        // the scorer accumulates the rise between two samples and reads it as
+        // work the process did (`ScoringConfig::network_bytes_weight`, 0.20 —
+        // the third heaviest signal there is). What
+        // `NetworkBytesSample::total_queue_bytes` reports is not that. It is a
+        // *level*: how many bytes are sitting in this process's socket queues
+        // right now, which `network.rs` itself warns goes down as well as up.
+        // Worse, for a receive queue it is the inverse of progress — bytes
+        // queued are bytes the process has **not** read.
+        //
+        // Feeding the level in as if it were a counter made a completely idle
+        // process read as progressing: a few bytes landing in any socket of
+        // the tree scored ~0.09, past the `stuck_threshold`
+        // (`progress_threshold * 0.5` = 0.05) at which a diagnosis extends the
+        // deadline instead of concluding. `hang_stdin_block` — which does
+        // nothing but block on a tty read — was concluded "making progress"
+        // in 6 runs of 6 on `gpu-server-001` before Agent Notification
+        // Channel M13's ladder fixes and 2 in 3 after them (nothing in this
+        // reading is a ladder level), with an evidence line reading "forward
+        // progress … 0 ms CPU, 0 system calls, 0 bytes of file I/O, 0 bytes
+        // of output", because none of the four metrics
+        // `ProgressTracker::describe` prints was what scored.
+        //
+        // Linux exposes no per-process counter of bytes transferred (the
+        // per-socket ones are not attributable to a pid without `sock_diag`
+        // accounting the kernel does not keep), which is the same answer macOS
+        // gives — `progress::macos` documents `network_bytes` as "not
+        // available; always 0". So this reports none either, and the sample is
+        // taken only for what it can honestly answer: whether the process is
+        // still there.
         if self.config.sample_network {
             match self.network_sampler.sample(pid) {
-                Ok(network_sample) => {
-                    builder = builder.network_bytes(network_sample.total_queue_bytes);
-                }
+                Ok(_) => {}
                 Err(network::NetworkSampleError::ProcessNotFound(pid)) => {
                     return Err(SamplerError::ProcessNotFound(pid));
                 }
@@ -557,6 +586,51 @@ mod tests {
         if let Some(stats) = sampler.file_change_stats() {
             assert!(stats.is_zero());
         }
+    }
+
+    /// A socket queue that is **filling up** is not forward progress, and
+    /// must never reach the progress score as if it were.
+    ///
+    /// `ProgressSample::network_bytes` is a transferred-bytes counter the
+    /// scorer accumulates the rise of; `total_queue_bytes` is a level, and
+    /// for a receive queue it is the inverse of progress — those are bytes
+    /// the process has not read. Wiring the one into the other made an
+    /// entirely idle process score past the threshold at which a diagnosis
+    /// extends the deadline instead of concluding, which is how
+    /// `hang_stdin_block` was intermittently concluded "progressing".
+    ///
+    /// The test holds a connection with unread bytes in it so the queue is
+    /// provably not empty — asserted through the network sampler itself, so
+    /// this cannot pass by there being nothing to see.
+    #[test]
+    fn a_filling_socket_queue_is_not_reported_as_progress() {
+        use std::io::Write as _;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let address = listener.local_addr().expect("the bound address");
+        let mut client = std::net::TcpStream::connect(address).expect("connect to it");
+        // Accepted and then deliberately never read from, so what we write
+        // stays queued.
+        let _accepted = listener.accept().expect("accept").0;
+        client.write_all(&[0u8; 4096]).expect("write into the queue");
+        client.flush().expect("flush");
+
+        let pid = std::process::id();
+        let queued = network::NetworkSampler::new().sample(pid).expect("sample our own sockets");
+        assert!(
+            queued.total_queue_bytes > 0,
+            "this test needs bytes actually sitting in a socket queue to mean anything: \
+             {queued:?}"
+        );
+
+        let sampler = LinuxProgressSampler::new();
+        let sample = sampler.sample(pid).expect("sample our own progress");
+        assert_eq!(
+            sample.network_bytes, 0,
+            "{} bytes queued in our sockets must not be reported as network progress: \
+             {sample:?}",
+            queued.total_queue_bytes
+        );
     }
 
     #[test]

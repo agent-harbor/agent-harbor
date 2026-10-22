@@ -283,3 +283,114 @@ async fn config_endpoint_reads_and_writes_toggles() {
     assert_eq!(resp.status(), 303);
     handle.abort();
 }
+
+/// Account Limits Dashboard AL2: the inference fixtures answer each presented
+/// credential with its scripted status and limit headers, in both provider
+/// shapes, and count the calls per scripted account.
+#[tokio::test]
+async fn inference_fixture_scripts_limit_headers_per_credential() {
+    use ah_cred_test_server::inference::{
+        CodexWindow, InferenceReply, InferenceScript, UnifiedWindow, codex_headers, unified_headers,
+    };
+    let (base, handle) = start(ServerConfig::default()).await;
+    let client = reqwest::Client::new();
+    let mut script = InferenceScript::default();
+    script.by_credential.insert(
+        "invented-credential-a".to_string(),
+        InferenceReply::ok(unified_headers(&[UnifiedWindow {
+            label: "5h",
+            utilization: 0.72,
+            reset_unix_secs: 1_760_000_000,
+            status: "allowed",
+        }]))
+        .for_account("work-a"),
+    );
+    script.by_credential.insert(
+        "invented-credential-b".to_string(),
+        InferenceReply::rate_limited(codex_headers(&[CodexWindow {
+            slot: "secondary",
+            used_percent: 100.0,
+            window_minutes: 10_080,
+            reset_unix_secs: 1_760_000_600,
+        }]))
+        .for_account("work-b"),
+    );
+    let response = client
+        .post(format!("{base}/api/inference/script"))
+        .json(&script)
+        .send()
+        .await
+        .expect("script");
+    assert_eq!(response.status(), 204);
+
+    let anthropic = client
+        .post(format!("{base}/v1/messages"))
+        .header("authorization", "Bearer invented-credential-a")
+        .json(&serde_json::json!({"model": "m", "messages": []}))
+        .send()
+        .await
+        .expect("messages");
+    assert_eq!(anthropic.status(), 200);
+    assert_eq!(
+        anthropic.headers()["anthropic-ratelimit-unified-5h-utilization"],
+        "0.72"
+    );
+    assert_eq!(
+        anthropic.headers()["anthropic-ratelimit-unified-5h-reset"],
+        "1760000000"
+    );
+    let body: serde_json::Value = anthropic.json().await.expect("message body");
+    assert_eq!(body["type"], "message");
+
+    let openai = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-api-key", "invented-credential-b")
+        .json(&serde_json::json!({"model": "m", "messages": []}))
+        .send()
+        .await
+        .expect("chat completions");
+    assert_eq!(openai.status(), 429);
+    assert_eq!(openai.headers()["x-codex-secondary-used-percent"], "100");
+    assert_eq!(
+        openai.headers()["x-codex-secondary-window-minutes"],
+        "10080"
+    );
+    let error: serde_json::Value = openai.json().await.expect("error body");
+    assert_eq!(error["error"]["type"], "usage_limit_reached");
+
+    // An unscripted credential gets a bare 200 with no limit headers.
+    let other = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", "unknown")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("unscripted");
+    assert_eq!(other.status(), 200);
+    assert!(
+        !other
+            .headers()
+            .keys()
+            .any(|name| name.as_str().starts_with("anthropic-ratelimit"))
+    );
+
+    let calls: std::collections::BTreeMap<String, u64> = client
+        .get(format!("{base}/api/inference/calls"))
+        .send()
+        .await
+        .expect("calls")
+        .json()
+        .await
+        .expect("calls body");
+    assert_eq!(
+        calls,
+        std::collections::BTreeMap::from([
+            ("unscripted".to_string(), 1),
+            ("work-a".to_string(), 1),
+            ("work-b".to_string(), 1),
+        ])
+    );
+    let calls_text = serde_json::to_string(&calls).expect("serialize");
+    assert!(!calls_text.contains("invented-credential"), "{calls_text}");
+    handle.abort();
+}

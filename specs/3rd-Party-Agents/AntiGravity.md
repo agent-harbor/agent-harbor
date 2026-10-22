@@ -186,11 +186,18 @@ one is tried, so a keyring failure never hides a usable file.
 - ✓ `ah health` locates the login the same way but only checks that the keyring
   entry exists, without reading its secret, so macOS shows no Keychain access
   dialog. Files are read and validated as for the import.
-- ✓ The login carries `token.refresh_token`, so the imported account is
-  recorded with `credential_kind = rotating-token`. It is not sealed into the
-  vault at import, the import prints the rotating-credential warning, and
-  `ah credentials push` uploads it only with `--include-rotating` (see
+- ✓ The login carries `token.refresh_token`, a Google OAuth refresh token.
+  Google refresh tokens do not rotate: a refresh returns no new refresh token,
+  and the token stays valid until it is revoked or unused for six months
+  ([Google: Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)),
+  and agy logins are observed to stay valid for long periods across use. The
+  imported account is therefore not recorded as `rotating-token`: it keeps an
+  unrecorded kind, is sealed into the vault at import on a vault-enrolled
+  device without the rotating-credential warning, and a plain
+  `ah credentials push` uploads it (see
   [Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md#sync-policy-by-credential-tier)).
+  An agy account recorded `rotating-token` by an earlier release keeps that
+  kind until it is removed and imported again.
 
 #### Launching a stored account (`ah agy --account <name>`)
 
@@ -248,7 +255,10 @@ These gaps are tracked in
   `AgyCredentialResolver` (`resolve`, `locate`), `AGY_KEYRING_ENTRY`, the token
   file constants, and `mark_os_keyring_unavailable`.
 - [`crates/ah-cli/src/credentials/commands.rs`](../../crates/ah-cli/src/credentials/commands.rs):
-  `import_account` (rotating classification, no seal at import).
+  `import_account` (classification and the seal at import).
+- [`crates/ah-credentials/src/kind.rs`](../../crates/ah-credentials/src/kind.rs):
+  `RefreshTokenSemantics::of`, the provider table that lists Google logins as
+  reusable.
 - [`crates/ah-cli/src/agent/start.rs`](../../crates/ah-cli/src/agent/start.rs):
   account projection, `freshest_agent_home_credentials`, and the remote
   credential files.
@@ -261,7 +271,10 @@ These gaps are tracked in
   legacy-file-only, jetski-only and no-login cases assert the imported account
   and the error that names every location.
 - [`crates/ah-cli/tests/vault_sync_e2e.rs`](../../crates/ah-cli/tests/vault_sync_e2e.rs):
-  `e2e_imported_rotating_logins_stay_local_until_include_rotating` and
+  `e2e_imported_google_logins_push_without_include_rotating` (an agy and a
+  Gemini import are sealed and uploaded by a plain push),
+  `e2e_imported_rotating_logins_stay_local_until_include_rotating` (Codex and
+  `grok login` imports are held back) and
   `e2e_minted_long_lived_claude_token_syncs_without_include_rotating`.
 - [`crates/ah-cli/src/agent/start_tests.rs`](../../crates/ah-cli/src/agent/start_tests.rs):
   `agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring`,

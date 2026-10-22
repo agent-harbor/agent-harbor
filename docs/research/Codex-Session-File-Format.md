@@ -243,6 +243,206 @@ preview it lists a thread by.
 }
 ```
 
+### Injected user messages
+
+Codex sends the model some context of its own as `user`-role messages, and
+persists them like any other `message` item, in both the current
+`response_item` form and the legacy bare form. Each is a text item wrapped in
+fixed markers. Codex 0.118 lists them as `CONTEXTUAL_USER_FRAGMENTS`
+(`codex-rs/core/src/contextual_user_message.rs`):
+
+| fragment                                                   | markers                                                  | when, and what it records                                                                                                                                                                                                 |
+| ---------------------------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| environment context                                        | `<environment_context>` … `</environment_context>`       | from [openai/codex#2243](https://github.com/openai/codex/pull/2243) (2025-08-14): cwd, shell, sandbox and approval policy, date; its forms are under Legacy rollouts                                                      |
+| user instructions (`AGENTS.md`, the `instructions` config) | `<user_instructions>` … `</user_instructions>`           | until 0.53                                                                                                                                                                                                                |
+| user instructions, later form                              | `# AGENTS.md instructions for <dir>` … `</INSTRUCTIONS>` | from [openai/codex#6010](https://github.com/openai/codex/pull/6010) (0.54; `codex-rs/instructions/src/fragment.rs`, `AGENTS_MD_FRAGMENT`). From 0.118 it is sent with the environment context as two items of one message |
+| user instructions, 0.160 form                              | `# AGENTS.md instructions` … `</INSTRUCTIONS>`           | seen with 0.160 on audited hosts: the same, without the directory                                                                                                                                                         |
+| skill                                                      | `<skill>` … `</skill>`                                   | a skill's name, path and `SKILL.md`, injected when the user names the skill (`SkillInstructions`)                                                                                                                         |
+| user shell command                                         | `<user_shell_command>` … `</user_shell_command>`         | a command the user ran from the composer (`!cmd`): `<command>` then `<result>` with `Exit code:`, `Duration:` and `Output:` lines (`codex-rs/core/src/user_shell_command.rs`)                                             |
+| turn aborted                                               | `<turn_aborted>` … `</turn_aborted>`                     | the marker Codex adds when the user interrupts a turn, with guidance for the model (`codex-rs/core/src/tasks/mod.rs`)                                                                                                     |
+| sub-agent notification                                     | `<subagent_notification>` … `</subagent_notification>`   | a sub-agent's final status, as JSON: `{"agent_path", "status"}`, `status` being a string or `{"completed": …}` / `{"errored": …}` (`codex-rs/core/src/session_prefix.rs`)                                                 |
+
+Codex never shows any of these as user prompts. Codex 0.31's TUI skipped
+messages of kind `EnvironmentContext` and `UserInstructions` when it replayed
+a resumed session (`codex-rs/tui/src/chatwidget.rs`,
+`on_user_message_event`). Later builds drop every user message that holds a
+contextual fragment from the history they rebuild
+(`codex-rs/core/src/event_mapping.rs`, `parse_user_message`), though the
+model still receives them. Codex's memory pipeline also tells them apart: it
+drops the `AGENTS.md` and skill payloads as "prompt scaffolding rather than
+conversation content", and keeps the environment context and sub-agent
+notifications as execution context
+(`is_memory_excluded_contextual_user_fragment`).
+
+A fragment counts only when it is the whole text item, as in Codex's
+`ContextualUserFragmentDefinition::matches_text`: outer whitespace is
+ignored, and the marker case is ASCII-insensitive. So a prompt that only
+mentions a marker stays a prompt. Agent Harbor projects each fragment item
+(`InjectedFragment` in `crates/ah-agents/src/session_watchers/codex.rs`) so
+that none becomes a `UserMessage`, and nothing that records an event of the
+session is dropped:
+
+- **Environment context:** no event. Its cwd supplies the legacy header's
+  (below); everything else it holds is in the `turn_context` record too,
+  which also projects to no event.
+- **User instructions and skills:** no event. They are input to the model,
+  the same kind as the `developer`/`system` messages of current rollouts,
+  which also project to no event. The AntiGravity reader treats its prompt
+  scaffolding the same way. The prompt that named a skill is a message of
+  its own and converts as usual.
+- **User shell command:** a `ToolUse` (`Bash`, `args: {"command",
+"initiator": "user"}`) and its `ToolResult` (the `<result>` body; an error
+  when the exit code is not 0), with the tool id
+  `user-shell-command-<line offset>-<item>`. The command is a tool execution
+  the user started, so it is indexed with the other tool calls and outputs.
+  One without `<command>` and `<result>` is carried as an `Unknown` event.
+- **Turn aborted, sub-agent notification:** an `Unknown` event that keeps
+  the record (`raw_json`), so the import carries it as a raw AHR record
+  (Fleet-Session-Archive Goal 3). Neither has a better semantic event: an
+  interruption is a turn boundary, which is how `task_complete` is carried
+  too, and a notification is not the parent agent's output. The sub-agent's
+  conversation is in its own rollout.
+
+Codex itself drops the whole message when any item is a fragment. That is
+safe for Codex only because it never puts what the user typed in the same
+message: the injected context is a message of its own
+(`build_initial_context`), and on audited hosts no message mixes the two.
+Agent Harbor does not rely on every writer doing that: a text item that is
+not a fragment still becomes the message's `UserMessage`, so typed text is
+never lost.
+
+`<hook_prompt>` messages, which Codex shows as hook prompts rather than user
+prompts, are not handled: no audited rollout holds one, and their text is a
+prompt that the user's own hook submitted, so it converts as a user message.
+
+Before these rules, every fragment but the environment context converted as
+an ordinary user prompt. On m4 that was about 11,000 sub-agent notifications
+and 1,200 instruction messages.
+
+### Legacy rollouts (before Codex 0.32)
+
+The `RolloutLine` envelope above (`timestamp` + `type` + `payload`) was
+introduced by [openai/codex#3380](https://github.com/openai/codex/pull/3380)
+("Introduce rollout items", 2025-09-09), first released in `rust-v0.32.0`.
+The Rust CLI wrote a different JSONL shape from its first rollout recorder
+([openai/codex#845](https://github.com/openai/codex/pull/845), May 2025) up to
+that change. Such files carry no `cli_version`, so the version they were
+written by is not recorded. Agent Harbor reads them
+(`crates/ah-agents/src/session_watchers/codex.rs`,
+`parse_legacy_untyped_line` and `is_legacy_bare_response_item`).
+
+**Location.** `~/.codex/sessions/rollout-<YYYY-MM-DDThh-mm-ss>-<uuid>.jsonl`
+until [openai/codex#1596](https://github.com/openai/codex/pull/1596)
+(2025-07-17) and `~/.codex/sessions/YYYY/MM/DD/rollout-…-<uuid>.jsonl` after
+it. The file name was the same in both layouts.
+
+**Line 1: the session header** (`SessionMeta`, later `SessionMetaWithGit`
+in `codex-rs/core/src/rollout.rs`). It has no `type` key:
+
+```json
+{
+  "id": "0b0e2f8e-1111-4111-8111-00000000c0de",
+  "timestamp": "2025-07-01T10:00:00.000Z",
+  "instructions": null,
+  "git": {
+    "commit_hash": "…",
+    "branch": "main",
+    "repository_url": "https://…"
+  }
+}
+```
+
+- `id` is the conversation UUID, the same one as at the end of the file name.
+- `instructions` holds the session's instructions as Codex had them configured, or `null`.
+- `git` came in with [openai/codex#1598](https://github.com/openai/codex/pull/1598)
+  (2025-07-24). It is omitted when the cwd is not a repository, and each
+  field inside it is optional.
+- **The header has no working directory.** Codex recorded the cwd only in
+  the bare user `message` it injected at the start of the session, after the
+  first state snapshot (the second or third item, after `<user_instructions>`
+  when the user had instructions): the environment context of
+  [Injected user messages](#injected-user-messages). It was written two ways.
+  From [openai/codex#2243](https://github.com/openai/codex/pull/2243)
+  (2025-08-14) it was labelled lines, one per field:
+
+  ```text
+  <environment_context>
+  Current working directory: /path/to/project
+  Approval policy: on-request
+  Sandbox mode: workspace-write
+  Network access: restricted
+  </environment_context>
+  ```
+
+  From [openai/codex#2272](https://github.com/openai/codex/pull/2272)
+  (2025-08-21) it was XML: `<cwd>`, `<approval_policy>`, `<sandbox_mode>`,
+  `<network_access>` and `<shell>`. Neither form escaped the path. Agent
+  Harbor takes the cwd from either form
+  (`CodexSessionWatcher::environment_context_cwd`). Because the header
+  comes first, the `CodexSessionEventParser` holds back a `SessionHeader`
+  that names no cwd. It fills the cwd from an environment context that
+  arrives while the header is held, and it emits the header with that line.
+  Otherwise the header goes out ahead of the first line that projects
+  conversation, or at the end of the input, still without a cwd; the
+  watcher also releases it when it reaches the end of the file and when it
+  stops. So the converted session, the source identity, and the audit's
+  provenance (`cwd`) carry the cwd. The other fields (approval policy,
+  sandbox mode, network access, shell) are execution settings, not
+  provenance, and the current `session_meta` does not carry them either.
+  They are not extracted. A rollout whose environment context comes only
+  after the first prompt, or that has none, still converts without a cwd,
+  and the operator supplies one (R4: `--cwd`).
+
+  An environment context after the header has gone out does not change the
+  session's cwd. Codex writes one at the start of a turn whose settings
+  changed, and it names a cwd only when the turn's cwd differs from the
+  previous turn's (`EnvironmentContext::diff_from_turn_context_item`). That
+  is turn state, which the `turn_context` records hold for every turn. The
+  `SessionHeader` names where the session started, and a second header
+  would make the source identity's cwd ambiguous. On m4, 475 environment
+  contexts came after the first prompt: 238 named the same cwd as the
+  first, 237 named none, and none named another. A current rollout's
+  `session_meta` always names its cwd (every audited host), so it is never
+  held. The same rule would fill one that named none.
+
+- `timestamp` is formatted with a literal `Z`. Since
+  [openai/codex#922](https://github.com/openai/codex/pull/922) (2025-05-13),
+  though, the value has been taken from the **local** clock
+  (`OffsetDateTime::now_local`). It can be off by the host's UTC offset, and
+  the file does not record that offset. Agent Harbor uses it as written, as
+  the `SessionHeader` event's time.
+
+**State snapshots.** The recorder appended
+`{"record_type": "state", ...SessionStateSnapshot}` after each turn. In May
+to July 2025 builds the snapshot was `previous_response_id`; after that it
+was an empty struct, so the line is just `{"record_type":"state"}`. These
+lines are Responses-API resume bookkeeping and hold no conversation. Codex's
+own resume skipped them, and Agent Harbor projects them to no event: the
+audit counts them as `no-event`, signature `record_type=state`.
+
+**Every other line is a bare `ResponseItem`**
+(`codex-rs/protocol/src/models.rs`, before 2025-08-22 in
+`codex-rs/core/src/models.rs`). It is tagged by its own `type`, with no
+envelope and no per-line timestamp. Only the items that
+`is_persisted_response_item` accepted were written:
+
+| `type`                                         | fields                                                                                                                                            | converted to                                                                                                                                                                                                                                                           |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `message`                                      | `role` (`user`/`assistant`), `content[]` of `input_text`/`output_text`/`input_image` (`text`, `image_url`), `id` (older builds only)              | `UserMessage` / `AgentMessage`, as for `response_item/message`                                                                                                                                                                                                         |
+| `reasoning`                                    | `id`, `summary[]` of `summary_text`, `content` (`null`, or `reasoning_text`/`text`), `encrypted_content`                                          | thinking `AgentMessage` from `content` or `summary`. An item with only `encrypted_content` (opaque, server-encrypted) has no text and produces no event. Reasoning was persisted only from [openai/codex#1641](https://github.com/openai/codex/pull/1641) (2025-07-23) |
+| `function_call`                                | `name`, `arguments` (a JSON string), `call_id`, `id`                                                                                              | `ToolUse`                                                                                                                                                                                                                                                              |
+| `function_call_output`                         | `call_id`, `output`: always a **plain string**, because `FunctionCallOutputPayload` serialized only its `content`                                 | `ToolResult`, paired by `call_id`                                                                                                                                                                                                                                      |
+| `local_shell_call`                             | `call_id`, `status` (`completed`/`in_progress`/`incomplete`), `action: {type: "exec", command: [argv], timeout_ms, working_directory, env, user}` | `Bash` `ToolUse`. The argv is shell-quoted into `command` and `working_directory` becomes `cwd`. Its result arrives as a `function_call_output`                                                                                                                        |
+| `custom_tool_call` / `custom_tool_call_output` | `call_id`, `name`, `input`, `status` / `call_id`, `output` (string)                                                                               | freeform tools such as `apply_patch` ([openai/codex#2576](https://github.com/openai/codex/pull/2576), 2025-08-22). Projected like their `response_item` forms                                                                                                          |
+
+`web_search_call` and `other` were not persisted. Agent Harbor still accepts a
+bare `web_search_call`, so that such a file is not refused.
+
+Before the Rust CLI, the TypeScript `codex-cli` (April–May 2025) saved
+sessions as one JSON document, `rollout-<date>-<id>.json`, of the form
+`{"session": {"id", "timestamp", "instructions"}, "items": [...]}`. Agent
+Harbor does not read that format, and no audited host has such a file.
+
 ## 2. Session Log Files (UI Interaction Logs)
 
 ### Session Log File Location and Naming

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start HL4 (capture on by default; HL3 removed the blockers). HL7 and HL8 can run in parallel.
-  :last_updated: 2026-10-19
-  :current_milestone: HL4
-  :executive_summary: HL1, HL2 and HL3 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, and recordings report request capture only when it ran (amp: degraded). 5 of 9 gaps (G1, G5, G6, G8, G9) remain.
+  :next_steps: Start HL5 (host-home credential projection; HL4 landed default capture). HL7 and HL8 can run in parallel.
+  :last_updated: 2026-10-21
+  :current_milestone: HL5
+  :executive_summary: HL1-HL4 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, recordings report request capture only when it ran, and capture is on by default with the helpers shipped in the package. 3 of 9 gaps (G6, G8, G9) remain.
   :END:
 
 * Introduction
@@ -450,54 +450,130 @@
 
 ** HL4: Request capture on by default, with code and spec aligned
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: HL3
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Direct launchers and =ah agent start= wrap the agent with transparent
+    - [X] Direct launchers and =ah agent start= wrap the agent with transparent
       capture unless monitoring is disabled. The two existing opt-outs stay:
-      =--no-monitoring=, and =AH_REQUEST_CAPTURE= set to 0/false/off. The three
-      gates (=start.rs=, =agent_launchers.rs=, =grok.rs=) are collapsed into
-      one shared predicate (G1).
-    - [ ] specs/LLM-Request-Capture.md states the default and both opt-outs in
-      one place. Tests and harnesses that relied on opt-in (e.g. the review
-      harness's =apply_mock_provider_env=) set the opt-out explicitly where they
-      need it.
-    - [ ] The installed package ships =llm-api-proxy= and the command-trace shim
+      =--no-monitoring=, and =AH_REQUEST_CAPTURE= set to 0/false/off (=no= as
+      well). The three gates (=start.rs=, =agent_launchers.rs=, =grok.rs=) are
+      collapsed into one shared predicate,
+      =ah_agents::request_capture::transparent_request_capture_enabled= (G1).
+    - [X] specs/LLM-Request-Capture.md states the default and both opt-outs in
+      one place (§"When capture runs: the default and the opt-outs"). Tests and
+      harnesses that relied on opt-in set the opt-out explicitly where they
+      need it: the review harness's =apply_mock_provider_env= and its =ah review=
+      command, review-conformance's =ah()= and the monitor-bootstrap harness's
+      =Unproxied= path.
+    - [X] The installed package ships =llm-api-proxy= and the command-trace shim
       next to =ah=, so the default works outside a dev tree (G5).
 
 *** Verification
     - test_name: request_capture_enabled_by_default_without_env
       description: With `AH_REQUEST_CAPTURE` unset and monitoring enabled, the shared predicate requests capture for every supported agent.
       file: crates/ah-cli/src/agent/start_tests.rs
-      status: pending
+      status: passing 2026-10-20; fails with the old opt-in default restored in the predicate (`Default => false`)
     - test_name: request_capture_env_zero_disables_default_capture
       description: `AH_REQUEST_CAPTURE=0` and `--no-monitoring` each disable the default.
       file: crates/ah-cli/src/agent/start_tests.rs
-      status: pending
+      status: passing 2026-10-20; fails with the old opt-in default restored, and with `AH_REQUEST_CAPTURE=0` no longer an opt-out
     - test_name: default_capture_ahr_records_llm_request_without_opt_in_env
       description: `ah claude` with no capture opt-in variable, routed to a local provider-shaped upstream, leaves an AHR with exactly one token-bearing `LlmRequest`.
       file: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs
-      status: pending
+      status: passing 2026-10-20; fails with the old opt-in default restored (the inference request never reaches the backend)
     - test_name: bash -c 'out=$(nix build .#agent-harbor --no-link --print-out-paths) && test -x "$out/bin/llm-api-proxy"'
       description: The installed package carries the capture proxy next to `ah`; the shim lookup succeeds from that layout.
-      status: pending
+      status: passing 2026-10-21 (final tree); fails with the package's `llm-api-proxy` link removed. The shim is in `$out/lib`, and beside the real `ah` executable the proxy is a sibling and the shim is in its `../lib`, the paths `find_llm_api_proxy_bin` and `find_native_command_trace_shim_for_proxy` search.
 
 *** Implementation Details
     Run: =just test-rust-package-focused ah-cli request_capture_=
     and =just test-rust-package ah-command-trace-e2e-tests default_capture_ahr_records_llm_request_without_opt_in_env=.
 
+    - =crates/ah-agents/src/request_capture.rs= (new): the predicate and its
+      inputs (=CaptureLaunch=: monitoring on, capture is the route, endpoint
+      overridden), =RequestCaptureSetting= (the parse of =AH_REQUEST_CAPTURE=:
+      Default / Required / Disabled), the nesting marker check and
+      =provider_endpoint_env_vars=. Order: monitoring off or nested → no;
+      AntiGravity's =--llm-api= backend → yes; disabled → no; required → yes;
+      otherwise yes unless the launch has an endpoint of its own.
+    - A launch with its own endpoint (=--llm-api=, =--llm-api-proxy-url=, or
+      the agent's base-URL variable such as =ANTHROPIC_BASE_URL=) is not wrapped
+      by default, only when capture is required. Capture routes cover production
+      hosts only, and the Claude wrapper points =ANTHROPIC_BASE_URL= at the MITM,
+      which would have moved a user's gateway or a test's mock endpoint to the
+      real provider. Spec'd in the same section.
+    - Callers: =AgentStartArgs::request_capture_should_wrap_agent= (start.rs)
+      supplies the launch's facts; the wrapper builder in =agent_launchers.rs=
+      no longer gates at all; the Grok adapter reads monitoring from the launch
+      environment's =AH_MONITORING=. The recorder (=crates/ah-tui/src/record.rs=)
+      and the REST executor use =RequestCaptureSetting= instead of their own
+      parsers; the recorder's socket gate now also honours =false=/=off=.
+    - Default capture puts =ah agent start= and =llm-api-proxy= between the
+      caller and the agent on every launch, which the ah-cli suite showed broke
+      the launcher contract: a =SIGTERM= to the launcher left the agent running
+      and the launcher exited 143 (=branch_exec= tests). The signal forwarding
+      that =sandbox-core= used for transparent launchers moved to
+      =ah_proc_contain::forward_signals= (Linux), with a new =run_as_stand_in=
+      (forward =SIGHUP=/=SIGINT=/=SIGTERM=, =PR_SET_PDEATHSIG=, the command's exit
+      code). =ah agent start= runs the wrapper and the wrapper runs the agent
+      through it. Test: =a_stand_in_passes_a_stop_on_and_reports_the_commands_code=
+      (ah-proc-contain; fails with the forwarding not installed).
+    - The wrapper fails open when its capture or socket directory cannot be
+      written (a read-only static sandbox), instead of starting a proxy that
+      cannot start (=notification_drain_endpoint= static-sandbox test).
+    - The wrapper sets =AH_CMDTRACE_LOG=0= and =STACKABLE_HOOKS_LOG=0= for the
+      agent unless the operator set them, as the recorder does when it injects
+      the shim; otherwise every captured agent's commands logged to stderr. Test:
+      =request_capture_wrapper_keeps_the_shim_quiet_unless_asked= (fails with
+      the templates removed).
+    - =nix/packages.nix=: =ah-binary= also builds =llm-api-proxy=, and installs
+      the shim from the new =ah-command-trace-shim-binary= derivation into its
+      =lib/= (cargo's =--bin= selectors skip a cdylib in a combined build);
+      =agent-harbor-cli= links both into the installed package.
+    - Specs: specs/LLM-Request-Capture.md (the default, the opt-outs, launches
+      with their own endpoint, the launcher lifecycle, fail-open on unwritable
+      directories), specs/Agent-Notification-Channel.md (no longer "opt-in"),
+      specs/Credentials-Management.md (pointer to the default).
+    - No new flag, subcommand or environment variable. =ah gemini= is unchanged
+      apart from sharing the predicate; no gemini verification was added.
+    - Package suites (2026-10-21, =just test-rust-package <crate>= in the dev
+      shell, final tree): ah-proc-contain 126/126, sandbox-core 161/161,
+      ah-command-trace-e2e-tests 73/73, llm-api-proxy 852/854,
+      launcher-commands-e2e 34/39, ah-agents 1506/1516, ah-cli 4356/4415,
+      ah-tui 2095/2107. Every failure fails on an unmodified worktree of
+      origin/agents too, or is on the known list: llm-api-proxy
+      =test_openai_responses_api_format= and the M20 credential-broker test;
+      the five launcher-commands =launcher_empty_start= tests (no Claude
+      credential in the test home, session-stop settling); ah-agents live
+      anti-halting and two sandbox tests; ah-cli 22 in the SSH remote-agent
+      matrix, live anti-halting and OSS renewal, plus 37 re-run on the baseline
+      worktree (ZFS, AgentHarborFS interpose, sub-session notification, review
+      detach, single-user executor, milestone lint, VM recipe, and others);
+      ah-tui the model-list, arena-opponent, PRD mouse, and cursor and goose
+      snapshot-indicator tests. The first ah-cli run, before the stand-in launch
+      and the fail-open fix, had seven more failures (six =branch_exec=, one
+      =notification_drain_endpoint=) that pass on the baseline; all seven pass
+      now. Clippy on the changed packages (all targets, =-D warnings=) and
+      rustfmt are clean; prek passes on every changed file.
+    - Found on the way, already recorded:
+      issues/2026-10-12-a-non-interactive-agent-launch-swallows-sigterm-in-its-stdin-wrapper.org
+      (reproduced with capture off and on, so not an HL4 regression).
+
 *** Key Source Files
-    - crates/ah-cli/src/agent/start.rs - =request_capture_should_wrap_agent=.
-    - crates/ah-cli/src/agent_launchers.rs - =transparent_request_capture_requested=.
+    - crates/ah-agents/src/request_capture.rs - The shared predicate.
+    - crates/ah-cli/src/agent/start.rs - =request_capture_should_wrap_agent=, the stand-in launch.
+    - crates/ah-cli/src/agent_launchers.rs - Wrapper builder (no gate), fail-open directories, shim log.
     - crates/ah-agents/src/grok.rs - =transparent_capture_api_key_base_url=.
+    - crates/ah-proc-contain/src/forward_signals.rs - Signal forwarding and =run_as_stand_in=.
+    - crates/llm-api-proxy/src/main.rs - The wrapper runs the agent as its stand-in.
     - specs/LLM-Request-Capture.md - Default and overrides.
     - nix/packages.nix - =agent-harbor-cli= contents.
 
 *** Outstanding Tasks
-    - [ ] Implement and verify.
+    - None.
 
 ** HL5: Managed-credential projection with the host HOME (claude, codex, grok)
    :PROPERTIES:

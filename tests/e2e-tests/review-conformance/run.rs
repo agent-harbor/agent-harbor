@@ -201,7 +201,9 @@ impl Fixture {
             .env_remove("AH_DETACH_AGENTS")
             .env_remove("AH_RECORDINGS_DIR")
             .env_remove("AH_RECORD_OUT_FILE")
-            .env_remove("AH_REQUEST_CAPTURE")
+            // Capture is on by default and would move the agent off the
+            // pinned provider URL; the suite opts out explicitly.
+            .env("AH_REQUEST_CAPTURE", "0")
             .env_remove(review_harness::REPORT_PATH_HINT_ENV)
             .env_remove(review_harness::BEHAVIOR_ENV)
             .env_remove(review_harness::BEHAVIOR_MAP_ENV)

@@ -28,7 +28,7 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use ah_core::control_plane_wire::UI_CREDENTIAL_GUI_TOKEN;
+use ah_core::control_plane_wire::UI_CREDENTIAL_CONNECTION_GUI_TOKEN;
 
 /// The history sources the CLI's direct store reads serve.
 pub const HISTORY_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
@@ -96,16 +96,25 @@ pub fn refuse_direct_read_under_step_up(policy: &DataAccessPolicy, command: &str
     Ok(())
 }
 
-/// A REST client of the local daemon holding a GUI token.
+/// A REST client of the local daemon holding a connection-bound GUI token.
+///
+/// The token (`UI_CREDENTIAL_CONNECTION_GUI_TOKEN`) lives only while
+/// `_control`, the control-socket connection that minted it, is open, so a
+/// run leaves no live credential behind; a 12-hour GUI token per run would
+/// let a script that calls these commands in a loop exhaust the daemon's UI
+/// credentials. A step-up grant is bound to the token, so the step-up and the
+/// change it authorizes go through the same client.
 struct DaemonUiClient {
     base: String,
     token: Zeroizing<String>,
     http: reqwest::Client,
+    _control: ah_ipc::BoxedIpcStream,
 }
 
 impl DaemonUiClient {
     async fn connect() -> Result<Self> {
-        let (base, token) = crate::webui::cli_ui_credential(UI_CREDENTIAL_GUI_TOKEN).await?;
+        let (base, token, control) =
+            crate::webui::cli_ui_credential(UI_CREDENTIAL_CONNECTION_GUI_TOKEN).await?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -114,6 +123,7 @@ impl DaemonUiClient {
             base,
             token: Zeroizing::new(token),
             http,
+            _control: control,
         })
     }
 

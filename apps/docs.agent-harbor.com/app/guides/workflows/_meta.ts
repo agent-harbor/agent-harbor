@@ -10,11 +10,14 @@ export default {
   'fleet-quick-start': {
     title: 'Fleet Quick Start',
   },
-  'long-horizon-tasks': {
-    title: 'Long-Horizon Tasks',
+  enrollment: {
+    title: 'Enrolling Executors',
   },
   'parallel-agents': {
     title: 'Parallel Agents',
+  },
+  'long-horizon-tasks': {
+    title: 'Long-Horizon Tasks',
   },
   'multi-os-testing': {
     title: 'Multi-OS Testing',

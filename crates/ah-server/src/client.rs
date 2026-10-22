@@ -706,6 +706,10 @@ pub fn daemon_spawn_lock_path(pid_file: &Path) -> PathBuf {
 /// binds, a PID file it writes — can learn about that daemon without talking
 /// to it: from the daemon's instance lock, the clients' spawn lock and the PID
 /// file. See [`observe_daemon_start`].
+// `Running` carries the parsed PID file, whose paths make it large enough on
+// Windows (wider `PathBuf`s) for clippy's `large_enum_variant` to fail
+// `-D warnings` there only; the value is short-lived and not stored in bulk.
+#[cfg_attr(windows, allow(clippy::large_enum_variant))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonStartState {
     /// A daemon is running for the PID file: it holds the instance lock (from

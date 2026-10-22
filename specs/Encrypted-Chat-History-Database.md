@@ -2,22 +2,23 @@
 
 **Status:** Draft / Foundational Implementation  
 **Primary Crates:** `ah-local-db` (`chat_history`), `ah-config-types` (`ask`), `ah-vault-crypto`, `ah-vault`, `ah-rest-server` (`handlers::chat_history`), `ah-cli` (`ask`, `threads`, `cloud_coding`)  
-**Related Specs:** [`Federated-Session-Search.md`](./Federated-Session-Search.md), [`Semantic-Index.md`](./Semantic-Index.md), [`ah-agent-record.md`](./ah-agent-record.md), [`WebUI-PRD.md`](./WebUI-PRD.md), [`Slint-Tier1-Launcher-PRD.md`](./Slint-Tier1-Launcher-PRD.md), [`Sensitive-Data-Sources.md`](./Sensitive-Data-Sources.md) (who may read this data)
+**Related Specs:** [`Federated-Session-Search.md`](./Federated-Session-Search.md), [`Semantic-Index.md`](./Semantic-Index.md), [`ah-agent-record.md`](./ah-agent-record.md), [`WebUI-PRD.md`](./WebUI-PRD.md), [`Slint-Tier1-Launcher-PRD.md`](./Slint-Tier1-Launcher-PRD.md), [`Sensitive-Data-Sources.md`](./Sensitive-Data-Sources.md) (who may read this data), [`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) (native sessions imported into the server are indexed here as coding sessions)
 
 ## Implementation Status
 
-| Component                                                      | Status | Notes                                                                                                                                                                                               |
-| -------------------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Per-row zstd + AEAD payloads, HKDF key hierarchy               | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                                                                            |
-| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                                                                               |
-| Master key in the OS Keychain                                  | ✓      | OS store first, no fallback key (SDS1); see [Key storage](#key-storage)                                                                                                                             |
-| `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                                                                                         |
-| Backfill sweep outcomes and stale-session report (§6.5)        | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                      |
-| Paced, resumable reads; fallback reported `partial` (§6.6)     | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                   |
-| History export/import between devices (`AHH1` bundle)          | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4) |
-| Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                            |
-| Page-level database encryption, lockable history key           | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                 |
-| History sidebar filter language                                | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                            |
+| Component                                                                | Status | Notes                                                                                                                                                                                               |
+| ------------------------------------------------------------------------ | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Per-row zstd + AEAD payloads, HKDF key hierarchy                         | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                                                                            |
+| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot           | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                                                                               |
+| Master key in the OS Keychain                                            | ✓      | OS store first, no fallback key (SDS1); see [Key storage](#key-storage)                                                                                                                             |
+| `.ahr` `AHRE` envelope                                                   | ⚠     | Library functions only; the recorder does not call them yet                                                                                                                                         |
+| Backfill sweep outcomes and stale-session report (§6.5)                  | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                      |
+| Paced, resumable reads; fallback reported `partial` (§6.6)               | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                   |
+| History export/import between devices (`AHH1` bundle)                    | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4) |
+| Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                            |
+| Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                 |
+| History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                            |
+| Per-conversation sync state (envelopes, body states, early-stop listing) | ☐      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) (HBR6)                                                                                                                                   |
 
 ## Known Defects
 
@@ -54,6 +55,7 @@ Agent Harbor unifies **coding sessions** (`.ahr` terminal/event recordings and s
    - Supervised Agent Harbor coding tasks and `.ahr` session recordings (`events.ahr` / `recording.ahr`).
    - `.ahr` files are already Brotli-compressed block streams (`AHRC` magic) and are additionally **sealed at rest in an `AHRE` v1 key-committing AEAD envelope** under a domain-separated subkey (`K_ahr` → per-session `K_ahr_dek`), with transparent read-path passthrough for legacy unencrypted `AHRC` files.
    - Normalized prompts, assistant turns, and command/event summaries extracted from coding sessions are indexed into the exact same encrypted `chat_sessions` + `chat_blind_index` tables with `session_kind = "coding"`.
+   - ☐ Native agent sessions imported into a server ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md), planned in FSA5) are recorded sessions there and are indexed the same way, as coding sessions, from their `events.ahr` when the upload is finalized. Their full content is indexed, tool calls and bounded tool output included. FSA5 also gives these tables a tenant column, created by migrations in both database dialects, so that a multi-tenant server keeps each tenant's sessions apart (Fleet-Session-Archive.md §4, "Tenancy and dialect").
 2. **Human-facing interactive chat surfaces (`session_kind = "chat"`, `origin_kind = "human"`):**
    - Native Slint UI (`ah-slint-ui` / desktop launcher chat window)
    - Terminal UI dashboard (`ah-tui`)
@@ -942,6 +944,13 @@ already captured.
   read again and its turns and source capture are replaced. It is still
   paced. It never stores a page-scraped copy over a captured row (§3.4), and
   it does not override the throttle window.
+- **Planned replacement.** [Chat-History-Sync-State.md](./Chat-History-Sync-State.md)
+  (HBR6) replaces these resume rules with a per-conversation sync state
+  keyed by provider, account and conversation id: each run lists once,
+  stops early where the provider's listing allows it (an unchanged page
+  below the last clean listing's watermark), re-reads only conversations
+  whose update time changed, and merges the duplicate rows that
+  profile-keyed session ids created.
 - **Known limitations.** A conversation the user continued after it was
   captured stays skipped, with its old turns, until `--force`; comparing the
   listing's update time with the stored one would re-read only those, and
@@ -1044,7 +1053,7 @@ ends with the `error` (the first line of it), not with the retry time
   `detail`; there is no fallback key.
 
 - **`GET /api/v1/chat-history/sessions?q=&kind=&provider=&not_provider=&account=&profile=&origin=&model=&after=&before=&has=&limit=`:**
-  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`), after indexing live coding sessions from `SessionStore` when the result can contain coding sessions.
+  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`), after indexing live coding sessions from `SessionStore` when the result can contain coding sessions. That indexing (`sync_live_coding_sessions`) looks only at the first 100 sessions the store lists, indexes those of them not yet indexed (the task prompt and at most 64 events of each, user input and thoughts only), and never refreshes a session it indexed. ☐ [`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4 (FSA5) replaces it with indexing at finalize, and on append for live sessions.
   - Parameters (implementation: `crates/ah-rest-server/src/handlers/chat_history/filters.rs` and `crates/ah-local-db/src/chat_history/structured.rs`). They are exactly what `historyQueryToRestParams` in `webui/shared/src/lib/history-query.ts` emits. A list parameter takes comma-separated alternatives (OR); different parameters combine with AND; an absent or empty parameter does not filter:
 
     | Parameter      | Values                                                                             | Matches                                                                                            |

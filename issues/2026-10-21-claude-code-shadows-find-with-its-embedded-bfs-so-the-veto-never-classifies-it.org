@@ -1,0 +1,106 @@
+#+TITLE: Claude Code shadows find with its embedded bfs, so the exec is of the claude binary and the veto never classifies it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: Claude Code 2.1.272 on macOS 26.5.1 (m4); agent-harbor @ d116428fe
+  :area: crates/ah-command-trace-proto/src/exec_veto.rs (=classify=), specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md, milestone S4
+  :END:
+
+* Observed
+
+  Claude Code's Bash tool does not run the system =find=. Its shell snapshot defines a
+  shell *function* that execs the Claude Code binary itself with =argv[0]= set to
+  =bfs=, so the agent's =find= is Claude Code's embedded =bfs=:
+
+  #+begin_example
+  # Shadow find/grep with embedded bfs/ugrep
+  unalias find 2>/dev/null || true
+  function find {
+    local _cc_bin="${CLAUDE_CODE_EXECPATH:-}"
+    [[ -x $_cc_bin ]] || _cc_bin=<install path>/claude
+    if [[ ! -x $_cc_bin ]]; then command find ${1+"$@"}; return; fi
+    if [[ -n ${ZSH_VERSION:-} ]]; then
+      ARGV0=bfs "$_cc_bin" -S dfs -regextype findutils-default ${1+"$@"}
+    ...
+  #+end_example
+
+  Measured on m4 on 2026-10-21: all 17 shell snapshots under =~/.claude/shell-snapshots=
+  carry it, =CLAUDE_CODE_EXECPATH= resolves to
+  =/nix/store/...-claude-code-2.1.272/bin/.claude-wrapped=, =find --version= in that
+  shell answers =bfs 4.1.1=, and the binary answers =2.1.272 (Claude Code)=.
+
+  The exec-time veto keys the destructive class on the basename of the image being
+  executed (=classify(&request.executable, &request.args)=, and the shim fills
+  =executable= with the program path passed to =execve=). That basename is
+  =.claude-wrapped=, not =find=, so =classify= returns =None= and the shim's contract
+  for =None= is to exec without asking. **No =ExecCheckRequest= is sent for any =find=
+  the agent runs through Claude Code's Bash tool**, including =find <dir> -delete=,
+  which the spec names as one of the destructive shapes the first policy covers.
+
+  For =-delete= there is no second exec to catch it either, which is what makes this
+  worse than the wrapper spellings recorded in the sibling issue: =bfs= implements
+  =-delete= itself, inside the Claude Code process, so nothing is spawned and no later
+  exec reaches the shim. A =find … -exec rm= typed by the agent does still spawn =rm=,
+  and that exec is seen wherever the shim is loaded -- so the uncaught shape is
+  precisely =-delete=, which is also the shape the spec names first.
+
+  Not caused by anything in the 2026-10-21 operand-rule change, and not visible from the
+  policy at all: the policy's =find= rules are correct and well tested, and on this host
+  they are simply never consulted for the agent's own =find=.
+
+* Expected
+
+  [[file:../specs/Agent-Safety-Prompts.md][Agent-Safety-Prompts.md]] § "The destructive
+  class and the policy": "The first policy covers removal: =rm=, =rmdir=, =unlink=,
+  =find … -delete=, =find … -exec rm= …". The agent's =find … -delete= must reach the
+  policy.
+
+* Evidence
+
+  - =~/.claude/shell-snapshots/snapshot-zsh-*.sh= (17 of 17 on this host) contain the
+    function above under the comment "Shadow find/grep with embedded bfs/ugrep".
+  - =CLAUDE_CODE_EXECPATH= in a Bash-tool shell on m4 points at
+    =.claude-wrapped= of the pinned 2.1.272 build; =--version= answers
+    =2.1.272 (Claude Code)=; =find --version= in that shell answers =bfs 4.1.1=.
+  - =crates/ah-command-trace-proto/src/exec_veto.rs=: =classify= matches
+    =basename(program)= against =rm=, =rmdir=, =unlink=, =shred=, =find=, =git= and
+    returns =None= otherwise; =crates/ah-command-trace-shim/src/exec_veto.rs= fills
+    =executable= from the program the exec names.
+  - Nothing destructive was executed for this record. The =bfs= behaviour was observed
+    only with =-print= and =-exec echo=.
+
+* Suggested direction
+
+  Not a list of program names to extend -- =.claude-wrapped= is not a removal tool and
+  must not be classified as one. Two directions, both for the campaign rather than for
+  the policy:
+
+  - *Pin the agent's tools the way the shell is pinned.* S5 already routes the agent's
+    shell so the veto can load; this is the same problem one level down. Claude Code
+    honours settings that can disable the embedded tools, and the shell snapshot is
+    generated from the agent's environment -- whether the shadow can be turned off, and
+    from which settings document, is an S1-style measurement against the pinned binary.
+  - *Classify on =argv[0]= as well as on the image.* The function sets =ARGV0=bfs=
+    deliberately, so =args[0]= is =bfs=: a classifier that read it would see a =find=
+    (=bfs= is a =find=). This narrows the gap without a wrapper list, but it is a second
+    key into the destructive class and needs its own measurement -- =bfs= accepts
+    GNU-ish expressions, so the policy's =find= parser would need to be checked against
+    =bfs= 4.1.1 semantics, which are close to but not identical to findutils.
+
+  Either way the catalogue
+  (=specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md=) should record that the
+  agent's =find= is not the host's, with the version it was measured on, and S4's
+  end-to-end set should drive =find … -delete= through the agent's own Bash tool rather
+  than through a shell the test spawns itself -- otherwise the end-to-end rows prove the
+  veto over a =find= the agent never runs.
+
+* Related
+
+  - [[file:2026-10-21-find-exec-env-rm-is-not-in-the-destructive-class-so-no-exec-check-is-sent.org]]:
+    the same question (is this exec worth asking about?) for wrapper spellings of
+    =find -exec=. This issue is the stronger case, because there the inner =rm= exec is
+    still seen wherever the shim loads, and here there is no inner exec at all.
+  - milestones/2026-10-17-Agent-Safety-Prompts.milestones.org S1 (the measured
+    catalogue) and S4 (the end-to-end set).

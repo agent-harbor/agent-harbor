@@ -127,12 +127,18 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
 /// `ah audit data-sources`, `ah chat-history passphrase`), minted over the
 /// control socket of the daemon this starts or finds, and the daemon's base URL
 /// (ending with `/`). The secret must never be logged.
-pub(crate) async fn cli_ui_credential(kind: u8) -> Result<(String, String)> {
+///
+/// The control-socket stream is returned too: a
+/// `UI_CREDENTIAL_CONNECTION_GUI_TOKEN` lives only while that connection is
+/// open, so the caller keeps the stream for as long as it uses the secret.
+pub(crate) async fn cli_ui_credential(
+    kind: u8,
+) -> Result<(String, String, ah_ipc::BoxedIpcStream)> {
     let (mut stream, url) = ensure_daemon_url(IpAddr::from([127, 0, 0, 1]), None).await?;
     let secret = request_ui_credential(&mut stream, kind)
         .await
         .context("obtaining a UI credential from the daemon")?;
-    Ok((url, secret))
+    Ok((url, secret, stream))
 }
 
 /// Ensure the daemon runs (spawning it when it does not), and return its

@@ -1,0 +1,29 @@
+---
+title: ah spec / plan / implement / review
+description: CLI reference for structured AI engineering workflows, codebase Q&A, research, and context bundling.
+---
+
+# Structured AI Workflow Commands
+
+Agent Harbor provides top-level workflow commands driven by the Manager Agent and specialist worker roles.
+
+## Commands
+
+| Command                                                               | Description                                                                                                                      |
+| :-------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
+| `ah spec "<objective>" [--out <file.md>]`                             | Investigates the repository and authors a detailed technical specification with architecture diagrams and verification criteria. |
+| `ah plan <spec.md> [--out <plan.json>]`                               | Decomposes a specification into a dependency-ordered execution graph of tasks.                                                   |
+| `ah implement <spec-or-plan> [--parallel <N>] [--branch <name>]`      | Dispatches worker agents in isolated CoW branches to implement each task in the plan and verifies builds/tests.                  |
+| `ah review [--branch <name>] [--pr <num>] [--against-spec <spec.md>]` | Runs an independent multi-agent code, security, and specification-compliance review.                                             |
+| `ah research "<query>" [--out <report.md>]`                           | Conducts deep codebase and external technical/market research with citations.                                                    |
+| `ah ask "<question>"`                                                 | Answers a fast question grounded in the semantic index of your repository without mutating files.                                |
+| `ah bundle [--include <glob>] [--out <bundle.ahr>]`                   | Packages relevant repository context, specs, and session state into a portable bundle.                                           |
+
+## Example End-to-End Workflow
+
+```bash
+ah spec "Add rate-limiting middleware with Redis token buckets" --out specs/Rate-Limiting.md
+ah plan specs/Rate-Limiting.md --out plans/rate-limiting.json
+ah implement plans/rate-limiting.json --parallel 2 --branch feat/rate-limiting
+ah review --branch feat/rate-limiting --against-spec specs/Rate-Limiting.md
+```

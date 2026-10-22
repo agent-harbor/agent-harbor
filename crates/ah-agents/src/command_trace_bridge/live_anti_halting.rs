@@ -2495,8 +2495,14 @@ impl LiveCommands {
             );
             // Nothing reached the agent, so nothing is owed an owner; a
             // reservation taken on the way is released without terminating
-            // the command, which is still the agent's.
-            drop(reserved);
+            // the command, which is still the agent's. Released, not
+            // dropped: on Linux the reservation has already moved the tree
+            // into a cgroup of Agent Harbor's making, and dropping the
+            // handle would leave the agent's own command inside a directory
+            // nothing owns, no lease names and nothing will ever remove.
+            if let Some(prepared) = reserved {
+                prepared.release();
+            }
             return false;
         }
         match reserved {
@@ -3696,6 +3702,8 @@ mod exit_watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Every test that uses it is `cfg(unix)`.
+    #[cfg(unix)]
     use ah_command_trace_server::anti_halting::InteractiveBackgroundSettings;
     use std::path::Path;
 
@@ -4010,23 +4018,28 @@ mod tests {
             "a shell the host starts is the recorded command"
         );
 
-        start(
-            &mut live,
-            SUPERVISOR,
-            HOST,
-            &[
-                "/usr/bin/ah",
-                ah_proc_contain::command_supervisor::ARGUMENT,
-                "/bin/sh",
-                "-c",
-                "agent",
-            ],
-        );
-        start(&mut live, 5_002, SUPERVISOR, &["/bin/sh", "-c", "agent"]);
-        assert!(
-            monitored(&live).is_empty(),
-            "so is the recorded command behind the supervisor"
-        );
+        // The command supervisor exists only on Unix
+        // (`ah_proc_contain::command_supervisor`).
+        #[cfg(unix)]
+        {
+            start(
+                &mut live,
+                SUPERVISOR,
+                HOST,
+                &[
+                    "/usr/bin/ah",
+                    ah_proc_contain::command_supervisor::ARGUMENT,
+                    "/bin/sh",
+                    "-c",
+                    "agent",
+                ],
+            );
+            start(&mut live, 5_002, SUPERVISOR, &["/bin/sh", "-c", "agent"]);
+            assert!(
+                monitored(&live).is_empty(),
+                "so is the recorded command behind the supervisor"
+            );
+        }
 
         // The recorded agent: the shells it starts ARE its commands.
         start(&mut live, AGENT, HOST, &["/usr/bin/node", "claude.js"]);

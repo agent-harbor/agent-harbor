@@ -1460,6 +1460,90 @@ async fn test_webmail_mock_renders_no_mock_only_attributes() {
     }
     log.append(format!("part B pages: {part_b_checked}"));
     assert_eq!(part_b_checked, 7 + 6 * 8);
+
+    // CM5 Tier 2 part T2A: the custom web-mail mock renders no mock-only
+    // attribute either, in each variant and state (a pending and a confirmed
+    // address, rules, forwarding of all mail, the security check, sign-in).
+    use ah_cred_test_server::webmail::custom::{
+        CustomRule, CustomStepUp, CustomVariant, CustomWebmailConfig, RuleCondition,
+        serve_custom_webmail,
+    };
+    let mut tier2_checked = 0;
+    for variant in [
+        CustomVariant::default(),
+        CustomVariant {
+            injected_banner: true,
+            forward_all_only: true,
+            breaks_dkim: true,
+        },
+    ] {
+        let custom = serve_custom_webmail(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            CustomWebmailConfig {
+                variant,
+                ..CustomWebmailConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        custom.seed_confirmed_address(INBOUND);
+        custom.seed_rule(CustomRule {
+            name: "Agent Harbor login mail".into(),
+            condition: RuleCondition::From("@mail.anthropic.com".into()),
+            copy_to: Some(INBOUND.into()),
+            other_action: None,
+        });
+        custom.set_forward_all(Some(INBOUND));
+        // Each state's pages are fetched before the next state is set.
+        let fetch = |path: String| {
+            let client = client.clone();
+            async move {
+                let response = client.get(&path).send().await.unwrap();
+                (path, response)
+            }
+        };
+        let mut responses = Vec::new();
+        for path in [
+            "/lark/settings",
+            "/lark/settings/routing",
+            "/lark/settings/rules",
+            "/lark/settings/rules/new",
+        ] {
+            responses.push(fetch(format!("{}{path}", custom.base)).await);
+        }
+        custom.set_step_up(CustomStepUp::OnSettingsArea);
+        responses.push(
+            fetch(format!(
+                "{}/lark/verify?done=/lark/settings/rules",
+                custom.base
+            ))
+            .await,
+        );
+        custom.sign_out();
+        responses.push(
+            fetch(format!(
+                "{}/lark/signin?done=/lark/settings",
+                custom.base.replace("127.0.0.1", "localhost")
+            ))
+            .await,
+        );
+        for (what, response) in responses {
+            assert!(
+                response.status().is_success(),
+                "{what}: {}",
+                response.status()
+            );
+            let html = response.text().await.unwrap();
+            assert!(html.contains("<h1>"), "{what} is a page");
+            assert!(
+                !html.contains("data-"),
+                "custom {what} renders a data- attribute"
+            );
+            tier2_checked += 1;
+        }
+    }
+    log.append(format!("tier 2 pages: {tier2_checked}"));
+    assert_eq!(tier2_checked, 12);
 }
 
 // ===========================================================================

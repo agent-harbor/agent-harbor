@@ -369,6 +369,9 @@ ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
+# GA3 (GuiAssert desktop substrate): `ah desktop --substrate guiassert` routes
+# the desktop verbs through this binding (specs/Computer-Use/GuiAssert-Substrate.md).
+ah-desktop-guiassert = { workspace = true }
 ah-devcontainer = { workspace = true }
 # Fleet Connect M0: `ah login --device-name` defaults to the hostname via
 # `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).
@@ -411,6 +414,10 @@ ah-ipc = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+# Credential-Automation M23 part T2B: the setup agent's `LlmSetupPolicy` reads
+# chat-completions answers with the helper `HttpManagerLlm` uses
+# (`ah_manager_agent::openai_chat`); already linked through ah-rest-server.
+ah-manager-agent = { workspace = true }
 
 # UI and TUI dependencies
 ah-analytics = { workspace = true }
@@ -616,6 +623,9 @@ which = "6.0"
 x509-parser = "0.16"
 
 [dev-dependencies]
+# Account Limits AL4: `credentials_status` seeds the daemon database with the
+# store's own observation types.
+ah-account-limits = { workspace = true }
 # `live_anti_halting_record` runs the `ah-command-relay` BINARY and the
 # command-trace shim from the build directory; `testing::require_fresh`
 # refuses a stale one rather than letting the test pass vacuously.

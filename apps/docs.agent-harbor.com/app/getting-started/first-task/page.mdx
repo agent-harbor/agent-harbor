@@ -1,42 +1,106 @@
 # Run Your First Task
 
-The primary way to run agent tasks is through the command line. The TUI dashboard provides a visual interface for the same operations.
+Launch your first AI coding session using the direct agent launchers (`ah <agent>`), the interactive TUI (`ah tui`), or an isolated copy-on-write branch (`ah branch`).
 
-## Quick Start with CLI
+## 1. Launch an Agent Directly (`ah <agent>`)
 
-Start an agent directly from the command line:
-
-```bash
-ah agent start --agent claude --prompt "Add a README file to this project"
-```
-
-This launches Claude Code agent in your current directory with the specified prompt.
-
-### With a Specific Model
+The fastest way to run an agent is to prepend `ah` to the agent command you already use:
 
 ```bash
-ah agent start --agent claude --claude-model sonnet --prompt "Refactor the main function"
+ah claude "Add a README section explaining the crate layout"
 ```
 
-### Non-Interactive Mode
+This runs Claude Code in **minimal-impact mode**:
 
-For scripting or CI/CD, use non-interactive mode:
+- Keeps the native Claude Code TUI (`--agent-ui-style native`).
+- Enables the local OS sandbox (`--sandbox-type local`).
+- Operates in your current checkout (`--working-copy in-place`).
+- Enables anti-halting supervision and records the session to `.ahr`.
+
+### Choose a Model or Different Agent
 
 ```bash
-ah agent start --agent claude --non-interactive --prompt "Generate unit tests"
+ah claude --model opus "Refactor the authentication middleware"
+ah codex "Fix the failing parser test"
+ah gemini "Audit the OpenAPI specification"
+ah grok "Optimise the matrix multiplication kernel"
 ```
 
-The agent executes a single turn and exits.
+### Run Non-Interactively (Scripts & CI)
 
-## Using the TUI Dashboard
-
-For interactive task management, launch the TUI:
+Pass `--non-interactive` to execute a single turn and exit, or `--detach` to start the session in the background and print its session ID:
 
 ```bash
-ah
+# Single turn in the foreground
+ah claude --non-interactive "Generate unit tests for src/config.rs"
+
+# Background session that returns a session ID immediately
+session_id=$(ah claude --detach "Implement the retry policy")
+ah session logs "$session_id" --follow
 ```
 
-Or explicitly:
+---
+
+## 2. Work in an Isolated Copy-on-Write Branch (`ah branch`)
+
+When you want an agent to experiment without touching your working tree—or when you want to run several agents in parallel—create a copy-on-write branch:
+
+```bash
+# Create a named copy-on-write branch
+ah branch create --name caching-spike
+
+# Launch an agent inside that branch
+ah claude --branch caching-experiment "Implement an LRU cache for user lookups"
+```
+
+Inspect what the agent changed and clean up when finished:
+
+```bash
+# View unified diff against the branch baseline
+ah branch diff caching-spike
+
+# Run tests inside the branch
+ah branch exec caching-spike -- cargo test
+
+# Delete the branch when done
+ah branch delete caching-spike
+```
+
+---
+
+## 3. Configure Sandboxing, Network & Secret Shielding
+
+Direct launchers enable the local sandbox (`--sandbox-type local`) with outbound network disabled by default (apart from the active LLM API endpoint). You can adjust isolation per run:
+
+```bash
+# Allow full outbound network access (for example, to fetch packages)
+ah claude --allow-network true "Install dependencies and run cargo test"
+
+# Keep network restricted, but allow the agent to request specific domains with human approval
+ah claude --allow-dynamic-domains "Integrate the Stripe webhook SDK"
+
+# Pre-approve specific privileged commands via the Sudo Broker
+ah claude --allowed-sudo-commands "apt-get *, systemctl restart postgresql" "Fix the CI database setup"
+
+# Enable strict outbound secret shielding for local .env and key files
+ah claude --secret-shield strict --shield-from .env "Configure the payment client"
+```
+
+| Flag                                               | Description                                                                                                                          |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `--sandbox-type <local\|devcontainer\|vm>`         | Select the isolation backend (default: `local` on `ah <agent>`)                                                                      |
+| `--no-sandbox`                                     | Disable the sandbox (also triggered automatically if you pass native bypass flags like `--dangerously-skip-permissions` or `--yolo`) |
+| `--working-copy <in-place\|cow-overlay\|worktree>` | Select workspace isolation mode                                                                                                      |
+| `--allow-network <true\|false>`                    | Enable or disable unrestricted network egress                                                                                        |
+| `--allow-dynamic-domains`                          | Arm the Egress Broker so the agent can request specific domains via human approval                                                   |
+| `--allowed-sudo-commands <PATTERNS>`               | Arm the Sudo Broker with a comma-separated allowlist of privileged commands                                                          |
+| `--secret-shield <off\|on\|strict>`                | Tokenise local secrets before requests reach the LLM provider                                                                        |
+
+---
+
+## 4. Use the Interactive TUI Dashboard (`ah tui`)
+
+Launch the terminal dashboard to manage multiple tasks, repositories, and parallel agent runs visually:
 
 ```bash
 ah tui
@@ -44,64 +108,40 @@ ah tui
 
 ![TUI dashboard overview](/screenshots/tui-dashboard.png)
 
-The TUI opens a dashboard where you can:
+Inside the TUI dashboard:
 
-1. Write a task description in the draft card
-2. Select an agent (Claude, Codex, etc.)
-3. Press `Enter` to launch the task
+1. Focus the **Draft Card** at the top of the list (or press `Ctrl+N` to create a new draft).
+2. Enter your task prompt.
+3. Press `Tab` to select the target repository, branch, and one or more agents.
+4. Press `Enter` to launch the task into its own isolated workspace and multiplexer window.
 
-## Agent Options
+---
 
-| Agent          | Flag              | Description                                |
-| -------------- | ----------------- | ------------------------------------------ |
-| Claude Code    | `--agent claude`  | Anthropic's Claude Code agent              |
-| OpenAI Codex   | `--agent codex`   | OpenAI's Codex CLI                         |
-| GitHub Copilot | `--agent copilot` | Requires `--experimental-features copilot` |
-| Google Gemini  | `--agent gemini`  | Requires `--experimental-features gemini`  |
+## 5. Inspect, Attach to, and Replay Sessions
 
-### Enable Experimental Agents
+Every session launched through Agent Harbor is recorded and indexed:
 
 ```bash
-ah agent start --agent gemini --experimental-features gemini --prompt "Your task"
+# List recent sessions
+ah session list
+
+# Show session details, child sessions, and phase status
+ah session show <session-id>
+
+# Attach your terminal to a running session (local or across your fleet)
+ah session attach <session-id>
+
+# View the interactive session timeline and activity viewer
+ah session view <session-id>
+
+# Fork a session from an earlier snapshot with new instructions
+ah session snapshots <session-id>
+ah session branch <session-id> --snapshot <snapshot-id> --message "Use an in-memory map instead"
 ```
 
-## Output Formats
+## Next Steps
 
-| Flag                          | Description                             |
-| ----------------------------- | --------------------------------------- |
-| `--output-format text`        | Full TUI with animated output (default) |
-| `--output-format basic-text`  | Simple stdout, no animations            |
-| `--output-format json`        | JSON output at completion               |
-| `--output-format stream-json` | Streaming JSON events                   |
-
-```bash
-ah agent start --agent claude --output-format json --prompt "List all files"
-```
-
-## Sandbox Mode
-
-Run agents in a sandboxed environment for extra security:
-
-```bash
-ah agent start --agent claude --sandbox --prompt "Install dependencies and run tests"
-```
-
-| Flag                      | Description                |
-| ------------------------- | -------------------------- |
-| `--sandbox`               | Enable sandbox mode        |
-| `--allow-network true`    | Allow network access       |
-| `--allow-containers true` | Allow container operations |
-
-## Record the Session
-
-Record the agent session for later replay:
-
-```bash
-ah agent record --out-file session.ahr -- ah agent start --agent claude --prompt "Fix the bug"
-```
-
-Replay the session:
-
-```bash
-ah agent replay session.ahr
-```
+- [Direct Agent Launchers & Minimal-Impact Mode](/features/minimal-impact-mode) — Full reference for `ah claude`, `ah codex`, `ah gemini`, `ah grok`, GUI launchers, and empty starts.
+- [Sandboxing, Outbound Secret Shielding & Egress Broker](/features/sandboxing) — Deep dive into OS isolation, dynamic domain requests, and sudo policies.
+- [Copy-on-Write Branches & Time Travel](/features/time-travel) — Learn how `ah branch`, `ah snapshot`, and `ah session branch` work together.
+- [TUI Dashboard](/tui/dashboard) — Keyboard shortcuts and multiplexer workflows.

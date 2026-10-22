@@ -59,6 +59,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
     SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    SqliteStoreSession,
 };
 
 // Re-export Goose session entry types for parsing
@@ -88,6 +89,10 @@ pub struct GooseSessionWatcher {
     caught_up: Arc<AtomicBool>,
     /// Entries that failed to parse; see [`EntryParseFailures`].
     parse_failures: Arc<EntryParseFailures>,
+    /// Whether the source is read once as a complete source
+    /// ([`SessionFileWatcher::prepare_complete_read`]): a SQLite scan that
+    /// fails then ends the read instead of being retried on the next poll.
+    complete_read: bool,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -97,6 +102,7 @@ struct GooseSqliteWatchState {
     running: Arc<AtomicBool>,
     events_seen: Arc<AtomicU64>,
     caught_up: Arc<AtomicBool>,
+    complete_read: bool,
 }
 
 /// Result envelope used by Goose's serialized tool request/response blocks.
@@ -175,6 +181,47 @@ impl GooseSessionWatcher {
         Self::new_with_session_id(session_path, Some(session_id))
     }
 
+    /// Every session in Goose's shared SQLite store `db_path`, most recently
+    /// updated first (the order an unpinned watcher picks from), with its
+    /// working directory and how many messages it holds.
+    ///
+    /// A reader that covers the whole store, such as `ah session-file audit`
+    /// (`specs/Fleet-Session-Archive.md` §6), reads each one through a watcher
+    /// pinned to it ([`Self::new_pinned`]).
+    pub fn list_sqlite_sessions(db_path: &Path) -> SessionWatcherResult<Vec<SqliteStoreSession>> {
+        let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
+        // A one-shot read of a foreign file: full untrusted-database
+        // hardening, `quick_check` included.
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        let has_working_dir = conn
+            .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'working_dir'")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map_err(sqlite_error)?;
+        let working_dir = if has_working_dir {
+            "working_dir"
+        } else {
+            "NULL"
+        };
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT id, {working_dir}, \
+                 (SELECT COUNT(*) FROM messages WHERE messages.session_id = sessions.id) \
+                 FROM sessions ORDER BY updated_at DESC, created_at DESC, id DESC"
+            ))
+            .map_err(sqlite_error)?;
+        let sessions = stmt
+            .query_map([], |row| {
+                Ok(SqliteStoreSession {
+                    id: row.get(0)?,
+                    cwd: row.get::<_, Option<String>>(1)?.filter(|cwd| !cwd.trim().is_empty()),
+                    message_count: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
+                })
+            })
+            .map_err(sqlite_error)?;
+        sessions.map(|session| session.map_err(sqlite_error)).collect()
+    }
+
     fn new_with_session_id(session_path: PathBuf, session_id: Option<String>) -> Self {
         Self {
             session_path,
@@ -183,6 +230,7 @@ impl GooseSessionWatcher {
             offset: Arc::new(AtomicU64::new(0)),
             caught_up: Arc::new(AtomicBool::new(false)),
             parse_failures: EntryParseFailures::new(),
+            complete_read: false,
             shutdown_tx: None,
         }
     }
@@ -649,6 +697,16 @@ impl GooseSessionWatcher {
                 return;
             }
             if !db_path.exists() {
+                if state.complete_read {
+                    // A complete store that is gone cannot be read to its
+                    // end; closing the channel tells the reader so.
+                    warn!(
+                        "GooseSessionWatcher: SQLite store vanished during a complete read: {}",
+                        db_path.display()
+                    );
+                    state.running.store(false, Ordering::Relaxed);
+                    return;
+                }
                 tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
                 continue;
             }
@@ -673,6 +731,18 @@ impl GooseSessionWatcher {
                         state.events_seen.store(event_index, Ordering::Relaxed);
                     }
                     state.caught_up.store(emitted == 0, Ordering::Relaxed);
+                }
+                Err(e) if state.complete_read => {
+                    // Nobody writes a complete store, so a failed scan will
+                    // fail again: end the read, which the reader reports as
+                    // incomplete, rather than retry it forever.
+                    warn!(
+                        "GooseSessionWatcher: SQLite read failed during a complete read of {}: {}",
+                        db_path.display(),
+                        e
+                    );
+                    state.running.store(false, Ordering::Relaxed);
+                    return;
                 }
                 Err(e) => {
                     trace!(
@@ -704,6 +774,7 @@ impl GooseSessionWatcher {
             offset: offset.clone(),
             caught_up: Arc::new(AtomicBool::new(false)),
             parse_failures: Arc::clone(&parse_failures),
+            complete_read: false,
             shutdown_tx: None,
         };
 
@@ -834,6 +905,14 @@ impl GooseSessionWatcher {
     }
 }
 
+/// Dropping a running watcher ends its watch task; see
+/// [`super::signal_watch_task_stop`].
+impl Drop for GooseSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
+    }
+}
+
 #[async_trait]
 impl SessionFileWatcher for GooseSessionWatcher {
     fn agent_type(&self) -> AgentType {
@@ -867,6 +946,7 @@ impl SessionFileWatcher for GooseSessionWatcher {
         let offset = self.offset.clone();
         let parse_failures = self.parse_failures.clone();
         let caught_up = self.caught_up.clone();
+        let complete_read = self.complete_read;
 
         // Current Goose persists a SQLite `sessions.db`; older releases used
         // per-session JSONL files. Dispatch on the extension so both formats are
@@ -883,6 +963,7 @@ impl SessionFileWatcher for GooseSessionWatcher {
                         running,
                         events_seen: offset,
                         caught_up,
+                        complete_read,
                     },
                     event_tx,
                     shutdown_rx,
@@ -938,6 +1019,10 @@ impl SessionFileWatcher for GooseSessionWatcher {
 
     fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
         Some(Arc::clone(&self.parse_failures))
+    }
+
+    fn prepare_complete_read(&mut self) {
+        self.complete_read = true;
     }
 
     fn is_caught_up(&self) -> bool {
@@ -1335,6 +1420,47 @@ mod tests {
         ));
 
         watcher.stop().await.expect("Failed to stop");
+    }
+
+    /// A store-wide reader lists every session of the shared store, most
+    /// recently updated first, with its working directory and message count.
+    #[test]
+    fn test_list_sqlite_sessions_reports_cwd_and_message_count() -> anyhow::Result<()> {
+        let temp_dir = TempDir::new()?;
+        let db_path = temp_dir.path().join("sessions.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE sessions (\
+                 id TEXT PRIMARY KEY, working_dir TEXT NOT NULL, \
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL\
+             );\
+             CREATE TABLE messages (\
+                 id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, \
+                 content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL\
+             );\
+             INSERT INTO sessions (id, working_dir, created_at, updated_at) VALUES \
+                 ('older', '/work/a', '2026-08-01 12:00:00', '2026-08-01 12:00:00'), \
+                 ('newer', '', '2026-08-01 12:00:01', '2026-08-01 12:00:05');\
+             INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES \
+                 ('older', 'user', '[]', 1), ('older', 'assistant', '[]', 2);",
+        )?;
+        drop(conn);
+        assert_eq!(
+            GooseSessionWatcher::list_sqlite_sessions(&db_path)?,
+            vec![
+                SqliteStoreSession {
+                    id: "newer".to_string(),
+                    cwd: None,
+                    message_count: 0,
+                },
+                SqliteStoreSession {
+                    id: "older".to_string(),
+                    cwd: Some("/work/a".to_string()),
+                    message_count: 2,
+                },
+            ]
+        );
+        Ok(())
     }
 
     #[tokio::test]

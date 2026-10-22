@@ -3,6 +3,7 @@
 
 pub mod account_cache;
 pub mod account_cache_simulator;
+pub mod account_limits;
 pub mod anti_halting;
 pub mod backends;
 pub mod browser_backend;
@@ -41,7 +42,11 @@ pub mod routing;
 pub mod scenario;
 pub mod secret_shielding;
 pub mod subscription_mode;
-pub(crate) mod tool_calling;
+/// Prompt-engineered tool calls of the browser backend. Public so a client of
+/// the proxy can check that the tool calls it reconstructs from a model's text
+/// reach it in the same OpenAI shape as native ones (Credential-Automation M23
+/// part T2B).
+pub mod tool_calling;
 pub mod translation_common;
 /// Process-scoped trust injection for an intercepting proxy CA, shared by the
 /// local launch and the remote-proxy launch.

@@ -59,6 +59,7 @@ ah-ampa-placement = { workspace = true }
 ah-bot-manager = { workspace = true }
 
 # Core functionality
+ah-account-limits = { workspace = true }
 ah-agents = { workspace = true }
 # Session-Analytics rollups (M5 Analytics screen endpoint): derives the
 # session/project/global metric records the Analytics screen renders.

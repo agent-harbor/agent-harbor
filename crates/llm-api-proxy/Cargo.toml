@@ -11,6 +11,9 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The shared limit-header table and model of the account limits dashboard
+# (passive recording of provider limit headers, `src/account_limits.rs`).
+ah-account-limits = { workspace = true }
 
 # Additional utilities
 # Reusable amp RivetKit / thread-actor protocol server core (bootstrap +
@@ -125,6 +128,10 @@ x509-parser = "0.16"
 # skip end to end. ah-agents depends on this crate only as a dev-dependency,
 # so its normal build carries no second copy of llm-api-proxy.
 ah-agents = { workspace = true }
+# Account Limits Dashboard AL2: the inference fixture that answers with the
+# Anthropic unified and Codex limit-header families
+# (`tests/account_limits_recording.rs`).
+ah-cred-test-server = { path = "../ah-cred-test-server" }
 # M3 (remote LLM proxy): the server-introspection tests run the real Agent
 # Harbor server in-process (`test_harness::rest_harness::RestHarness`).
 ah-rest-server = { workspace = true }
@@ -152,6 +159,11 @@ tokio-test = "0.4"
 # third-party grant from a single-uid process tree rather than silently doing it.
 # Unix-only because the mechanism is (`getuid`/`prctl`/`ptrace`); the non-unix branch of
 # the launcher refuses UNCONDITIONALLY rather than compiling the gate away.
+# The agent the raw MITM launches runs as this process's stand-in: signals
+# addressed to the wrapper reach it, and it dies with the wrapper.
+[target.'cfg(target_os = "linux")'.dependencies]
+ah-proc-contain = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 ah-credential-broker = { workspace = true }
 # TPWI M20: `chown` in the brokered-session fixture's orchestrator, which must

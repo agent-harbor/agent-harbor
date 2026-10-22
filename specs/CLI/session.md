@@ -694,6 +694,7 @@ ah session-file list <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [-
 ah session-file inspect <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [--events] [--json]
 ah session-file convert <INPUT> --to <claude-code|codex|goose|opencode|grok> --output <PATH> [--from <AGENT>] [--up-to-event-index <N>] [--message <TEXT>] [--target-version <VER>] [--overwrite] [--json]
 ah session-file inspect-ahr <AHR_FILE> [--events] [--limit <N>] [--json]
+ah session-file audit [--agents <AGENT,...>] [--root <DIR>] [--jobs <N>] [--file-timeout-secs <SECS>] [--json]
 ```
 
 DESCRIPTION
@@ -718,6 +719,37 @@ the target agent resumes it, use [`ah session migrate`](#ah-session-migrate).
 `--target-version` defaults, for a Claude Code (Codex) target, to the
 installed `claude --version` (`codex --version`); there is no fixed
 placeholder version.
+
+`audit` dry-runs the import of
+[Fleet-Session-Archive.md](../Fleet-Session-Archive.md) §6 over every native
+session on the machine: it discovers the stores of every supported format,
+and for each session runs the parse, provenance, AHR conversion and
+index-text phases, counting the failures of each. It is read-only and
+prints only aggregates and structural signatures, never session content,
+file names or working directories. Options:
+
+- `--agents`: only these formats (comma-separated or repeated); default all.
+- `--root <DIR>`: read the stores under `DIR`, laid out as a home directory
+  (`DIR/.claude/projects`, `DIR/.codex/sessions`, …), instead of the user's;
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` and `GEMINI_DIR` are then
+  ignored.
+- `--jobs <N>` (default 4): sessions read at once, each in its own worker
+  process, so that a converter panic costs one session even in builds that
+  abort on panic.
+- `--file-timeout-secs <SECS>` (default 600): a session whose read and
+  conversion take longer is counted as a timeout.
+- `--json`: the report as one JSON document (schema
+  `ah.session-file-audit.v1`).
+
+The report gives, per agent and agent version, sessions (and empty ones),
+files, bytes, records, the failures of each phase (refused sessions, rejected
+or malformed records, panics, conversion failures, timeouts, AHR event-count
+mismatches, provenance and index-text failures), and the records the AHR does
+not account for (`unknown`, `no-event`, `orphan-tool-result`), with the
+structural signature of each class. Agent Harbor's own test sessions found in
+the real stores are counted apart, files written within the last 60 seconds
+are left out as `active`, and every file under a store directory is counted
+by extension (an extension outside a fixed list of common ones as `<other>`). The exit status is 0 whatever the audit finds.
 
 SUPPORTED NATIVE FORMATS
 `claude-code`, `codex`, `goose`, `opencode`, and `grok`. When `--agent`/`--from` is

@@ -456,6 +456,11 @@ another config directory, export a placeholder over it, or write the credential
 file. Codex is the case where this needed a rule, because its capture route
 once replaced `CODEX_HOME` and the key: see
 [LLM Request Capture § Codex keeps its own authentication](LLM-Request-Capture.md#codex-keeps-its-own-authentication).
+This matters for every monitored launch, because capture is on by default. A
+launch whose endpoint is set explicitly (`--llm-api`, `--llm-api-proxy-url`, or
+the agent's own base-URL variable) keeps that endpoint and is not wrapped
+unless capture is required
+([LLM Request Capture § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
 
 ### Remote proxy accounts
 
@@ -488,7 +493,13 @@ precedence above therefore changes in remote mode:
    refreshes it would trip refresh-token reuse detection and invalidate the
    token family. The check reads the declared credential kind and also
    searches the stored payload for refresh tokens and cookies
-   (`CredentialKind::rotates_on_use`).
+   (`CredentialKind::rotates_on_use`). It refuses every OAuth login that
+   carries a refresh token, including a Google login (agy, Gemini CLI) whose
+   refresh token does not rotate and which `ah credentials push` therefore
+   syncs by default
+   ([Credential-Automation.md](Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy)):
+   the proxy has no single-holder design for OAuth logins yet, so it keeps
+   the conservative check.
 5. **A credential is presented only to its own provider's hosts.** An
    Anthropic key is never sent to an OpenAI host, even for an agent that talks
    to both. OpenCode's own key belongs to `opencode.ai` only. A request to

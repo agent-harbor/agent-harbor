@@ -81,6 +81,10 @@ impl ClientHome {
             .env_remove("AH_API_KEY")
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
+            // The deployment's LLM API proxy (the setup agent's model): a
+            // test that wants one sets it.
+            .env_remove("AH_DEFAULT_LLM_PROVIDER_URL")
+            .env_remove("AH_DEFAULT_LLM_PROVIDER_MODEL")
             .stdin(Stdio::null());
         cmd
     }
@@ -319,6 +323,129 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
         assert!(!refused.status.success());
         assert!(stderr(&refused).contains(expected), "{provider}");
     }
+    // M23 CM5 Tier 2 part T2A: `--mode agent-interactive` validates its
+    // options and, with no model endpoint (no deployment LLM API proxy is
+    // configured here), stops with `no-llm-endpoint` — all before the
+    // mailbox exists (the `setup` below would otherwise get 409).
+    for (extra, expected) in [
+        (&[][..], "--webmail-url"),
+        (
+            &[
+                "--webmail-url",
+                "https://webmail.corp.example.net/",
+                "--surface",
+                "desktop",
+            ][..],
+            "desktop-client-unsupported",
+        ),
+        (
+            &[
+                "--webmail-url",
+                "https://webmail.corp.example.net/",
+                "--confirmation-sender-domain",
+                "anthropic.com",
+            ][..],
+            "confirmation-domain-refused",
+        ),
+        (
+            &["--webmail-url", "http://webmail.corp.example.net/"][..],
+            "invalid-request",
+        ),
+        (
+            &["--webmail-url", "https://webmail.corp.example.net/"][..],
+            "no-llm-endpoint",
+        ),
+    ] {
+        let mut args = vec![
+            "credentials",
+            "email-forwarding",
+            "setup",
+            account,
+            "--mode",
+            "agent-interactive",
+            "--server",
+            SERVER_NAME,
+        ];
+        args.extend_from_slice(extra);
+        let refused = home.run_without_display(&args, &mut log).await;
+        assert!(!refused.status.success());
+        assert!(
+            stderr(&refused).contains(expected),
+            "{expected}: {}",
+            stderr(&refused)
+        );
+    }
+    // M23 CM5 Tier 2 part T2B: with the deployment's LLM API proxy named
+    // (`AH_DEFAULT_LLM_PROVIDER_URL`, nothing listens there: no request is
+    // made before the refusals), a run still needs a model, and then a
+    // terminal for the origins and the consent — all before the mailbox
+    // exists.
+    for (env, expected) in [
+        (
+            &[("AH_DEFAULT_LLM_PROVIDER_URL", "http://127.0.0.1:9/v1")][..],
+            "needs a model",
+        ),
+        (
+            &[
+                ("AH_DEFAULT_LLM_PROVIDER_URL", "http://127.0.0.1:9/v1"),
+                ("AH_DEFAULT_LLM_PROVIDER_MODEL", "deployment-model"),
+            ][..],
+            "needs a terminal",
+        ),
+    ] {
+        let mut cmd = home.command(&[
+            "credentials",
+            "email-forwarding",
+            "setup",
+            account,
+            "--mode",
+            "agent-interactive",
+            "--webmail-url",
+            "https://webmail.corp.example.net/",
+            "--server",
+            SERVER_NAME,
+        ]);
+        cmd.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+        for (name, value) in env {
+            cmd.env(name, value);
+        }
+        let refused = tokio::task::spawn_blocking(move || cmd.output())
+            .await
+            .expect("join")
+            .expect("run ah");
+        record(
+            &mut log,
+            &["setup", "agent-interactive", expected],
+            &refused,
+            &[],
+        );
+        assert!(!refused.status.success());
+        assert!(
+            stderr(&refused).contains(expected),
+            "{expected}: {}",
+            stderr(&refused)
+        );
+    }
+    // The setup-agent options belong to that mode.
+    let misplaced = home
+        .run_without_display(
+            &[
+                "credentials",
+                "email-forwarding",
+                "setup",
+                account,
+                "--mode",
+                "manual",
+                "--webmail-url",
+                "https://webmail.corp.example.net/",
+                "--server",
+                SERVER_NAME,
+            ],
+            &mut log,
+        )
+        .await;
+    assert!(!misplaced.status.success());
+    assert!(stderr(&misplaced).contains("--mode agent-interactive"));
     // M23 CM5 part A2: `setup --mode playbook --json` prints exactly ONE JSON
     // document on stdout, also when the playbook fails after the mailbox
     // exists (here the access-token file is empty, which is found only when

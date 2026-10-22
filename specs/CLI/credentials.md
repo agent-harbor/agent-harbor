@@ -64,10 +64,12 @@ DESCRIPTION
   writes a registry entry, and marks status active/expired based on extraction metadata.
   On a device with a vault it then seals the entry for `push`/`sync`, whatever its kind:
   adding a login for Agent Harbor is the opt-in into sync. A login whose payload carries a
-  refresh token anywhere is recorded with `credential_kind` `rotating-token`, as `import`
-  records it, and when it is sealed `add` prints the concurrent-use warning, because the
-  next plain `push` uploads it without one. Other payloads (an API key such as
-  `XAI_API_KEY`) keep an unrecorded kind and print no warning.
+  refresh token anywhere, from a provider whose refresh tokens rotate (Codex, Claude, `grok
+  login`), is recorded with `credential_kind` `rotating-token`, as `import` records it, and
+  when it is sealed `add` prints the concurrent-use warning, because the next plain `push`
+  uploads it without one. Other payloads (an API key such as `XAI_API_KEY`, or a Google
+  login from `agy` or `gemini`, whose refresh token does not rotate) keep an unrecorded kind
+  and print no warning.
 
   `import` copies the login the agent already holds on this host (home directory, OS
   keyring) into a registry entry without re-authenticating. `antigravity` is an alias of
@@ -75,11 +77,16 @@ DESCRIPTION
   [3rd-Party-Agents/AntiGravity.md](../3rd-Party-Agents/AntiGravity.md#ah-credentials-import-agy)),
   and when nothing usable is found the error names every location checked.
 
-  An imported login whose payload carries a refresh token anywhere (an agy, `grok login`,
-  Codex or Claude OAuth login) is recorded with `credential_kind` `rotating-token`, is not
-  sealed into the vault, and prints the concurrent-use warning plus a note that only
-  `ah credentials push --include-rotating` uploads it. Other imported payloads are sealed
-  on a device with a vault, as `add` does. With `--json`, the output of both `add` and
+  An imported login whose payload carries a refresh token anywhere, from a provider whose
+  refresh tokens rotate (a `grok login`, Codex or Claude OAuth login), is recorded with
+  `credential_kind` `rotating-token`, is not sealed into the vault, and prints the
+  concurrent-use warning plus a note that only `ah credentials push --include-rotating`
+  uploads it. Other imported payloads are sealed on a device with a vault, as `add` does.
+  That includes an `agy` or `gemini` Google login: Google refresh tokens are not replaced on
+  refresh and stay valid until revoked or unused for six months
+  ([Google: Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)),
+  so the login is shareable and a plain `push` uploads it. Which providers rotate is one table
+  ([Credential-Automation.md](../Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy)). With `--json`, the output of both `add` and
   `import` includes `credential_kind` and `vault_object` (null when not sealed); the notes
   go to stderr.
 
@@ -109,6 +116,66 @@ OPTIONS
   --scope <SCOPE>               Filter by scope (system, user, repo, session)
   --compact                     Use compact single-line format
   --json                        Output credentials list as JSON
+```
+
+### ah credentials status
+
+```text
+ah credentials status [ACCOUNT] [OPTIONS]
+
+DESCRIPTION
+  Show usage-limit windows, reset times, availability and credential expiry
+  for every account (or one account), from the daemon's account-limits store.
+  Never prints a secret. Reads the local daemon's account limits REST API,
+  starting the daemon when it is not running, with a connection-bound GUI
+  token minted over its control socket (the daemon revokes it when the
+  command exits, however it exits). When no daemon can be reached, opens the
+  daemon database read-only, prints the stored state and says "daemon not
+  running; showing stored observations" on stderr (exit status 0). A
+  database that has no account limits store yet is an error; it is never
+  migrated by this command.
+
+ARGUMENTS
+  [ACCOUNT]                     One account: <agent>:<name>, a registry name or an
+                                alias (a name several agents share selects each).
+                                No match is an error.
+
+OPTIONS
+  --provider <P>                Filter by limit provider (anthropic, openai-chatgpt, ...)
+  --agent <A>                   Filter by agent (claude, codex, ...)
+  --sort <availability|provider>
+                                Order of the accounts (default: provider)
+  --json                        Machine-readable output: the REST list shape
+                                ({now_ms, accounts}). With --watch, one JSON
+                                object per line (NDJSON): {"event": <name>,
+                                "data": <payload>}, starting with "snapshot",
+                                then "window_updated" and "credentials_updated"
+  --watch                       Keep the view live over the daemon's SSE stream
+                                until Ctrl-C (exit status 0). The table is
+                                redrawn on every event and re-read every 30 s;
+                                offline, the database is re-read every 2 s
+
+  NOT IMPLEMENTED yet: `--refresh` (milestone AL11) and `--history` (AL18), see
+  Account-Limits-Dashboard.md § CLI.
+
+OUTPUT
+  One row per account. 5H and WEEKLY are the account-wide windows as
+  "72% ↺1h12m" (used share, time until reset); a window whose reset passed
+  since it was last observed prints "reset 14:05 (not observed since)" and
+  counts as 0 %. OTHER is any other window ("opus 88% ↺3d4h", "2 windows
+  ≤35%"), a credits balance ("credits 50.00", "credits 12.50 usd", "credits
+  unlimited"; a balance, never a percentage) or "no limit source". AVAILABLE is "now", "in 22m" (a
+  held limit), "signed out", "invalid", "limited" (limited with no reset
+  time) or "unknown". CREDENTIAL is the newest device's expiry ("access ok,
+  6h", "access expired", "session 9d", "refresh: not stated"). AGE is the
+  newest observation's age and source ("3m proxy"), with "(stale)" when it is
+  older than its freshness budget. Off a terminal the table is unstyled and
+  never truncated.
+
+EXAMPLES
+  ah credentials status
+  ah credentials status claude:work-a --json
+  ah credentials status --agent codex --sort availability --watch
 ```
 
 ### ah credentials set
@@ -324,9 +391,10 @@ DESCRIPTION
   `SessionBundle`) and enrolled hard factors sync by default. Rotating OAuth tokens
   (`RotatingToken`) are sealed only when opted in (`mint`/`add` on a device with a
   vault, or `--include-rotating`) and emit a concurrent-use warning when sealed by
-  `mint`, `add` or `push`. `import` never opts in: an imported login that carries a refresh
-  token is kept out of the vault until `push --include-rotating` (see
-  `ah credentials add / import`).
+  `mint`, `add` or `push`. `import` never opts in: an imported login that carries a rotating
+  refresh token is kept out of the vault until `push --include-rotating` (see
+  `ah credentials add / import`). A Google login (`agy`, `gemini`) carries a refresh token
+  that does not rotate, so it syncs by default.
 
 OPTIONS
   --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL
@@ -382,8 +450,16 @@ DESCRIPTION
            address is stored nowhere client-side; an owner who loses it rotates.
            `--mode playbook --provider <PROVIDER>` then configures the sender-scoped rule with a
            shipped playbook (options and status in Email-Login-Link-Forwarding.md § 4, "Tier-1
-           Playbook Contract"). `--mode auto` and `--mode agent-interactive` exit non-zero with
-           "not implemented yet (CM5)".
+           Playbook Contract"). `--mode agent-interactive --webmail-url <URL>` (M23 Tier 2 part
+           T2A; Email-Login-Link-Forwarding.md § 5, "Tier-2 Interactive Setup Agent Contract")
+           validates its options (`--surface desktop` is refused), resolves the setup agent's
+           model on the deployment's LLM API proxy (`AH_DEFAULT_LLM_PROVIDER_URL`, the model
+           `--llm-model` names or `AH_DEFAULT_LLM_PROVIDER_MODEL`; part T2B) and stops with
+           `no-llm-endpoint` before anything is created when no proxy is configured.
+           `--mode auto` exits non-zero with "not implemented yet (CM5)". Planned:
+           `--mode manual --provider <PROVIDER> --copy`, a
+           `verify <ACCOUNT>` command, and the opt-in, not least-privilege `--mode imap-read
+           --accept-whole-mailbox-read` (§ 6, "Fallbacks").
            --via api      The provider's settings API (Gmail API; Workspace delegation;
                           Microsoft Graph). Yahoo, Fastmail and Proton Mail have none.
            --via browser  The default. The settings UI in a visible browser window: a headed
@@ -530,8 +606,10 @@ DESCRIPTION
   [ah credentials email-forwarding](#ah-credentials-email-forwarding). `--mode playbook` with
   `--via api` (M23 part A) and `--via browser` with `--browser-profile` (M23 part A2) for Gmail
   and Google Workspace are implemented, tested against hermetic mocks; the M23 live verification
-  against a real account is pending. `--mode auto`, `--mode agent-interactive` and
-  `--all-claude` remain planned
+  against a real account is pending. `--mode agent-interactive` (Tier 2) is implemented: the
+  harness, the gate and the activation (part T2A) and the LLM policy on the deployment's LLM API
+  proxy (part T2B), tested hermetically; the live-model evaluation and a run against a real
+  web-mail are pending. `--mode auto` and `--all-claude` remain planned
   ([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
