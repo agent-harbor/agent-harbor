@@ -1425,6 +1425,55 @@ fn e2e_usage_claude_adapter_returns_window() {
     );
     assert!(usage["window_seconds"].as_u64().unwrap() > 0);
     assert_eq!(usage["model_breakdown"][0]["model"], "session");
+    // AL9: one window per meter, never summed or merged. The top level is
+    // the first meter alone (12 of 45 over 5 hours), not the sum of all
+    // three meters over the longest window.
+    assert_eq!(limit, 45, "{usage}");
+    assert_eq!(usage["window_seconds"], 18_000, "{usage}");
+    assert_eq!(
+        usage["window_reset_at"], "2026-06-19T12:00:00.000Z",
+        "{usage}"
+    );
+    let windows = usage["windows"].as_array().expect("one window per meter");
+    let summary: Vec<(String, u64, u64, u64, String)> = windows
+        .iter()
+        .map(|window| {
+            (
+                window["scope"].as_str().expect("scope").to_string(),
+                window["messages_used"].as_u64().expect("used"),
+                window["messages_limit"].as_u64().expect("limit"),
+                window["window_seconds"].as_u64().expect("seconds"),
+                window["window_reset_at"].as_str().expect("reset").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                "".to_string(),
+                12,
+                45,
+                18_000,
+                "2026-06-19T12:00:00.000Z".to_string()
+            ),
+            (
+                "".to_string(),
+                300,
+                1000,
+                604_800,
+                "2026-06-22T00:00:00.000Z".to_string()
+            ),
+            (
+                "opus".to_string(),
+                40,
+                200,
+                604_800,
+                "2026-06-22T00:00:00.000Z".to_string()
+            ),
+        ],
+        "{usage}"
+    );
 }
 
 #[test]
@@ -1731,7 +1780,7 @@ impl UsageFixtureServer {
                 let (content_type, body) = match (path, mode) {
                     ("/settings/usage", UsageFixtureMode::Normal) => (
                         "text/html",
-                        r#"<!doctype html><title>Usage</title><main data-testid="usage-page" data-tier="pro"><section data-testid="usage-meter" data-model="session" data-messages-used="12" data-messages-limit="45" data-window-seconds="18000" data-window-reset-at="2026-06-19T12:00:00Z">Current session 12 of 45 messages used in a 5 hour window.</section></main>"#,
+                        r#"<!doctype html><title>Usage</title><main data-testid="usage-page" data-tier="pro"><section data-testid="usage-meter" data-model="session" data-messages-used="12" data-messages-limit="45" data-window-seconds="18000" data-window-reset-at="2026-06-19T12:00:00Z">Current session 12 of 45 messages used in a 5 hour window.</section><section data-testid="usage-meter" data-model="weekly" data-messages-used="300" data-messages-limit="1000" data-window-seconds="604800" data-window-reset-at="2026-06-22T00:00:00Z">Weekly limit 300 of 1000 messages used.</section><section data-testid="usage-meter" data-model="Opus weekly" data-messages-used="40" data-messages-limit="200" data-window-seconds="604800" data-window-reset-at="2026-06-22T00:00:00Z">Opus 40 of 200 messages used this week.</section></main>"#,
                     ),
                     ("/settings/usage", UsageFixtureMode::Drift) => (
                         "text/html",

@@ -234,7 +234,10 @@ the explicit window length, reset time, observation time, and usage percentage.
 
 ### `ah credentials refresh-usage [account-name]`
 
-Refresh browser-backed Claude and Gemini usage telemetry into `accounts.toml`:
+Refresh browser-backed Claude and Gemini usage telemetry into the account limits store of the
+daemon database, one observation per limit window (`source = browser_page`; see
+[Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)). Only the plan tier a reading reports
+is written to `accounts.toml`:
 
 ```bash
 # Run one pass for every supported active account
@@ -930,8 +933,12 @@ recommendation.
   still deserialize and keep those score components neutral.
 
 - **Usage-limit collector (shipped in AH-Browser M5/M6)**: Claude and Gemini browser adapters
-  populate `UsageRecord`, and `ah credentials refresh-usage` persists those observations into
-  `HealthTelemetry::rate_limits`. The refresh worker is intentionally opt-in because it depends on
+  populate `UsageRecord`, and `ah credentials refresh-usage` records each window of a reading
+  (one per meter) as an observation in the account limits store of the daemon database
+  ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md), milestone AL9). Selection reads
+  the account-wide `weekly` window for `weekly_pressure` and `new_window_bonus`, and `rolling_5h`
+  for `five_hour_risk`; `HealthTelemetry::rate_limits` is a legacy field the daemon imports once
+  and then removes. The refresh worker is intentionally opt-in because it depends on
   authenticated browser profiles that may require human maintenance outside CI.
 
 - **Daemon-side `concurrent_sessions`**: the per-account concurrent-session count requires
@@ -1575,8 +1582,10 @@ headers have already been forwarded — bypass the wait-out check:
   from whichever window(s) are exhausted ($\ge 100\%$, taking the maximum if both are exhausted)
   and evaluate $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ uniformly regardless of whether
   the primary (5-hour) or secondary (7-day) window triggered the `429`.
-- **Cached telemetry fallback**: When headers omit a timestamp, consult
-  `HealthTelemetry::rate_limits.reset_at` in `accounts.toml`.
+- **Cached telemetry fallback**: When headers omit a timestamp, consult the account limits store
+  of the session's daemon database ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)):
+  the reset of the window whose limit holds longest (the latest reset among the windows reported
+  `limited` with a reset still ahead). A window that is not limited never supplies the reset.
 
 #### Decision Rule on Rate/Usage-Limit Faults
 

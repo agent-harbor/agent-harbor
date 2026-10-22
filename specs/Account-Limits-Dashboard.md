@@ -193,8 +193,9 @@ What exists today, verified on `agents` @ `c7326da697`:
   and drops `model_breakdown` and `metadata`.
   - The Claude collector sums used and limit across all meters, takes the
     largest window, and takes the first meter's reset. So the 5-hour and
-    weekly windows are merged
-    ([issue](../issues/2026-10-21-usage-observations-merge-the-5-hour-and-weekly-windows-into-one-record.org)).
+    weekly windows are merged. AL9 fixed this: the runtime reports one
+    window per meter (`UsageRecord::windows`), and each is recorded as its
+    own store observation.
   - `LimitWindow::{FiveHour, SevenDay, Other}` exists, but only transiently
     inside `limit_reset.rs`.
 - **Collection.**

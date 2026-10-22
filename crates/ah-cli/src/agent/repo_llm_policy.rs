@@ -669,6 +669,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: Some(resolved.policy().clone()),
             live_session_counts: Default::default(),
+            limit_snapshots: crate::agent::account_resolution::no_limit_snapshots(),
             persisted_affinity: None,
         };
         match resolve_account(&credentials, &resolution).await.expect("resolves") {

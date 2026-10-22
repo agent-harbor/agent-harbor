@@ -2599,6 +2599,9 @@ impl HomeIsolationMode {
 pub struct LaunchAffinityState {
     /// Live AH-managed sessions per account, for scored selection.
     pub live_session_counts: ah_credentials::LiveSessionCounts,
+    /// The accounts' usage windows from the daemon database's account limits
+    /// store (Account Limits Dashboard AL9), for scored selection.
+    pub limit_snapshots: std::sync::Arc<ah_credentials::StoreLimitSnapshots>,
     /// A continuation's persisted affinity: its cumulative repository LLM
     /// policy narrows the account resolution, the proxy's permitted accounts
     /// and its switching alternates.
@@ -10961,6 +10964,8 @@ impl AgentStartArgs {
     ) -> anyhow::Result<()> {
         self.launch_affinity.live_session_counts =
             launch_affinity.live_session_counts(session_record).await;
+        self.launch_affinity.limit_snapshots =
+            std::sync::Arc::new(launch_affinity.limit_snapshots().await);
         let Some(record) = session_record else {
             return Ok(());
         };
@@ -10988,6 +10993,7 @@ impl AgentStartArgs {
                 &credentials_config,
                 &self.agent,
                 &self.launch_affinity.live_session_counts,
+                self.launch_affinity.limit_snapshots.as_ref(),
             )
             .await?
         {
@@ -11059,6 +11065,7 @@ impl AgentStartArgs {
             task_account_hint: None, // Task metadata would be passed here if available
             repo_policy: repo_llm_policy.cloned(),
             live_session_counts: self.launch_affinity.live_session_counts.clone(),
+            limit_snapshots: self.launch_affinity.limit_snapshots.clone(),
             persisted_affinity: self.launch_affinity.persisted.clone(),
         };
 

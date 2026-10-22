@@ -58,10 +58,21 @@ pub struct AccountResolutionConfig {
     /// registry: the scored policy weighs each candidate by its real load.
     /// Empty when no registry is reachable.
     pub live_session_counts: ah_credentials::LiveSessionCounts,
+    /// The accounts' usage windows (the account limits store of the daemon
+    /// database, `specs/Account-Limits-Dashboard.md`, milestone AL9), which
+    /// the scored and highest-limit strategies read. Empty when no database
+    /// is reachable ([`no_limit_snapshots`]).
+    pub limit_snapshots: std::sync::Arc<dyn ah_credentials::LimitSnapshotSource>,
     /// The session's persisted account affinity, for a continuation of a
     /// session that already ran (`RAR4`): its cumulative repository LLM policy
     /// narrows every choice here exactly like [`Self::repo_policy`] does.
     pub persisted_affinity: Option<ah_domain_types::SessionAccountAffinity>,
+}
+
+/// A usage source with no window: what account resolution reads when no
+/// account limits store is reachable.
+pub fn no_limit_snapshots() -> std::sync::Arc<dyn ah_credentials::LimitSnapshotSource> {
+    std::sync::Arc::new(ah_credentials::StoreLimitSnapshots::default())
 }
 
 impl AccountResolutionConfig {
@@ -458,6 +469,7 @@ pub async fn resolve_account(
                 &sorted,
                 resolution_config.repo_policy.as_ref(),
                 &resolution_config.live_session_counts,
+                resolution_config.limit_snapshots.as_ref(),
             )
             .await
             .context("Failed to select credential")?;
@@ -703,6 +715,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -776,6 +789,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
         assert!(
@@ -911,6 +925,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -931,6 +946,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -956,6 +972,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -985,6 +1002,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
         let error = resolve_account(&config, &resolution(Some("held")))
@@ -1018,6 +1036,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -1051,6 +1070,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -1091,6 +1111,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -1128,6 +1149,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 

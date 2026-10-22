@@ -4057,11 +4057,17 @@ mod account_affinity_tests {
         }
     }
 
-    /// A Claude account with `remaining` of 100 requests left this week.
-    fn claude_account(name: &str, remaining: u64) -> ah_credentials::Account {
-        let mut account =
+    /// A Claude account with `remaining` of 100 requests left this week, its
+    /// usage seeded into `limits` as the weekly and rolling 5-hour windows
+    /// (one merged snapshot fed both before the account limits store, AL9).
+    fn claude_account(
+        name: &str,
+        remaining: u64,
+        limits: &mut ah_credentials::InMemoryLimitSnapshots,
+    ) -> ah_credentials::Account {
+        let account =
             ah_credentials::Account::new(name.to_string(), ah_credentials::AgentSoftware::Claude);
-        account.telemetry.rate_limits = Some(ah_credentials::RateLimitInfo {
+        let reading = ah_credentials::RateLimitInfo {
             requests_used: Some(100 - remaining),
             requests_limit: Some(100),
             requests_remaining: Some(remaining),
@@ -4071,7 +4077,13 @@ mod account_affinity_tests {
             usage_percent: Some(u8::try_from(100 - remaining).unwrap_or(100)),
             available_resets: 0,
             reset_expiries: Vec::new(),
-        });
+        };
+        for kind in [
+            ah_credentials::account_limits::WindowKind::Weekly,
+            ah_credentials::account_limits::WindowKind::Rolling5h,
+        ] {
+            limits.insert(account.agent, name, kind, "", reading.clone());
+        }
         account
     }
 
@@ -4111,14 +4123,16 @@ mod account_affinity_tests {
 
         // Non-vacuity: corp-account-b has far more unused quota, so stateless
         // selection would move the child off the parent's warm cache.
+        let mut limits = ah_credentials::InMemoryLimitSnapshots::new();
         let accounts = [
-            claude_account("corp-account-a", 5),
-            claude_account("corp-account-b", 95),
+            claude_account("corp-account-a", 5, &mut limits),
+            claude_account("corp-account-b", 95, &mut limits),
         ];
         let unconstrained = ah_credentials::select_assignments(
             &ah_credentials::candidates_with_live_counts(
                 &accounts,
                 &ah_credentials::LiveSessionCounts::new(),
+                &limits,
             ),
             1,
             &ah_credentials::PolicyWeights::default(),

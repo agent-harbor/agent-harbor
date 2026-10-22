@@ -369,26 +369,6 @@ impl DynamicCredentialSource {
             .unwrap_or(self.preferred_accounts.len())
     }
 
-    /// The account's cached rate-limit telemetry
-    /// (`HealthTelemetry::rate_limits` in `accounts.toml`), the reset-time
-    /// fallback when a limit response carries none.
-    async fn cached_rate_limits(
-        &self,
-        account_name: &str,
-    ) -> Option<ah_credentials::RateLimitInfo> {
-        let registry = ah_credentials::AccountRegistry::new(ah_credentials::CredentialsConfig {
-            storage_path: Some(self.credentials_storage_path.clone()),
-            ..Default::default()
-        });
-        registry.load().await.ok()?;
-        registry
-            .active_accounts_for_agent(&self.agent)
-            .await
-            .into_iter()
-            .find(|account| account.name == account_name)
-            .and_then(|account| account.telemetry.rate_limits)
-    }
-
     async fn load_primary_home_credential(
         &self,
         credentials_config: &ah_credentials::CredentialsConfig,
@@ -1615,23 +1595,6 @@ impl SessionManager {
             .get(provider_name)
             .and_then(|state| state.active_account_name.clone())
             .or_else(|| config.primary_account_name(provider_name))
-    }
-
-    /// The cached rate-limit telemetry of `account_name`, read through the
-    /// provider's dynamic source (`None` without one).
-    async fn cached_rate_limits(
-        &self,
-        api_key: &str,
-        provider_name: &str,
-        account_name: &str,
-    ) -> Option<ah_credentials::RateLimitInfo> {
-        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
-        let source = {
-            let config_cache = self.config_cache.read().await;
-            let (config, _) = config_cache.get(&config_hash)?;
-            config.dynamic_credential_sources.get(provider_name)?.clone()
-        };
-        source.cached_rate_limits(account_name).await
     }
 
     /// Refresh dynamic credential alternates for a provider from the on-disk
@@ -3217,6 +3180,26 @@ impl LlmApiProxy {
         result
     }
 
+    /// The reset fallback for a limit response of `provider_name` that names
+    /// no reset time, for the account `sending_account` names (the session's
+    /// serving account for the `"primary"` placeholder): the spent window of
+    /// the account limits store the session records into, at `now_ms`
+    /// (milestone AL9; [`AccountLimitRecorder::exhausted_window`]). A session
+    /// with no store has no fallback.
+    async fn cached_rate_limits(
+        &self,
+        api_key: &str,
+        sending_account: &str,
+        provider_name: &str,
+        now_ms: u64,
+    ) -> Option<ah_credentials::RateLimitInfo> {
+        let (recorder, account) =
+            self.limit_recording(api_key, Some(sending_account), provider_name).await?;
+        recorder
+            .exhausted_window(&account, i64::try_from(now_ms).unwrap_or(i64::MAX))
+            .await
+    }
+
     /// The session's limit-header recorder and the account its next request
     /// to `provider_name` is attributed to (`sending_account` when it names
     /// one, else the session's serving account), when it has both.
@@ -3321,8 +3304,7 @@ impl LlmApiProxy {
                 .unwrap_or_else(|| active_account.clone());
             let now_ms = unix_now_ms();
             let cached_limits = self
-                .session_manager
-                .cached_rate_limits(api_key, &active_provider.name, &account_label)
+                .cached_rate_limits(api_key, &active_account, &active_provider.name, now_ms)
                 .await;
             let fault = ah_credentials::classify_upstream_fault(
                 status,
@@ -4755,6 +4737,132 @@ mod tests {
         assert_eq!(
             ids,
             vec![ah_domain_types::model_defaults::provider_model("xai")]
+        );
+    }
+
+    /// AL9 verification: a 429 that names no reset time falls back to the
+    /// account limits store the session records into, and takes the reset of
+    /// the window that is spent: with `rolling_5h` limited (reset in 20 m) and
+    /// `weekly` ok (reset in 5 d), the wait-out sees 20 m. The store is a
+    /// real SQLite daemon database written through the store's own API; the
+    /// session is a real prepared proxy session.
+    #[tokio::test]
+    async fn test_cached_reset_fallback_uses_the_exhausted_window() {
+        use crate::account_limits::{AccountLimitRecorder, DaemonDatabaseSink};
+        use ah_credentials::account_limits::{LimitSource, WindowKind, rate_limit_observation};
+        use ah_credentials::{RateLimitInfo, UpstreamFault, classify_upstream_fault};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let database_path = temp.path().join("daemon.sqlite");
+        let now_ms = crate::rate_limit_wait::unix_now_ms();
+        let at = |offset_ms: u64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now_ms + offset_ms) as i64)
+        };
+        let account = ah_credentials::Account::new("work-a".to_string(), AgentSoftware::Claude);
+        let observed_at = at(0).expect("now");
+        let five_hour_spent = RateLimitInfo {
+            requests_used: Some(50),
+            requests_limit: Some(50),
+            requests_remaining: Some(0),
+            reset_at: at(20 * 60_000),
+            window_seconds: Some(18_000),
+            observed_at,
+            ..RateLimitInfo::default()
+        };
+        let weekly_ok = RateLimitInfo {
+            requests_used: Some(40),
+            requests_limit: Some(100),
+            requests_remaining: Some(60),
+            reset_at: at(5 * 24 * 3_600_000),
+            window_seconds: Some(604_800),
+            observed_at,
+            ..RateLimitInfo::default()
+        };
+        {
+            let database = ah_local_db::Database::open_sqlite_path(
+                &database_path,
+                &ah_local_db::PoolConfig::default(),
+            )
+            .await
+            .expect("daemon database");
+            let store = ah_local_db::AccountLimitStore::new(database.pool());
+            for (kind, reading) in [
+                (WindowKind::Rolling5h, &five_hour_spent),
+                (WindowKind::Weekly, &weekly_ok),
+            ] {
+                let observation = rate_limit_observation(
+                    &account,
+                    kind,
+                    "",
+                    reading,
+                    LimitSource::ProxyHeader,
+                    "dev-al9-proxy",
+                );
+                store
+                    .record_observation(
+                        ah_local_db::DEFAULT_TENANT_ID,
+                        &observation,
+                        None,
+                        now_ms as i64,
+                    )
+                    .await
+                    .expect("record a window");
+            }
+            database.close().await;
+        }
+
+        let (proxy, api_key) = proxy_with_switching_session_for_provider(
+            "http://127.0.0.1:9".to_string(),
+            "anthropic".to_string(),
+            AuthMode::OAuthSubscription,
+        )
+        .await;
+        // Without a store the session has no fallback.
+        assert_eq!(
+            proxy.cached_rate_limits(&api_key, "work-a", "anthropic", now_ms).await,
+            None
+        );
+        proxy
+            .install_account_limit_recorder(
+                &api_key,
+                Some(AccountLimitRecorder::new(
+                    Arc::new(DaemonDatabaseSink::new(
+                        database_path,
+                        ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                    )),
+                    AgentSoftware::Claude,
+                    "dev-al9-proxy".to_string(),
+                )),
+            )
+            .await;
+
+        let cached = proxy
+            .cached_rate_limits(&api_key, "work-a", "anthropic", now_ms)
+            .await
+            .expect("the spent 5-hour window");
+        assert_eq!(cached.reset_at, five_hour_spent.reset_at);
+        assert_eq!(cached.window_seconds, Some(18_000));
+
+        // A bare 429 (no reset header, no body reset, no Retry-After).
+        let fault = classify_upstream_fault(429, &HashMap::new(), "{}", now_ms, Some(&cached));
+        let UpstreamFault::TimeBoundedLimit(reset) = fault else {
+            panic!("expected a time-bounded limit, got {fault:?}");
+        };
+        assert_eq!(reset.reset_at_ms, now_ms + 20 * 60_000);
+        assert_eq!(reset.source, ah_credentials::ResetSource::CachedTelemetry);
+
+        // Another account's windows are not this account's.
+        assert_eq!(
+            proxy.cached_rate_limits(&api_key, "work-b", "anthropic", now_ms).await,
+            None
+        );
+        // Once the 5-hour reset has passed, nothing is held any more: the ok
+        // weekly window's far reset is never taken for the spent window's.
+        assert_eq!(
+            proxy
+                .cached_rate_limits(&api_key, "work-a", "anthropic", now_ms + 21 * 60_000)
+                .await,
+            None
         );
     }
 

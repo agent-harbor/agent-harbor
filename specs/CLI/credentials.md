@@ -496,7 +496,10 @@ ah credentials verify <ACCOUNT> [--passphrase <P>] [--method <native|web>] [--br
 
 DESCRIPTION
   Decrypts if needed and validates the stored credential payload. On success updates
-  `last_used` and sets status to `active`.
+  `last_used` and sets status to `active`. Limit windows the provider probe's response
+  reports are recorded in the account limits store of the daemon database
+  (`source = provider_api`); `--json` prints the account's usage window from that store
+  (its weekly window, else its 5-hour window, else the API-key requests window) as `usage`.
 ```
 
 ### ah credentials reauth / refresh
