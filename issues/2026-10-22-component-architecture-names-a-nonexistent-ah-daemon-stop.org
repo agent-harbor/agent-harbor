@@ -1,0 +1,61 @@
+#+TITLE: Component Architecture names a nonexistent ah daemon stop
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ 29431463b0; doc and code reading
+  :area: docs/Component-Architecture.md §"3.1.5 PID + control sockets", specs/Credentials-Integration-Guide.md
+  :END:
+
+* Observed
+
+  docs/Component-Architecture.md §"3.1.5 PID + control sockets" says the
+  control socket "hosts the control-plane RPC used by =ah daemon stop=,
+  =ah daemon status=, the hot-upgrade dance (=--upgrade-from=), and the
+  =ah server install / uninstall= plist helpers".
+
+  No stop command exists. =DaemonSubcommands= in
+  =crates/ah-cli/src/daemon/mod.rs= has =autostart=, =remote-tasks=, =serve=,
+  =status=, =activate-installed-version=, =cleanup-installed-version=,
+  =activate-root= and =footprint=; =ServerCommands= in
+  =crates/ah-cli/src/server/mod.rs= has no stop either. =ah daemon status= does
+  not use the control socket at all: =compute_status= in
+  =crates/ah-cli/src/daemon/status.rs= reads the PID file and checks the PID
+  is alive.
+
+  specs/Credentials-Integration-Guide.md (troubleshooting entry "=ah server
+  start= says port already in use") has the same error: "=ah server status=
+  shows the pid, and =ah server stop= clears it."
+
+  Consequence: an operator told to stop the daemon (for example before
+  replacing a macOS app bundle, docs/Installing-And-Upgrading.md §"macOS App
+  from the Nix Flake") reaches for a command that fails as unknown. Today the
+  only stop is a signal to the PID that =ah server status= prints.
+
+* Expected
+
+  specs/CLI/server.md is the CLI reference for the daemon's lifecycle; it
+  specifies =ah server status= and no stop command, and
+  specs/Auto-Daemonization.md §"Graceful shutdown" names SIGTERM / SIGINT (or
+  idle timeout) as the shutdown triggers. Docs should name only commands that
+  exist: SIGTERM to the =pid= from =ah server status=, or a stop command
+  specified in CLI/server.md first if one is wanted.
+
+* Evidence
+
+  =ah daemon --help= and =ah server --help= list no =stop=; the subcommand
+  enums above are the source. =grep -rn "daemon stop\|server stop" specs docs=
+  finds only these two places.
+
+* Suggested direction
+
+  Either correct both documents to describe SIGTERM to the reported PID, or
+  specify and implement =ah server stop= (a control-socket RPC that drains like
+  SIGTERM and waits for the PID file to go away). The second also gives
+  installers a supported stop step; it is new surface to specify and test.
+
+* Related
+
+  - specs/Packaging.md §"Nix-Built macOS App" (replacement steps that need a
+    daemon stop)

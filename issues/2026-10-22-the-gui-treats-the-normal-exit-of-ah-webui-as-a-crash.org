@@ -1,0 +1,79 @@
+#+TITLE: The GUI treats the normal exit of ah webui as a crash
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ 29431463b0; code reading, not measured
+  :area: electron-app/src/main/ah-webui-subprocess.ts
+  :END:
+
+* Observed
+
+  When no daemon is running, =startAhWebui= spawns =ah webui --host 127.0.0.1=
+  and sets =weSpawnedProcess = true=. Its ChildProcess =exit= handler is:
+
+  #+begin_src typescript
+  ahProcess.on('exit', (code, signal) => {
+    ahProcess = null;
+    webuiPort = null;
+    // Only handle unexpected exit if we spawned the process
+    if (weSpawnedProcess) {
+      handleUnexpectedExit(code, signal);
+    }
+  });
+  #+end_src
+
+  =ah webui= now exits normally (code 0) as soon as the daemon it spawned is
+  ready (=ensure_daemon_url= in =crates/ah-cli/src/webui.rs= prints the URL and
+  returns). So every cold start runs =handleUnexpectedExit= although nothing
+  crashed:
+
+  - Exit within =STABILITY_THRESHOLD_MS= (10 s) of the spawn, the usual case:
+    the status becomes =error= with "WebUI crashed within Ns of start. This may
+    indicate a configuration or startup issue." That races the =ready= status
+    =startAhWebui= emits once the PID file and health check pass.
+  - Exit later than 10 s (a slow cold start, which the generous daemon
+    discovery timeout allows): an auto-restart is scheduled with backoff. Each
+    restart spawns =ah webui= again, which finds the running daemon and exits
+    again, until =maxRestartAttempts= is reached.
+  - The handler also clears =webuiPort=. If the exit lands after
+    =startAhWebui= set the port, =isRunning()= returns false and =getWebuiUrl()=
+    returns null while the daemon is serving. If it lands before, the port is
+    set again but =ahProcess= stays null with =weSpawnedProcess= true, so
+    =getWebuiStatus= falls through every =ready= branch and reports =stopped=.
+
+* Expected
+
+  specs/Agent-Harbor-GUI.md §"Graceful Shutdown Sequence", item "Crash
+  Recovery", applies to a subprocess that "dies unexpectedly". specs/CLI/webui.md
+  and specs/Auto-Daemonization.md §"Effect on related specs" make =ah webui= a launcher
+  that starts the shared daemon, so its exit with code 0 after the daemon is
+  ready is the expected outcome, not a crash. The app's status should follow
+  the daemon (its PID file and health endpoint), not the launcher's lifetime.
+
+* Evidence
+
+  Inferred from =startAhWebui=, =handleUnexpectedExit= and =getWebuiStatus= in
+  =electron-app/src/main/ah-webui-subprocess.ts= together with the =ah webui=
+  handler in =crates/ah-cli/src/webui.rs=; not measured in a running app. The
+  unit tests in =electron-app/src/main/__tests__/ah-webui-subprocess.test.ts=
+  model =ah webui= as a long-running process, so they do not exercise this.
+  Reproduction: start the app with no daemon running and watch the
+  =[ah-webui]= log lines for "Unexpected exit after …ms uptime" following
+  "Subprocess exited with code 0".
+
+* Suggested direction
+
+  Treat a code-0 exit of the launcher as the end of the spawn step and stop
+  tracking it, and detect a dead server by the daemon's PID and health
+  instead. Alternatively, spawn =ah server start --no-access-point-loop= the
+  way the CLI spawner does and keep the crash path, at the cost of the app
+  owning a process that other =ah= clients share. Either way the restart loop
+  and the status reporting need tests against a launcher that exits.
+
+* Related
+
+  - 2026-10-22-the-gui-spec-still-describes-ah-webui-as-a-server-the-app-stops-on-quit.org
+    (the spec half of the same mismatch)
+  - milestones/Agent-Harbor-GUI.plan.org (crash-recovery milestone tests)
