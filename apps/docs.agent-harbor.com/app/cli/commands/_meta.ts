@@ -8,7 +8,8 @@ export default {
   codex: 'ah codex',
   'agent-start': 'ah agent',
   branch: 'ah branch & ah snapshot',
-  session: 'ah session',
-  'spec-and-implement': 'ah spec / plan / implement / review',
-  'enroll-and-servers': 'ah login / enroll / executors / server',
+  session: 'ah session & session migrate',
+  'spec-and-implement': 'ah ask / research / spec / plan / implement',
+  review: 'ah review',
+  'enroll-and-servers': 'ah login / executors / server',
 };

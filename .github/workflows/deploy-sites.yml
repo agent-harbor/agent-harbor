@@ -53,9 +53,10 @@ on:
   workflow_run:
     workflows: ['CI']
     types: [completed]
-    # Every branch except `agents`: CI runs on each push to `agents` (one run per
-    # commit), and a site build with deploy secrets per agents commit is cost and
-    # side effect without a reader. Promotion PRs and `dev` still deploy.
+    # Every branch except `agents`: no CI is triggered on `agents` by policy,
+    # but a hand-dispatched CI run there (workflow_dispatch) must not start a
+    # site build with deploy secrets either. Promotion PRs and `dev` still
+    # deploy. Pinned by tests/agents_branch_ci_contract.py.
     branches-ignore: [agents]
 
 concurrency:

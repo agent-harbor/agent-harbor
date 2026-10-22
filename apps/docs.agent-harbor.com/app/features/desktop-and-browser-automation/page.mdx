@@ -1,0 +1,74 @@
+---
+title: Desktop GUI & Browser Automation
+description: Let agents drive full desktop environments and authenticated browsers while you watch recordings or interactively take over in the Agent Harbor WebUI.
+---
+
+import { Callout } from 'nextra/components';
+
+# Desktop GUI & Browser Automation
+
+Many development and operational workflows span native desktop applications (IDEs, simulators, design tools, system settings) and authenticated web surfaces. Agent Harbor enables agents to drive both **full desktop environments (`ah desktop`)** and **profile-bound browsers (`ah browser`)**, while letting you watch live streams, replay recordings, or interactively take over the agent's desktop GUI, browser, or native TUI directly through the Agent Harbor WebUI.
+
+---
+
+## Core Capabilities
+
+| Surface                             | CLI & MCP Entrypoint                                      | Automation Engine                                                                                      | Primary Perception Mode                                             |
+| :---------------------------------- | :-------------------------------------------------------- | :----------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------ |
+| **Native Desktop GUIs**             | `ah desktop` & Computer-Use MCP (`ah desktop mcp-server`) | Appium 3 + OS Accessibility APIs (AT-SPI on Linux, NSAccessibility on macOS, UI Automation on Windows) | Structured accessibility tree with screenshot/OCR fallback          |
+| **Authenticated Browsers**          | `ah browser` & Browser Profiles (`ah browser-profiles`)   | Electron-hosted Playwright bound to an Agent Browser Profile                                           | DOM & accessibility snapshot with anti-bot profile persistence      |
+| **Live WebUI Streaming & Takeover** | Agent Harbor WebUI / `ah desktop login-session`           | Low-latency desktop, browser, and PTY stream                                                           | Real-time viewing, pointer/keyboard takeover, and session recording |
+
+---
+
+## Accessibility-First, Visual-Fallback Desktop Automation (`ah desktop`)
+
+Instead of relying solely on slow, token-heavy screenshot-and-click loops, Agent Harbor's Computer Use subsystem (`ah desktop`) queries the operating system's native accessibility tree first:
+
+1. **Text Mode (Primary)**: Queries element roles, names, states, values, and actions from the OS accessibility tree (`ah desktop tree`, `ah desktop find`, `ah desktop action`). Agents operating on structured accessibility trees retain **10–30x more operational history** in their context window with deterministic targeting.
+2. **Visual Mode (Fallback)**: Captures high-resolution screenshots (`ah desktop screenshot`) and OCR (`ah desktop ocr`) when inspecting canvas-rendered applications, verifying visual layout/styling, or interacting with custom controls that do not expose accessibility metadata.
+
+### Script-Based Execution Model
+
+Rather than executing one mouse click per LLM round-trip, agents pass JavaScript/TypeScript automation scripts to `ah desktop run-script` (via file or `stdin`). A single script can inspect the accessibility tree, perform a multi-step sequence of clicks and keystrokes, assert UI state, and capture verification screenshots:
+
+```bash
+# Check desktop automation capabilities and prerequisites
+ah desktop doctor
+
+# Query the accessibility tree or execute a multi-step JS/TS automation script
+ah desktop tree
+ah desktop run-script ./scripts/verify-simulator-ui.ts --json
+
+# Manage long-lived isolated desktop automation sessions
+ah desktop session list
+```
+
+---
+
+## Profile-Bound Browser Automation (`ah browser`)
+
+Standalone headless Chromium instances are frequently blocked by Cloudflare Turnstile and bot-detection heuristics on modern web applications. `ah browser` drives Playwright inside an **Electron host process** bound to a persistent **Agent Browser Profile** (`ah browser-profiles`):
+
+- **Persistent Authenticated Profiles**: Reuses cookies, IndexedDB state, and session tokens managed under `ah browser-profiles` without tripping `navigator.webdriver` heuristics.
+- **Scripted & Direct Inspection**: Executes JavaScript/TypeScript scripts (`ah browser run-script`) or captures DOM/accessibility snapshots (`ah browser dom`), network traces (`ah browser network`), and screenshots (`ah browser screenshot`).
+- **Idle-Managed Instances**: Keeps profile-bound browser instances (`ah browser instance`) warm across agent turns and automatically reaps idle instances after 30 minutes.
+
+```bash
+# List configured browser profiles and check browser automation health
+ah browser-profiles list
+ah browser doctor
+
+# Run a browser automation script or dump an accessibility snapshot
+ah browser run-script ./scripts/check-dashboard.ts
+ah browser dom https://example.com
+```
+
+---
+
+## Live WebUI Streaming & Interactive Human Takeover
+
+Every desktop GUI session, browser automation instance, and native agent TUI is streamed to the **Agent Harbor WebUI** and recorded for replay:
+
+- **Watch Live or Replay Later**: Observe the agent's desktop window, browser tab, and terminal side by side in real time, or scrub through historical `.ahr` and desktop recordings (`ah desktop record`).
+- **Interactive Takeover**: Click into the live WebUI viewport at any time to take over mouse, keyboard, or terminal control — for example, to complete a hardware passkey/2FA challenge during `ah desktop login-session`, resolve a visual layout question, or steer an agent mid-task — and hand control back seamlessly.

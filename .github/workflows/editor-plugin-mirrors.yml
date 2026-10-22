@@ -39,7 +39,12 @@ on:
     tags:
       - 'v*'
 
+  # The PR-gated bases, named explicitly: an unfiltered trigger also ran on
+  # pull requests into `agents`, where no CI runs (metacraft-dev-guidelines
+  # policies/branching-policy.md, "`agents` Has No CI: Local Gates Only";
+  # pinned by tests/agents_branch_ci_contract.py).
   pull_request:
+    branches: [dev, stable]
     paths:
       - 'ide-plugins/nvim/**'
       - 'ide-plugins/emacs/**'
