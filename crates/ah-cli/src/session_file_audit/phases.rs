@@ -195,6 +195,15 @@ pub(crate) fn index_turns(
             ObservedEventKind::TerminalCommand { command, args, .. } => {
                 push(ChatRole::Tool, format!("{command} {}", args.join(" ")))
             }
+            // Session metadata (§4): the pull request the session is linked
+            // to. For a Claude Code session it is often the only place the
+            // PR URL appears, and finding the session behind a PR is what
+            // the index is for (Goal 2).
+            kind @ ObservedEventKind::SessionInfo { .. } => {
+                if let Some(url) = kind.linked_pull_request_url() {
+                    push(ChatRole::System, url.to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -340,6 +349,57 @@ mod tests {
         assert_eq!(summary.turns, 3);
         assert_eq!(summary.urls, 3);
         assert!(summary.tokens > 0);
+    }
+
+    /// FSA2 round E review: the PR a session is linked to (a metadata-only
+    /// `SessionInfo`, from a Claude Code `pr-link` record) is in the index
+    /// text, and every word of its URL is in the session's blind index, so a
+    /// search for the PR URL finds the session even when no message, call
+    /// or output names it. A `SessionInfo` without a PR adds no turn.
+    #[test]
+    fn index_text_holds_the_linked_pull_request() {
+        use ah_local_db::chat_history::{BlindTokenKind, compute_blind_token, tokenize_words};
+        const URL: &str = "https://example.invalid/demo/pull/7";
+        let mut timeline = ObservedEventTimeline::new(
+            AgentType::ClaudeCode,
+            SessionMetadata::new("s".to_string(), PathBuf::from("/work/proj")),
+        );
+        let event =
+            |kind| ObservedEvent::with_timestamps("e".into(), kind, chrono::Utc::now(), None, 0);
+        timeline.push_event(event(ObservedEventKind::SessionInfo {
+            session_id: "s".into(),
+            cwd: "/work/proj".into(),
+            metadata: json!({"model": "m"}),
+        }));
+        timeline.push_event(event(ObservedEventKind::UserMessage {
+            content: "ship it".into(),
+        }));
+        timeline.push_event(event(ObservedEventKind::SessionInfo {
+            session_id: String::new(),
+            cwd: String::new(),
+            metadata: json!({
+                (ah_core::SESSION_INFO_PR_URL): URL,
+                (ah_core::SESSION_INFO_PR_NUMBER): 7,
+                (ah_core::SESSION_INFO_PR_REPOSITORY): "demo/demo",
+            }),
+        }));
+        let (title, turns) = index_turns(SessionFileAgent::ClaudeCode, "2.1.300", &timeline);
+        assert_eq!(turns.len(), 2, "{turns:?}");
+        assert_eq!(turns[1].role, ChatRole::System);
+        assert_eq!(turns[1].content, URL);
+        assert_eq!(measure_index(&title, &turns).urls, 1);
+
+        let key = SymmetricKey::generate();
+        let entries = build_session_blind_index(&key, &title, &turns);
+        let words = tokenize_words(URL);
+        assert!(words.contains(&"pull".to_string()), "{words:?}");
+        for word in words {
+            let token = compute_blind_token(&key, BlindTokenKind::Word, &word);
+            assert!(
+                entries.contains(&(token, BlindTokenKind::Word)),
+                "the URL word {word} is indexed"
+            );
+        }
     }
 
     #[test]
