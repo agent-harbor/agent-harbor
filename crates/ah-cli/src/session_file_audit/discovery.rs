@@ -13,6 +13,13 @@
 //! as `active`, the same rule the import applies
 //! (`specs/Fleet-Session-Archive.md` §3 "Exclusions"): its writer may be mid-record.
 //!
+//! AntiGravity keeps a conversation as a transcript (`brain/<id>/…`), a
+//! trajectory store (`conversations/<id>.db`, or the IDE's sealed `.pb`), or
+//! both, and the Antigravity app, the IDE and the IDE's demo-mode backup hold
+//! copies of the same conversations in their own data roots. Each
+//! conversation is audited once ([`keep_one_copy_per_agy_conversation`]);
+//! every other copy is counted as `duplicate-copy`.
+//!
 //! OpenCode keeps a session in its legacy JSON storage, in a SQLite store,
 //! or in both (its JSON-to-SQLite migration copies the JSON storage and
 //! leaves it in place), and in more than one store when builds of several
@@ -30,7 +37,10 @@ use ah_agents::session_watchers::{GooseSessionWatcher, OpenCodeSessionCopy, Open
 
 use super::session_audit::{AuditJob, SessionAudit, SessionOutcome};
 use super::structure::{self, UNRECORDED_VERSION, file_extension};
-use crate::session_file_cmd::{LazyAgyRoots, SessionFileAgent, discover_session_files_with};
+use crate::session_file_cmd::{
+    DiscoveredSessionFile, LazyAgyRoots, SessionFileAgent, discover_session_files_with,
+    keep_one_copy_per_agy_conversation,
+};
 
 /// A file modified more recently than this is still being written.
 pub(crate) const QUIET_PERIOD: Duration = Duration::from_secs(60);
@@ -85,9 +95,15 @@ impl StoreLocations {
                 let copilot = self.env_dir("COPILOT_HOME").unwrap_or_else(|| home.join(".copilot"));
                 vec![copilot.join("session-state")]
             }
-            SessionFileAgent::AntiGravity => {
-                self.agy_roots().roots().iter().map(|root| root.path.join("brain")).collect()
-            }
+            // A conversation's transcript is under `brain/`, its trajectory
+            // store under `conversations/`; one with no transcript is read
+            // from the store (FSA2m classes M4, M5).
+            SessionFileAgent::AntiGravity => self
+                .agy_roots()
+                .roots()
+                .iter()
+                .flat_map(|root| [root.path.join("brain"), root.path.join("conversations")])
+                .collect(),
         }
     }
 
@@ -182,6 +198,8 @@ pub(crate) fn plan(
     for &agent in agents {
         // OpenCode's files, planned together once all are found.
         let mut opencode_files: Vec<PathBuf> = Vec::new();
+        // AntiGravity's, kept one per conversation across its data roots.
+        let mut agy_files: Vec<DiscoveredSessionFile> = Vec::new();
         for dir in locations.store_dirs(agent) {
             if !dir.is_dir() {
                 continue;
@@ -213,6 +231,10 @@ pub(crate) fn plan(
                     opencode_files.push(file.path);
                     continue;
                 }
+                if agent == SessionFileAgent::AntiGravity {
+                    agy_files.push(file);
+                    continue;
+                }
                 plan_file(
                     &mut plan,
                     agent,
@@ -224,6 +246,18 @@ pub(crate) fn plan(
         }
         if !opencode_files.is_empty() {
             plan_opencode(&mut plan, opencode_files, context);
+        }
+        if !agy_files.is_empty() {
+            // The same conversation as a transcript and a store, or in
+            // several data roots: one is audited, the others are counted.
+            let (kept, duplicates) = keep_one_copy_per_agy_conversation(agy_files);
+            for _ in 0..duplicates {
+                plan.skip(agent, "duplicate-copy");
+            }
+            for file in kept {
+                let lossy = file.lossy_fallback.is_some();
+                plan_file(&mut plan, agent, file.path, lossy, context);
+            }
         }
     }
     plan
@@ -545,13 +579,23 @@ mod tests {
             ]
         );
         let agy = locations(home).store_dirs(SessionFileAgent::AntiGravity);
-        assert_eq!(
-            agy,
-            vec![
-                home.join(".gemini/antigravity/brain"),
-                home.join(".gemini/antigravity-cli/brain")
+        // Every data root's transcripts and trajectory stores, the IDE's
+        // demo-mode backup last (FSA2m M4, M5).
+        let expected: Vec<PathBuf> = [
+            "antigravity",
+            "antigravity-cli",
+            "antigravity-ide",
+            "antigravity-backup",
+        ]
+        .into_iter()
+        .flat_map(|root| {
+            [
+                home.join(".gemini").join(root).join("brain"),
+                home.join(".gemini").join(root).join("conversations"),
             ]
-        );
+        })
+        .collect();
+        assert_eq!(agy, expected);
     }
 
     #[test]

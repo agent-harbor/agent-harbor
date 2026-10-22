@@ -30,6 +30,7 @@ use ah_agents::agy_session::live_state as agy_live_state;
 use ah_agents::agy_session::source::{
     self as agy_source, AgyDataRoots, AgyResolveOptions, AgySourceError, LossyFallback,
 };
+use ah_agents::agy_session::trajectory::AgyStoreKind;
 use ah_agents::claude_code::installed_version as claude_installed_version;
 use ah_agents::codex_session::installed_version as codex_installed_version;
 use ah_agents::session_identity::{
@@ -1638,7 +1639,10 @@ pub(crate) async fn read_native_session(
         agy_database = options
             .agy_database
             .map(Path::to_path_buf)
-            .or_else(|| agy_source::database_of_transcript(path));
+            .or_else(|| agy_source::database_of_transcript(path))
+            // A store read as the conversation is its own metadata source
+            // (a `.pb` names its conversation and workspaces too).
+            .or_else(|| AgyStoreKind::of_path(path).map(|_| path.to_path_buf()));
         if let Some(database) = &agy_database {
             identity = identity.with_agy_database(database);
         }
@@ -1745,6 +1749,9 @@ pub(crate) fn reads_jsonl(agent: SessionFileAgent, path: &Path) -> bool {
     match agent {
         SessionFileAgent::Opencode => false,
         SessionFileAgent::Goose => path.extension().is_none_or(|extension| extension != "db"),
+        // A conversation with no transcript is read from its trajectory
+        // store (`conversations/<id>.db` or `.pb`).
+        SessionFileAgent::AntiGravity => AgyStoreKind::of_path(path).is_none(),
         _ => true,
     }
 }
@@ -2396,6 +2403,22 @@ pub(crate) fn discover_session_files_with(
             let Some(agent) = classify(&entry_path) else {
                 continue;
             };
+            if agent == SessionFileAgent::AntiGravity
+                && agy_source::is_conversation_store_path(&entry_path)
+            {
+                // A trajectory store: the conversation's transcript when it
+                // has one (the same file the brain/ walk reports), else the
+                // store itself.
+                let found = agy_source::transcript_of_store(&entry_path)
+                    .map(|found| (found.transcript, found.lossy))
+                    .unwrap_or_else(|| (canonical_or_self(&entry_path), None));
+                discovered.entry(found.0.clone()).or_insert(DiscoveredSessionFile {
+                    path: found.0,
+                    agent,
+                    lossy_fallback: found.1,
+                });
+                continue;
+            }
             if agent == SessionFileAgent::AntiGravity {
                 let logs_dir = entry_path.parent().unwrap_or(Path::new("."));
                 if let Some(found) = agy_source::transcript_in_logs_dir(logs_dir, agy_options)? {
@@ -2418,7 +2441,71 @@ pub(crate) fn discover_session_files_with(
     }
     let mut discovered = discovered.into_values().collect::<Vec<_>>();
     discovered.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(discovered)
+    Ok(keep_one_copy_per_agy_conversation(discovered).0)
+}
+
+/// `discovered` with one file per AntiGravity conversation, and how many
+/// other copies were dropped.
+///
+/// One conversation can be found more than once: as a transcript and as
+/// its trajectory store (the walk reports the transcript for both), and in
+/// several data roots (the Antigravity app's `antigravity`, the IDE's
+/// `antigravity-ide` and the IDE's demo-mode `antigravity-backup` hold
+/// copies of the same conversations). The copy kept is, in order: a
+/// transcript before a store (`transcript_full.jsonl`, then the lossy
+/// `transcript.jsonl`, then `conversations/<id>.db`, then the IDE's
+/// `conversations/<id>.pb`), a copy outside the demo-mode backup, the most
+/// recently modified, and the first path. Files of other agents, and
+/// AntiGravity files whose conversation the path does not name, are kept as
+/// they are.
+pub(crate) fn keep_one_copy_per_agy_conversation(
+    discovered: Vec<DiscoveredSessionFile>,
+) -> (Vec<DiscoveredSessionFile>, u64) {
+    fn rank(
+        file: &DiscoveredSessionFile,
+    ) -> (u8, bool, std::cmp::Reverse<Option<std::time::SystemTime>>) {
+        let kind = match AgyStoreKind::of_path(&file.path) {
+            Some(AgyStoreKind::Database) => 2,
+            Some(AgyStoreKind::Protobuf) => 3,
+            None if file.lossy_fallback.is_some() => 1,
+            None => 0,
+        };
+        let in_backup = file.path.components().any(|component| {
+            component.as_os_str() == std::ffi::OsStr::new(agy_source::BACKUP_DATA_ROOT_NAME)
+        });
+        let modified = std::fs::metadata(&file.path).and_then(|metadata| metadata.modified()).ok();
+        (kind, in_backup, std::cmp::Reverse(modified))
+    }
+    let mut best: HashMap<String, usize> = HashMap::new();
+    for (index, file) in discovered.iter().enumerate() {
+        if file.agent != SessionFileAgent::AntiGravity {
+            continue;
+        }
+        let Some(id) = agy_source::conversation_id_from_path(&file.path) else {
+            continue;
+        };
+        match best.get(&id) {
+            Some(&kept) if rank(&discovered[kept]) <= rank(file) => {}
+            _ => {
+                best.insert(id, index);
+            }
+        }
+    }
+    let kept: HashSet<usize> = best.values().copied().collect();
+    let mut dropped = 0;
+    let files = discovered
+        .into_iter()
+        .enumerate()
+        .filter(|(index, file)| {
+            let keep = file.agent != SessionFileAgent::AntiGravity
+                || agy_source::conversation_id_from_path(&file.path).is_none()
+                || kept.contains(index);
+            dropped += u64::from(!keep);
+            keep
+        })
+        .map(|(_, file)| file)
+        .collect();
+    (files, dropped)
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -2459,7 +2546,10 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
         // `.jsonl` under a qwen chats dir. See QwenSessionWriter STEP-0 notes.
         SessionFileAgent::Qwen => extension == "jsonl",
         SessionFileAgent::Copilot => file_name == "events.jsonl",
-        SessionFileAgent::AntiGravity => agy_source::is_transcript_file_name(file_name),
+        SessionFileAgent::AntiGravity => {
+            agy_source::is_transcript_file_name(file_name)
+                || agy_source::is_conversation_store_path(path)
+        }
     }
 }
 
@@ -3790,6 +3880,84 @@ mod tests {
             strict.is_err(),
             "--require-full refuses the lossy conversation"
         );
+    }
+
+    /// FSA2m M4/M5: a conversation with only a trajectory store is
+    /// discovered as its store; one with a transcript and a store is listed
+    /// once, as the transcript; and the copies of one conversation in the
+    /// app's, the IDE's and the demo-mode backup's roots are listed once,
+    /// from outside the backup (the most recently modified copy). Before the
+    /// fix only `brain/` transcripts were listed.
+    #[test]
+    fn agy_discovery_lists_store_only_conversations_once_across_roots() -> Result<()> {
+        let log = SessionFileTestLog::new("agy-store-discovery-once-across-roots")?;
+        let temp = TempDir::new().expect("temp dir");
+        let gemini = temp.path().join(".gemini");
+        let a = "0b0e2f8e-7777-4777-8777-0000000001a1";
+        let b = "0b0e2f8e-7777-4777-8777-0000000001b1";
+        let c = "0b0e2f8e-7777-4777-8777-0000000001c1";
+        let touch = |path: PathBuf, age_secs: u64| {
+            std::fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+            std::fs::write(&path, b"x").expect("write");
+            let file = std::fs::File::options().write(true).open(&path).expect("open");
+            file.set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs),
+            )
+            .expect("set mtime");
+            path
+        };
+        let a_db = touch(
+            gemini.join("antigravity-cli/conversations").join(format!("{a}.db")),
+            10,
+        );
+        let b_pb = touch(
+            gemini.join("antigravity/conversations").join(format!("{b}.pb")),
+            10,
+        );
+        touch(
+            gemini.join("antigravity-ide/conversations").join(format!("{b}.pb")),
+            20,
+        );
+        touch(
+            gemini.join("antigravity-backup/conversations").join(format!("{b}.pb")),
+            1,
+        );
+        touch(
+            gemini.join("antigravity/conversations").join(format!("{c}.db")),
+            10,
+        );
+        let c_transcript = touch(
+            gemini
+                .join("antigravity/brain")
+                .join(c)
+                .join(".system_generated/logs/transcript_full.jsonl"),
+            10,
+        );
+        // Not conversations: the summary store and a staging file.
+        touch(gemini.join("antigravity/conversation_summaries.db"), 10);
+        touch(
+            gemini.join("antigravity/conversations").join(format!("{b}.{a}.tmp")),
+            10,
+        );
+
+        for agent in [None, Some(SessionFileAgent::AntiGravity)] {
+            let files = discover_session_files(temp.path(), agent).expect("discover");
+            let mut paths: Vec<PathBuf> = files
+                .iter()
+                .filter(|file| file.agent == SessionFileAgent::AntiGravity)
+                .map(|file| file.path.clone())
+                .collect();
+            paths.sort();
+            let mut expected = vec![
+                canonical_or_self(&a_db),
+                canonical_or_self(&b_pb),
+                canonical_or_self(&c_transcript),
+            ];
+            expected.sort();
+            log.append(format!("{agent:?}: {paths:#?}"))?;
+            assert_eq!(paths, expected, "{agent:?}; {}", log.hint());
+        }
+        Ok(())
     }
 
     /// `--agent` restricts discovery to that agent's files, so a directory

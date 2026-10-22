@@ -1153,3 +1153,184 @@ fn codex_freeform_and_hosted_tool_items_convert_and_pair() {
         "{report:#}"
     );
 }
+
+/// FSA2m classes M4, M5 and M9: an AntiGravity conversation is found
+/// whichever artefact holds it — a transcript, a `conversations/<id>.db`
+/// with no transcript, or the IDE's sealed `conversations/<id>.pb` — and is
+/// audited once: a conversation with a transcript and a database is read
+/// from the transcript, and the copies the IDE and its demo-mode backup hold
+/// of the same conversation are counted as `duplicate-copy`. A `.pb` that
+/// does not decrypt is a reported parse failure, never a silent omission.
+/// Before the fix, discovery walked only `brain/`: the database-only and
+/// `.pb` conversations were not audited at all.
+#[test]
+fn antigravity_trajectory_stores_are_discovered_once_and_convert() {
+    use ah_agents::agy_session::trajectory::fixture::{
+        FixtureStep, source, status, step_type, write_database, write_protobuf,
+    };
+    let mut log = FailureLog::new("session_file_audit", "agy_trajectory_stores");
+    let mut fixture = Fixture::new();
+    let gemini = fixture.root.join(".gemini");
+    let s = |text: &str| text.to_string();
+    let user = |created_at: i64| FixtureStep {
+        step_type: step_type::USER_INPUT,
+        status: status::DONE,
+        source: source::USER_EXPLICIT,
+        created_at,
+        user_query: Some(format!("hi {SECRET}")),
+        ..FixtureStep::default()
+    };
+
+    // A: only a database (M5).
+    let a = "0b0e2f8e-7777-4777-8777-0000000000a1";
+    write_database(
+        &gemini.join("antigravity-cli/conversations").join(format!("{a}.db")),
+        a,
+        &[
+            user(1_790_000_000),
+            FixtureStep {
+                step_type: step_type::PLANNER_RESPONSE,
+                status: status::DONE,
+                source: source::MODEL,
+                created_at: 1_790_000_001,
+                planner: Some((
+                    format!("Running {SECRET}"),
+                    s(""),
+                    vec![(s("call-a"), s("run_command"), s(r#"{"CommandLine":"ls"}"#))],
+                )),
+                ..FixtureStep::default()
+            },
+            FixtureStep {
+                step_type: step_type::RUN_COMMAND,
+                status: status::DONE,
+                source: source::MODEL,
+                created_at: 1_790_000_002,
+                answers: Some((s("call-a"), s("run_command"), s(r#"{"CommandLine":"ls"}"#))),
+                run_command: Some((s("ls"), format!("out {SECRET}"), 0)),
+                ..FixtureStep::default()
+            },
+            FixtureStep {
+                step_type: step_type::CONVERSATION_HISTORY,
+                status: status::DONE,
+                source: source::SYSTEM,
+                created_at: 1_790_000_003,
+                conversation_history: Some(format!("digest {SECRET}")),
+                ..FixtureStep::default()
+            },
+        ],
+    );
+
+    // B: the IDE's sealed trajectory (M4), in the app's root, the IDE's
+    // root and the IDE's demo-mode backup; its planner step was cleared and
+    // only the tool step records the call (M9).
+    let b = "0b0e2f8e-7777-4777-8777-0000000000b1";
+    let b_steps = [
+        user(1_790_000_100),
+        FixtureStep {
+            step_type: step_type::PLANNER_RESPONSE,
+            status: status::CLEARED,
+            source: source::MODEL,
+            created_at: 1_790_000_101,
+            ..FixtureStep::default()
+        },
+        FixtureStep {
+            step_type: step_type::VIEW_FILE,
+            status: status::DONE,
+            source: source::MODEL,
+            created_at: 1_790_000_102,
+            answers: Some((s("call-b"), s("view_file"), s(r#"{"AbsolutePath":"/w/a"}"#))),
+            view_file: Some((s("file:///w/a"), format!("body {SECRET}"))),
+            ..FixtureStep::default()
+        },
+    ];
+    for root in ["antigravity", "antigravity-ide", "antigravity-backup"] {
+        write_protobuf(
+            &gemini.join(root).join("conversations").join(format!("{b}.pb")),
+            b,
+            Some("file:///work/proj"),
+            &b_steps,
+        );
+    }
+
+    // C: a transcript and its database; read from the transcript.
+    let c = "0b0e2f8e-7777-4777-8777-0000000000c1";
+    fixture.write(
+        "anti-gravity",
+        &format!(".gemini/antigravity/brain/{c}/.system_generated/logs/transcript_full.jsonl"),
+        &jsonl(&[
+            json!({"type": "USER_INPUT", "step_index": 0, "created_at": "2026-10-01T00:00:00Z",
+                   "content": format!("<USER_REQUEST>hi {SECRET}</USER_REQUEST>")}),
+            json!({"type": "PLANNER_RESPONSE", "step_index": 1, "content": "Reading.",
+                   "tool_calls": [{"name": "view_file", "args": {"AbsolutePath": "\"/w\""}}]}),
+            json!({"type": "VIEW_FILE", "step_index": 2, "content": SECRET}),
+        ]),
+    );
+    write_database(
+        &gemini.join("antigravity/conversations").join(format!("{c}.db")),
+        c,
+        &[user(1_790_000_200)],
+    );
+
+    // D: a `.pb` that is not sealed with the language server's key.
+    let d = "0b0e2f8e-7777-4777-8777-0000000000d1";
+    let d_path = gemini.join("antigravity-ide/conversations").join(format!("{d}.pb"));
+    std::fs::write(&d_path, [0x5a_u8; 96]).expect("write undecryptable trajectory");
+    std::fs::create_dir_all(gemini.join("antigravity-ide/brain").join(d)).expect("brain dir");
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(&output, "audit --json of AntiGravity stores", &fixture.root);
+    let agy = agent_counts(&report, "anti-gravity");
+    assert_eq!(agy["sessions"], 4, "A, B, C and D, each once: {report:#}");
+    assert_eq!(agy["parse_failures"], 1, "D is reported: {report:#}");
+    // A: 4 steps, B: 3, C: 3 transcript lines.
+    assert_eq!(agy["records"], 10, "{report:#}");
+    assert_eq!(agy["converted_records"], 8, "{report:#}");
+    assert_eq!(agy["no_event_records"], 2, "{report:#}");
+    assert_eq!(agy["unknown_records"], 0, "{report:#}");
+    assert_eq!(agy["orphan_tool_results"], 0, "{report:#}");
+    assert_eq!(agy["sessions_without_timestamps"], 0, "{report:#}");
+    let skipped: Vec<(String, u64)> = report["skipped"]
+        .as_array()
+        .expect("skipped")
+        .iter()
+        .filter(|row| row["agent"] == "anti-gravity")
+        .map(|row| {
+            (
+                row["reason"].as_str().unwrap_or_default().to_string(),
+                row["files"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        skipped,
+        vec![("duplicate-copy".to_string(), 2)],
+        "B's IDE and backup copies: {report:#}"
+    );
+    let signatures: Vec<&str> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["agent"] == "anti-gravity")
+        .filter_map(|class| class["signature"].as_str())
+        .collect();
+    for (kind, reason) in [
+        (
+            "type=CONVERSATION_HISTORY",
+            "reason=prior-conversation-digest",
+        ),
+        ("type=PLANNER_RESPONSE", "reason=empty-step"),
+    ] {
+        assert!(
+            signatures
+                .iter()
+                .any(|signature| signature.starts_with(kind) && signature.ends_with(reason)),
+            "{kind} … {reason} in {signatures:?}"
+        );
+    }
+    assert!(
+        signatures.contains(&"store:undecryptable"),
+        "{signatures:?}"
+    );
+    assert_eq!(report["store_files"]["anti-gravity"]["pb"], 4, "{report:#}");
+}

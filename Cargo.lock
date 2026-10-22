@@ -826,6 +826,7 @@ dependencies = [
 name = "ah-agents"
 version = "0.6.15"
 dependencies = [
+ "aes-gcm",
  "agent-client-protocol",
  "ah-acp-bridge",
  "ah-analytics",

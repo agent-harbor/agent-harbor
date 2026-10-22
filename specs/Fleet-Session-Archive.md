@@ -193,9 +193,10 @@ for each session file:
     are the file's bytes up to and including its last newline, so a record
     still being written is never covered. For a session stored in a
     database that holds many sessions (Goose `sessions.db`, OpenCode
-    `opencode.db`, AntiGravity `.db` conversations), they are the session's
-    records as the parser returns them, serialized as JSON Lines in store
-    order.
+    `opencode.db`), or in a trajectory store read as the conversation
+    (an AntiGravity `conversations/<id>.db` or the IDE's sealed `.pb`
+    with no transcript), they are the session's records as the parser
+    returns them, serialized as JSON Lines in store order.
   - The conversion is prefix-stable: converting a prefix of the covered
     bytes yields a prefix of the frames that converting all of them yields,
     with the same sequence numbers (FSA3). This is what makes "upload the
@@ -532,7 +533,11 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     Workers write no core dumps (they hold transcript content) and log
     nothing.
   - **Exclusions** (§3): test pollution is counted apart, per agent and
-    reason; files written within 60 seconds are left out as `active`. The
+    reason; files written within 60 seconds are left out as `active`; a
+    session that discovery found in more than one copy (an OpenCode
+    session in its JSON storage and a store, an AntiGravity conversation
+    as a transcript and a store or in several data roots) is audited once
+    and every other copy counted as `duplicate-copy`. The
     audit does not yet apply the "recorded by Agent Harbor" rules, which
     FSA6 builds with the upload.
 - `ah session import <file> [--agent <a>] [--output <ahr>]` exists today and

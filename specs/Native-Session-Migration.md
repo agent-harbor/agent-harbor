@@ -103,7 +103,8 @@ For AntiGravity, the source argument of `convert`, `inspect`, `list` and
 transcript:
 
 - a bare conversation ID (UUID);
-- `…/conversations/<id>.db`;
+- `…/conversations/<id>.db`, or the Antigravity IDE's sealed
+  `…/conversations/<id>.pb`;
 - `…/brain/<id>/` (directory or symlink);
 - `…/brain/<id>/.system_generated/logs/transcript.jsonl` or
   `transcript_full.jsonl`.
@@ -112,15 +113,35 @@ Resolution order is `transcript_full.jsonl`, then `transcript.jsonl`. Falling
 back to the truncated transcript prints a lossy-input warning naming the
 missing full file. `--require-full` turns that warning into an error.
 
+A conversation with no transcript at all (one the IDE held, or one whose
+mirror `agy` never wrote) resolves to its trajectory store:
+`conversations/<id>.db`, else `conversations/<id>.pb`. The store is read step
+by step, never as JSONL (T1): each step is rendered as the transcript record
+the mirror would hold for it and converted by the same parser. A store is
+complete, so this is never a lossy fallback. A `.pb` is decrypted with the
+AES-256-GCM key the AntiGravity language server compiles in; no Keychain item
+or user secret is involved. The research doc ("The trajectory stores") has
+the format. A transcript's database is also read for one thing the transcript
+can lose: the call a cleared planner step made, which the database records
+on the step that answers it.
+
 A bare ID is searched for under every AntiGravity data root:
-`~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, and any root given with
-`--agy-data-dir` (repeatable). The `--app_data_dir` value of a running `agy`
-process names its root. When the ID matches nothing, the error lists the roots
-searched. When it matches in more than one root, the error lists the matches.
+`~/.gemini/antigravity`, `~/.gemini/antigravity-cli`,
+`~/.gemini/antigravity-ide` (the Antigravity IDE app's root), any root given
+with `--agy-data-dir` (repeatable), and last `~/.gemini/antigravity-backup`
+(where the IDE's demo mode moves its root). The `--app_data_dir` value of a
+running `agy` process names its root. When the ID matches nothing, the error
+lists the roots searched. When it matches transcripts in more than one root,
+the error lists the matches; a copy in the demo-mode backup is used only
+when no other root holds the conversation.
 
 Directory discovery follows a symlink when it points to a directory inside a
-known data root, and reports each conversation once, under its resolved
-transcript. With `--from <agent>`, a directory that holds no file that agent's
+known data root, and reports each conversation once: under its resolved
+transcript when it has one, else under its store. When several roots hold
+copies of one conversation, discovery keeps a transcript before a store, a
+`.db` before a `.pb`, a copy outside the demo-mode backup, and then the most
+recently modified copy; `ah session-file audit` counts the others as
+`duplicate-copy`. With `--from <agent>`, a directory that holds no file that agent's
 discovery accepts fails with an error naming the file names it accepts, for
 example `expected transcript_full.jsonl or transcript.jsonl under brain/<id>/…`.
 
@@ -251,7 +272,7 @@ The session ID is taken from, in order:
 1. `--session-id <id>`;
 2. the source's native metadata;
 3. a per-agent path rule. For AntiGravity this is the `<id>` component of
-   `brain/<id>/` or `conversations/<id>.db`.
+   `brain/<id>/` or `conversations/<id>.db` (or `.pb`).
 
 It is never taken from a generic file stem such as `transcript`,
 `transcript_full`, `chat_history` or `events`. A target that requires a UUID
