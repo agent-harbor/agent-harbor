@@ -1,0 +1,246 @@
+---
+title: Custom Adapters (Agents, Chat & Cloud)
+description: Integrate new CLI coding agents (AgentExecutor), web LLM chat services (ChatServiceAdapter), AMPA messaging networks, and Cloud-VM provisioners.
+---
+
+import { Callout } from 'nextra/components';
+
+# Custom Adapters: Coding Agents, Web LLMs, Chat & Cloud VMs
+
+Agent Harbor connects to external agent CLIs, browser chat services, messaging networks, and cloud hypervisors through four modular adapter contracts:
+
+| Adapter Family                            | Contract / Trait                                                               | Location / Crate                                                  | Purpose                                                                                                                         |
+| :---------------------------------------- | :----------------------------------------------------------------------------- | :---------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------ |
+| **1. CLI & IDE Coding Agents**            | `AgentExecutor`, `AgentOutputMatcher`, `SessionFileWatcher`                    | `crates/ah-agents/src/traits.rs`                                  | Launch, isolate (`HOME`), inject credentials/MCP/skills, record, and convert sessions for CLI coding agents.                    |
+| **2. Online Web LLM Adapters (`ah ask`)** | `ChatServiceAdapter` & `selector()` fallback chains                            | `electron-app/src/main/browser-automation/adapters/`              | Automate authenticated browser chat sessions (ChatGPT, Claude, Gemini, Grok) via Playwright.                                    |
+| **3. Messaging & Presence (AMPA v1.1)**   | JSON-RPC over stdio / WebSocket (`init/initialize`, `inbound/*`, `outbound/*`) | `crates/ah-ampa-sdk`, `crates/ah-ampa-ui-adapter-sdk`             | Bridge external chat platforms, issue trackers, email, Matrix, IRC, or UI-automated desktop apps (`ah browser` / `ah desktop`). |
+| **4. Cloud-VM Provisioner Adapters**      | Versioned JSON over `stdin`/`stdout` (`protocol_version: 1`)                   | `crates/ah-cloud-adapter-proto/`, `crates/ah-cloud-adapter-noop/` | Provision, probe, snapshot, and tear down ephemeral cloud VMs and cluster workloads (`op` discriminator).                       |
+
+---
+
+## 1. CLI & IDE Coding Agent Adapters (`crates/ah-agents`)
+
+Every supported CLI coding agent (`claude`, `codex`, `grok`, `cursor`, `goose`, `opencode`, `amp`, `agy`) implements the `AgentExecutor` trait in `crates/ah-agents/src/traits.rs` together with an output parser and session file watcher.
+
+### Core Rust Traits & Files
+
+- **`crates/ah-agents/src/traits.rs` (`AgentExecutor`)**: Defines version detection, isolated `HOME` setup, credential copying, MCP and `SKILL.md` materialization, and process spawning (`prepare_launch`, `launch`, `exec`).
+- **`crates/ah-agents/src/output_matchers/mod.rs` (`AgentOutputMatcher`)**: Parses raw terminal/JSON streams into normalized `AgentEvent` items (`Thinking`, `ToolUse`, `Log`, `Output`, `Error`, `Complete`).
+- **`crates/ah-agents/src/session_watchers/mod.rs` (`SessionFileWatcher`)**: Watches the agent's native on-disk session log for live recording and cross-agent session conversion.
+- **`crates/ah-cli/src/agent_launchers.rs`**: Registers the direct CLI subcommand (`ah <agent>`) and wires common flags (`--with`, `--without`, `--resume-session-file`, `--` passthrough args).
+
+### Implementing `AgentExecutor`
+
+```rust
+use async_trait::async_trait;
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+use crate::traits::{
+    AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion, CredentialInfo,
+};
+
+pub struct MyAgentExecutor;
+
+#[async_trait]
+impl AgentExecutor for MyAgentExecutor {
+    fn name(&self) -> &'static str {
+        "my-agent"
+    }
+
+    async fn detect_version(&self) -> AgentResult<AgentVersion> {
+        Ok(AgentVersion {
+            version: "1.4.0".to_string(),
+            commit: None,
+            release_date: None,
+        })
+    }
+
+    async fn prepare_launch(&self, config: AgentLaunchConfig) -> AgentResult<Command> {
+        let mut cmd = Command::new("my-agent");
+        cmd.current_dir(&config.working_dir);
+        cmd.env("HOME", &config.home_dir);
+
+        if let Some(api_server) = &config.api_server {
+            cmd.env("MY_AGENT_BASE_URL", api_server);
+        }
+        if let Some(model) = &config.model {
+            cmd.args(["--model", model]);
+        }
+
+        // Append operator passthrough arguments after `--` before trailing prompt
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
+        if let Some(prompt) = &config.prompt {
+            cmd.arg(prompt);
+        }
+        Ok(cmd)
+    }
+
+    fn supports_skills(&self) -> bool {
+        true // Materializes SKILL.md files into the isolated agent HOME
+    }
+
+    fn config_dir(&self, home: &Path) -> PathBuf {
+        home.join(".my-agent")
+    }
+
+    fn credential_paths(&self) -> Vec<PathBuf> {
+        vec![PathBuf::from(".my-agent/credentials.json")]
+    }
+
+    async fn export_session(&self, home_dir: &Path) -> AgentResult<PathBuf> {
+        // Package agent state and session logs into a .tar.gz archive
+        todo!()
+    }
+
+    async fn import_session(&self, session_archive: &Path, home_dir: &Path) -> AgentResult<()> {
+        // Restore archive contents into the isolated agent HOME directory
+        todo!()
+    }
+
+    fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>> {
+        Ok(vec![])
+    }
+}
+```
+
+<Callout type="info">
+  **End-to-End Verification ("Mock Only the LLM")**: New coding agent adapters are verified using `tests/e2e-tests/acp-client-runs-scenario/` against the scripted LLM API Proxy (`just test-mitm-<agent>`), running the real agent binary inside an isolated `AH_HOME` directory.
+</Callout>
+
+---
+
+## 2. Online Web LLM Chat Adapters (`ah ask`)
+
+Web chat adapters (`electron-app/src/main/browser-automation/adapters/`) power `ah ask` across authenticated browser sessions (ChatGPT Pro, Deep Research, Claude Web, Gemini, Grok).
+
+### Directory Structure
+
+```text
+electron-app/src/main/browser-automation/adapters/
+  index.ts           # Main entry point, re-exports all adapters
+  types.ts           # Shared data types (ChatStreamEvent, ChatFeature, etc.)
+  errors.ts          # Structured error handling (ChatError class)
+  selector.ts        # DOM selector utilities with fallback support
+  base-adapter.ts    # Abstract base class (ChatServiceAdapter)
+  myservice/
+    index.ts         # MyServiceAdapter extending ChatServiceAdapter
+    selectors.ts     # Resilient DOM selector fallback chains
+```
+
+### Defining Resilient DOM Selectors (`selectors.ts`)
+
+Use the `selector()` builder from `../selector.js` to chain fallback selectors and human-readable descriptions so minor upstream DOM tweaks do not break automation:
+
+```typescript
+// electron-app/src/main/browser-automation/adapters/myservice/selectors.ts
+import { selector } from '../selector.js';
+
+export const myServiceSelectors = {
+  input: selector('[data-testid="prompt-input"]')
+    .withFallback('textarea.chat-input')
+    .withFallback('[contenteditable="true"]')
+    .withDescription('Main prompt input'),
+
+  submit: selector('[data-testid="send-button"]')
+    .withFallback('button[aria-label="Send"]')
+    .withFallback('button:has-text("Send")')
+    .withDescription('Send message button'),
+
+  stop: selector('[data-testid="stop-button"]')
+    .withFallback('button[aria-label="Stop"]')
+    .withDescription('Stop generation button'),
+
+  responseContainer: selector('[data-message-role="assistant"]')
+    .withFallback('.assistant-message')
+    .withDescription('Assistant message container'),
+
+  streamingIndicator: selector('[data-testid="stop-button"]')
+    .withFallback('[data-streaming="true"]')
+    .withDescription('Streaming indicator'),
+};
+
+export const myServiceAuthSelectors = {
+  loggedIn: ['[data-testid="user-menu"]', '.user-avatar', '[data-testid="profile-button"]'],
+  loggedOut: ['button:has-text("Log in")', '[data-testid="login-button"]'],
+};
+```
+
+---
+
+## 3. Messaging & Presence Adapters (AMPA Protocol v1.1)
+
+The **Agent Messaging and Presence Adapter (AMPA)** protocol bridges Agent Harbor to external conversational and issue-tracking networks (Slack, Telegram, GitHub, GitLab, Linear, Email, WhatsApp, IRC, Zulip, Matrix) using an out-of-process JSON-RPC message schema over stdio or WebSocket.
+
+### Method Namespaces
+
+Every AMPA session starts with an `init/initialize` handshake to negotiate `protocol_versions` (`[1, 1.1]`), exchange capability descriptors, and register custom agentic tools:
+
+| Namespace                      | Direction      | Representative Methods & Purpose                                                                                                                                                   |
+| :----------------------------- | :------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`init/*`**                   | Host → Adapter | `init/initialize` (must be first; negotiates version, capabilities, `custom_tools`), `init/refresh_capabilities`                                                                   |
+| **`inbound/*`**                | Adapter → Host | Push inbound messages (`notifications/inbound_message`) and attention signals (`inbound/human_attention`, e.g. `kind = "account_flagged"`) with optional `delivery_id` idempotency |
+| **`outbound/*`**               | Host → Adapter | Send replies, thread updates, and typing/presence indicators to the external network                                                                                               |
+| **`fetch/*`**                  | Host → Adapter | Fetch read-only thread history or issue/PR context on demand                                                                                                                       |
+| **`binding/*`**                | Bidirectional  | Look up tenant/channel bindings                                                                                                                                                    |
+| **`credential/*`**             | Adapter → Host | Request scoped credentials mediated by the host vault (adapters never store plaintext credentials at rest)                                                                         |
+| **`tool/*`**                   | Host → Adapter | Invoke network-specific custom tools exposed to the LLM during `init/initialize`                                                                                                   |
+| **`state/*`**                  | Adapter → Host | `state/load` and `state/save` to checkpoint/resume opaque cursors (e.g., Matrix `since`-token, IMAP `UID-NEXT`) in `chat_org_installs.install_metadata`                            |
+| **`lifecycle/*` & `health/*`** | Bidirectional  | `lifecycle/shutdown_intent` (`reason`, `drain_deadline_ms`) and `health/budget_update` backpressure control                                                                        |
+
+### UI-Automated Messaging Adapters (`adapter_class: ui_automation`)
+
+For platforms without a public bot API (such as Signal Desktop, iMessage `Messages.app`, or web-only Mastodon clients), AMPA v1.1 supports `adapter_class: ui_automation` built with the `ah-ampa-ui-adapter-sdk` crate:
+
+- **Web clients** bind to a persistent `ah browser` (Electron + Playwright + CDP) session.
+- **Native desktop apps** bind to `ah desktop` (Electron + Appium + AT-SPI on Linux, NSAccessibility on macOS, or UI Automation on Windows).
+
+---
+
+## 4. Cloud-VM Provisioner Adapters (`Cloud-VM Adapter Protocol v1`)
+
+Cloud-VM adapters (`crates/ah-cloud-adapter-proto/` and reference implementation `crates/ah-cloud-adapter-noop/`) allow the Agent Harbor daemon to provision and manage ephemeral dev VMs and cluster workloads across AWS, GCP, Azure, Hetzner, DigitalOcean, Kubernetes (KubeVirt), Nomad, and OpenStack.
+
+### Single-Request / Single-Response Invocation Contract
+
+For all operations except `watch_events`, the daemon communicates with the adapter binary over a **single JSON request per process invocation**:
+
+1. The daemon spawns the adapter executable.
+2. The daemon writes a single JSON object carrying `"protocol_version": 1` and an `"op"` discriminator to `stdin` and closes `stdin`.
+3. The adapter writes a single JSON response object (`protocol_version` plus either `result` or `error`, never both) to `stdout` and exits.
+4. Line-oriented diagnostic logs are written to `stderr` (prefixed with `{"adapter":"<name>","ts":...,"level":...,"msg":...}`).
+
+_(For the long-lived `watch_events` op, `stdin` stays open as a control channel while the adapter emits `stream_ready` followed by NDJSON event frames such as `ip_changed` on `stdout`.)_
+
+### Negotiation & Core Operations
+
+1. **`version` op** (fast, credential-free discovery):
+
+   ```json
+   // Request (stdin)
+   { "op": "version", "protocol_version": 1 }
+
+   // Response (stdout)
+   {
+     "protocol_version": 1,
+     " result": {
+       "adapter_name": "hetzner",
+       "adapter_version": "0.4.0",
+       "supported_protocol_versions": [1]
+     }
+   }
+   ```
+
+2. **`probe` op**: Runtime-probes cloud account capabilities, regions/availability zones, and microversions.
+3. **Lifecycle ops**: `provision`, `status`, `teardown`, `list`, `attach_disk`, `restore`, `build_image`, and `watch_events`.
+
+### Exit Codes
+
+| Exit Code         | Meaning                                                        | Daemon Retry Behavior                                  |
+| :---------------- | :------------------------------------------------------------- | :----------------------------------------------------- |
+| **`0`**           | Success (`stdout` carries `result` payload)                    | Completed                                              |
+| **`1`**           | Transient structured error (`error.permanent: false`)          | Retries after `error.retry_hint_ms`                    |
+| **`2`**           | Permanent structured error (`error.permanent: true`)           | Does not retry without operator intervention           |
+| **`3`**           | Adapter misconfiguration (missing credentials, bad env/config) | Treated as permanent                                   |
+| **`4`**           | Protocol error (`error.code = "protocol_error"`)               | Do not retry                                           |
+| **`>4` / signal** | Abnormal abort                                                 | State treated as unknown; daemon reconciles via `list` |
