@@ -6512,9 +6512,13 @@ async fn agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring() {
     }
     let projection_marker: serde_json::Value =
         read_json_fixture(&AgentStartArgs::agent_home_projection_marker_path(&home));
+    // Compared as a path: on Windows the marker spells it with the platform
+    // separator before the file name, and the launcher reads it back with
+    // `Path` equality (`projection_marker_matches_account`), which treats `/`
+    // and `\` alike there.
     assert_eq!(
-        projection_marker["credential_path"],
-        ".gemini/antigravity-cli/antigravity-oauth-token"
+        projection_marker["credential_path"].as_str().map(Path::new),
+        Some(Path::new(".gemini/antigravity-cli/antigravity-oauth-token"))
     );
 
     // The adapter launches agy with HOME and GEMINI_DIR such that the two
@@ -12592,6 +12596,17 @@ async fn the_agent_version_probe_is_bounded_and_failure_tolerant() {
     assert_eq!(launch.agent_version, None);
 }
 
+/// The daemon database the notification-binding tests hand a launch: a
+/// fictional `/var/lib/ah/daemon.sqlite`, absolute on the platform the tests
+/// run on. The binding makes its database absolute, and a rooted Unix path
+/// is not absolute on Windows (it would gain the current drive), so a Unix
+/// spelling would assert something else there.
+fn fixture_daemon_database() -> PathBuf {
+    PathBuf::from(ah_test_paths::platform_absolute(
+        "/var/lib/ah/daemon.sqlite",
+    ))
+}
+
 /// Only agents with a hook contract are probed, and only when there is an
 /// `ah` binary for the hook to run; each request probes the agent once.
 #[tokio::test]
@@ -12613,11 +12628,7 @@ async fn the_notification_hook_launch_probes_only_hook_agents() {
         0,
         "nothing to install, so nothing is probed"
     );
-    let binding = notification_hook_binding(
-        Some("ses_01"),
-        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-        "org_a",
-    );
+    let binding = notification_hook_binding(Some("ses_01"), Ok(fixture_daemon_database()), "org_a");
     assert!(binding.is_some());
     let launch = notification_hook_launch(AgentSoftware::Gemini, &agent, ah, binding.clone())
         .await
@@ -12646,11 +12657,7 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
         Wrapper::parse_from(["cmd", "--agent", "codex", "--session-id", "ses_parent"]).args;
     let config = AgentLaunchConfig::new("/home/agent").env("AH_SESSION_ID", "ses_child");
     let binding = args
-        .bind_launch_session(
-            &config,
-            Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-            "org_a",
-        )
+        .bind_launch_session(&config, Ok(fixture_daemon_database()), "org_a")
         .expect("bindable");
     assert_eq!(binding.session_id(), "ses_child");
     assert_eq!(args.session_id.as_deref(), Some("ses_child"));
@@ -12660,7 +12667,7 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
     let binding = top_level
         .bind_launch_session(
             &AgentLaunchConfig::new("/home/agent"),
-            Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+            Ok(fixture_daemon_database()),
             "org_a",
         )
         .expect("bindable");
@@ -12683,12 +12690,8 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
 async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_agent() {
     use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
     let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
-    let binding = notification_hook_binding(
-        Some("ses_m9"),
-        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-        "org_a",
-    )
-    .expect("bindable");
+    let binding = notification_hook_binding(Some("ses_m9"), Ok(fixture_daemon_database()), "org_a")
+        .expect("bindable");
     let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
 
     for (agent, proxied) in [(AgentSoftware::Claude, false), (AgentSoftware::Codex, true)] {
@@ -12738,13 +12741,10 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
     assert_eq!(launch.command, spec.command);
     assert_eq!(launch.permission_tool.as_deref(), Some("Bash"));
     assert_eq!(spec.tool.name, "Monitor");
-    assert_eq!(
-        spec.database,
-        Some(PathBuf::from("/var/lib/ah/daemon.sqlite"))
-    );
+    assert_eq!(spec.database, Some(fixture_daemon_database()));
     assert!(
         spec.command.contains("--session=ses_m9")
-            && spec.command.contains("--database=/var/lib/ah/daemon.sqlite")
+            && spec.command.contains(&format!("--database={}", binding.database().display()))
             && spec.command.starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent monitor"),
         "{}",
         spec.command
@@ -12819,12 +12819,8 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
 #[tokio::test]
 async fn the_proxy_note_is_resolved_for_proxy_inject_and_native_stream_sessions_only() {
     use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
-    let binding = notification_hook_binding(
-        Some("ses_m5"),
-        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-        "org_a",
-    )
-    .expect("bindable");
+    let binding = notification_hook_binding(Some("ses_m5"), Ok(fixture_daemon_database()), "org_a")
+        .expect("bindable");
 
     let codex = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1"));
     assert!(
@@ -12857,7 +12853,7 @@ async fn the_proxy_note_is_resolved_for_proxy_inject_and_native_stream_sessions_
     assert_eq!(spec.agent, "codex");
     assert_eq!(spec.agent_version.as_deref(), Some("0.162.0"));
     assert_eq!(spec.session_id, "ses_m5");
-    assert_eq!(spec.database, PathBuf::from("/var/lib/ah/daemon.sqlite"));
+    assert_eq!(spec.database, fixture_daemon_database());
     let ledger = spec.ledger.as_ref().expect("a ledger");
     assert!(
         ledger.ends_with(SYNTHESIZED_TURN_LEDGER_FILE),
@@ -12934,14 +12930,18 @@ async fn the_proxy_note_is_resolved_for_proxy_inject_and_native_stream_sessions_
 fn the_notification_hook_binding_names_the_session_and_an_absolute_database() {
     let binding = notification_hook_binding(
         Some("ses_01"),
-        Ok(PathBuf::from("/custom/ah-home/daemon.sqlite")),
+        Ok(PathBuf::from(ah_test_paths::platform_absolute(
+            "/custom/ah-home/daemon.sqlite",
+        ))),
         "org_a",
     )
     .expect("bound");
     assert_eq!(binding.session_id(), "ses_01");
     assert_eq!(
         binding.database(),
-        std::path::Path::new("/custom/ah-home/daemon.sqlite")
+        std::path::Path::new(&ah_test_paths::platform_absolute(
+            "/custom/ah-home/daemon.sqlite"
+        ))
     );
     assert_eq!(
         binding.tenant(),
@@ -13719,12 +13719,8 @@ async fn host_credential_precedence_fixture(name: &str) -> HostCredentialPrecede
 #[tokio::test]
 async fn the_tui_injection_decision_serves_only_sessions_nothing_else_reaches() {
     use ah_domain_types::tui_inject::InjectionBoundary;
-    let binding = notification_hook_binding(
-        Some("ses_m6"),
-        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-        "org_a",
-    )
-    .expect("bindable");
+    let binding = notification_hook_binding(Some("ses_m6"), Ok(fixture_daemon_database()), "org_a")
+        .expect("bindable");
     let binding = &binding;
     async fn decide(
         agent: AgentSoftware,

@@ -137,6 +137,9 @@ ah-cred-test-server = { path = "../ah-cred-test-server" }
 # M3 (remote LLM proxy): the server-introspection tests run the real Agent
 # Harbor server in-process (`test_harness::rest_harness::RestHarness`).
 ah-rest-server = { workspace = true }
+# Test fixtures spelled absolute on every platform (`platform_absolute`): a
+# rooted Unix path is not absolute on Windows.
+ah-test-paths = { workspace = true }
 base64 = "0.22"
 # Encodes the `br` fixture bodies of the usage-body decoding tests (AL8).
 brotli = "8.0"

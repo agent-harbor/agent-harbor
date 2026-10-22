@@ -3233,13 +3233,21 @@ mod tests {
             + "\n"
     }
 
+    /// The working directory [`sample_timeline`] records: a fictional
+    /// directory, absolute on the platform the tests run on (a rooted Unix
+    /// path is not absolute on Windows, where the converter rightly refuses
+    /// it as a local working directory).
+    fn sample_timeline_cwd() -> PathBuf {
+        PathBuf::from(ah_test_paths::platform_absolute(
+            "/tmp/session-file-cli-test",
+        ))
+    }
+
     fn sample_timeline(agent_type: AgentType) -> ObservedEventTimeline {
-        let metadata = SessionMetadata::new(
-            "session-file-cli-test".to_string(),
-            PathBuf::from("/tmp/session-file-cli-test"),
-        )
-        .with_model("test-model")
-        .with_provider("test-provider");
+        let metadata =
+            SessionMetadata::new("session-file-cli-test".to_string(), sample_timeline_cwd())
+                .with_model("test-model")
+                .with_provider("test-provider");
         let mut timeline = ObservedEventTimeline::new(agent_type, metadata);
         timeline.push_event(ObservedEvent::new(
             "user-1".to_string(),
@@ -3283,8 +3291,8 @@ mod tests {
         std::fs::write(&input, content.bytes).expect("write claude fixture");
 
         let output = temp.path().join("converted.rollout.jsonl");
-        // The fixture's recorded cwd (/tmp/session-file-cli-test) is
-        // fictional; R4 refuses a missing directory without the flag.
+        // The fixture's recorded cwd (`sample_timeline_cwd`) is fictional;
+        // R4 refuses a missing directory without the flag.
         let identity = IdentityOverrides {
             allow_missing_cwd: true,
             ..IdentityOverrides::default()
@@ -3320,10 +3328,7 @@ mod tests {
             result.identity.replaced_session_id.as_ref().map(|r| r.session_id.as_str()),
             Some("session-file-cli-test")
         );
-        assert_eq!(
-            result.cwd.as_deref(),
-            Some(Path::new("/tmp/session-file-cli-test"))
-        );
+        assert_eq!(result.cwd, Some(sample_timeline_cwd()));
         assert_eq!(result.identity.cwd_source, Some(CwdSource::Metadata));
         assert!(
             result.input_events >= 2,
@@ -4561,43 +4566,19 @@ mod tests {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/claude-code/multi-block-records.jsonl");
         let temp = TempDir::new()?;
-        // Claude Code finds a session by its file stem, the session ID.
-        let output = temp.path().join("0b0e2f8e-c2c2-4c2c-8c2c-0000000000c2.jsonl");
-        let identity = IdentityOverrides {
-            allow_missing_cwd: true,
-            ..IdentityOverrides::default()
-        };
-        convert_native_session_file(
+        // Claude Code finds a session by its file stem, the session ID
+        // `round_trip` names. It also names the working directory: the
+        // fixture's recorded `/work/proj` is a Unix path, which is no local
+        // directory on Windows, and Claude Code keys its sessions by one.
+        let output = temp.path().join("0b0e2f8e-e0e0-4e0e-8e0e-0000000000e0.jsonl");
+        let read_back = round_trip(
             &source,
-            ConvertOutput::File(output.clone()),
-            ConvertNativeSessionOptions {
-                prepare: PrepareConversionOptions {
-                    read: NativeReadOptions {
-                        source_agent: Some(SessionFileAgent::ClaudeCode),
-                        ..NativeReadOptions::default()
-                    },
-                    identity: &identity,
-                    lossy_fallback: None,
-                    target_agent: SessionFileAgent::ClaudeCode,
-                    up_to_event_index: None,
-                    message: None,
-                    target_version: None,
-                },
-                overwrite: false,
-            },
-        )
-        .await
-        .with_context(|| format!("convert; {}", log.hint()))?;
-        log.append(format!("written={}", std::fs::read_to_string(&output)?))?;
-        let read_back = read_native_session(
+            SessionFileAgent::ClaudeCode,
+            SessionFileAgent::ClaudeCode,
             &output,
-            NativeReadOptions {
-                source_agent: Some(SessionFileAgent::ClaudeCode),
-                ..NativeReadOptions::default()
-            },
+            &log,
         )
-        .await
-        .with_context(|| format!("read back; {}", log.hint()))?;
+        .await?;
 
         assert!(read_back.orphan_tool_results.is_empty(), "{}", log.hint());
         assert_eq!(
@@ -5172,7 +5153,7 @@ mod tests {
         );
 
         let roundtrip_native = temp.path().join("roundtrip.rollout.jsonl");
-        // The recorded cwd (/tmp/session-file-cli-test) is fictional (R4).
+        // The recorded cwd (`sample_timeline_cwd`) is fictional (R4).
         let roundtrip = export_ahr_to_native_session_file(
             &output,
             "codex",

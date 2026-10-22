@@ -720,9 +720,12 @@ mod tests {
         let err = dispatch_output_path(Some("shot.png")).unwrap_err().to_string();
         assert!(err.contains("must be absolute"), "{err}");
 
+        // Absolute on the platform the check runs on (a rooted Unix path is
+        // not absolute on Windows).
+        let absolute = ah_test_paths::platform_absolute("/var/tmp/agent-harbor/isolated/shot.png");
         assert_eq!(
-            dispatch_output_path(Some("/var/tmp/agent-harbor/isolated/shot.png")).unwrap(),
-            PathBuf::from("/var/tmp/agent-harbor/isolated/shot.png")
+            dispatch_output_path(Some(&absolute)).unwrap(),
+            PathBuf::from(&absolute)
         );
     }
 
