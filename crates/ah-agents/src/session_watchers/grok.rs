@@ -119,6 +119,7 @@ impl GrokSessionWatcher {
             event.raw_json = Some(json_line.to_string());
             file_events.push(event);
         }
+        super::number_record_parts(&mut file_events);
 
         Ok(file_events)
     }
@@ -549,6 +550,21 @@ mod tests {
             }
             other => panic!("Expected AgentMessage, got {other:?}"),
         }
+    }
+
+    /// An entry with text and a call yields several events at its offset,
+    /// numbered by their place in it, so a consumer that de-duplicates by
+    /// offset and place keeps all of them (FSA2 round C2).
+    #[test]
+    fn test_grok_numbers_the_events_of_one_entry() {
+        let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
+        let events = watcher.parse_entry(100, &fixture_line(3)).expect("Should parse");
+
+        assert!(events.len() > 1, "{events:#?}");
+        let places: Vec<_> =
+            events.iter().map(|event| (event.file_offset, event.record_part)).collect();
+        let expected: Vec<_> = (0..events.len()).map(|part| (100, part as u32)).collect();
+        assert_eq!(places, expected);
     }
 
     #[test]

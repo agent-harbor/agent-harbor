@@ -2731,7 +2731,11 @@ struct NativeSessionUploadGuard {
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
-type NativeSessionSeenSet = Arc<AsyncMutex<HashSet<(PathBuf, u64)>>>;
+/// The native events already uploaded, by `(path, file offset, record part)`.
+/// A record can produce several events, all at its offset
+/// ([`ah_agents::session_watchers::SessionFileEvent::record_part`]), so the
+/// offset alone would let only the first of them through.
+type NativeSessionSeenSet = Arc<AsyncMutex<HashSet<(PathBuf, u64, u32)>>>;
 type NativeSessionApiProjectionState =
     Arc<AsyncMutex<HashMap<PathBuf, ah_agents::NativeSessionApiProjector>>>;
 
@@ -4067,7 +4071,7 @@ async fn native_session_replay_pinned_paths(
         .lock()
         .await
         .iter()
-        .map(|(path, _)| path.clone())
+        .map(|(path, _, _)| path.clone())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -4194,10 +4198,13 @@ async fn collect_unseen_native_session_events_from_watcher(
 
 async fn mark_native_session_event_seen(
     path: &Path,
-    seen_events: &AsyncMutex<HashSet<(PathBuf, u64)>>,
+    seen_events: &AsyncMutex<HashSet<(PathBuf, u64, u32)>>,
     event: &ah_agents::session_watchers::SessionFileEvent,
 ) -> bool {
-    seen_events.lock().await.insert((path.to_path_buf(), event.file_offset))
+    seen_events
+        .lock()
+        .await
+        .insert((path.to_path_buf(), event.file_offset, event.record_part))
 }
 
 async fn upload_native_session_file_event_once(
@@ -4205,7 +4212,7 @@ async fn upload_native_session_file_event_once(
     session_id: &str,
     upload_seq: &AtomicU64,
     path: &Path,
-    seen_events: &AsyncMutex<HashSet<(PathBuf, u64)>>,
+    seen_events: &AsyncMutex<HashSet<(PathBuf, u64, u32)>>,
     projection_state: &AsyncMutex<HashMap<PathBuf, ah_agents::NativeSessionApiProjector>>,
     event: &ah_agents::session_watchers::SessionFileEvent,
 ) -> std::io::Result<Option<u64>> {
@@ -4221,7 +4228,7 @@ async fn upload_native_session_event_line_once(
     uploader: &AhrUploader,
     session_id: &str,
     upload_seq: &AtomicU64,
-    seen_events: &AsyncMutex<HashSet<(PathBuf, u64)>>,
+    seen_events: &AsyncMutex<HashSet<(PathBuf, u64, u32)>>,
     projection_state: &AsyncMutex<HashMap<PathBuf, ah_agents::NativeSessionApiProjector>>,
     line: &str,
 ) -> std::result::Result<bool, String> {
@@ -8898,7 +8905,7 @@ mod tests {
         );
 
         let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
-        seen_events.lock().await.insert((session_path.clone(), 0));
+        seen_events.lock().await.insert((session_path.clone(), 0, 0));
 
         let events = collect_unseen_native_session_file_events(
             AgentSoftware::Claude,
@@ -9010,6 +9017,120 @@ mod tests {
             contents,
             ["REPLAY_ROOT", "REPLAY_UNDER_MISSING_PARENT"],
             "final replay lost or reordered the record released at stop; log={}",
+            log_path.display()
+        );
+    }
+
+    /// FSA2 round C2: a native record can yield several events (a Claude
+    /// Code assistant record with two calls, a user record with two
+    /// results), all at the record's offset. The replay delivers each of
+    /// them once: it tells a record's events apart by their place in the
+    /// record, not only by the record's offset, and a second replay over the
+    /// same seen set delivers nothing again.
+    #[tokio::test]
+    async fn native_session_replay_delivers_every_event_of_a_multi_block_record() {
+        use ah_agents::session_watchers::SessionEntryType;
+
+        let log_path = create_test_log("native_session_replay_multi_block_record");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let session_path = workspace.path().join("session.jsonl");
+        let record = |kind: &str, uuid: &str, parent: Option<&str>, content| {
+            serde_json::json!({
+                "parentUuid": parent,
+                "isSidechain": false,
+                "cwd": "/home/agent/agent-harbor",
+                "sessionId": "00000000-0000-4000-8000-0000000000c2",
+                "version": "test",
+                "type": kind,
+                "message": { "role": kind, "content": content },
+                "uuid": uuid,
+                "timestamp": "2026-10-22T00:00:00.000Z",
+            })
+            .to_string()
+                + "\n"
+        };
+        std::fs::write(
+            &session_path,
+            [
+                record(
+                    "user",
+                    "c2-prompt",
+                    None,
+                    serde_json::json!("Compare them."),
+                ),
+                record(
+                    "assistant",
+                    "c2-calls",
+                    Some("c2-prompt"),
+                    serde_json::json!([
+                        {"type": "tool_use", "id": "toolu_c2_a", "name": "Read", "input": {}},
+                        {"type": "tool_use", "id": "toolu_c2_b", "name": "Read", "input": {}},
+                    ]),
+                ),
+                record(
+                    "user",
+                    "c2-results",
+                    Some("c2-calls"),
+                    serde_json::json!([
+                        {"type": "tool_result", "tool_use_id": "toolu_c2_a", "content": "alpha"},
+                        {"type": "tool_result", "tool_use_id": "toolu_c2_b", "content": "beta"},
+                    ]),
+                ),
+            ]
+            .concat(),
+        )
+        .expect("write multi-block Claude transcript");
+        let seen: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
+
+        let events = collect_unseen_native_session_file_events(
+            AgentSoftware::Claude,
+            &session_path,
+            None,
+            seen.clone(),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("replay failed; log={}: {err}", log_path.display()));
+        let again = collect_unseen_native_session_file_events(
+            AgentSoftware::Claude,
+            &session_path,
+            None,
+            seen,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("second replay failed; log={}: {err}", log_path.display()));
+        std::fs::write(&log_path, format!("events={events:?}\nagain={again:?}\n"))
+            .expect("write replay log");
+
+        let delivered = events
+            .iter()
+            .map(|event| match &event.entry_type {
+                SessionEntryType::UserMessage { content } => format!("user:{content}"),
+                SessionEntryType::ToolUse { tool_id, .. } => {
+                    format!("call:{}", tool_id.as_deref().unwrap_or_default())
+                }
+                SessionEntryType::ToolResult {
+                    tool_id, content, ..
+                } => {
+                    format!("result:{tool_id}:{content}")
+                }
+                other => format!("{other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            delivered,
+            [
+                "user:Compare them.",
+                "call:toolu_c2_a",
+                "call:toolu_c2_b",
+                "result:toolu_c2_a:alpha",
+                "result:toolu_c2_b:beta",
+            ],
+            "the replay lost an event that shares its record's offset; log={}",
+            log_path.display()
+        );
+        assert!(
+            again.is_empty(),
+            "a second replay delivered an event again; log={}",
             log_path.display()
         );
     }

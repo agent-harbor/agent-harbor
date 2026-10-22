@@ -182,22 +182,31 @@ impl ClaudeCodeSessionWatcher {
         self
     }
 
-    /// Parse a Claude session entry into a [`SessionFileEvent`], discarding
+    /// Parse a Claude session record that holds exactly one event, discarding
     /// its thread position.
     ///
-    /// Kept for the tests that only assert the lowered event. The watch loop
-    /// always goes through [`Self::parse_entry_with_lineage`], because the
-    /// causal gate needs the `parentUuid` thread.
+    /// Kept for the tests that only assert the lowered event of a one-block
+    /// record. The watch loop always goes through [`Self::parse_record`],
+    /// because a record can hold several events and the causal gate needs
+    /// the `parentUuid` thread.
     #[cfg(test)]
     fn parse_entry(
         &self,
         line_offset: u64,
         json_line: &str,
     ) -> SessionWatcherResult<SessionFileEvent> {
-        self.parse_entry_with_lineage(line_offset, json_line).map(|(event, _, _)| event)
+        self.parse_record(line_offset, json_line).map(|(mut events, _, _)| {
+            assert_eq!(events.len(), 1, "a one-event record: {events:?}");
+            events.remove(0)
+        })
     }
 
-    /// Parse an entry and also return its `(uuid, parentUuid)` thread position.
+    /// Parse a record into its events, in block order, and also return its
+    /// `(uuid, parentUuid)` thread position.
+    ///
+    /// A record can hold several content blocks, and each becomes an event
+    /// ([`Self::convert_entry_types`]); they share the record's offset and
+    /// are numbered by [`SessionFileEvent::record_part`].
     ///
     /// The lineage is what [`ParentChainGate`] needs to restore causal order
     /// when Claude Code writes a turn's batches out of order. It is
@@ -206,148 +215,186 @@ impl ClaudeCodeSessionWatcher {
     /// before anything is forwarded. Empty strings become `None` — the fields
     /// default to `""` when a record (an `ai-title` or `mode` row, say) has no
     /// identity in the thread at all.
-    fn parse_entry_with_lineage(
+    fn parse_record(
         &self,
         line_offset: u64,
         json_line: &str,
-    ) -> SessionWatcherResult<(SessionFileEvent, Option<String>, Option<String>)> {
+    ) -> SessionWatcherResult<(Vec<SessionFileEvent>, Option<String>, Option<String>)> {
         let entry: ClaudeSessionEntry =
             serde_json::from_str(json_line).map_err(|e| SessionWatcherError::JsonParse {
                 offset: line_offset,
                 message: format!("Failed to parse ClaudeSessionEntry: {}", e),
             })?;
 
-        let entry_type = self.convert_entry_type(&entry);
-        let event_id = format!("claude-{}", Uuid::new_v4());
+        let mut events = Vec::new();
+        for entry_type in self.convert_entry_types(&entry) {
+            let event_id = format!("claude-{}", Uuid::new_v4());
+            let mut event =
+                SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::ClaudeCode);
+            event.raw_json = Some(json_line.to_string());
 
-        let mut event =
-            SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::ClaudeCode);
-        event.raw_json = Some(json_line.to_string());
-
-        // Detect sub-agent activity: entries with isSidechain=true are from
-        // sub-agent conversations spawned by the Task tool. Tag them with the
-        // sub-agent ID derived from the entry's uuid lineage.
-        if entry.is_sidechain {
-            // The sub-agent ID is the parentUuid of the sidechain branch.
-            // This links the sub-agent events back to the Task tool_use that spawned them.
-            if let Some(ref parent) = entry.parent_uuid {
-                event.sub_agent_id = Some(parent.clone());
-            }
-        }
-
-        // Also detect Task tool_use entries — these mark the START of a sub-agent.
-        if let SessionEntryType::ToolUse {
-            ref tool_name,
-            ref tool_id,
-            ..
-        } = event.entry_type
-        {
-            if tool_name == "Task" {
-                if let Some(id) = tool_id {
-                    event.sub_agent_id = Some(id.clone());
+            // Detect sub-agent activity: entries with isSidechain=true are from
+            // sub-agent conversations spawned by the Task tool. Tag them with the
+            // sub-agent ID derived from the entry's uuid lineage.
+            if entry.is_sidechain {
+                // The sub-agent ID is the parentUuid of the sidechain branch.
+                // This links the sub-agent events back to the Task tool_use that spawned them.
+                if let Some(ref parent) = entry.parent_uuid {
+                    event.sub_agent_id = Some(parent.clone());
                 }
             }
+
+            // Also detect Task tool_use entries — these mark the START of a sub-agent.
+            if let SessionEntryType::ToolUse {
+                ref tool_name,
+                ref tool_id,
+                ..
+            } = event.entry_type
+            {
+                if tool_name == "Task" {
+                    if let Some(id) = tool_id {
+                        event.sub_agent_id = Some(id.clone());
+                    }
+                }
+            }
+            events.push(event);
         }
+        super::number_record_parts(&mut events);
 
         let non_empty = |value: String| (!value.is_empty()).then_some(value);
         let uuid = non_empty(entry.uuid);
         let parent = entry.parent_uuid.and_then(non_empty);
-        Ok((event, uuid, parent))
+        Ok((events, uuid, parent))
     }
 
-    /// Convert a ClaudeSessionEntry into a SessionEntryType.
-    fn convert_entry_type(&self, entry: &ClaudeSessionEntry) -> SessionEntryType {
+    /// Convert a record into the events of its content, in block order.
+    fn convert_entry_types(&self, entry: &ClaudeSessionEntry) -> Vec<SessionEntryType> {
         match entry.entry_type.as_str() {
             "user" => self.convert_user_entry(entry),
             "assistant" => self.convert_assistant_entry(entry),
-            _ => SessionEntryType::Unknown {
+            _ => vec![SessionEntryType::Unknown {
                 description: format!("Unknown entry type: {}", entry.entry_type),
-            },
+            }],
         }
     }
 
-    /// Convert a user-type entry to SessionEntryType.
-    fn convert_user_entry(&self, entry: &ClaudeSessionEntry) -> SessionEntryType {
-        match &entry.message.content {
-            ClaudeContent::Text(text) => SessionEntryType::UserMessage {
-                content: text.clone(),
-            },
-            ClaudeContent::Blocks(blocks) => {
-                // User entries with blocks are typically tool results
-                for block in blocks {
-                    if let ClaudeContentBlock::ToolResult {
-                        tool_use_id,
+    /// The events of a record's content blocks, in block order (FSA2 round
+    /// C2; `docs/research/Claude-Session-File-Format.md`, "Records with
+    /// several content blocks").
+    ///
+    /// Every `tool_use` and every `tool_result` is an event of its own.
+    /// Adjacent `text` blocks join into one message, and so do adjacent
+    /// thinking blocks, as they read in Claude Code. A thinking block with no
+    /// text (Claude Code 2.1 redacts most of them, keeping only the
+    /// signature) is no event, nor is a block of a kind the reader does not
+    /// know (an image, say). `text` is what a text block becomes: a user
+    /// message in a user record, an agent message in an assistant record.
+    fn convert_blocks(
+        blocks: &[ClaudeContentBlock],
+        text: fn(String) -> SessionEntryType,
+    ) -> Vec<SessionEntryType> {
+        // The text or thinking run being joined, and whether it is thinking.
+        let mut run: Option<(bool, Vec<&str>)> = None;
+        let mut events = Vec::new();
+        let flush = |run: &mut Option<(bool, Vec<&str>)>, events: &mut Vec<SessionEntryType>| {
+            if let Some((is_thinking, parts)) = run.take() {
+                let content = parts.join("\n");
+                events.push(if is_thinking {
+                    SessionEntryType::AgentMessage {
                         content,
-                        is_error,
-                    } = block
-                    {
-                        return SessionEntryType::ToolResult {
-                            tool_id: tool_use_id.clone(),
-                            content: content.clone(),
-                            is_error: *is_error,
-                        };
+                        is_thinking: true,
                     }
-                }
-
-                // If no tool_result block found, try to extract text
-                let text = blocks
-                    .iter()
-                    .filter_map(|b| {
-                        if let ClaudeContentBlock::Text { text } = b {
-                            Some(text.as_str())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-
-                if !text.is_empty() {
-                    SessionEntryType::UserMessage { content: text }
                 } else {
-                    SessionEntryType::Unknown {
+                    text(content)
+                });
+            }
+        };
+        for block in blocks {
+            let (is_thinking, part) = match block {
+                ClaudeContentBlock::Text { text } => (false, text.as_str()),
+                ClaudeContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
+                    (true, thinking.as_str())
+                }
+                ClaudeContentBlock::Thinking { .. } | ClaudeContentBlock::Unknown => continue,
+                ClaudeContentBlock::ToolUse { id, name, input } => {
+                    flush(&mut run, &mut events);
+                    events.push(SessionEntryType::ToolUse {
+                        tool_name: name.clone(),
+                        tool_id: Some(id.clone()),
+                        args: input.clone(),
+                    });
+                    continue;
+                }
+                ClaudeContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => {
+                    flush(&mut run, &mut events);
+                    events.push(SessionEntryType::ToolResult {
+                        tool_id: tool_use_id.clone(),
+                        content: content.clone(),
+                        is_error: *is_error,
+                    });
+                    continue;
+                }
+            };
+            match &mut run {
+                Some((kind, parts)) if *kind == is_thinking => parts.push(part),
+                _ => {
+                    flush(&mut run, &mut events);
+                    run = Some((is_thinking, vec![part]));
+                }
+            }
+        }
+        flush(&mut run, &mut events);
+        events
+    }
+
+    /// Convert a user-type entry: its text, its tool results.
+    fn convert_user_entry(&self, entry: &ClaudeSessionEntry) -> Vec<SessionEntryType> {
+        match &entry.message.content {
+            ClaudeContent::Text(text) => vec![SessionEntryType::UserMessage {
+                content: text.clone(),
+            }],
+            ClaudeContent::Blocks(blocks) => {
+                let events = Self::convert_blocks(blocks, |content| {
+                    SessionEntryType::UserMessage { content }
+                });
+                if events.is_empty() {
+                    vec![SessionEntryType::Unknown {
                         description: "User entry with unknown block types".to_string(),
-                    }
+                    }]
+                } else {
+                    events
                 }
             }
         }
     }
 
-    /// Convert an assistant-type entry to SessionEntryType.
-    fn convert_assistant_entry(&self, entry: &ClaudeSessionEntry) -> SessionEntryType {
+    /// Convert an assistant-type entry: its thinking, text and tool calls.
+    fn convert_assistant_entry(&self, entry: &ClaudeSessionEntry) -> Vec<SessionEntryType> {
         match &entry.message.content {
-            ClaudeContent::Text(text) => SessionEntryType::AgentMessage {
+            ClaudeContent::Text(text) => vec![SessionEntryType::AgentMessage {
                 content: text.clone(),
                 is_thinking: false,
-            },
+            }],
             ClaudeContent::Blocks(blocks) => {
-                // Look for tool_use blocks first
-                for block in blocks {
-                    if let ClaudeContentBlock::ToolUse { id, name, input } = block {
-                        return SessionEntryType::ToolUse {
-                            tool_name: name.clone(),
-                            tool_id: Some(id.clone()),
-                            args: input.clone(),
-                        };
-                    }
-                }
-
-                // Otherwise, extract text content
-                let text = blocks
-                    .iter()
-                    .filter_map(|b| {
-                        if let ClaudeContentBlock::Text { text } = b {
-                            Some(text.as_str())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-
-                SessionEntryType::AgentMessage {
-                    content: text,
-                    is_thinking: false,
+                let events =
+                    Self::convert_blocks(blocks, |content| SessionEntryType::AgentMessage {
+                        content,
+                        is_thinking: false,
+                    });
+                if events.is_empty() {
+                    // A record with nothing to show (only a redacted thinking
+                    // block, say) is still the assistant's turn: an empty
+                    // message, as before multi-block records were read.
+                    vec![SessionEntryType::AgentMessage {
+                        content: String::new(),
+                        is_thinking: false,
+                    }]
+                } else {
+                    events
                 }
             }
         }
@@ -623,9 +670,11 @@ impl ClaudeCodeSessionWatcher {
 
                     let now = Instant::now();
                     for (line_offset, json_line) in lines {
-                        match watcher.parse_entry_with_lineage(line_offset, &json_line) {
-                            Ok((event, uuid, parent)) => {
-                                let released = gate.admit(event, uuid, parent, now);
+                        match watcher.parse_record(line_offset, &json_line) {
+                            Ok((events, uuid, parent)) => {
+                                // A record's events pass the gate together.
+                                let released =
+                                    gate.admit_record(line_offset, events, uuid, parent, now);
                                 held_records.store(gate.held_count(), Ordering::Relaxed);
                                 if !Self::send_released(&event_tx, released).await {
                                     running.store(false, Ordering::Relaxed);
@@ -884,6 +933,100 @@ mod tests {
             }
             _ => panic!("Expected AgentMessage, got {:?}", event.entry_type),
         }
+    }
+
+    /// FSA2 round C2: how a record's blocks become events. Redacted thinking
+    /// (no text) is no event, and does not split the text around it;
+    /// non-empty thinking is a thinking message; adjacent runs of one kind
+    /// join; a call or a result ends a run. A record left with no event keeps
+    /// its old shape: an empty agent message, or an unknown user entry. The
+    /// events share the record's offset and are numbered in order.
+    #[test]
+    fn test_parse_record_block_edge_cases() {
+        let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let record = |kind: &str, content: serde_json::Value| {
+            serde_json::json!({
+                "type": kind, "uuid": "u", "parentUuid": "p",
+                "message": {"role": kind, "content": content},
+            })
+            .to_string()
+        };
+        let lowered = |json: &str| -> Vec<(u64, u32, String)> {
+            let (events, uuid, parent) = watcher.parse_record(40, json).expect("Should parse");
+            assert_eq!((uuid.as_deref(), parent.as_deref()), (Some("u"), Some("p")));
+            events
+                .into_iter()
+                .map(|event| {
+                    let label = match event.entry_type {
+                        SessionEntryType::AgentMessage {
+                            content,
+                            is_thinking,
+                        } => format!("{}:{content}", if is_thinking { "think" } else { "say" }),
+                        SessionEntryType::UserMessage { content } => format!("user:{content}"),
+                        SessionEntryType::ToolUse { tool_id, .. } => {
+                            format!("call:{}", tool_id.unwrap_or_default())
+                        }
+                        SessionEntryType::ToolResult {
+                            tool_id, is_error, ..
+                        } => format!("result:{tool_id}:{is_error}"),
+                        SessionEntryType::Unknown { .. } => "unknown".to_string(),
+                        other => format!("{other:?}"),
+                    };
+                    (event.file_offset, event.record_part, label)
+                })
+                .collect()
+        };
+        let labels = |json: &str| -> Vec<String> {
+            let events = lowered(json);
+            for (part, (offset, record_part, _)) in events.iter().enumerate() {
+                assert_eq!((*offset, *record_part), (40, part as u32), "{events:?}");
+            }
+            events.into_iter().map(|(_, _, label)| label).collect()
+        };
+
+        assert_eq!(
+            labels(&record(
+                "assistant",
+                serde_json::json!([
+                    {"type": "thinking", "thinking": "", "signature": "s"},
+                    {"type": "text", "text": "a"},
+                    {"type": "thinking", "thinking": "", "signature": "s"},
+                    {"type": "text", "text": "b"},
+                    {"type": "thinking", "thinking": "one"},
+                    {"type": "thinking", "thinking": "two"},
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {}},
+                    {"type": "text", "text": "c"},
+                    {"type": "image", "source": {}},
+                    {"type": "tool_use", "id": "t2", "name": "Read", "input": {}},
+                ]),
+            )),
+            ["say:a\nb", "think:one\ntwo", "call:t1", "say:c", "call:t2"]
+        );
+        assert_eq!(
+            labels(&record(
+                "assistant",
+                serde_json::json!([{"type": "thinking", "thinking": "", "signature": "s"}]),
+            )),
+            ["say:"]
+        );
+        assert_eq!(
+            labels(&record(
+                "user",
+                serde_json::json!([
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "x"},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": "y", "is_error": true},
+                    {"type": "text", "text": "next"},
+                ]),
+            )),
+            ["result:t1:false", "result:t2:true", "user:next"]
+        );
+        assert_eq!(
+            labels(&record(
+                "user",
+                serde_json::json!([{"type": "image", "source": {}}])
+            )),
+            ["unknown"]
+        );
     }
 
     #[test]
@@ -1556,6 +1699,60 @@ mod parent_chain_gate_tests {
             Instant::now(),
         );
         assert_eq!(labels(&released), vec!["tail"]);
+    }
+
+    /// FSA2 round C2: a held record with several events (a Claude Code
+    /// record with several content blocks) is released whole, its events in
+    /// their order, before the record that hangs from it, whether the parent
+    /// arrives, the hold expires or the gate drains. A record with no events
+    /// still threads the chain.
+    #[test]
+    fn holds_and_releases_every_event_of_a_record_together() {
+        let now = Instant::now();
+        let held = |gate: &mut ParentChainGate| {
+            assert!(
+                gate.admit_record(
+                    100,
+                    vec![event(100, "block-0", 200), event(100, "block-1", 200)],
+                    Some("b".into()),
+                    Some("a".into()),
+                    now,
+                )
+                .is_empty()
+            );
+            assert!(
+                gate.admit_record(150, Vec::new(), Some("c".into()), Some("b".into()), now)
+                    .is_empty()
+            );
+            assert!(
+                gate.admit(
+                    event(200, "child", 300),
+                    Some("d".into()),
+                    Some("c".into()),
+                    now
+                )
+                .is_empty()
+            );
+            assert_eq!(gate.held_count(), 3);
+        };
+        let order = ["block-0", "block-1", "child"];
+
+        let mut gate = ParentChainGate::new();
+        held(&mut gate);
+        let released = gate.admit(event(0, "root", 100), Some("a".into()), None, now);
+        assert_eq!(labels(&released), ["root", order[0], order[1], order[2]]);
+
+        let mut gate = ParentChainGate::new();
+        held(&mut gate);
+        assert_eq!(
+            labels(&gate.release_expired(now + CAUSAL_HOLD_LIMIT)),
+            order
+        );
+
+        let mut gate = ParentChainGate::new();
+        held(&mut gate);
+        assert_eq!(labels(&gate.drain()), order);
+        assert_eq!(gate.held_count(), 0);
     }
 
     /// Shutdown must not swallow a held record.

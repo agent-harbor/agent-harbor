@@ -145,6 +145,19 @@ async fn reopen_session_file_if_size_changed(
     Ok(Some((reopened, resume_offset)))
 }
 
+/// Whether `part` is a record's first event, which is not serialized.
+fn is_first_record_part(part: &u32) -> bool {
+    *part == 0
+}
+
+/// Number the events one source record produced, in order
+/// ([`SessionFileEvent::record_part`]).
+pub(crate) fn number_record_parts(events: &mut [SessionFileEvent]) {
+    for (part, event) in events.iter_mut().enumerate() {
+        event.record_part = u32::try_from(part).unwrap_or(u32::MAX);
+    }
+}
+
 /// An event parsed from an agent session file.
 ///
 /// This struct represents a single entry that was read from the session file,
@@ -163,6 +176,15 @@ pub struct SessionFileEvent {
 
     /// Byte offset in the file where this entry was read
     pub file_offset: u64,
+
+    /// This event's place among the events its source record produced: 0
+    /// for the first, and for a record that produces one event. A record can
+    /// produce several (a Claude Code record with several content blocks, a
+    /// Codex `local_shell_call` with its result, a Grok assistant entry with
+    /// text and calls), and they all carry the record's `file_offset`, so
+    /// `(file_offset, record_part)` names one event of a file across reads.
+    #[serde(default, skip_serializing_if = "is_first_record_part")]
+    pub record_part: u32,
 
     /// Timestamp when this event was detected
     pub detected_at: DateTime<Utc>,
@@ -190,6 +212,7 @@ impl SessionFileEvent {
             entry_type,
             raw_json: None,
             file_offset,
+            record_part: 0,
             detected_at: Utc::now(),
             agent_type,
             sub_agent_id: None,
@@ -693,6 +716,12 @@ pub const CAUSAL_HOLD_LIMIT: Duration = Duration::from_secs(5);
 ///   parent passes through immediately. Releasing it then releases every
 ///   descendant waiting on it, recursively, in file-offset order.
 /// - Anything else is held, keyed by file offset.
+/// - The unit is the RECORD, not the event. A record can produce several
+///   events (a Claude Code record with several content blocks), and the gate
+///   holds and releases them together, in the order the record gave them,
+///   before anything that hangs from the record. Released one by one, a
+///   record's descendants would overtake its own later blocks, and two
+///   held events at one file offset would collide.
 /// - `seen` records EVERY `uuid`, including attachment and system records that
 ///   are never projected downstream: the chain runs THROUGH them (the
 ///   assistant's parent is a `prompt_snapshot` attachment), so skipping them
@@ -730,7 +759,8 @@ pub struct ParentChainGate {
 
 #[derive(Debug)]
 struct HeldRecord {
-    event: SessionFileEvent,
+    /// The record's events, in the order the record produced them.
+    events: Vec<SessionFileEvent>,
     uuid: Option<String>,
     parent: String,
     held_since: Instant,
@@ -770,14 +800,31 @@ impl ParentChainGate {
         self.seen.insert(uuid.into());
     }
 
-    /// Offer one parsed record to the gate.
-    ///
-    /// Returns the records that are now releasable, in causal order: `event`
-    /// itself when its parent is known, followed by any descendants that were
-    /// waiting on it; or nothing when `event` must wait.
+    /// Offer a parsed record that produced exactly one event to the gate; see
+    /// [`Self::admit_record`].
     pub fn admit(
         &mut self,
         event: SessionFileEvent,
+        uuid: Option<String>,
+        parent: Option<String>,
+        now: Instant,
+    ) -> Vec<SessionFileEvent> {
+        let offset = event.file_offset;
+        self.admit_record(offset, vec![event], uuid, parent, now)
+    }
+
+    /// Offer one parsed record, read at file offset `offset`, to the gate,
+    /// with every event it produced, in order (none, for a record that only
+    /// threads the chain).
+    ///
+    /// Returns the events that are now releasable, in causal order: the
+    /// record's own events when its parent is known, followed by those of
+    /// any descendants that were waiting on it; or nothing when the record
+    /// must wait.
+    pub fn admit_record(
+        &mut self,
+        offset: u64,
+        events: Vec<SessionFileEvent>,
         uuid: Option<String>,
         parent: Option<String>,
         now: Instant,
@@ -802,12 +849,11 @@ impl ParentChainGate {
         };
 
         if let Some(parent) = blocked {
-            let offset = event.file_offset;
             self.waiting_on.entry(parent.clone()).or_default().push(offset);
             self.held.insert(
                 offset,
                 HeldRecord {
-                    event,
+                    events,
                     uuid,
                     parent,
                     held_since: now,
@@ -817,7 +863,7 @@ impl ParentChainGate {
         }
 
         let mut released = Vec::new();
-        self.release(event, uuid, &mut released);
+        self.release(events, uuid, &mut released);
         released
     }
 
@@ -862,13 +908,14 @@ impl ParentChainGate {
                 "session transcript record released without its parent; causal order for this \
                  record is the file's own order"
             );
-            self.release(record.event, record.uuid, &mut released);
+            self.release(record.events, record.uuid, &mut released);
         }
         released
     }
 
-    /// Emit `event`, then everything that was waiting on its `uuid`, and so on
-    /// down the chain, depth first in file-offset order.
+    /// Emit a record's `events`, in order, then everything that was waiting
+    /// on its `uuid`, and so on down the chain, depth first in file-offset
+    /// order.
     ///
     /// The traversal uses an explicit stack rather than recursion: the depth is
     /// the length of the longest HELD chain, which is agent-controlled, and a
@@ -876,13 +923,15 @@ impl ParentChainGate {
     /// into a stack overflow inside the recorder's watcher task.
     fn release(
         &mut self,
-        event: SessionFileEvent,
+        events: Vec<SessionFileEvent>,
         uuid: Option<String>,
         out: &mut Vec<SessionFileEvent>,
     ) {
-        let mut pending = vec![(event, uuid)];
-        while let Some((event, uuid)) = pending.pop() {
-            self.emit(event, out);
+        let mut pending = vec![(events, uuid)];
+        while let Some((events, uuid)) = pending.pop() {
+            for event in events {
+                self.emit(event, out);
+            }
             let Some(uuid) = uuid else {
                 continue;
             };
@@ -898,7 +947,7 @@ impl ParentChainGate {
                 let Some(record) = self.held.remove(&offset) else {
                     continue;
                 };
-                pending.push((record.event, record.uuid));
+                pending.push((record.events, record.uuid));
             }
         }
     }
