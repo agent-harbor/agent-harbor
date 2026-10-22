@@ -390,8 +390,10 @@ The working directory is taken from, in order:
    directory (Claude Code). The error names `--cwd`.
 
 The process working directory is never used implicitly. When the source
-records more than one workspace, the error lists them and asks for `--cwd`.
-The resolved directory must exist, unless `--allow-missing-cwd` is given.
+records more than one workspace, the error lists them and asks for `--cwd`;
+spellings of one directory (`C:/w/p`, as OpenCode writes it, and `C:\w\p`)
+are one workspace. The resolved directory must exist, unless
+`--allow-missing-cwd` is given.
 
 ### R5 — `ah session migrate`: one command, installed and resumable (T6, T10)
 

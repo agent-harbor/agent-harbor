@@ -24,7 +24,8 @@
 //!   OpenCode SQLite: the selected `session` row's `directory`).
 //!   Otherwise a target whose store is keyed by working directory gets an
 //!   error naming `--cwd`. The process working directory is never consulted.
-//!   Several recorded workspaces are an error that lists them; a directory
+//!   Several recorded workspaces are an error that lists them (spellings of
+//!   one directory, `C:/w/p` and `C:\w\p`, are one workspace); a directory
 //!   that does not exist is an error unless `--allow-missing-cwd`.
 //! - **Fidelity** (R8): [`FidelityReport`] carries what the text and JSON
 //!   results must always say.
@@ -38,6 +39,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use ah_core::AgentType;
+use ah_core::path_forms;
 use serde::Serialize;
 
 use crate::agy_session::metadata::{AgyConversationMetadata, read_conversation_metadata};
@@ -360,10 +362,7 @@ impl SourceIdentity {
             self.metadata_session_id = Some(id.to_string());
         }
         if let Some(directory) = &session.directory {
-            let directory = PathBuf::from(directory);
-            if !self.metadata_cwds.contains(&directory) {
-                self.metadata_cwds.push(directory);
-            }
+            self.add_metadata_cwd(PathBuf::from(directory));
         }
         if session.session_count > 1 {
             self.warnings.push(format!(
@@ -374,6 +373,16 @@ impl SourceIdentity {
             ));
         }
         self
+    }
+
+    /// Record `cwd` unless it is a spelling of a working directory already
+    /// recorded ([`path_forms::same_cwd`]): OpenCode writes a Windows
+    /// directory as `C:/w/p`, a session header may say `C:\w\p`, and one
+    /// directory is one workspace, not the "several workspaces" error.
+    fn add_metadata_cwd(&mut self, cwd: PathBuf) {
+        if !self.metadata_cwds.iter().any(|known| path_forms::same_cwd(known, &cwd)) {
+            self.metadata_cwds.push(cwd);
+        }
     }
 
     fn merge_agy_metadata(&mut self, metadata: AgyConversationMetadata) {
@@ -390,11 +399,7 @@ impl SourceIdentity {
         }
         for workspace in metadata.workspaces {
             match workspace.path {
-                Some(path) => {
-                    if !self.metadata_cwds.contains(&path) {
-                        self.metadata_cwds.push(path);
-                    }
-                }
+                Some(path) => self.add_metadata_cwd(path),
                 None => self.unusable_workspaces.push(workspace.uri),
             }
         }
@@ -1399,6 +1404,34 @@ mod tests {
             assert_eq!(allowed.cwd.as_deref(), Some(gone.as_path()));
             assert!(!allowed.cwd_exists);
         }
+    }
+
+    /// OpenCode writes a Windows working directory with forward slashes; the
+    /// same directory recorded in another spelling is one workspace, not the
+    /// "several workspaces" error.
+    #[test]
+    fn one_directory_recorded_in_two_spellings_is_one_workspace() {
+        let session = OpenCodeSqliteSession {
+            id: "ses_0123456789abcdefghijklmnop".to_string(),
+            directory: Some("c:/w/p/".to_string()),
+            session_count: 1,
+        };
+        for recorded in [r"C:\w\p", r"\\?\C:\w\p"] {
+            let identity = source(None, None, &[Path::new(recorded)])
+                .with_opencode_session(Path::new("opencode.db"), &session);
+            assert_eq!(identity.metadata_cwds, vec![PathBuf::from(recorded)]);
+        }
+        // A different directory is still a second workspace.
+        let other = OpenCodeSqliteSession {
+            directory: Some("C:/w/q".to_string()),
+            ..session
+        };
+        let identity = source(None, None, &[Path::new(r"C:\w\p")])
+            .with_opencode_session(Path::new("opencode.db"), &other);
+        assert_eq!(
+            identity.metadata_cwds,
+            vec![PathBuf::from(r"C:\w\p"), PathBuf::from("C:/w/q")]
+        );
     }
 
     #[test]
