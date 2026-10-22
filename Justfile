@@ -1018,17 +1018,36 @@ test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driv
 # other workflows) run the compiled ah-lib loops: a test that drives the real
 # `ah review` against a checkout without `ah-lib/dist` would fail on a missing
 # artifact rather than on its own subject.
+#
+# A package selection in the arguments (`-p <crate>`, `--package <crate>`)
+# replaces the workspace-wide selector instead of being added to it: cargo
+# resolves `--workspace -p <crate>` to EVERY member, silently ignoring the `-p`,
+# so the run would build the whole workspace. Such a run also does not fall
+# through to the platform workspace, because the named package already says
+# where the test lives. `test-rust-package-focused` remains the narrow recipe:
+# this one still pre-builds the helper binaries.
+[doc('Run tests by name across the whole workspace (slow; prefer test-rust-package-focused <crate> <filter>)')]
 [positional-arguments]
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
+    selector='{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'
+    package_selected=0
+    for a in "$@"; do
+      case "$a" in
+        -p|-p?*|--package|--package=*) package_selected=1 ;;
+      esac
+    done
+    if [ "$package_selected" -eq 1 ]; then
+      selector=''
+    fi
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} '"$selector"' --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
     # Only fall through when there is actually a second workspace to search.
     # Without the `-f` guard an absent submodule would turn nextest's exit 4
     # ("no tests to run") into the no-op success of `test-platform-impl`, so a
     # typo'd test name would report GREEN having run nothing at all.
-    if [ "$status" -eq 4 ] && [ -f "{{commercial-manifest}}" ]; then
+    if [ "$status" -eq 4 ] && [ "$package_selected" -eq 0 ] && [ -f "{{commercial-manifest}}" ]; then
       echo "No match in this workspace — retrying in the commercial platform workspace..."
       status=0
       just test-platform-single "$@" || status=$?
@@ -1047,6 +1066,7 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-lo
 # `*args` reach nextest one-for-one with their quoting intact, so a multi-term
 # filter works: `just test-rust-package ah-rest-server -E 'test(a) | test(b)'`
 # (see `quote-args` at the top of this file).
+[doc("Run one package's tests in either workspace (pre-builds the helper binaries)")]
 [positional-arguments]
 test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     #!/usr/bin/env bash
@@ -1061,9 +1081,6 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
     fi
     exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$({{quote-args}})"
 
-# Run focused tests for a single package without pre-building the global
-# helper-binary set. Use this only for tests that do not spawn repo helper
-# binaries from target/debug; use test-rust-package when in doubt.
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
 # Runs the whole story on real components — a real server, two real per-user
@@ -1094,6 +1111,10 @@ test-fleet-connect-e2e *args:
     just test-rust-package-focused ah-cli \
       --test fleet_connect_acceptance_walk_m13 --run-ignored ignored-only
 
+# Run focused tests for a single package without pre-building the global
+# helper-binary set. Use this only for tests that do not spawn repo helper
+# binaries from target/debug; use test-rust-package when in doubt.
+[doc("Run one package's tests, building only that package (the fastest single-test loop)")]
 [positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(shift; {{quote-args}})"
