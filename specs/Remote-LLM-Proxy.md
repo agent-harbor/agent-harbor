@@ -3,9 +3,12 @@
 > **Status:** ✓ Implemented — milestones M0-M5 of
 > [2026-10-16-Remote-LLM-Proxy.milestones.org](../milestones/2026-10-16-Remote-LLM-Proxy.milestones.org).
 > The open points below were resolved conservatively there (decisions Q1-Q16),
-> pending confirmation by the spec owner. ☐ Planned: single-holder ownership
-> of rotating subscription logins (Codex ChatGPT, `grok login`), see
-> [Planned Changes](#planned-changes) (decisions Q17-Q27).
+> pending confirmation by the spec owner. ◐ In progress: single-holder
+> ownership of rotating subscription logins (Codex ChatGPT, `grok login`), see
+> [Planned Changes](#planned-changes) (decisions Q17-Q27). The proxy side
+> (holder record, refresh, journal, per-request injection, failure codes) is
+> implemented, independent of how custody is acquired; taking custody, sync
+> and the device placeholder are not.
 
 ## Overview
 
@@ -152,7 +155,20 @@ against that policy.
 
 ## Planned Changes
 
-### ☐ Single-holder ownership of rotating logins
+### ◐ Single-holder ownership of rotating logins
+
+_Implementation status:_ ✓ the holder record and `retired` status
+(`ah_credentials::HolderRecord`), the proxy's refresh of a held login with
+its single-flight, lock, journal and recovery (`ah_credentials::held`), the
+per-request lookup and the `401` refresh in `serve-remote`, the failure codes
+of the proxy side, and their display in `ah credentials list` / `status`
+(§ Holding a login, § Refreshing a held login, § Failure behaviour of held
+logins; Verification 1-3), independent of how a login is taken into
+custody (the holder record is the whole model). ☐ Taking custody (`ah
+credentials hold` below, to be revised) and the retirement of copies, sync
+and `held_accounts`, the device placeholder, the auth-host interception and
+`remote_proxy_ca_rotation_required` (§ How a login reaches the proxy host
+through § What the device's agent sees; Verification 4-7).
 
 **Problem.** The logins a fleet most wants to share are subscription logins
 whose refresh token rotates on every refresh, with reuse detection: a Codex
@@ -191,7 +207,12 @@ since = "2026-10-22T09:00:00Z"
 handed_over_refresh_token_sha256 = "…"        # see § Retiring the other copies
 last_refresh = "2026-10-22T09:00:02Z"
 last_refresh_error = ""                       # a code from § Failure behaviour, or empty
+last_refresh_error_reason = ""                # why: the provider's code, or interrupted_refresh
 ```
+
+"This host" is the vault device whose id `vault/this-device.json` in the
+credentials directory records; a host that is not an enrolled vault device
+holds nothing.
 
 The proxy's credential source (`RegistryCredentialSource`) keeps every
 check it makes today, with one change: a rotating credential is served when
@@ -276,8 +297,10 @@ account, and in `ah credentials hold`:
 - `sent`, and the stored refresh token's SHA-256 equals
   `presented_refresh_token_sha256`: the provider may or may not have
   processed the request. The proxy retries once with the stored token before
-  serving the account (Q24); requests for the account meanwhile get `503`
-  `remote_proxy_held_credential_refresh_unavailable` with `Retry-After`. A
+  serving the account (Q24); requests for the account meanwhile wait for
+  that retry (the single-flight), and get `503`
+  `remote_proxy_held_credential_refresh_unavailable` with `Retry-After` when
+  it fails transiently or outlasts the lock bound. A
   rejection of the retry, including a `refresh_token_reused` answer (the
   expected one when the lost request had been processed), is reported as
   `remote_proxy_held_credential_needs_login` with the reason
@@ -576,7 +599,18 @@ real-binary checks in § Verification confirm what the design relies on:
 
 #### Verification
 
-Integration tests the implementation must add. Simulated providers are
+Integration tests the implementation must add. Items 1-3 are implemented in
+`crates/llm-api-proxy/tests/remote_held_logins.rs`
+(`two_devices_share_held_logins_over_many_refresh_cycles_without_reuse`,
+`rejected_and_failed_refreshes_are_diagnosed`,
+`upstream_401_refreshes_the_held_login_and_is_passed_through`,
+`restart_mid_refresh_keeps_the_token_pair`, and
+`rotating_logins_not_held_here_are_still_refused` for the Q10 refusal that
+stays), with the device side covered by test clients until the placeholder
+exists. In item 2, the `ah credentials list` / `status` display is covered by
+unit tests (`list_labels_show_held_and_retired_accounts`,
+`held_logins_show_their_custody_state_in_the_credential_column`), and
+`ah servers proxy status` waits for `held_accounts`. Simulated providers are
 justified in each test header, as the guidelines require: the real token
 endpoints cannot be driven to reuse detection on demand. The simulators
 (a Codex-style JSON token endpoint and a Grok-style OIDC issuer with

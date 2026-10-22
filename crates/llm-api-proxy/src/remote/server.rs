@@ -42,11 +42,13 @@
 //! session's account selection is resolved through the
 //! [`UpstreamCredentialSource`] **before** the `200` / the upstream dial; a
 //! resolution failure, or a credential that does not belong to the requested
-//! host, is answered `502` with the [`InjectionError`] code and nothing is
-//! dialed. Every request then goes upstream through
+//! host, is answered `502` with the [`InjectionError`] code (`503` with
+//! `Retry-After` for a held login that cannot be refreshed now) and nothing
+//! is dialed. Every request then goes upstream through
 //! [`super::injection`]'s rewrite (agent credentials dropped, the account's
-//! headers added) and is appended to the session's log. Refusals carry a
-//! JSON body `{"error": "<code>", "message": "..."}`.
+//! headers added; a held login's current access token is looked up for each
+//! request) and is appended to the session's log. Refusals carry a JSON body
+//! `{"error": "<code>", "message": "..."}`.
 //!
 //! # Routes
 //!
@@ -54,7 +56,9 @@
 //! the function the CA's name constraints are generated from, so the proxy
 //! cannot route a host its CA cannot sign for. `--route HOST=URL` may only
 //! change the upstream of a host already in that table (tests point it at a
-//! loopback simulator); it can never add a host.
+//! loopback simulator); it can never add a host. (`serve-remote` hands a
+//! `--route` for a held login's token endpoint host, `auth.openai.com` or
+//! `auth.x.ai`, to the held-login refresher instead; it is no route.)
 //!
 //! # Revocation
 //!
@@ -753,15 +757,23 @@ struct Refusal {
     reason: &'static str,
     code: &'static str,
     message: String,
+    /// `Retry-After`, in seconds.
+    retry_after_secs: Option<u64>,
 }
 
 impl Refusal {
     fn injection(error: &InjectionError) -> Self {
+        let status = error.http_status();
         Self {
-            status: 502,
-            reason: "Bad Gateway",
+            status,
+            reason: if status == 503 {
+                "Service Unavailable"
+            } else {
+                "Bad Gateway"
+            },
             code: error.code(),
             message: error.to_string(),
+            retry_after_secs: error.retry_after_secs(),
         }
     }
 
@@ -776,6 +788,7 @@ impl Refusal {
             reason,
             code: error.code(),
             message: error.to_string(),
+            retry_after_secs: None,
         }
     }
 
@@ -784,14 +797,12 @@ impl Refusal {
         W: AsyncWrite + Unpin,
     {
         let body = serde_json::json!({ "error": self.code, "message": self.message }).to_string();
-        respond(
-            writer,
-            self.status,
-            self.reason,
-            &[("content-type", "application/json")],
-            body.as_bytes(),
-        )
-        .await
+        let retry_after = self.retry_after_secs.map(|seconds| seconds.to_string());
+        let mut headers = vec![("content-type", "application/json")];
+        if let Some(seconds) = &retry_after {
+            headers.push(("retry-after", seconds.as_str()));
+        }
+        respond(writer, self.status, self.reason, &headers, body.as_bytes()).await
     }
 }
 
@@ -811,6 +822,7 @@ async fn connection_injection(
             message: "proxied requests must name a capture session issued to this device \
                       (Proxy-Authorization: Basic base64(<capture-session-id>:<token>))"
                 .to_string(),
+            retry_after_secs: None,
         });
     };
     let session = shared.capture_sessions.bind(session_id, device).map_err(|error| {

@@ -216,6 +216,9 @@ impl RegistryVaultPayload {
             // Which server holds a login mailbox is this device's record of
             // its own setup, not part of the synced credential.
             login_mailbox_server: None,
+            // Custody is the receiving device's own state and is never synced
+            // (`specs/Remote-LLM-Proxy.md` § Sync of held logins).
+            holder: None,
         }
     }
 }

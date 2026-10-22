@@ -20,6 +20,7 @@ pub mod enrollment;
 pub mod error;
 pub mod forwarding_setup;
 pub mod health;
+pub mod held;
 pub mod inbound_address;
 pub mod kind;
 pub mod limit_reset;
@@ -124,8 +125,8 @@ pub use two_factor::{
     registry_with_vault_factor,
 };
 pub use types::{
-    Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, UsageModelBreakdown,
-    UsageRecord, VerifyResult, supports_usage_reset,
+    Account, AccountStatus, AgentSoftware, HealthTelemetry, HolderRecord, RateLimitInfo,
+    UsageModelBreakdown, UsageRecord, VerifyResult, supports_usage_reset,
 };
 pub use vault_payload::{REGISTRY_VAULT_PAYLOAD_FORMAT, RegistryAccountMeta, RegistryVaultPayload};
 
