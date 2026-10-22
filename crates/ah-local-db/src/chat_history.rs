@@ -1473,26 +1473,62 @@ impl EncryptedChatHistoryStore {
         pool: AnyPool,
         keys: std::sync::Arc<dyn ChatHistoryKeySource>,
     ) -> ChatHistoryResult<Self> {
-        let master_key = tokio::task::spawn_blocking(move || keys.load_master_key())
-            .await
-            .map_err(|e| {
-                ChatHistoryError::KeyUnavailable(format!("the key loader failed: {e}"))
-            })??;
+        let master_key = Self::load_master_key_off_runtime(keys).await?;
         Self::open_with_master_key(pool, master_key).await
+    }
+
+    /// Load the master key from `keys` on a blocking thread, logging how long
+    /// it took. A production loader bounds its own wait and runs the store
+    /// call on a detached thread of its own, so this blocking task (which the
+    /// runtime joins when it shuts down) ends within that bound even when the
+    /// store never answers.
+    async fn load_master_key_off_runtime(
+        keys: std::sync::Arc<dyn ChatHistoryKeySource>,
+    ) -> ChatHistoryResult<SymmetricKey> {
+        let started = std::time::Instant::now();
+        let loaded = tokio::task::spawn_blocking(move || keys.load_master_key())
+            .await
+            .map_err(|e| ChatHistoryError::KeyUnavailable(format!("the key loader failed: {e}")))?;
+        tracing::debug!(
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ok = loaded.is_ok(),
+            "chat history master key load finished"
+        );
+        loaded
     }
 
     /// Open the unified daemon SQLite database (`Database::open_daemon_default()`)
     /// and initialize the encrypted chat history store with the master key
     /// from `keys`.
+    ///
+    /// The key is loaded before the database is opened. Opening the database
+    /// can wait on other processes (the migration lock, SQLite's busy timeout
+    /// while the daemon writes, first-open migrations of a new build), and a
+    /// caller whose key the OS store will not release should learn that
+    /// within the key loader's bound instead of after those waits. A key that
+    /// cannot be loaded also leaves the database unopened and unmigrated.
+    ///
+    /// The loader never consulted the database, so this order does not change
+    /// when a key is provisioned. A future "never provision for a non-empty
+    /// store" check (issue
+    /// `2026-10-22-chat-history-provisions-a-new-master-key-for-a-store-sealed-under-another-and-reports-it-empty`)
+    /// must keep the refusal path first: load without provisioning, open the
+    /// database, and provision only for an empty store.
     pub async fn open_default_daemon(
         keys: std::sync::Arc<dyn ChatHistoryKeySource>,
     ) -> ChatHistoryResult<Self> {
+        let master_key = Self::load_master_key_off_runtime(keys).await?;
+        let started = std::time::Instant::now();
         let db = std::sync::Arc::new(
             crate::Database::open_daemon_default()
                 .await
                 .map_err(|e| ChatHistoryError::DatabaseOpen(e.to_string()))?,
         );
-        let mut store = Self::open_with_key_source(db.pool().clone(), keys).await?;
+        tracing::debug!(
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "opened the daemon database for the chat history store"
+        );
+        let mut store = Self::open_with_master_key(db.pool().clone(), master_key).await?;
         store._db_keeper = Some(db);
         Ok(store)
     }
