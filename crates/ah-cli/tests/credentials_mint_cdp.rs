@@ -63,6 +63,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+#[path = "common/chromium_v10_fixture.rs"]
+mod chromium_v10_fixture;
+
 const PASSPHRASE: &str = "correct horse battery staple";
 const ALICE_COOKIE: &str = "alice-session-marker-0001";
 const BOB_COOKIE: &str = "bob-session-marker-0002";
@@ -583,12 +586,35 @@ fn build_two_claude_profiles(home: &Path, personal_cookie: &str, work_cookie: &s
     );
 }
 
+/// Replace both fixture profiles' cookie stores with ones holding ONLY
+/// `v10`-encrypted values (as a real Chrome stores them), so an import must
+/// resolve the OS keystore key to read them.
+fn encrypt_profile_cookies(home: &Path, personal_cookie: &str, work_cookie: &str) {
+    let chrome = chrome_dir(home);
+    let expires_utc = (year_ahead() + CHROMIUM_EPOCH_OFFSET) * 1_000_000;
+    for (dir, value) in [("Default", personal_cookie), ("Profile 1", work_cookie)] {
+        let db = chrome.join(dir).join("Network/Cookies");
+        chromium_cookies_plaintext(&db, &[]);
+        chromium_v10_fixture::insert_encrypted_cookies(
+            &db,
+            expires_utc,
+            &[(".claude.ai", "sessionKey", value)],
+        );
+    }
+}
+
 /// Import both profiles with `--mint-tokens` and return the parsed report.
 async fn import_and_mint(env: &Env, mock: &Mock, home: &Path) -> (Output, Value) {
     let mut cmd = env.ah(&browser_args(
         "'--host-resolver-rules=MAP claude.ai 127.0.0.1'",
     ));
     cmd.env("AH_VAULT_PASSPHRASE", PASSPHRASE)
+        // The explicit Safe Storage password is the only key source, so no OS
+        // keychain is consulted; plaintext fixtures simply never need it.
+        .env(
+            chromium_v10_fixture::SAFE_STORAGE_PASSWORD_ENV,
+            chromium_v10_fixture::SAFE_STORAGE_PASSWORD,
+        )
         .args([
             "credentials",
             "import",
@@ -638,6 +664,8 @@ async fn test_multi_profile_browser_import_seals_distinct_session_bundles_and_mi
     env.create_vault();
     let home = TempDir::new().unwrap();
     build_two_claude_profiles(home.path(), ALICE_COOKIE, BOB_COOKIE);
+    // Both profiles hold only encrypted cookies: the run must resolve the keystore.
+    encrypt_profile_cookies(home.path(), ALICE_COOKIE, BOB_COOKIE);
 
     let (output, doc) = import_and_mint(&env, &mock, home.path()).await;
     let text = all_output(&output);
@@ -651,6 +679,22 @@ async fn test_multi_profile_browser_import_seals_distinct_session_bundles_and_mi
     let work = result_for(&doc, "claude-work");
     assert_ne!(personal["vaultObject"], work["vaultObject"]);
     assert!(personal["vaultObject"].is_string() && work["vaultObject"].is_string());
+
+    // Human profile names and signed-in emails come from `Local State`, and the
+    // OS keystore key was resolved once for both profiles, not once each.
+    for (result, name, email, dir) in [
+        (personal, "Personal", ALICE, "Default"),
+        (work, "Work", BOB, "Profile 1"),
+    ] {
+        assert_eq!(result["profileName"], name, "{doc}");
+        assert_eq!(result["email"], email, "{doc}");
+        assert_eq!(result["profile"], dir, "{doc}");
+    }
+    assert_eq!(
+        doc["keystoreUnlocks"],
+        json!(1),
+        "the keystore must be unlocked once per run, not per profile: {doc}"
+    );
 
     // Mint half: each pair minted, into its own token account, org-distinct.
     for (result, token_account) in [

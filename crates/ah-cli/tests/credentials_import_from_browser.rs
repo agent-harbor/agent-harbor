@@ -40,6 +40,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
+#[path = "common/chromium_v10_fixture.rs"]
+mod chromium_v10_fixture;
+
 /// The plaintext session-cookie value planted in the source profiles. It must
 /// reach the managed profile's cookie store, and must never appear in stdout.
 const COOKIE_VALUE: &str = "import-session-value";
@@ -623,5 +626,123 @@ fn e2e_import_without_selection_errors() {
     assert!(
         stderr.contains("nothing selected") || stderr.contains("--all-profiles"),
         "stderr: {stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Names, emails and the single keystore unlock (M20 test
+// `test_multi_profile_browser_import_seals_distinct_session_bundles_and_mints_tokens`)
+// ---------------------------------------------------------------------------
+
+/// Like [`chromium_cookies_plaintext`] but every value is stored only as an
+/// encrypted `v10` blob (empty `value` column), as a real Chrome does, so the
+/// import must resolve the keystore key to read it.
+fn chromium_cookies_encrypted(db_path: &Path, cookies: &[(&str, &str, &str)]) {
+    chromium_cookies_plaintext(db_path, &[]);
+    let expires_utc = (year_ahead() + CHROMIUM_EPOCH_OFFSET) * 1_000_000;
+    chromium_v10_fixture::insert_encrypted_cookies(db_path, expires_utc, cookies);
+}
+
+#[test]
+fn e2e_import_resolves_names_emails_and_unlocks_the_keystore_once() {
+    // Closes two clauses of the M20 milestone test that the other tests here do
+    // not assert: (a) the import report carries each Chromium profile's human
+    // name and signed-in email, resolved from `Local State`, and (b) the OS
+    // browser keystore is unlocked once for the whole installation, not once per
+    // profile. Both profiles hold ONLY encrypted cookies, each under its own
+    // value, so the import cannot succeed without resolving the key, and the
+    // moved value proves each profile was decrypted and routed to its own
+    // managed profile.
+    const PERSONAL_VALUE: &str = "personal-session-value";
+    const WORK_VALUE: &str = "work-session-value";
+
+    let fixture = TempDir::new().unwrap();
+    let decoy = TempDir::new().unwrap();
+    let ah_home = TempDir::new().unwrap();
+    let profiles = TempDir::new().unwrap();
+    build_two_claude_profiles(fixture.path());
+    let chrome = chrome_dir(fixture.path());
+    chromium_cookies_encrypted(
+        &chrome.join("Default/Network/Cookies"),
+        &[(".claude.ai", "sessionKey", PERSONAL_VALUE)],
+    );
+    chromium_cookies_encrypted(
+        &chrome.join("Profile 1/Network/Cookies"),
+        &[(".claude.ai", "sessionKey", WORK_VALUE)],
+    );
+
+    let output = ah(decoy.path(), ah_home.path(), profiles.path())
+        .env(
+            chromium_v10_fixture::SAFE_STORAGE_PASSWORD_ENV,
+            chromium_v10_fixture::SAFE_STORAGE_PASSWORD,
+        )
+        .args([
+            "credentials",
+            "import",
+            "--from-browser",
+            "--all-profiles",
+            "--json",
+            "--browser-home",
+        ])
+        .arg(fixture.path())
+        .output()
+        .expect("run ah");
+    let _log = FailureLog::write("names-keystore", &output);
+    assert!(output.status.success(), "ah failed: {:?}", output.status);
+
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    for secret in [PERSONAL_VALUE, WORK_VALUE] {
+        assert!(!stdout.contains(secret), "a cookie value leaked to stdout");
+    }
+    let doc: Value = serde_json::from_str(&stdout).expect("JSON report");
+
+    // (b) Two profiles were decrypted, the key was resolved exactly once.
+    assert_eq!(
+        doc["keystoreUnlocks"],
+        json!(1),
+        "the keystore must be unlocked once per run, not once per profile: {stdout}"
+    );
+
+    // (a) Each outcome row names its own profile and signed-in account.
+    let results = doc["results"].as_array().expect("results array");
+    for (slug, dir, name, email, value) in [
+        (
+            "claude-personal",
+            "Default",
+            "Personal",
+            "alice@example.test",
+            PERSONAL_VALUE,
+        ),
+        (
+            "claude-work",
+            "Profile 1",
+            "Work",
+            "bob@example.test",
+            WORK_VALUE,
+        ),
+    ] {
+        let row = results
+            .iter()
+            .find(|r| r["account"] == slug)
+            .unwrap_or_else(|| panic!("no outcome row for {slug}: {stdout}"));
+        assert_eq!(row["status"], "imported", "{slug}: {stdout}");
+        assert_eq!(row["profile"], dir, "{slug} source directory: {stdout}");
+        assert_eq!(
+            row["profileName"], name,
+            "{slug} human profile name: {stdout}"
+        );
+        assert_eq!(row["email"], email, "{slug} signed-in email: {stdout}");
+
+        let store = profile_cookie_store(profiles.path(), slug)
+            .unwrap_or_else(|| panic!("no cookie store for {slug}"));
+        assert_eq!(
+            read_cookie_value(&store, ".claude.ai", "sessionKey").as_deref(),
+            Some(value),
+            "{slug} did not get its own decrypted session cookie"
+        );
+    }
+    assert!(
+        !profiles.path().join("default").exists(),
+        "the default profile must never be created by a bulk import"
     );
 }
