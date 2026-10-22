@@ -221,9 +221,12 @@ pub struct OpenCode11xToolState {
     /// Tool input (JSON object with tool-specific fields)
     #[serde(default)]
     pub input: Option<serde_json::Value>,
-    /// Tool output string
+    /// Tool output string (a completed call)
     #[serde(default)]
     pub output: Option<String>,
+    /// The failure message (a failed call, `status: "error"`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// Tool title/description
     #[serde(default)]
     pub title: Option<String>,
@@ -500,6 +503,22 @@ impl ToolLifecycle {
             _ => None,
         }
     }
+}
+
+/// The content of a finished tool part's result: `state.output` for a
+/// completed call, `state.error` for a failed one. OpenCode's failed state
+/// (`ToolStateError` in `message-v2.ts`) holds the failure message in
+/// `error` and has no `output`; a failed part that has an `output` and no
+/// `error` (as Agent Harbor's OpenCode writer wrote one before FSA2 round
+/// C2) keeps that `output`. The result is marked failed by the caller,
+/// from the status.
+fn finished_tool_output(status: &str, output: Option<&str>, error: Option<&str>) -> String {
+    let content = if status == "error" {
+        error.or(output)
+    } else {
+        output
+    };
+    content.unwrap_or_default().to_string()
 }
 
 /// What a 1.1.x watcher has done with one part file.
@@ -933,7 +952,11 @@ impl OpenCodeSessionWatcher {
                                 // The call's own ID, as its `ToolUse` carries
                                 // it, so the two pair (FSA2 class 8).
                                 tool_id: part.call_id.clone().unwrap_or_default(),
-                                content: state.output.clone().unwrap_or_default(),
+                                content: finished_tool_output(
+                                    &state.status,
+                                    state.output.as_deref(),
+                                    state.error.as_deref(),
+                                ),
                                 is_error: state.status == "error",
                             },
                             index,
@@ -1104,7 +1127,11 @@ impl OpenCodeSessionWatcher {
                     return None;
                 }
                 if lifecycle == ToolLifecycle::Result {
-                    let content = state["output"].as_str().unwrap_or_default().to_string();
+                    let content = finished_tool_output(
+                        status,
+                        state["output"].as_str(),
+                        state["error"].as_str(),
+                    );
                     SessionEntryType::ToolResult {
                         // The call's own ID, as its `ToolUse` carries it, so
                         // the two pair (FSA2 class 8).
@@ -2348,6 +2375,7 @@ mod tests {
                 status: status.to_string(),
                 input: Some(serde_json::json!({"command": "ls -la"})),
                 output: output.map(str::to_string),
+                error: None,
                 title: None,
                 metadata: None,
                 time: None,
@@ -2467,6 +2495,7 @@ mod tests {
                 status: "completed".to_string(),
                 input: Some(serde_json::json!({"filePath": "src/lib.rs"})),
                 output: Some("pub fn helper() {}".to_string()),
+                error: None,
                 title: None,
                 metadata: None,
                 time: None,
@@ -2731,6 +2760,93 @@ mod tests {
             log.display()
         );
         watcher.stop().await.expect("Failed to stop");
+    }
+
+    /// A failed call as OpenCode writes it (`ToolStateError` in
+    /// `message-v2.ts`): `status: "error"` with the failure message in
+    /// `state.error` and no `output`. Synthetic.
+    fn failed_tool_part(id: &str, session_id: &str, message_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "sessionID": session_id,
+            "messageID": message_id,
+            "type": "tool",
+            "callID": "call_failed",
+            "tool": "bash",
+            "state": {
+                "status": "error",
+                "input": {"command": "false"},
+                "error": "Error: command exited with code 1",
+                "time": {"start": 1, "end": 2},
+            },
+        })
+    }
+
+    /// FSA2 round C2: a failed OpenCode call keeps its failure message as a
+    /// failed result, in both store layouts. OpenCode keeps the message in
+    /// `state.error`; before the fix both readers read only `state.output`,
+    /// so the result was empty.
+    #[tokio::test]
+    async fn c2_a_failed_call_keeps_its_error_as_a_failed_result_in_both_layouts() {
+        let log = create_test_log("c2_failed_call_keeps_its_error");
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        Connection::open(&db_path)
+            .expect("open sqlite db")
+            .execute(
+                "UPDATE part SET data = ?1 WHERE id = 'prt_tool'",
+                rusqlite::params![
+                    failed_tool_part("prt_tool", "ses_sqlite", "msg_tool").to_string()
+                ],
+            )
+            .expect("fail the call");
+        let mut watcher = OpenCodeSessionWatcher::new_pinned(db_path, "ses_sqlite".to_string());
+        let sqlite = crate::session_watchers::read_complete_session_file(&mut watcher)
+            .await
+            .expect("read the SQLite store");
+        append_test_log(&log, &format!("sqlite={sqlite:#?}"));
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let (session_path, session_id) = setup_11x_storage(&temp_dir).await;
+        write_tool_part(&temp_dir, &session_id, "msg_003", "bash", "running", None).await;
+        fs::write(
+            temp_dir.path().join("storage/part/msg_003/prt_msg_003.json"),
+            failed_tool_part("prt_msg_003", &session_id, "msg_003").to_string(),
+        )
+        .await
+        .expect("fail the call");
+        let mut watcher = OpenCodeSessionWatcher::new(session_path);
+        let json = crate::session_watchers::read_complete_session_file(&mut watcher)
+            .await
+            .expect("read the 1.1.x store");
+        append_test_log(&log, &format!("json={json:#?}"));
+
+        for (layout, events) in [("sqlite", &sqlite), ("1.1.x json", &json)] {
+            let results: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.entry_type {
+                    SessionEntryType::ToolResult {
+                        tool_id,
+                        content,
+                        is_error,
+                    } => Some((tool_id.as_str(), content.as_str(), *is_error)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                results,
+                vec![("call_failed", "Error: command exited with code 1", true)],
+                "{layout}: the failure message is the failed result; log {}",
+                log.display()
+            );
+            assert_eq!(
+                tool_pairs(events),
+                vec![("call_failed".to_string(), true, true)],
+                "{layout}: the failed call is still a call with its result; log {}",
+                log.display()
+            );
+        }
     }
 
     #[tokio::test]

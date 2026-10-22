@@ -436,13 +436,16 @@ fn event_kind(event: &SessionFileEvent, orphan: bool) -> RecordKind {
     }
 }
 
-/// The best kind of a record that produced events of `a` and `b`: one event
-/// that reaches the timeline accounts for the record.
+/// The kind of a record that produced events of `a` and `b`: one event that
+/// reaches the timeline accounts for the record. An orphan tool result
+/// reaches it too, and outranks a converted event, so that the orphans a
+/// multi-block record holds (one of several results) are still counted
+/// apart (FSA2 round C2).
 fn better(a: RecordKind, b: RecordKind) -> RecordKind {
     let rank = |kind| match kind {
-        RecordKind::Converted => 0,
-        RecordKind::Unknown => 1,
-        RecordKind::OrphanToolResult => 2,
+        RecordKind::OrphanToolResult => 0,
+        RecordKind::Converted => 1,
+        RecordKind::Unknown => 2,
         _ => 3,
     };
     if rank(b) < rank(a) { b } else { a }
@@ -1033,6 +1036,53 @@ mod tests {
             !RecordKind::OrphanToolResult.is_unaccounted(),
             "the AHR keeps an orphan result"
         );
+    }
+
+    /// FSA2 round C2: a record with several results, of which one pairs with
+    /// its call and one with nothing, still counts as an orphan tool result.
+    /// The paired result accounts for the record in the AHR, but so does the
+    /// orphan, and the audit counts orphans apart; ranking the record as
+    /// converted would hide the orphan.
+    #[test]
+    fn a_record_with_a_paired_and_an_orphan_result_counts_as_an_orphan() {
+        let lines = [
+            r#"{"type":"assistant","uuid":"a1","parentUuid":null,"ids":["toolu_seen"]}"#,
+            r#"{"type":"user","uuid":"r1","parentUuid":"a1","ids":["toolu_seen","toolu_gone"]}"#,
+        ];
+        let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let structure = scan_jsonl(SessionFileAgent::ClaudeCode, input.as_bytes())
+            .expect("scan synthetic input");
+        let result = |id: &str| {
+            event(
+                SessionEntryType::ToolResult {
+                    tool_id: id.into(),
+                    content: String::new(),
+                    is_error: false,
+                },
+                lines[1],
+            )
+        };
+        let session = session(
+            vec![
+                event(
+                    SessionEntryType::ToolUse {
+                        tool_name: "Bash".into(),
+                        tool_id: Some("toolu_seen".into()),
+                        args: serde_json::Value::Null,
+                    },
+                    lines[0],
+                ),
+                result("toolu_seen"),
+                result("toolu_gone"),
+            ],
+            vec![2],
+            vec![],
+        );
+        let (counts, classes) = account_records(Some(&structure), &session);
+        assert_eq!(counts.get(&RecordKind::OrphanToolResult), Some(&1));
+        assert_eq!(counts.get(&RecordKind::Converted), Some(&1));
+        let signatures: Vec<&str> = classes.iter().map(|class| class.signature.as_str()).collect();
+        assert_eq!(signatures, vec!["type=user call=absent"]);
     }
 
     #[test]

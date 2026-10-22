@@ -210,6 +210,9 @@ impl CodexSessionEventParser {
             environment_cwd,
             ..
         } = projected?;
+        // Numbered before the held-header rule moves a header: a header keeps
+        // its place in its own record, whichever record releases it.
+        super::number_record_parts(&mut events);
 
         let mut cwd_filled = false;
         if let (Some(cwd), Some(header)) = (environment_cwd, self.held_header.as_mut()) {
@@ -2375,6 +2378,23 @@ mod tests {
                 events[1].entry_type
             ),
         }
+    }
+
+    /// A `local_shell_call` yields its call and its result at one offset; the
+    /// parser numbers them by their place in the record, so a consumer that
+    /// de-duplicates by offset and place keeps both (FSA2 round C2).
+    #[test]
+    fn test_parser_numbers_the_events_of_one_record() {
+        let mut parser = CodexSessionEventParser::new(0);
+        let line = make_shell_call("ls", "files") + "\n";
+        let projected = parser.parse_new_content(line.as_bytes());
+        let events = match projected.as_slice() {
+            [Ok(events)] => events,
+            other => panic!("one projected record expected: {other:?}"),
+        };
+        let places: Vec<_> =
+            events.iter().map(|event| (event.file_offset, event.record_part)).collect();
+        assert_eq!(places, vec![(0, 0), (0, 1)], "{events:#?}");
     }
 
     #[test]

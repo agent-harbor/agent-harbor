@@ -378,12 +378,43 @@ import audit found ~120 unpaired results in 2.1.170–2.1.300 (mostly 2.1.220)
 on four hosts; its signatures now say whether the call is absent
 (`call=absent`), in a block the reader did not convert
 (`call=unread-block`), or converted and already paired with another result
-(`call=already-paired`, a duplicate result). The reader converts only the
-first `tool_use` of an assistant record, so a record with several calls
-would show as
-`call=unread-block`. It also converts only the first `tool_result` of a user
-record; a second one is lost without a trace in the audit. No transcript
-on that host holds either shape.
+(`call=already-paired`, a duplicate result). Until FSA2 round C2 the reader
+converted only the first `tool_use` of an assistant record and the first
+`tool_result` of a user record, so a record with several calls showed as
+`call=unread-block`; it now converts every block (next section), so that
+marker means a reader defect.
+
+### Records with several content blocks
+
+`message.content` is the Messages API's content array, and nothing in the
+format limits a record to one block. Claude Code 2.1 writes each block of
+an assistant turn as a record of its own, chained by `parentUuid` (in the
+2.1.280 and 2.1.300 transcripts of one host, 351 files: every assistant
+record holds one block: text, thinking or `tool_use`). It still writes a
+user record that holds a `tool_result` followed by a `text` block (9
+records there; record structure only, counted with `jq`). Older versions
+and other writers of the format put a whole turn in one record: thinking,
+text and several `tool_use` blocks in one assistant record, and every
+result of the turn, with any text, in one user record.
+
+Agent Harbor's reader (`session_watchers/claude_code.rs`) turns every block
+of a record into an event, in block order: each `tool_use` is a call, each
+`tool_result` a result (with its `is_error`), a `thinking` block a thinking
+message, and text a user or agent message. Adjacent text blocks join into
+one message, as do adjacent thinking blocks. A thinking block with no text
+is not an event: Claude Code 2.1 redacts most thinking, keeping only its
+`signature` (20,571 of 21,570 thinking blocks on that host). A block of a
+kind the reader does not know (an image, say) is not an event either. A
+record that yields no event keeps its old shape: an empty agent message for
+an assistant record, an unknown entry for a user record. The events of one
+record share its file offset and are numbered by their place in it
+(`SessionFileEvent::record_part`). The causal gate holds and releases a
+record's events together, before the records that hang from it. Until
+FSA2 round C2 the reader kept only the first call or result of a record,
+or only its text when it held no call or result, and dropped every
+thinking block. Agent Harbor's own Claude Code writer writes one block per
+record and no thinking, so a conversion back to Claude Code keeps the
+conversation in the shape Claude Code 2.1 writes.
 
 ## Non-message records
 

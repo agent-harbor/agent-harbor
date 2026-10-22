@@ -530,6 +530,18 @@ timestamps never run backwards. Conformance: a transcript whose child batch
 physically precedes its parent batch, delivered in a single write, MUST be
 forwarded parent-batch-first.
 
+The gate's unit is the **record**, not the event. One record can produce
+several events — a Claude Code record holding thinking, text and several
+`tool_use` blocks, or several `tool_result` blocks — and the gate holds
+them together and releases them together, in the record's own order,
+before any record that hangs from it. Released one at a time, a child
+record would overtake its parent's later blocks. The events of one record
+share its file offset and carry their place in it (`record_part`); a
+consumer that de-duplicates events across reads keys them by both.
+Conformance: a held record of several events, released by its late
+parent, MUST be forwarded whole and in block order, between its parent
+and its children.
+
 **Ending a watch: stop, then drain until the channel closes.** The bounded
 hold is for a session that is still running. When a consumer ends a watch —
 the recorder after the recorded process exits, the in-VM recording's final

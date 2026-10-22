@@ -449,6 +449,20 @@ pub enum ClaudeContentBlock {
         is_error: bool,
     },
 
+    /// The model's extended thinking. Claude Code 2.1 writes most of these
+    /// with an empty `thinking` (the text redacted, only its `signature`
+    /// kept); a reader converts only a non-empty one. Both fields default so
+    /// that an unexpected shape never makes the whole record unparsable.
+    #[serde(rename = "thinking")]
+    Thinking {
+        /// The thinking text; empty when redacted.
+        #[serde(default)]
+        thinking: String,
+        /// The provider's signature over the thinking, kept for a resume.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+
     /// Claude Code can add provider-specific bookkeeping blocks. They are not
     /// conversation evidence for AHR agreement, but they must not make current
     /// production session files unparsable.

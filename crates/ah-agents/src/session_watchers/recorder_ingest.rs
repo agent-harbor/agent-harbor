@@ -2610,9 +2610,13 @@ fn native_session_file_event_to_api_event_with_tool_name(
             content,
             is_error,
         } => {
-            let (tool_name, execution_id) = correlated_tool_name
-                .map(|name| (name.to_owned(), tool_id.clone()))
-                .unwrap_or_else(|| split_native_tool_result_id(tool_id));
+            // A result whose call this projection has not seen names no tool.
+            // Its ID is kept whole: no reader puts a tool name into a result's
+            // ID (OpenCode's `<tool>:<callID>` went in FSA2 round C), and the
+            // IDs that hold a `:` (AntiGravity's `agy:<step>:<ordinal>`) do not
+            // start with one.
+            let tool_name = correlated_tool_name.unwrap_or(ah_core::UNNAMED_TOOL).to_owned();
+            let execution_id = tool_id.clone();
             let status = if *is_error {
                 SessionToolStatus::Failed
             } else {
@@ -2647,15 +2651,6 @@ fn native_session_file_event_to_api_event_with_tool_name(
         }
         SessionEntryType::SessionHeader { .. } | SessionEntryType::Unknown { .. } => None,
     }
-}
-
-fn split_native_tool_result_id(tool_id: &str) -> (String, String) {
-    if let Some((tool_name, execution_id)) = tool_id.split_once(':') {
-        if !tool_name.is_empty() && !execution_id.is_empty() {
-            return (tool_name.to_owned(), execution_id.to_owned());
-        }
-    }
-    ("unknown".to_owned(), tool_id.to_owned())
 }
 
 fn truncate_native_session_text(value: &str, max_chars: usize) -> String {
@@ -5701,11 +5696,62 @@ mod tests {
             "correlated projection changed tool identity; {}",
             log.failure_hint()
         );
+        // The call took its result, so the duplicate pairs with nothing: it
+        // keeps its ID whole and names no tool (FSA2 round C2; before, the
+        // ID was split at its first `:` into tool `agy` and ID `7:0`).
         anyhow::ensure!(
-            duplicate_name == "agy" && duplicate_id == "7:0",
+            duplicate_name == ah_core::UNNAMED_TOOL && duplicate_id == tool_id,
             "completed tool state was retained after the result; {}",
             log.failure_hint()
         );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// FSA2 round C2: a result whose call the projection has not seen keeps
+    /// its tool ID whole and names no tool. No reader writes a tool name into
+    /// a result's ID any more (OpenCode's `<tool>:<callID>` went in round C),
+    /// and the IDs that do hold a `:`, AntiGravity's positional
+    /// `agy:<step>:<ordinal>`, have no tool name in them: splitting one made
+    /// a tool `agy` with execution ID `3:0`.
+    #[test]
+    fn an_uncorrelated_result_keeps_its_id_and_names_no_tool() -> Result<()> {
+        let log = RecorderIngestTestLog::new("uncorrelated-result-keeps-its-id")?;
+        for (agent, tool_id) in [
+            (AgentType::AntiGravity, "agy:3:0"),
+            (AgentType::AntiGravity, "agy:unknown:1"),
+            (AgentType::ClaudeCode, "toolu_01"),
+            (AgentType::OpenCode, "call_abc"),
+        ] {
+            let result = SessionFileEvent::new(
+                "uncorrelated-result".to_owned(),
+                SessionEntryType::ToolResult {
+                    tool_id: tool_id.to_owned(),
+                    content: "output".to_owned(),
+                    is_error: false,
+                },
+                0,
+                agent.clone(),
+            );
+            let stateless = native_session_file_event_to_api_event(&result);
+            let projected = NativeSessionApiProjector::default().project(&result);
+            for (route, event) in [("stateless", stateless), ("projector", projected)] {
+                let Some(ah_rest_api_contract::SessionEvent::ToolResult(event)) = event else {
+                    anyhow::bail!(
+                        "{route} {tool_id}: not a tool result; {}",
+                        log.failure_hint()
+                    );
+                };
+                let name = String::from_utf8(event.tool_name)?;
+                let id = String::from_utf8(event.tool_execution_id)?;
+                log.append(format!("{agent:?} {route} {tool_id} -> {name} {id}"))?;
+                anyhow::ensure!(
+                    name == ah_core::UNNAMED_TOOL && id == tool_id,
+                    "{route} {tool_id}: projected as tool {name:?}, ID {id:?}; {}",
+                    log.failure_hint()
+                );
+            }
+        }
         log.append("result=ok")?;
         Ok(())
     }

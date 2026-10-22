@@ -767,3 +767,234 @@ async fn stop_and_drain_delivers_what_the_live_causal_gate_holds() {
     );
     assert_eq!(conversation(&events), ["user:first", "user:held"]);
 }
+
+// --- FSA2 round C2: Claude Code records with several content blocks --------
+
+/// Every event a read yields, with what tells the blocks of one record apart:
+/// thinking from text, a failed result from a successful one, and each call
+/// and result by its ID.
+fn blocks(events: &[SessionFileEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match &event.entry_type {
+            SessionEntryType::UserMessage { content } => Some(format!("user:{content}")),
+            SessionEntryType::AgentMessage {
+                content,
+                is_thinking,
+            } if !content.is_empty() => Some(if *is_thinking {
+                format!("thinking:{content}")
+            } else {
+                format!("assistant:{content}")
+            }),
+            SessionEntryType::ToolUse {
+                tool_name, tool_id, ..
+            } => Some(format!(
+                "call:{tool_name}:{}",
+                tool_id.as_deref().unwrap_or_default()
+            )),
+            SessionEntryType::ToolResult {
+                tool_id,
+                content,
+                is_error,
+            } => Some(format!(
+                "{}:{tool_id}:{content}",
+                if *is_error { "failed" } else { "result" }
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A turn whose records each hold several content blocks, as Claude Code
+/// before 2.1 and other writers of the format (the Messages API's own shape)
+/// write them, and as Claude Code 2.1 still writes a user record that
+/// follows a tool result with text: an assistant record with a thinking
+/// block, text and two calls, and a user record with both results (the second
+/// a failure) and a line of text. Synthetic; only the structure is real.
+/// Returns `(prompt, calls, results, answer)`.
+fn claude_multi_block_turn() -> [serde_json::Value; 4] {
+    let session = "00000000-0000-4000-8000-0000000000c2";
+    let record = |kind: &str, uuid: &str, parent: Option<&str>, content: serde_json::Value| {
+        json!({
+            "parentUuid": parent, "isSidechain": false, "userType": "external",
+            "cwd": "/work/project", "sessionId": session, "version": "2.0.15",
+            "type": kind, "message": {"role": kind, "content": content},
+            "uuid": uuid, "timestamp": "2026-10-01T10:00:00.000Z"
+        })
+    };
+    [
+        record("user", "c2-prompt", None, json!("Compare the two files.")),
+        record(
+            "assistant",
+            "c2-calls",
+            Some("c2-prompt"),
+            json!([
+                {"type": "thinking", "thinking": "Both files are needed.", "signature": "sig"},
+                {"type": "text", "text": "Reading both."},
+                {"type": "tool_use", "id": "toolu_c2_a", "name": "Read", "input": {"file_path": "a.txt"}},
+                {"type": "tool_use", "id": "toolu_c2_b", "name": "Read", "input": {"file_path": "b.txt"}}
+            ]),
+        ),
+        record(
+            "user",
+            "c2-results",
+            Some("c2-calls"),
+            json!([
+                {"type": "tool_result", "tool_use_id": "toolu_c2_a", "content": "alpha"},
+                {"type": "tool_result", "tool_use_id": "toolu_c2_b", "content": "no such file", "is_error": true},
+                {"type": "text", "text": "Use the first one."}
+            ]),
+        ),
+        record(
+            "assistant",
+            "c2-answer",
+            Some("c2-results"),
+            json!([{"type": "text", "text": "Done."}]),
+        ),
+    ]
+}
+
+/// What the multi-block turn converts to: every block, in block order, each
+/// record after the record it hangs from.
+const MULTI_BLOCK_TURN: [&str; 9] = [
+    "user:Compare the two files.",
+    "thinking:Both files are needed.",
+    "assistant:Reading both.",
+    "call:Read:toolu_c2_a",
+    "call:Read:toolu_c2_b",
+    "result:toolu_c2_a:alpha",
+    "failed:toolu_c2_b:no such file",
+    "user:Use the first one.",
+    "assistant:Done.",
+];
+
+/// A complete read yields every block of a record, in block order, and the
+/// causal gate keeps a record's blocks together when it puts the records in
+/// order: the calls and results are on disk before the prompt they hang from.
+#[tokio::test]
+async fn c2_complete_read_yields_every_block_of_every_record_in_order() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("multi-block.jsonl");
+    let [prompt, calls, results, answer] = claude_multi_block_turn();
+    write_jsonl(&path, &[calls, results, prompt, answer]);
+
+    let events = read_all(ClaudeCodeSessionWatcher::new(path)).await;
+
+    assert_eq!(blocks(&events), MULTI_BLOCK_TURN);
+}
+
+/// A live watcher holds a multi-block record whose parent has not reached
+/// the file yet, and releases all of its blocks, in block order, when the
+/// parent arrives, before the records that hang from it.
+#[tokio::test]
+async fn c2_live_watcher_releases_every_block_of_a_held_record_in_order() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("multi-block-live.jsonl");
+    let [prompt, calls, results, answer] = claude_multi_block_turn();
+    write_jsonl(&path, &[calls, results]);
+    let mut watcher = ClaudeCodeSessionWatcher::new(path.clone());
+    let mut rx = watcher.start(false).await.expect("start");
+    tokio::time::timeout(HANG_GUARD, async {
+        while !watcher.has_read_to_end() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the live watcher reads the file");
+    assert!(
+        rx.try_recv().is_err(),
+        "records whose parent has not arrived are held"
+    );
+
+    let mut text = String::new();
+    for record in [&prompt, &answer] {
+        text.push_str(&record.to_string());
+        text.push('\n');
+    }
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("open");
+    std::io::Write::write_all(&mut file, text.as_bytes()).expect("append the prompt");
+    drop(file);
+    let appended = std::time::Instant::now();
+
+    // Caught up: every byte read and nothing held. The prompt released the
+    // held records; nothing waited for the hold limit or for `stop`.
+    tokio::time::timeout(HANG_GUARD, async {
+        while !(watcher.has_read_to_end() && watcher.is_caught_up()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the watcher reads the parent and releases what it held");
+    assert!(
+        appended.elapsed() < super::CAUSAL_HOLD_LIMIT,
+        "the parent released the held records; the hold limit did not"
+    );
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    let after_stop = super::stop_and_drain(&mut watcher, &mut rx).await.expect("stop");
+    assert!(
+        blocks(&after_stop).is_empty(),
+        "nothing was left for `stop` to release: {after_stop:?}"
+    );
+
+    assert_eq!(blocks(&events), MULTI_BLOCK_TURN);
+}
+
+/// A live watcher that sees a multi-block record half written converts none
+/// of its blocks until the line is complete, and then converts all of them,
+/// in block order, once.
+#[tokio::test]
+async fn c2_live_watcher_converts_a_partly_written_multi_block_record_once_whole() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("multi-block-partial.jsonl");
+    let [prompt, calls, results, answer] = claude_multi_block_turn();
+    let calls = calls.to_string();
+    let (head, tail) = calls.split_at(calls.len() / 2);
+    std::fs::write(&path, format!("{prompt}\n{head}")).expect("write a partial record");
+    let mut watcher = ClaudeCodeSessionWatcher::new(path.clone());
+    let mut rx = watcher.start(false).await.expect("start");
+
+    let mut events = Vec::new();
+    tokio::time::timeout(HANG_GUARD, async {
+        while events.is_empty() {
+            match rx.recv().await {
+                Some(event) => events.push(event),
+                None => panic!("the watcher stopped"),
+            }
+        }
+    })
+    .await
+    .expect("the live watcher delivers the complete prompt");
+    tokio::time::sleep(SETTLE).await;
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert_eq!(
+        blocks(&events),
+        [MULTI_BLOCK_TURN[0]],
+        "no block of a half-written record is converted"
+    );
+
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("open");
+    std::io::Write::write_all(
+        &mut file,
+        format!("{tail}\n{results}\n{answer}\n").as_bytes(),
+    )
+    .expect("finish the record");
+    drop(file);
+    tokio::time::timeout(HANG_GUARD, async {
+        while !(watcher.has_read_to_end() && watcher.is_caught_up()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the watcher reads the rest");
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    events.extend(super::stop_and_drain(&mut watcher, &mut rx).await.expect("stop"));
+
+    assert_eq!(blocks(&events), MULTI_BLOCK_TURN);
+}
