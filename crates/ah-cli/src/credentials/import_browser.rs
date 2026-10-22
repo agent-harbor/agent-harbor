@@ -679,6 +679,11 @@ fn render(outcomes: &[Outcome], json_output: bool) -> Result<()> {
 /// Convert a bundle's cookies into writable Chromium cookies (plaintext, for a
 /// `--password-store=basic` managed profile).
 fn bundle_cookies(bundle: &SessionBundle) -> Vec<Cookie> {
+    // A cookie with a null creation time makes Chromium's network service reject the
+    // cookie-access report and restart (observed: "Invalid message ...
+    // CookieAccessObserver", after which requests stall). The source capture
+    // carries no creation time, so stamp the import time.
+    let now = Utc::now().timestamp();
     bundle
         .cookies
         .iter()
@@ -699,8 +704,8 @@ fn bundle_cookies(bundle: &SessionBundle) -> Vec<Cookie> {
                 "None" => SameSite::None,
                 _ => SameSite::Lax,
             },
-            created: 0,
-            last_accessed: 0,
+            created: now,
+            last_accessed: now,
         })
         .collect()
 }

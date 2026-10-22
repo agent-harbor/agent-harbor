@@ -424,6 +424,84 @@ fn e2e_import_selector_and_refresh_round_trip() {
     );
 }
 
+/// Read `(creation_utc, last_access_utc)` of a `(host, name)` cookie from a
+/// managed store, in Chromium's microseconds since 1601.
+fn read_cookie_times(store: &Path, host: &str, name: &str) -> Option<(i64, i64)> {
+    let conn = Connection::open(store).ok()?;
+    conn.query_row(
+        "SELECT creation_utc, last_access_utc FROM cookies WHERE host_key = ?1 AND name = ?2",
+        rusqlite::params![host, name],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )
+    .ok()
+}
+
+/// Regression for `issues/2026-10-22-imported-browser-cookies-carry-a-null-
+/// creation-time-and-restart-chromiums-network-service.org`: the source cookies
+/// here carry `creation_utc = 0` (as a capture without a creation time does),
+/// and a real Chromium restarts its network service on such a cookie. The import
+/// and the refresh must therefore write an import-time stamp, never zero. Fails
+/// if `bundle_cookies` goes back to `created: 0`.
+#[test]
+fn e2e_imported_and_refreshed_cookies_carry_a_nonzero_creation_time() {
+    let fixture = TempDir::new().unwrap();
+    let decoy = TempDir::new().unwrap();
+    let ah_home = TempDir::new().unwrap();
+    let profiles = TempDir::new().unwrap();
+    build_two_claude_profiles(fixture.path());
+
+    // The fixture really has the null creation time the bug needs.
+    let source = chrome_dir(fixture.path()).join("Default/Network/Cookies");
+    assert_eq!(
+        read_cookie_times(&source, ".claude.ai", "sessionKey"),
+        Some((0, 0))
+    );
+
+    let before = (chrono::Utc::now().timestamp() + CHROMIUM_EPOCH_OFFSET) * 1_000_000;
+    let output = ah(decoy.path(), ah_home.path(), profiles.path())
+        .args([
+            "credentials",
+            "import",
+            "--from-browser",
+            "Chrome:Default",
+            "--browser-home",
+        ])
+        .arg(fixture.path())
+        .output()
+        .expect("run ah");
+    let _log = FailureLog::write("creation-time-import", &output);
+    assert!(
+        output.status.success(),
+        "import failed: {:?}",
+        output.status
+    );
+    let store = profile_cookie_store(profiles.path(), "claude-personal").unwrap();
+    let assert_stamped = |phase: &str| {
+        let (created, accessed) = read_cookie_times(&store, ".claude.ai", "sessionKey")
+            .unwrap_or_else(|| panic!("{phase}: cookie missing"));
+        let after = (chrono::Utc::now().timestamp() + CHROMIUM_EPOCH_OFFSET) * 1_000_000;
+        for (label, value) in [("creation_utc", created), ("last_access_utc", accessed)] {
+            assert!(
+                (before - 1_000_000..=after + 1_000_000).contains(&value),
+                "{phase}: {label} {value} is not an import-time stamp in [{before}, {after}]"
+            );
+        }
+    };
+    assert_stamped("import");
+
+    let output = ah(decoy.path(), ah_home.path(), profiles.path())
+        .args(["credentials", "import", "--from-browser", "--refresh"])
+        .output()
+        .expect("run ah");
+    let _log2 = FailureLog::write("creation-time-refresh", &output);
+    assert!(
+        output.status.success(),
+        "refresh failed: {:?}",
+        output.status
+    );
+    assert_stamped("refresh");
+}
+
 /// Copy a directory tree (the test's way to clone a managed profile).
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
