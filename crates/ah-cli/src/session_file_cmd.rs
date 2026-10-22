@@ -2556,8 +2556,16 @@ pub(crate) fn keep_one_copy_per_agy_conversation(
     (files, dropped)
 }
 
+/// `path` with symlinks resolved, else `path` as given.
+///
+/// `dunce::canonicalize`, as the AntiGravity resolver in `ah-agents`
+/// (`agy_session::source`) canonicalizes: on Windows `std::fs::canonicalize`
+/// returns the `\\?\C:\…` verbatim spelling, so the two halves of discovery
+/// would key and report one file under two spellings, and a store reported
+/// as itself would reach the operator as a `\\?\` path. Elsewhere the two are
+/// identical (<https://docs.rs/dunce>).
 fn canonical_or_self(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn should_skip_discovery_dir(path: &Path) -> bool {
