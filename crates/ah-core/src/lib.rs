@@ -40,6 +40,9 @@ pub mod mitmproxy_parser;
 pub mod nodejs_interpreter;
 pub mod observed_events;
 pub mod onboard;
+// Path forms of every OS, read lexically on any host: a transcript's working
+// directory is classified by the form it was written in.
+pub mod path_forms;
 pub mod push;
 pub mod recorder_control;
 pub mod remote_branches_enumerator;
