@@ -3689,9 +3689,12 @@ mod tests {
     fn gemini_watch_root_and_metadata_follow_current_project_registry() -> Result<()> {
         let log = RecorderIngestTestLog::new("gemini-current-project-registry-metadata")?;
         let temp = tempfile::TempDir::new().context("create Gemini metadata fixture")?;
-        let home = temp.path().join("home");
-        let workspace = temp.path().join("workspace");
-        let foreign_workspace = temp.path().join("foreign-workspace");
+        // The ingest accepts only canonical paths (a link anywhere on the way
+        // is refused), and the temp root may sit behind one (macOS `/tmp`).
+        let root = dunce::canonicalize(temp.path()).context("canonicalize the fixture root")?;
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        let foreign_workspace = root.join("foreign-workspace");
         std::fs::create_dir_all(&home).context("create Gemini fixture home")?;
         std::fs::create_dir(&workspace).context("create Gemini fixture workspace")?;
         std::fs::create_dir(&foreign_workspace).context("create foreign Gemini workspace")?;
@@ -3752,8 +3755,11 @@ mod tests {
 
         let log = RecorderIngestTestLog::new("gemini-linked-special-ownership-rejection")?;
         let temp = tempfile::TempDir::new().context("create Gemini link fixture")?;
-        let home = temp.path().join("home");
-        let workspace = temp.path().join("workspace");
+        // The ingest accepts only canonical paths (a link anywhere on the way
+        // is refused), and the temp root may sit behind one (macOS `/tmp`).
+        let root = dunce::canonicalize(temp.path()).context("canonicalize the fixture root")?;
+        let home = root.join("home");
+        let workspace = root.join("workspace");
         std::fs::create_dir_all(&home).context("create Gemini link home")?;
         std::fs::create_dir(&workspace).context("create Gemini link workspace")?;
         let project = write_gemini_project_state(&home, &workspace, "workspace")?;
@@ -3776,13 +3782,13 @@ mod tests {
             log.failure_hint()
         );
 
-        let hard_link_path = temp.path().join("gemini-session-hard-link");
+        let hard_link_path = root.join("gemini-session-hard-link");
         std::fs::hard_link(&session, &hard_link_path).context("create Gemini hard link")?;
         let hard_link_rejected = !matches(&session);
         std::fs::remove_file(&hard_link_path).context("remove Gemini hard link")?;
 
         let marker = project.join(".project_root");
-        let external_marker = temp.path().join("external-project-root");
+        let external_marker = root.join("external-project-root");
         std::fs::write(
             &external_marker,
             workspace.canonicalize()?.as_os_str().as_bytes(),
@@ -3795,7 +3801,7 @@ mod tests {
         std::fs::write(&marker, workspace.canonicalize()?.as_os_str().as_bytes())
             .context("restore Gemini project marker")?;
 
-        let external_session = temp.path().join("external-session.jsonl");
+        let external_session = root.join("external-session.jsonl");
         std::fs::copy(&session, &external_session).context("copy external Gemini session")?;
         std::fs::remove_file(&session).context("remove owned Gemini session")?;
         symlink(&external_session, &session).context("link Gemini session source")?;
@@ -3963,9 +3969,12 @@ mod tests {
             ]),
         );
         let temp = tempfile::TempDir::new().context("create Qwen metadata fixture")?;
-        let workspace = temp.path().join("workspace.with-punctuation");
-        let foreign_workspace = temp.path().join("foreign-workspace");
-        let runtime = temp.path().join("runtime");
+        // The ingest accepts only canonical paths (a link anywhere on the way
+        // is refused), and the temp root may sit behind one (macOS `/tmp`).
+        let root = dunce::canonicalize(temp.path()).context("canonicalize the fixture root")?;
+        let workspace = root.join("workspace.with-punctuation");
+        let foreign_workspace = root.join("foreign-workspace");
+        let runtime = root.join("runtime");
         std::fs::create_dir(&workspace).context("create Qwen fixture workspace")?;
         std::fs::create_dir(&foreign_workspace).context("create foreign Qwen workspace")?;
         let session_id = uuid::Uuid::new_v4();
@@ -4031,8 +4040,11 @@ mod tests {
 
         let log = RecorderIngestTestLog::new("qwen-source-identity-rejection")?;
         let temp = tempfile::TempDir::new().context("create Qwen source fixture")?;
-        let workspace = temp.path().join("workspace");
-        let runtime = temp.path().join("runtime");
+        // The ingest accepts only canonical paths (a link anywhere on the way
+        // is refused), and the temp root may sit behind one (macOS `/tmp`).
+        let root = dunce::canonicalize(temp.path()).context("canonicalize the fixture root")?;
+        let workspace = root.join("workspace");
+        let runtime = root.join("runtime");
         std::fs::create_dir(&workspace).context("create Qwen source workspace")?;
         let session_id = uuid::Uuid::new_v4();
         let session = write_qwen_session(
@@ -4066,13 +4078,13 @@ mod tests {
         )
         .context("capture Qwen source proof")?;
 
-        let hard_link = temp.path().join("qwen-session-hard-link");
+        let hard_link = root.join("qwen-session-hard-link");
         std::fs::hard_link(&session, &hard_link).context("create Qwen session hard link")?;
         let hard_link_rejected = !matches(&session);
         std::fs::remove_file(&hard_link).context("remove Qwen session hard link")?;
 
         let original = std::fs::read(&session).context("read Qwen source")?;
-        let external = temp.path().join("external-qwen-session.jsonl");
+        let external = root.join("external-qwen-session.jsonl");
         std::fs::write(&external, &original).context("write external Qwen source")?;
         std::fs::remove_file(&session).context("remove Qwen source before symlink")?;
         symlink(&external, &session).context("link Qwen source")?;
