@@ -2,8 +2,8 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA2 (nixos-ci-bare-002): a synthetic fixture, a failing test and a fix for each of FSA1's classes 1–11 (class 12 is FSA6's), then re-run the audit (high-mem-server included); FSA2m (m4) and FSA2w (eli-pc) can start; FSA3 continues on gpu-server-002
-:last_updated: 2026-10-21
+:next_steps: FSA2 (nixos-ci-bare-002): a synthetic fixture, a failing test and a fix for each of FSA1's classes 1–11 (class 12 is FSA6's), then re-run the audit (high-mem-server included); FSA2m (m4) and FSA2w (eli-pc) can start; FSA3 completed (the audit's AHR phase now runs its pipeline, session_import::convert_native_read); FSA4 (import registration with the native-file check and parent_native_session_id resolution, session_import token in both deployment modes) next on gpu-server-002, then FSA5
+:last_updated: 2026-10-22
 :current_milestone: FSA2
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
 :END:
@@ -1688,30 +1688,228 @@ binaries 65 of 65, =ah-cli= lib filters 455 of 456 (the 1 known), clippy
 
 ** FSA3: Faithful import to AHR
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: FSA0
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] =import_native_session_file_to_ahr= / =write_timeline_to_ahr= keep
+- [x] =import_native_session_file_to_ahr= / =write_timeline_to_ahr= keep
   everything Fleet-Session-Archive.md Goal 3 lists. Today the import keeps
   only a synthesized =SessionInfo= stamped =now()=; it must keep:
   - the original timestamps on every record;
   - cwd, git branch, agent, agent version and model;
   - the parent session of a sub-agent transcript;
   - origin host, native session id, native path and =converter_version=.
-- [ ] Tool calls and tool results are kept in a form the index can read.
+- [x] Tool calls and tool results are kept in a form the index can read.
   Records the converter does not understand become raw AHR records.
-- [ ] Sub-agent transcripts (Claude =subagents/=, Codex forks) are imported
+- [x] Sub-agent transcripts (Claude =subagents/=, Codex forks) are imported
   as their own sessions, linked to the parent through =parent_session_ids=.
 
 *** Verification
 - test_name: just test-rust-package-focused ah-cli --test session_import_fidelity
   file: Justfile
-  description: Synthetic Claude, Codex and AntiGravity sessions (with a sub-agent, an unknown record type and a PR URL in a tool result) import with original timestamps, provenance, parent link, the unknown record carried raw, and the URL present in the AHR
-  status: pending
-  falsifying_mutation: stamping SessionInfo with now() again makes the timestamp assertion fail
+  description: Synthetic Claude, Codex and AntiGravity sessions (with a sub-agent, an unknown record type and a PR URL in a tool result) import with original timestamps, provenance, parent link, the unknown record carried raw, and the URL present in the AHR; and every other format the import reads (Gemini, Qwen, Copilot, Grok, Goose JSONL and sessions.db, OpenCode opencode.db and storage/, an AntiGravity trajectory store) keeps a record that maps to no event and a record of an unknown type raw, with timestamps, provenance (the OpenCode sub-agent's parent included) and the URL
+  status: passing 2026-10-22 (after merging origin/agents e79db663f1); 14 tests run, 14 passed (the three agents, nine *_keeps_every_record formats, prefix stability of every JSONL format over every line prefix plus a partial line, and the CLI JSON result); frames numbered from 1, every payload decodes as SessionEvent, and the server's visit_session_events visits every frame
+  falsifying_mutation: stamping SessionInfo with now() again makes the timestamp assertion fail. Confirmed 2026-10-22: with push_session_info stamping Utc::now(), 13 of 14 tests failed (12 at "frame 1 (the session information) carries the first native record's timestamp", the prefix test at a non-prefix); dropping a record that maps to no event (the watchers' behaviour, None instead of NoSessionEvent in FrameBuilder::push_record) made 11 of 14 fail at "is carried raw once"; both reverted, the file byte-identical
+- test_name: just test-rust-package-focused ah-cli --test session_migration_cli
+  file: Justfile
+  description: Native-Session-Migration's trap and requirement tests still pass with the shared read path made crate-visible
+  status: passing 2026-10-22 (after merging origin/agents); 50 tests run, 50 passed
+- test_name: just test-rust-package-focused ah-cli --test session_file_audit
+  file: Justfile
+  description: FSA1's audit tests still pass with its AHR phase converting through the import pipeline (convert_native_read)
+  status: passing 2026-10-22 (after merging origin/agents); 7 tests run, 7 passed
+- test_name: just test-rust-package-focused ah-agents
+  file: Justfile
+  description: The session watchers whose per-record projections the import now calls stay green
+  status: failing 2026-10-22, 2 of 1645 and none in FSA3 code (1643 passed); the 2 failures (sandbox_integration_tests test_terminal_executor_sandbox_enforcement, test_sandboxed_terminal_with_network_enabled) fail identically on a clean origin/agents worktree and are recorded in issues/2026-10-22-sandbox-integration-tests-run-whichever-ah-is-first-on-path.org
+
+*** Implementation Details
+The pipeline is a new module, =crates/ah-cli/src/session_import.rs=, split so
+that FSA1's audit and FSA6's upload can reuse it:
+- =convert_native_session= returns a =ConvertedSession= and writes nothing:
+  the frames, =ImportProvenance=, =ImportStats=, the =ConversionMode= and
+  =prefix_stable=.
+- =write_frames_to_ahr= writes the frames; =sub_agent_transcripts= finds a
+  Claude Code session's sub-agents.
+- =CONVERTER_VERSION= (1) is defined there, documented: raise it when the
+  frames for the same input change.
+- =import_native_session_file_to_ahr= keeps its signature. A =…_with= form
+  takes =ImportOptions= (agent, origin host). Both import the session and
+  its Claude sub-agents to =<output stem>.subagents/<stem>.ahr=, checking
+  every output path before writing any.
+- =write_timeline_to_ahr= and its =ObservedEventKind= payloads are gone. The
+  JSON result gains =provenance=, =mode=, =prefix_stable=, =stats=,
+  =warnings= and =sub_agents=.
+
+Frames:
+- Every frame is an =AgentEvent= whose payload is =SessionEvent= JSON,
+  numbered from 1.
+- Conversation records map to =UserInput=, =Thought= (thinking carries the
+  live recorder's =session-file:thinking= reasoning), =ToolUse= and
+  =ToolResult=. A tool result is its own frame, with the call's id and
+  tool name, so no later record rewrites an earlier frame.
+- Session information is a =Log= event at =info= level with an =ah_import=
+  object (=record: session_info=). Frame 1 holds converter_version, agent,
+  origin host, native path, native session id, and parent or cwd when the
+  path or database gives them. Later frames carry only the fields a record
+  reveals or changes, so a branch switch is kept.
+- A native record without a mapping is a =Log= event at =debug= level whose
+  message is the record verbatim, with =ah_import= =record: native=, the
+  native type and a reason: =not_json=, =not_understood=,
+  =no_session_event= or =partially_mapped=.
+- The server's readers decode both as ordinary log events, so nothing is
+  skipped, and a URL in an unmapped record reaches FSA5's index.
+- The extra key is ignored by =SessionEvent=, the technique the server's
+  delivery bookkeeping already uses. =ah session export= reads it: session
+  information becomes =SessionInfo=, and raw records are skipped.
+- Timestamps: each record's own, in =ts_ns= and the event's =timestamp=
+  (ms). A record without one takes the latest earlier one, else 0.
+
+Every record, and prefix stability:
+- Every agent is converted record by record, and every record yields its
+  frames or a raw record; there is no watcher-driven conversion left.
+- A session that is one JSONL file (Claude Code, Codex, Gemini, Qwen,
+  Copilot, Grok, an AntiGravity transcript, Goose JSONL) is converted line
+  by line over the covered bytes, up to the last newline, so an unfinished
+  record is left for the next run (=ConversionMode::Lines=,
+  =prefix_stable: true=). A line's frames depend only on it and earlier
+  lines.
+- A store session (Goose =sessions.db=, OpenCode =opencode.db= and the 1.1
+  =storage/= tree, an AntiGravity trajectory =.db= / =.pb=) is converted
+  from its records, read whole in conversation order: the new
+  =ah_agents::session_watchers::store_records= reads SQLite rows column by
+  column and storage files verbatim, and AntiGravity's
+  =trajectory::read_store= renders steps (=ConversionMode::StoreRecords=,
+  =prefix_stable: false=: OpenCode and trajectory stores update records in
+  place, so FSA6 re-imports such a session in full when it changes).
+- Each record is mapped with the agent's own parser, shared with the live
+  watchers: one =CodexSessionEventParser= per conversion, one
+  =AntiGravitySessionWatcher= per conversion through the new =convert_line=
+  (its call pairing is per file since FSA2m), the Gemini, Qwen and Copilot
+  =parse_line= (now public), the Grok and Goose =parse_entry=, and the new
+  =GooseSessionWatcher::project_sqlite_block= and
+  =OpenCodeSessionWatcher::project_part= (a finished call yields its call
+  and its result, paired by =callID=).
+- Claude records are read directly, because the watcher keeps only the
+  first =tool_use= of a message and drops thinking and text next to calls.
+  Every text, thinking, =tool_use= and =tool_result= block is mapped, and a
+  record with any other block is also kept raw. Claude Code's own
+  non-conversational types (=is_claude_record_type=, from FSA2) are
+  =no_session_event=; any other type is =not_understood=.
+- Partial mappings the shared parsers are known to make are kept whole as
+  well (=partially_mapped=): a Gemini message's =thoughts=, a Goose JSONL
+  message with text beside a call or a second call, a Goose row with a
+  block the projection does not model.
+- Copilot's parser returns nothing for every type it does not project,
+  known or not, so such a record is carried as =not_understood=.
+- Grok's =chat_history.jsonl= has no timestamps; the session's
+  =summary.json= gives the id, cwd, model and =created_at=, which stamps
+  the records before the first one with a time of its own.
+
+Review (2026-10-22): before this, every agent but Claude Code, Codex and
+AntiGravity went through its watcher and silently lost what the watcher
+does not project: Gemini =info=/=error=/=warning= and unknown records,
+Qwen =system= records, Copilot lifecycle records, Grok =system= lines,
+Goose =<turn-context>= rows and unmodelled blocks, OpenCode =step-*= /
+=snapshot= / =patch= parts, pending calls, message rows, unparseable part
+files and (in =storage/=) every call's input; Goose and OpenCode frames had
+no timestamps at all. Each is now carried, and a synthetic fixture per
+format pins it (=*_keeps_every_record=).
+
+Sub-agents and parents:
+- A Claude transcript under =<id>/subagents/= has the file stem as its
+  native id and the records' =sessionId= (= the directory) as its parent.
+- A Codex rollout names its parent in =parent_thread_id= or
+  =source.subagent.thread_spawn.parent_thread_id= (=sub_agent=), or in
+  =forked_from_id= (=fork=).
+- AntiGravity has no sub-agent transcripts; =INVOKE_SUBAGENT= stays in the
+  parent as a call and its result.
+- The link is =parent_native_session_id=, since the host knows no server
+  ids. FSA4 resolves it under the same origin and agent to
+  =parent_session_ids=.
+
+Provenance sources:
+- Claude: =cwd=, =gitBranch=, =version=, =message.model= (ignoring
+  =<synthetic>=).
+- Codex: =session_meta= =id=, =cwd=, =cli_version=, =git.branch=, plus
+  =turn_context= =model= and =cwd=.
+- AntiGravity: the conversation database gives the id and cwd; its
+  transcript records no version, model or branch.
+- The origin host defaults to the host name.
+
+Integration with FSA1's audit (merged from =agents= mid-FSA3):
+- The audit's AHR phase (=convert_to_ahr= in
+  =session_file_audit/session_audit.rs=) now runs the import pipeline through
+  =session_import::convert_native_read=, on the same source: the file, or
+  the same session of a SQLite store (=NativeSessionRead::sqlite_session_id=). It compares the
+  frame count with the events read back, replacing the removed
+  =write_timeline_to_ahr=. Parse, provenance, record accounting and index
+  phases are unchanged.
+
+Shared with the server:
+- =session_event_kind_tag= moved from =ah-rest-server/src/ahr_events.rs=
+  to =ah-recorder/src/format.rs=, so the import and the server's event
+  writer tag records alike. Nothing else needed a library crate.
+
+Findings for later milestones:
+- FSA4: the registration must carry =parent_native_session_id= /
+  =parent_relation= and resolve them, and must re-import a session whose
+  conversion is not prefix-stable when it changes.
+- FSA7: =ah session export= of an AHR still maps every =Thought= to thinking
+  and does not pair a =ToolResult= with its =ToolUse=. That affects
+  recorded sessions as much as imported ones, and was left unchanged;
+  recorded in
+  =issues/2026-10-22-session-export-reads-every-thought-as-thinking-and-never-pairs-a-tool-result-with-its-call.org=.
+- Codex rollout records the shared parser rejects (unknown =type=s) and
+  =event_msg= duplicates are kept raw; FSA1's audit counts them by
+  =native_type= / =reason=.
+
+Spec amendments (Fleet-Session-Archive.md):
+- §3 Registration: new bullet "Sub-agents and forks". Why: Goal 3 needs a
+  parent link, the host knows no server ids, and the spec did not say how
+  each format names its parent.
+- §3 Native-file check: every agent is converted record by record and no
+  record is dropped; prefix stability holds for every JSONL session, and a
+  store session (=prefix_stable: false=) is re-imported in full. The covered
+  bytes of a store session are its records as =store_records= reads them,
+  and the OpenCode =storage/= tree is a store. Why: the watchers drop the
+  records they do not project (Goal 3), and stores update records in place.
+- §3 Registration, Sub-agents: OpenCode names a sub-agent's parent in
+  =parent_id= / =parentID=. Why: the conversion now reads it.
+- §3 Upload format: the session's start from a side file (Grok
+  =summary.json=) stamps records before the first timestamped one, and a
+  record a parser silently projects to nothing is =not_understood=
+  (Copilot). Why: Grok records carry no time; Copilot's parser cannot tell
+  known from unknown.
+- §3 Upload format: the frame representation (mapped events, session
+  information and raw records with =ah_import=, the timestamp rule). Why:
+  FSA0 left the representation of unmapped records to FSA3.
+- §3 =converter_version=: names =CONVERTER_VERSION= in
+  =session_import.rs=, value 1. Why: it now exists.
+- §7 Conversion: the new module and anchors. Why: the code moved.
+- Implementation Status: the FSA3 row is ✓.
+- §6 Phases, item 3: the audit's AHR phase converts with the import
+  pipeline (=convert_native_read=). §7 Conversion names the audit as its
+  user. Federated-Session-Search.md §7 item 2: AHR generation is
+  =ah session import= (=session_import.rs=), verified by
+  =session_import_fidelity.rs=. Why: =write_timeline_to_ahr=, which they
+  named, is gone.
+
+*** Key Source Files
+- crates/ah-cli/src/session_import.rs - the import pipeline: conversion, frames, provenance, CONVERTER_VERSION
+- crates/ah-cli/src/session_file_cmd.rs - import_native_session_file_to_ahr(_with), sub-agent outputs, the import-aware AHR reader
+- crates/ah-cli/src/session_cmd.rs - `ah session import` text output
+- crates/ah-cli/tests/session_import_fidelity.rs - FSA3 verification
+- crates/ah-cli/src/session_file_audit/session_audit.rs - the audit's AHR phase, now through convert_native_read
+- crates/ah-agents/src/session_watchers/agy.rs - AntiGravitySessionWatcher::convert_line
+- crates/ah-agents/src/session_watchers/store_records.rs - a store session's records (Goose, OpenCode SQLite and storage/)
+- crates/ah-agents/src/session_watchers/goose.rs - GooseSessionWatcher::project_sqlite_block, public parse_entry
+- crates/ah-agents/src/session_watchers/opencode.rs - OpenCodeSessionWatcher::project_part
+- crates/ah-recorder/src/format.rs - session_event_kind_tag, shared with the server
+- crates/ah-rest-server/src/ahr_events.rs - uses the shared tag mapping
+- specs/Fleet-Session-Archive.md - §3 and §7 amendments
 
 ** FSA4: Server: register imported sessions and upload their recordings
 :PROPERTIES:

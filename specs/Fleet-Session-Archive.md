@@ -41,7 +41,7 @@ so the body is in the session that opened the PR.
 | ---------------------------------------------------------------------- | ------ | --------------------------------------------- |
 | Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21 |
 | Converter fixes found by importing real stores                         | ☐      | Planned (FSA2, FSA2m, FSA2w)                  |
-| Faithful import: provenance metadata, sub-agents, original timestamps  | ☐      | Planned (FSA3)                                |
+| Faithful import: provenance metadata, sub-agents, original timestamps  | ✓      | FSA3                                          |
 | Server: imported-session registration + recording upload               | ☐      | Planned (FSA4)                                |
 | Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                |
 | Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                |
@@ -186,6 +186,27 @@ for each session file:
     carry, so the two merge (Goal 6). A request authenticated with an API
     key carries the device id; one authenticated with an executor token
     takes the executor id from the token and ignores any device id.
+- **Sub-agents and forks** are sessions of their own (Goal 3). The
+  conversion names the parent by its native session id
+  (`parent_native_session_id`, with `parent_relation` `sub_agent` or
+  `fork`), because the importing host does not know server ids. The
+  registration carries it, and the server resolves it under the same
+  `origin_node` and agent to the parent's session id for
+  `parent_session_ids` (FSA4).
+  - Claude Code: a sub-agent's transcript is
+    `<slug>/<session-id>/subagents/agent-<id>.jsonl`. Its records carry the
+    parent's `sessionId`, so the sub-agent's native session id is the file
+    stem (the per-agent path rule, which federated hits also use), and
+    importing a session imports its sub-agent transcripts too.
+  - Codex: every thread is a rollout of its own. A spawned sub-agent's
+    `session_meta` names its parent in `parent_thread_id` or
+    `source.subagent.thread_spawn.parent_thread_id`; a fork names its
+    origin in `forked_from_id`.
+  - AntiGravity writes no sub-agent transcript: the transcript flattens a
+    sub-agent into `INVOKE_SUBAGENT` entries, which stay in the parent.
+  - OpenCode keeps a sub-agent's session as a session of its own whose
+    `session` row (or session file) names the spawning session in
+    `parent_id` (`parentID`).
 - **Native-file check.** It decides between "unchanged", "grown" and
   "rewritten" (Goal 4) without the server ever seeing the native bytes.
   - The _covered bytes_ of a session are the native bytes it is converted
@@ -193,14 +214,30 @@ for each session file:
     are the file's bytes up to and including its last newline, so a record
     still being written is never covered. For a session stored in a
     database that holds many sessions (Goose `sessions.db`, OpenCode
-    `opencode.db`), or in a trajectory store read as the conversation
-    (an AntiGravity `conversations/<id>.db` or the IDE's sealed `.pb`
-    with no transcript), they are the session's records as the parser
-    returns them, serialized as JSON Lines in store order.
+    `opencode.db`), in OpenCode 1.1's `storage/` tree (a session file, its
+    message files and their part files), or in a trajectory store read as
+    the conversation (an AntiGravity `conversations/<id>.db` or the IDE's
+    sealed `.pb` with no transcript), they are the session's records,
+    serialized as JSON Lines in conversation order: each SQLite row column
+    by column, each storage file's text, each trajectory step as rendered
+    (`crates/ah-agents/src/session_watchers/store_records.rs`,
+    `agy_session::trajectory::read_store`).
   - The conversion is prefix-stable: converting a prefix of the covered
     bytes yields a prefix of the frames that converting all of them yields,
     with the same sequence numbers (FSA3). This is what makes "upload the
     frames past `acknowledged_seq`" correct for a grown file.
+    - Every agent is converted record by record with the agent's own
+      parser (the one its live watcher uses), and every record yields its
+      frames or a raw record (Upload format below), so none is dropped.
+    - It holds for every session that is a JSONL file: Claude Code, Codex,
+      Gemini, Qwen, Copilot, Grok, an AntiGravity transcript and Goose's
+      JSONL. The frames of a line depend only on that line and the lines
+      before it (and, for an AntiGravity result that names no call, on the
+      conversation database the pairing consults).
+    - It does not hold for a store session: OpenCode updates part rows in
+      place and a trajectory store rewrites steps. The conversion result
+      says so (`prefix_stable: false`), and such a session is re-imported in
+      full whenever it changes, never appended to (FSA6).
   - The registration request carries `native_len` (u64, the length in bytes
     of the covered bytes now) and `native_sha256` (lowercase hex SHA-256 of
     them). When the client knows the length the server stored for this key
@@ -239,16 +276,51 @@ for each session file:
   - The recording's `AgentEvent` payloads are `SessionEvent` JSON
     (`ah_rest_api_contract::SessionEvent`), the type every reader of
     `events.ahr` on the server decodes. A payload of another type is skipped
-    with a warning. Today `ah session import` writes serialized
-    `ObservedEventKind` payloads, which only the `ah-cli` readers decode, so
-    FSA3 changes the import to write `SessionEvent` payloads. A native
-    record that has no `SessionEvent` mapping is still kept (Goal 3), in a
-    form that the server's readers skip or decode without error.
-- **`converter_version`** is an integer constant defined beside the import
-  pipeline (FSA3) and raised whenever the converter's output changes, so
-  that the server re-imports what an older converter produced. No such
-  constant exists yet. The AHR format version (`AHR_VERSION`) is not a
-  substitute: it changes only with the file format.
+    with a warning. Before FSA3, `ah session import` wrote serialized
+    `ObservedEventKind` payloads, which only the `ah-cli` readers decode.
+
+  The frames of an imported session (FSA3):
+  - Conversation records map to `UserInput`, `Thought` (thinking text with
+    the reasoning `session-file:thinking`, as the live recorder writes it),
+    `ToolUse` and `ToolResult`. A tool result is a frame of its own, with
+    the call's id and tool name, so a later record never rewrites an
+    earlier frame.
+  - Session information is a `Log` event at `info` level. Its payload also
+    has the key `ah_import`, an object with `"record": "session_info"` and
+    the fields: `converter_version`, `agent`, `origin_host`, `native_path`,
+    `native_session_id`, `parent_native_session_id`, `parent_relation`,
+    `cwd`, `git_branch`, `agent_version`, `model`. Frame 1 is always one,
+    with every field known before the first record is read; another follows
+    whenever a record reveals or changes a field, carrying only the changed
+    fields. A branch switch part-way is therefore kept.
+  - A native record without a `SessionEvent` mapping is a `Log` event at
+    `debug` level whose message is the native record verbatim, with
+    `ah_import` `{"record": "native", "native_type", "reason"}`. The reason is
+    `not_json`, `not_understood` (an unknown record type or shape),
+    `no_session_event` (a known record that maps to no event, such as Codex
+    `event_msg` or AntiGravity `SYSTEM_MESSAGE`) or `partially_mapped` (a
+    record with a part that has no mapping, kept whole in addition to its
+    mapped events). The server decodes it as an ordinary log event, so no
+    reader skips it, and its text, a URL included, reaches the index.
+  - `SessionEvent` ignores keys it does not know, so `ah_import` changes
+    nothing for a reader that wants only the event; the server's delivery
+    bookkeeping adds keys the same way. A reader that knows the import reads
+    the key from the raw payload.
+  - Every frame carries its native record's timestamp, in the record's
+    `ts_ns` and in the event's `timestamp` (Unix milliseconds). A record
+    without one takes the latest earlier record's, else the session's start
+    where a side file records it (Grok writes no per-record time; its
+    `summary.json` has `created_at`), and 0 (unknown) otherwise.
+  - A parser that projects a few record types and returns nothing for every
+    other one cannot tell a known record from an unknown one (Copilot's):
+    such a record is carried as `not_understood`.
+
+- **`converter_version`** is the integer constant `CONVERTER_VERSION` in
+  `crates/ah-cli/src/session_import.rs`, beside the import pipeline, and is 1
+  as of FSA3. It is raised whenever the frames a native session converts to
+  change, so that the server re-imports what an older converter produced.
+  The AHR format version (`AHR_VERSION`) is not a substitute: it changes only
+  with the file format.
 - **Authentication.**
   - On a single-user server, the API key the client is configured with for
     that server. The session belongs to the key's user when the key maps to
@@ -468,9 +540,11 @@ still the best way to find their bugs, so:
        keyed, and is a failure; working directory, original timestamps, git
        branch and repository, agent version and sub-agent parent are counted
        where present;
-    3. AHR conversion: the timeline is written as AHR and read back; a write
-       or read failure, or a read-back event count that differs from the
-       timeline's, is a failure;
+    3. AHR conversion: the session is converted by the import pipeline
+       (`convert_native_read`, the conversion `ah session import` writes,
+       FSA3), its frames are written as AHR and read back; a conversion,
+       write or read failure, or a read-back event count that differs from
+       the frame count, is a failure;
     4. index text (§4): the §4 text of the timeline fed to the chat-history
        index builder (`build_session_blind_index`, under a throw-away key);
        text that yields no index entries is a failure.
@@ -621,21 +695,32 @@ names what does not exist yet and the milestone that builds it.
   `crates/ah-cli/src/enroll/control_protocol.rs`. _Not there:_ the
   `session_import` scope and `IssueSessionImportToken` (FSA4); the
   `import-token` control request (FSA6).
-- **Conversion (§3, §6).** All in `crates/ah-cli/src/session_file_cmd.rs`:
-  `read_native_session`, `events_to_timeline`, `write_timeline_to_ahr`,
-  `import_native_session_file_to_ahr`, `SessionFileAgent` (Claude Code,
-  Codex, Goose, OpenCode, Grok, Gemini, Qwen, Copilot, AntiGravity; no
-  Cursor), and the `ah session-file` subcommands `list`, `inspect`,
-  `convert`, `inspect-ahr` and `audit` (FSA1, `crates/ah-cli/src/session_file_audit/`). `ah session import` and `resume-ahr` are
-  `SessionCommands` in `crates/ah-cli/src/session_cmd.rs`. Parsers are the
-  watchers in `crates/ah-agents/src/session_watchers/`; the timeline types
+- **Conversion (§3, §6).** The import pipeline is
+  `crates/ah-cli/src/session_import.rs` (FSA3): `convert_native_session`
+  returns a `ConvertedSession` (frames, `ImportProvenance`, `ImportStats`,
+  `ConversionMode`, `prefix_stable`) without writing anything,
+  `write_frames_to_ahr` writes it, `sub_agent_transcripts` finds a Claude
+  Code session's sub-agents, and `CONVERTER_VERSION` is defined there. It
+  converts record by record with the agents' own parsers in
+  `crates/ah-agents/src/session_watchers/` (`CodexSessionEventParser`,
+  `AntiGravitySessionWatcher::convert_line`, the Gemini, Qwen and Copilot
+  `parse_line`, the Grok and Goose `parse_entry`,
+  `GooseSessionWatcher::project_sqlite_block`,
+  `OpenCodeSessionWatcher::project_part`), reads a store session's records
+  with `store_records.rs` there, and reads Claude Code records itself; the payload's kind tag is `session_event_kind_tag` in
+  `crates/ah-recorder/src/format.rs`, which the server's event writer uses
+  too. `crates/ah-cli/src/session_file_cmd.rs` holds
+  `import_native_session_file_to_ahr` (and `…_with`), `read_native_session`,
+  `events_to_timeline`, `SessionFileAgent` (Claude Code, Codex, Goose,
+  OpenCode, Grok, Gemini, Qwen, Copilot, AntiGravity; no Cursor), and the
+  `ah session-file` subcommands `list`, `inspect`, `convert`, `inspect-ahr`
+  and `audit` (FSA1, `crates/ah-cli/src/session_file_audit/`, whose AHR
+  phase runs this pipeline through `convert_native_read`). `ah session import` and `resume-ahr` are `SessionCommands`
+  in `crates/ah-cli/src/session_cmd.rs`. The timeline types
   (`ObservedEventKind`, `ObservedEventTimeline`) are in
-  `crates/ah-core/src/observed_events.rs`; AHR records and
-  `AHR_VERSION` are in `crates/ah-recorder/src/format.rs`. The pipeline
-  stays in `ah-cli`: the server receives AHR frames and never converts.
-  _Not there:_ provenance, original timestamps on the synthesized
-  `SessionInfo` (stamped `now()` today), sub-agent sessions,
-  `SessionEvent` payloads and `converter_version` (FSA3).
+  `crates/ah-core/src/observed_events.rs`; AHR records and `AHR_VERSION` are
+  in `crates/ah-recorder/src/format.rs`. The pipeline stays in `ah-cli`: the
+  server receives AHR frames and never converts.
 - **Discovery and exclusions (§3, §6).** Store roots and file filters:
   `native_session_watch_roots` and `is_native_session_file` in
   `crates/ah-agents/src/session_watchers/recorder_ingest.rs` (private,

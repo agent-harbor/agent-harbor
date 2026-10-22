@@ -186,7 +186,7 @@ impl CopilotSessionWatcher {
     /// produce no projected events. Copilot excludes streaming deltas from the
     /// persisted log, but ignoring them keeps this reader forward-compatible
     /// with captured/debug streams that may contain those schema variants.
-    pub(crate) fn parse_line(
+    pub fn parse_line(
         json_line: &str,
         line_offset: u64,
     ) -> SessionWatcherResult<Vec<SessionFileEvent>> {

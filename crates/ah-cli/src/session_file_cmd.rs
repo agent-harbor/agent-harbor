@@ -54,12 +54,7 @@ use ah_core::{
     AgentSessionWriter, AgentType, FileModificationType, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, SessionFileContent, SessionMetadata, ToolResult,
 };
-use ah_recorder::format::{
-    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_SESSION_INFO,
-    EVENT_TAG_SUB_AGENT_END, EVENT_TAG_SUB_AGENT_START, EVENT_TAG_TERMINAL_COMMAND,
-    EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent,
-};
-use ah_recorder::{AhrEvent, AhrReader, AhrWriter, Record, WriterConfig};
+use ah_recorder::{AhrEvent, AhrReader, Record};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus, WorkspaceStatus};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -67,6 +62,11 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 use crate::rest_cli::{print_json, write_stderr_line, write_stdout, write_stdout_line};
+use crate::session_import::{
+    ConversionMode, ConvertedSession, IMPORT_EXTENSION_FIELD, ImportOptions, ImportProvenance,
+    ImportStats, NATIVE_RECORD, SESSION_INFO_RECORD, convert_native_session, local_host_name,
+    sub_agent_transcripts, write_frames_to_ahr,
+};
 
 const MAX_DISCOVERY_FILES: usize = 20_000;
 
@@ -379,6 +379,16 @@ pub struct NativeSessionImportResult {
     pub output_bytes: u64,
     pub output_mime_type: &'static str,
     pub checksum: String,
+    /// Where the session came from (Fleet-Session-Archive.md Goal 3).
+    pub provenance: ImportProvenance,
+    pub mode: ConversionMode,
+    /// Re-importing a grown file yields the frames written now, then more.
+    pub prefix_stable: bool,
+    pub stats: ImportStats,
+    pub warnings: Vec<String>,
+    /// The sub-agent transcripts imported as sessions of their own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sub_agents: Vec<NativeSessionImportResult>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -505,7 +515,13 @@ pub(crate) struct NativeSessionRead {
     /// What the source says about its own ID and working directory.
     pub(crate) identity: SourceIdentity,
     /// The AntiGravity conversation database, when there is one.
-    agy_database: Option<PathBuf>,
+    pub(crate) agy_database: Option<PathBuf>,
+    /// The session of a SQLite store holding many (Goose `sessions.db`,
+    /// OpenCode `opencode.db`) that the read was pinned to; `None` when it
+    /// was not pinned (the store's most recently updated session is read).
+    /// The import pipeline reads the same session's records
+    /// ([`crate::session_import::convert_native_read`]).
+    pub(crate) sqlite_session_id: Option<String>,
 }
 
 /// How [`read_native_session`] reads one input.
@@ -1022,6 +1038,31 @@ pub fn format_convert_result(result: &NativeSessionConvertResult) -> String {
     )
 }
 
+/// The text result of one import: a line per recording written (the session,
+/// then each sub-agent), with its provenance.
+pub fn format_import_result(result: &NativeSessionImportResult) -> String {
+    let mut text = String::new();
+    for result in std::iter::once(result).chain(result.sub_agents.iter()) {
+        let provenance = &result.provenance;
+        let parent = provenance
+            .parent_native_session_id
+            .as_deref()
+            .map(|parent| format!(", parent {parent}"))
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "{} -> {} ({} session {}{parent}, {} events, {} raw native records, {} bytes)\n",
+            result.input.display(),
+            result.output.display(),
+            result.from.as_str(),
+            provenance.native_session_id,
+            result.output_events,
+            result.stats.raw_records,
+            result.output_bytes
+        ));
+    }
+    text
+}
+
 /// Export an AHR recording as a native session file. The session's ID and
 /// working directory follow R3/R4 ([`SessionIdentityArgs`]); without
 /// `output` the file is written next to the recording as
@@ -1087,44 +1128,107 @@ pub async fn export_ahr_to_native_session_file(
     Ok(prepared.into_result(output))
 }
 
+/// Import the native session file at `input` as a local AHR recording,
+/// detecting its format when `source_agent` is `None`.
+///
+/// See [`import_native_session_file_to_ahr_with`].
 pub async fn import_native_session_file_to_ahr(
     input: &Path,
     source_agent: Option<SessionFileAgent>,
     output: Option<&Path>,
 ) -> Result<NativeSessionImportResult> {
-    let session = read_native_session(
-        input,
-        NativeReadOptions {
-            source_agent,
-            ..NativeReadOptions::default()
-        },
-    )
-    .await?;
+    let options = ImportOptions {
+        source_agent,
+        ..ImportOptions::default()
+    };
+    import_native_session_file_to_ahr_with(input, &options, output).await
+}
+
+/// Import the native session file at `input` as a local AHR recording
+/// (`specs/Fleet-Session-Archive.md` §3, §6), and each of its sub-agent
+/// transcripts as a recording of its own.
+///
+/// The recording is written to `output`, by default `<stem>.ahr` next to
+/// the input. A sub-agent transcript `<file>.jsonl` is written to
+/// `<output without .ahr>.subagents/<file>.ahr`. No existing file is
+/// overwritten: every output path is checked before anything is written.
+pub async fn import_native_session_file_to_ahr_with(
+    input: &Path,
+    options: &ImportOptions,
+    output: Option<&Path>,
+) -> Result<NativeSessionImportResult> {
     let output = output
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_native_import_output_filename(input));
-    if output.exists() {
-        bail!(
-            "refusing to overwrite existing AHR output {}; choose a different --output path",
-            output.display()
-        );
+    // One origin for the session and its sub-agents.
+    let options = ImportOptions {
+        origin_host: Some(options.origin_host.clone().unwrap_or_else(local_host_name)),
+        ..options.clone()
+    };
+    let session = convert_native_session(input, &options).await?;
+    let sub_options = ImportOptions {
+        source_agent: Some(session.provenance.agent),
+        ..options.clone()
+    };
+    let mut sub_agents = Vec::new();
+    for transcript in sub_agent_transcripts(session.provenance.agent, input)? {
+        let sub_output = sub_agent_output_path(&output, &transcript);
+        let converted = convert_native_session(&transcript, &sub_options).await?;
+        sub_agents.push((transcript, sub_output, converted));
+    }
+    for path in std::iter::once(&output).chain(sub_agents.iter().map(|(_, path, _)| path)) {
+        if path.exists() {
+            bail!(
+                "refusing to overwrite existing AHR output {}; choose a different --output path",
+                path.display()
+            );
+        }
     }
 
-    let output_events = write_timeline_to_ahr(&session.timeline, &output)?;
-    let output_bytes = std::fs::metadata(&output)
-        .with_context(|| format!("failed to stat imported AHR {}", output.display()))?
-        .len();
+    let mut result = write_import_result(input, output, session)?;
+    for (transcript, sub_output, converted) in sub_agents {
+        result.sub_agents.push(write_import_result(&transcript, sub_output, converted)?);
+    }
+    Ok(result)
+}
+
+/// Write `session` to `output` and describe the result.
+fn write_import_result(
+    input: &Path,
+    output: PathBuf,
+    session: ConvertedSession,
+) -> Result<NativeSessionImportResult> {
+    write_frames_to_ahr(&session.frames, &output)?;
+    for warning in &session.warnings {
+        let _ = write_stderr_line(format!("warning: {warning}"));
+    }
     let output_content = std::fs::read(&output)
         .with_context(|| format!("failed to read imported AHR {}", output.display()))?;
     Ok(NativeSessionImportResult {
-        input: session.path,
+        input: input.to_path_buf(),
         output,
-        from: session.source_agent,
-        output_events,
-        output_bytes,
+        from: session.provenance.agent,
+        output_events: session.frames.len(),
+        output_bytes: output_content.len() as u64,
         output_mime_type: "application/vnd.agent-harbor.ahr",
         checksum: SessionFileContent::compute_checksum(&output_content),
+        provenance: session.provenance,
+        mode: session.mode,
+        prefix_stable: session.prefix_stable,
+        stats: session.stats,
+        warnings: session.warnings,
+        sub_agents: Vec::new(),
     })
+}
+
+/// Where a sub-agent transcript of a session imported to `parent_output` is
+/// written: `<parent_output without .ahr>.subagents/<transcript stem>.ahr`.
+fn sub_agent_output_path(parent_output: &Path, transcript: &Path) -> PathBuf {
+    let parent_stem = parent_output.file_stem().and_then(|stem| stem.to_str()).unwrap_or("session");
+    let stem = transcript.file_stem().and_then(|stem| stem.to_str()).unwrap_or("sub-agent");
+    parent_output
+        .with_file_name(format!("{parent_stem}.subagents"))
+        .join(format!("{stem}.ahr"))
 }
 
 fn default_native_import_output_filename(input: &Path) -> PathBuf {
@@ -1134,80 +1238,6 @@ fn default_native_import_output_filename(input: &Path) -> PathBuf {
         .filter(|stem| !stem.is_empty())
         .unwrap_or("session");
     input.with_file_name(format!("{file_name}.ahr"))
-}
-
-pub(crate) fn write_timeline_to_ahr(
-    timeline: &ObservedEventTimeline,
-    output: &Path,
-) -> Result<usize> {
-    let mut writer = AhrWriter::create(output, WriterConfig::default())
-        .with_context(|| format!("failed to create imported AHR {}", output.display()))?;
-    let mut event_idx: u32 = 0;
-
-    if !timeline
-        .events
-        .iter()
-        .any(|event| matches!(event.kind, ObservedEventKind::SessionInfo { .. }))
-    {
-        let session_info = ObservedEventKind::SessionInfo {
-            session_id: timeline.session.session_id.clone(),
-            cwd: timeline.session.cwd.to_string_lossy().to_string(),
-            metadata: serde_json::json!({
-                "model": timeline.session.model,
-                "provider": timeline.session.provider,
-            }),
-        };
-        append_observed_kind_to_ahr(
-            &mut writer,
-            event_idx,
-            datetime_to_ns(Utc::now()),
-            &session_info,
-        )?;
-        event_idx += 1;
-    }
-
-    for event in &timeline.events {
-        append_observed_kind_to_ahr(
-            &mut writer,
-            event_idx,
-            datetime_to_ns(event.started_at),
-            &event.kind,
-        )?;
-        event_idx += 1;
-    }
-    drop(writer);
-    Ok(event_idx as usize)
-}
-
-fn append_observed_kind_to_ahr(
-    writer: &mut AhrWriter,
-    event_idx: u32,
-    timestamp_ns: u64,
-    kind: &ObservedEventKind,
-) -> Result<()> {
-    writer
-        .append_record_sync(Record::AgentEvent(RecAgentEvent::new(
-            timestamp_ns,
-            event_idx,
-            event_kind_tag(kind),
-            serde_json::to_vec(kind).context("serialize observed event for AHR import")?,
-        )))
-        .context("append observed event to imported AHR")
-}
-
-fn event_kind_tag(kind: &ObservedEventKind) -> u8 {
-    match kind {
-        ObservedEventKind::ToolExecution { .. } => EVENT_TAG_TOOL_EXECUTION,
-        ObservedEventKind::FileModification { .. } => EVENT_TAG_FILE_MODIFICATION,
-        ObservedEventKind::TerminalCommand { .. } => EVENT_TAG_TERMINAL_COMMAND,
-        ObservedEventKind::AgentMessage { .. } | ObservedEventKind::LlmRequest { .. } => {
-            EVENT_TAG_AGENT_MESSAGE
-        }
-        ObservedEventKind::UserMessage { .. } => EVENT_TAG_USER_MESSAGE,
-        ObservedEventKind::SessionInfo { .. } => EVENT_TAG_SESSION_INFO,
-        ObservedEventKind::SubAgentStart { .. } => EVENT_TAG_SUB_AGENT_START,
-        ObservedEventKind::SubAgentEnd { .. } => EVENT_TAG_SUB_AGENT_END,
-    }
 }
 
 /// The observed timeline of the AHR recording at `path`: what this host's
@@ -1300,6 +1330,9 @@ fn ahr_agent_event_payload_to_observed_kind(
     event_kind_tag: u8,
     payload: &[u8],
 ) -> Result<Option<ObservedEventKind>> {
+    if let Some(imported) = imported_payload_to_observed_kind(payload) {
+        return Ok(imported);
+    }
     if let Ok(event) = serde_json::from_slice::<SessionEvent>(payload) {
         return Ok(rest_session_event_to_observed_kind(event));
     }
@@ -1318,6 +1351,40 @@ fn ahr_agent_event_payload_to_observed_kind(
         "AHR agent event tag {} has a payload that is neither REST SessionEvent JSON nor ObservedEventKind JSON",
         event_kind_tag
     )
+}
+
+/// What a payload that `ah session import` wrote with its extension object
+/// ([`crate::session_import`]) means to the timeline: `Some(Some(_))` for
+/// session information, `Some(None)` for a native record carried raw (which
+/// is not conversation content), and `None` for any other payload, which is
+/// decoded as usual. Without this, both would read as `[info]` and `[debug]`
+/// agent messages.
+fn imported_payload_to_observed_kind(payload: &[u8]) -> Option<Option<ObservedEventKind>> {
+    // Only payloads that mention the key are parsed twice.
+    let key = IMPORT_EXTENSION_FIELD.as_bytes();
+    if !payload.windows(key.len()).any(|window| window == key) {
+        return None;
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(payload).ok()?;
+    let extension = value.get(IMPORT_EXTENSION_FIELD)?.as_object()?;
+    match extension.get("record").and_then(|record| record.as_str())? {
+        SESSION_INFO_RECORD => {
+            let text = |key: &str| {
+                extension
+                    .get(key)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            Some(Some(ObservedEventKind::SessionInfo {
+                session_id: text("native_session_id"),
+                cwd: text("cwd"),
+                metadata: serde_json::Value::Object(extension.clone()),
+            }))
+        }
+        NATIVE_RECORD => Some(None),
+        _ => None,
+    }
 }
 
 fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEventKind> {
@@ -1434,10 +1501,6 @@ fn ns_to_datetime(ts_ns: u64) -> DateTime<Utc> {
     let secs = (ts_ns / 1_000_000_000).min(i64::MAX as u64) as i64;
     let nanos = (ts_ns % 1_000_000_000) as u32;
     DateTime::<Utc>::from_timestamp(secs, nanos).unwrap_or_else(Utc::now)
-}
-
-fn datetime_to_ns(timestamp: DateTime<Utc>) -> u64 {
-    timestamp.timestamp_nanos_opt().unwrap_or_default() as u64
 }
 
 /// Why [`read_native_session`] refused an input, for callers that classify
@@ -1663,6 +1726,7 @@ pub(crate) async fn read_native_session(
         orphan_tool_results,
         identity,
         agy_database,
+        sqlite_session_id: options.sqlite_session_id.map(str::to_string),
     })
 }
 
@@ -1709,6 +1773,7 @@ impl NativeSessionRead {
             orphan_tool_results,
             identity,
             agy_database: None,
+            sqlite_session_id: None,
         }
     }
 }
@@ -1724,7 +1789,7 @@ impl NativeSessionRead {
 }
 
 /// Report skipped lines once (R2), instead of one warning per line.
-fn warn_skipped_lines(session: &NativeSessionRead) {
+pub(crate) fn warn_skipped_lines(session: &NativeSessionRead) {
     if session.skipped_lines > 0 {
         let _ = write_stderr_line(format!(
             "warning: skipped {} line(s) of {} that failed to parse",
@@ -1758,16 +1823,16 @@ pub(crate) fn reads_jsonl(agent: SessionFileAgent, path: &Path) -> bool {
 
 /// Line counts from [`scan_jsonl_input`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct JsonlScan {
-    non_empty_lines: usize,
+pub(crate) struct JsonlScan {
+    pub(crate) non_empty_lines: usize,
     /// Non-empty lines that are not a JSON object.
-    bad_lines: usize,
+    pub(crate) bad_lines: usize,
 }
 
 /// Sniff a JSONL input before parsing it (R2): refuse a SQLite database, a
 /// file whose first non-empty line is not a JSON object, and a file where
 /// more than half of the non-empty lines are not JSON objects.
-fn scan_jsonl_input(
+pub(crate) fn scan_jsonl_input(
     path: &Path,
     agent: SessionFileAgent,
     agy_data_dirs: &[PathBuf],
@@ -1874,7 +1939,7 @@ fn wrong_input_hint(path: &Path, agent: SessionFileAgent, agy_data_dirs: &[PathB
     )
 }
 
-async fn create_watcher(
+pub(crate) async fn create_watcher(
     path: &Path,
     source_agent: Option<SessionFileAgent>,
 ) -> Result<(Box<dyn SessionFileWatcher>, SessionFileAgent)> {
@@ -3073,7 +3138,11 @@ impl SessionFileAgent {
 mod tests {
     use super::*;
     use ah_core::{ObservedEventKind, ToolResult};
-    use ah_recorder::format::{RecData, RecInput, RecMark};
+    use ah_recorder::format::{
+        EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent,
+        RecData, RecInput, RecMark,
+    };
+    use ah_recorder::{AhrWriter, WriterConfig};
     use std::io::Write as _;
     use tempfile::TempDir;
 
@@ -4796,7 +4865,11 @@ mod tests {
         )
         .await
         .expect("export imported AHR");
-        assert_eq!(roundtrip.input_events, result.output_events);
+        // Every frame but the native records carried raw is a timeline event.
+        assert_eq!(
+            roundtrip.input_events as u64,
+            result.output_events as u64 - result.stats.raw_records
+        );
         let roundtrip_text = std::fs::read_to_string(roundtrip_native).expect("read roundtrip");
         assert!(roundtrip_text.contains("Please inspect this repository"));
         assert!(roundtrip_text.contains("I will inspect the repository."));

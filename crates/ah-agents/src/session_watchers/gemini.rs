@@ -150,7 +150,7 @@ impl GeminiSessionWatcher {
     /// The first line is the session metadata header. Every other line is a
     /// `MessageRecord` that may expand into an agent/user message followed by
     /// `(ToolUse, ToolResult)` pairs for each `toolCall`.
-    pub(crate) fn parse_line(json_line: &str, is_first_line: bool) -> Vec<SessionEntryType> {
+    pub fn parse_line(json_line: &str, is_first_line: bool) -> Vec<SessionEntryType> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(json_line) else {
             return Vec::new();
         };

@@ -89,6 +89,7 @@ pub mod opencode_index;
 pub mod qwen;
 pub mod recorder_ingest;
 pub mod store_layout;
+pub mod store_records;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
