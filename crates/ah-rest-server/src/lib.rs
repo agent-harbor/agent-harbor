@@ -43,6 +43,7 @@ pub mod credentials_provider;
 pub mod cross_agent_directory;
 pub mod cross_agent_human;
 /// SDS5: daemon authentication for data endpoints and session capability tokens.
+pub mod data_access;
 pub mod data_auth;
 pub mod dependencies;
 pub mod devcontainer_image_launcher;

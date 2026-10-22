@@ -26,6 +26,87 @@
         "null"
       ]
     },
+    "data-sources": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "description": "Minimal data-source access section for schema generation (mirrors `ah_config_types::data_sources::DataSourceAccessConfig`).",
+        "properties": {
+          "human-access": {
+            "description": "`open` (default), `step-up` or `locked`.",
+            "enum": [
+              "open",
+              "step-up",
+              "locked"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "masking": {
+            "description": "Mask secrets in content responses (default `true`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "read-budget": {
+            "additionalProperties": false,
+            "description": "The per-principal read budget.",
+            "properties": {
+              "bytes-per-hour": {
+                "anyOf": [
+                  {
+                    "anyOf": [
+                      {
+                        "format": "uint64",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A byte count (mirrors `ah_config_types::data_sources::ByteCount`)."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Content bytes served per hour (`\"2MiB\"` or a bare integer)."
+              },
+              "sessions-per-hour": {
+                "description": "Session transcripts fetched per hour.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "snippets-per-hour": {
+                "description": "Search and list results carrying content snippets per hour.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "editor": {
       "type": [
         "string",
@@ -1179,6 +1260,39 @@
         "share-base-url": {
           "type": [
             "string",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "step-up": {
+      "additionalProperties": false,
+      "description": "Minimal step-up section for schema generation (mirrors `ah_config_types::data_sources::StepUpConfig`).",
+      "properties": {
+        "lifetime": {
+          "description": "How long a step-up grant lasts (default `15m`, between `1m` and `12h`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "methods": {
+          "description": "The methods a user may step up with (default: all three).",
+          "items": {
+            "description": "A step-up method (mirrors `ah_config_types::data_sources::StepUpMethod`).",
+            "enum": [
+              "os-user-presence",
+              "passkey",
+              "history-passphrase"
+            ],
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         }

@@ -24,8 +24,11 @@ use std::collections::BTreeMap;
 mod filters;
 pub use filters::{ChatHistorySessionsParams, SessionsRequest, get_facets, sessions_response};
 
+use crate::data_access::{ReadKind, ReadRequest, budget::Charge, masking};
+use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
+use ah_local_db::TenantContext;
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
     ChatTurn, CodingSessionIndexInput, DecryptedChatSession, EncryptedChatHistoryStore,
@@ -33,7 +36,7 @@ use ah_local_db::{
 };
 use ah_rest_api_contract::{FilterQuery, SessionEvent};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
@@ -414,32 +417,168 @@ pub async fn get_status(
     }))
 }
 
+// =============================================================================
+// SDS6: budgets, masking and audit of content reads
+// =============================================================================
+
+/// The sources the history endpoints serve (both, until SDS8 splits them).
+fn history_sources() -> &'static [&'static str] {
+    crate::data_auth::data_endpoint_sources("/api/v1/chat-history").unwrap_or(&[])
+}
+
+/// The organization whose audit chain a read is recorded in: the request's
+/// tenant, which the data-auth layer sets to tenant zero on a single-user
+/// daemon.
+fn audit_org(tenant: Option<&Extension<TenantContext>>) -> String {
+    tenant
+        .map(|Extension(tenant)| tenant.org_id().as_str().to_string())
+        .unwrap_or_else(|| TenantContext::default().org_id().as_str().to_string())
+}
+
+/// Mask the content fields of a list item: titles, snippets and the source
+/// URL (a URL can carry a token in its query).
+fn mask_item(item: &mut ChatHistorySessionItem, masked: &mut usize) {
+    masking::mask_in_place(&mut item.title, masked);
+    masking::mask_in_place(&mut item.preview_snippet, masked);
+    masking::mask_option_in_place(&mut item.snippet, masked);
+    masking::mask_option_in_place(&mut item.matched_snippet, masked);
+    masking::mask_option_in_place(&mut item.source_url, masked);
+}
+
+/// Mask every content field of a transcript: the turns, their citations, the
+/// title, the preview, the source URL, tags and metadata values.
+fn mask_detail(detail: &mut ChatHistorySessionDetailResponse, masked: &mut usize) {
+    masking::mask_in_place(&mut detail.title, masked);
+    masking::mask_in_place(&mut detail.preview_snippet, masked);
+    masking::mask_option_in_place(&mut detail.source_url, masked);
+    for tag in &mut detail.tags {
+        masking::mask_in_place(tag, masked);
+    }
+    for value in detail.extra_metadata.values_mut() {
+        masking::mask_in_place(value, masked);
+    }
+    for turn in &mut detail.turns {
+        masking::mask_in_place(&mut turn.content, masked);
+        for citation in &mut turn.citations {
+            masking::mask_option_in_place(&mut citation.url, masked);
+            masking::mask_option_in_place(&mut citation.title, masked);
+            masking::mask_option_in_place(&mut citation.cited_text, masked);
+        }
+    }
+}
+
+/// The serialized size of a response, which is what the bytes budget counts.
+fn response_bytes(value: &impl Serialize) -> ServerResult<u64> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len() as u64)
+        .map_err(|error| ServerError::Internal(format!("encoding the response: {error}")))
+}
+
 /// `GET /api/v1/chat-history/sessions?q=&kind=&provider=&not_provider=&account=&profile=&origin=&model=&after=&before=&has=&limit=`
 ///
 /// Parameters are validated before the store is opened; an invalid value is
-/// a 400 naming the parameter (see [`SessionsRequest::parse`]).
+/// a 400 naming the parameter (see [`SessionsRequest::parse`]). Every result
+/// is a snippet against the caller's read budget, masked unless the caller's
+/// masking is lifted, and audited (`crate::data_access`).
 pub async fn list_or_search_sessions(
     State(state): State<AppState>,
+    principal: Option<Extension<DataPrincipal>>,
+    tenant: Option<Extension<TenantContext>>,
     Query(params): Query<ChatHistorySessionsParams>,
 ) -> ServerResult<Json<ChatHistorySessionsResponse>> {
     let request = SessionsRequest::parse(&params)?;
+    let search = params.q.as_deref().is_some_and(|q| !q.trim().is_empty());
+    let read = state
+        .data_access
+        .begin_read(
+            &state.db,
+            &audit_org(tenant.as_ref()),
+            principal.as_ref().map(|Extension(principal)| principal),
+            ReadRequest {
+                sources: history_sources(),
+                kind: ReadKind::List,
+                resource: "chat-history/sessions",
+                search,
+            },
+        )
+        .await?;
     let store = open_store_for_state(&state).await?;
     if request.may_include_coding() {
         let _ = sync_live_coding_sessions(&state, &store).await;
     }
-    Ok(Json(sessions_response(&store, &request, &store).await?))
+    let mut response = sessions_response(&store, &request, &store).await?;
+    let mut masked = 0usize;
+    if read.masks() {
+        for item in response.items.iter_mut() {
+            mask_item(item, &mut masked);
+        }
+        // `sessions` repeats `items` for older clients; mask it the same way
+        // but count each secret once.
+        let mut repeated = 0usize;
+        for item in response.sessions.iter_mut() {
+            mask_item(item, &mut repeated);
+        }
+    }
+    let items: Vec<String> = response.items.iter().map(|item| item.session_id.clone()).collect();
+    let charge = Charge {
+        sessions: 0,
+        snippets: items.len() as u64,
+        bytes: response_bytes(&response)?,
+    };
+    read.commit(charge, items, masked).await?;
+    Ok(Json(response))
 }
 
 /// `GET /api/v1/chat-history/sessions/:id`
+///
+/// One transcript against the caller's read budget, masked unless the
+/// caller's masking is lifted, and audited (`crate::data_access`).
 pub async fn get_session_detail(
     State(state): State<AppState>,
+    principal: Option<Extension<DataPrincipal>>,
+    tenant: Option<Extension<TenantContext>>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<ChatHistorySessionDetailResponse>> {
-    let store = open_store_for_state(&state).await?;
-    let _ = sync_live_coding_sessions(&state, &store).await;
+    let resource = format!("chat-history/sessions/{id}");
+    let read = state
+        .data_access
+        .begin_read(
+            &state.db,
+            &audit_org(tenant.as_ref()),
+            principal.as_ref().map(|Extension(principal)| principal),
+            ReadRequest {
+                sources: history_sources(),
+                kind: ReadKind::Transcript,
+                resource: &resource,
+                search: false,
+            },
+        )
+        .await?;
+    let mut detail = find_session_detail(&state, &id).await?;
+    let mut masked = 0usize;
+    if read.masks() {
+        mask_detail(&mut detail, &mut masked);
+    }
+    let charge = Charge {
+        sessions: 1,
+        snippets: 0,
+        bytes: response_bytes(&detail)?,
+    };
+    read.commit(charge, vec![detail.session_id.clone()], masked).await?;
+    Ok(Json(detail))
+}
 
-    if let Some(session) = store.get_session(&id).await.map_err(map_chat_history_err)? {
-        return Ok(Json(detail_from_decrypted(session)));
+/// The transcript `id` names: a session id, else a task id or a provider
+/// conversation id.
+async fn find_session_detail(
+    state: &AppState,
+    id: &str,
+) -> ServerResult<ChatHistorySessionDetailResponse> {
+    let store = open_store_for_state(state).await?;
+    let _ = sync_live_coding_sessions(state, &store).await;
+
+    if let Some(session) = store.get_session(id).await.map_err(map_chat_history_err)? {
+        return Ok(detail_from_decrypted(session));
     }
 
     // Fallback: check if `id` matches a `task_id` or `provider_conversation_id`
@@ -447,14 +586,14 @@ pub async fn get_session_detail(
         .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 500)
         .await
         .map_err(map_chat_history_err)?;
-    if let Some(matched) = candidates.into_iter().find(|s| {
-        s.task_id() == Some(id.as_str())
-            || s.provider_conversation_id.as_deref() == Some(id.as_str())
-    }) {
-        return Ok(Json(detail_from_decrypted(matched)));
+    if let Some(matched) = candidates
+        .into_iter()
+        .find(|s| s.task_id() == Some(id) || s.provider_conversation_id.as_deref() == Some(id))
+    {
+        return Ok(detail_from_decrypted(matched));
     }
 
-    Err(ServerError::SessionNotFound(id))
+    Err(ServerError::SessionNotFound(id.to_string()))
 }
 
 #[cfg(test)]
@@ -536,6 +675,12 @@ mod tests {
                 "/api/v1/chat-history/facets",
                 axum::routing::get(get_facets),
             )
+            // The data-auth layer is not under test here; it is the signed-in
+            // UI principal it would insert (`tests/data_endpoint_auth.rs`
+            // tests that layer).
+            .layer(axum::Extension(DataPrincipal::HumanUi {
+                credential: crate::data_auth::UiCredentialId::from_digest([7; 32]),
+            }))
             .with_state(state)
     }
 
@@ -630,6 +775,69 @@ mod tests {
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "{body}"
         );
+    }
+
+    /// SDS6 masking covers the source URL as well as the text: a provider
+    /// link can carry a token in its query string. The token is an invented
+    /// fixture.
+    #[tokio::test]
+    async fn masking_covers_the_source_url_of_items_and_transcripts() {
+        const URL_TOKEN: &str = "ghp_Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2";
+        let db = Database::open_in_memory().await.expect("in-memory DB");
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes([0x3C; 32]),
+        )
+        .await
+        .expect("open store");
+        store
+            .upsert_session(&UpsertChatSessionRequest {
+                session_id: "chat-url-token".to_string(),
+                provider: "chatgpt".to_string(),
+                profile_name: "invented-profile".to_string(),
+                provider_conversation_id: Some("c-url".to_string()),
+                origin: ChatOrigin::Human {
+                    surface: ChatSurface::Backfill,
+                },
+                cipher: ChatAeadCipher::Aes256Gcm,
+                source: None,
+                created_at: "2026-10-21T01:00:00Z".to_string(),
+                updated_at: "2026-10-21T01:00:05Z".to_string(),
+                payload: ChatConversationPayload {
+                    title: "A shared link".to_string(),
+                    provider_url: Some(format!(
+                        "https://chat.example.invalid/c/c-url?access_token={URL_TOKEN}"
+                    )),
+                    model: None,
+                    turns: vec![ChatTurn {
+                        turn_index: 0,
+                        role: ChatRole::User,
+                        content: "nothing secret here".to_string(),
+                        created_at: None,
+                        model: None,
+                        citations: Vec::new(),
+                    }],
+                    extra_metadata: BTreeMap::new(),
+                },
+            })
+            .await
+            .expect("upsert");
+        let session = store.get_session("chat-url-token").await.expect("get").expect("present");
+
+        let mut item = item_from_decrypted(session.clone());
+        let mut masked = 0;
+        mask_item(&mut item, &mut masked);
+        let url = item.source_url.as_deref().expect("url kept");
+        assert!(!url.contains(URL_TOKEN), "{url}");
+        assert!(url.starts_with("https://chat.example.invalid/c/c-url?access_token="));
+        assert_eq!(masked, 1);
+
+        let mut detail = detail_from_decrypted(session);
+        let mut masked = 0;
+        mask_detail(&mut detail, &mut masked);
+        let url = detail.source_url.as_deref().expect("url kept");
+        assert!(!url.contains(URL_TOKEN), "{url}");
+        assert_eq!(masked, 1);
     }
 
     #[tokio::test]

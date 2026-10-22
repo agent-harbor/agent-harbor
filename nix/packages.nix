@@ -152,6 +152,14 @@
 
       cargoToml = builtins.fromTOML (builtins.readFile ../Cargo.toml);
 
+      # The Agent Harbor release version: the Cargo workspace version, which
+      # the release bump ("chore(release): Bump version to X") moves together
+      # with electron-app/package.json, and which `ah --version` reports
+      # (CARGO_PKG_VERSION). The CLI derivations and the macOS app are named
+      # from this one value; nix/macos-app.nix fails evaluation if
+      # electron-app/package.json ever disagrees with it.
+      agentHarborVersion = cargoToml.workspace.package.version;
+
       # Convert member paths (e.g., "crates/ah-cli") to fileset paths
       memberToPath = member: ../. + "/${member}";
       workspaceMemberPaths = map memberToPath cargoToml.workspace.members;
@@ -553,7 +561,7 @@
       # portable distributions where the sandbox-tools path is not known at build time.
       ah-binary-unwrapped = workspaceRustPlatform.buildRustPackage rec {
         pname = "agent-harbor-cli";
-        version = "0.1.0";
+        version = agentHarborVersion;
         src = rustWorkspaceSource;
         cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
@@ -608,7 +616,7 @@
       # for the default Nix-based installation.
       ah-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "agent-harbor-cli";
-        version = "0.1.0";
+        version = agentHarborVersion;
         src = rustWorkspaceSource;
         cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
@@ -2225,6 +2233,8 @@
           lib
           inputs
           webuiCsr
+          agentHarborVersion
+          ah-binary
           ah-binary-unwrapped
           ah-command-trace-shim-binary
           sandbox-tools-portable
@@ -2471,7 +2481,11 @@
               nativeBuildInputs = [
                 pkgs.python3
                 pkgs.bash
+                # Cross-checks the same-build CLI cdhash parser against an
+                # independent code-signing implementation.
+                pkgs.rcodesign
               ];
+              AH_REQUIRE_RCODESIGN = "1";
             }
             ''
               mkdir -p scripts/lib
@@ -2490,19 +2504,40 @@
         # ONNX Runtime the `ort` crate links against (ORT_LIB_LOCATION). Without
         # it `@rpath/libonnxruntime.<ver>.dylib` is unresolvable: the standalone
         # `ah` aborts at load and the bundle's dylib-closure step fails.
+        #
+        # It also asserts that the app records the standalone `ah` of the same
+        # revision as its same-build CLI (the exact `.ah-wrapped` store path of
+        # `packages.aarch64-darwin.ah`, passed to assemble-macos-app.py), and
+        # that the app and both CLI derivations carry the one release version.
         macos-app-darwin-eval =
           let
             darwinPackages = inputs.self.packages.aarch64-darwin;
             darwinApp = darwinPackages.agent-harbor-macos-app;
+            # builtins.match (under lib.hasInfix) rejects strings that carry
+            # store-path context; only the text is compared with it.
+            text = builtins.unsafeDiscardStringContext;
+            expectedSameBuildCli = "${text darwinPackages.ah.outPath}/bin/.ah-wrapped";
+            recordsSameBuildCli =
+              text darwinApp.sameBuildCliExecutable == expectedSameBuildCli
+              && lib.hasInfix "--same-build-cli ${expectedSameBuildCli} " (text darwinApp.drvAttrs.buildPhase)
+              # The app build depends on that very derivation, so the cdhash
+              # is computed from the file that is installed.
+              && builtins.hasContext darwinApp.sameBuildCliExecutable
+              && builtins.hasAttr (text darwinPackages.ah.drvPath) (
+                builtins.getContext darwinApp.sameBuildCliExecutable
+              );
+            versions = map (drv: drv.version) [
+              darwinApp
+              darwinPackages.ah
+              darwinApp.cliBinaries
+              inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.ah
+            ];
             onnxruntimeRpathMissing =
               builtins.filter
                 (
                   drv:
                   let
                     attrs = drv.drvAttrs;
-                    # builtins.match (under lib.hasInfix) rejects strings that
-                    # carry store-path context; only the text is compared here.
-                    text = builtins.unsafeDiscardStringContext;
                   in
                   # A `RUSTFLAGS` would make cargo ignore the target flags.
                   attrs ? RUSTFLAGS
@@ -2515,6 +2550,10 @@
                   darwinApp.cliBinaries
                 ];
           in
+          assert lib.assertMsg recordsSameBuildCli
+            "the aarch64-darwin app does not record ${expectedSameBuildCli} (packages.aarch64-darwin.ah of this revision) as its same-build CLI (--same-build-cli in nix/macos-app.nix)";
+          assert lib.assertMsg (lib.unique versions == [ agentHarborVersion ])
+            "the macOS app and the CLI derivations must all carry the workspace version ${agentHarborVersion}; found ${builtins.concatStringsSep ", " versions}";
           assert lib.assertMsg (onnxruntimeRpathMissing == [ ])
             "aarch64-darwin ${
               lib.concatMapStringsSep ", " (drv: drv.name) onnxruntimeRpathMissing

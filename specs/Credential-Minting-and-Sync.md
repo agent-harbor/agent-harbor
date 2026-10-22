@@ -46,17 +46,18 @@ are specified in [CLI/credentials.md](CLI/credentials.md).
 
 ## Implementation Status
 
-| Component                                                                       | Status | Notes                                                                                                                                                                                                                                 |
-| ------------------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah credentials mint --provider claude\|codex\|gemini` (provider CLI)           | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs): wraps `claude setup-token`, `codex login`, and Gemini OAuth in an isolated temp HOME; supports `--from-stdin`/`--from-file`                                                    |
-| Registry ⇄ vault envelope bridge (`ah-registry-credential/v1`)                  | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs)                                                                                            |
-| Open-server blind relay (`/api/v1/vault/objects*`) and `push` / `pull`          | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                                                                   |
-| Launch projection for minted Claude `setup-token` and Gemini OAuth              | ✓      | Projects `CLAUDE_CODE_OAUTH_TOKEN` (with `ANTHROPIC_API_KEY` blanked) and `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json`                                                                                                 |
-| Portable `SessionBundle` vault sealing and cross-executor injection             | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs) (M7); verify-failure discard e2e pending                                                                                                                       |
-| Multi-profile personal browser discovery, 1:1 `SessionBundle` sync & batch mint | ☐      | Planned (M20 / CM3; see [Browser-Session-Migration.md](Browser-Session-Migration.md))                                                                                                                                                 |
-| Daemon background sync materialization and encrypted-at-rest launch read        | ☐      | Planned (AH-M14 in [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md))                                                                                                                                                                      |
-| Email-Channel inbound bridge + two-tier automated magic-link forwarding setup   | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound bridge (✓, CM4); login-mailbox broker wiring (✓, CM5 / Inbound Email M3B); Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM5) |
-| `LoginRequest` overdue `expiresAt` sweeper and resume guard                     | ☐      | Planned (M24 / CM6)                                                                                                                                                                                                                   |
+| Component                                                                     | Status | Notes                                                                                                                                                                                                                                 |
+| ----------------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah credentials mint --provider claude\|codex\|gemini` (provider CLI)         | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs): wraps `claude setup-token`, `codex login`, and Gemini OAuth in an isolated temp HOME; supports `--from-stdin`/`--from-file`                                                    |
+| Registry ⇄ vault envelope bridge (`ah-registry-credential/v1`)                | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs)                                                                                            |
+| Open-server blind relay (`/api/v1/vault/objects*`) and `push` / `pull`        | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                                                                   |
+| Launch projection for minted Claude `setup-token` and Gemini OAuth            | ✓      | Projects `CLAUDE_CODE_OAUTH_TOKEN` (with `ANTHROPIC_API_KEY` blanked) and `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json`                                                                                                 |
+| Portable `SessionBundle` vault sealing and cross-executor injection           | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs) (M7); verify-failure discard e2e pending                                                                                                                       |
+| Multi-profile personal browser discovery (`ah credentials scan --browsers`)   | ✓      | [`scan.rs`](../crates/browser-credentials-migration/src/scan.rs): read-only Chromium-family + Firefox-family survey (M20); Safari planned                                                                                             |
+| 1:1 multi-profile `SessionBundle` import & batch mint                         | ☐      | Planned (M20 / CM3; see [Browser-Session-Migration.md](Browser-Session-Migration.md))                                                                                                                                                 |
+| Daemon background sync materialization and encrypted-at-rest launch read      | ☐      | Planned (AH-M14 in [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md))                                                                                                                                                                      |
+| Email-Channel inbound bridge + two-tier automated magic-link forwarding setup | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound bridge (✓, CM4); login-mailbox broker wiring (✓, CM5 / Inbound Email M3B); Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM5) |
+| `LoginRequest` overdue `expiresAt` sweeper and resume guard                   | ☐      | Planned (M24 / CM6)                                                                                                                                                                                                                   |
 
 ## Soft-Credential Minting and Capture
 
@@ -155,6 +156,114 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
      `ah credentials import --from-browser --refresh` re-reads the linked `sourceBrowserProfile` for
      every browser-backed account, refreshes the sealed `SessionBundle`s (and optionally re-mints
      expiring CLI tokens), and pushes the updated soft credentials to the fleet.
+
+### Browser Scan (`ah credentials scan --browsers`)
+
+Serves: CRED-AREQ9.
+
+The scan is the read-only discovery step that precedes any import. It tells the developer which of
+their personal browser profiles hold which provider sessions, so they can choose what to import. It
+reads metadata only, and it is safe to run while the browsers are open.
+
+**What the scan never does.** These are guarantees, each covered by a test:
+
+- It never opens a browser's saved-password or key store: Chromium `Login Data` /
+  `Login Data For Account`, Firefox `logins.json`, `key4.db` and `signons.sqlite`. Agent Harbor
+  never reads saved passwords and never exports existing passkeys, in the scan or in any later
+  import step.
+- It never reads a cookie value. The cookie queries select only the host, the name and the expiry
+  columns (`host_key`, `name`, `expires_utc` on Chromium; `host`, `name`, `expiry` on Firefox), so no
+  `value` or `encrypted_value` byte leaves SQLite. Consequently it never decrypts a cookie and never
+  asks the OS keystore for the browser's key (no Keychain prompt on macOS, no Secret Service or
+  KWallet lookup on Linux, no DPAPI call on Windows). Unlocking the keystore is the import step's
+  job ([Browser-Session-Migration.md § Collector B](Browser-Session-Migration.md#collector-b--personal-browser-profiles-single-or-batch-import)).
+- It never creates, deletes or rewrites a file in a browser directory. Cookie stores are opened
+  read-only through the untrusted-database hardening (`ah-foreign-sqlite`). The only shared state
+  it touches is SQLite's own reader protocol: while a browser is running with a WAL-mode store, the
+  read-only connection takes its read lock in that browser's existing `-shm` index, as every reader
+  of the database does.
+- It does not read Firefox `signedInUser.json`, which holds Firefox Account session tokens.
+
+A cookie store is first opened as a consistent read-only connection. When a running browser's lock
+prevents that (Chromium keeps its cookie database in exclusive locking mode), the main database
+file is read as an `immutable=1` snapshot instead, which takes no lock and ignores the `-wal` file,
+so a session established moments ago may not show until the browser checkpoints it. A WAL-mode
+store whose `-wal` or `-shm` file is absent (Firefox's `cookies.sqlite` once Firefox has closed) is
+read as an `immutable=1` snapshot from the start, because a read-only connection would create the
+missing files (<https://www.sqlite.org/wal.html#readonly>); with no `-wal` file there is nothing
+newer than the main file to miss.
+
+**Where it looks.** The scan resolves each browser's user-data directory from the per-OS location
+conventions below. `--browser-home <DIR>` (or the `AH_PERSONAL_BROWSER_HOME` environment variable;
+the flag wins) replaces the user's home directory for this resolution: every location is then taken
+relative to `<DIR>` (`<DIR>/.config`, `<DIR>/Library/Application Support`, `<DIR>/AppData/Local`,
+`<DIR>/AppData/Roaming`), and `XDG_CONFIG_HOME`, `LOCALAPPDATA` and `APPDATA` are ignored. Tests
+use it to scan fixture trees; operators can use it to scan a copied or mounted home.
+
+| Browser (`id`)          | Linux (`$XDG_CONFIG_HOME` defaults to `~/.config`)                                                                | macOS (`~/Library/Application Support/…`) | Windows                                                |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------- | ------------------------------------------------------ |
+| Chrome (`chrome`)       | `$XDG_CONFIG_HOME/google-chrome`, `~/.var/app/com.google.Chrome/config/google-chrome`                             | `Google/Chrome`                           | `%LOCALAPPDATA%\Google\Chrome\User Data`               |
+| Chromium (`chromium`)   | `$XDG_CONFIG_HOME/chromium`, `~/snap/chromium/common/chromium`                                                    | `Chromium`                                | `%LOCALAPPDATA%\Chromium\User Data`                    |
+| Edge (`edge`)           | `$XDG_CONFIG_HOME/microsoft-edge`                                                                                 | `Microsoft Edge`                          | `%LOCALAPPDATA%\Microsoft\Edge\User Data`              |
+| Brave (`brave`)         | `$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser`                                                                    | `BraveSoftware/Brave-Browser`             | `%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data` |
+| Arc (`arc`)             | —                                                                                                                 | `Arc/User Data`                           | —                                                      |
+| Opera (`opera`)         | `$XDG_CONFIG_HOME/opera`                                                                                          | `com.operasoftware.Opera`                 | `%APPDATA%\Opera Software\Opera Stable`                |
+| Vivaldi (`vivaldi`)     | `$XDG_CONFIG_HOME/vivaldi`                                                                                        | `Vivaldi`                                 | `%LOCALAPPDATA%\Vivaldi\User Data`                     |
+| Firefox (`firefox`)     | `~/.mozilla/firefox`, `~/snap/firefox/common/.mozilla/firefox`, `~/.var/app/org.mozilla.firefox/.mozilla/firefox` | `Firefox`                                 | `%APPDATA%\Mozilla\Firefox`                            |
+| LibreWolf (`librewolf`) | `~/.librewolf`                                                                                                    | `librewolf`                               | `%APPDATA%\librewolf`                                  |
+
+A browser is reported when its directory exists and holds at least one profile with a cookie store
+(Chromium `Network/Cookies` or legacy `Cookies`; Firefox `cookies.sqlite`). Safari is not scanned
+yet: its `Cookies.binarycookies` store needs Full Disk Access and a separate parser (Planned).
+
+**Profile identity.**
+
+- _Chromium family:_ the profile directories are `Default` and `Profile N`. The display name and
+  signed-in email come from `Local State` → `profile.info_cache.<dir>` (`name`, `user_name`), falling
+  back to the profile's `Preferences` → `profile.name` and the first `account_info[].email`. Every
+  distinct `account_info[].email` is reported as an account email. `Default` is the default profile.
+- _Firefox family:_ profiles come from `profiles.ini` sections `[ProfileN]` (`Name`, `Path`,
+  `IsRelative`, `Default`). The default profile is the one an `[Install…]` section names with
+  `Default=<path>` (Firefox 67+), or, when no such section exists, the one marked `Default=1`. A profile whose path resolves outside the browser directory is ignored. The display
+  name is `Name`. The signed-in Firefox Account email is the `services.sync.username` preference in
+  the profile's `prefs.js` when present.
+
+A missing, unreadable, oversized (over 32 MiB) or malformed `Local State`, `Preferences`,
+`profiles.ini`, `prefs.js` or cookie store never aborts the scan: the affected field is left empty
+and a human-readable note is added to that profile's (or browser's) `issues`.
+
+**Session detection.** For each profile the scan reads the cookie metadata and matches it against
+the service signatures below. A cookie matches a service when its host equals one of the service's
+domains or is a subdomain of one, and its name is one of the service's session-cookie names (a
+trailing `*` is a prefix match). A service is reported when at least _min_ distinct matching names
+are present. Its `state` is `active` when at least _min_ of those cookies are unexpired (a cookie
+without an expiry is a browser-session cookie and counts as unexpired) and `expired` otherwise.
+Services whose session-cookie names are not known match any cookie on their mail host and report
+`confidence: host-cookies` instead of `session-cookie`; such a row is a hint, not proof of a login.
+
+| Service (`id`) | Category    | Domains                                                                             | Session-cookie names (_min_)                                                       |
+| -------------- | ----------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `claude`       | ai-provider | `claude.ai`, `claude.com`                                                           | `sessionKey` (1)                                                                   |
+| `chatgpt`      | ai-provider | `chatgpt.com`, `openai.com`                                                         | `__Secure-next-auth.session-token`, `…session-token.0`, `….1` (1)                  |
+| `cursor`       | ai-provider | `cursor.com`                                                                        | `WorkosCursorSessionToken` (1)                                                     |
+| `gemini`       | ai-provider | `google.com`                                                                        | `SID`, `__Secure-1PSID`, `__Secure-3PSID`, `HSID`, `SSID`, `APISID`, `SAPISID` (2) |
+| `grok`         | ai-provider | `grok.com`, `x.com`                                                                 | `sso`, `sso-rw`, `auth_token` (1)                                                  |
+| `gmail`        | webmail     | `mail.google.com`                                                                   | `OSID`, `__Secure-OSID` (1)                                                        |
+| `outlook`      | webmail     | `outlook.office.com`, `outlook.office365.com`, `outlook.live.com`, `login.live.com` | `DefaultAnchorMailbox`, `MSPAuth`, `MSPProf`, `WLSSC`, `__Host-MSAAUTH` (2)        |
+| `yahoo`        | webmail     | `yahoo.com`                                                                         | `T`, `Y`, `A3` (2)                                                                 |
+| `proton`       | webmail     | `proton.me`                                                                         | `AUTH-*` (1)                                                                       |
+| `icloud`       | webmail     | `icloud.com`                                                                        | `X-APPLE-WEBAUTH-TOKEN`, `X-APPLE-WEBAUTH-USER` (1)                                |
+| `fastmail`     | webmail     | `app.fastmail.com`                                                                  | any cookie (host-cookies)                                                          |
+| `zoho`         | webmail     | `mail.zoho.com`, `mail.zoho.eu`                                                     | any cookie (host-cookies)                                                          |
+
+Each detected service also carries the session's migratability as the
+[`SessionBundle`](Browser-Session-Migration.md) migration policy classifies the matched hosts and
+cookie names (`detect_migratability` with the default `DeviceBoundPolicy`): Google-hosted sessions
+(`gemini`, `gmail`) are `device-bound`, the others `migratable` unless a cookie name carries a
+DBSC/device-bound marker. Cookie _names_ are reported; cookie values never are.
+
+The output format (human table and the `ah-browser-scan/v1` JSON document) is specified in
+[CLI/credentials.md § ah credentials scan](CLI/credentials.md#ah-credentials-scan).
 
 ## Registry ⇄ Vault Bridge and Cross-Executor Sync
 
@@ -390,10 +499,11 @@ Tracked in
 [`milestones/Credential-Automation.milestones.org`](../milestones/Credential-Automation.milestones.org)
 and [`milestones/2026-10-13-Self-Hosted-Fleet.milestones.org`](../milestones/2026-10-13-Self-Hosted-Fleet.milestones.org):
 
-- ☐ **M20 (CM3)**: Multi-profile personal browser discovery (`Local State` / `Preferences` display
-  names, emails, and co-located web-mail sessions), 1:1 account + `SessionBundle` vault sealing,
+- ☐ **M20 (CM3)**: 1:1 account + `SessionBundle` vault sealing from the profiles the scan finds,
   batch profile-driven CLI token minting (`claude setup-token`, `codex login`), and convergence onto
   the `ah-vault` XChaCha20-Poly1305 stack (M22).
+- ☐ **Safari in the browser scan**: parse `Cookies.binarycookies` (Full Disk Access) so Safari
+  sessions appear in `ah credentials scan --browsers`.
 - ☐ **AH-M14**: Daemon background vault-sync materialization into the local registry, reading
   encrypted-at-rest registry accounts in `ah agent start`, and deletion tombstones.
 - ✓ **M23 (CM5 broker wiring; Inbound Email M3B, 2026-10-18)**: the production login-mailbox
@@ -420,6 +530,13 @@ email-forwarding setup|status|rotate|revoke|receive`, revocation by `ah credenti
 - [`crates/ah-cli/src/credentials/mint.rs`](../crates/ah-cli/src/credentials/mint.rs):
   `ah credentials mint` for `claude` (`claude setup-token`), `codex` (`codex login`), and `gemini`
   (Google OAuth), plus `--from-stdin` and `--from-file` ingestion.
+- [`crates/browser-credentials-migration/src/scan.rs`](../crates/browser-credentials-migration/src/scan.rs):
+  the browser scan (`scan_browsers`, `SERVICE_SIGNATURES`, `detect_sessions`); browser locations in
+  [`locations.rs`](../crates/browser-credentials-migration/src/locations.rs); `Local State` /
+  `Preferences` readers and value-free cookie metadata reads in
+  [`chromium.rs`](../crates/browser-credentials-migration/src/chromium.rs) and `profiles.ini` /
+  `prefs.js` in [`firefox.rs`](../crates/browser-credentials-migration/src/firefox.rs); the CLI verb
+  in [`crates/ah-cli/src/credentials/scan.rs`](../crates/ah-cli/src/credentials/scan.rs).
 - [`crates/ah-credentials/src/vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs):
   `RegistryVaultPayload` (`ah-registry-credential/v1` envelope) and freshness metadata projection.
 - [`crates/ah-cli/src/credentials/vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs):
@@ -435,6 +552,19 @@ email-forwarding setup|status|rotate|revoke|receive`, revocation by `ah credenti
 
 ## Key Integration Tests
 
+- [`crates/browser-credentials-migration/tests/browser_scan.rs`](../crates/browser-credentials-migration/tests/browser_scan.rs):
+  hermetic fixture homes (Chrome, Brave, Firefox trees with real `Local State`, `Preferences`,
+  `profiles.ini`, `prefs.js` and SQLite cookie stores holding dummy values).
+  `test_scan_discovers_multi_profile_identities_and_provider_sessions` resolves three Chrome
+  profiles' names and emails and their active/expired provider and web-mail sessions;
+  `test_scan_never_opens_password_stores_or_reads_cookie_values` plants the password/key stores as
+  FIFO tripwires and proves none is opened; `test_scan_reads_cookie_metadata_without_value_columns`
+  scans a cookie table that has no value columns; `test_scan_reports_unreadable_metadata_as_issues`
+  covers malformed, oversized and non-database files; `test_scan_never_writes_into_browser_directories`
+  proves the fixture tree, including a closed Firefox's WAL-mode `cookies.sqlite`, is unchanged.
+- [`crates/ah-cli/tests/credentials_scan_browsers.rs`](../crates/ah-cli/tests/credentials_scan_browsers.rs):
+  runs `ah credentials scan --browsers` against a fixture home and checks the JSON document, the
+  human table, `--browser-home` over `AH_PERSONAL_BROWSER_HOME` precedence and the argument errors.
 - [`crates/ah-cli/tests/vault_sync_e2e.rs`](../crates/ah-cli/tests/vault_sync_e2e.rs): verifies
   vault object sealing, blind-relay push/pull round-tripping, and registry materialization across
   devices; `e2e_imported_rotating_logins_stay_local_until_include_rotating` (Codex and

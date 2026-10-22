@@ -76,6 +76,9 @@ pub enum ChatHistoryCommands {
     Export(crate::chat_history_bundle_cmd::ChatHistoryExportArgs),
     /// Verify an `AHH1` bundle of this vault and import its sessions.
     Import(crate::chat_history_bundle_cmd::ChatHistoryImportArgs),
+    /// Set, remove or inspect the history passphrase the daemon accepts as a
+    /// step-up.
+    Passphrase(crate::data_access_cmd::PassphraseArgs),
 }
 
 /// Arguments for `ah chat-history backfill` (and `ah threads backfill`).
@@ -560,6 +563,15 @@ impl ChatHistoryArgs {
     /// Run the subcommand. `config` is the resolved configuration; the
     /// backfill's stale-session check reads the vault relay settings from it.
     pub async fn run(self, global_json: bool, config: &crate::config::ConfigResult) -> Result<()> {
+        // SDS6: these commands read the store directly, outside the daemon's
+        // budgets and audit, so they honour `human-access` by refusing and
+        // `masking` by masking what they print
+        // (`specs/Sensitive-Data-Sources.md` § "as implemented (SDS6)").
+        let policy = crate::data_access_cmd::data_access_policy_from(config);
+        let mask = policy.combined(crate::data_access_cmd::HISTORY_SOURCES).masking;
+        let direct_read = |command: &str| {
+            crate::data_access_cmd::refuse_direct_read_under_step_up(&policy, command)
+        };
         match self.command {
             ChatHistoryCommands::Backfill(mut args) => {
                 if global_json {
@@ -571,19 +583,22 @@ impl ChatHistoryArgs {
                 if global_json {
                     args.json = true;
                 }
-                execute_list(args).await
+                direct_read("list")?;
+                execute_list(args, mask).await
             }
             ChatHistoryCommands::Search(mut args) => {
                 if global_json {
                     args.json = true;
                 }
-                execute_search(args).await
+                direct_read("search")?;
+                execute_search(args, mask).await
             }
             ChatHistoryCommands::Show(mut args) => {
                 if global_json {
                     args.json = true;
                 }
-                execute_show(args).await
+                direct_read("show")?;
+                execute_show(args, mask).await
             }
             ChatHistoryCommands::Status(mut args) => {
                 if global_json {
@@ -595,6 +610,7 @@ impl ChatHistoryArgs {
                 if global_json {
                     args.json = true;
                 }
+                direct_read("export")?;
                 crate::chat_history_bundle_cmd::execute_export(args, config).await
             }
             ChatHistoryCommands::Import(mut args) => {
@@ -603,6 +619,7 @@ impl ChatHistoryArgs {
                 }
                 crate::chat_history_bundle_cmd::execute_import(args, config).await
             }
+            ChatHistoryCommands::Passphrase(args) => args.run(global_json).await,
         }
     }
 }
@@ -1468,8 +1485,29 @@ impl SessionListItemJson {
     }
 }
 
+/// `text` as the direct-read commands print it: secrets masked when the
+/// history's `masking` is on (SDS6; the daemon masks its responses the same
+/// way).
+fn shown(text: &str, mask: bool) -> std::borrow::Cow<'_, str> {
+    if mask {
+        std::borrow::Cow::Owned(ah_rest_server::data_access::masking::mask_text(text).0)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// `value` as pretty JSON, every string masked when `mask` is set.
+fn masked_json(value: &impl Serialize, mask: bool) -> Result<String> {
+    let mut document = serde_json::to_value(value)?;
+    if mask {
+        let mut masked = 0usize;
+        ah_rest_server::data_access::masking::mask_json_strings(&mut document, &mut masked);
+    }
+    Ok(serde_json::to_string_pretty(&document)?)
+}
+
 #[allow(clippy::disallowed_methods)]
-async fn execute_list(args: ChatHistoryListArgs) -> Result<()> {
+async fn execute_list(args: ChatHistoryListArgs, mask: bool) -> Result<()> {
     let origin_filter = parse_origin_filter(&args.origin)?;
     let kind_filter = SessionKindFilter::parse(&args.kind);
     let provider_filter = args
@@ -1496,7 +1534,7 @@ async fn execute_list(args: ChatHistoryListArgs) -> Result<()> {
     if args.json {
         let items: Vec<SessionListItemJson> =
             sessions.iter().map(SessionListItemJson::from_decrypted).collect();
-        println!("{}", serde_json::to_string_pretty(&items)?);
+        println!("{}", masked_json(&items, mask)?);
         return Ok(());
     }
 
@@ -1515,7 +1553,7 @@ async fn execute_list(args: ChatHistoryListArgs) -> Result<()> {
             email,
             s.turn_count,
             s.updated_at,
-            s.summary.title
+            shown(&s.summary.title, mask)
         );
     }
 
@@ -1539,7 +1577,7 @@ struct SearchHitJson {
 }
 
 #[allow(clippy::disallowed_methods)]
-async fn execute_search(args: ChatHistorySearchArgs) -> Result<()> {
+async fn execute_search(args: ChatHistorySearchArgs, mask: bool) -> Result<()> {
     let origin_filter = parse_origin_filter(&args.origin)?;
     let kind_filter = SessionKindFilter::parse(&args.kind);
     let provider = args
@@ -1589,7 +1627,7 @@ async fn execute_search(args: ChatHistorySearchArgs) -> Result<()> {
                 snippet: h.snippet.clone(),
             });
         }
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        println!("{}", masked_json(&out, mask)?);
         return Ok(());
     }
 
@@ -1608,8 +1646,8 @@ async fn execute_search(args: ChatHistorySearchArgs) -> Result<()> {
             h.session_id,
             h.provider,
             h.profile_name,
-            h.title,
-            h.snippet.replace('\n', " ")
+            shown(&h.title, mask),
+            shown(&h.snippet, mask).replace('\n', " ")
         );
     }
 
@@ -1617,7 +1655,7 @@ async fn execute_search(args: ChatHistorySearchArgs) -> Result<()> {
 }
 
 #[allow(clippy::disallowed_methods)]
-async fn execute_show(args: ChatHistoryShowArgs) -> Result<()> {
+async fn execute_show(args: ChatHistoryShowArgs, mask: bool) -> Result<()> {
     let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .context("Failed to open encrypted chat history store")?;
@@ -1659,11 +1697,11 @@ async fn execute_show(args: ChatHistoryShowArgs) -> Result<()> {
             "summary": s.summary,
             "payload": s.payload,
         });
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        println!("{}", masked_json(&out, mask)?);
         return Ok(());
     }
 
-    println!("# {}", s.payload.title);
+    println!("# {}", shown(&s.payload.title, mask));
     println!(
         "Session ID: {} | Provider: {} | Profile: {} | Account: {} | Turns: {} | Size: {}B -> {}B (zstd+AEAD)",
         s.session_id,
@@ -1675,7 +1713,7 @@ async fn execute_show(args: ChatHistoryShowArgs) -> Result<()> {
         s.compressed_bytes
     );
     if let Some(ref url) = s.payload.provider_url {
-        println!("URL: {url}");
+        println!("URL: {}", shown(url, mask));
     }
     println!();
 
@@ -1686,7 +1724,7 @@ async fn execute_show(args: ChatHistoryShowArgs) -> Result<()> {
             ChatRole::System => "## System",
             ChatRole::Tool => "## Tool",
         };
-        println!("{role_header}\n\n{}\n", turn.content);
+        println!("{role_header}\n\n{}\n", shown(&turn.content, mask));
     }
 
     Ok(())

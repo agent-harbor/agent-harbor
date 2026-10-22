@@ -21,7 +21,13 @@ writes from `electron-app/electron-builder.yml`:
 * the application payload is placed at `Contents/Resources/app/` (Electron
   loads `Resources/app` when there is no `app.asar`), and every additional
   resource lands under `Contents/Resources/` or `Contents/` as the
-  `extraResources` / `extraFiles` entries do.
+  `extraResources` / `extraFiles` entries do;
+* with `--same-build-cli`, the identity (exact path and code-directory hash)
+  of the standalone `ah` built from the same revision is recorded in
+  `Contents/Resources/cli/same-build-cli`, so the bundled daemon accepts that
+  CLI as "signed like the daemon" (specs/Sensitive-Data-Sources.md § "Daemon
+  authentication as implemented (SDS5)"; the reader is
+  crates/ah-ipc/src/codesign/same_build_cli.rs).
 
 Reference for the renaming rules and Info.plist keys:
 https://github.com/electron-userland/electron-builder/blob/master/packages/app-builder-lib/src/electron/electronMac.ts
@@ -47,9 +53,11 @@ Usage (see --help for every option):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import plistlib
 import shutil
+import struct
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -72,8 +80,145 @@ HELPER_ID_SUFFIXES = {
 }
 
 
+# The same-build CLI record, relative to `Contents/`. Its name and format are
+# defined by crates/ah-ipc/src/codesign/same_build_cli.rs (RECORD_FILE_NAME),
+# which reads it from the directory of the bundled `ah`.
+SAME_BUILD_CLI_RECORD = Path("Resources") / "cli" / "same-build-cli"
+SAME_BUILD_CLI_FORMAT = "1"
+
+# Mach-O and code-signature constants, from xnu's EXTERNAL_HEADERS/mach-o/loader.h
+# and osfmk/kern/cs_blobs.h:
+# https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
+# https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h
+MH_MAGIC_64 = 0xFEEDFACF
+MH_EXECUTE = 0x2
+FAT_MAGICS = {0xCAFEBABE, 0xBEBAFECA, 0xCAFEBABF, 0xBFBAFECA}
+LC_CODE_SIGNATURE = 0x1D
+CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
+CSMAGIC_CODEDIRECTORY = 0xFADE0C02
+CSSLOT_CODEDIRECTORY = 0
+CSSLOT_ALTERNATE_CODEDIRECTORIES = 0x1000
+CSSLOT_ALTERNATE_CODEDIRECTORY_MAX = 5
+CS_CDHASH_LEN = 20
+# CS_HASHTYPE_* -> hash function. SHA256_TRUNCATED hashes with SHA-256 and
+# keeps 20 bytes, which is what every cdhash keeps anyway.
+CS_HASH_FUNCTIONS = {1: "sha1", 2: "sha256", 3: "sha256", 4: "sha384"}
+# The order in which macOS picks the code directory that identifies the code
+# (xnu `hashPriorities` in bsd/kern/ubc_subr.c; Security's CodeDirectory.cpp
+# uses the same list): strongest first.
+CS_HASH_PRIORITY = (4, 2, 3, 1)
+
+
 class AssemblyError(Exception):
     """Raised when the inputs cannot produce a valid bundle."""
+
+
+def macho_cdhash(path: Path) -> bytes:
+    """The cdhash of the thin 64-bit Mach-O executable at `path`.
+
+    This is the value macOS reports as the code's identity
+    (`kSecCodeInfoUnique`, `codesign -dvvv` "CDHash="): the hash of the
+    embedded signature's code directory with the strongest hash type, computed
+    with that hash type and truncated to 20 bytes. Universal binaries are
+    refused, because the slice that runs (and so the cdhash) depends on the
+    machine.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise AssemblyError(f"cannot read {path}: {exc}") from exc
+
+    def u32(fmt: str, offset: int) -> int:
+        if offset < 0 or offset + 4 > len(data):
+            raise AssemblyError(f"{path}: truncated Mach-O (offset {offset})")
+        return struct.unpack_from(fmt, data, offset)[0]
+
+    magic_be = u32(">I", 0)
+    if magic_be in FAT_MAGICS:
+        raise AssemblyError(f"{path}: universal binaries are not supported; record a thin slice")
+    if u32("<I", 0) != MH_MAGIC_64:
+        raise AssemblyError(f"{path}: not a little-endian 64-bit Mach-O file")
+    if u32("<I", 12) != MH_EXECUTE:
+        raise AssemblyError(f"{path}: not a Mach-O executable")
+    ncmds, sizeofcmds = u32("<I", 16), u32("<I", 20)
+    offset, end = 32, 32 + sizeofcmds
+    if end > len(data):
+        raise AssemblyError(f"{path}: load commands run past the end of the file")
+    signature = None
+    for _ in range(ncmds):
+        cmd, cmdsize = u32("<I", offset), u32("<I", offset + 4)
+        if cmdsize < 8 or offset + cmdsize > end:
+            raise AssemblyError(f"{path}: malformed load command at offset {offset}")
+        if cmd == LC_CODE_SIGNATURE:
+            signature = (u32("<I", offset + 8), u32("<I", offset + 12))
+        offset += cmdsize
+    if signature is None:
+        raise AssemblyError(f"{path}: not code-signed (no LC_CODE_SIGNATURE)")
+    sig_off, sig_size = signature
+    if sig_off + sig_size > len(data) or sig_size < 12:
+        raise AssemblyError(f"{path}: the code signature lies outside the file")
+
+    # The superblob and its blobs are big-endian.
+    if u32(">I", sig_off) != CSMAGIC_EMBEDDED_SIGNATURE:
+        raise AssemblyError(f"{path}: the code signature is not an embedded signature")
+    sb_length, count = u32(">I", sig_off + 4), u32(">I", sig_off + 8)
+    if sb_length > sig_size or 12 + 8 * count > sb_length:
+        raise AssemblyError(f"{path}: malformed code signature superblob")
+    directories: list[tuple[int, bytes]] = []
+    for index in range(count):
+        slot = u32(">I", sig_off + 12 + 8 * index)
+        blob_off = u32(">I", sig_off + 16 + 8 * index)
+        is_cd_slot = slot == CSSLOT_CODEDIRECTORY or (
+            CSSLOT_ALTERNATE_CODEDIRECTORIES
+            <= slot
+            < CSSLOT_ALTERNATE_CODEDIRECTORIES + CSSLOT_ALTERNATE_CODEDIRECTORY_MAX
+        )
+        if not is_cd_slot:
+            continue
+        start = sig_off + blob_off
+        if blob_off + 8 > sb_length or u32(">I", start) != CSMAGIC_CODEDIRECTORY:
+            raise AssemblyError(f"{path}: slot {slot:#x} does not hold a code directory")
+        length = u32(">I", start + 4)
+        if length < 38 or blob_off + length > sb_length:
+            raise AssemblyError(f"{path}: the code directory in slot {slot:#x} is truncated")
+        blob = data[start : start + length]
+        directories.append((blob[37], blob))
+    if not directories:
+        raise AssemblyError(f"{path}: the code signature has no code directory")
+    for hash_type in CS_HASH_PRIORITY:
+        for found_type, blob in directories:
+            if found_type == hash_type:
+                digest = hashlib.new(CS_HASH_FUNCTIONS[hash_type], blob).digest()
+                return digest[:CS_CDHASH_LEN]
+    types = sorted({found for found, _ in directories})
+    raise AssemblyError(f"{path}: no code directory with a known hash type (found {types})")
+
+
+def same_build_cli_record(executable: Path) -> str:
+    """The record naming `executable` (format: same_build_cli.rs).
+
+    The path must be absolute and canonical (no symlink, `.`/`..` or doubled
+    `/`), because the daemon compares it with the peer's resolved executable
+    path as a whole; a Nix store path such as
+    `/nix/store/<hash>-agent-harbor-cli-<version>/bin/.ah-wrapped` is.
+    """
+    text = str(executable)
+    if not executable.is_absolute() or os.path.realpath(text) != text:
+        raise AssemblyError(f"the same-build CLI must be an absolute, canonical path: {text}")
+    if any(char in text for char in "\n\r"):
+        raise AssemblyError(f"the same-build CLI path contains a line break: {text!r}")
+    if not executable.is_file():
+        raise AssemblyError(f"the same-build CLI is not a file: {text}")
+    cdhash = macho_cdhash(executable).hex()
+    return (
+        "# The CLI built from the same revision as this app, which the bundled\n"
+        "# daemon accepts as signed like itself. Written by\n"
+        "# scripts/assemble-macos-app.py; read by\n"
+        "# crates/ah-ipc/src/codesign/same_build_cli.rs.\n"
+        f"format={SAME_BUILD_CLI_FORMAT}\n"
+        f"executable={text}\n"
+        f"cdhash={cdhash}\n"
+    )
 
 
 @dataclass
@@ -269,12 +414,15 @@ def assemble(
     app_dir: Path,
     resources: list[tuple[Path, str]],
     contents_files: list[tuple[Path, str]],
+    same_build_cli: Path | None = None,
 ) -> Path:
     """Build the branded bundle at `output` and return its path.
 
     `resources` entries are copied below `Contents/Resources/` and
     `contents_files` entries below `Contents/` (electron-builder's
-    `extraResources` and `extraFiles`). `output` must not exist yet.
+    `extraResources` and `extraFiles`). `same_build_cli`, when given, is the
+    real executable of the standalone `ah` from the same build, recorded in
+    `Contents/Resources/cli/same-build-cli`. `output` must not exist yet.
     """
     if not (electron_app / "Contents" / "Info.plist").is_file():
         raise AssemblyError(f"not an Electron.app bundle: {electron_app}")
@@ -289,6 +437,7 @@ def assemble(
     # Validate every destination before writing anything.
     resource_targets = [(src, _safe_relative(rel)) for src, rel in resources]
     contents_targets = [(src, _safe_relative(rel)) for src, rel in contents_files]
+    record = None if same_build_cli is None else same_build_cli_record(same_build_cli)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(electron_app, output, symlinks=True)
@@ -303,6 +452,18 @@ def assemble(
         _copy_into(src, contents / "Resources" / rel_path)
     for src, rel_path in contents_targets:
         _copy_into(src, contents / rel_path)
+    if record is not None:
+        record_path = contents / SAME_BUILD_CLI_RECORD
+        if not record_path.parent.is_dir():
+            raise AssemblyError(
+                f"--same-build-cli needs the bundled CLI at {record_path.parent.relative_to(output)}"
+            )
+        if record_path.exists() or record_path.is_symlink():
+            raise AssemblyError(f"resource destination already populated: {record_path}")
+        record_path.write_text(record)
+        # Read-only, and writable by neither group nor others: the daemon
+        # refuses a record anyone but its owner could have changed.
+        record_path.chmod(0o444)
     return output
 
 
@@ -372,6 +533,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SRC=DEST",
         help="copy SRC to Contents/DEST (extraFiles)",
     )
+    parser.add_argument(
+        "--same-build-cli",
+        type=Path,
+        metavar="EXECUTABLE",
+        help="record this standalone `ah` executable (same build) as trusted by the bundled daemon",
+    )
     return parser
 
 
@@ -396,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
             app_dir=args.app_dir,
             resources=args.resource,
             contents_files=args.contents_file,
+            same_build_cli=args.same_build_cli,
         )
     except AssemblyError as exc:
         print(f"assemble-macos-app: error: {exc}", file=sys.stderr)
