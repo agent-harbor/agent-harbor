@@ -445,6 +445,13 @@
    unlisted model ... is NOT rejected". The two are different questions with different
    spec'd answers.
 
+   *2026-10-22 (FSA2 round C2):* the fix (=01f9f2b28=) left two =ah-core= tests asserting
+   the old entry, =agent_catalog_tests= =test_agent_catalog_lists_grok= and
+   =test_default_catalog_per_model_entries= (both expected =provider_model("xai")=, got
+   =grok-build=). Both failed on a clean =origin/agents= (=e3d8dafce=, scratch worktree).
+   They now assert what server.md states: =grok-build= as the default, and =grok-build= and
+   =grok-composer-2.5-fast= as the models; the per-model test leaves Grok to the first.
+
    My earlier note here said =grok-build= being both a model id and a Cargo feature of
    =ah-agents= made the obvious explanation not hold. That was a wrong lead: the feature has
    nothing to do with it, and the catalog never listed the id under any feature set.
