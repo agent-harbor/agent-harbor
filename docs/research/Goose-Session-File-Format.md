@@ -6,6 +6,74 @@ Goose stores session data in JSONL (JSON Lines) format files. Each session file 
 
 **Note:** This specification is based on observed behavior as of Goose v1.6.0. The internal format is not officially documented and may change between versions.
 
+> [!IMPORTANT]
+> The header and tool-block examples further down ("Header Line", "Tool
+> Request", "Tool Response", "Complete Example") are the shape Agent Harbor's
+> own early fixtures wrote, not what Goose writes. Goose's real records are in
+> [Legacy JSONL sessions](#legacy-jsonl-sessions) below, checked against the
+> Goose source; the reader accepts both. Goose 1.10 and later keep sessions in
+> `sessions.db` instead (see `crates/ah-agents/src/session_watchers/goose.rs`).
+
+## Legacy JSONL sessions
+
+Goose 1.0 to 1.9 wrote one `sessions/<YYYYMMDD_HHMMSS>.jsonl` per session
+(`crates/goose/src/session/storage.rs`, e.g. tag
+[`v1.7.0`](https://github.com/block/goose/blob/v1.7.0/crates/goose/src/session/storage.rs)).
+FSA2m class M8 found one on a Mac whose header and tool request the reader
+rejected.
+
+**First line: `SessionMetadata`.** `working_dir`, `description`,
+`schedule_id` (or null), `message_count`, and the token counters
+`total_tokens`, `input_tokens`, `output_tokens`, `accumulated_total_tokens`,
+`accumulated_input_tokens`, `accumulated_output_tokens` (integers or null),
+plus `extension_data` in later 1.x. It has **no session id, model, provider or
+creation time**: the session id is the file stem (`20250625_135230`). The
+reader makes the header the session's `SessionHeader` with that id, the
+`working_dir` as its working directory, and every field as its metadata.
+Goose itself reads a first line that does not parse as metadata as a message,
+and so does the reader when the line has `role` and `content`.
+
+**Every other line: a `Message`** (`crates/goose/src/conversation/message.rs`):
+`{"role": "user"|"assistant", "created": <epoch seconds>, "content": [...]}`
+(an `id` in later 1.x). `content` holds `MessageContent` blocks, tagged by
+`type`, serialized exactly as a `sessions.db` row's `content_json` holds them:
+
+| `type`         | Fields                                                                                | Converts to                                                               |
+| -------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `text`         | `text`                                                                                | user or agent message, by `role`                                          |
+| `toolRequest`  | `id`, `toolCall`: `{"status":"success","value":{"name","arguments"}}`                 | tool use                                                                  |
+| `toolRequest`  | `id`, `toolCall`: `{"status":"error","error":"..."}` (Goose could not parse the call) | tool use named `unknown`, `{"error": ...}` as its arguments               |
+| `toolResponse` | `id`, `toolResult`: `{"status":"success","value":[<MCP Content>...]}` (1.x)           | tool result: text items' text; an image or audio item as `[image <mime>]` |
+| `toolResponse` | `id`, `toolResult`: `{"status":"success","value":{"content":[...],"isError":bool}}`   | the same, failed when `isError`                                           |
+| `toolResponse` | `id`, `toolResult`: `{"status":"error","error":"..."}`                                | failed tool result with the error                                         |
+| `thinking`     | `thinking`, `signature`                                                               | thinking message                                                          |
+| others         | `image`, `redactedThinking`, `toolConfirmationRequest`, `frontendToolRequest`, ...    | nothing (the audit reports a line of only these as `no-event`)            |
+
+The `{"status", "value"|"error"}` envelope is Goose's `tool_result_serde`
+(`crates/goose/src/conversation/tool_result_serde.rs`). A line yields one event
+per block, in order (a text and a tool request in one assistant message are
+an agent message and a tool use). A user message's `toolResponse` is a tool
+result, not a prompt. An image's base64 `data` never reaches the event text
+or the index; the raw record keeps it.
+
+**Imported copies.** When Goose 1.10+ creates `sessions.db`, it imports every
+legacy file into it under its stem as the session id and leaves the file in
+place (`SessionStorage::import_legacy`,
+[`session_manager.rs` at v1.10.0](https://github.com/block/goose/blob/v1.10.0/crates/goose/src/session/session_manager.rs)).
+It imports only when it creates the store, one `messages` row per
+message line, with the line's `role` and `created` as the row's `role` and
+`created_timestamp` (`replace_conversation`; `load_session` in
+[`legacy.rs`](https://github.com/block/goose/blob/v1.10.0/crates/goose/src/session/legacy.rs)
+skips a line that does not parse). The store's copy is the one Goose 1.10+
+resumes and appends to, so `ah session-file audit` (and an import) reads the
+store's session and counts a legacy file as `duplicate-copy` when the
+`sessions.db` beside it holds a session of the file's stem with a row of the
+same role and creation time for every message of the file
+(`GooseSessionWatcher::sqlite_store_holds_legacy_session`). A file holding a
+message the store does not (a Goose 1.9 or older kept writing to it after the
+import, or Goose's import skipped a line) stays a session of its own, so
+nothing it holds is left unread.
+
 ## Session File Location and Naming
 
 ```

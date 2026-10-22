@@ -1478,6 +1478,187 @@ fn antigravity_trajectory_stores_are_discovered_once_and_convert() {
     assert_eq!(report["store_files"]["anti-gravity"]["pb"], 4, "{report:#}");
 }
 
+/// The legacy Goose JSONL session (Goose 1.0-1.9, `sessions/<stem>.jsonl`) of
+/// FSA2m class M8: a `SessionMetadata` header with no session id, and
+/// messages whose tool request and response are wrapped in Goose's
+/// `{"status","value"|"error"}` envelope, one of them the error variant.
+fn goose_legacy_jsonl() -> String {
+    jsonl(&[
+        json!({"working_dir": format!("/work/{SECRET}"), "description": format!("legacy {SECRET}"),
+               "schedule_id": null, "message_count": 5, "total_tokens": 120, "input_tokens": 100,
+               "output_tokens": 20, "accumulated_total_tokens": 120,
+               "accumulated_input_tokens": 100, "accumulated_output_tokens": 20}),
+        json!({"role": "user", "created": 1_740_823_000,
+               "content": [{"type": "text", "text": format!("show it {SECRET}")}]}),
+        json!({"role": "assistant", "created": 1_740_823_001, "content": [
+            {"type": "toolRequest", "id": "toolu_read", "toolCall": {"status": "success",
+             "value": {"name": "developer__text_editor", "arguments": {"path": SECRET}}}}]}),
+        json!({"role": "user", "created": 1_740_823_002, "content": [
+            {"type": "toolResponse", "id": "toolu_read", "toolResult": {"status": "success",
+             "value": [{"type": "text", "text": SECRET, "annotations": {"audience": ["assistant"]}},
+                       {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png",
+                        "annotations": {"priority": 0.0}}]}}]}),
+        json!({"role": "assistant", "created": 1_740_823_003, "content": [
+            {"type": "toolRequest", "id": "toolu_bad",
+             "toolCall": {"status": "error", "error": format!("bad call {SECRET}")}}]}),
+        json!({"role": "user", "created": 1_740_823_004, "content": [
+            {"type": "toolResponse", "id": "toolu_bad",
+             "toolResult": {"status": "error", "error": format!("no tool {SECRET}")}}]}),
+        json!({"role": "assistant", "created": 1_740_823_005,
+               "content": [{"type": "text", "text": format!("done {SECRET}")}]}),
+    ])
+}
+
+/// FSA2m class M8: every record of a legacy Goose JSONL session converts
+/// (before the fix the header and the tool request were rejected), and a
+/// legacy file that Goose 1.10+ also imported into the `sessions.db` beside
+/// it is audited once, from the store, the file counted as `duplicate-copy`.
+#[test]
+fn goose_legacy_jsonl_sessions_convert_and_are_audited_once() {
+    let mut log = FailureLog::new("session_file_audit", "goose_legacy_jsonl");
+    let stem = "20250301_101500";
+    // Goose's store is platform-specific (`%APPDATA%\Block\goose\data` on
+    // Windows); the legacy files lie beside `sessions.db`.
+    let sessions_dir = ah_core::agent_paths::goose_sessions_dir_relative();
+    let mut fixture = Fixture::new();
+    let session_file = fixture.write(
+        "goose",
+        &sessions_dir.join(format!("{stem}.jsonl")).to_string_lossy(),
+        &goose_legacy_jsonl(),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of a legacy Goose session",
+        &fixture.root,
+    );
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let goose = agent_counts(&report, "goose");
+    assert_eq!(goose["sessions"], 1, "{report:#}");
+    assert_eq!(goose["records"], 7, "{report:#}");
+    assert_eq!(
+        goose["converted_records"], 7,
+        "every record converts: {report:#}"
+    );
+    assert_eq!(goose["record_parse_failures"], 0, "{report:#}");
+    assert_eq!(goose["no_event_records"], 0, "{report:#}");
+    assert_eq!(goose["unknown_records"], 0, "{report:#}");
+    assert_eq!(
+        goose["orphan_tool_results"], 0,
+        "both calls pair: {report:#}"
+    );
+    assert_eq!(goose["provenance_failures"], 0, "{report:#}");
+
+    // Goose 1.10+ imported it into `sessions.db` under its stem: a store of
+    // Goose's schema (written by the Goose converter), whose session of that
+    // id then holds one row per message line, of the line's role and
+    // creation time, as `SessionStorage::import_legacy` writes them.
+    let source = fixture.write_source_session(SOURCE_SESSION);
+    let store = fixture
+        .root
+        .join(&sessions_dir)
+        .join(ah_core::agent_paths::GOOSE_SESSIONS_DB_FILE);
+    let run = fixture.ah(
+        &mut log,
+        "convert to goose under the legacy id",
+        &[
+            "session-file",
+            "convert",
+            &source.to_string_lossy(),
+            "--from",
+            "claude-code",
+            "--to",
+            "goose",
+            "--allow-missing-cwd",
+            "--session-id",
+            stem,
+            "--output",
+            &store.to_string_lossy(),
+        ],
+        None,
+    );
+    assert!(
+        run.status.success(),
+        "convert to goose failed; see the test log"
+    );
+    let import_legacy_messages = || {
+        let conn = rusqlite::Connection::open(&store).expect("open the Goose store");
+        conn.execute("DELETE FROM messages WHERE session_id = ?1", [stem])
+            .expect("clear the converted messages");
+        let text = std::fs::read_to_string(&session_file).expect("read the legacy file");
+        for line in text.lines().skip(1) {
+            let message: Value = serde_json::from_str(line).expect("legacy message");
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content_json, created_timestamp) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    stem,
+                    message["role"].as_str().expect("role"),
+                    message["content"].to_string(),
+                    message["created"].as_i64().expect("created"),
+                ],
+            )
+            .expect("import a legacy message");
+        }
+    };
+    import_legacy_messages();
+    fixture.settle();
+
+    let skipped_rows = |report: &Value| -> Vec<(String, String, u64)> {
+        report["skipped"]
+            .as_array()
+            .expect("skipped")
+            .iter()
+            .filter(|row| row["agent"] == "goose")
+            .map(|row| {
+                (
+                    row["agent"].as_str().unwrap_or_default().to_string(),
+                    row["reason"].as_str().unwrap_or_default().to_string(),
+                    row["files"].as_u64().unwrap_or_default(),
+                )
+            })
+            .collect()
+    };
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of an imported legacy Goose session",
+        &fixture.root,
+    );
+    let goose = agent_counts(&report, "goose");
+    assert_eq!(goose["sessions"], 1, "the store's copy only: {report:#}");
+    assert_eq!(goose["parse_failures"], 0, "{report:#}");
+    assert_eq!(
+        skipped_rows(&report),
+        vec![("goose".to_string(), "duplicate-copy".to_string(), 1)],
+        "the legacy file is counted as a copy: {report:#}"
+    );
+
+    // A Goose 1.9 or older that kept writing to the file after the import
+    // appended a message the store does not hold: the file is a session of
+    // its own again, so that message is not left unread.
+    let mut text = std::fs::read_to_string(&session_file).expect("read the legacy file");
+    text.push_str(&jsonl(&[json!({"role": "user", "created": 1_740_823_100,
+        "content": [{"type": "text", "text": format!("later {SECRET}")}]})]));
+    std::fs::write(&session_file, text).expect("append to the legacy file");
+    fixture.settle();
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of a legacy Goose session written after its import",
+        &fixture.root,
+    );
+    let goose = agent_counts(&report, "goose");
+    assert_eq!(
+        goose["sessions"], 2,
+        "the store's session and the file, which holds more: {report:#}"
+    );
+    assert_eq!(goose["parse_failures"], 0, "{report:#}");
+    assert_eq!(skipped_rows(&report), Vec::new(), "{report:#}");
+}
+
 /// FSA2 round D, FSA1 classes 9 and 11 (Fleet-Session-Archive milestones,
 /// FSA1's "Failure classes"): store files that are no session transcripts
 /// are classified, never read as sessions and never counted as failures.
