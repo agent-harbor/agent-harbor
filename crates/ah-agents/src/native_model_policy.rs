@@ -59,7 +59,10 @@ pub fn native_policy_model(agent: AgentSoftware, config: &AgentLaunchConfig) -> 
                     .map(PathBuf::from)
                     .unwrap_or_else(|| config.home_dir.join(".config/opencode/opencode.json")),
                 config.home_dir.join(".config/opencode/opencode.jsonc"),
-                config.home_dir.join(".local/share/opencode/auth.json"),
+                config
+                    .home_dir
+                    .join(ah_core::agent_paths::opencode_data_dir_relative())
+                    .join("auth.json"),
             ]
             .into_iter()
             .chain(

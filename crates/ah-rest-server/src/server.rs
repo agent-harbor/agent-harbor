@@ -4011,13 +4011,25 @@ impl BoundServer {
                 crate::data_auth::session_listener_gate,
             ));
             crate::channel_inbound::AbortOnDrop(tokio::spawn(async move {
-                if let Err(error) = axum::serve(session_listener, gated).await {
+                if let Err(error) = axum::serve(
+                    session_listener,
+                    gated.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                {
                     warn!(%error, "the session listener stopped");
                 }
             }))
         });
 
-        let rest_server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+        // The peer address reaches handlers as `ConnectInfo`: the remote LLM
+        // proxy routes refuse to issue a token over plain HTTP to a
+        // non-loopback peer (`handlers::llm_proxy`, decision Q29).
+        let rest_server = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown);
 
         // M3: the supervisor's per-bot workers run as a detached task
         // tree owned by the BotSupervisorHandle.  We park the handle on

@@ -21,6 +21,9 @@
 //! - `ca-sha256` optionally pins the proxy CA's fingerprint: the lowercase hex
 //!   SHA-256 of its DER certificate. A pin never replaces the server's report;
 //!   it must agree with it (decision Q14), so a pin can only add a refusal.
+//! - `allow-plain-http` (default `false`) lets `ah` request a proxy token from
+//!   a server whose URL is plain `http://` to a non-loopback host (decision
+//!   Q29); it does not take part in selecting remote mode.
 //!
 //! The section only carries and validates values. Whether a launch uses the
 //! remote proxy at all is [`select_llm_proxy_mode`] (decision Q5): remote mode
@@ -92,6 +95,17 @@ pub struct LlmProxyConfig {
     )]
     #[schemars(regex(pattern = r"^[0-9A-Fa-f]{64}$"))]
     pub ca_sha256: Option<String>,
+
+    /// Allow requesting a device or service proxy token from a server whose
+    /// URL is plain `http://` to a non-loopback host (decision Q29 of
+    /// `specs/Remote-LLM-Proxy.md` § Device authentication). The issue
+    /// response carries the token, so this is only for a network that
+    /// protects the traffic itself. Setting it alone does not turn remote
+    /// mode on.
+    ///
+    /// Key: `llm-proxy.allow-plain-http`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_plain_http: bool,
 }
 
 /// A refused `[llm-proxy]` value or `--llm-api-proxy-url` value.
@@ -552,12 +566,42 @@ mod tests {
         }
     }
 
+    /// Decision Q29: `allow-plain-http` is a boolean, off by default, and
+    /// setting it alone does not turn remote mode on.
+    #[test]
+    fn llm_proxy_allow_plain_http_is_a_boolean_that_selects_nothing() {
+        let unset = section("[llm-proxy]\nurl = \"https://proxy.example.com\"\n")
+            .expect("valid")
+            .expect("present");
+        assert!(!unset.allow_plain_http, "off by default");
+        let text = "[llm-proxy]\nallow-plain-http = true\n";
+        let only = section(text).expect("valid").expect("present");
+        assert!(only.allow_plain_http);
+        assert!(schema_accepts(text), "the schema accepts the key");
+        assert_eq!(
+            select_llm_proxy_mode(Some(&only), None),
+            Ok(LlmProxyMode::Off),
+            "the key alone does not select remote mode"
+        );
+        assert_eq!(
+            select_llm_proxy_mode(Some(&only), Some("http://127.0.0.1:18081")),
+            Ok(LlmProxyMode::PrepareSession {
+                url: "http://127.0.0.1:18081".into()
+            }),
+            "nor does it turn a bare --llm-api-proxy-url into remote mode"
+        );
+        let wrong_type = "[llm-proxy]\nallow-plain-http = \"yes\"\n";
+        assert!(section(wrong_type).is_err(), "a string is refused");
+        assert!(!schema_accepts(wrong_type), "and refused by the schema");
+    }
+
     #[test]
     fn mode_selection_follows_decision_q5() {
         let configured = LlmProxyConfig {
             url: Some("https://proxy.example.com:18443".into()),
             server: Some("home".into()),
             ca_sha256: Some(PIN.into()),
+            allow_plain_http: false,
         };
         // A bare --llm-api-proxy-url keeps /prepare-session.
         assert_eq!(

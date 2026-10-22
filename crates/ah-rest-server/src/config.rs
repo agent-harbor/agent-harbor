@@ -889,6 +889,14 @@ pub struct ServerConfig {
     /// server does not vet its operator's repositories, so it ignores this.
     pub workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList,
 
+    /// `[llm-proxy] allow-plain-http`: issue device and service proxy tokens
+    /// to requests that reached the server over plain HTTP from another host
+    /// (`specs/Remote-LLM-Proxy.md` § Device authentication, decision Q29).
+    /// `false` by default: such a request is refused with `403`
+    /// `llm_proxy_plain_http_refused`, because the issue response carries
+    /// the token.
+    pub llm_proxy_allow_plain_http: bool,
+
     /// How often each replica's operation progress driver advances every
     /// unsettled operation (`specs/Graph-Workflows.md` §"Shared operation
     /// API", GW2).
@@ -1187,6 +1195,7 @@ impl Default for ServerConfig {
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
+            llm_proxy_allow_plain_http: false,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
             operations: crate::operation_registry::OperationsConfig::default(),
@@ -1761,10 +1770,24 @@ pub struct TomlConfig {
     #[serde(default, rename = "workspace-feed")]
     pub workspace_feed: TomlWorkspaceFeedConfig,
 
+    /// `[llm-proxy]`: the remote LLM proxy rules of this server.
+    #[serde(default, rename = "llm-proxy")]
+    pub llm_proxy: TomlLlmProxyConfig,
+
     /// `[operations]`: registered workflow commands and integration actions,
     /// and the operation execution and wait-event limits.
     #[serde(default)]
     pub operations: Option<crate::operation_registry::TomlOperationsConfig>,
+}
+
+/// `[llm-proxy]` section of the server's TOML config
+/// (`specs/Configuration.md` § "`[llm-proxy]` Section (server)").
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlLlmProxyConfig {
+    /// `allow-plain-http` ([`ServerConfig::llm_proxy_allow_plain_http`]).
+    #[serde(rename = "allow-plain-http")]
+    pub allow_plain_http: Option<bool>,
 }
 
 /// `[workspace-feed]` section of the TOML config.
@@ -2182,6 +2205,10 @@ impl ServerConfig {
             config.enable_cors = cors;
         }
 
+        if let Some(allow) = toml.llm_proxy.allow_plain_http {
+            config.llm_proxy_allow_plain_http = allow;
+        }
+
         // Merge deployment mode (explicit config overrides auto-detection)
         if let Some(mode) = &toml.server.deployment_mode {
             config.deployment_mode = match mode.as_str() {
@@ -2557,6 +2584,27 @@ mod toml_tests {
         std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
         let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
         assert!(loaded.workspace_feed_fetch_allow.is_empty());
+    }
+
+    /// Decision Q29: `[llm-proxy] allow-plain-http` is off by default, read
+    /// from the server's TOML file, and an unknown key in the section fails
+    /// the load.
+    #[test]
+    fn test_load_toml_llm_proxy_allow_plain_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        assert!(!ServerConfig::default().llm_proxy_allow_plain_http);
+        std::fs::write(&path, "[llm-proxy]\nallow-plain-http = true\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
+        assert!(loaded.llm_proxy_allow_plain_http);
+        std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
+        assert!(!loaded.llm_proxy_allow_plain_http, "absent means off");
+        std::fs::write(&path, "[llm-proxy]\nallow-plain = true\n").unwrap();
+        assert!(
+            ServerConfig::default().load_toml_file(path.to_str().unwrap()).is_err(),
+            "a misspelled key fails the load"
+        );
     }
 
     #[test]

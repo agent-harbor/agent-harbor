@@ -790,8 +790,10 @@ DESCRIPTION
   `ah login` stored for it (renewed when expired), else the
   `[servers.<NAME>]` catalog entry's API key (`Authorization: ApiKey`); an
   explicit credential in the REST environment variables (`AH_API_KEY`, ...)
-  wins. Without `--server`, the server `ah login` resolves. A command
-  without any credential for the server fails before calling it.
+  wins. Without `--server`, the server `llm-proxy.server` names when it is
+  set (the server remote-mode launches use), else the server `ah login`
+  resolves. A command without any credential for the server fails before
+  calling it.
 
   register        Issue a device proxy token (`ahpx_...`) for this device (its
                   `ah_device_id` device id, as executor self-enrollment derives
@@ -799,6 +801,13 @@ DESCRIPTION
                   (32 lowercase hex). --ttl: seconds or an Ns/Nm/Nh suffix,
                   1 hour to 365 days; the server default is 90 days. A revoked
                   device is refused (llm_proxy_device_revoked).
+                  For this device and without --output, the token goes into
+                  the device token store that remote-mode launches read
+                  (`$XDG_STATE_HOME/agent-harbor/llm-proxy/<server>/device-token.json`,
+                  mode 0600), replacing the stored token, which is then
+                  revoked; it is not printed. Launches use that one token
+                  and issue none of their own while it is valid
+                  ([Remote-LLM-Proxy.md § Device authentication](../Remote-LLM-Proxy.md#device-authentication)).
   status          The proxy's CA fingerprint report as the server vouches for
                   it: URL, CA SHA-256, not_after, rotated_at, permitted names.
                   Fails when no proxy has registered.
@@ -817,16 +826,24 @@ DESCRIPTION
 
   A token value is in the server's issue response only (the server keeps its
   SHA-256). With --output it is written to a new file with mode 0600 and not
-  printed; an existing file is never replaced. Without --output it is printed
+  printed; an existing file is never replaced (such a file is for use
+  elsewhere: launches on this device read only the device token store).
+  Without --output, a token for another device or a service token is printed
   once. Accepts the global `--json` flag.
+
+  `register` and `service-token mint` refuse a server URL that is plain
+  `http://` to a non-loopback host, because the response carries the token
+  in clear text, unless the configuration sets `llm-proxy.allow-plain-http =
+  true`; the server applies the same rule to the request it receives
+  (`403 llm_proxy_plain_http_refused`).
 
 EXAMPLES
   # On an operator's machine: mint the proxy's service token, then copy the
   # file to the proxy host (it must stay mode 0600 there).
   ah servers proxy --server home service-token mint --name proxy-1 --output proxy-1.token
 
-  # On a device: issue its proxy token.
-  ah servers proxy --server home register --output llm-proxy.token
+  # On a device: issue its proxy token into the store launches read.
+  ah servers proxy --server home register
 
   # A lost laptop: revoke it, later allow it again.
   ah servers proxy --server home devices revoke 0123456789abcdef0123456789abcdef --reason lost
@@ -1986,7 +2003,9 @@ given while `[llm-proxy]` configures `url`, `server` or `ca-sha256`, the launch
 is in remote mode ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md) § Client
 side, decision Q5): the flag's URL, if given, names the remote proxy instead of
 a `/prepare-session` proxy. No flag is added for it. Before the agent starts,
-`ah` obtains a device proxy token from the vouching server, the proxy's CA
+`ah` takes the device proxy token from the device token store (the one
+`ah servers proxy register` wrote, or registers the device once when the store
+is empty), the proxy's CA
 certificate verified against the server's fingerprint report, and a capture
 session; it then runs the agent behind a loopback device relay
 (`HTTPS_PROXY`), with the verified CA in its process-scoped trust variables,

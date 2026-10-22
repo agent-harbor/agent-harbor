@@ -7,7 +7,11 @@
 //! milestone M3 of `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
 //!
 //! - `register` issues a device proxy token for this device (its
-//!   `ah_device_id::DeviceId`) over the user's session with the server.
+//!   `ah_device_id::DeviceId`) over the user's session with the server, into
+//!   the device token store remote-mode launches read
+//!   ([`crate::llm_proxy_client::DeviceTokenStore`], decision Q28), revoking
+//!   the token it replaces. With `--output`, or for another device, the
+//!   token is written to a file or printed once instead.
 //! - `status` shows the proxy's CA fingerprint report as the server vouches
 //!   for it.
 //! - `tokens list` / `tokens revoke` list and revoke tokens.
@@ -19,9 +23,13 @@
 //!
 //! Each command resolves the server and its credential the way every
 //! REST-backed command does ([`crate::server_access`]): the session `ah login`
-//! stored for the server, else the catalog entry's API key. A token value appears only in
-//! the server's issue response; `--output` writes it to a new file with mode
-//! `0600` (the parent directory is not changed) instead of printing it.
+//! stored for the server, else the catalog entry's API key. Without
+//! `--server`, the server is `[llm-proxy] server` when set, else the one
+//! `ah login` resolves. A token value appears only in the server's issue
+//! response; `--output` writes it to a new file with mode `0600` (the parent
+//! directory is not changed) instead of printing it. No token is requested
+//! over plain HTTP from a non-loopback server unless
+//! `llm-proxy.allow-plain-http` is set (decision Q29).
 
 use std::path::{Path, PathBuf};
 
@@ -253,6 +261,58 @@ fn deliver_token(issued: &IssuedLlmProxyToken, output: Option<&Path>, json: bool
     Ok(())
 }
 
+/// Report a registration into the device token store: ids, expiry and the
+/// store's path, never the token value.
+fn report_registration(
+    registration: &crate::llm_proxy_client::Registration,
+    json: bool,
+) -> Result<()> {
+    use crate::llm_proxy_client::ReplacedToken;
+    let expires = registration
+        .token
+        .expires_at
+        .map(|time| time.to_rfc3339())
+        .unwrap_or_else(|| "never".to_string());
+    if json {
+        let replaced = registration.replaced.as_ref().map(|replaced| match replaced {
+            ReplacedToken::Revoked { token_id } => {
+                serde_json::json!({ "token_id": token_id, "revoked": true })
+            }
+            ReplacedToken::NotRevoked { token_id, detail } => {
+                serde_json::json!({ "token_id": token_id, "revoked": false, "detail": detail })
+            }
+        });
+        return crate::rest_cli::print_json(&serde_json::json!({
+            "token_id": registration.token.token_id,
+            "kind": "device",
+            "device_id": registration.device_id,
+            "expires_at": registration.token.expires_at,
+            "token_file": registration.path,
+            "replaced": replaced,
+        }));
+    }
+    println!("token_id:   {}", registration.token.token_id);
+    println!("device_id:  {}", registration.device_id);
+    println!("expires_at: {expires}");
+    println!(
+        "stored in {} (mode 0600); remote LLM proxy launches on this device use it",
+        registration.path.display()
+    );
+    match &registration.replaced {
+        Some(ReplacedToken::Revoked { token_id }) => {
+            println!("replaced and revoked token {token_id}");
+        }
+        Some(ReplacedToken::NotRevoked { token_id, detail }) => {
+            eprintln!(
+                "warning: the replaced token {token_id} could not be revoked ({detail}); revoke \
+                 it with `ah servers proxy tokens revoke {token_id}`"
+            );
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 fn print_tokens(tokens: &[LlmProxyTokenSummary]) {
     println!(
         "{:<38} {:<8} {:<34} {:<7} {:<26} LABEL",
@@ -283,8 +343,14 @@ pub(crate) fn resolve_target(
     server: Option<&str>,
     config: &ConfigResult,
 ) -> Result<(String, RestTarget)> {
-    let server = match server {
-        Some(server) => server.to_string(),
+    // Without --server: the server that vouches for the proxy in
+    // `[llm-proxy] server` (the one launches use, so `register` fills the
+    // store they read), else the server `ah login` resolves.
+    let server = match server
+        .map(str::to_string)
+        .or_else(|| config.config.llm_proxy().and_then(|section| section.server.clone()))
+    {
+        Some(server) => server,
         None => crate::login::resolve_server(None, config)?,
     };
     let ctx = ServerAccessContext::from_config_result(config);
@@ -314,14 +380,44 @@ impl ServersProxyArgs {
                 ttl,
                 output,
             } => {
-                let device_id = match device_id {
-                    Some(device_id) => device_id,
-                    None => this_device_id(config)?,
+                let (device_id, for_this_device) = match device_id {
+                    // Registering another device from here needs no identity
+                    // of this host's; an explicit id that is this host's own
+                    // is this device.
+                    Some(device_id) => {
+                        let this_device = this_device_id(config).ok();
+                        let same = this_device.as_deref() == Some(device_id.as_str());
+                        (device_id, same)
+                    }
+                    None => (this_device_id(config)?, true),
                 };
                 let expires_in_seconds = ttl
                     .as_deref()
                     .map(crate::executor::mint_token::parse_ttl_seconds)
                     .transpose()?;
+                let allow_plain_http = crate::llm_proxy_client::allow_plain_http(config);
+                if output.is_none() && for_this_device {
+                    // Decision Q28: this device's token goes into the store
+                    // its launches read, replacing (and revoking) the one
+                    // stored there.
+                    let store = crate::llm_proxy_client::DeviceTokenStore::new(
+                        base_url.clone(),
+                        target,
+                        device_id,
+                        &crate::llm_proxy_client::default_state_dir()?,
+                    )
+                    .with_plain_http_allowed(allow_plain_http);
+                    let registration =
+                        store
+                            .register(label.as_deref(), expires_in_seconds)
+                            .await
+                            .with_context(|| format!("register this device on {base_url}"))?;
+                    return report_registration(&registration, json);
+                }
+                crate::llm_proxy_client::require_token_channel(
+                    target.base_url(),
+                    allow_plain_http,
+                )?;
                 let issued: IssuedLlmProxyToken = target
                     .post_json(
                         &format!("{API}/device-tokens"),
@@ -447,6 +543,10 @@ impl ServersProxyArgs {
                     .as_deref()
                     .map(crate::executor::mint_token::parse_ttl_seconds)
                     .transpose()?;
+                crate::llm_proxy_client::require_token_channel(
+                    target.base_url(),
+                    crate::llm_proxy_client::allow_plain_http(config),
+                )?;
                 let issued: IssuedLlmProxyToken = target
                     .post_json(
                         &format!("{API}/service-tokens"),

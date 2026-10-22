@@ -288,6 +288,11 @@ Configuration keys:
   fingerprint; must agree with the server's report
   - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy.md
     §"Certificate distribution"
+- `llm-proxy.allow-plain-http` (boolean, default `false`) - Allow requesting a device or service
+  proxy token from a non-loopback `http://` server URL (the issue response carries the token);
+  setting only this key does not turn remote mode on
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy.md
+    §"Device authentication" (decision Q29)
 
 **Subsystem Config Type**: `LlmProxyConfig`
 
@@ -316,6 +321,14 @@ Configuration keys:
     §"What it is fed"
 
 **Subsystem Config Type**: `TomlWorkspaceFeedConfig` → `ServerConfig::workspace_feed_fetch_allow`
+
+- `llm-proxy.allow-plain-http` (boolean, default `false`) - Issue device and service proxy
+  tokens to requests that reached the server over plain HTTP from another host (otherwise
+  `403 llm_proxy_plain_http_refused`)
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", Remote-LLM-Proxy.md
+    §"Device authentication" (decision Q29), REST-Service/API.md §"Remote LLM Proxy"
+
+**Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`
 
 ## Implementation Notes
 

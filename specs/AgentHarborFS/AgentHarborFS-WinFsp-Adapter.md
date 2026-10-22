@@ -124,6 +124,7 @@ Below is the WinFsp entry‑point list (from winfsp.h) and the corresponding Age
 
 - Control(FileSystem, FileContext, ControlCode, ...)
   - Provide FSCTL for AgentHarborFS‑specific controls (snapshot/branch management). See [AgentHarborFS-Control-Messages.md](AgentHarborFS-Control-Messages.md).
+  - `agentharborfs_proto::handle_query::HANDLE_QUERY_IOCTL` on any open (2026-10-13): the host's reply to a query of a stat class the WinFsp driver does not implement (`FileStatInformation`, `FileStatLxInformation`, `FileCaseSensitiveInformation`, `FileStatBasicInformation`), asked of the adapter's own host handle on the object that open holds — so it answers for that object whatever has become of its name. A carve-out's and a read-only object's open holds such a handle (a directory's opened for `FILE_READ_ATTRIBUTES | FILE_READ_EA`); refused `STATUS_ACCESS_DENIED` for a class the open was not granted the access for, `STATUS_INVALID_PARAMETER` for another class, `STATUS_INVALID_DEVICE_REQUEST` for an open without a host handle. The interpose shim sends it on the program's handle ([Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.2, "The same classes on a handle").
   - Note: `branch.bind` does not exist in WinFsp mode; branch resolution is path-based.
 
 - SetDelete(FileSystem, FileContext, FileName, DeleteFile)
