@@ -785,16 +785,127 @@ async fn e2e_proxy_request_unaffected_when_limit_sink_fails() {
     assert!(!unwritable.exists());
 }
 
+// ---------------------------------------------------------------------------
+// The raw TLS MITM listener
+// ---------------------------------------------------------------------------
+
+/// The real `TlsMitmProxy` listener (the one `raw-tls-mitm-launch` runs), in
+/// process, routing `hosts` to the fixture provider and recording through a
+/// daemon-database recorder for `agent`'s account `account`, as the launcher's
+/// `--account-limits-*` and `--credential-account` flags configure it.
+struct Mitm {
+    addr: SocketAddr,
+    ca_pem: String,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Mitm {
+    async fn start(
+        dir: &Path,
+        provider_url: &str,
+        hosts: &[&str],
+        agent: ah_domain_types::AgentSoftware,
+        account: &str,
+        database: &Path,
+    ) -> Self {
+        use llm_api_proxy::account_limits::{AccountLimitRecorder, DaemonDatabaseSink};
+        use llm_api_proxy::mitm::{
+            AccountCacheCapture, CaptureAttribution, MitmRoute, TlsMitmConfig, TlsMitmProxy,
+            generate_ca, write_ca_to_dir,
+        };
+
+        let ca_dir = dir.join(format!("ca-{agent}"));
+        std::fs::create_dir_all(&ca_dir).expect("create the CA directory");
+        let ca = generate_ca("al-mitm-test-ca").expect("generate the MITM CA");
+        let (ca_cert_path, ca_key_path) = write_ca_to_dir(&ca, &ca_dir).expect("write the CA");
+        let recorder = AccountLimitRecorder::new(
+            Arc::new(DaemonDatabaseSink::new(
+                database.to_path_buf(),
+                DEFAULT_TENANT_ID.to_string(),
+            )),
+            agent,
+            DEVICE.to_string(),
+        );
+        let routes = hosts
+            .iter()
+            .map(|host| {
+                (
+                    host.to_string(),
+                    MitmRoute {
+                        upstream_base_url: provider_url.to_string(),
+                        custom_backend_base_url: None,
+                    },
+                )
+            })
+            .collect();
+        let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+            listen_addr: "127.0.0.1:0".parse().expect("listen address"),
+            ca_cert_path,
+            ca_key_path,
+            routes,
+            upstream_ca_cert_path: None,
+            enable_http2: true,
+            capture_tx: None,
+            event_tx: None,
+            request_shield_runtime: None,
+            response_rehydrator: None,
+            shield_event_tx: None,
+            pattern_event_tx: None,
+            allowlist: None,
+            plaintext_artifacts: None,
+            credential_broker: None,
+            request_record_tee: None,
+            capture_attribution: CaptureAttribution {
+                credential_account: Some(account.to_string()),
+                ..CaptureAttribution::default()
+            },
+            account_cache: AccountCacheCapture {
+                limits: Some(Arc::new(recorder)),
+                ..AccountCacheCapture::default()
+            },
+            monitor_bootstrap: None,
+            notification_injector: None,
+            task_tracker: None,
+        })
+        .await
+        .expect("bind the MITM");
+        let addr = mitm.local_addr().expect("MITM address");
+        Self {
+            addr,
+            ca_pem: ca.cert_pem.clone(),
+            task: tokio::spawn(mitm.run()),
+        }
+    }
+
+    /// A client that trusts only this MITM's CA and resolves `host` to it, as
+    /// an agent launched behind the MITM does.
+    fn client(&self, host: &str, http1_only: bool) -> reqwest::Client {
+        let builder = reqwest::Client::builder()
+            .use_rustls_tls()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(self.ca_pem.as_bytes()).expect("MITM root"),
+            )
+            .resolve(host, self.addr);
+        let builder = if http1_only {
+            builder.http1_only()
+        } else {
+            builder
+        };
+        builder.build().expect("client")
+    }
+}
+
+impl Drop for Mitm {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// The raw TLS MITM path: the limit headers of HTTP/1.1 and HTTP/2
 /// inference responses are recorded for the launcher's credentials account.
 #[tokio::test]
 async fn mitm_records_limit_headers_for_the_attributed_account() {
-    use llm_api_proxy::account_limits::{AccountLimitRecorder, DaemonDatabaseSink};
-    use llm_api_proxy::mitm::{
-        AccountCacheCapture, CaptureAttribution, MitmRoute, TlsMitmConfig, TlsMitmProxy,
-        generate_ca, write_ca_to_dir,
-    };
-
     let dir = TestDir::new("mitm");
     let database = dir.path().join("daemon.sqlite");
     let now = now_secs();
@@ -813,72 +924,16 @@ async fn mitm_records_limit_headers_for_the_attributed_account() {
         script
     };
     let provider = Provider::start(reply(0.25)).await;
-
-    let ca = generate_ca("al2-mitm-test-ca").expect("generate the MITM CA");
-    let (ca_cert_path, ca_key_path) = write_ca_to_dir(&ca, dir.path()).expect("write the CA");
-    let recorder = AccountLimitRecorder::new(
-        Arc::new(DaemonDatabaseSink::new(
-            database.clone(),
-            DEFAULT_TENANT_ID.to_string(),
-        )),
+    let mitm = Mitm::start(
+        dir.path(),
+        &provider.url,
+        &["api.anthropic.test"],
         ah_domain_types::AgentSoftware::Claude,
-        DEVICE.to_string(),
-    );
-    let mitm = TlsMitmProxy::bind(TlsMitmConfig {
-        listen_addr: "127.0.0.1:0".parse().expect("listen address"),
-        ca_cert_path,
-        ca_key_path,
-        routes: std::collections::HashMap::from([(
-            "api.anthropic.test".to_string(),
-            MitmRoute {
-                upstream_base_url: provider.url.clone(),
-                custom_backend_base_url: None,
-            },
-        )]),
-        upstream_ca_cert_path: None,
-        enable_http2: true,
-        capture_tx: None,
-        event_tx: None,
-        request_shield_runtime: None,
-        response_rehydrator: None,
-        shield_event_tx: None,
-        pattern_event_tx: None,
-        allowlist: None,
-        plaintext_artifacts: None,
-        credential_broker: None,
-        request_record_tee: None,
-        capture_attribution: CaptureAttribution {
-            credential_account: Some("work-m".to_string()),
-            ..CaptureAttribution::default()
-        },
-        account_cache: AccountCacheCapture {
-            limits: Some(Arc::new(recorder)),
-            ..AccountCacheCapture::default()
-        },
-        monitor_bootstrap: None,
-        notification_injector: None,
-        task_tracker: None,
-    })
-    .await
-    .expect("bind the MITM");
-    let mitm_addr = mitm.local_addr().expect("MITM address");
-    let mitm_task = tokio::spawn(mitm.run());
+        "work-m",
+        &database,
+    )
+    .await;
 
-    let client = |http1_only: bool| {
-        let builder = reqwest::Client::builder()
-            .use_rustls_tls()
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(
-                reqwest::Certificate::from_pem(ca.cert_pem.as_bytes()).expect("MITM root"),
-            )
-            .resolve("api.anthropic.test", mitm_addr);
-        let builder = if http1_only {
-            builder.http1_only()
-        } else {
-            builder
-        };
-        builder.build().expect("client")
-    };
     let turn = |client: reqwest::Client| async move {
         client
             .post("https://api.anthropic.test/v1/messages")
@@ -889,7 +944,7 @@ async fn mitm_records_limit_headers_for_the_attributed_account() {
             .expect("request through the MITM")
     };
 
-    let http1 = turn(client(true)).await;
+    let http1 = turn(mitm.client("api.anthropic.test", true)).await;
     assert_eq!(http1.status(), 200);
     assert_eq!(http1.version(), reqwest::Version::HTTP_11);
     let rows = wait_for_windows(&database, "claude:work-m", |rows| {
@@ -901,7 +956,7 @@ async fn mitm_records_limit_headers_for_the_attributed_account() {
     assert_close(five_hour.values.used_percent, 25.0);
 
     provider.state.set_inference_script(reply(0.5));
-    let h2 = turn(client(false)).await;
+    let h2 = turn(mitm.client("api.anthropic.test", false)).await;
     assert_eq!(h2.status(), 200);
     assert_eq!(h2.version(), reqwest::Version::HTTP_2);
     wait_for_windows(&database, "claude:work-m", |rows| {
@@ -916,5 +971,367 @@ async fn mitm_records_limit_headers_for_the_attributed_account() {
         2
     );
     assert_no_credential_stored(&database).await;
-    mitm_task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// AL8: the agents' own usage calls
+// ---------------------------------------------------------------------------
+
+/// An invented credential of each usage-call account.
+const CREDENTIAL_USAGE_CLAUDE: &str = "invented-oauth-credential-usage-claude";
+const CREDENTIAL_USAGE_CODEX: &str = "invented-oauth-credential-usage-codex";
+const CREDENTIAL_USAGE_GEMINI: &str = "invented-oauth-credential-usage-gemini";
+
+/// The provenance every recorded usage-call row must carry.
+fn assert_body_provenance(row: &LatestWindowRow, account: &str, path: &str) {
+    assert_eq!(row.values.account_id, account);
+    assert_eq!(row.values.source, LimitSource::ProxyBody);
+    assert_eq!(row.values.source_detail.as_deref(), Some(path));
+    assert_eq!(row.values.device_id, DEVICE);
+}
+
+/// The history length of one scoped window.
+async fn scoped_history_len(
+    database: &Path,
+    account: &str,
+    kind: WindowKind,
+    scope: &str,
+) -> usize {
+    let db = open_database(database).await;
+    AccountLimitStore::new(db.pool())
+        .history(
+            DEFAULT_TENANT_ID,
+            WindowKey {
+                account_id: account,
+                window_kind: kind,
+                scope,
+            },
+            None,
+            100,
+        )
+        .await
+        .expect("read history")
+        .len()
+}
+
+/// No byte of the daemon database (its main file and write-ahead log) may
+/// hold a marker string of the fixture bodies or a credential the client
+/// presented: a body is parsed in memory and only derived window fields are
+/// stored. Reports counts only, never the matching text.
+fn assert_no_body_text_stored(database: &Path) {
+    let mut stored = Vec::new();
+    for suffix in ["", "-wal"] {
+        let path = PathBuf::from(format!("{}{suffix}", database.display()));
+        if let Ok(bytes) = std::fs::read(&path) {
+            stored.extend_from_slice(&bytes);
+        }
+    }
+    assert!(!stored.is_empty(), "the daemon database was never written");
+    let needles = ah_cred_test_server::usage::USAGE_BODY_MARKERS.iter().copied().chain([
+        CREDENTIAL_USAGE_CLAUDE,
+        CREDENTIAL_USAGE_CODEX,
+        CREDENTIAL_USAGE_GEMINI,
+    ]);
+    let found = needles
+        .filter(|needle| stored.windows(needle.len()).any(|window| window == needle.as_bytes()))
+        .count();
+    assert_eq!(
+        found, 0,
+        "{found} fixture body marker(s) or credential(s) reached the daemon database"
+    );
+}
+
+/// An agent-shaped client calls `/api/oauth/usage` (Claude Code's `/usage`,
+/// gzip-encoded, HTTP/1.1), `/backend-api/wham/usage` (Codex's poll, HTTP/2)
+/// and `retrieveUserQuota` (Gemini CLI's quota refresh, HTTP/2) through one
+/// MITM capture listener per agent, against the usage fixtures. The agent
+/// receives each body unchanged; the derived windows are recorded with
+/// source `proxy_body`, attributed to the launcher's account; a drifted body
+/// and a refused call record nothing; and the store holds none of the
+/// fixture bodies' marker strings.
+#[tokio::test]
+async fn e2e_proxy_records_agent_usage_call_bodies() {
+    use ah_cred_test_server::usage::{
+        UsageFixture, UsageReply, UsageScript, anthropic_usage_body, chatgpt_usage_body,
+        gemini_quota_body,
+    };
+    use ah_domain_types::AgentSoftware;
+    use std::io::Read as _;
+
+    const ANTHROPIC_HOST: &str = "api.anthropic.com";
+    const CHATGPT_HOST: &str = "chatgpt.com";
+    const GEMINI_HOST: &str = "cloudcode-pa.googleapis.com";
+
+    let dir = TestDir::new("usage-bodies");
+    let database = dir.path().join("daemon.sqlite");
+    let provider = Provider::start(InferenceScript::default()).await;
+    // Claude Code accepts compressed answers, so the provider sends one.
+    provider.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::Anthropic,
+        UsageReply::json(anthropic_usage_body()).gzipped(),
+    ));
+    let claude = Mitm::start(
+        dir.path(),
+        &provider.url,
+        &[ANTHROPIC_HOST],
+        AgentSoftware::Claude,
+        "work-a",
+        &database,
+    )
+    .await;
+    let codex = Mitm::start(
+        dir.path(),
+        &provider.url,
+        &[CHATGPT_HOST],
+        AgentSoftware::Codex,
+        "work-b",
+        &database,
+    )
+    .await;
+    let gemini = Mitm::start(
+        dir.path(),
+        &provider.url,
+        &[GEMINI_HOST],
+        AgentSoftware::Gemini,
+        "work-c",
+        &database,
+    )
+    .await;
+
+    let claude_usage = |client: reqwest::Client| async move {
+        client
+            .get(format!(
+                "https://{ANTHROPIC_HOST}/api/oauth/usage?at_wall=1&skip_spend=1"
+            ))
+            .bearer_auth(CREDENTIAL_USAGE_CLAUDE)
+            .header("anthropic-beta", "oauth-2025-04-20")
+            .header("accept-encoding", "gzip")
+            .send()
+            .await
+            .expect("the Claude usage call through the MITM")
+    };
+    let codex_usage = |client: reqwest::Client| async move {
+        client
+            .get(format!("https://{CHATGPT_HOST}/backend-api/wham/usage"))
+            .bearer_auth(CREDENTIAL_USAGE_CODEX)
+            .header("chatgpt-account-id", "account-fixture-al8-0001")
+            .send()
+            .await
+            .expect("the Codex usage call through the MITM")
+    };
+    let gemini_quota = |client: reqwest::Client, bearer: bool| async move {
+        let request = client
+            .post(format!(
+                "https://{GEMINI_HOST}/v1internal:retrieveUserQuota"
+            ))
+            .json(&json!({"project": "fixture-project-al8"}));
+        let request = if bearer {
+            request.bearer_auth(CREDENTIAL_USAGE_GEMINI)
+        } else {
+            request
+        };
+        request.send().await.expect("the Gemini quota call through the MITM")
+    };
+
+    // Each agent receives its body unchanged.
+    let response = claude_usage(claude.client(ANTHROPIC_HOST, true)).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.version(), reqwest::Version::HTTP_11);
+    // The proxy's upstream client may itself decode a gzip answer before
+    // relaying it (reqwest's `gzip` feature drops `Content-Encoding` when it
+    // does); either way the agent must receive the provider's body.
+    let gzip_relayed = response
+        .headers()
+        .get("content-encoding")
+        .is_some_and(|coding| coding == "gzip");
+    let received = response.bytes().await.expect("the Claude usage body");
+    let mut decoded = String::new();
+    if gzip_relayed {
+        flate2::read::GzDecoder::new(&received[..])
+            .read_to_string(&mut decoded)
+            .expect("the agent receives the gzip body as sent");
+    } else {
+        decoded = String::from_utf8(received.to_vec()).expect("a UTF-8 body");
+    }
+    assert_eq!(
+        serde_json::from_str::<Value>(&decoded).expect("json"),
+        anthropic_usage_body()
+    );
+    let response = codex_usage(codex.client(CHATGPT_HOST, false)).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.version(), reqwest::Version::HTTP_2);
+    assert_eq!(
+        response.json::<Value>().await.expect("the Codex usage body"),
+        chatgpt_usage_body()
+    );
+    let response = gemini_quota(gemini.client(GEMINI_HOST, false), true).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.expect("the Gemini quota body"),
+        gemini_quota_body()
+    );
+    // Each call reached the provider exactly once.
+    assert_eq!(
+        provider.state.usage_calls(),
+        BTreeMap::from([
+            ("anthropic".to_string(), 1),
+            ("chatgpt".to_string(), 1),
+            ("gemini".to_string(), 1),
+        ])
+    );
+
+    // Anthropic: rolling_5h, weekly, weekly/opus, weekly/sonnet and the
+    // extra-usage balance ($20.00 monthly limit, $5.00 used).
+    let rows = wait_for_windows(&database, "claude:work-a", |rows| rows.len() >= 5).await;
+    assert_eq!(rows.len(), 5, "{rows:#?}");
+    for row in &rows {
+        assert_body_provenance(row, "claude:work-a", "/api/oauth/usage");
+        assert_eq!(row.values.limit_provider, LimitProvider::Anthropic);
+    }
+    let five_hour = window(&rows, WindowKind::Rolling5h, "");
+    assert_close(five_hour.values.used_percent, 31.0);
+    assert_eq!(
+        five_hour.values.reset_at_ms,
+        Some(1_792_681_200_000),
+        "2026-10-22T15:00:00Z"
+    );
+    assert_close(
+        window(&rows, WindowKind::Weekly, "").values.used_percent,
+        58.0,
+    );
+    assert_close(
+        window(&rows, WindowKind::Weekly, "opus").values.used_percent,
+        12.0,
+    );
+    assert_close(
+        window(&rows, WindowKind::Weekly, "sonnet").values.used_percent,
+        44.0,
+    );
+    let extra_usage = window(&rows, WindowKind::Credits, "");
+    assert_eq!(extra_usage.values.limit_value, Some(15.0));
+    assert_eq!(extra_usage.values.unit.as_deref(), Some("usd"));
+    assert_eq!(extra_usage.values.status, WindowStatus::Ok);
+
+    // ChatGPT: primary, secondary, the codex_other limit and credits.
+    let rows = wait_for_windows(&database, "codex:work-b", |rows| rows.len() >= 4).await;
+    assert_eq!(rows.len(), 4, "{rows:#?}");
+    for row in &rows {
+        assert_body_provenance(row, "codex:work-b", "/backend-api/wham/usage");
+        assert_eq!(row.values.limit_provider, LimitProvider::OpenAiChatgpt);
+    }
+    let primary = window(&rows, WindowKind::Rolling5h, "");
+    assert_close(primary.values.used_percent, 23.0);
+    assert_eq!(primary.values.reset_at_ms, Some(1_793_000_000_000));
+    assert_eq!(primary.values.window_seconds, Some(18_000));
+    assert_close(
+        window(&rows, WindowKind::Weekly, "").values.used_percent,
+        47.0,
+    );
+    let other = window(&rows, WindowKind::Rolling5h, "codex_other");
+    assert_close(other.values.used_percent, 8.0);
+    // Scoped by `metered_feature` (Codex's limit id), labelled by `limit_name`.
+    assert_eq!(other.values.label.as_deref(), Some("Codex Other"));
+    assert_eq!(
+        window(&rows, WindowKind::Credits, "").values.limit_value,
+        Some(12.5)
+    );
+
+    // Gemini: other/<modelId>/<tokenType>, used = (1 - remainingFraction) * 100.
+    let rows = wait_for_windows(&database, "gemini:work-c", |rows| rows.len() >= 2).await;
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    for row in &rows {
+        assert_body_provenance(row, "gemini:work-c", "/v1internal:retrieveUserQuota");
+        assert_eq!(row.values.limit_provider, LimitProvider::GoogleCodeAssist);
+    }
+    let pro = window(&rows, WindowKind::Other, "gemini-2.5-pro/REQUESTS");
+    assert_close(pro.values.used_percent, 20.0);
+    assert_eq!(pro.values.limit_value, Some(100.0));
+    assert_eq!(pro.values.used, Some(20.0));
+    assert_eq!(pro.values.unit.as_deref(), Some("requests"));
+    assert_close(
+        window(&rows, WindowKind::Other, "gemini-2.5-flash/REQUESTS")
+            .values
+            .used_percent,
+        65.0,
+    );
+
+    // A drifted body and a refused call record nothing. They are followed by
+    // a changed reading on the same listener, so once that one has landed
+    // anything the earlier calls had recorded would be in the history too.
+    provider.state.set_usage_script(
+        UsageScript::default().with(UsageFixture::Anthropic, UsageReply::drifted()),
+    );
+    let drifted = claude_usage(claude.client(ANTHROPIC_HOST, false)).await;
+    assert_eq!(drifted.status(), 200);
+    assert_eq!(
+        drifted.json::<Value>().await.expect("the drifted body"),
+        serde_json::from_str::<Value>(&UsageReply::drifted().body).expect("json")
+    );
+    let refused = gemini_quota(gemini.client(GEMINI_HOST, true), false).await;
+    assert_eq!(refused.status(), 401);
+    // A non-2xx answer is not read even when its body has the endpoint's
+    // shape: a 403 carrying a well-formed quota body records nothing.
+    let mut forbidden_quota = gemini_quota_body();
+    forbidden_quota["buckets"][0]["remainingFraction"] = json!(0.1);
+    provider.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::Gemini,
+        UsageReply {
+            status: 403,
+            ..UsageReply::json(forbidden_quota)
+        },
+    ));
+    assert_eq!(
+        gemini_quota(gemini.client(GEMINI_HOST, false), true).await.status(),
+        403
+    );
+    let mut changed = anthropic_usage_body();
+    changed["five_hour"]["utilization"] = json!(77.0);
+    changed["seven_day"] = Value::Null;
+    let mut changed_quota = gemini_quota_body();
+    changed_quota["buckets"][0]["remainingFraction"] = json!(0.5);
+    provider.state.set_usage_script(
+        UsageScript::default()
+            .with(UsageFixture::Anthropic, UsageReply::json(changed))
+            .with(UsageFixture::Gemini, UsageReply::json(changed_quota)),
+    );
+    assert_eq!(
+        claude_usage(claude.client(ANTHROPIC_HOST, true)).await.status(),
+        200
+    );
+    assert_eq!(
+        gemini_quota(gemini.client(GEMINI_HOST, false), true).await.status(),
+        200
+    );
+    wait_for_windows(&database, "gemini:work-c", |rows| {
+        rows.iter().any(|row| {
+            row.values.scope == "gemini-2.5-pro/REQUESTS" && row.values.used_percent == Some(50.0)
+        })
+    })
+    .await;
+    wait_for_windows(&database, "claude:work-a", |rows| {
+        rows.iter().any(|row| {
+            row.values.window_kind == WindowKind::Rolling5h && row.values.used_percent == Some(77.0)
+        })
+    })
+    .await;
+    assert_eq!(
+        scoped_history_len(&database, "claude:work-a", WindowKind::Rolling5h, "").await,
+        2
+    );
+    assert_eq!(
+        scoped_history_len(&database, "claude:work-a", WindowKind::Weekly, "").await,
+        1
+    );
+    assert_eq!(
+        scoped_history_len(
+            &database,
+            "gemini:work-c",
+            WindowKind::Other,
+            "gemini-2.5-pro/REQUESTS"
+        )
+        .await,
+        2,
+        "the first and the last reading only: neither the 401 nor the 403 recorded"
+    );
+    assert_no_body_text_stored(&database);
 }
