@@ -522,8 +522,10 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     `parentUuid` chain reaches a record the file does not hold, and
     `position=after-last-read` when it lies after the last record the
     converter read. An orphan tool result says `call=already-paired` when a
-    call with its ID converted and took another result (a duplicate
-    result), `call=absent` when no record that produced a call holds its
+    call with its ID converted and took another result (only AntiGravity,
+    whose positional IDs repeat across calls: elsewhere such a result is a
+    further output of its call and converts, Native-Session-Migration.md
+    R2, FSA2 round F), `call=absent` when no record that produced a call holds its
     call ID (the call is in another file), and `call=unread-block` when one
     does (the reader skipped the block that carries it; since every block
     converts, FSA2 round C2, this marks a reader defect), plus

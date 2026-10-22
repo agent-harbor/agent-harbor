@@ -1999,13 +1999,22 @@ fn events_to_timeline_with_orphans(
                 }
                 Completion::Deferred => {}
                 Completion::Unpaired(result) => {
-                    // Its call is in no file this read holds. Keep the output
-                    // where the result stands, with the call's ID.
-                    orphans.push(event_index);
+                    // Keep the output where the result stands, with the
+                    // call's ID. When a call of this read has the ID, the
+                    // result is a further output of that call (it already
+                    // took one), named after it; otherwise the call is in no
+                    // file this read holds, and the result is an orphan.
+                    let tool_name = match pending_calls.converted_call_name(tool_id) {
+                        Some(name) => name.to_string(),
+                        None => {
+                            orphans.push(event_index);
+                            ah_core::UNNAMED_TOOL.to_string()
+                        }
+                    };
                     timeline.push_event(ObservedEvent::with_timestamps(
                         event.event_id.clone(),
                         ObservedEventKind::tool_result_without_call(
-                            ah_core::UNNAMED_TOOL,
+                            tool_name,
                             tool_id.clone(),
                             result,
                         ),
@@ -2046,7 +2055,9 @@ enum Completion {
     Paired(usize, ToolResult),
     /// Its call comes later; the call takes it when it arrives.
     Deferred,
-    /// No call in the events has its ID: the call is in another file.
+    /// No call is waiting for it: no call in the events has its ID (the
+    /// call is in another file), or every call with its ID already took a
+    /// result (a further output of that call).
     Unpaired(ToolResult),
 }
 
@@ -2076,6 +2087,12 @@ struct ToolCallPairing {
     calls_ahead: HashMap<String, usize>,
     /// Results that came before their call, in arrival order, by call ID.
     early_results: HashMap<String, VecDeque<ToolResult>>,
+    /// The tool name of every call in the events, by call ID (the first
+    /// call's name when an ID repeats). A result that finds no call to
+    /// complete but whose ID is here is a further output of a call that
+    /// converted, not an orphan. Empty for `positional_fallback`, whose
+    /// synthesized IDs repeat across different calls.
+    call_names: HashMap<String, String>,
     positional_fallback: bool,
 }
 
@@ -2093,22 +2110,38 @@ impl ToolCallPairing {
     /// is not the call an early result belongs to.
     fn new(events: &[SessionFileEvent], positional_fallback: bool) -> Self {
         let mut calls_ahead: HashMap<String, usize> = HashMap::new();
+        let mut call_names: HashMap<String, String> = HashMap::new();
         for event in events.iter().filter(|_| !positional_fallback) {
             if let SessionEntryType::ToolUse {
-                tool_id: Some(id), ..
+                tool_name,
+                tool_id: Some(id),
+                ..
             } = &event.entry_type
             {
                 if id.is_empty() {
                     continue;
                 }
                 *calls_ahead.entry(id.clone()).or_default() += 1;
+                call_names.entry(id.clone()).or_insert_with(|| tool_name.clone());
             }
         }
         Self {
             calls_ahead,
+            call_names,
             positional_fallback,
             ..Self::default()
         }
+    }
+
+    /// The tool name of the call with ID `tool_id`, when one of the events
+    /// is that call. A result the pairing leaves unpaired although its call
+    /// is here is a further output of that call: Codex's code mode writes
+    /// each later output of a running `exec` cell (its `notify`) as one
+    /// more result with the cell's call ID, and Claude Code 2.1 re-appends
+    /// a result record it already wrote, or writes a second result for a
+    /// call whose first one failed.
+    fn converted_call_name(&self, tool_id: &str) -> Option<&str> {
+        self.call_names.get(tool_id).map(String::as_str)
     }
 
     /// Register a call at timeline index `index`. Returns the result it takes
@@ -4136,15 +4169,24 @@ mod tests {
             )
         };
         let paired = |content: &str| ("Bash".to_string(), None, content.to_string());
+        // The duplicate's call converts (later in the file), so it is a
+        // further output of that call, named after it, not an orphan.
+        let further = |id: &str, content: &str| {
+            (
+                "Bash".to_string(),
+                Some(id.to_string()),
+                content.to_string(),
+            )
+        };
         assert_eq!(
             timeline(SessionFileAgent::ClaudeCode),
             (
                 vec![
-                    unpaired("toolu_a", "duplicate a"),
+                    further("toolu_a", "duplicate a"),
                     paired("early a"),
                     paired("b")
                 ],
-                vec![1]
+                vec![]
             )
         );
         assert_eq!(
@@ -4158,6 +4200,77 @@ mod tests {
                 ],
                 vec![0, 1]
             )
+        );
+    }
+
+    /// FSA2 round F: Codex's code mode writes each later output of a running
+    /// `exec` cell (its `notify`) as one more `custom_tool_call_output` with
+    /// the cell's call ID, after the first output already completed the
+    /// call. Each such result is a further output of that call: it stays at
+    /// its place, named after the call's tool and carrying its ID, and it is
+    /// not an orphan, since its call converted. A result whose ID no call of
+    /// the events has is still an orphan.
+    #[test]
+    fn f_further_results_of_a_converted_call_are_its_outputs() {
+        let event = |entry_type: SessionEntryType| {
+            SessionFileEvent::new(
+                uuid::Uuid::new_v4().to_string(),
+                entry_type,
+                0,
+                AgentType::Codex,
+            )
+        };
+        let result = |id: &str, content: &str| {
+            event(SessionEntryType::ToolResult {
+                tool_id: id.to_string(),
+                content: content.to_string(),
+                is_error: false,
+            })
+        };
+        let events = vec![
+            event(SessionEntryType::ToolUse {
+                tool_name: "exec".to_string(),
+                tool_id: Some("call_cell".to_string()),
+                args: serde_json::json!({"input": "cell"}),
+            }),
+            result("call_cell", "first output"),
+            event(SessionEntryType::AgentMessage {
+                content: "waiting".to_string(),
+                is_thinking: false,
+            }),
+            result("call_cell", "notification 1"),
+            result("call_cell", "notification 2"),
+            result("call_elsewhere", "orphan"),
+        ];
+        let (timeline, orphans) = events_to_timeline_with_orphans(SessionFileAgent::Codex, &events);
+        let kinds: Vec<_> = timeline
+            .events
+            .iter()
+            .map(|event| match &event.kind {
+                ObservedEventKind::ToolExecution {
+                    tool_name, result, ..
+                } => format!(
+                    "{tool_name} {:?} {}",
+                    event.kind.tool_result_call_id(),
+                    result.content
+                ),
+                _ => "message".to_string(),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "exec None first output",
+                "message",
+                "exec Some(\"call_cell\") notification 1",
+                "exec Some(\"call_cell\") notification 2",
+                &format!("{} Some(\"call_elsewhere\") orphan", ah_core::UNNAMED_TOOL),
+            ]
+        );
+        assert_eq!(
+            orphans,
+            vec![5],
+            "only the result without a call is an orphan"
         );
     }
 

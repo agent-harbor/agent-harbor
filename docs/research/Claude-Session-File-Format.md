@@ -413,6 +413,17 @@ converted only the first `tool_use` of an assistant record and the first
 `call=unread-block`; it now converts every block (next section), so that
 marker means a reader defect.
 
+The fleet re-run (FSA2 round F) found no `call=absent` and no
+`call=unread-block` result on the eight Linux hosts: every remaining one was
+`call=already-paired`, 113 records in 2.1.220 and 2.1.280 on four hosts.
+Of the 18 results in one store that repeat an earlier result's
+`tool_use_id`, 17 repeat an earlier record whole (the same `uuid`
+and `parentUuid`), appended again thousands of lines later; one is a second
+result, a success, five lines after an error result for the same call.
+Both are further outputs of a call that converted, and the conversion now
+keeps them at their place, named after the call
+(Native-Session-Migration.md R2), instead of as orphans.
+
 ### Records with several content blocks
 
 `message.content` is the Messages API's content array, and nothing in the

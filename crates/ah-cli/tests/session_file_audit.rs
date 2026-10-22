@@ -1294,6 +1294,74 @@ fn codex_freeform_and_hosted_tool_items_convert_and_pair() {
     );
 }
 
+/// FSA2 round F: Codex's code mode (0.156 on) writes each later output of a
+/// running `exec` cell, its `notify`, as one more `custom_tool_call_output`
+/// with the cell's call ID and `name: "exec"`. The fleet re-run found them
+/// as `orphan-tool-result ... call=already-paired` (Codex 0.159.2 and
+/// 0.162.1). Their call converted, so each is a further output of it and
+/// converts; only a result whose call is in no record stays an orphan.
+#[test]
+fn codex_code_mode_exec_notifications_are_outputs_of_their_call() {
+    let mut log = FailureLog::new("session_file_audit", "codex_exec_notifications");
+    let mut fixture = Fixture::new();
+    let id = "0b0e2f8e-2222-4222-8222-0000000000f0";
+    let item = |payload: Value| json!({"timestamp": "2026-10-01T00:00:02Z", "type": "response_item", "payload": payload});
+    let output = |text: String| {
+        item(
+            json!({"type": "custom_tool_call_output", "call_id": "call_cell", "name": "exec",
+                    "output": [{"type": "input_text", "text": text}]}),
+        )
+    };
+    fixture.write(
+        "codex",
+        &format!(".codex/sessions/2026/10/01/rollout-2026-10-01T00-00-00-{id}.jsonl"),
+        &jsonl(&[
+            json!({"timestamp": "2026-10-01T00:00:00Z", "type": "session_meta",
+                   "payload": {"id": id, "cwd": "/work/proj", "originator": "codex_cli_rs",
+                               "cli_version": CODEX_VERSION, "timestamp": "2026-10-01T00:00:00Z"}}),
+            item(json!({"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": format!("run {SECRET}")}]})),
+            item(json!({"type": "custom_tool_call", "status": "completed",
+                        "call_id": "call_cell", "name": "exec",
+                        "input": format!("notify({SECRET})")})),
+            output(format!("started {SECRET}")),
+            item(json!({"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": format!("waiting {SECRET}")}]})),
+            output(format!("progress {SECRET}")),
+            output(format!("finished {SECRET}")),
+            item(json!({"type": "custom_tool_call_output", "call_id": "call_other_file",
+                        "output": [{"type": "input_text", "text": format!("lost {SECRET}")}]})),
+        ]),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of Codex exec notifications",
+        &fixture.root,
+    );
+    let codex = agent_counts(&report, "codex");
+    assert_eq!(codex["records"], 8);
+    assert_eq!(report["failures"], 0, "{report:#}");
+    // Header, prompt, call, its three outputs and the answer.
+    assert_eq!(codex["converted_records"], 7, "{report:#}");
+    assert_eq!(codex["orphan_tool_results"], 1, "{report:#}");
+    assert_eq!(codex["ahr_count_mismatches"], 0, "{report:#}");
+    let orphans: Vec<&str> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["kind"] == "orphan-tool-result")
+        .filter_map(|class| class["signature"].as_str())
+        .collect();
+    assert_eq!(
+        orphans,
+        vec!["payload.type=custom_tool_call_output type=response_item call=absent"],
+        "{report:#}"
+    );
+}
+
 /// FSA2m classes M4, M5 and M9: an AntiGravity conversation is found
 /// whichever artefact holds it — a transcript, a `conversations/<id>.db`
 /// with no transcript, or the IDE's sealed `conversations/<id>.pb` — and is

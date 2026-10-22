@@ -321,6 +321,17 @@ different call. Nor does a result with an empty ID, which a reader gives a
 call and its result when the source names neither (a Gemini or Qwen call
 without an `id`): every such call shares it.
 
+A result that finds no call waiting for it although a call of the read has
+its ID is a further output of that call, which already took a result. It
+is kept at its own place in the same shape as below, but named after the
+call's tool, and it is not an orphan: its call converted. Codex's code mode
+(0.156 on) writes each later output of a running `exec` cell, its
+`notify`, as one more `custom_tool_call_output` with the cell's call ID;
+Claude Code 2.1 re-appends a result record it already wrote (the same
+`uuid`), and writes a second result for a call whose first result was an
+error. Only AntiGravity's positional IDs are left out, since a repeated ID
+there is a different call.
+
 A result whose ID no call of the read has is kept, not dropped. It becomes
 a tool result without its call, at the result's own place: a
 `ToolExecution` whose `args` is `{"tool_execution_id": <call ID>}` and whose
