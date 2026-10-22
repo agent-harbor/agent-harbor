@@ -10,7 +10,11 @@
 //! For anything outside the destructive class
 //! ([`ah_command_trace_proto::exec_veto::classify`]) that is a handful of
 //! basename comparisons and nothing else happens — the common path pays no syscall, no
-//! allocation beyond the argv it already collects, and no round trip. For a
+//! allocation beyond the argv it already collects, and no round trip. The
+//! exception is an exec whose basename is `find`, `bfs` or `git`, whose class
+//! membership depends on what the arguments say: those are parsed, with the
+//! same parser the server uses, and that parse allocates. Every other exec
+//! leaves `classify` without a single argument having been read. For a
 //! destructive-class command it is a blocking question to the trace server,
 //! carrying the argv **the shell has already expanded**, which is the whole
 //! point: the agent's own check saw `rm -rf $EMPTY/*`, this sees the twenty-one

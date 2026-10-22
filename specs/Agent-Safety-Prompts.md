@@ -225,6 +225,81 @@ second exec is a net on some images on a SIP-disabled host and on none once
 SIP is enforcing — which is the same reason the shell routing above is
 decided from the image's flags rather than from `csrutil status`.
 
+#### One parser per tool, shared
+
+The veto has two sides and they read the same argv. The **shim** asks "is this
+exec worth an `ExecCheckRequest`?"; the **server** asks "what does it remove?".
+Those are two questions about one command line, and answering them with two
+walks is a defect generator. It has produced the same bug twice:
+
+- `git clean -xdf -enode_modules` — the shim's walk did not know `-e` takes a
+  value, so it read the `n` of a _pattern_ as a dry-run flag and a real clean
+  left the destructive class altogether;
+- `git clean -xdfe <pattern>` — the server's walk did not read a **clustered**
+  `-e`, so it judged the exclusion pattern as a pathspec.
+  `git clean -xdfe <home>` was refused as "the user's home directory" while the
+  command never left the repository it was run in. Fail-closed, so nothing
+  leaked; the same drift nonetheless.
+
+So there is **one parser per tool**, in the crate both sides already depend on
+(`ah_command_trace_proto::exec_veto`), and each side consumes the structured
+parse for its own question. For `git` that is the subcommand, the directories
+`-C`/`--work-tree` name, whether `-x`/`-X`/`-d`/`--directories` makes the clean
+remove anything, whether `-n`/`--dry-run` makes it a dry run, the `-e` patterns
+and the pathspecs. For `find` it is the leading flags, the start points, where
+the expression begins, which tokens take a value, and which actions remove.
+
+What is **shared is the language**: what the command line says. What stays with
+the server is the **policy**: whether a path is critical, whether the session
+may write it, and whether a `find` expression can be proved to spare its start
+point. Moving policy into the shared crate would put it in the shim's address
+space, where it has no business being.
+
+An `-e`/`--exclude` value is a **pattern**, and it is neither of the two things
+the two walks each mistook it for: it is not a flag cluster, and it is not a
+path the command removes. All four spellings are read in one place —
+`-e PATTERN`, `-ePATTERN`, `-xdfe PATTERN` (the value is the rest of the
+cluster, or the next word when the cluster ends at the `e`) and
+`--exclude[=]PATTERN` — so `git clean -xdfe <home>` is the ordinary clean of
+the session's own tree that it is, while `git clean -xdfe -e <home>` is
+refused, because there the cluster's value is the second `-e` and `<home>`
+really is a pathspec.
+
+That last reading is measured, not inferred. `-e`/`--exclude` is an
+`OPT_STRING` and git's `parse-options` handles every short option with a
+required argument the same way: the value is the rest of the cluster when
+there is one and `argv[1]` otherwise. Driven against git 2.53.0 on `m4` on
+2026-10-22 with a read-only command on the same code path, `git grep`:
+`-ne Harbor`, `-neHarbor` and `-e Harbor` all return the same 35 matches with
+`-n`'s line numbers, and `git grep -ne -- README.md` takes **`--` itself** as
+the pattern — so the value is consumed even when it looks like an option
+terminator, which is why `git clean -xdfe -- <path>` leaves `<path>` a
+pathspec.
+
+`rm`, `rmdir`, `unlink`, `shred` and `mv` are **not** split and get no shared
+parser. The shim classifies these five by basename alone — every `rm` is worth
+asking about, whatever its arguments — so only the server ever parses them and
+there is nothing to drift. `find` and `git` are the only two tools whose class
+membership depends on what the arguments say, which is exactly why they were
+the two that drifted.
+
+The shim is a `cdylib` preloaded into every process, so the shared parse is
+weighed rather than assumed. It adds no dependency — the crate was already
+linked — and costs **17,200 bytes** of the release artifact on `arm64` macOS
+(845,968 → 863,168; `__TEXT` 606,208 → 622,592, one 16 KiB page), measured on
+`m4` on 2026-10-22. It allocates, which the old scan did not; that allocation
+happens only for an exec whose basename is `find`, `bfs` or `git`, because the
+basename test still comes first and every other exec leaves `classify` without
+touching an argument.
+
+One conservatism is kept deliberately and is the one place the two sides read
+_different_ facts out of the one parse. A removing action's spelling can land
+in a position the language reads as a value — `find . -name -delete` matches
+files _named_ `-delete` and removes nothing. The server judges what the parse
+says; the shim counts these as "might remove" anyway, so a mistake in the value
+table cannot hide an action from the veto. The cost is one round trip, and a
+refusal where the start point is one the session may not write.
+
 #### Reading a `find` the agent actually runs
 
 The agent's `find` is bfs 4.1.1, and bfs's argument language is not GNU
@@ -332,7 +407,7 @@ which the top-level clause already refused on both platforms.)
 
 A tool can name an operand it does not necessarily remove, and judging that
 operand as a removal target refuses ordinary work — a halt caused by the veto
-itself, which is the thing this section exists to avoid. Two tools need the
+itself, which is the thing this section exists to avoid. Three tools need the
 distinction stated.
 
 **`mv`.** A destination that is already a directory is moved _into_: the
@@ -358,6 +433,20 @@ removal target resolves by — `realpath` of the parent, final component left
 alone — so `mv link-to-home elsewhere` moves the _link_ and stays allowed,
 while `mv link-to-home/ elsewhere` names what the link leads to and is
 refused.
+
+**`git clean`.** Its operands are **pathspecs**, and its `-e`/`--exclude`
+values are not operands at all. An exclusion is a pattern, matched the way a
+`.gitignore` line is, and whichever way it moves the boundary the clean still
+never leaves the working tree it walks. It usually narrows the set; under `-X`
+it _widens_ it, because `-X` removes the ignored files and `-e` adds to the
+ignore list — measured on git 2.53.0 on `m4` on 2026-10-22, where
+`git clean -nXe foo` lists `foo` and `git clean -nXe /etc/ssl/certs` lists
+nothing outside the repository. Either way the pattern is not a path, and
+judging one as a path refuses the ordinary `git clean -xdfe "$HOME/.cache"`
+while naming a tree the command never touches. What the pattern can reach is
+therefore already covered: the tree itself is judged by the write test, the
+pathspecs as removal targets, and the canary rule applies to the walk — all
+unchanged.
 
 **`find … -delete`.** The start point is removed only when the expression
 matches it. `find DIR -delete` does remove `DIR` — `-delete` implies
