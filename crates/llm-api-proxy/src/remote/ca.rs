@@ -375,7 +375,24 @@ pub fn generate_with_validity(
     public_names: &[PublicName],
     validity_days: u32,
 ) -> Result<GeneratedCa, CaError> {
-    let constraints = name_constraints_for(public_names);
+    generate_with_constraints(
+        common_name,
+        &name_constraints_for(public_names),
+        validity_days,
+    )
+}
+
+/// Generate a CA carrying exactly `constraints` (critical), valid for
+/// `validity_days`.
+///
+/// [`generate`] is the only way the proxy itself makes a CA; this is for
+/// reproducing a CA another version made, such as one whose constraints
+/// predate a host that joined the intercepted set (decision Q26).
+pub fn generate_with_constraints(
+    common_name: &str,
+    constraints: &NameConstraintSet,
+    validity_days: u32,
+) -> Result<GeneratedCa, CaError> {
     let to_subtrees = |dns: &[String], ip: &[IpSubnet]| {
         dns.iter()
             .cloned()
@@ -734,13 +751,15 @@ mod tests {
             Err(CaError::DnsOutOfScope(name)) if name == "proxy.example.com"
         ));
 
-        // Negative control: forward-only hosts are in neither the set nor the
+        // Negative control: forward-only hosts other than the token endpoint
+        // hosts of held logins (decision Q26) are in neither the set nor the
         // constraints.
         let forward_only: BTreeSet<&str> = AgentSoftware::all()
             .iter()
             .flat_map(|agent| agent.provider_model().production_redirect_hosts())
             .filter(|host| host.forward_only)
             .map(|host| host.host)
+            .filter(|host| !ah_domain_types::REMOTE_PROXY_AUTH_HOSTS.contains(host))
             .collect();
         assert!(!forward_only.is_empty(), "the table has forward-only hosts");
         for host in forward_only {
@@ -754,10 +773,15 @@ mod tests {
             );
         }
 
-        // The constraint reaches the verifier: in-scope verifies, a
-        // forward-only host does not.
+        // The constraint reaches the verifier: in-scope verifies (the auth
+        // hosts included), another forward-only host does not.
         assert!(verify_leaf(&ca, "api.anthropic.com").is_ok());
-        assert_name_constraint_violation(verify_leaf(&ca, "auth.x.ai"), "auth.x.ai leaf");
+        assert!(verify_leaf(&ca, "auth.x.ai").is_ok());
+        assert!(verify_leaf(&ca, "auth.openai.com").is_ok());
+        assert_name_constraint_violation(
+            verify_leaf(&ca, "oauth2.googleapis.com"),
+            "oauth2.googleapis.com leaf",
+        );
     }
 
     #[test]

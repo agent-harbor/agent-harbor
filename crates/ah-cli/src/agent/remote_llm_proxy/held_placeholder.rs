@@ -1,0 +1,499 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The device side of a login the remote proxy holds
+//! (`specs/Remote-LLM-Proxy.md` § What the device's agent sees, decisions
+//! Q20 and Q27).
+//!
+//! When the capture session selects an account whose login the proxy host
+//! holds (a Codex ChatGPT or `grok login` OIDC login), the proxy's `201`
+//! answer carries a `placeholder` descriptor. The launch then differs from an
+//! ordinary remote-mode launch in three ways:
+//!
+//! 1. The agent adapter is given **no** API key, not even the placeholder one
+//!    ([`held_login_config`]): Codex prefers `CODEX_API_KEY` /
+//!    `OPENAI_API_KEY` over `auth.json`, and an API-key placeholder would put
+//!    it in API-key mode against `api.openai.com` instead of ChatGPT mode
+//!    against the ChatGPT backend the held login is for.
+//! 2. A **session-scoped** configuration directory is made for the agent
+//!    ([`write_placeholder_home`]) and the agent's configuration variable
+//!    (`CODEX_HOME`, `GROK_HOME`) points at it. It holds the placeholder login
+//!    in the agent's own format and a symbolic link to every other entry of
+//!    the directory the adapter prepared, so the agent's settings, skills and
+//!    session history are the usual ones. The persistent AH-managed home is
+//!    never written: its login lineage belongs to the device's own non-remote
+//!    launches, and a placeholder there would be re-imported.
+//! 3. Every credential variable is **removed** from the agent's environment
+//!    ([`held_login_environment_removals`]) instead of being set to the
+//!    placeholder.
+//!
+//! The placeholder carries no secret: its refresh token is
+//! `ah-proxy-managed`, which the proxy answers itself on the intercepted
+//! token endpoint hosts, and its tokens are unsigned JWT-shaped placeholders a
+//! year from expiry, so the agent never refreshes proactively.
+
+use std::path::{Path, PathBuf};
+
+use ah_agents::AgentLaunchConfig;
+use ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS;
+use ah_credentials::held_placeholder::PlaceholderDescriptor;
+use ah_domain_types::AgentSoftware;
+use anyhow::Context as _;
+
+/// The session-scoped configuration directory of an agent whose login the
+/// proxy holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlaceholderHome {
+    /// The agent's configuration variable (`CODEX_HOME`, `GROK_HOME`).
+    pub(crate) var: &'static str,
+    /// The directory it points at.
+    pub(crate) dir: PathBuf,
+}
+
+/// Test seam: the lifetime, in seconds, of the placeholder tokens instead of
+/// a year. The real-binary checks set it below an agent's refresh window to
+/// drive the agent's own refresh of its placeholder (which the proxy
+/// answers); it is not a setting. It can only shorten the lifetime: a value
+/// that is not a positive number of seconds below
+/// [`ah_credentials::held_placeholder::PLACEHOLDER_LIFETIME`] is ignored. The
+/// placeholder carries no secret either way, so a shorter one only makes the
+/// agent refresh through the proxy sooner.
+pub(crate) const PLACEHOLDER_LIFETIME_TEST_ENV: &str = "_AH_TEST_HELD_PLACEHOLDER_LIFETIME_SECS";
+
+/// [`PLACEHOLDER_LIFETIME_TEST_ENV`], when set to a positive number of seconds
+/// shorter than the production lifetime.
+fn placeholder_lifetime_override() -> Option<std::time::Duration> {
+    parse_placeholder_lifetime_override(&std::env::var(PLACEHOLDER_LIFETIME_TEST_ENV).ok()?)
+}
+
+/// Parse a [`PLACEHOLDER_LIFETIME_TEST_ENV`] value (see there).
+fn parse_placeholder_lifetime_override(value: &str) -> Option<std::time::Duration> {
+    let production = ah_credentials::held_placeholder::PLACEHOLDER_LIFETIME.as_secs();
+    value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|seconds| *seconds > 0 && *seconds < production)
+        .map(std::time::Duration::from_secs)
+}
+
+/// The agent's configuration-directory variable and its default directory
+/// under `HOME`, for the agents a login can be held for.
+fn config_dir_of(agent: AgentSoftware) -> Option<(&'static str, &'static str)> {
+    match agent {
+        AgentSoftware::Codex => Some(("CODEX_HOME", ".codex")),
+        AgentSoftware::Grok => Some(("GROK_HOME", ".grok")),
+        _ => None,
+    }
+}
+
+/// The adapter configuration for a held login: no API key of any kind (not
+/// the remote-mode placeholder key either) and no credential copying, so the
+/// agent starts from the placeholder login alone.
+pub(crate) fn held_login_config(mut config: AgentLaunchConfig) -> AgentLaunchConfig {
+    config.api_key = None;
+    config.api_key_is_placeholder = false;
+    config.copy_credentials(false)
+}
+
+/// The variables a held-login launch removes from the agent's environment:
+/// every provider credential the operator may have exported, so nothing
+/// outranks the placeholder login (Codex reads `CODEX_API_KEY` before
+/// `auth.json`).
+pub(crate) fn held_login_environment_removals() -> &'static [&'static str] {
+    AGENT_CREDENTIAL_ENV_VARS
+}
+
+/// The value of `name` in `command`'s environment as it will be spawned:
+/// its own setting, else (unless it removes it) the process environment.
+fn command_env(command: &std::process::Command, name: &str) -> Option<std::ffi::OsString> {
+    for (key, value) in command.get_envs() {
+        if key == name {
+            return value.map(std::ffi::OsStr::to_os_string);
+        }
+    }
+    std::env::var_os(name)
+}
+
+/// The configuration directory the adapter prepared for `agent` in
+/// `prepared`: its `CODEX_HOME` / `GROK_HOME`, else the agent's default
+/// under the command's `HOME`.
+fn prepared_config_dir(prepared: &std::process::Command, agent: AgentSoftware) -> Option<PathBuf> {
+    let (var, default) = config_dir_of(agent)?;
+    command_env(prepared, var)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| command_env(prepared, "HOME").map(|home| PathBuf::from(home).join(default)))
+}
+
+/// Make the session-scoped configuration directory for `agent` and write
+/// the placeholder login described by `descriptor` into it, at `now`.
+///
+/// The directory (`held-login-<uuid>`, mode `0700`) links every entry of the
+/// directory the adapter prepared in `prepared` except the agent's login file
+/// and its lock, then holds the placeholder login (mode `0600`). Fails when
+/// the descriptor is not for `agent`.
+///
+/// It is created under the agent's isolated session `HOME` (in
+/// `.agent-harbor/held-login/`, next to, never inside, the agent's own
+/// configuration directory), because Codex refuses to set up its helper
+/// commands (the `apply_patch` alias on `PATH`) for a `CODEX_HOME` under the
+/// system temporary directory (`codex-rs/arg0/src/lib.rs`,
+/// `prepare_path_entry_for_codex_aliases`), where the relay directory
+/// usually is. Directories of earlier sessions there are removed after
+/// [`STALE_SESSION_DIR_AGE`]. A launch that runs the agent in the caller's
+/// own home uses `out_dir` (the launch's relay directory) instead, so the
+/// operator's home gains nothing.
+pub(crate) fn write_placeholder_home(
+    prepared: &std::process::Command,
+    agent: AgentSoftware,
+    descriptor: &PlaceholderDescriptor,
+    out_dir: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<PlaceholderHome> {
+    descriptor.validate_for(agent).context(
+        "the remote LLM proxy described a held login this agent cannot use; the launch is \
+         refused",
+    )?;
+    let (var, _) = config_dir_of(agent)
+        .ok_or_else(|| anyhow::anyhow!("no login can be held for `{}`", agent.cli_arg()))?;
+    let login_file = descriptor.native_login_file();
+    let root = session_root(prepared, out_dir);
+    let dir = root.join(format!("held-login-{}", uuid::Uuid::new_v4().simple()));
+    create_private_dir(&dir)?;
+
+    #[cfg(unix)]
+    if let Some(source) = prepared_config_dir(prepared, agent) {
+        link_entries(&source, &dir, login_file)?;
+    }
+    #[cfg(not(unix))]
+    let _ = prepared;
+
+    let login = match placeholder_lifetime_override() {
+        Some(lifetime) => descriptor.native_login_expiring(now, lifetime),
+        None => descriptor.native_login(now),
+    };
+    let bytes = serde_json::to_vec_pretty(&login).context("serialise the placeholder login")?;
+    write_private_file(&dir.join(login_file), &bytes)?;
+    Ok(PlaceholderHome { var, dir })
+}
+
+/// How long a session's configuration directory under the agent's session
+/// `HOME` is kept before a later launch removes it. It holds no secret (the
+/// placeholder login and links), so this only bounds clutter; it is far
+/// longer than any session.
+pub(crate) const STALE_SESSION_DIR_AGE: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Where the session directories go: `.agent-harbor/held-login/` under the
+/// agent's isolated session `HOME` (stale ones there are removed first), else
+/// `out_dir` (see [`write_placeholder_home`]).
+fn session_root(prepared: &std::process::Command, out_dir: &Path) -> PathBuf {
+    let home = command_env(prepared, "HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute() && !ah_core::is_callers_own_home(home));
+    match home {
+        Some(home) => {
+            let root = home.join(".agent-harbor").join("held-login");
+            remove_stale_session_dirs(&root);
+            root
+        }
+        None => out_dir.to_path_buf(),
+    }
+}
+
+/// Remove the `held-login-*` directories under `root` last modified more
+/// than [`STALE_SESSION_DIR_AGE`] ago. Best effort: a failure is logged and
+/// the launch goes on. The directories hold links, which are removed, never
+/// followed.
+fn remove_stale_session_dirs(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry.file_name().to_string_lossy().starts_with("held-login-")
+            && entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > STALE_SESSION_DIR_AGE);
+        if stale {
+            if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+                tracing::debug!(
+                    path = %entry.path().display(),
+                    %error,
+                    "cannot remove a stale held-login session directory"
+                );
+            }
+        }
+    }
+}
+
+/// Create `dir` (and its parents), owner-only.
+fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir).with_context(|| {
+        format!(
+            "create the session configuration directory {}",
+            dir.display()
+        )
+    })
+}
+
+/// Write `bytes` to a new file at `path`, owner-only.
+fn write_private_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("create the placeholder login {}", path.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("write the placeholder login {}", path.display()))
+}
+
+/// Link every entry of `source` into `target`, except the login file and
+/// files named after it (its lock, a retired copy). A missing `source` links
+/// nothing.
+#[cfg(unix)]
+fn link_entries(source: &Path, target: &Path, login_file: &str) -> anyhow::Result<()> {
+    let entries = match std::fs::read_dir(source) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read {}", source.display()));
+        }
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", source.display()))?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(login_file) {
+            continue;
+        }
+        std::os::unix::fs::symlink(entry.path(), target.join(&name)).with_context(|| {
+            format!(
+                "link {} into the session configuration directory",
+                entry.path().display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    //! No mocks: real directories and the real placeholder format.
+
+    use super::*;
+    use ah_credentials::held_placeholder::{PLACEHOLDER_REFRESH_TOKEN, is_placeholder_login};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn now() -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now()
+    }
+
+    #[test]
+    fn codex_placeholder_home_links_the_prepared_home_but_never_its_login() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let managed = temp.path().join("managed/.codex");
+        std::fs::create_dir_all(managed.join("sessions")).expect("sessions");
+        std::fs::write(managed.join("config.toml"), "model = \"x\"\n").expect("config");
+        // A login of the device's own non-remote launches: never linked.
+        std::fs::write(
+            managed.join("auth.json"),
+            "{\"tokens\":{\"refresh_token\":\"own\"}}",
+        )
+        .expect("own login");
+        let mut prepared = std::process::Command::new("codex");
+        prepared.env("CODEX_HOME", &managed);
+        let descriptor = PlaceholderDescriptor::CodexChatgpt {
+            account_id: Some("workspace-1".into()),
+            plan_type: Some("plus".into()),
+        };
+        let out = temp.path().join("out");
+        let home =
+            write_placeholder_home(&prepared, AgentSoftware::Codex, &descriptor, &out, now())
+                .expect("placeholder home");
+        assert_eq!(home.var, "CODEX_HOME");
+        assert!(home.dir.starts_with(&out));
+        assert_eq!(
+            std::fs::metadata(&home.dir).expect("dir").permissions().mode() & 0o777,
+            0o700
+        );
+        let login_path = home.dir.join("auth.json");
+        assert!(!std::fs::symlink_metadata(&login_path).expect("login").is_symlink());
+        assert_eq!(
+            std::fs::metadata(&login_path).expect("login").permissions().mode() & 0o777,
+            0o600
+        );
+        let login: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&login_path).expect("read")).expect("json");
+        assert!(is_placeholder_login(AgentSoftware::Codex, &login));
+        assert_eq!(login["tokens"]["refresh_token"], PLACEHOLDER_REFRESH_TOKEN);
+        for linked in ["config.toml", "sessions"] {
+            let target = std::fs::read_link(home.dir.join(linked)).expect("link");
+            assert_eq!(target, managed.join(linked));
+        }
+        // The device's own login is untouched.
+        assert!(std::fs::read_to_string(managed.join("auth.json")).expect("own").contains("own"));
+        // A second launch gets its own directory.
+        let second =
+            write_placeholder_home(&prepared, AgentSoftware::Codex, &descriptor, &out, now())
+                .expect("second");
+        assert_ne!(second.dir, home.dir);
+    }
+
+    #[test]
+    fn grok_placeholder_home_defaults_to_home_and_skips_the_lock() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home_dir = temp.path().join("home");
+        std::fs::create_dir_all(home_dir.join(".grok")).expect("grok home");
+        std::fs::write(home_dir.join(".grok/auth.json.lock"), "").expect("lock");
+        std::fs::write(home_dir.join(".grok/config.toml"), "").expect("config");
+        let mut prepared = std::process::Command::new("grok");
+        prepared.env("HOME", &home_dir).env_remove("GROK_HOME");
+        let descriptor = PlaceholderDescriptor::GrokOidc {
+            issuer: "https://auth.x.ai".into(),
+            client_id: "fake-client".into(),
+        };
+        let home = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Grok,
+            &descriptor,
+            temp.path(),
+            now(),
+        )
+        .expect("placeholder home");
+        assert_eq!(home.var, "GROK_HOME");
+        // Under the isolated session HOME, never inside `.grok` itself.
+        assert!(
+            home.dir.starts_with(home_dir.join(".agent-harbor/held-login")),
+            "{}",
+            home.dir.display()
+        );
+        assert!(home.dir.join("config.toml").is_symlink());
+        assert!(!home.dir.join("auth.json.lock").exists());
+        let login: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(home.dir.join("auth.json")).expect("read"))
+                .expect("json");
+        assert!(login.get("https://auth.x.ai::fake-client").is_some());
+    }
+
+    #[test]
+    fn stale_session_directories_are_removed_without_following_their_links() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home_dir = temp.path().join("home");
+        let managed = home_dir.join(".codex");
+        std::fs::create_dir_all(&managed).expect("codex home");
+        std::fs::write(managed.join("config.toml"), "").expect("config");
+        let root = home_dir.join(".agent-harbor/held-login");
+        let stale = root.join("held-login-stale");
+        let fresh = root.join("held-login-fresh");
+        for dir in [&stale, &fresh] {
+            std::fs::create_dir_all(dir).expect("session dir");
+            std::os::unix::fs::symlink(managed.join("config.toml"), dir.join("config.toml"))
+                .expect("link");
+        }
+        let old = std::time::SystemTime::now() - STALE_SESSION_DIR_AGE * 2;
+        std::fs::File::open(&stale)
+            .expect("open")
+            .set_modified(old)
+            .expect("age the directory");
+        let mut prepared = std::process::Command::new("codex");
+        prepared.env("HOME", &home_dir).env_remove("CODEX_HOME");
+        let home = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Codex,
+            &PlaceholderDescriptor::CodexChatgpt {
+                account_id: None,
+                plan_type: None,
+            },
+            temp.path(),
+            now(),
+        )
+        .expect("placeholder home");
+        assert!(home.dir.starts_with(&root));
+        assert!(!stale.exists(), "the stale session directory is removed");
+        assert!(fresh.exists(), "a recent one is kept");
+        assert!(
+            managed.join("config.toml").exists(),
+            "the link target is untouched"
+        );
+    }
+
+    #[test]
+    fn a_descriptor_for_another_agent_is_refused_before_anything_is_written() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let prepared = std::process::Command::new("grok");
+        let error = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Grok,
+            &PlaceholderDescriptor::CodexChatgpt {
+                account_id: None,
+                plan_type: None,
+            },
+            temp.path(),
+            now(),
+        )
+        .expect_err("wrong agent");
+        assert!(format!("{error:#}").contains("cannot use"), "{error:#}");
+        assert_eq!(std::fs::read_dir(temp.path()).expect("dir").count(), 0);
+    }
+
+    #[test]
+    fn the_test_lifetime_override_can_only_shorten_the_placeholder() {
+        assert_eq!(
+            parse_placeholder_lifetime_override(" 120 "),
+            Some(std::time::Duration::from_secs(120))
+        );
+        let production = ah_credentials::held_placeholder::PLACEHOLDER_LIFETIME.as_secs();
+        for ignored in [
+            "0".to_string(),
+            "-5".to_string(),
+            "soon".to_string(),
+            production.to_string(),
+            (production * 10).to_string(),
+            u64::MAX.to_string(),
+        ] {
+            assert_eq!(
+                parse_placeholder_lifetime_override(&ignored),
+                None,
+                "{ignored}"
+            );
+        }
+    }
+
+    #[test]
+    fn held_login_config_drops_every_api_key() {
+        let config = AgentLaunchConfig::new(std::path::Path::new("/nonexistent-home"))
+            .placeholder_api_key("ah-proxy-managed");
+        let config = held_login_config(config);
+        assert!(config.api_key.is_none());
+        assert!(!config.api_key_is_placeholder);
+        assert!(!config.copy_credentials);
+        for name in [
+            "CODEX_API_KEY",
+            "OPENAI_API_KEY",
+            "XAI_API_KEY",
+            "GROK_CODE_XAI_API_KEY",
+        ] {
+            assert!(held_login_environment_removals().contains(&name), "{name}");
+        }
+    }
+}

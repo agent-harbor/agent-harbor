@@ -78,7 +78,7 @@ pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const GROK_ISSUER: &str = "https://auth.x.ai";
 /// The token endpoint hosts of the held login shapes. `serve-remote --route`
 /// may point them at a simulated provider.
-pub const HELD_LOGIN_AUTH_HOSTS: [&str; 2] = ["auth.openai.com", "auth.x.ai"];
+pub const HELD_LOGIN_AUTH_HOSTS: [&str; 2] = ah_domain_types::REMOTE_PROXY_AUTH_HOSTS;
 
 /// Codex refreshes when the access token's JWT `exp` is at most this far
 /// away (`CHATGPT_ACCESS_TOKEN_REFRESH_WINDOW_MINUTES`).

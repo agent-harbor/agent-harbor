@@ -1487,16 +1487,24 @@ pub enum ProviderHostScope {
     HermeticTestOnly,
 }
 
+/// The token endpoint hosts of the rotating logins a remote LLM proxy holds
+/// (Codex ChatGPT logins at `auth.openai.com`, `grok login` OIDC logins at
+/// `auth.x.ai`).
+///
+/// The remote proxy intercepts them although it injects no credential there:
+/// it answers a device agent's refresh grant that carries the placeholder
+/// refresh token itself and refuses every other login request
+/// (`specs/Remote-LLM-Proxy.md` § What the device's agent sees, decision
+/// Q26), so the agent's own refresh never reaches the provider.
+pub const REMOTE_PROXY_AUTH_HOSTS: [&str; 2] = ["auth.openai.com", "auth.x.ai"];
+
 /// The provider hosts a remote LLM proxy intercepts: the single source for
 /// both its route table and the name constraints of its CA.
 ///
-/// This is the union, over every [`AgentSoftware`] variant, of the
-/// [`ProviderModel::production_redirect_hosts`] that are **not**
-/// [`ProviderHost::forward_only`]. Forward-only hosts (OAuth and bootstrap
-/// endpoints such as `auth.x.ai`) carry no credential the proxy injects, so a
-/// remote proxy does not terminate TLS for them and its CA must not be able to
-/// impersonate them. `HermeticTestOnly` hosts are excluded because production
-/// does not route them at all.
+/// This is [`remote_proxy_provider_hosts`] plus [`REMOTE_PROXY_AUTH_HOSTS`].
+/// Other forward-only hosts (OAuth and bootstrap endpoints) carry nothing
+/// the proxy injects or answers, so a remote proxy does not terminate TLS for
+/// them and its CA must not be able to impersonate them.
 ///
 /// The result is deduplicated and sorted, so it does not depend on the order
 /// of [`AgentSoftware::all`] or of the per-agent host tables. Deriving the
@@ -1505,6 +1513,18 @@ pub enum ProviderHostScope {
 /// (`specs/Remote-LLM-Proxy.md` § The proxy service; RFC 5280 §4.2.1.10,
 /// <https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10>).
 pub fn remote_proxy_intercept_hosts() -> Vec<&'static str> {
+    let mut hosts: std::collections::BTreeSet<&'static str> =
+        remote_proxy_provider_hosts().into_iter().collect();
+    hosts.extend(REMOTE_PROXY_AUTH_HOSTS);
+    hosts.into_iter().collect()
+}
+
+/// The hosts a remote LLM proxy presents a stored credential to: the union,
+/// over every [`AgentSoftware`] variant, of the
+/// [`ProviderModel::production_redirect_hosts`] that are **not**
+/// [`ProviderHost::forward_only`]. `HermeticTestOnly` hosts are excluded
+/// because production does not route them at all. Sorted and deduplicated.
+pub fn remote_proxy_provider_hosts() -> Vec<&'static str> {
     let hosts: std::collections::BTreeSet<&'static str> = AgentSoftware::all()
         .iter()
         .flat_map(|agent| agent.provider_model().production_redirect_hosts())
@@ -2611,7 +2631,15 @@ mod tests {
 
     #[test]
     fn remote_proxy_intercept_hosts_is_sorted_union_of_backend_serviced_production_hosts() {
-        let hosts = super::remote_proxy_intercept_hosts();
+        // The token endpoint hosts of held logins are intercepted as well
+        // (`specs/Remote-LLM-Proxy.md`, decision Q26), and nothing else is
+        // added to the provider hosts.
+        let all = super::remote_proxy_intercept_hosts();
+        let mut expected_all = super::remote_proxy_provider_hosts();
+        expected_all.extend(super::REMOTE_PROXY_AUTH_HOSTS);
+        expected_all.sort_unstable();
+        assert_eq!(all, expected_all);
+        let hosts = super::remote_proxy_provider_hosts();
         // Pinned so a change to any per-agent host table shows up here as an
         // explicit decision about what the remote proxy's CA may impersonate.
         assert_eq!(

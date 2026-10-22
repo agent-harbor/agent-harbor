@@ -306,7 +306,7 @@ Two local stores hold credentials on a device:
 | `Totp`, `SoftTokenCredential`, `InboundAddress`        | Soft/Hard | **Synced by default (when enrolled)** | Hard renewal factors (`SecretTier::TwoFactor`) enabling any authorized executor to re-authenticate and mint a fresh soft credential unattended when the active soft credential expires.                                         |
 | `BrowserSession` (`SessionBundle`, `DeviceBound`)      | Soft      | **Structurally excluded (refused)**   | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                                 |
 
-**Held logins (☐ Planned).** A rotating login that a remote LLM proxy host holds
+**Held logins (✓).** A rotating login that a remote LLM proxy host holds
 (taken into custody by `add`/`import` on the proxy's credential store, or handed over by `push`
 and taken by `pull` there) is never synced: `push` skips it with or without `--include-rotating`
 and refuses an account the server's proxy registration lists in `held_accounts` (matched within
