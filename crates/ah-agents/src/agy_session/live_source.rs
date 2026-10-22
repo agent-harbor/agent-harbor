@@ -387,26 +387,33 @@ mod tests {
         // acquiring the conversation never fails.
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         {
+            use std::sync::atomic::Ordering;
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let prober = {
-                let (stop, path) = (stop.clone(), path.clone());
+                let (stop, probes, path) = (stop.clone(), probes.clone(), path.clone());
                 std::thread::spawn(move || {
-                    let mut probes = 0u64;
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    while !stop.load(Ordering::Relaxed) {
                         let _ = presence_lock_state(&path);
-                        probes += 1;
+                        probes.fetch_add(1, Ordering::Relaxed);
                     }
-                    probes
                 })
             };
+            // On a loaded host the prober may not be scheduled before the
+            // attempts below are done; they only race it once it probes.
+            while probes.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
             for attempt in 0..2000 {
                 holder.try_lock().unwrap_or_else(|err| {
                     panic!("attempt {attempt}: agy would see it held: {err}")
                 });
                 holder.unlock().unwrap();
             }
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            assert!(prober.join().unwrap() > 0, "the probes ran");
+            let probed_during_the_attempts = probes.load(Ordering::Relaxed);
+            stop.store(true, Ordering::Relaxed);
+            prober.join().unwrap();
+            assert!(probed_during_the_attempts > 0, "the probes ran");
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"", "the probe never writes");
     }

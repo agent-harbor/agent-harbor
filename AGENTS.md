@@ -107,6 +107,10 @@ have been failing, run just that test on `origin/agents` with
   matches). It passes `--workspace` to `cargo nextest`, which compiles and
   enumerates every workspace test binary (~1,500; ~35 minutes per invocation
   on macOS). Use it only when you do not know which crate owns the test.
+  Given `-p <crate>` it drops `--workspace` (cargo would otherwise ignore the
+  `-p` and still build every member) and does not fall through, but it still
+  pre-builds the helper binaries: for a known crate use
+  `just test-rust-package-focused`.
 - Use `just test-in-vm` when specifically validating the VM isolation
   harness, reproducing VM-only behavior, or when a host-side run needs
   guest isolation for a known reason.

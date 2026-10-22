@@ -260,9 +260,10 @@ impl ChromiumCookieStore {
     fn open_readwrite(&self) -> Result<Connection, CookieError> {
         let db_path = self.cookie_db_path();
 
-        // Ensure the parent directory exists.
+        // Ensure the parent directory exists; directories created for the
+        // store are owner-only.
         if let Some(parent) = db_path.parent() {
-            fs::create_dir_all(parent)?;
+            create_owner_only_dir_all(parent)?;
         }
 
         let needs_init = prepare_cookie_db_file_for_write(&db_path)?;
@@ -555,7 +556,6 @@ impl CookieWriter for ChromiumCookieStore {
             return Ok(0);
         }
 
-        let _sidecar_umask_guard = SqliteSidecarUmaskGuard::new();
         let conn = self.open_readwrite()?;
         let mut written = 0;
 
@@ -696,50 +696,25 @@ fn create_cookie_db_file_owner_only(db_path: &Path) -> Result<bool, CookieError>
     }
 }
 
+/// `create_dir_all`, with every directory it creates owner-only (`0700`, or
+/// narrower if the umask removes owner bits).
+///
+/// SQLite needs no umask to keep the store's sidecars private: its Unix VFS
+/// creates the `-journal`, `-wal` and `-shm` files with the database file's
+/// own permission bits (and `fchmod`s them to exactly those), and the
+/// database is made `0600` before it is opened. Narrowing the process-wide
+/// umask instead would also narrow every directory and file another thread
+/// creates meanwhile.
 #[cfg(unix)]
-static SQLITE_SIDECAR_UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn create_owner_only_dir_all(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
 
-#[cfg(unix)]
-struct SqliteSidecarUmaskGuard {
-    previous: libc::mode_t,
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(unix)]
-impl SqliteSidecarUmaskGuard {
-    fn new() -> Self {
-        let lock = SQLITE_SIDECAR_UMASK_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SQLite creates journal/WAL/SHM sidecars internally using the
-        // process umask. Hold a process-wide lock while narrowing the umask so
-        // those transient files are owner-only from creation, not merely after
-        // the post-write hardening sweep.
-        let previous = unsafe { libc::umask(0o077) };
-        Self {
-            previous,
-            _lock: lock,
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for SqliteSidecarUmaskGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::umask(self.previous);
-        }
-    }
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
 #[cfg(not(unix))]
-struct SqliteSidecarUmaskGuard;
-
-#[cfg(not(unix))]
-impl SqliteSidecarUmaskGuard {
-    fn new() -> Self {
-        Self
-    }
+fn create_owner_only_dir_all(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)
 }
 
 #[cfg(unix)]
@@ -1371,58 +1346,100 @@ mod tests {
         assert_eq!(mode, 0o600, "existing Cookies DB must be hardened");
     }
 
+    /// Run `body` under the umask `0o000` in a child copy of this test binary
+    /// running only `test_path`. `umask(2)` is process-wide, and a plain
+    /// `cargo test` runs every test of the crate in one process: changing it
+    /// here would change the modes of whatever the other tests create.
     #[cfg(unix)]
-    struct RestoreUmask(libc::mode_t);
-
-    #[cfg(unix)]
-    impl Drop for RestoreUmask {
-        fn drop(&mut self) {
-            unsafe {
-                libc::umask(self.0);
-            }
+    fn run_under_permissive_umask(test_path: &str, body: impl FnOnce()) {
+        const CHILD_ENV: &str = "AH_COOKIE_PERMISSIVE_UMASK_TEST";
+        const DONE_ENV: &str = "AH_COOKIE_PERMISSIVE_UMASK_TEST_DONE";
+        if std::env::var(CHILD_ENV).as_deref() == Ok(test_path) {
+            // SAFETY: `umask` only swaps a per-process value; this process
+            // runs this one test only.
+            unsafe { libc::umask(0o000) };
+            body();
+            let done = std::env::var_os(DONE_ENV).expect("the parent names the done marker");
+            fs::write(PathBuf::from(done), b"done").expect("write the done marker");
+            return;
         }
+        let marker_dir = TempDir::new().unwrap();
+        let done = marker_dir.path().join("done");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_path, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, test_path)
+            .env(DONE_ENV, &done)
+            .output()
+            .expect("spawn the permissive-umask child");
+        assert!(
+            output.status.success() && done.exists(),
+            "the permissive-umask child for {test_path} failed (status {:?}, ran to completion: {}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            done.exists(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
+    /// The `-journal`, `-wal` and `-shm` sidecars SQLite creates while the
+    /// store is written are owner-only from creation, under the most
+    /// permissive umask: SQLite gives them the (owner-only) database file's
+    /// mode. The post-write hardening sweep does not run here, so it cannot
+    /// mask a sidecar that was born readable.
     #[cfg(unix)]
     #[test]
-    fn sqlite_sidecar_umask_guard_pins_owner_only_and_restores() {
-        use std::os::unix::fs::OpenOptionsExt;
+    fn sqlite_sidecars_are_owner_only_from_creation_under_permissive_umask() {
+        run_under_permissive_umask(
+            "chromium::tests::sqlite_sidecars_are_owner_only_from_creation_under_permissive_umask",
+            || {
+                let dir = TempDir::new().unwrap();
+                let store = ChromiumCookieStore::new(dir.path().join("Default"));
+                let db_path = store.cookie_db_path();
+                let sidecar = |suffix: &str| {
+                    let mut name = db_path.file_name().unwrap().to_os_string();
+                    name.push(suffix);
+                    db_path.with_file_name(name)
+                };
+                let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
 
-        let original = unsafe { libc::umask(0o000) };
-        let _restore = RestoreUmask(original);
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("sidecar");
-
-        {
-            let _guard = SqliteSidecarUmaskGuard::new();
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o666)
-                .open(&path)
+                let conn = store.open_readwrite().unwrap();
+                assert_eq!(mode(db_path.parent().unwrap()), 0o700);
+                // A rollback journal that outlives its transaction.
+                let journal_mode: String =
+                    conn.query_row("PRAGMA journal_mode=PERSIST", [], |row| row.get(0)).unwrap();
+                assert_eq!(journal_mode, "persist");
+                conn.execute_batch(
+                    "INSERT INTO cookies (creation_utc, host_key, name, path, expires_utc, \
+                       is_secure, is_httponly, last_access_utc, has_expires, is_persistent, \
+                       priority, samesite, source_scheme, source_port, last_update_utc) \
+                     VALUES (1, '.a.example', 'n', '/', 0, 0, 0, 1, 0, 0, 1, 0, 1, 80, 1);",
+                )
                 .unwrap();
-        }
-
-        let mode = path.metadata().unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "guarded sidecar-style file creation must be owner-only"
-        );
-        let current = unsafe { libc::umask(0o000) };
-        assert_eq!(
-            current, 0o000,
-            "guard should restore the previous permissive umask"
+                assert_eq!(mode(&sidecar("-journal")), 0o600, "-journal");
+                // A write-ahead log and its shared-memory index.
+                let journal_mode: String =
+                    conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
+                assert_eq!(journal_mode, "wal");
+                conn.execute("DELETE FROM cookies WHERE host_key = '.a.example'", []).unwrap();
+                assert_eq!(mode(&sidecar("-wal")), 0o600, "-wal");
+                assert_eq!(mode(&sidecar("-shm")), 0o600, "-shm");
+            },
         );
     }
 
     #[cfg(unix)]
     #[test]
     fn write_cookies_under_permissive_umask_leaves_no_world_readable_files() {
-        let original = unsafe { libc::umask(0o000) };
-        let _restore = RestoreUmask(original);
+        run_under_permissive_umask(
+            "chromium::tests::write_cookies_under_permissive_umask_leaves_no_world_readable_files",
+            write_cookies_leaves_no_world_readable_files_under_the_current_umask,
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_cookies_leaves_no_world_readable_files_under_the_current_umask() {
         let dir = TempDir::new().unwrap();
         let store = ChromiumCookieStore::new(dir.path());
-
         let written = store.write_cookies(&[sample_cookie()]).unwrap();
         assert_eq!(written, 1);
 

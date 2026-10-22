@@ -250,10 +250,17 @@ pub fn history_key_storage_from_resolved(
 
 /// The chat history key source the CLI uses: the production loader for the
 /// configured storage. There is no fallback key.
+///
+/// The OS store may show a dialog (the macOS Keychain asking whether this
+/// build may use the key) only when a person runs the command in a terminal;
+/// otherwise it refuses at once, and either way the wait is bounded
+/// (`specs/Encrypted-Chat-History-Database.md` § "Keystore prompts and
+/// updates").
 pub fn history_key_source() -> std::sync::Arc<dyn ah_local_db::ChatHistoryKeySource> {
-    std::sync::Arc::new(ah_local_db::ChatHistoryMasterKeyLoader::new(
-        configured_history_key_storage(),
-    ))
+    std::sync::Arc::new(
+        ah_local_db::ChatHistoryMasterKeyLoader::new(configured_history_key_storage())
+            .with_interaction(ah_local_db::KeystoreInteraction::of_command_line_process()),
+    )
 }
 
 /// How one `(provider, profile)` sweep ended

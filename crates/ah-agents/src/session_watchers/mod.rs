@@ -88,6 +88,7 @@ pub mod opencode;
 pub mod opencode_index;
 pub mod qwen;
 pub mod recorder_ingest;
+pub mod store_layout;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -103,7 +104,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 // Re-exports for convenience
-pub use agy::AntiGravitySessionWatcher;
+pub use agy::{AntiGravityNoEventReason, AntiGravitySessionWatcher};
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::{CodexNoEventReason, CodexSessionWatcher};
 pub use copilot::CopilotSessionWatcher;
@@ -116,6 +117,10 @@ pub use opencode_index::{
     OpenCodeIndexedSession, OpenCodeSessionCopy, OpenCodeSessionIndex, OpenCodeStoreFailure,
 };
 pub use qwen::QwenSessionWatcher;
+pub use store_layout::{
+    GrokSessionSummary, GrokTranscriptlessSession, NonSessionStoreFile,
+    grok_sessions_without_transcript, non_session_store_file, read_grok_session_summary,
+};
 
 /// Maximum time to wait for file events before timing out.
 pub const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_millis(100);
@@ -1029,8 +1034,13 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Copilot;
     }
 
-    // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
-    if path_str.contains(".claude/projects/") && path_str.ends_with(".jsonl") {
+    // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl, and
+    // sub-agent transcripts below it, but not the workflow tool's journal
+    // (`store_layout::NonSessionStoreFile::ClaudeWorkflowJournal`).
+    if path_str.contains(".claude/projects/")
+        && path_str.ends_with(".jsonl")
+        && non_session_store_file(path).is_none()
+    {
         return AgentType::ClaudeCode;
     }
 
@@ -1148,6 +1158,12 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
     // accepting the historical `antigravity-cli/brain/…/transcript{,_full}.jsonl`
     // shape. (`agy` stores nothing under ~/.antigravity — see
     // docs/research/AntiGravity-Session-File-Format.md.)
+    // A conversation with no transcript is read from its trajectory store,
+    // <data-root>/conversations/<conversation-id>.db (or the IDE's sealed
+    // .pb).
+    if crate::agy_session::source::is_agy_store_path(path) {
+        return AgentType::AntiGravity;
+    }
     if crate::agy_session::source::is_agy_transcript_path(path)
         || (path_str.contains("antigravity-cli/brain/")
             && path
@@ -1386,6 +1402,23 @@ mod tests {
         }
     }
 
+    /// FSA2 round D, FSA1 class 9: Claude Code's workflow tool writes a
+    /// journal beside the sub-agent transcripts it starts. The transcripts
+    /// are Claude Code sessions; the journal is none.
+    #[test]
+    fn class9_claude_workflow_journal_is_not_inferred_as_a_claude_session() {
+        let workflow = "/home/user/.claude/projects/-home-user-project/\
+                        0b0e2f8e-0000-4000-8000-000000000001/subagents/workflows/wf_0b0e2f8e-001";
+        assert_eq!(
+            infer_agent_type_from_path(Path::new(&format!("{workflow}/agent-a0b0e2f8e.jsonl"))),
+            AgentType::ClaudeCode
+        );
+        assert!(matches!(
+            infer_agent_type_from_path(Path::new(&format!("{workflow}/journal.jsonl"))),
+            AgentType::Unknown(_)
+        ));
+    }
+
     #[test]
     fn test_infer_agent_type_qwen() {
         let paths = [
@@ -1401,7 +1434,8 @@ mod tests {
 
     /// Both transcripts under both data-root layouts classify as AntiGravity:
     /// the default `antigravity-cli` root, the `--app_data_dir=antigravity`
-    /// root, and any other `--app_data_dir` name.
+    /// root, and any other `--app_data_dir` name; so do the trajectory
+    /// stores under an `antigravity*` root.
     #[test]
     fn test_infer_agent_type_antigravity_roots_and_transcripts() {
         for path in [
@@ -1413,6 +1447,10 @@ mod tests {
             // directory: both transcript names, not only the lossy one.
             "/home/user/.gemini/antigravity-cli/brain/c875e7a8-ca15-4b83-9e96-6498b7d3e0db/transcript.jsonl",
             "/home/user/.gemini/antigravity-cli/brain/c875e7a8-ca15-4b83-9e96-6498b7d3e0db/transcript_full.jsonl",
+            // A conversation with no transcript is read from its trajectory
+            // store, step by step and never as JSONL (FSA2m M4, M5).
+            "/home/user/.gemini/antigravity/conversations/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.db",
+            "/home/user/.gemini/antigravity-ide/conversations/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.pb",
         ] {
             assert_eq!(
                 infer_agent_type_from_path(Path::new(path)),
@@ -1422,7 +1460,10 @@ mod tests {
         }
         for path in [
             "/home/user/.gemini/antigravity/brain/x/.system_generated/logs/chunks.jsonl",
-            "/home/user/.gemini/antigravity/conversations/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.db",
+            // Not conversations: the summary store, and a store outside a
+            // `conversations/` directory.
+            "/home/user/.gemini/antigravity/conversation_summaries.db",
+            "/home/user/elsewhere/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.db",
         ] {
             assert!(
                 matches!(

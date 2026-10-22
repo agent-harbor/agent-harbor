@@ -193,9 +193,10 @@ for each session file:
     are the file's bytes up to and including its last newline, so a record
     still being written is never covered. For a session stored in a
     database that holds many sessions (Goose `sessions.db`, OpenCode
-    `opencode.db`, AntiGravity `.db` conversations), they are the session's
-    records as the parser returns them, serialized as JSON Lines in store
-    order.
+    `opencode.db`), or in a trajectory store read as the conversation
+    (an AntiGravity `conversations/<id>.db` or the IDE's sealed `.pb`
+    with no transcript), they are the session's records as the parser
+    returns them, serialized as JSON Lines in store order.
   - The conversion is prefix-stable: converting a prefix of the covered
     bytes yields a prefix of the frames that converting all of them yields,
     with the same sequence numbers (FSA3). This is what makes "upload the
@@ -532,9 +533,26 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     Workers write no core dumps (they hold transcript content) and log
     nothing.
   - **Exclusions** (§3): test pollution is counted apart, per agent and
-    reason; files written within 60 seconds are left out as `active`. The
+    reason; files written within 60 seconds are left out as `active`; a
+    session that discovery found in more than one copy (an OpenCode
+    session in its JSON storage and a store, an AntiGravity conversation
+    as a transcript and a store or in several data roots) is audited once
+    and every other copy counted as `duplicate-copy`. The
     audit does not yet apply the "recorded by Agent Harbor" rules, which
     FSA6 builds with the upload.
+  - **Store files that are no sessions** (Federated-Session-Search.md §4)
+    are never read as sessions and never counted as failures. Each is
+    counted with the files left out, under the reason
+    `not-a-session:<kind>`. The kinds are `workflow-journal` (Claude
+    Code), `search-index` (Grok) and `project-root-marker` (Gemini CLI).
+    A Grok session directory that holds a `summary.json` and no transcript
+    is a session, and the audit reads its summary. When the summary's message counts (`num_messages`,
+    `num_chat_messages`) are zero, the session is `empty`, and its working
+    directory decides whether it is test pollution. When they are not zero,
+    the transcript is lost, and the session is the failure
+    `read:transcript-missing`. A summary that cannot be read is the failure
+    `read:summary-unreadable`, because it cannot say which of the two the
+    session is.
 - `ah session import <file> [--agent <a>] [--output <ahr>]` exists today and
   converts one native file to a local AHR file
   (`import_native_session_file_to_ahr`). `--upload` (FSA6) extends that
@@ -632,6 +650,9 @@ names what does not exist yet and the milestone that builds it.
   OpenCode's stores and JSON storage go through `OpenCodeSessionIndex`
   (`crates/ah-agents/src/session_watchers/opencode_index.rs`, FSA2m), which
   keeps one copy of each session; the import (FSA3) reads OpenCode through it;
+  store files that are no sessions and Grok session directories without a
+  transcript are recognized in
+  `crates/ah-agents/src/session_watchers/store_layout.rs` (FSA2 round D);
   the pollution filter is `crates/ah-agents/src/session_pollution.rs` (FSA1).
   _Not there:_ `[import]` configuration and the
   `recorded-native-sessions.jsonl` ledger, written by the recorder

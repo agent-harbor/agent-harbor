@@ -1,0 +1,89 @@
+#+TITLE: After an update, a macOS Keychain prompt blocks the chat-history key loader indefinitely
+
+* Issue
+  :PROPERTIES:
+  :status: resolved -- bounded keystore waits for the history key; the per-update prompt of ad-hoc builds is kept by decision; the vault's os-keychain unlock is not covered yet
+  :recorded: 2026-10-22
+  :observed_in: a Nix-built (ad-hoc-signed) =ah= on macOS, right after a flake pin bump; code cited from agent-harbor @ e3bf3fd315
+  :area: =crates/ah-local-db/src/chat_history_keys.rs= (=ChatHistoryMasterKeyLoader::load_or_provision=), =crates/ah-local-db/src/chat_history.rs= (=open_with_key_source=), =crates/ah-cli/src/chat_history_cmd.rs= (=history_key_source=), =crates/ah-rest-server/src/state.rs= (=production_chat_history_keys=)
+  :END:
+
+* Observed
+
+  After a flake pin bump on a Mac, the first =ah chat-history status= did not
+  finish. A moment after it started, =SecurityAgent= showed a Keychain dialog
+  asking whether =ah= may use the =agent-harbor.chat-history= item. The
+  command waited in =ChatHistoryMasterKeyLoader::load_or_provision= for as long
+  as the dialog stayed open. It happens again after every update, and a
+  caller with no user at the screen (a script, a background job, an agent)
+  waits forever.
+
+* Expected
+
+  1. *No =ah= command waits indefinitely on a Keychain prompt.*
+     =specs/Encrypted-Chat-History-Database.md= § "Key storage" says that when
+     no key can be loaded the result is =ChatHistoryError::KeyUnavailable=
+     with its reason, and every history endpoint answers =503
+     history-unavailable=. A dialog nobody answers is a key that cannot be
+     loaded; the spec gives no case in which the loader waits without bound.
+     Not specified further. Proposed: a caller that no user can answer for
+     never raises the dialog and gets the error at once; an interactive caller
+     waits a fixed, bounded time; either error names the Keychain item and the
+     remedy.
+  2. *An update does not have to re-prompt.* The macOS model
+     (=specs/Sensitive-Store-Key-Custody.md= § "Local custody: per-OS app
+     binding", and the comparison table: "macOS Keychain (app-bound) …
+     visible prompt") gives a visible prompt to a binary that is *not* Agent
+     Harbor. A new build of Agent Harbor itself should not be treated as a
+     stranger. Whether that is achievable for ad-hoc-signed builds is not
+     specified; see Cause.
+
+* Evidence
+
+  The loader runs =keyring_core::Entry::get_secret= on a blocking thread
+  (=EncryptedChatHistoryStore::open_with_key_source=, =spawn_blocking=) and
+  awaits it with no timeout. On macOS the store is
+  =apple_native_keyring_store::keychain= (=ah_vault::install_native_keystore=),
+  that is the legacy file-based login keychain through
+  =SecKeychainFindGenericPassword=. Nothing sets
+  =SecKeychainSetUserInteractionAllowed(false)= for a non-interactive caller,
+  so the call waits for the dialog.
+
+* Related
+
+  - =crates/ah-ipc/src/codesign/same_build_cli.rs=, =specs/Packaging.md=
+    § "Same-build CLI", =specs/Sensitive-Data-Sources.md= § "Daemon
+    authentication as implemented (SDS5)": how the daemon trusts an
+    ad-hoc-signed CLI (by cdhash, one revision only).
+  - =milestones/2026-10-16-Sensitive-Data-Sources.milestones.org= SDS8 (CLI
+    reads history through the daemon) and SDS22 (the signed daemon holds the
+    keys and never releases them).
+  - The vault's =os-keychain= unlock (=ah_vault::OsKeychainBackend=) reads the
+    same Keychain the same way and can be prompted for the same reason.
+
+* Cause
+
+  The legacy keychain's access list trusts the application that created the
+  item, recorded by its designated requirement. A Developer ID build's
+  requirement names its team, so every later release matches. An ad-hoc-signed
+  build (every Nix build: the CLI and the app's bundled daemon) has no team,
+  and its designated requirement is its *cdhash*. Any rebuild, and therefore
+  every pin bump, produces a binary the Keychain does not recognise, whatever
+  its path, and macOS asks the user again.
+
+  Routing the CLI through the daemon would not remove the prompt by itself: at
+  a pin bump the daemon is rebuilt too, so it is just as new to the Keychain.
+  It would reduce the prompts to one per update (the daemon's) instead of one
+  per binary that reads the key.
+
+* Proposed resolution
+
+  Expected item 1 is addressed by bounded, single-flight keystore calls that
+  refuse at once when nobody can answer (=crates/ah-vault/src/keystore_prompt.rs=,
+  the loader in =crates/ah-local-db/src/chat_history_keys.rs=). Expected item 2
+  is decided in =specs/Encrypted-Chat-History-Database.md= § "Keystore prompts
+  and updates": an ad-hoc-signed install keeps one prompt per update per
+  binary, because the alternatives that remove it let every same-user process
+  read the key. The vault's =os-keychain= unlock and the reads of other
+  applications' Keychain items (agent credential imports) do not go through
+  the bounded call yet.

@@ -60,6 +60,33 @@ impl IpcListener {
         }
     }
 
+    /// [`Self::bind`], with the Unix socket file owner-only (`0600`) from the
+    /// moment it is reachable at `path`, without touching the process umask.
+    ///
+    /// `bind(2)` creates the socket file with `0777 & !umask`, and `umask` is
+    /// process-wide: narrowing it around the bind also narrows every
+    /// directory and file any other thread creates meanwhile (a directory
+    /// born `0600` that its owner cannot enter). Instead the socket is bound
+    /// inside a fresh `0700` staging directory beside `path` — nobody else can
+    /// reach it there, whatever its mode — restricted to `0600`, and only then
+    /// hard-linked onto `path` (same directory, so same filesystem). A
+    /// listening socket follows its inode, so connections through `path`
+    /// reach this listener. Like `bind`, it fails with
+    /// [`io::ErrorKind::AddrInUse`] when `path` already exists. On Windows it
+    /// is [`Self::bind`].
+    pub fn bind_owner_only(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                inner: bind_unix_owner_only(path)?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            Self::bind(path)
+        }
+    }
+
     pub async fn accept(&mut self) -> io::Result<BoxedIpcStream> {
         Ok(self.accept_with_peer().await?.0)
     }
@@ -81,6 +108,113 @@ impl IpcListener {
             Ok((Box::new(connected), PeerProcess::unknown()))
         }
     }
+}
+
+/// A private staging directory for [`IpcListener::bind_owner_only`]; it and
+/// the staged socket name are removed when it drops (the socket itself lives
+/// on under its final name).
+#[cfg(unix)]
+struct OwnerOnlyStaging {
+    dir: PathBuf,
+    socket: PathBuf,
+}
+
+#[cfg(unix)]
+impl OwnerOnlyStaging {
+    /// Create a fresh `0700` directory in `parent`. `mkdir` fails on any
+    /// existing entry (and never follows a symlink there), so a name another
+    /// process planted is skipped, never reused. The name is kept no longer
+    /// than `final_name` allows, so the staged socket path is not longer than
+    /// the final one and still fits `sun_path`.
+    fn create(parent: &Path, final_name_len: usize) -> io::Result<Self> {
+        use std::hash::BuildHasher;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        // `.<random>/s` adds `random + 3` bytes; keep that within the final
+        // name's length while it allows at least 4 random characters.
+        let random_len = final_name_len.saturating_sub(3).clamp(4, 10);
+        let state = std::collections::hash_map::RandomState::new();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        for attempt in 0u32..64 {
+            let mut name = String::with_capacity(random_len + 1);
+            name.push('.');
+            for index in 0..random_len {
+                let bits = state.hash_one((std::process::id(), nanos, attempt, index));
+                name.push(ALPHABET[(bits % ALPHABET.len() as u64) as usize] as char);
+            }
+            let dir = parent.join(name);
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    let staging = Self {
+                        socket: dir.join("s"),
+                        dir,
+                    };
+                    // The umask can only have removed bits; give the owner
+                    // back what `bind` needs. Group and other stay empty.
+                    std::fs::set_permissions(&staging.dir, std::fs::Permissions::from_mode(0o700))?;
+                    return Ok(staging);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "could not create a private staging directory for a socket in {}",
+                parent.display()
+            ),
+        ))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnerOnlyStaging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+fn bind_unix_owner_only(path: &Path) -> io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("socket path {} names no file", path.display()),
+        )
+    })?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    // `bind` refuses an existing path; fail the same way before staging.
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(address_in_use(path));
+    }
+    let staging = OwnerOnlyStaging::create(parent, file_name.len())?;
+    let listener = UnixListener::bind(&staging.socket)?;
+    std::fs::set_permissions(&staging.socket, std::fs::Permissions::from_mode(0o600))?;
+    // `link(2)`, unlike `rename(2)`, never replaces an entry that appeared at
+    // `path` meanwhile.
+    match std::fs::hard_link(&staging.socket, path) {
+        Ok(()) => Ok(listener),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(address_in_use(path)),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn address_in_use(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrInUse,
+        format!("{} already exists", path.display()),
+    )
 }
 
 pub async fn connect(path: &Path) -> io::Result<BoxedIpcStream> {
@@ -169,5 +303,106 @@ pub fn normalize_ipc_path(path: &Path) -> PathBuf {
     #[cfg(not(windows))]
     {
         path.to_path_buf()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod owner_only_bind_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path).expect("stat").permissions().mode() & 0o7777
+    }
+
+    /// The socket is owner-only at its final path, accepts connections made
+    /// through that path, and leaves no staging entry behind.
+    #[tokio::test]
+    async fn owner_only_socket_is_0600_and_serves_its_final_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("session.sock");
+        let mut listener = IpcListener::bind_owner_only(&path).expect("bind");
+
+        let meta = std::fs::symlink_metadata(&path).expect("stat socket");
+        assert!(std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()));
+        assert_eq!(mode(&path), 0o600, "the socket must be owner-only");
+        assert_eq!(meta.nlink(), 1, "the staged name must be gone");
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("session.sock")]);
+
+        let client = tokio::spawn({
+            let path = path.clone();
+            async move {
+                let mut stream = connect(&path).await.expect("connect");
+                stream.write_all(b"ping").await.expect("write");
+            }
+        });
+        let mut accepted = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 4];
+        accepted.read_exact(&mut buf).await.expect("read");
+        assert_eq!(&buf, b"ping");
+        client.await.expect("client");
+    }
+
+    /// Like `bind`, an existing entry at the path is refused, not replaced.
+    #[tokio::test]
+    async fn owner_only_bind_refuses_an_existing_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("taken.sock");
+        std::fs::write(&path, b"keep").expect("write");
+        let err = IpcListener::bind_owner_only(&path).err().expect("bind must fail");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(std::fs::read(&path).expect("read"), b"keep");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("read dir").count(), 1);
+    }
+
+    /// Binding owner-only sockets must not change the mode of directories
+    /// other threads create meanwhile (a process-wide umask would: a
+    /// directory born `0600` cannot be entered by its owner).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_only_bind_leaves_concurrent_mkdir_modes_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reference = dir.path().join("reference");
+        std::fs::create_dir(&reference).expect("reference dir");
+        let expected = mode(&reference);
+        assert_ne!(expected & 0o100, 0, "the reference dir must be enterable");
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maker = std::thread::spawn({
+            let root = dir.path().join("made");
+            let stop = stop.clone();
+            move || {
+                std::fs::create_dir(&root).expect("made root");
+                let mut bad = Vec::new();
+                let mut index = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) || index < 200 {
+                    let made = root.join(index.to_string());
+                    std::fs::create_dir(&made).expect("mkdir");
+                    let got = std::fs::metadata(&made).expect("stat").permissions().mode() & 0o7777;
+                    if got != expected {
+                        bad.push((made, got));
+                    }
+                    index += 1;
+                }
+                bad
+            }
+        });
+        let sockets = dir.path().join("sockets");
+        std::fs::create_dir(&sockets).expect("sockets dir");
+        for index in 0..200 {
+            let path = sockets.join(format!("socket-{index}.sock"));
+            let _listener = IpcListener::bind_owner_only(&path).expect("bind");
+            assert_eq!(mode(&path), 0o600);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let bad = maker.join().expect("mkdir thread");
+        assert!(
+            bad.is_empty(),
+            "directories created during the binds got the wrong mode (expected {expected:o}): {bad:?}"
+        );
     }
 }

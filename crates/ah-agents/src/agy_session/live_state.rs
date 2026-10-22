@@ -109,14 +109,36 @@ pub fn extract_agy_live_state(
     transcript: &Path,
     database: Option<&Path>,
 ) -> Result<AgyLiveStateExtraction, AgyLiveStateError> {
-    let text = std::fs::read_to_string(transcript).map_err(|source| {
-        AgyLiveStateError::ReadTranscript {
+    // A conversation read from its trajectory store: its steps render as
+    // transcript records, filled from the transcript beside the store as the
+    // converter fills them (a cleared step's calls and output).
+    let text = if super::trajectory::AgyStoreKind::of_path(transcript).is_some() {
+        super::overlay::read_store_filled(transcript)
+            .map(|(read, _)| {
+                read.records
+                    .into_iter()
+                    .map(|record| record.json)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .map_err(|error| AgyLiveStateError::ReadTranscript {
+                path: transcript.to_path_buf(),
+                source: std::io::Error::other(error.to_string()),
+            })?
+    } else {
+        std::fs::read_to_string(transcript).map_err(|source| AgyLiveStateError::ReadTranscript {
             path: transcript.to_path_buf(),
             source,
-        }
-    })?;
+        })?
+    };
     let steps = parse_transcript_steps(&text);
     let mut warnings = Vec::new();
+    // Step statuses come from a SQLite store; a sealed `.pb` has none to
+    // query (its steps carry their status, already in the records).
+    let database = database.filter(|database| {
+        super::trajectory::AgyStoreKind::of_path(database)
+            != Some(super::trajectory::AgyStoreKind::Protobuf)
+    });
     let statuses = match database {
         Some(database) => match metadata::read_step_statuses(database) {
             Ok(statuses) => Some(statuses),

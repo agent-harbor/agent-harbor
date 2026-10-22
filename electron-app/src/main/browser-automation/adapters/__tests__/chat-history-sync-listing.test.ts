@@ -15,7 +15,8 @@
  *   answering their JSON endpoints with the production shapes. Its ChatGPT
  *   listing pages by `offset`/`limit` with a page size of its own (shorter
  *   than the 100 asked for, as a server may answer), sorts by `update_time`,
- *   serves the archived listing (`is_archived=true`) and can omit `total`;
+ *   serves the archived listing (`is_archived=true`) and can omit `total` or
+ *   report it as chatgpt.com does (a running count until the last page);
  *   the test changes its items between listings. It logs every listing
  *   offset, so the assertions are on what the host asked for.
  * - **Gemini** is served from gemini.google.com by request routing, because
@@ -70,6 +71,13 @@ interface ServerState {
     /** Items per listing page, whatever `limit` asks for. */
     pageSize: number;
     includeTotal: boolean;
+    /**
+     * Report `total` as chatgpt.com does (live check 2026-10-22): one more
+     * than shown so far (`offset + n + 1`) on every page but the last, and
+     * the real count only on the last. Without it, every page reports the
+     * count.
+     */
+    runningTotal?: boolean;
   };
   /**
    * ChatGPT conversation bodies by id, each readable only under the account
@@ -151,7 +159,14 @@ class FakeProviders {
           create_time: 1790000000,
           update_time: item.update,
         })),
-        ...(s.chatgpt.includeTotal ? { total: all.length } : {}),
+        ...(s.chatgpt.includeTotal
+          ? {
+              total:
+                s.chatgpt.runningTotal && offset + page.length < all.length
+                  ? offset + page.length + 1
+                  : all.length,
+            }
+          : {}),
         limit: 100,
         offset,
       });
@@ -337,6 +352,19 @@ test.describe('chat-history sync listing and reads (real Chromium)', () => {
     expect(untotalled.map(p => p.end)).toEqual([false, false, false, true]);
     expect(untotalled.every(p => p.total === undefined)).toBe(true);
     expect(ids(untotalled)).toHaveLength(70);
+
+    // `total` as chatgpt.com reports it: a running count until the last
+    // page. The end is still only the last page, and no page is cut short.
+    server.state.chatgpt.includeTotal = true;
+    server.state.chatgpt.runningTotal = true;
+    server.chatgptOffsets = [];
+    const running = await listAll(s, { context: 'default' });
+    expect(server.chatgptOffsets.map(o => o.offset)).toEqual([0, 29, 58]);
+    expect(running.map(p => p.total)).toEqual([31, 60, 70]);
+    expect(running.map(p => p.end)).toEqual([false, false, true]);
+    expect(ids(running)).toEqual(server.state.chatgpt.default.map(i => i.id));
+    server.state.chatgpt.runningTotal = false;
+    server.state.chatgpt.includeTotal = false;
 
     // An account with fewer items than one page ends at an empty page when
     // the server reports no total: the second request sees only the overlap.

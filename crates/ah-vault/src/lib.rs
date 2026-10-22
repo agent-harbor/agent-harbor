@@ -40,6 +40,7 @@
 pub mod device;
 pub mod error;
 pub mod hex;
+pub mod keystore_prompt;
 pub mod object;
 pub mod paths;
 pub mod provenance;

@@ -100,27 +100,61 @@ explicitly (R7).
 
 For AntiGravity, the source argument of `convert`, `inspect`, `list` and
 `migrate` accepts any of the following, and they all resolve to the same
-transcript:
+copy of the conversation:
 
 - a bare conversation ID (UUID);
-- `…/conversations/<id>.db`;
+- `…/conversations/<id>.db`, or the Antigravity IDE's sealed
+  `…/conversations/<id>.pb`;
 - `…/brain/<id>/` (directory or symlink);
 - `…/brain/<id>/.system_generated/logs/transcript.jsonl` or
   `transcript_full.jsonl`.
 
-Resolution order is `transcript_full.jsonl`, then `transcript.jsonl`. Falling
-back to the truncated transcript prints a lossy-input warning naming the
+The copy read is the most complete one (`AgyCopyCompleteness` in
+`crates/ah-agents/src/agy_session/source.rs`; the research doc's "Reading a
+conversation: which source" has the evidence): `transcript_full.jsonl`, then
+the trajectory store (`conversations/<id>.db`, then `conversations/<id>.pb`),
+then the lossy `transcript.jsonl`, and last a store file too short to hold a
+trajectory. Falling back to the truncated transcript, which happens only when
+neither of the first two exists, prints a lossy-input warning naming the
 missing full file. `--require-full` turns that warning into an error.
 
+A store is read step by step, never as JSONL (T1): each step is rendered as
+the transcript record the mirror would hold for it and converted by the same
+parser. A store is complete except for the steps `agy` cleared and any step it
+does not hold yet; the reader fills those from the transcript beside the store
+(`crates/ah-agents/src/agy_session/overlay.rs`): a text field the store lacks
+is taken from the transcript record of the same step and type, a cleared
+planner step gets back the calls no store step records, and a transcript-only
+step is added. Such a record carries `transcript_fill` (and `truncated_fields`
+for what the lossy transcript elided), so reading the store over a lossy
+transcript loses nothing and is not a lossy fallback. A store that cannot be
+read is replaced by the transcript beside it, and the failure is counted. A
+`.pb` is decrypted with the AES-256-GCM key the AntiGravity language server
+compiles in; no Keychain item or user secret is involved. The research doc
+("The trajectory stores") has the format. A transcript's database is also
+read for one thing the transcript can lose: the call a cleared planner step
+made, which the database records on the step that answers it.
+
 A bare ID is searched for under every AntiGravity data root:
-`~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, and any root given with
-`--agy-data-dir` (repeatable). The `--app_data_dir` value of a running `agy`
-process names its root. When the ID matches nothing, the error lists the roots
-searched. When it matches in more than one root, the error lists the matches.
+`~/.gemini/antigravity`, `~/.gemini/antigravity-cli`,
+`~/.gemini/antigravity-ide` (the Antigravity IDE app's root), any root given
+with `--agy-data-dir` (repeatable), and last `~/.gemini/antigravity-backup`
+(where the IDE's demo mode moves its root). The `--app_data_dir` value of a
+running `agy` process names its root. When the ID matches nothing, the error
+lists the roots searched. Across roots the same rank applies: the most
+complete copy, then one outside the demo-mode backup, then the most recently
+modified. When two distinct transcripts tie on the first two, the error lists
+the matches. A path reference is resolved in its own data root first, and a
+more complete copy in another root replaces it, so that a path and a bare ID
+read what directory discovery keeps.
 
 Directory discovery follows a symlink when it points to a directory inside a
-known data root, and reports each conversation once, under its resolved
-transcript. With `--from <agent>`, a directory that holds no file that agent's
+known data root, and reports each conversation once, under the copy its
+data root keeps by the rule above. When several roots hold copies of one
+conversation, discovery keeps the most complete copy, a copy outside the
+demo-mode backup, and then the most recently modified copy
+(`AgyCopyRank`); `ah session-file audit` counts the others as
+`duplicate-copy`. With `--from <agent>`, a directory that holds no file that agent's
 discovery accepts fails with an error naming the file names it accepts, for
 example `expected transcript_full.jsonl or transcript.jsonl under brain/<id>/…`.
 
@@ -251,7 +285,7 @@ The session ID is taken from, in order:
 1. `--session-id <id>`;
 2. the source's native metadata;
 3. a per-agent path rule. For AntiGravity this is the `<id>` component of
-   `brain/<id>/` or `conversations/<id>.db`.
+   `brain/<id>/` or `conversations/<id>.db` (or `.pb`).
 
 It is never taken from a generic file stem such as `transcript`,
 `transcript_full`, `chat_history` or `events`. A target that requires a UUID

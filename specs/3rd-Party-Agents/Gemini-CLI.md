@@ -404,6 +404,28 @@ Gemini CLI does not support discrete skill files. It uses hierarchical `GEMINI.m
   - `--all-files` (use @ includes in the application)
   - `--show-memory-usage` (use settings.json)
 
+## Session store layout
+
+Gemini CLI saves chats under `~/.gemini/tmp/<project>/` (`$GEMINI_DIR`
+replaces `~/.gemini`). In the structural survey of the fleet's stores on
+2026-10-22 (Gemini CLI 0.64.0, file names only), a project directory held
+the following:
+
+```
+~/.gemini/tmp/<project>/.project_root                     # the project's path, one line
+~/.gemini/tmp/<project>/logs.json                         # beside saved chats
+~/.gemini/tmp/<project>/chats/session-<timestamp>-<id>.jsonl
+```
+
+Gemini CLI writes `.project_root` for every project directory it creates,
+whether or not a chat is ever saved. Most project directories on the fleet
+hold nothing else. Such a directory holds no session. Session discovery
+reads only `chats/session-*.jsonl` (Federated-Session-Search.md §4), and
+`ah session-file audit` counts each `.project_root` as
+`not-a-session:project-root-marker` (`non_session_store_file` in
+`crates/ah-agents/src/session_watchers/store_layout.rs`), so a store of
+markers alone reports no session and no failure.
+
 ## Findings — Session File Experiments (2025-10-28)
 
 **Note**: This section has been updated to reflect current version 0.8.1 findings.

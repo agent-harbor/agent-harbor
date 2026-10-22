@@ -14,10 +14,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 #[cfg(unix)]
-use {std::os::unix::fs::MetadataExt, std::os::unix::fs::PermissionsExt, std::sync::Mutex};
-
-#[cfg(unix)]
-static SOCKET_BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
+use {std::os::unix::fs::MetadataExt, std::os::unix::fs::PermissionsExt};
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -232,23 +229,11 @@ pub fn bind_paths(paths: Vec<PathBuf>) -> Result<PreBoundListeners> {
     })
 }
 
-#[cfg(unix)]
+/// Bind `path` owner-only (`0600`) from the moment it is reachable, without
+/// narrowing the process-wide umask around the bind (which would also narrow
+/// every directory and file another thread creates meanwhile).
 fn bind_ipc_listener_private(path: &std::path::Path) -> std::io::Result<IpcListener> {
-    let _guard = SOCKET_BIND_UMASK_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Unix-domain socket path permissions are determined at bind time from the
-    // process umask. Use a restrictive umask for the short bind window so
-    // observers can never see the socket as world-accessible before chmod runs.
-    let previous_umask = unsafe { libc::umask(0o177) };
-    let bind_result = IpcListener::bind(path);
-    unsafe {
-        libc::umask(previous_umask);
-    }
-    bind_result
-}
-
-#[cfg(not(unix))]
-fn bind_ipc_listener_private(path: &std::path::Path) -> std::io::Result<IpcListener> {
-    IpcListener::bind(path)
+    IpcListener::bind_owner_only(path)
 }
 
 /// Turn an opaque platform bind failure into an actionable one.

@@ -778,15 +778,23 @@ pub enum SkipReason {
     /// The stored session was captured through the provider's endpoint and
     /// the entry is a page-scraped copy without a source capture.
     KeptCaptured,
+    /// No stored session matches (the email rule of
+    /// `specs/Chat-History-Sync-State.md` §6.4 refused every candidate), but
+    /// a stored session of another account holds the entry's session id or
+    /// its provider, profile and conversation id. Inserting would overwrite
+    /// that session or break the unique index, so neither is touched.
+    AccountConflict,
 }
 
 impl SkipReason {
-    /// The reason as reported (`unchanged`, `older`, `kept-captured`).
+    /// The reason as reported (`unchanged`, `older`, `kept-captured`,
+    /// `account-conflict`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Unchanged => "unchanged",
             Self::Older => "older",
             Self::KeptCaptured => "kept-captured",
+            Self::AccountConflict => "account-conflict",
         }
     }
 }
@@ -808,6 +816,7 @@ pub struct ImportReport {
     pub unchanged: usize,
     pub older: usize,
     pub kept_captured: usize,
+    pub account_conflict: usize,
     pub sessions: Vec<ImportedSession>,
 }
 
@@ -819,6 +828,7 @@ impl ImportReport {
             ImportAction::Skipped(SkipReason::Unchanged) => self.unchanged += 1,
             ImportAction::Skipped(SkipReason::Older) => self.older += 1,
             ImportAction::Skipped(SkipReason::KeptCaptured) => self.kept_captured += 1,
+            ImportAction::Skipped(SkipReason::AccountConflict) => self.account_conflict += 1,
         }
         self.sessions.push(ImportedSession { session_id, action });
     }
@@ -947,7 +957,11 @@ impl EncryptedChatHistoryStore {
     /// `specs/Chat-History-Sync-State.md` §6.4, ignoring the profile). Rules, in order
     /// (`specs/Encrypted-Chat-History-Database.md` § "Import"):
     ///
-    /// 1. nothing stored: insert;
+    /// 1. nothing stored: insert, unless a session of another account holds
+    ///    the entry's session id or its provider, profile and conversation
+    ///    id: then keep that session and skip the entry (`account-conflict`;
+    ///    `specs/Chat-History-Sync-State.md` §6.4), the same check
+    ///    `upsert_session` refuses such a write with;
     /// 2. the stored session has a source capture and the entry has none (a
     ///    page-scraped copy): keep the stored one;
     /// 3. same payload (by the store's keyed `content_hash`), same source
@@ -971,20 +985,22 @@ impl EncryptedChatHistoryStore {
             .get("account_email")
             .map(String::as_str)
             .filter(|s| !s.is_empty());
-        let target = super::sync::resolve_write_target(
-            &mut conn,
-            &super::sync::WriteIdentity {
-                session_id: &entry.session_id,
-                provider: &entry.provider,
-                profile_name: &entry.profile_name,
-                provider_conversation_id: entry.provider_conversation_id.as_deref(),
-                // `validate` admits chat sessions only.
-                is_chat: true,
-                account_email: entry_email,
-            },
-        )
-        .await?;
+        let identity = super::sync::WriteIdentity {
+            session_id: &entry.session_id,
+            provider: &entry.provider,
+            profile_name: &entry.profile_name,
+            provider_conversation_id: entry.provider_conversation_id.as_deref(),
+            // `validate` admits chat sessions only.
+            is_chat: true,
+            account_email: entry_email,
+        };
+        let target = super::sync::resolve_write_target(&mut conn, &identity).await?;
         let Some(target) = target else {
+            // Decided here, before any write, so the dry run reports it and
+            // the real import never meets `upsert_session`'s refusal.
+            if super::sync::unmatched_write_collides(&mut conn, &identity).await? {
+                return Ok(ImportAction::Skipped(SkipReason::AccountConflict));
+            }
             return Ok(ImportAction::Inserted);
         };
         let row = sqlx::query(
@@ -1598,6 +1614,242 @@ mod tests {
         // A second import changes nothing.
         let again = local.import_bundle(&verified, false).await.unwrap();
         assert_eq!((again.inserted, again.updated), (0, 0));
+    }
+
+    /// `entry` with the account email the backfill records in the payload.
+    fn entry_of(email: Option<&str>, e: BundleEntry) -> BundleEntry {
+        let mut e = e;
+        if let Some(email) = email {
+            e.payload.extra_metadata.insert("account_email".to_string(), email.to_string());
+        }
+        e
+    }
+
+    /// Every stored row's routing columns and sealed bytes, in id order: the
+    /// state a skipped entry must leave exactly as it was.
+    async fn rows(store: &EncryptedChatHistoryStore) -> Vec<Vec<Option<Vec<u8>>>> {
+        let rows = sqlx::query(
+            "SELECT session_id, profile_name, provider_conversation_id, account_email, \
+             updated_at, last_synced_at, content_hash, encrypted_summary_blob, \
+             encrypted_payload_blob, encrypted_source_blob FROM chat_sessions ORDER BY session_id",
+        )
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        rows.iter()
+            .map(|r| {
+                (0..10)
+                    .map(|i| {
+                        r.try_get::<Option<Vec<u8>>, _>(i)
+                            .or_else(|_| {
+                                r.try_get::<Option<String>, _>(i).map(|s| s.map(String::into_bytes))
+                            })
+                            .unwrap()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Spec `Chat-History-Sync-State.md` §6.4: an entry the email rule matches
+    /// to no row, while a row of another account holds its session id or its
+    /// (provider, profile, conversation), is skipped as `account-conflict` by
+    /// the dry run and the real import alike; the import completes, writes
+    /// the other entries, and leaves the other account's rows byte-identical.
+    #[tokio::test]
+    async fn import_skips_entries_another_accounts_session_holds() {
+        const BEA: &str = "bea.example@example.test";
+        const CAL: &str = "cal.example@example.test";
+        let identity = Identity::new();
+        let local = store(11).await;
+        let seed = |e: BundleEntry| {
+            let local = &local;
+            async move { local.upsert_session(&e.into_upsert_request()).await.unwrap() }
+        };
+        // Same session id, another email.
+        seed(entry_of(
+            Some(BEA),
+            entry("same-id", "2026-10-02T00:00:00.000Z", "bea same-id", true),
+        ))
+        .await;
+        // Same provider, profile and conversation under another session id.
+        seed(entry_of(
+            Some(BEA),
+            entry("same-key", "2026-10-02T00:00:00.000Z", "bea same-key", true),
+        ))
+        .await;
+        // A conversation stored for two emails under two profiles, and no
+        // row without an email: an entry without an email matches neither.
+        seed(entry_of(
+            Some(BEA),
+            entry("two-emails", "2026-10-02T00:00:00.000Z", "bea two", true),
+        ))
+        .await;
+        let mut cal_copy = entry_of(
+            Some(CAL),
+            entry("two-emails", "2026-10-02T00:00:00.000Z", "cal two", true),
+        );
+        cal_copy.session_id = "chatgpt:cal-profile:two-emails".to_string();
+        cal_copy.profile_name = "cal-profile".to_string();
+        seed(cal_copy).await;
+        let before = rows(&local).await;
+        assert_eq!(before.len(), 4);
+
+        let mut same_key = entry_of(
+            Some(CAL),
+            entry("same-key", "2026-10-09T00:00:00.000Z", "cal same-key", true),
+        );
+        same_key.session_id = "chatgpt:imported-elsewhere:same-key".to_string();
+        let incoming = vec![
+            entry_of(
+                Some(CAL),
+                entry("same-id", "2026-10-09T00:00:00.000Z", "cal same-id", true),
+            ),
+            same_key,
+            entry_of(
+                None,
+                entry("two-emails", "2026-10-09T00:00:00.000Z", "nobody two", true),
+            ),
+            entry_of(
+                Some(CAL),
+                entry("fresh", "2026-10-09T00:00:00.000Z", "cal fresh", true),
+            ),
+        ];
+        let bytes = build(&identity, &incoming);
+        let parsed = ParsedBundle::parse(&bytes).unwrap();
+        let verified = parsed.verify(&identity.trust(), identity.unwrap()).unwrap();
+
+        use ImportAction::*;
+        let dry = local.import_bundle(&verified, true).await.unwrap();
+        assert_eq!(
+            dry.sessions.iter().map(|s| s.action).collect::<Vec<_>>(),
+            vec![
+                Skipped(SkipReason::AccountConflict),
+                Skipped(SkipReason::AccountConflict),
+                Skipped(SkipReason::AccountConflict),
+                Inserted,
+            ]
+        );
+        assert_eq!((dry.inserted, dry.account_conflict), (1, 3));
+        assert_eq!(rows(&local).await, before, "a dry run writes nothing");
+
+        let real = local.import_bundle(&verified, false).await.unwrap();
+        assert_eq!(real.sessions, dry.sessions);
+        assert_eq!((real.inserted, real.account_conflict), (1, 3));
+        let after = rows(&local).await;
+        let fresh_id = b"chatgpt:alice.example@example.test:fresh".to_vec();
+        let kept: Vec<_> = after
+            .iter()
+            .filter(|r| r[0].as_deref() != Some(&fresh_id[..]))
+            .cloned()
+            .collect();
+        assert_eq!(kept, before, "the other account's rows are unchanged");
+        assert_eq!(after.len(), 5);
+        let fresh = local
+            .get_session("chatgpt:alice.example@example.test:fresh")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.payload.turns[0].content, "cal fresh");
+
+        // The same decisions again; nothing more is written.
+        let again = local.import_bundle(&verified, false).await.unwrap();
+        assert_eq!(
+            (again.inserted, again.updated, again.account_conflict),
+            (0, 0, 3)
+        );
+        assert_eq!(rows(&local).await, after);
+    }
+
+    /// Spec §6.4: the import first resolves an alias, so an entry carrying a
+    /// merged-away session id updates the row it was merged into, even when
+    /// an older binary has since written another, unmerged copy of the
+    /// conversation that the provider + conversation match alone would pick
+    /// (it is captured too and has the smaller id).
+    #[tokio::test]
+    async fn import_follows_the_alias_over_an_unmerged_duplicate() {
+        let identity = Identity::new();
+        let local = store(12).await;
+        let pool = local.pool.clone();
+        // Two profile-keyed copies: the captured one wins the merge.
+        let mut winner = entry("c1", "2026-10-03T00:00:00.000Z", "winner", true);
+        winner.session_id = "chatgpt:p-win:c1".to_string();
+        winner.profile_name = "p-win".to_string();
+        local.upsert_session(&winner.into_upsert_request()).await.unwrap();
+        {
+            let mut e = entry("placeholder", "2026-10-02T00:00:00.000Z", "loser", false);
+            e.session_id = "chatgpt:p-old:c1".to_string();
+            e.profile_name = "p-old".to_string();
+            e.provider_conversation_id = Some("tmp-old".to_string());
+            local.upsert_session(&e.into_upsert_request()).await.unwrap();
+            sqlx::query(
+                "UPDATE chat_sessions SET provider_conversation_id = 'c1' WHERE session_id = ?",
+            )
+            .bind("chatgpt:p-old:c1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        drop(local);
+        let local = EncryptedChatHistoryStore::open_with_master_key(
+            pool.clone(),
+            SymmetricKey::from_bytes([12; 32]),
+        )
+        .await
+        .unwrap();
+        let alias: String = sqlx::query(
+            "SELECT session_id FROM chat_session_aliases WHERE old_session_id = 'chatgpt:p-old:c1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .try_get("session_id")
+        .unwrap();
+        assert_eq!(alias, "chatgpt:p-win:c1", "the merge left the alias");
+        // An older binary then stores a third copy under another profile.
+        {
+            let mut e = entry(
+                "placeholder",
+                "2026-10-02T00:00:00.000Z",
+                "older binary",
+                true,
+            );
+            e.session_id = "chatgpt:a-dup:c1".to_string();
+            e.profile_name = "a-dup".to_string();
+            e.provider_conversation_id = Some("tmp-dup".to_string());
+            local.upsert_session(&e.into_upsert_request()).await.unwrap();
+            sqlx::query(
+                "UPDATE chat_sessions SET provider_conversation_id = 'c1' WHERE session_id = ?",
+            )
+            .bind("chatgpt:a-dup:c1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let mut incoming = entry("c1", "2026-10-09T00:00:00.000Z", "from the bundle", true);
+        incoming.session_id = "chatgpt:p-old:c1".to_string();
+        incoming.profile_name = "p-old".to_string();
+        let bytes = build(&identity, &[incoming]);
+        let parsed = ParsedBundle::parse(&bytes).unwrap();
+        let verified = parsed.verify(&identity.trust(), identity.unwrap()).unwrap();
+        let dry = local.import_bundle(&verified, true).await.unwrap();
+        assert_eq!(dry.sessions[0].action, ImportAction::Updated);
+        let real = local.import_bundle(&verified, false).await.unwrap();
+        assert_eq!(real.sessions, dry.sessions);
+        let body = |id: &'static str| {
+            let local = &local;
+            async move { local.get_session(id).await.unwrap().unwrap().payload.turns[0].content.clone() }
+        };
+        assert_eq!(body("chatgpt:p-win:c1").await, "from the bundle");
+        assert_eq!(body("chatgpt:a-dup:c1").await, "older binary");
+        let count: i64 = sqlx::query("SELECT COUNT(*) AS n FROM chat_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .try_get("n")
+            .unwrap();
+        assert_eq!(count, 2, "no row is created for the merged-away id");
     }
 
     #[tokio::test]

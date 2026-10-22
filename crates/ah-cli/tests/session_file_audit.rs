@@ -1153,3 +1153,419 @@ fn codex_freeform_and_hosted_tool_items_convert_and_pair() {
         "{report:#}"
     );
 }
+
+/// FSA2m classes M4, M5 and M9: an AntiGravity conversation is found
+/// whichever artefact holds it — a transcript, a `conversations/<id>.db`
+/// with no transcript, or the IDE's sealed `conversations/<id>.pb` — and is
+/// audited once: a conversation with a transcript and a database is read
+/// from the transcript, and the copies the IDE and its demo-mode backup hold
+/// of the same conversation are counted as `duplicate-copy`. A `.pb` that
+/// does not decrypt is a reported parse failure, never a silent omission.
+/// Before the fix, discovery walked only `brain/`: the database-only and
+/// `.pb` conversations were not audited at all.
+#[test]
+fn antigravity_trajectory_stores_are_discovered_once_and_convert() {
+    use ah_agents::agy_session::trajectory::fixture::{
+        FixtureStep, source, status, step_type, write_database, write_protobuf,
+    };
+    let mut log = FailureLog::new("session_file_audit", "agy_trajectory_stores");
+    let mut fixture = Fixture::new();
+    let gemini = fixture.root.join(".gemini");
+    let s = |text: &str| text.to_string();
+    let user = |created_at: i64| FixtureStep {
+        step_type: step_type::USER_INPUT,
+        status: status::DONE,
+        source: source::USER_EXPLICIT,
+        created_at,
+        user_query: Some(format!("hi {SECRET}")),
+        ..FixtureStep::default()
+    };
+
+    // A: only a database (M5).
+    let a = "0b0e2f8e-7777-4777-8777-0000000000a1";
+    write_database(
+        &gemini.join("antigravity-cli/conversations").join(format!("{a}.db")),
+        a,
+        &[
+            user(1_790_000_000),
+            FixtureStep {
+                step_type: step_type::PLANNER_RESPONSE,
+                status: status::DONE,
+                source: source::MODEL,
+                created_at: 1_790_000_001,
+                planner: Some((
+                    format!("Running {SECRET}"),
+                    s(""),
+                    vec![(s("call-a"), s("run_command"), s(r#"{"CommandLine":"ls"}"#))],
+                )),
+                ..FixtureStep::default()
+            },
+            FixtureStep {
+                step_type: step_type::RUN_COMMAND,
+                status: status::DONE,
+                source: source::MODEL,
+                created_at: 1_790_000_002,
+                answers: Some((s("call-a"), s("run_command"), s(r#"{"CommandLine":"ls"}"#))),
+                run_command: Some((s("ls"), format!("out {SECRET}"), 0)),
+                ..FixtureStep::default()
+            },
+            FixtureStep {
+                step_type: step_type::CONVERSATION_HISTORY,
+                status: status::DONE,
+                source: source::SYSTEM,
+                created_at: 1_790_000_003,
+                conversation_history: Some(format!("digest {SECRET}")),
+                ..FixtureStep::default()
+            },
+        ],
+    );
+
+    // B: the IDE's sealed trajectory (M4), in the app's root, the IDE's
+    // root and the IDE's demo-mode backup; its planner step was cleared and
+    // only the tool step records the call (M9).
+    let b = "0b0e2f8e-7777-4777-8777-0000000000b1";
+    let b_steps = [
+        user(1_790_000_100),
+        FixtureStep {
+            step_type: step_type::PLANNER_RESPONSE,
+            status: status::CLEARED,
+            source: source::MODEL,
+            created_at: 1_790_000_101,
+            ..FixtureStep::default()
+        },
+        FixtureStep {
+            step_type: step_type::VIEW_FILE,
+            status: status::DONE,
+            source: source::MODEL,
+            created_at: 1_790_000_102,
+            answers: Some((s("call-b"), s("view_file"), s(r#"{"AbsolutePath":"/w/a"}"#))),
+            view_file: Some((s("file:///w/a"), format!("body {SECRET}"))),
+            ..FixtureStep::default()
+        },
+    ];
+    for root in ["antigravity", "antigravity-ide", "antigravity-backup"] {
+        write_protobuf(
+            &gemini.join(root).join("conversations").join(format!("{b}.pb")),
+            b,
+            Some("file:///work/proj"),
+            &b_steps,
+        );
+    }
+
+    // C: a transcript and its database; read from the transcript.
+    let c = "0b0e2f8e-7777-4777-8777-0000000000c1";
+    fixture.write(
+        "anti-gravity",
+        &format!(".gemini/antigravity/brain/{c}/.system_generated/logs/transcript_full.jsonl"),
+        &jsonl(&[
+            json!({"type": "USER_INPUT", "step_index": 0, "created_at": "2026-10-01T00:00:00Z",
+                   "content": format!("<USER_REQUEST>hi {SECRET}</USER_REQUEST>")}),
+            json!({"type": "PLANNER_RESPONSE", "step_index": 1, "content": "Reading.",
+                   "tool_calls": [{"name": "view_file", "args": {"AbsolutePath": "\"/w\""}}]}),
+            json!({"type": "VIEW_FILE", "step_index": 2, "content": SECRET}),
+        ]),
+    );
+    write_database(
+        &gemini.join("antigravity/conversations").join(format!("{c}.db")),
+        c,
+        &[user(1_790_000_200)],
+    );
+
+    // D: a `.pb` that is not sealed with the language server's key.
+    let d = "0b0e2f8e-7777-4777-8777-0000000000d1";
+    let d_path = gemini.join("antigravity-ide/conversations").join(format!("{d}.pb"));
+    std::fs::write(&d_path, [0x5a_u8; 96]).expect("write undecryptable trajectory");
+    std::fs::create_dir_all(gemini.join("antigravity-ide/brain").join(d)).expect("brain dir");
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(&output, "audit --json of AntiGravity stores", &fixture.root);
+    let agy = agent_counts(&report, "anti-gravity");
+    assert_eq!(agy["sessions"], 4, "A, B, C and D, each once: {report:#}");
+    assert_eq!(agy["parse_failures"], 1, "D is reported: {report:#}");
+    // A: 4 steps, B: 3, C: 3 transcript lines.
+    assert_eq!(agy["records"], 10, "{report:#}");
+    assert_eq!(agy["converted_records"], 8, "{report:#}");
+    assert_eq!(agy["no_event_records"], 2, "{report:#}");
+    assert_eq!(agy["unknown_records"], 0, "{report:#}");
+    assert_eq!(agy["orphan_tool_results"], 0, "{report:#}");
+    assert_eq!(agy["sessions_without_timestamps"], 0, "{report:#}");
+    let skipped: Vec<(String, u64)> = report["skipped"]
+        .as_array()
+        .expect("skipped")
+        .iter()
+        .filter(|row| row["agent"] == "anti-gravity")
+        .map(|row| {
+            (
+                row["reason"].as_str().unwrap_or_default().to_string(),
+                row["files"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        skipped,
+        vec![("duplicate-copy".to_string(), 2)],
+        "B's IDE and backup copies: {report:#}"
+    );
+    let signatures: Vec<&str> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["agent"] == "anti-gravity")
+        .filter_map(|class| class["signature"].as_str())
+        .collect();
+    for (kind, reason) in [
+        (
+            "type=CONVERSATION_HISTORY",
+            "reason=prior-conversation-digest",
+        ),
+        ("type=PLANNER_RESPONSE", "reason=empty-step"),
+    ] {
+        assert!(
+            signatures
+                .iter()
+                .any(|signature| signature.starts_with(kind) && signature.ends_with(reason)),
+            "{kind} … {reason} in {signatures:?}"
+        );
+    }
+    assert!(
+        signatures.contains(&"store:undecryptable"),
+        "{signatures:?}"
+    );
+    assert_eq!(report["store_files"]["anti-gravity"]["pb"], 4, "{report:#}");
+}
+
+/// FSA2 round D, FSA1 classes 9 and 11 (Fleet-Session-Archive milestones,
+/// FSA1's "Failure classes"): store files that are no session transcripts
+/// are classified, never read as sessions and never counted as failures.
+///
+/// - Class 9: Claude Code's workflow tool keeps a journal
+///   (`<project>/<session>/subagents/workflows/<workflow>/journal.jsonl`,
+///   records `launched`, `started`, `result`) beside the sub-agent
+///   transcripts it starts. The journal was read as a session and refused
+///   (`read:no-events`); the transcript beside it is a session.
+/// - Class 11, Grok: a session directory holding only `summary.json`, whose
+///   message counts are zero, is an empty session; `session_search.sqlite`
+///   is Grok's own search index.
+/// - Class 11, Gemini CLI: a project directory holding only `.project_root`
+///   holds no session.
+///
+/// The shapes are those of the fleet's stores, counted structurally
+/// (read-only, file layouts and key names only); the content here is
+/// synthetic, with the secret marker in the journal's label and result, the
+/// Grok summary and the Gemini project root, none of which may appear in the
+/// report.
+#[test]
+fn store_files_that_are_not_sessions_are_classified_not_failed() {
+    let mut log = FailureLog::new("session_file_audit", "non_session_store_files");
+    let mut fixture = Fixture::new();
+    let session = "0b0e2f8e-1111-4111-8111-0000000000d1";
+    fixture.add_claude(
+        &format!(".claude/projects/-work-proj/{session}.jsonl"),
+        "/work/proj",
+        &[],
+    );
+    let workflow =
+        format!(".claude/projects/-work-proj/{session}/subagents/workflows/wf_0b0e2f8e-d01");
+    fixture.add_claude(
+        &format!("{workflow}/agent-a0b0e2f8e00d1.jsonl"),
+        "/work/proj",
+        &[],
+    );
+    let raw = |relative: &str, content: &str| {
+        let path = fixture.root.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, content).expect("write store file");
+    };
+    raw(
+        &format!("{workflow}/journal.jsonl"),
+        &jsonl(&[
+            json!({"type": "launched"}),
+            json!({"type": "started", "agentId": "a0b0e2f8e00d1", "key": "review-1",
+                   "label": format!("review {SECRET}"), "phase": "review"}),
+            json!({"type": "result", "agentId": "a0b0e2f8e00d1", "key": "review-1",
+                   "result": format!("verdict {SECRET}")}),
+        ]),
+    );
+    raw(
+        ".grok/sessions/%2Fwork%2Fproj/0b0e2f8e-5555-4555-8555-0000000000d1/summary.json",
+        &json!({"info": {"id": "0b0e2f8e-5555-4555-8555-0000000000d1", "cwd": "/work/proj"},
+                "session_summary": format!("summary {SECRET}"),
+                "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:01Z",
+                "num_messages": 0, "num_chat_messages": 0, "current_model_id": "grok-build",
+                "chat_format_version": 1})
+        .to_string(),
+    );
+    // Never opened: only its name and place make it Grok's search index.
+    raw(".grok/sessions/session_search.sqlite", "SQLite format 3\0");
+    raw(
+        ".gemini/tmp/0b0e2f8e/.project_root",
+        &format!("/work/{SECRET}"),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of non-session store files",
+        &fixture.root,
+    );
+    assert_eq!(
+        report["failures"], 0,
+        "no store file is a failure: {report:#}"
+    );
+    let claude = agent_counts(&report, "claude-code");
+    assert_eq!(
+        claude["sessions"], 2,
+        "the session and the workflow's sub-agent transcript, not the journal: {report:#}"
+    );
+    assert_eq!(claude["parse_failures"], 0, "{report:#}");
+    let grok = agent_counts(&report, "grok");
+    assert_eq!(
+        grok["sessions"], 1,
+        "the summary-only session directory is a session: {report:#}"
+    );
+    assert_eq!(grok["empty_sessions"], 1, "with no messages: {report:#}");
+    assert_eq!(grok["parse_failures"], 0, "{report:#}");
+    assert!(
+        agent_counts(&report, "gemini").get("sessions").is_none(),
+        "a project directory with only `.project_root` holds no session: {report:#}"
+    );
+    let mut skipped: Vec<(String, String, u64)> = report["skipped"]
+        .as_array()
+        .expect("skipped")
+        .iter()
+        .map(|row| {
+            (
+                row["agent"].as_str().unwrap_or_default().to_string(),
+                row["reason"].as_str().unwrap_or_default().to_string(),
+                row["files"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    skipped.sort();
+    assert_eq!(
+        skipped,
+        vec![
+            (
+                "claude-code".to_string(),
+                "not-a-session:workflow-journal".to_string(),
+                1
+            ),
+            (
+                "gemini".to_string(),
+                "not-a-session:project-root-marker".to_string(),
+                1
+            ),
+            (
+                "grok".to_string(),
+                "not-a-session:search-index".to_string(),
+                1
+            ),
+        ],
+        "each non-session file is counted under its reason"
+    );
+
+    let text = fixture.audit_text(&mut log, None);
+    assert_no_content(&text, "audit of non-session store files", &fixture.root);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("not-a-session:workflow-journal"),
+        "the text report names the reason"
+    );
+}
+
+/// FSA2m residual: a conversation with only the lossy `transcript.jsonl`
+/// and a trajectory store is read from the store, which the reader fills
+/// from that transcript where `agy` cleared it, so it is no lossy input;
+/// one with the lossy transcript alone still is. Before the fix, both were
+/// read from the lossy transcript and reported as lossy inputs.
+#[test]
+fn antigravity_lossy_transcript_yields_to_its_store() {
+    use ah_agents::agy_session::trajectory::fixture::{
+        FixtureStep, source, status, step_type, write_database,
+    };
+    let mut log = FailureLog::new("session_file_audit", "agy_lossy_transcript_yields_to_store");
+    let fixture = Fixture::new();
+    let gemini = fixture.root.join(".gemini");
+    let lossy_transcript = |id: &str, records: &[Value]| {
+        let path = gemini
+            .join("antigravity/brain")
+            .join(id)
+            .join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("logs dir");
+        std::fs::write(&path, jsonl(records)).expect("write lossy transcript");
+    };
+    let cleared = |step_type: i32, created_at: i64| FixtureStep {
+        step_type,
+        status: status::CLEARED,
+        source: source::MODEL,
+        created_at,
+        ..FixtureStep::default()
+    };
+
+    // E: the lossy transcript and a store whose prompt, planner step and
+    // file read were cleared; the read still names its call.
+    let e = "0b0e2f8e-7777-4777-8777-0000000000e1";
+    lossy_transcript(
+        e,
+        &[
+            json!({"type": "USER_INPUT", "step_index": 0, "source": "USER_EXPLICIT",
+                   "content": format!("<USER_REQUEST>hi {SECRET}</USER_REQUEST>")}),
+            json!({"type": "PLANNER_RESPONSE", "step_index": 1, "thinking": "Reading.",
+                   "tool_calls": [{"name": "view_file", "args": {"AbsolutePath": "\"/w\""}}]}),
+            json!({"type": "VIEW_FILE", "step_index": 2, "content": SECRET,
+                   "truncated_fields": ["content"]}),
+        ],
+    );
+    write_database(
+        &gemini.join("antigravity/conversations").join(format!("{e}.db")),
+        e,
+        &[
+            FixtureStep {
+                source: source::USER_EXPLICIT,
+                ..cleared(step_type::USER_INPUT, 1_790_000_300)
+            },
+            cleared(step_type::PLANNER_RESPONSE, 1_790_000_301),
+            FixtureStep {
+                answers: Some((
+                    "call-e".to_string(),
+                    "view_file".to_string(),
+                    r#"{"AbsolutePath":"/w"}"#.to_string(),
+                )),
+                ..cleared(step_type::VIEW_FILE, 1_790_000_302)
+            },
+        ],
+    );
+
+    // F: the lossy transcript alone.
+    let f = "0b0e2f8e-7777-4777-8777-0000000000f1";
+    lossy_transcript(
+        f,
+        &[
+            json!({"type": "USER_INPUT", "step_index": 0, "created_at": "2026-10-01T00:00:00Z",
+                   "content": format!("<USER_REQUEST>hi {SECRET}</USER_REQUEST>")}),
+            json!({"type": "PLANNER_RESPONSE", "step_index": 1, "content": "Hello."}),
+        ],
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of a lossy transcript and its store",
+        &fixture.root,
+    );
+    let agy = agent_counts(&report, "anti-gravity");
+    assert_eq!(agy["sessions"], 2, "E and F, each once: {report:#}");
+    assert_eq!(agy["lossy_inputs"], 1, "only F: {report:#}");
+    assert_eq!(agy["parse_failures"], 0, "{report:#}");
+    // E: 3 store steps, every one converted with what it lost filled; F: 2.
+    assert_eq!(agy["records"], 5, "{report:#}");
+    assert_eq!(agy["converted_records"], 5, "{report:#}");
+    assert_eq!(agy["no_event_records"], 0, "{report:#}");
+    assert_eq!(agy["unknown_records"], 0, "{report:#}");
+    assert_eq!(agy["orphan_tool_results"], 0, "{report:#}");
+    assert_eq!(agy["sessions_without_timestamps"], 0, "{report:#}");
+    assert_eq!(report["store_files"]["anti-gravity"]["db"], 1, "{report:#}");
+}

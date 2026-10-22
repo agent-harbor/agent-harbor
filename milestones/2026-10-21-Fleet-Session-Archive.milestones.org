@@ -1460,6 +1460,188 @@ known =an_account_that_can_read_the_daemons_secrets_is_refused=), =ah-tui=
 =record::= 130 of 130; clippy on the four crates, all targets, =-D
 warnings=, is clean.
 
+**** Round D (2026-10-22): store files that are no sessions, classes 9 and 11
+
+*What the stores hold.* The survey was structural and read-only: file
+names with identifiers masked, key names and value types through =jq=,
+and SQLite schemas opened =immutable=. No content was printed. It covered
+this host and, over SSH, nixos-ci-bare-001/003/004, gpu-server-001/002,
+high-mem-server and arch. None of those hosts held a fleet SSH host key,
+so a throw-away =known_hosts= in the session's scratch directory was used,
+and =~/.ssh= was left untouched.
+- *Class 9.* The only Claude Code =.jsonl= under =projects/= that is not
+  =<session>.jsonl= or =agent-<id>.jsonl= is the workflow tool's
+  =<project>/<session>/subagents/workflows/wf_<id>/journal.jsonl=. There
+  are 10 on nixos-ci-bare-001 and none elsewhere. Each has one
+  ={"type":"launched"}= record, then for each sub-agent a =started= record
+  (=agentId, key, label, phase=) and a =result= record
+  (=agentId, key, result=). The 55 =agent-<id>.jsonl= files beside the
+  journals are ordinary sub-agent transcripts (Claude Code 2.1.280,
+  =isSidechain=, =agentId=). The workflow tool also writes
+  =<session>/workflows/wf_<id>.json= and =workflows/scripts/*.js=.
+- *Class 11, Grok* (=grok= 1.0.52). Grok writes =summary.json= when a
+  session starts, and =chat_history.jsonl= and the other files only with
+  its first message. Every directory that held only a summary counted
+  =num_messages= = =num_chat_messages= = 0: this host 72,
+  nixos-ci-bare-001 59, -003 42, -004 50, gpu-server-001 10,
+  gpu-server-002 5,399, high-mem-server 1. No summary that counted
+  messages lacked its transcript. gpu-server-002 also has one empty
+  session directory, and its 7 sessions with a transcript were already
+  read. =sessions/session_search.sqlite= is Grok's own search index: =meta=
+  and =session_docs= (=session_id, cwd, updated_at, title, content,
+  content_hash=, and =last_indexed_offset= in newer stores), with an FTS5
+  table over =title= and =content=. It holds no transcript, and it can be
+  empty while transcripts exist (gpu-server-002: 0 rows, 7 transcripts).
+  The =<cwd>/prompt_history.jsonl= files are not sessions either, and no
+  reader ever took them for one.
+- *Class 11, Gemini CLI.* Every =~/.gemini/tmp/<project>/= holds a
+  =.project_root= (the project's path), whether or not it holds chats.
+  Only high-mem-server has =chats/session-*.jsonl= (4 projects of 10, with
+  =logs.json=); everywhere else the directories hold only the marker.
+
+*Root causes.*
+- Class 9: discovery took every =.jsonl= under =projects/= for a Claude
+  Code session. That held for =infer_agent_type_from_path=, for
+  =ah session-file='s =looks_like_session_file_for_agent=, and for the
+  recorder's =is_native_session_file=, which could also have offered a
+  journal written during a recorded session as a candidate transcript. The
+  audit read the journal and refused it as =read:no-events=: a parse
+  failure.
+- Class 11: discovery saw only =chat_history.jsonl=, so the Grok
+  directories with only a summary, which are most of them, were not
+  reported at all. A summary claiming messages without its transcript
+  would have been invisible too. The Grok index and the Gemini markers
+  showed up only in the census by extension, with nothing to say they had
+  been seen and set aside on purpose.
+
+*Fix.*
+- =crates/ah-agents/src/session_watchers/store_layout.rs= (new) holds the
+  store-layout knowledge in one place.
+  - =non_session_store_file= recognizes, by name and place only, Claude
+    Code's =workflows/<workflow>/journal.jsonl=, Grok's
+    =sessions/session_search.sqlite= (with its =-wal=, =-shm= and
+    =-journal= companions) and Gemini CLI's =tmp/<project>/.project_root=.
+  - =read_grok_session_summary= and =grok_sessions_without_transcript=
+    list the Grok session directories that have a summary and no
+    transcript.
+- =infer_agent_type_from_path= and =is_native_session_file= leave a
+  non-session file out, and the classifier of =discover_session_files_with=
+  does so before it consults =looks_like_session_file_for_agent=, whichever
+  agent is named. That covers =ah session-file list=, the audit and
+  federated search. A file named explicitly on the command line together
+  with =--agent= is still read as that agent's; with no agent named,
+  nothing infers one for it.
+- The audit (=discovery.rs=) counts each non-session file as skipped,
+  under =not-a-session:workflow-journal=, =not-a-session:search-index= or
+  =not-a-session:project-root-marker=. It settles each Grok session
+  directory that has only a summary:
+  - =empty= when the summary counts no message, as test pollution when
+    its =info.cwd= is a temporary one;
+  - =read:transcript-missing= when the summary counts messages;
+  - =read:summary-unreadable= when the summary cannot be read;
+  - =active= within the quiet period.
+
+*Fixtures and tests.* Every fixture is synthetic. Each test failed first on
+the unchanged code:
+- =session_file_audit::discovery::tests::class9_claude_workflow_journal_is_counted_not_planned=:
+  the jobs included =journal.jsonl=.
+- =class11_grok_summary_only_sessions_are_classified=: =settled= was
+  empty, where 2 empty sessions (1 of them pollution), 1
+  =read:transcript-missing= and 1 =read:summary-unreadable= were expected.
+- =grok_summary_only_session_being_written_is_active=: no =active= skip.
+- =class11_gemini_project_root_marker_is_counted_not_planned=: =skipped=
+  was empty.
+- =session_file_cmd::tests::class9_discovery_leaves_out_the_claude_workflow_journal=:
+  =discover_session_files= returned the journal.
+- =session_watchers::tests::class9_claude_workflow_journal_is_not_inferred_as_a_claude_session=:
+  it was inferred as =ClaudeCode=.
+- =recorder_ingest::tests::class9_claude_workflow_journal_is_not_a_native_session_file=:
+  "the workflow journal was taken for a Claude Code session".
+- The integration test
+  =session_file_audit::store_files_that_are_not_sessions_are_classified_not_failed=
+  failed with =failures= 1 instead of 0 (the journal's =read:no-events=).
+  It also checks that the secret marker planted in the journal, the Grok
+  summary and the Gemini marker never reaches the report.
+
+=store_layout::tests= (3) pin the path rules, the required message counts
+and the directory listing.
+
+Specs and docs amended:
+- Fleet-Session-Archive.md §6 ("Store files that are no sessions") and §7;
+- Federated-Session-Search.md §4 (the Claude row; files that are no
+  sessions; Grok directories without a transcript);
+- CLI/session.md (=ah session-file audit=);
+- the Claude research doc ("Files that are not transcripts");
+- the Grok research doc (the 1.0.52 files; "Sessions without a
+  transcript"; "=session_search.sqlite=");
+- 3rd-Party-Agents/Gemini-CLI.md ("Session store layout").
+
+*This host (nixos-ci-bare-002).* =ah= built from =1156f4cdc= (baseline)
+and from this round, both dev-shell builds, ran back to back with =nice
+-n 19 ionice -c3 ah session-file audit --json --jobs 2=. The reports are in
+=~/.local/state/fsa-corpus/audit/nixos-ci-bare-002-roundD-{baseline,roundD}.json=.
+Live Claude Code 2.1.300 transcripts grew between the runs (4 were
+=active= in the baseline); the 2.1.280 rows are identical.
+
+| run | sessions | empty | records | failures | unknown | no-event | orphan | grok sessions (empty) | not-a-session |
+|-+-+-+-+-+-+-+-+-+-|
+| baseline | 451 | 89 | 250443 | 0 | 145005 | 8 | 0 | 0 | — |
+| round D | 524 | 158 | 254052 | 0 | 147105 | 8 | 0 | 69 (69) | grok search-index 1, gemini project-root-marker 13 |
+
+Grok's 72 directories with only a summary are now 69 empty sessions and 3
+excluded as =temporary-cwd=. No failure appeared. This host has no class 9
+journal. The 10 on nixos-ci-bare-001 are reproduced by the fixtures above,
+and FSA2's final remote reruns measure them in place.
+
+Runs on this host (=MemoryMax=31G=):
+- =ah-agents= (mock-agent built first): 1612 of 1620 pass. The 8 failures
+  are the known ones (6 =live_anti_halting=, 2 sandbox network).
+- =ah-core=: 808 of 808 pass.
+- =ah-cli= =--test session_file_audit --test session_migration_cli --test
+  fm1_recorder_fusion_e2e --test sc8_in_vm_recording --test
+  direct_session_activity=: 64 of 64 pass.
+- =ah-cli= lib, =session_=, =native_session=, =ahr=, =tool_result=, =c2_=,
+  =class9_=, =class11_= and =grok_summary=: 454 of 455 pass. The 1
+  failure is the known =an_account_that_can_read_the_daemons_secrets_is_refused=.
+- clippy (=ah-agents=, =ah-cli=, all targets, =-D warnings=) and =prek= on
+  the changed files are clean.
+
+Integration: no commit on =origin/agents= from FSA2m or FSA2w touched
+Claude Code, Grok or Gemini discovery. =acb835e89= records defects of the
+web chat-history backfill of Grok and Gemini (the Electron listings), not
+of the native stores, so it does not overlap this round.
+
+*Review (adversarial pass).* Each fix was undone in place and its tests
+were shown to fail:
+- =non_session_store_file= returning nothing and
+  =grok_sessions_without_transcript= listing nothing: the 2 =class9_=
+  tests and 3 =store_layout= tests of =ah-agents= (all but one), and all
+  6 round-D tests of =ah-cli=, the integration test among them, failed.
+- Only the three call sites undone (the =discover_session_files_with=
+  classifier, =infer_agent_type_from_path=, =is_native_session_file=):
+  each one's own =class9_= test failed.
+The integration test checks the planted marker on stdout and stderr of
+both the JSON and the text report (=assert_no_content=). Path rules
+reviewed: the journal is matched only at exactly
+=workflows/<workflow>/journal.jsonl= with exact case; sub-agent
+transcripts there are still sessions. Tests added: a journal one level
+deeper and one named =Journal.jsonl= are not matched; Windows-separated
+paths (=cfg(windows)=); a journal named explicitly is read with =--agent=
+and not inferred without one, and the root-cause note above now says so.
+=read:transcript-missing= is a failure on purpose: a summary that counts
+messages with no transcript is data loss the archive cannot convert, and
+none was seen on the fleet, so FSA2's zero-failure goal is unaffected. A
+summary-only Grok session is =empty= like any other agent's empty
+session, with the same pollution rule. Fixed: a broken line in
+Fleet-Session-Archive.md §6. The round's survey reached remote hosts over
+SSH with a throw-away =known_hosts= that accepted host keys on first use;
+no host data or key file is in the repository. After rebasing onto
+=origin/agents= (=e3bf3fd31=, the AntiGravity stores, which also appended
+to =tests/session_file_audit.rs=; both tests kept): =ah-agents= 1629 of
+1637 (the 8 known), =ah-core= 808 of 808, the five =ah-cli= integration
+binaries 65 of 65, =ah-cli= lib filters 455 of 456 (the 1 known), clippy
+=-D warnings= on =ah-agents= and =ah-cli= clean.
+
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
 :status: in_progress

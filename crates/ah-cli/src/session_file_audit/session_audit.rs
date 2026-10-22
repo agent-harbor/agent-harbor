@@ -42,6 +42,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ah_agents::agy_session::overlay as agy_overlay;
+use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
     CodexNoEventReason, SessionEntryType, SessionFileEvent, SessionWatcherError,
@@ -231,6 +233,27 @@ impl ScannedSession {
 
 /// Read the structure of the job's file. A failure is a parse-failure class.
 pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
+    if job.agent == SessionFileAgent::AntiGravity && AgyStoreKind::of_path(&job.path).is_some() {
+        // A conversation read from its trajectory store: its records are the
+        // steps, rendered as the transcript records the converter parses and
+        // filled from the transcript beside the store as the converter fills
+        // them, so they are scanned like transcript lines and every step is
+        // accounted for by signature.
+        let (read, _) = agy_overlay::read_store_filled(&job.path)
+            .map_err(|error| format!("store:{}", agy_store_error_class(&error)))?;
+        let mut text = String::new();
+        for record in &read.records {
+            text.push_str(&record.json);
+            text.push('\n');
+        }
+        let structure = scan_jsonl(job.agent, text.as_bytes()).map_err(|error| io_class(&error))?;
+        return Ok(ScannedSession {
+            version: structure.version.clone(),
+            pollution: structure.pollution.clone(),
+            provenance: structure.provenance.clone(),
+            structure: Some(structure),
+        });
+    }
     if job.sqlite_session_id.is_some() || is_sqlite_store(&job.path) {
         // A SQLite store has no lines; its records are rows the converter
         // reads. Its session row names the working directory.
@@ -270,6 +293,20 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
 
 fn is_sqlite_store(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "db")
+}
+
+/// A class for a trajectory store that cannot be read, without its message
+/// (which names the file).
+fn agy_store_error_class(error: &agy_trajectory::AgyStoreError) -> &'static str {
+    use agy_trajectory::AgyStoreError;
+    match error {
+        AgyStoreError::NotAStore(_) => "not-a-store",
+        AgyStoreError::Io { .. } => "io",
+        AgyStoreError::Open { .. } => "open",
+        AgyStoreError::Query { .. } => "query",
+        AgyStoreError::Decrypt(_) => "undecryptable",
+        AgyStoreError::Decode { .. } => "undecodable",
+    }
 }
 
 /// Dry-run the import of one session (§6): parse, provenance, AHR

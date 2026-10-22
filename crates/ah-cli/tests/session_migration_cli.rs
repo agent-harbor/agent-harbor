@@ -634,7 +634,44 @@ fn test_t2_full_transcript_preferred_over_truncated() {
         );
     }
 
-    let lossy = env.conversation(AgyConversationSpec::new().without_transcript_full());
+    // With only the lossy transcript and its store, the store is read: it is
+    // complete, and what it lost is filled from the transcript beside it.
+    let with_store = env.conversation(AgyConversationSpec::new().without_transcript_full());
+    let out = env.out_dir("t2-lossy-with-store");
+    let output = convert_to_claude(
+        &env,
+        &mut log,
+        "lossy-with-store",
+        path_str(&with_store.brain_dir),
+        &out,
+        &["--require-full"],
+    );
+    assert!(
+        output.status.success(),
+        "T2: a lossy transcript beside a store is no lossy input, even with --require-full"
+    );
+    let results = stdout_json(&output);
+    assert_eq!(
+        canonical(Path::new(results[0]["input"].as_str().unwrap_or_default())),
+        canonical(&with_store.db_path),
+        "T2: the store outranks the lossy transcript"
+    );
+    assert!(
+        !combined(&output).contains("lossy input"),
+        "T2: reading the store prints no lossy-input warning"
+    );
+    let files = jsonl_files(&out);
+    assert_eq!(files.len(), 1, "T2: one converted file from the store");
+    let converted = std::fs::read_to_string(&files[0]).expect("read converted");
+    assert!(
+        converted.contains(&with_store.first_user_marker),
+        "T2: the store's prompt, which the fixture store does not hold, is filled from the \
+         transcript"
+    );
+
+    // No store either: the lossy transcript is the only copy.
+    let lossy =
+        env.conversation(AgyConversationSpec::new().without_transcript_full().without_database());
     let out = env.out_dir("t2-lossy");
     let output = convert_to_claude(
         &env,
@@ -642,7 +679,8 @@ fn test_t2_full_transcript_preferred_over_truncated() {
         "lossy-fallback",
         path_str(&lossy.brain_dir),
         &out,
-        &[],
+        // Only the store records the cwd.
+        &["--cwd", path_str(&lossy.brain_dir)],
     );
     let text = combined(&output);
     assert!(
@@ -661,7 +699,7 @@ fn test_t2_full_transcript_preferred_over_truncated() {
         "require-full",
         path_str(&lossy.brain_dir),
         &out,
-        &["--require-full"],
+        &["--require-full", "--cwd", path_str(&lossy.brain_dir)],
     );
     assert!(
         !output.status.success() && combined(&output).contains("transcript_full.jsonl"),
@@ -1392,7 +1430,10 @@ fn test_r1_running_agy_app_data_dir_names_a_root() {
 #[test]
 fn test_r1_require_full_applies_to_inspect_and_list() {
     let env = MigrationEnv::new();
-    let lossy = env.conversation(AgyConversationSpec::new().without_transcript_full());
+    // No store either: a store would be read instead of the lossy
+    // transcript (`AgyCopyCompleteness`), and nothing would be lossy.
+    let lossy =
+        env.conversation(AgyConversationSpec::new().without_transcript_full().without_database());
     let mut log = FailureLog::new(SUITE, "r1-require-full");
     let id = lossy.id();
 
@@ -2386,6 +2427,9 @@ fn test_r4_percent_encoded_workspace_uri_is_decoded() {
 #[test]
 fn test_r8_fidelity_fields_in_text_and_json() {
     let env = MigrationEnv::new();
+    // The lossy transcript and its store: the store is read (it is
+    // complete, and the transcript fills what it lost), so the input is not
+    // lossy, and the store's metadata names the session and its cwd.
     let conv = env.conversation(AgyConversationSpec::new().without_transcript_full());
     let mut log = FailureLog::new(SUITE, "r8-fidelity");
     let input = conv.id();
@@ -2394,13 +2438,13 @@ fn test_r8_fidelity_fields_in_text_and_json() {
     let output = convert_to_claude(&env, &mut log, "convert-json", &input, &out, &[]);
     assert!(
         output.status.success(),
-        "conversion of the lossy transcript succeeds"
+        "conversion of the store beside the lossy transcript succeeds"
     );
     let fidelity = &stdout_json(&output)[0]["fidelity"];
     assert!(fidelity["parsed_entry_count"].as_u64().unwrap_or(0) > 0);
     assert!(fidelity["parsed_event_count"].as_u64().unwrap_or(0) > 0);
     assert_eq!(fidelity["skipped_line_count"], 0);
-    assert_eq!(fidelity["lossy_input"], true);
+    assert_eq!(fidelity["lossy_input"], false);
     assert_eq!(fidelity["session_id_source"], "metadata");
     assert_eq!(fidelity["cwd_source"], "metadata");
     assert_eq!(fidelity["tool_names"], "source");
@@ -2418,7 +2462,7 @@ fn test_r8_fidelity_fields_in_text_and_json() {
         );
     }
     // M4: live state is checked for an AntiGravity source (it was null,
-    // "not checked", until then); the lossy transcript is enough for it.
+    // "not checked", until then).
     let live = fidelity["live_state"].as_array().expect("live state is checked");
     assert_eq!(
         live.len(),
@@ -2450,7 +2494,6 @@ fn test_r8_fidelity_fields_in_text_and_json() {
         "CWD:",
         "parsed entries",
         "line(s) skipped",
-        "Lossy input: yes",
         "source agent's tool names",
         "run_command",
         "Live state:",
@@ -2458,6 +2501,59 @@ fn test_r8_fidelity_fields_in_text_and_json() {
     ] {
         assert!(text.contains(needle), "text output lacks {needle:?}");
     }
+    assert!(
+        text.contains("Lossy input: no"),
+        "the store is no lossy input: {text}"
+    );
+
+    // The lossy transcript alone: lossy in JSON and text. Only the store
+    // records the cwd, so it is passed.
+    let lossy =
+        env.conversation(AgyConversationSpec::new().without_transcript_full().without_database());
+    let cwd = env.root.join("r8-lossy-cwd");
+    std::fs::create_dir_all(&cwd).expect("create cwd");
+    let out = env.out_dir("r8-lossy-json");
+    let lossy_id = lossy.id();
+    let output = convert_to_claude(
+        &env,
+        &mut log,
+        "convert-lossy-json",
+        &lossy_id,
+        &out,
+        &["--cwd", path_str(&cwd)],
+    );
+    assert!(
+        output.status.success(),
+        "conversion of the lossy transcript succeeds"
+    );
+    let fidelity = &stdout_json(&output)[0]["fidelity"];
+    assert_eq!(fidelity["lossy_input"], true);
+    assert_eq!(fidelity["cwd_source"], "flag");
+    assert!(fidelity["parsed_event_count"].as_u64().unwrap_or(0) > 0);
+    let out = env.out_dir("r8-lossy-text");
+    let output = env.ah(
+        &mut log,
+        "convert-lossy-text",
+        &[
+            "session-file",
+            "convert",
+            "--from",
+            "anti-gravity",
+            &lossy_id,
+            "--to",
+            "claude-code",
+            "--output",
+            path_str(&out),
+            "--cwd",
+            path_str(&cwd),
+        ],
+    );
+    let text = combined(&output);
+    assert!(output.status.success());
+    assert!(
+        text.contains("Lossy input: yes"),
+        "text output lacks the lossy input: {text}"
+    );
 }
 
 /// When R2 refuses a file, the AntiGravity hint resolves the conversation

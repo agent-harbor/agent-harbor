@@ -291,16 +291,17 @@ impl CredentialKind {
     /// minted setup token (`CLAUDE_CODE_OAUTH_TOKEN`) is a long-lived issued
     /// token and does not rotate.
     ///
-    /// The remote LLM proxy refuses such credentials
-    /// (`specs/Remote-LLM-Proxy.md` § Open Questions, "Subscription
-    /// credentials"): presenting one from a central host as well as from the
-    /// device that refreshes it trips refresh-token reuse detection
-    /// (RFC 9700 §4.14.2) and invalidates the whole token family.
+    /// The remote LLM proxy refuses such credentials unless this host holds
+    /// them (`specs/Remote-LLM-Proxy.md` § Open Questions, "Subscription
+    /// credentials"; held logins: [`crate::held`]): presenting one from a
+    /// central host as well as from the device that refreshes it trips
+    /// refresh-token reuse detection (RFC 9700 §4.14.2) and invalidates the
+    /// whole token family.
     ///
     /// This check deliberately does not consult [`RefreshTokenSemantics::of`]:
-    /// the proxy has no single-holder ownership design for OAuth logins yet,
-    /// so it keeps refusing every login that carries a refresh token, reusable
-    /// or not. Sync decisions use
+    /// single-holder ownership is defined only for Codex ChatGPT and `grok
+    /// login` logins, so the proxy keeps refusing every other login that
+    /// carries a refresh token, reusable or not. Sync decisions use
     /// [`CredentialKind::refresh_token_rotates`] instead.
     pub fn rotates_on_use(declared: Option<CredentialKind>, data: &serde_json::Value) -> bool {
         if matches!(

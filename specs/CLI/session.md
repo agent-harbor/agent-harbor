@@ -749,7 +749,12 @@ not account for (`unknown`, `no-event`, `orphan-tool-result`), with the
 structural signature of each class. Agent Harbor's own test sessions found in
 the real stores are counted apart, files written within the last 60 seconds
 are left out as `active`, and every file under a store directory is counted
-by extension (an extension outside a fixed list of common ones as `<other>`). The exit status is 0 whatever the audit finds.
+by extension (an extension outside a fixed list of common ones as `<other>`).
+Store files that are no sessions (Claude Code's workflow journal, Grok's
+search index, Gemini CLI's project marker) are left out as
+`not-a-session:<what it is>`, and a Grok session directory with only a
+`summary.json` counts as a session, empty when the summary counts no message
+(Fleet-Session-Archive.md §6). The exit status is 0 whatever the audit finds.
 
 SUPPORTED NATIVE FORMATS
 `claude-code`, `codex`, `goose`, `opencode`, and `grok`. When `--agent`/`--from` is
