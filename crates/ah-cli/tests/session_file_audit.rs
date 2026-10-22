@@ -2232,3 +2232,95 @@ fn class10_records_not_converted_by_design_are_ignored_by_reason() {
         "the text report lists the ignored classes apart"
     );
 }
+
+/// FSA2m, OpenCode `type=file` (1.0.105, reported `unknown`): a prompt that
+/// mentions a file holds its text part, the `file` part (the attachment) and
+/// the two `synthetic` text parts that carry the file's content. Every part
+/// converts; the attachment becomes a reference to the file, without the
+/// bytes of a pasted image's `data:` URL.
+#[test]
+fn opencode_file_parts_convert_as_attachments() {
+    let mut log = FailureLog::new("session_file_audit", "opencode_file_parts");
+    let fixture = Fixture::new();
+    let storage = ".local/share/opencode/storage";
+    let session = "ses_0b0e2f8e0000file";
+    let raw = |relative: &str, value: Value| {
+        let path = fixture.root.join(format!("{storage}/{relative}"));
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, value.to_string()).expect("write storage file");
+    };
+    raw(
+        &format!("session/0b0e2f8e/{session}.json"),
+        json!({"id": session, "version": "1.0.105", "projectID": "0b0e2f8e",
+               "directory": "/work/proj", "title": "t",
+               "time": {"created": 1_770_000_000_000_u64, "updated": 1_770_000_001_000_u64}}),
+    );
+    let message = |id: &str, role: &str, created: u64| {
+        raw(
+            &format!("message/{session}/{id}.json"),
+            json!({"id": id, "sessionID": session, "role": role, "time": {"created": created}}),
+        );
+    };
+    message("msg_0001", "user", 1_770_000_000_100);
+    message("msg_0002", "assistant", 1_770_000_000_200);
+    let part = |message: &str, id: &str, value: Value| {
+        let mut value = value;
+        value["id"] = json!(id);
+        value["sessionID"] = json!(session);
+        value["messageID"] = json!(message);
+        raw(&format!("part/{message}/{id}.json"), value);
+    };
+    part(
+        "msg_0001",
+        "prt_0001",
+        json!({"type": "text", "text": format!("explain @README {SECRET}")}),
+    );
+    part(
+        "msg_0001",
+        "prt_0002",
+        json!({"type": "file", "mime": "text/plain", "filename": "README",
+               "url": format!("file:///work/{SECRET}/README"),
+               "source": {"type": "file", "path": format!("/work/{SECRET}/README"),
+                          "text": {"value": "@README", "start": 8, "end": 15}}}),
+    );
+    part(
+        "msg_0001",
+        "prt_0003",
+        json!({"type": "text", "synthetic": true,
+               "text": "Called the Read tool with the following input: {\"filePath\":\"README\"}"}),
+    );
+    part(
+        "msg_0001",
+        "prt_0004",
+        json!({"type": "text", "synthetic": true, "text": format!("readme {SECRET}")}),
+    );
+    part(
+        "msg_0001",
+        "prt_0005",
+        json!({"type": "file", "mime": "image/png", "filename": "shot.png",
+               "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}),
+    );
+    part(
+        "msg_0002",
+        "prt_0006",
+        json!({"type": "text", "text": format!("it says {SECRET}")}),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of OpenCode file parts",
+        &fixture.root,
+    );
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let opencode = agent_counts(&report, "opencode");
+    assert_eq!(opencode["sessions"], 1, "{report:#}");
+    assert_eq!(opencode["parse_failures"], 0, "{report:#}");
+    assert_eq!(
+        opencode["unknown_records"], 0,
+        "the file parts convert: {report:#}"
+    );
+    assert_eq!(opencode["records"], 6, "{report:#}");
+    assert_eq!(opencode["converted_records"], 6, "{report:#}");
+}
