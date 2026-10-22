@@ -431,7 +431,8 @@ impl ServersProxyArgs {
     }
 }
 
-#[cfg(test)]
+// Every test here is Unix-only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

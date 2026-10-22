@@ -287,7 +287,7 @@ impl ServiceAccount {
 /// resolved TARGET is. They are different questions and both have to be
 /// answered: `agent-session-user = "root"` on a root-running Unix daemon makes
 /// [`crate::session_identity`]'s Windows guard irrelevant and
-/// `should_drop_to_agent` return "no drop needed" — because the uids match —
+/// the Unix privilege drop decide "no drop needed" — because the uids match —
 /// and the agent then runs as root with no wrapper and no diagnostic.
 ///
 /// Account names have no lattice ordering ("is `alice` less privileged than

@@ -48,6 +48,14 @@ const ANONYMOUS_ACTOR_HASH_DOMAIN: &[u8] = b"agent-harbor/policy-decision-anonym
 /// Domain separator for the per-row event hash.
 const EVENT_HASH_DOMAIN: &[u8] = b"agent-harbor/policy-decision-event/v1\0";
 
+/// Tag that introduces a row's optional `detail` in its event hash. A row
+/// without a detail hashes exactly as it did before the column existed, so
+/// chains written before it still verify; a row with one appends this tag, the
+/// detail's length and its bytes after every fixed field. Because every fixed
+/// field is length-prefixed and the detail comes last, no row with a detail
+/// serializes like a row without one.
+const DETAIL_HASH_TAG: &[u8] = b"agent-harbor/policy-decision-detail/v1\0";
+
 /// The `prev_hash` of a tenant's first row. Thirty-two zero bytes, so a genesis
 /// row is still a full-width link rather than a special case the verifier has
 /// to branch on.
@@ -158,6 +166,12 @@ pub struct PolicyDecision {
     pub access_epoch: i64,
     pub trace_id: String,
     pub decided_at: i64,
+    /// A JSON object the deciding layer attaches, or `None`. Covered by the
+    /// event hash when present. It must never carry a raw principal id (see
+    /// [`hash_actor`]) or any secret: a data-source read records ids, counts
+    /// and grant metadata, never content
+    /// (`specs/Sensitive-Data-Sources.md` § "Audit").
+    pub detail: Option<String>,
 }
 
 /// One persisted row, including the chain fields the store derived.
@@ -176,6 +190,7 @@ pub struct PolicyDecisionRow {
     pub access_epoch: i64,
     pub trace_id: String,
     pub decided_at: i64,
+    pub detail: Option<String>,
     pub prev_hash: Vec<u8>,
     pub event_hash: Vec<u8>,
 }
@@ -219,6 +234,11 @@ fn compute_event_hash(decision: &PolicyDecision, seq: i64, prev_hash: &[u8]) -> 
     // `executor_id` is NULL-vs-empty-string ambiguous after the `unwrap_or`
     // above, so the discriminant is hashed separately.
     hasher.update([u8::from(decision.executor_id.is_some())]);
+    if let Some(detail) = &decision.detail {
+        hasher.update(DETAIL_HASH_TAG);
+        hasher.update((detail.len() as u64).to_be_bytes());
+        hasher.update(detail.as_bytes());
+    }
     hasher.finalize().to_vec()
 }
 
@@ -340,8 +360,8 @@ impl<'a> PolicyDecisionLogStore<'a> {
             INSERT INTO policy_decision_log (
                 org_id, seq, decision_id, request_id, actor_id_hash,
                 executor_id, verb, decision, reason_code, policy_version,
-                access_epoch, trace_id, decided_at, prev_hash, event_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                access_epoch, trace_id, decided_at, detail, prev_hash, event_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         );
         sqlx::query(&insert_sql)
@@ -358,6 +378,7 @@ impl<'a> PolicyDecisionLogStore<'a> {
             .bind(decision.access_epoch)
             .bind(&decision.trace_id)
             .bind(decision.decided_at)
+            .bind(decision.detail.as_deref())
             .bind(prev_hash.as_slice())
             .bind(event_hash.as_slice())
             .execute(&mut *conn)
@@ -377,6 +398,7 @@ impl<'a> PolicyDecisionLogStore<'a> {
             access_epoch: decision.access_epoch,
             trace_id: decision.trace_id.clone(),
             decided_at: decision.decided_at,
+            detail: decision.detail.clone(),
             prev_hash,
             event_hash,
         })
@@ -390,13 +412,58 @@ impl<'a> PolicyDecisionLogStore<'a> {
             r#"
             SELECT org_id, seq, decision_id, request_id, actor_id_hash,
                    executor_id, verb, decision, reason_code, policy_version,
-                   access_epoch, trace_id, decided_at, prev_hash, event_hash
+                   access_epoch, trace_id, decided_at, detail, prev_hash, event_hash
             FROM policy_decision_log
             WHERE org_id = ?
             ORDER BY seq ASC
             "#,
         );
         let rows = sqlx::query(&sql).bind(org_id).fetch_all(tx.as_mut()).await?;
+        tx.commit().await?;
+        rows.iter().map(row_to_decision).collect()
+    }
+
+    /// The newest rows of one tenant whose verb is one of `verbs`, newest
+    /// first, at most `limit` (clamped to 1..=1000) of them, and only rows
+    /// decided at or after `since_unix` when it is given.
+    ///
+    /// This is the audit listing (`ah audit data-sources`). The rows keep
+    /// their chain fields, so a caller can still check them against
+    /// [`Self::verify_chain`].
+    pub async fn list_recent_for_verbs(
+        &self,
+        org_id: &str,
+        verbs: &[&str],
+        since_unix: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<PolicyDecisionRow>> {
+        if verbs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 1000);
+        let placeholders = vec!["?"; verbs.len()].join(", ");
+        let mut tx = self.database.begin_tenant_tx(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT org_id, seq, decision_id, request_id, actor_id_hash, \
+                        executor_id, verb, decision, reason_code, policy_version, \
+                        access_epoch, trace_id, decided_at, detail, prev_hash, event_hash \
+                 FROM policy_decision_log \
+                 WHERE org_id = ? AND verb IN ({placeholders}) AND decided_at >= ? \
+                 ORDER BY seq DESC \
+                 LIMIT ?"
+            ),
+        );
+        let mut query = sqlx::query(&sql).bind(org_id);
+        for verb in verbs {
+            query = query.bind(*verb);
+        }
+        let rows = query
+            .bind(since_unix.unwrap_or(i64::MIN))
+            .bind(limit)
+            .fetch_all(tx.as_mut())
+            .await?;
         tx.commit().await?;
         rows.iter().map(row_to_decision).collect()
     }
@@ -468,6 +535,7 @@ impl<'a> PolicyDecisionLogStore<'a> {
                     access_epoch: row.access_epoch,
                     trace_id: row.trace_id.clone(),
                     decided_at: row.decided_at,
+                    detail: row.detail.clone(),
                 },
                 row.seq,
                 &row.prev_hash,
@@ -497,6 +565,7 @@ fn row_to_decision(row: &sqlx::any::AnyRow) -> Result<PolicyDecisionRow> {
         access_epoch: row.try_get("access_epoch").map_err(Error::Database)?,
         trace_id: row.try_get("trace_id").map_err(Error::Database)?,
         decided_at: row.try_get("decided_at").map_err(Error::Database)?,
+        detail: row.try_get("detail").map_err(Error::Database)?,
         prev_hash: row.try_get("prev_hash").map_err(Error::Database)?,
         event_hash: row.try_get("event_hash").map_err(Error::Database)?,
     })
@@ -521,6 +590,7 @@ mod tests {
             access_epoch: 7,
             trace_id: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string(),
             decided_at: 1_700_000_000,
+            detail: None,
         }
     }
 
@@ -614,6 +684,115 @@ mod tests {
         assert_eq!(
             store.verify_chain("tenant-none").await.expect("verify"),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn the_event_hash_covers_the_detail_and_keeps_detail_free_rows_unchanged() {
+        let base = decision("tenant-a", "alice", PolicyDecisionOutcome::Allow);
+        let without = compute_event_hash(&base, 1, &GENESIS_PREV_HASH);
+        let with_empty = compute_event_hash(
+            &PolicyDecision {
+                detail: Some(String::new()),
+                ..base.clone()
+            },
+            1,
+            &GENESIS_PREV_HASH,
+        );
+        let with_detail = compute_event_hash(
+            &PolicyDecision {
+                detail: Some(r#"{"bytes":10}"#.to_string()),
+                ..base.clone()
+            },
+            1,
+            &GENESIS_PREV_HASH,
+        );
+        let with_other_detail = compute_event_hash(
+            &PolicyDecision {
+                detail: Some(r#"{"bytes":11}"#.to_string()),
+                ..base.clone()
+            },
+            1,
+            &GENESIS_PREV_HASH,
+        );
+        assert_ne!(without, with_empty, "an empty detail is not an absent one");
+        assert_ne!(with_detail, with_other_detail, "the detail is hashed");
+        assert_ne!(without, with_detail);
+
+        // A row without a detail hashes exactly as before the column existed:
+        // the pre-SDS6 formula, recomputed here by hand.
+        let mut legacy = Sha256::new();
+        legacy.update(EVENT_HASH_DOMAIN);
+        legacy.update(GENESIS_PREV_HASH);
+        legacy.update(1i64.to_be_bytes());
+        legacy.update(base.access_epoch.to_be_bytes());
+        legacy.update(base.decided_at.to_be_bytes());
+        for field in [
+            base.org_id.as_str(),
+            base.decision_id.as_str(),
+            base.request_id.as_str(),
+            base.actor_id_hash.as_str(),
+            base.executor_id.as_deref().unwrap_or(""),
+            base.verb.as_str(),
+            base.decision.as_str(),
+            base.reason_code.as_str(),
+            base.policy_version.as_str(),
+            base.trace_id.as_str(),
+        ] {
+            legacy.update((field.len() as u64).to_be_bytes());
+            legacy.update(field.as_bytes());
+        }
+        legacy.update([1u8]);
+        assert_eq!(without, legacy.finalize().to_vec());
+    }
+
+    #[tokio::test]
+    async fn a_detail_round_trips_verifies_and_lists_newest_first_by_verb() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = PolicyDecisionLogStore::new(&db);
+        let mut read = decision("tenant-a", "alice", PolicyDecisionOutcome::Allow);
+        read.verb = "data-source.read".to_string();
+        read.detail = Some(r#"{"items":["s-1"],"bytes":42}"#.to_string());
+        read.decided_at = 2_000;
+        let mut other = decision("tenant-a", "alice", PolicyDecisionOutcome::Allow);
+        other.decided_at = 2_001;
+        let mut denied = read.clone();
+        denied.decision_id = uuid::Uuid::new_v4().to_string();
+        denied.decision = PolicyDecisionOutcome::Deny;
+        denied.detail = None;
+        denied.decided_at = 2_002;
+        for row in [&read, &other, &denied] {
+            store.append(row).await.expect("append");
+        }
+        assert_eq!(
+            store.verify_chain("tenant-a").await.expect("verify"),
+            Ok(())
+        );
+
+        let listed = store
+            .list_recent_for_verbs("tenant-a", &["data-source.read"], None, 10)
+            .await
+            .expect("list");
+        assert_eq!(listed.len(), 2, "the other verb is not listed");
+        assert_eq!(listed[0].seq, 3, "newest first");
+        assert_eq!(listed[0].detail, None);
+        assert_eq!(listed[1].detail, read.detail);
+        let since = store
+            .list_recent_for_verbs("tenant-a", &["data-source.read"], Some(2_001), 10)
+            .await
+            .expect("list since");
+        assert_eq!(since.len(), 1);
+        let limited = store
+            .list_recent_for_verbs("tenant-a", &["data-source.read"], None, 1)
+            .await
+            .expect("list limited");
+        assert_eq!(limited.len(), 1);
+        assert!(
+            store
+                .list_recent_for_verbs("tenant-a", &[], None, 10)
+                .await
+                .expect("no verbs")
+                .is_empty()
         );
     }
 

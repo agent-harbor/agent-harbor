@@ -1,0 +1,367 @@
+---
+title: Public Telemetry Badges
+status: Draft
+last_updated: 2026-10-22
+---
+
+# Public Telemetry Badges
+
+## Summary
+
+Public Telemetry Badges provide a live, server-generated SVG telemetry card at
+`GET /badges/users/:handle/telemetry.svg` (and an accompanying JSON inspection endpoint at
+`GET /api/v1/users/:handle/telemetry-badge.json`) that developers can embed in GitHub profile
+READMEs, repository documentation, and personal websites to showcase verified agentic
+engineering throughput driven through Agent Harbor.
+
+Every metric rendered on a telemetry badge is derived **exclusively from work executed through
+Agent Harbor sessions** (`ah` executors, `.ahr` session recordings, `ah-command-trace` and
+`session_git` commit attribution, `ah-workspace-delta` diff accounting, and Agent Harbor-tracked
+pull requests and deep research runs). The badge pipeline **never** queries or counts general
+GitHub or GitLab user activity that occurred outside Agent Harbor.
+
+## Core Invariant: Agent Harbor-Exclusive Attribution
+
+A telemetry badge measures what the user accomplished **through Agent Harbor**, not their
+unassisted or third-party activity on a Git forge:
+
+1. **No General Forge Activity Scraping**: The server never calls GitHub/GitLab user-events,
+   contribution-graph, or commit-search APIs to populate badge counters. A commit pushed
+   manually from a terminal outside `ah`, or created by an external tool not managed by an
+   Agent Harbor executor, is never ingested and never increments any badge metric.
+2. **Session-Origin Proof Required**: Every token count, autonomous session run, anti-halting
+   recovery, web deep research brief, Git commit, pull request, and line-of-code delta (`+LOC` /
+   `-LOC`) rolled up into a user badge must originate from an authenticated `.ahr` recording
+   stream (`crates/ah-recorder`, `crates/ah-server/src/uploader.rs`) uploaded by an enrolled
+   executor or recorded by a local/hosted Agent Harbor session owned by that user.
+3. **Forge Webhooks Confirm Merge State Only**: When a user optionally connects the Agent Harbor
+   GitHub App or GitLab integration, webhook events (`pull_request` / `merge_request`) are used
+   strictly as a secondary confirmation filter over PRs and commit SHAs **already recorded by an
+   Agent Harbor session** (matching `(repo_fingerprint, pr_number, head_sha)` in the session
+   attribution ledger). Webhook events whose commits were not produced inside an Agent Harbor
+   session are dropped unconditionally.
+
+---
+
+## Goals
+
+- Serve a fast, deterministic, dependency-free SVG telemetry badge at
+  `GET /badges/users/:handle/telemetry.svg?window=7d|30d|90d&theme=dark|light` from
+  `ah-rest-server` (`crates/ah-rest-server/src/handlers/badges.rs`) and `agent-harbor.com`.
+- Enforce strict Agent Harbor-exclusive attribution for all LLM, session, research, and Git
+  throughput metrics by extending the `.ahr` recording pipeline and `ah-analytics` processor.
+- Provide granular, default-off privacy and opt-in controls so users explicitly choose which
+  metric categories appear on their public badge without ever leaking private repository names,
+  organization names, branch names, file paths, commit messages, or prompts.
+- Support HTTP edge caching (`ETag`, `Cache-Control: public, max-age=300, stale-while-revalidate=3600`)
+  and GitHub image proxy compatibility.
+
+## Non-Goals
+
+- Replacing the interactive TUI or WebUI Session Analytics screens (specified in
+  [`Session-Analytics.md`](Session-Analytics.md) and [`WebUI-PRD.md`](WebUI-PRD.md)).
+- Counting general GitHub/GitLab contributions made outside Agent Harbor sessions.
+- Exposing per-repository or per-prompt breakdowns on unauthenticated public endpoints.
+
+---
+
+## End-to-End Attribution Architecture
+
+```
++-----------------------------------------------------------------------------------+
+| Enrolled Executor / Workstation Daemon (ah-server)                                |
+|                                                                                   |
+|  1. Agent runs inside AH session (sandbox / worktree / VM)                        |
+|  2. LLM proxy / capture records LlmRequest token usage (in / out / cached)        |
+|  3. Anti-halting watchdog records PreventedHalt episodes                          |
+|  4. ah-command-trace + session_git + ah-workspace-delta observe git commits,      |
+|     diff stats (+additions / -deletions), tracked LOC/tests, and gh/gitlab-cli PR refs    |
+|  5. Recorder writes SessionGitCommit, SessionPullRequest & DeepResearchBrief      |
+|     frames into session events.ahr and streams via AhRecordingToken to hub        |
++-----------------------------------------+-----------------------------------------+
+                                          |
+                                          v
++-----------------------------------------------------------------------------------+
+| Hub / Platform Server (ah-rest-server + ah-analytics + ah-local-db)               |
+|                                                                                   |
+|  1. /api/v1/sessions/{id}/recording/append & /finalize verify executor SVID/token |
+|  2. MetricProcessor runs Token, PreventedHalts, GitThroughput & DeepResearch      |
+|     derivations into session-tier analytics store                                 |
+|  3. Deduplicated per-user ledger (badge_attributed_commits / badge_attributed_prs)|
+|     ensures each (user_id, repo_fingerprint, commit_sha) is counted at most once  |
+|  4. Optional GitHub/GitLab webhook listener marks existing AH-attributed PR rows  |
+|     as forge-verified merged without admitting non-AH commits or PRs              |
+|  5. GET /badges/users/:handle/telemetry.svg checks user opt-in policy and         |
+|     renders cached 880x232 SVG with ETag + Cache-Control                          |
++-----------------------------------------------------------------------------------+
+```
+
+### 1. Session-Level Git & PR Attribution in `.ahr` Recordings
+
+When an Agent Harbor session executes on an enrolled executor, local daemon, or cloud VM:
+
+1. **Baseline Snapshot (`session_git` & `ah-workspace-delta`)**:
+   At session launch, `session_git` (`crates/ah-rest-server/src/session_git.rs`) records the
+   starting `HEAD` OID (`start`) for each workspace repository (`crates/ah-repo`).
+2. **Command Trace & Ref Observation**:
+   During execution, the command-trace interceptor (`crates/ah-command-trace-server`) and
+   periodic/final `session_git` inspection observe every `git commit`, `git merge`, `git cherry-pick`,
+   and CLI PR operation (`gh pr create`, `gh pr merge`, `gitlab-cli mr create`) performed by processes
+   inside the session cgroup/job object, as well as the `start..end` commit range on session
+   finalization.
+3. **Privacy-Preserving Repository Fingerprint**:
+   Before emitting telemetry frames, the executor canonicalizes the repository remote URL
+   (normalizing `git@github.com:org/repo.git` and `https://github.com/org/repo` to
+   `github.com/org/repo`) and computes a keyed or domain-separated SHA-256 digest:
+   `repo_fingerprint = hex(SHA256("ah-badge-repo-v1:" || canonical_remote_or_root_commit))`
+   Raw repository names, file paths, and commit messages are **not** included in the badge
+   attribution record.
+4. **Recorded `.ahr` Event Payloads**:
+   The session recorder (`crates/ah-server/src/recorder.rs`) appends typed attribution events to
+   `events.ahr` (and maps them to `ah_rest_api_contract::SessionEvent` variants):
+   - `SessionGitCommitAttributed`:
+     - `session_id`: UUID / session identifier
+     - `repo_fingerprint`: 64-hex-char SHA-256 digest of the repository identity
+     - `project_fingerprint`: 64-hex-char SHA-256 digest of the project identity
+     - `commit_sha`: 40-hex-char or 64-hex-char Git object ID created during the session
+     - `parent_shas`: parent commit OIDs
+     - `authored_at`: RFC 3339 timestamp
+     - `lines_added`: `u64` (`git diff-tree --numstat` additions excluding binary files)
+     - `lines_removed`: `u64` (`git diff-tree --numstat` deletions excluding binary files)
+     - `doc_lines_delta`: `i64` (net line delta in documentation paths: `*.md`, `*.org`, `*.rst`, `docs/**`, `specs/**`)
+   - `SessionPullRequestAttributed`:
+     - `session_id`: UUID / session identifier
+     - `repo_fingerprint`: 64-hex-char digest
+     - `forge_kind`: `github` | `gitlab` | `gitea` | `other`
+     - `pr_number`: `u64`
+     - `head_sha`: commit OID at the tip of the PR branch created/updated by the session
+     - `state`: `opened` | `updated` | `merged`
+     - `observed_at`: RFC 3339 timestamp
+   - `SessionRepoInventorySample`:
+     - `repo_fingerprint`: 64-hex-char digest
+     - `tracked_code_loc`: `u64` (total tracked non-blank, non-vendored lines of code in the workspace repository at session end)
+     - `tracked_doc_loc`: `u64` (total tracked documentation lines in `docs/`, `specs/`, `milestones/`, `*.md`, `*.org`)
+     - `tracked_test_count`: `u64` (discovered test count from `cargo-test-catalog` or session test runner metadata)
+   - `SessionDeepResearchCompleted`:
+     - `session_id`: UUID / session identifier
+     - `provider`: `chatgpt_pro` | `gemini_deep_research` | `claude_research` | `perplexity` | `other`
+     - `brief_id`: stable hash of the produced research brief artifact
+     - `completed_at`: RFC 3339 timestamp
+
+### 2. Server-Side Verification & Deduplication
+
+When `ah-rest-server` receives recording frames via `POST /api/v1/sessions/{id}/recording/append`
+or `/finalize`:
+
+1. **Upload Authentication**:
+   On multi-executor and self-hosted setups, the request is authenticated via the session-scoped
+   `AhRecordingToken` (`specs/Self-Hosted-Fleet.md` §3.4) or the authenticated user's session
+   context, binding the uploaded `.ahr` stream to the session owner (`user_id`) and the assigned
+   `executor_id`.
+2. **Commit & PR Deduplication Ledger**:
+   Because an agent may rebase, cherry-pick, or inspect the same branch across multiple sessions,
+   `ah-local-db` maintains two idempotent attribution tables keyed by user and repository:
+   - `badge_attributed_commits`: primary key `(user_id, repo_fingerprint, commit_sha)` plus a
+     secondary deduplication key on `(user_id, repo_fingerprint, patch_id_sha256)` so rebasing a
+     commit created in an earlier Agent Harbor session updates the commit SHA without
+     double-counting `lines_added` or `lines_removed`.
+   - `badge_attributed_prs`: primary key `(user_id, repo_fingerprint, forge_kind, pr_number)`,
+     recording `first_session_id`, `latest_head_sha`, `status` (`opened` | `merged`), and
+     `forge_verified` (`bool`).
+3. **Optional Forge Webhook Verification**:
+   When a repository has the Agent Harbor GitHub App or GitLab webhook configured, an incoming
+   `pull_request` (`action = closed`, `merged = true`) or `push` event computes
+   `repo_fingerprint` and looks up `(repo_fingerprint, pr_number)` or `(repo_fingerprint, commit_sha)`
+   in `badge_attributed_prs` / `badge_attributed_commits`:
+   - If a matching row **already exists** (meaning an Agent Harbor session created that commit or
+     PR), the row is marked `forge_verified = true` and `status = 'merged'`.
+   - If no matching row exists in the Agent Harbor session tables, the webhook event is **ignored**.
+     General user commits or PRs created outside Agent Harbor are never inserted.
+
+---
+
+## Analytics Store & Rollup Extensions (`ah-analytics`)
+
+`crates/ah-analytics/src/store.rs` and `crates/ah-analytics/src/user_rollup.rs` are extended
+with badge-specific derivations that plug into `MetricProcessor`:
+
+| Metric Variant                | Record Kind   | Dimensions                                                         | Source Event                                   |
+| ----------------------------- | ------------- | ------------------------------------------------------------------ | ---------------------------------------------- |
+| `Metric::Tokens`              | `Counter`     | `direction` (`input`, `output`, `cached`), `model`, `agent_family` | `LlmRequest` / `TurnComplete`                  |
+| `Metric::PreventedHalt`       | `Counter`     | `kind`                                                             | `PreventedHaltsDerivation`                     |
+| `Metric::SessionCommits`      | `Counter`     | `repo_fingerprint`, `project_fingerprint`                          | `SessionGitCommitAttributed` (deduplicated)    |
+| `Metric::SessionPullRequests` | `Counter`     | `repo_fingerprint`, `state` (`opened`, `merged`)                   | `SessionPullRequestAttributed` (deduplicated)  |
+| `Metric::LinesAdded`          | `Counter`     | `repo_fingerprint`                                                 | `SessionGitCommitAttributed` (deduplicated)    |
+| `Metric::LinesRemoved`        | `Counter`     | `repo_fingerprint`                                                 | `SessionGitCommitAttributed` (deduplicated)    |
+| `Metric::DeepResearchBriefs`  | `Counter`     | `provider`                                                         | `SessionDeepResearchCompleted`                 |
+| `Metric::WorkspaceInventory`  | `SamplePoint` | `repo_fingerprint`, `field` (`code_loc`, `doc_loc`, `tests`)       | `SessionRepoInventorySample` (latest per repo) |
+
+`UserBadgeRollup` in `crates/ah-analytics/src/user_rollup.rs` aggregates a user's sessions across
+rolling time windows (`7d`, `30d`, `90d`) anchored at the rollup evaluation timestamp:
+
+- **Rolling Windows**:
+  - `7d`: `[now - 7 * 86_400s, now]`
+  - `30d`: `[now - 30 * 86_400s, now]`
+  - `90d`: `[now - 90 * 86_400s, now]`
+- **Distinct Active Projects & Repos**:
+  Count of distinct `project_fingerprint` and `repo_fingerprint` values with at least one
+  Agent Harbor session or attributed commit in the 90-day window.
+- **Tracked Code & Tests**:
+  Sum of the latest `tracked_code_loc`, `tracked_doc_loc`, and `tracked_test_count` sample per
+  distinct `repo_fingerprint` touched by the user's Agent Harbor sessions within the retention
+  window.
+
+---
+
+## Privacy & Opt-In Controls
+
+Public telemetry badges are **opt-in** (`enabled = false` by default for every user and
+self-hosted installation).
+
+### Configuration Schema (`TelemetryBadgeConfig`)
+
+Stored in `user_telemetry_badge_configs` (`ah-local-db`) and configurable via REST
+(`GET`/`PUT /api/v1/user/telemetry-badge-config`), CLI (`ah profile badge`), and WebUI:
+
+```json
+{
+  "enabled": true,
+  "handle": "zah",
+  "default_window": "7d",
+  "default_theme": "dark",
+  "require_forge_verified_commits": false,
+  "visibility": {
+    "expose_project_and_repo_counts": true,
+    "expose_token_counts": true,
+    "expose_token_breakdown": true,
+    "expose_agent_families": true,
+    "expose_autonomous_sessions": true,
+    "expose_prevented_halts": true,
+    "expose_deep_research": true,
+    "expose_git_throughput": true,
+    "expose_codebase_totals": true
+  }
+}
+```
+
+### Privacy & Redaction Rules
+
+1. **Default-Off Gate**:
+   When `enabled == false` (or when `:handle` does not exist), `GET /badges/users/:handle/telemetry.svg`
+   returns HTTP `404 Not Found` with an identical minimal "Telemetry badge unavailable" SVG body
+   and `Cache-Control: public, max-age=60`, preventing account enumeration when a user keeps
+   their badge disabled.
+2. **Per-Category Masking**:
+   If a user enables the badge (`enabled = true`) but disables a specific category (for example,
+   `expose_git_throughput = false` or `expose_deep_research = false`), the server zeroes that
+   category in `telemetry-badge.json` and renders `— (private)` in the corresponding SVG card
+   slot rather than leaking the underlying numbers.
+3. **Zero Sensitive Metadata in SVG or JSON**:
+   Neither the SVG endpoint nor `/api/v1/users/:handle/telemetry-badge.json` ever includes:
+   - Repository names, URLs, or `repo_fingerprint` hashes
+   - Project names or workspace paths
+   - Commit SHAs, commit messages, or branch names
+   - Prompt text, model responses, or session IDs
+   - Subscription account names, email addresses, or dollar costs
+
+---
+
+## HTTP Endpoints & Caching Contract
+
+### 1. `GET /badges/users/:handle/telemetry.svg`
+
+Serves the rendered SVG card. Mounted on both the public/hosted router (`agent-harbor.com`) and
+`ah-rest-server` (`/badges/users/:handle/telemetry.svg`).
+
+**Query Parameters:**
+
+| Parameter | Allowed Values     | Default                         | Effect                                                                |
+| --------- | ------------------ | ------------------------------- | --------------------------------------------------------------------- |
+| `window`  | `7d`, `30d`, `90d` | User's `default_window` (`7d`)  | Selects the primary highlighted window and badge title metadata       |
+| `theme`   | `dark`, `light`    | User's `default_theme` (`dark`) | Selects the dark (`#0B0F19` slate) or light (`#F8FAFC` paper) palette |
+| `compact` | `true`, `false`    | `false`                         | When `true`, renders a single-row 880×128 compact card                |
+
+**Response Headers (`200 OK`):**
+
+```http
+HTTP/1.1 200 OK
+Content-Type: image/svg+xml; charset=utf-8
+Cache-Control: public, max-age=300, stale-while-revalidate=3600
+ETag: "ah-badge-v1-9c84b10e42f01a8b"
+Vary: Accept-Encoding
+Cross-Origin-Resource-Policy: cross-origin
+X-Content-Type-Options: nosniff
+Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'
+```
+
+- **Conditional Requests (`If-None-Match`)**:
+  The `ETag` is computed deterministically over `(SCHEMA_VERSION, handle, window, theme, compact, rollup_bucket_5min, config_revision, metric_values)`. If the client or GitHub image proxy sends a matching `If-None-Match` header, the server returns `304 Not Modified` with an empty body in `< 1 ms`.
+- **Rate Limiting & Pre-Computed Materialization**:
+  The per-user badge rollup is materialized in memory and in `badge_user_rollups` at most once
+  every 5 minutes (or invalidated when the user updates `TelemetryBadgeConfig`), so repeated
+  unauthenticated hits to `/badges/users/:handle/telemetry.svg` never trigger per-request `.ahr`
+  event replay.
+
+### 2. `GET /api/v1/users/:handle/telemetry-badge.json`
+
+Returns the structured JSON backing the SVG badge (respecting the exact same `enabled` and
+`visibility` redaction rules), allowing documentation sites, CLI tools, and integration tests to
+inspect the numbers without scraping XML.
+
+### 3. `GET /api/v1/user/telemetry-badge-config` & `PUT /api/v1/user/telemetry-badge-config`
+
+Authenticated endpoints allowing the logged-in user to read and update their `TelemetryBadgeConfig`,
+preview their live SVG, or immediately flush their materialized badge cache.
+
+---
+
+## SVG Visual Layout Specification
+
+The default full card is an `880×232` (`viewBox="0 0 880 232"`) self-contained SVG document using
+only system monospace and sans-serif font stacks (`ui-sans-serif, system-ui, -apple-system, sans-serif`
+and `ui-monospace, SFMono-Regular, monospace`) with zero external asset fetches:
+
+1. **Header Bar (`y = 28..32`)**:
+   - Status indicator dot (`#00F5D4` on dark, `#0284C7` on light)
+   - Left title: `AGENT HARBOR LIVE TELEMETRY — @<handle>`
+   - Right subtitle: `<P> projects · <R> repos · <host>/badges/users/<handle>/telemetry.svg`
+2. **Row 1 (`y = 48`, 4 cards × `202×72`) — Agent Execution & LLM Telemetry**:
+   - **Card 1 (`LLM TOKENS (7 DAYS)`)**: Total 7-day tokens formatted with compact SI units
+     (e.g., `14.8B tokens`) and sub-label `<cached> cached · <in> in · <out> out`.
+   - **Card 2 (`LLM TOKENS (30 DAYS)`)**: Total 30-day tokens (e.g., `68.4B tokens`) and
+     sub-label listing active agent families observed in Agent Harbor sessions
+     (e.g., `Claude · Codex · Gemini · Grok`).
+   - **Card 3 (`AUTONOMOUS SESSIONS (30D)`)**: Completed + active Agent Harbor session count
+     (e.g., `4,180 runs`) and sub-label `<N> anti-halting recoveries`.
+   - **Card 4 (`WEB DEEP RESEARCH (30D)`)**: Completed deep research brief count
+     (e.g., `640 briefs`) and sub-label of research providers used.
+3. **Row 2 (`y = 132`, 4 cards × `202×76`) — Agent Harbor-Attributed Git Throughput**:
+   - **Card 5 (`GIT THROUGHPUT (7 DAYS)`)**: `<C> commits` created by Agent Harbor sessions and
+     sub-label `<PR> PRs · +<add> / -<del> LOC`.
+   - **Card 6 (`GIT THROUGHPUT (30 DAYS)`)**: `<C> commits` created by Agent Harbor sessions and
+     sub-label `<PR> PRs · +<add> / -<del> LOC`.
+   - **Card 7 (`GIT THROUGHPUT (90 DAYS)`)**: `<C> commits` created by Agent Harbor sessions and
+     sub-label `~<avg> commits/day sustained`.
+   - **Card 8 (`TRACKED CODE & TESTS`)**: `<code_loc>+ LOC` across Agent Harbor-managed
+     repositories and sub-label `<doc_loc> doc LOC · <tests> tests`.
+
+---
+
+## CLI Surface (`ah profile badge`)
+
+```bash
+# Enable public badge and select visible categories
+ah profile badge --enable \
+  --handle zah \
+  --window 7d \
+  --theme dark
+
+# Disable a specific metric category while keeping the badge live
+ah profile badge --hide-deep-research
+
+# Print the Markdown / HTML snippet for GitHub README embedding
+ah profile badge --snippet
+
+# Export a static SVG snapshot to disk (for offline fallback in repository assets)
+ah profile badge --export docs/assets/zah-telemetry.svg
+```

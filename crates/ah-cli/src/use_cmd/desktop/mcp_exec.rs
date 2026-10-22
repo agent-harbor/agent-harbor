@@ -57,6 +57,13 @@ pub async fn execute_tool(
             return Ok(Some(value));
         }
     }
+    // GuiAssert desktop substrate (GA3): when it is selected every tool call
+    // runs through the binding (over `guiassert serve` by default) or is
+    // refused by name; it is never described instead of run, and never sent
+    // to a native route.
+    if let Some(ga) = super::substrate::binding()? {
+        return super::substrate::execute_mcp(&ga, request, session).await.map(Some);
+    }
     if !routed() {
         return Ok(None);
     }

@@ -54,6 +54,7 @@ use ah_command_trace_server::exec_policy::{
 };
 use ah_domain_types::safety_prompts_enabled;
 use ah_notification_routing::agent_session_safety_prompt::SafetyPromptNotifier;
+use ah_recorder::agent_shell::{self, route_agent_shell};
 use ah_recorder::enforcement_self_test::{
     DEFAULT_CANARY_TIMEOUT, EnforcementSelfTest, SelfTestOutcome,
 };
@@ -110,6 +111,9 @@ pub struct SessionSafety {
     /// Whether `--auto-answer safety-prompts` was named, which is what makes
     /// accepting a safety prompt possible at all.
     pub safety_prompts_enabled: bool,
+    /// The shell the agent's commands are routed through, so the shim — and
+    /// with it the veto — is actually loaded into them.
+    pub shell_routing: ah_recorder::agent_shell::ShellRouting,
     /// The socket the veto is served on, so the gate can re-ask it.
     socket: PathBuf,
     /// The prepared canary, held so the self-test can run it once the child
@@ -165,7 +169,74 @@ impl SessionSafety {
         // falling back to `/bin/sh` the way the remote-bash hook does
         // (`ah_agents::acp_session`). The canary has to travel the path the
         // agent's Bash tool will, or it measures something else.
-        let shell = child_shell(&args.env_vars);
+        //
+        // On macOS that shell is usually `/bin/zsh`, a SIP-restricted image
+        // dyld never inserts the shim into: the veto would be silently dead
+        // and nothing about the session would say so. So the shell is
+        // *routed* first — onto one the shim demonstrably runs inside and
+        // Claude Code's Bash tool will actually use — and the agent is told
+        // about it in `child_env`. A session with no such shell is not armed
+        // at all rather than armed on a shell that cannot carry the veto.
+        // @spec specs/Agent-Safety-Prompts.md § "Coverage gaps" (macOS SIP)
+        //
+        // Before any of that: is the agent's shell measurable at all? A
+        // `CLAUDE_CODE_SHELL_PREFIX` wraps every command in a program Agent
+        // Harbor cannot vouch for, and a Claude Code settings file's `env`
+        // block beats the environment the recorder builds (both measured —
+        // see `ah_recorder::agent_shell::UnmeasurableShell`). Either one
+        // means the shell measured here is not the shell the agent would
+        // run, so the session is not armed rather than armed on the wrong
+        // measurement.
+        let child_env_lookup = |name: &str| {
+            child_env_value(&args.env_vars, name)
+                .map(std::ffi::OsString::from)
+                .or_else(|| std::env::var_os(name))
+        };
+        //
+        // The agent's cwd is the recorder's own: `pty_config.cwd` is never
+        // set, so the child inherits it — and Claude Code roots
+        // `projectSettings` at the cwd, which `ah agent record --repo <dir>`
+        // run from elsewhere makes a different directory from the workspace
+        // root. Both are passed, and `project_roots` adds the git working
+        // tree each sits in, which is where `localSettings` is rooted.
+        let agent_cwd = std::env::current_dir().ok();
+        let mut settings_sources = agent_shell::claude_code_settings_sources(
+            &child_env_lookup,
+            agent_cwd.as_deref(),
+            Some(workspace_root),
+        );
+        settings_sources.extend(agent_shell::settings_argument_source(&args.args));
+        let obstacle = agent_shell::unmeasurable_shell(&child_env_lookup, &settings_sources);
+        if let Some(obstacle) = obstacle {
+            warn!(
+                obstacle = %obstacle,
+                "this session's agent shell cannot be measured, so the exec-time veto is not \
+                 armed and no safety prompt will be answered"
+            );
+            return None;
+        }
+
+        // What Claude Code's Bash tool would resolve from the child's own
+        // environment (`CLAUDE_CODE_SHELL` first, then `SHELL`), falling back
+        // to the generic child shell. Starting from what the agent *would*
+        // use — rather than from what Agent Harbor meant it to use — is what
+        // makes an ambient `CLAUDE_CODE_SHELL=/bin/zsh` a candidate the
+        // routing rejects instead of a value it never sees.
+        let preferred = agent_shell::claude_code_preferred_shell(&child_env_lookup)
+            .unwrap_or_else(|| child_shell(&args.env_vars));
+        let shell_routing =
+            match route_agent_shell(&preferred, child_path(&args.env_vars).as_deref()) {
+                Ok(routing) => routing,
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "no shell on this host can carry the exec-time veto, so the veto is not \
+                         armed and no safety prompt will be answered"
+                    );
+                    return None;
+                }
+            };
+        let shell = shell_routing.shell.clone();
         let self_test = match EnforcementSelfTest::prepare(&state_dir, &shell) {
             Ok(prepared) => prepared,
             Err(e) => {
@@ -195,6 +266,7 @@ impl SessionSafety {
             writable_roots = writable_roots.len(),
             state_dir = %state_dir.display(),
             canary = %self_test.canary().display(),
+            shell = %shell_routing.summary(),
             "armed this session's exec-time veto"
         );
         Some(Self {
@@ -202,26 +274,47 @@ impl SessionSafety {
             state_dir,
             session_id,
             safety_prompts_enabled: wants_safety_prompts,
+            shell_routing,
             socket: socket.to_path_buf(),
             self_test,
             measured_veto: None,
         })
     }
 
-    /// The environment the recorded child needs: the veto switch, and the
-    /// state directory the sandbox-building launcher records its own probe
-    /// into.
+    /// The environment the recorded child needs: the veto switch, the state
+    /// directory the sandbox-building launcher records its own probe into,
+    /// and — when the session's own shell could not carry the veto — the
+    /// shell it is routed onto instead.
     ///
     /// The switch is what makes the shim ask at all, so it has to be in the
     /// agent's environment and not only in the recorder's.
+    ///
+    /// Which shell entries are emitted is
+    /// [`ah_recorder::agent_shell::ShellRouting::agent_env`]'s decision:
+    /// `SHELL` only when the routing actually moved the agent, so a session
+    /// whose own shell was already fine keeps the `SHELL` it had; and
+    /// `CLAUDE_CODE_SHELL` **always** on macOS, because Claude Code consults
+    /// that name before `SHELL` and `ah agent record` passes the ambient
+    /// environment through there. They are appended after everything else
+    /// the recorder was given, which is what makes them win: the child's
+    /// environment is applied in order, so neither an earlier `SHELL` nor an
+    /// ambient `CLAUDE_CODE_SHELL` can put the agent back on a protected
+    /// shell.
     pub fn child_env(&self) -> Vec<(String, String)> {
-        vec![
+        let mut env = vec![
             (EXEC_VETO_ENV.to_string(), "1".to_string()),
             (
                 SESSION_STATE_DIR_ENV.to_string(),
                 self.state_dir.display().to_string(),
             ),
-        ]
+        ];
+        // `agent_env` decides which names to emit for this host and this
+        // routing: `SHELL` only on a reroute, `CLAUDE_CODE_SHELL` always on
+        // macOS. It is called unconditionally, because the case that needs
+        // the pin most is exactly the one with no reroute — a routable
+        // `SHELL` with an ambient `CLAUDE_CODE_SHELL=/bin/zsh` beside it.
+        env.extend(self.shell_routing.agent_env());
+        env
     }
 
     /// Run the canary through the agent's own shell and environment, and
@@ -359,6 +452,16 @@ fn child_shell(env_vars: &[String]) -> PathBuf {
     .unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
+/// The `PATH` the agent's commands will be resolved against: the child's own
+/// when its environment names one, else the recorder's. A routed shell is
+/// looked up in it, so the replacement is one the agent could have found by
+/// name too.
+fn child_path(env_vars: &[String]) -> Option<std::ffi::OsString> {
+    child_env_value(env_vars, "PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+}
+
 /// The home the session's agent is presented, as far as the recorder can
 /// tell: an explicit child `HOME`, else the recorder's own.
 ///
@@ -417,6 +520,38 @@ fn tool_caches(env_vars: &[String]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sets or clears a process-global environment variable for the life
+    /// of the value and puts back whatever was there before — including
+    /// when the test panics, so a failing assertion cannot leak a removed
+    /// `HOME` into the next test.
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &Path) -> Self {
+            let original = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, original }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let original = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.original.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     fn args_with(
         env: &[&str],
@@ -543,6 +678,445 @@ mod tests {
         let safety = safety.expect("the operator armed the veto");
         assert!(!safety.safety_prompts_enabled);
         assert!(!safety.gate().category_enabled());
+    }
+
+    /// On macOS the agent's own `/bin/zsh` cannot carry the veto, so the
+    /// session is routed onto a shell that can and the agent is *told*: the
+    /// canary travels the routed shell, and the child environment names it
+    /// in both `SHELL` and `CLAUDE_CODE_SHELL`.
+    ///
+    /// Without the second of those the routing would be a no-op for Claude
+    /// Code, which consults its own override first — so both are asserted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sip_protected_child_shell_is_routed_and_the_agent_is_told() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("work");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let mut args = args_with(
+            &["SHELL=/bin/zsh"],
+            Some(vec![ah_domain_types::AutoAnswerCategory::SafetyPrompts]),
+        );
+        args.session_state_dir = Some(dir.path().join("state").display().to_string());
+        args.session_id = Some("sess-macos-shell".to_string());
+
+        // The shell the session would have used without the routing.
+        assert_eq!(child_shell(&args.env_vars), PathBuf::from("/bin/zsh"));
+
+        let safety = SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock"))
+            .expect("a host with a shell that can carry the veto");
+        let routing = &safety.shell_routing;
+        assert!(routing.reroutes(), "{}", routing.summary());
+        assert_eq!(routing.preferred, PathBuf::from("/bin/zsh"));
+        assert_ne!(routing.shell, PathBuf::from("/bin/zsh"));
+        assert_eq!(
+            ah_recorder::agent_shell::shell_rejection(
+                &routing.shell,
+                ah_recorder::agent_shell::agent_recognition_required()
+            ),
+            None,
+            "the routed shell must itself be able to carry the veto"
+        );
+        assert!(
+            routing.rejected.iter().any(|(shell, _)| shell == Path::new("/bin/zsh")),
+            "the refused shell and its reason are recorded: {:?}",
+            routing.rejected
+        );
+
+        // The canary measures the shell the agent will use, not the one it
+        // asked for, and that shell raises no objection of its own.
+        assert_eq!(safety.self_test.shell(), routing.shell.as_path());
+        assert!(safety.self_test.shell_rejection().is_none());
+
+        let env = safety.child_env();
+        for name in ["SHELL", "CLAUDE_CODE_SHELL"] {
+            let value = env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+                .unwrap_or_else(|| panic!("{name} must name the routed shell"));
+            assert_eq!(Path::new(value), routing.shell.as_path());
+        }
+        // They come after the rest, so an earlier `SHELL` the launcher set
+        // cannot win the child's environment back.
+        let shell_at = env.iter().position(|(key, _)| key == "SHELL").expect("SHELL");
+        let veto_at = env.iter().position(|(key, _)| key == EXEC_VETO_ENV).expect("switch");
+        assert!(shell_at > veto_at);
+    }
+
+    /// A session whose own shell already carries the veto is left exactly as
+    /// it was: no `SHELL`, no `CLAUDE_CODE_SHELL`, nothing for an unrelated
+    /// agent to trip over. On Linux that is every session.
+    #[test]
+    fn a_shell_that_already_carries_the_veto_is_not_rewritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("work");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        // A shell this host can route to as it stands — whatever it is.
+        let usable = ah_recorder::agent_shell::route_agent_shell(
+            Path::new("/bin/sh"),
+            std::env::var_os("PATH").as_deref(),
+        )
+        .expect("this host must have a shell the command-trace shim runs inside")
+        .shell;
+        let mut args = args_with(
+            &[&format!("SHELL={}", usable.display())],
+            Some(vec![ah_domain_types::AutoAnswerCategory::SafetyPrompts]),
+        );
+        args.session_state_dir = Some(dir.path().join("state").display().to_string());
+        args.session_id = Some("sess-usable-shell".to_string());
+
+        let safety = SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock"))
+            .expect("the session asked for the veto");
+        assert!(
+            !safety.shell_routing.reroutes(),
+            "{}",
+            safety.shell_routing.summary()
+        );
+        assert_eq!(safety.shell_routing.shell, usable);
+        let env = safety.child_env();
+        // `SHELL` is left exactly as the session had it — nothing was
+        // rerouted, so there is nothing to correct.
+        assert!(!env.iter().any(|(key, _)| key == "SHELL"), "{env:?}");
+        // `CLAUDE_CODE_SHELL`, on macOS, is pinned anyway. Claude Code
+        // consults it BEFORE `SHELL`, it is a documented operator knob, and
+        // `ah agent record` passes the ambient environment through on macOS
+        // (the sandbox allowlist is Linux-only). Without this entry an
+        // exported `CLAUDE_CODE_SHELL=/bin/zsh` would send every Bash tool
+        // command to a SIP-restricted shell while the canary measured the
+        // good one, and the session would be recorded veto-live with no veto
+        // in force. Off macOS nothing is emitted, which is what keeps this a
+        // no-op on Linux.
+        let pinned = env.iter().find(|(key, _)| key == "CLAUDE_CODE_SHELL");
+        if ah_recorder::agent_shell::agent_recognition_required() {
+            let (_, value) =
+                pinned.expect("CLAUDE_CODE_SHELL must be pinned to the measured shell");
+            assert_eq!(Path::new(value), safety.shell_routing.shell.as_path());
+        } else {
+            assert!(pinned.is_none(), "{env:?}");
+        }
+    }
+
+    /// The hole B1 named, driven end to end through `prepare`: an operator
+    /// has `CLAUDE_CODE_SHELL=/bin/zsh` exported and a perfectly routable
+    /// `SHELL`. The session must not hand that value to the agent, and the
+    /// shell it measures must be the one the agent will really use.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_ambient_claude_code_shell_never_reaches_the_agent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("work");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let usable = ah_recorder::agent_shell::route_agent_shell(
+            Path::new("/bin/sh"),
+            std::env::var_os("PATH").as_deref(),
+        )
+        .expect("this host must have a shell the command-trace shim runs inside")
+        .shell;
+        let mut args = args_with(
+            &[
+                &format!("SHELL={}", usable.display()),
+                "CLAUDE_CODE_SHELL=/bin/zsh",
+            ],
+            Some(vec![ah_domain_types::AutoAnswerCategory::SafetyPrompts]),
+        );
+        args.session_state_dir = Some(dir.path().join("state").display().to_string());
+        args.session_id = Some("sess-ambient-override".to_string());
+
+        let safety = SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock"))
+            .expect("the session asked for the veto");
+        // The routing starts from what Claude Code would resolve, which is
+        // the ambient override — so it is a candidate the routing REJECTS,
+        // not a value it never sees.
+        assert_eq!(
+            safety.shell_routing.preferred,
+            PathBuf::from("/bin/zsh"),
+            "the routing must start from the shell the agent would really use"
+        );
+        assert!(safety.shell_routing.reroutes());
+        assert_ne!(safety.shell_routing.shell, PathBuf::from("/bin/zsh"));
+        assert_eq!(
+            safety.self_test.shell(),
+            safety.shell_routing.shell.as_path()
+        );
+
+        // And the value the agent actually receives is the measured shell,
+        // never `/bin/zsh`. The child's environment is applied in order, so
+        // the LAST entry for each name is what the agent gets.
+        let mut env: Vec<(String, String)> = args
+            .env_vars
+            .iter()
+            .filter_map(|entry| entry.split_once('='))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        env.extend(safety.child_env());
+        for name in ["SHELL", "CLAUDE_CODE_SHELL"] {
+            let effective = env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+                .unwrap_or_else(|| panic!("{name} must reach the agent"));
+            assert_eq!(
+                Path::new(effective),
+                safety.shell_routing.shell.as_path(),
+                "{name} must name the measured shell, not the ambient /bin/zsh"
+            );
+        }
+    }
+
+    /// A `CLAUDE_CODE_SHELL_PREFIX` wraps every command the agent runs in a
+    /// program Agent Harbor cannot vouch for, so there is no shell to
+    /// measure and the session is not armed at all.
+    #[test]
+    fn a_shell_prefix_stops_the_session_being_armed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("work");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let mut args = args_with(
+            &["CLAUDE_CODE_SHELL_PREFIX=/usr/bin/sandbox-exec -f /tmp/p.sb"],
+            Some(vec![ah_domain_types::AutoAnswerCategory::SafetyPrompts]),
+        );
+        args.session_state_dir = Some(dir.path().join("state").display().to_string());
+        args.session_id = Some("sess-prefix".to_string());
+        assert!(
+            SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock")).is_none(),
+            "a session whose commands are wrapped must not be armed"
+        );
+
+        // A blank prefix is one Claude Code itself ignores, so it is not an
+        // obstacle — otherwise an empty export would silently disarm every
+        // session on the host.
+        let mut blank = args.clone();
+        blank.env_vars = vec!["CLAUDE_CODE_SHELL_PREFIX=   ".to_string()];
+        blank.session_id = Some("sess-blank-prefix".to_string());
+        assert!(
+            SessionSafety::prepare(&blank, Some(&workspace), &dir.path().join("v.sock")).is_some(),
+            "a blank prefix is not a prefix"
+        );
+    }
+
+    /// A Claude Code settings file that pins the shell beats the environment
+    /// Agent Harbor builds (measured against 2.1.272), so a session with one
+    /// is not armed — the shell it could measure is not the shell the agent
+    /// would run.
+    #[test]
+    fn a_settings_file_that_pins_the_shell_stops_the_session_being_armed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("work");
+        std::fs::create_dir_all(workspace.join(".claude")).expect("workspace");
+        // The child's `HOME` is the test's own, so the user-level settings
+        // source is a directory this test owns rather than whatever the
+        // person running it has in `~/.claude`. (The two managed-policy
+        // paths are absolute and cannot be redirected; a host that has one
+        // pinning the shell would legitimately not arm, which is the
+        // behaviour under test rather than a flake.)
+        let mut args = args_with(
+            &[&format!("HOME={}", dir.path().join("home").display())],
+            Some(vec![ah_domain_types::AutoAnswerCategory::SafetyPrompts]),
+        );
+        args.session_state_dir = Some(dir.path().join("state").display().to_string());
+        args.session_id = Some("sess-settings".to_string());
+
+        // The control first: with no settings file the session arms.
+        assert!(
+            SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock")).is_some(),
+            "a session with no settings file must still arm"
+        );
+
+        // A settings file that pins something else changes nothing.
+        let settings = workspace.join(".claude/settings.json");
+        std::fs::write(&settings, br#"{"env":{"FOO":"bar"}}"#).expect("settings");
+        assert!(
+            SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock")).is_some(),
+            "only the keys that move the shell matter"
+        );
+
+        // One that pins the shell does.
+        std::fs::write(&settings, br#"{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}"#)
+            .expect("settings");
+        assert!(
+            SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock")).is_none(),
+            "a settings file that pins CLAUDE_CODE_SHELL must stop the session being armed"
+        );
+
+        // And so does `settings.local.json`, and an inline `--settings`.
+        std::fs::remove_file(&settings).expect("remove");
+        std::fs::write(
+            workspace.join(".claude/settings.local.json"),
+            br#"{"env":{"CLAUDE_CODE_SHELL_PREFIX":"/usr/bin/sandbox-exec"}}"#,
+        )
+        .expect("settings.local");
+        assert!(
+            SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock")).is_none()
+        );
+        std::fs::remove_file(workspace.join(".claude/settings.local.json")).expect("remove");
+
+        let mut inline = args.clone();
+        inline.args = vec![
+            "--settings".to_string(),
+            r#"{"env":{"SHELL":"/bin/zsh"}}"#.to_string(),
+        ];
+        assert!(
+            SessionSafety::prepare(&inline, Some(&workspace), &dir.path().join("v.sock")).is_none(),
+            "an inline --settings object pins the shell exactly as a file does"
+        );
+
+        // A `.json` DROP-IN under the workspace's own `.claude` is not a
+        // settings source — only the managed directory has drop-ins — so
+        // the session still arms. This is the guard that the drop-in rule
+        // is applied where Claude Code applies it and nowhere else.
+        std::fs::create_dir_all(workspace.join(".claude/settings.d")).expect("mkdir");
+        std::fs::write(
+            workspace.join(".claude/settings.d/10-shell.json"),
+            br#"{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}"#,
+        )
+        .expect("write");
+        assert!(
+            SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock")).is_some(),
+            "a project `.claude/settings.d` is not a Claude Code source"
+        );
+    }
+
+    /// Claude Code roots `projectSettings` at the agent's **cwd**, which
+    /// `ah agent record --repo <dir>` run from somewhere else makes a
+    /// different directory from the workspace root. A settings file there
+    /// must stop the session being armed too.
+    ///
+    /// The agent's cwd is the recorder's own — `pty_config.cwd` is never
+    /// set, so the child inherits it — which is why this test moves the
+    /// process into a directory of its own rather than pretending. Nextest
+    /// gives each test its own process; `serial` keeps it honest under a
+    /// plain `cargo test` too.
+    #[test]
+    #[serial_test::serial]
+    fn a_settings_file_at_the_agents_cwd_stops_the_session_being_armed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A workspace root that is NOT the cwd, which is the whole point.
+        let workspace = dir.path().join("work");
+        let agent_cwd = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(agent_cwd.join(".claude")).expect("cwd");
+        let mut args = args_with(
+            &[&format!("HOME={}", dir.path().join("home").display())],
+            Some(vec![ah_domain_types::AutoAnswerCategory::SafetyPrompts]),
+        );
+        args.session_state_dir = Some(dir.path().join("state").display().to_string());
+        args.session_id = Some("sess-cwd-settings".to_string());
+
+        let restore = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(&agent_cwd).expect("move into the agent's cwd");
+        // The control: an empty `.claude` at the cwd changes nothing.
+        let armed_without =
+            SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock")).is_some();
+        // `projectSettings` at the cwd.
+        std::fs::write(
+            agent_cwd.join(".claude/settings.json"),
+            br#"{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}"#,
+        )
+        .expect("write");
+        let armed_with_project =
+            SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock")).is_some();
+        std::fs::remove_file(agent_cwd.join(".claude/settings.json")).expect("remove");
+        // `ame()`'s second, cwd-rooted `settings.local.json`: Claude Code
+        // reads it whenever the git root differs from the cwd, and here
+        // there is no git root at all.
+        std::fs::write(
+            agent_cwd.join(".claude/settings.local.json"),
+            br#"{"env":{"SHELL":"/bin/zsh"}}"#,
+        )
+        .expect("write");
+        let armed_with_local =
+            SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock")).is_some();
+        std::env::set_current_dir(&restore).expect("restore the cwd");
+
+        assert!(
+            armed_without,
+            "an empty `.claude` at the cwd must not stop the session arming"
+        );
+        assert!(
+            !armed_with_project,
+            "a settings file at the agent's cwd pins the shell even when the workspace root is \
+             elsewhere"
+        );
+        assert!(
+            !armed_with_local,
+            "and so does the cwd-rooted `settings.local.json` Claude Code's `ame()` adds"
+        );
+    }
+
+    /// A session whose agent gets **no `HOME` at all** is still measured
+    /// against the user settings document, because Claude Code still reads
+    /// one: its `be()` falls through to `os.homedir()`, and Bun's
+    /// `os.homedir()` falls through to the passwd database. A
+    /// `CLAUDE_CODE_SHELL` pin sitting in that directory must stop the
+    /// session being armed, exactly as one under `$HOME/.claude` does — the
+    /// alternative is a session armed on a shell the agent will not use,
+    /// with a veto that is dead and nothing saying so.
+    ///
+    /// Hermetic twice over, because this test is the one that reaches for a
+    /// home directory nobody passed it. `HOME` is removed from the
+    /// process as well as from the child's environment list — the
+    /// recorder's child lookup falls back to its own environment, so
+    /// leaving it would test nothing — and `_AH_TEST_HOME` points the
+    /// passwd resolver at a temporary directory, so the developer's real
+    /// `~/.claude` is neither read nor depended on. Both are
+    /// process-global, hence `serial`.
+    #[test]
+    #[serial_test::serial]
+    fn a_shell_pin_in_the_passwd_resolved_home_stops_the_session_being_armed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("work");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let passwd_home = dir.path().join("passwd-home");
+        let config = passwd_home.join(".claude");
+        std::fs::create_dir_all(&config).expect("config dir");
+
+        let _passwd = EnvVarGuard::set(ah_core::user_home::AH_TEST_HOME_ENV, &passwd_home);
+        let _home = EnvVarGuard::remove("HOME");
+        let _config_dir = EnvVarGuard::remove(ah_recorder::agent_shell::CLAUDE_CONFIG_DIR_ENV);
+
+        // No `HOME` in the child's environment either: the whole point is
+        // the directory nobody named.
+        let mut args = args_with(
+            &[],
+            Some(vec![ah_domain_types::AutoAnswerCategory::SafetyPrompts]),
+        );
+        args.session_state_dir = Some(dir.path().join("state").display().to_string());
+        args.session_id = Some("sess-passwd-home".to_string());
+        let socket = dir.path().join("v.sock");
+
+        // The control first, and in the same place: an empty `.claude`
+        // under the passwd home must leave the session armed, so "refuse
+        // whenever HOME is unset" cannot pass this.
+        let armed_without = SessionSafety::prepare(&args, Some(&workspace), &socket).is_some();
+
+        let document = config.join("settings.json");
+        std::fs::write(&document, br#"{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}"#).expect("write");
+        let armed_with = SessionSafety::prepare(&args, Some(&workspace), &socket).is_some();
+
+        // The same document with an unrelated `env` key is not a pin, so
+        // the refusal above is about the shell and not about the file.
+        std::fs::write(&document, br#"{"env":{"ANTHROPIC_MODEL":"x"}}"#).expect("write");
+        let armed_with_unrelated =
+            SessionSafety::prepare(&args, Some(&workspace), &socket).is_some();
+
+        assert!(
+            armed_without,
+            "a session with no HOME and an empty passwd-resolved `.claude` must still arm; if \
+             it does not, the assertion below proves nothing"
+        );
+        assert!(
+            !armed_with,
+            "Claude Code reads `<passwd home>/.claude/settings.json` when no HOME is set, so a \
+             CLAUDE_CODE_SHELL pin there moves the agent off the shell this session measured \
+             and the session must not be armed"
+        );
+        assert!(
+            armed_with_unrelated,
+            "an `env` block that does not pin the shell is not an obstacle"
+        );
     }
 
     /// The shell the canary travels is the one the child is told to use, and

@@ -1145,8 +1145,11 @@ logs the record's reason.
 **Which sessions it reaches.** The bootstrap is something the LLM API proxy
 does, so it reaches exactly the sessions whose model traffic passes one: an
 `ah agent start` launch with request capture or with `--llm-api-proxy-url`.
-Request capture is opt-in, so a default `ah agent start` routes no traffic
-through a proxy and its session is not bootstrapped. That is the boundary of
+Request capture is on by default, so a default launch is in a proxy's path
+unless monitoring or capture is turned off, the launch keeps an endpoint of its
+own, or no capture wrapper can be built
+([LLM-Request-Capture.md § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
+A session outside any proxy is not bootstrapped. That is the boundary of
 this mechanism, not unfinished work: next-turn TUI injection (M6, § "TUI
 injection") is the delivery path for sessions without a proxy. Inside a proxied session the
 bootstrap still needs the agent to offer the tool. The provider gates Claude

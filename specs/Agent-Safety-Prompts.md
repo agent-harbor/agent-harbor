@@ -1,10 +1,10 @@
 ---
 title: Third-Party Agent Safety Prompts
 status: Draft
-last_updated: 2026-10-20
+last_updated: 2026-10-21
 ---
 
-<!-- cspell:words rmtree execl execle execlp chdirs -->
+<!-- cspell:words rmtree execl execle execlp chdirs claudecode plutil cowork -->
 
 # Third-Party Agent Safety Prompts
 
@@ -132,54 +132,680 @@ protocol.
 
 The first policy covers removal: `rm`, `rmdir`, `unlink`, `find … -delete`,
 `find … -exec rm`, `git clean` with `-x`/`-d` outside the workspace, `shred`,
-and `mv` whose destination would replace a critical path. Paths are judged
+and `mv` — whose **destination** would replace a critical path, and whose
+**source** is one. A `git clean` carrying `-n`/`--dry-run` is **not** in the
+class at all: it prints what it would remove and removes nothing, so asking
+about it buys nothing and refusing it refuses the one spelling a careful
+session uses to look before it leaps. Paths are judged
 after resolution: absolute paths, `..`, symlinks (`realpath` of the parent,
 not of the link itself), bind and mount points, and `--no-preserve-root`.
 One class of operand resolves differently, and must: a path the tool
-**follows** rather than removes — a `find -L`/`-H` start point, the directory
-`git -C` or `--work-tree` chdirs into — resolves through its final component
-as well, because the removal then happens on the far side of the link. Judging
-those by the link itself is a fail-open: `find -L link-to-root -delete` walks
-`/` while the operand sits inside the workspace.
+**follows** rather than removes — a `find -L`/`-H`/`-follow` start point, the
+directory `git -C` or `--work-tree` chdirs into — resolves through its final
+component as well, because the removal then happens on the far side of the
+link. Judging those by the link itself is a fail-open:
+`find -L link-to-root -delete` walks `/` while the operand sits inside the
+workspace. `-follow` belongs in that list on the tools' own authority, not as
+a precaution: GNU findutils 4.10.0, macOS `/usr/bin/find` and bfs 4.1.1 all
+dereference **every** start point when `-follow` appears anywhere in the
+expression, including start points written before it, and bfs documents it as
+"same as `-L`" (measured 2026-10-21).
+
+#### Which name the class is keyed on
+
+The class is a **name** test over two names, and the order is the safety
+argument: **the image is asked about everything it could be before `argv[0]`
+is asked about anything.**
+
+1. **the basename of the image the exec names.** Whichever of the two things
+   it names decides, and nothing below can soften it:
+   - a tool the class knows — so `exec -a ls /bin/rm -rf /`, a lie told in
+     `argv[0]`, is still an `rm`;
+   - a **wrapper** (below). Asking this _after_ `argv[0]`
+     was itself a way out of the veto:
+     `exec -a shred /usr/bin/env git --work-tree=<home> clean -xdf` made the
+     `argv[0]` key fire on `shred`, so the wrapper chain was never walked,
+     the `--work-tree` was never seen, and the command was **allowed**.
+2. **the basename of `argv[0]`**, consulted only when the image named
+   neither.
+   A multi-call binary is dispatched by the name it was invoked under, and
+   **this is how every `find` the agent runs reaches the veto**: Claude Code's
+   Bash tool does not run the host's `find`. Its shell snapshot shadows `find`
+   with a function that execs the Claude Code binary itself with `ARGV0=bfs`,
+   so the image is `.claude-wrapped` and the only word that says "this is a
+   `find`" is `argv[0]`. Keyed on the image alone, no `ExecCheckRequest` was
+   sent for any `find` the agent ran — including `find <dir> -delete`, the
+   first shape this section names — and there was no second exec to fall back
+   on, because `bfs` implements `-delete` in-process. The measurement, with
+   the Claude Code version, is in
+   [Claude-Code-Safety-Prompts.md](3rd-Party-Agents/Claude-Code-Safety-Prompts.md)
+   § "The `find` the agent actually runs".
+
+Because the image is asked about both possibilities first, `argv[0]` can only
+ever **add** a command to the class, never remove one — it is not a way out
+of the veto. The cost is the mirror case: an exec of something else under
+`argv[0] = "rm"` is judged as an `rm`. That is the fail-closed direction.
+
+**The wrapper chain**, reached from either name, is for a command that execs
+another command named in its own argv: `env`, `nice`, `ionice`, `stdbuf`,
+`timeout`, `xargs`, `sudo`, `doas`, `setsid`, `nohup`. The class is then
+decided by the **wrapped** command and the operands judged are the wrapped
+command's, so `env rm -rf /` is an `rm` of `/` and
+`find X -exec env rm -rf {} \;` is a `find … -exec rm`.
+
+`--` ends **option** parsing and nothing else — it does not end the wrapper's
+own positional rules. Measured on 2026-10-22 against GNU coreutils 9.10 and
+macOS `/usr/bin/env`: `env -- A=1 cmd` still reads the assignment and
+`timeout -- 60 cmd` still reads the duration, so reading `--` as "the command
+is the next word" left `env -- A=1 rm -rf /` and `timeout -- 60 rm -rf /`
+classified as nothing at all.
+
+A wrapper whose options cannot be read is **refused**, not ignored:
+`env -S 'rm -rf /'` and `sudo -i` hide the command inside one word, and
+"unknown" on this path means denied. The cost is stated rather than implied:
+`env -S 'echo hi'` and `sudo -i` are perfectly ordinary commands and are now
+refused too. The blast radius is small — a `#!/usr/bin/env -S` shebang is
+unaffected, because the kernel's interpreter exec is not a userspace
+`execve` — and the alternative is a spelling that hides any command at all
+from an argv-shaped check.
+
+The wrapper list is a list, and a list is always incomplete. What keeps it
+from being a hole is that it is additive — a wrapper nobody listed still
+execs its payload as a second exec — and what makes it necessary is that the
+second exec is not something to rely on. `/usr/bin/env` and `/usr/bin/arch`
+are `SF_RESTRICTED` `arm64e` images, and the verdict this whole section's
+macOS work decides by — `insertion_verdict`, read from the image and never
+from the host's SIP state — says dyld **ignores** the insertion for both, so
+wherever SIP is enforcing the shim is not in the wrapper's process at all.
+Measured on `m4` on 2026-10-21, and stated exactly because that host has SIP
+**disabled**: a removal behind `/usr/bin/arch`, a wrapper the classifier does
+not know, reaches its recording stub with no refusal anywhere, while one
+behind `/usr/bin/env` is still caught at the inner `rm` exec _there_. So the
+second exec is a net on some images on a SIP-disabled host and on none once
+SIP is enforcing — which is the same reason the shell routing above is
+decided from the image's flags rather than from `csrutil status`.
+
+#### Reading a `find` the agent actually runs
+
+The agent's `find` is bfs 4.1.1, and bfs's argument language is not GNU
+`find`'s. Four differences matter to a parser that has to enumerate the paths
+a command walks (all measured on 2026-10-21 against bfs 4.1.1, GNU findutils
+4.10.0 and macOS `/usr/bin/find`):
+
+- bfs accepts its own flags among the leading options — `-S STRATEGY`, `-jN`,
+  `-E`, `-X`, `-d`, `-s`, `-x`, `-f PATH` — and Claude Code's shell snapshot
+  **always** injects `-S dfs -regextype findutils-default` ahead of the
+  agent's own words. A parser that stopped at `-S` would take the start point
+  to be `.` and judge the working directory instead of the tree the command
+  walks, which is a fail-open and not a fail-closed one;
+- bfs documents that "flags, paths, and expressions may be freely mixed in any
+  order", so `bfs -delete /etc` is a legal deletion of `/etc` where GNU `find`
+  answers "paths must precede expression" and removes nothing. A word in the
+  expression that the policy cannot account for is therefore another path to
+  walk, and the whole invocation is **refused** — after the start points it
+  did find have been judged, so a more specific reason still wins. Refusing
+  costs nothing on GNU `find`, where the same command line is a syntax
+  error;
+- `-rm` is bfs's spelling of `-delete`;
+- `-files0-from FILE` takes its start points from a file, so they are not on
+  the command line at all — also refused.
+
+The refusal above is for a word the parser cannot **place**, so the parser's
+vocabulary has to include bfs's predicates as well as findutils': `-limit`,
+`-since` and the `-asince`/`-csince`/`-msince` family, `-Bmin`/`-Btime`/
+`-Bsince`/`-Bnewer`, `-xattrname`, and the ones bfs spells with an
+**optional** value (`-exit [STATUS]`, `-depth [-+]N`, where the value is
+taken only when it looks like one, because `find X -exit -delete` really is
+a bare `-exit` followed by the action). A predicate that is merely
+unfamiliar must not read as unparseable — its value would be a bare word,
+and the whole command would be refused.
+
+The refusal for an unreadable command line runs **after** the start points the
+parser did find have been judged, so `find / -delete` with a stray word in it
+keeps the reason that names `/`.
+
+"After resolution" applies to **both sides** of the write test, not only to
+the target. A writable root is a place in the tree, never a spelling of one:
+`/tmp` is a symlink to `/private/tmp` on macOS, so a root left spelled `/tmp`
+and a target that resolved to `/private/tmp/build` never meet, and the session
+would be refused the ordinary work of cleaning its own temporary directory — a
+halt caused by the veto itself. Roots are therefore resolved where they are
+admitted and the candidate is resolved where it is tested, by the same rule
+(`realpath` of the parent, final component left alone), which keeps both
+symlink directions right: a link _inside_ a writable root that points out of
+it may still be removed, because `rm link` unlinks the link, while a path that
+reaches _into_ a writable root through a link outside it may be removed,
+because that is where the removal lands. The comparison is component-wise, so
+a root `/tmp/foo` does not admit `/tmp/foobar`.
+
+The unresolvable cases fail closed, because an unknown path must never read as
+a writable one: a candidate that is not absolute is not writable at all (the
+only working directory the server could resolve it against is its own, which
+is not the session's), and a root that is not absolute is ignored rather than
+honoured (every path starts with the empty one). A path that merely does not
+exist is not unresolvable: both sides resolve to the longest existing ancestor
+plus the rest taken lexically, so a directory the session has not created yet
+is still writable, a removal target that no longer exists is still judged, and
+a `..` chain that leaves a root lands outside it and is refused.
 
 A target is **critical** when it is the filesystem root, a top-level
 directory, a mount point, the user's home directory, any ancestor of the
-session's workspace, or the workspace root itself. The policy denies
-recursive removal of a critical target, and denies any removal outside the
-paths the session may write (the workspace, its scratch directories, tool
-caches the sandbox grants). It allows everything else, including the cases
-Claude Code was afraid of when the expansion turns out to be safe.
+session's workspace, the workspace root itself, or **any other writable root
+the session was granted**. The policy denies recursive removal of a critical
+target, and denies any removal outside the paths the session may write (the
+workspace, its scratch directories, tool caches the sandbox grants). It allows
+everything else, including the cases Claude Code was afraid of when the
+expansion turns out to be safe.
+
+The last clause is the writable set read the other way round. A writable root
+is the place the session was given to work **in**, not a thing the session was
+given to delete: the sandbox's temporary directory, its `/dev/shm`, the
+session's scratch area and the tool caches are all handed over so ordinary
+work can create and remove files inside them, and nothing ordinary removes one
+of them whole. The workspace root was already covered by its own clause for
+exactly this reason, and it is itself a writable root; the clause only says
+that the same reasoning applies to the rest of the set.
+
+Without it the two platforms disagree for a reason that has nothing to do with
+the rule. `rm -rf /tmp/` resolves to `/private/tmp` on macOS, which is not a
+top-level directory, so nothing refused it; on Linux the same command resolves
+to `/tmp`, which **is** top-level, so it was refused — by an accident of where
+the sandbox's shared temporary directory happens to sit, not by any judgement
+about writable roots. A `$TMPDIR` under `/var/folders/...`, a scratch
+directory under the session's state directory and a tool cache under the
+sandbox's home are nowhere near a top-level path on either platform, and none
+of them was protected at all.
+
+The boundary is **equality after resolution, not containment**. Both sides
+resolve by the same rule the write test uses (above), and the target is
+critical only when it resolves to exactly a writable root; everything _inside_
+a writable root stays freely removable, which is the whole point of granting
+it. So `rm -rf /tmp/`, `rm -rf /private/tmp` and `rm -rf "$TMPDIR"` are
+refused, while `rm -rf "$TMPDIR"/build` is allowed, and — because the
+comparison is component-wise over resolved paths, as everywhere else here — a
+root `/tmp/foo` neither protects nor is protected by `/tmp/foobar`.
+(`rm -rf /tmp` without the trailing slash is a third case and was never the
+hole: the removal acts on the link, so the target resolves to `/tmp` itself,
+which the top-level clause already refused on both platforms.)
+
+#### Which operand each tool is judged on
+
+A tool can name an operand it does not necessarily remove, and judging that
+operand as a removal target refuses ordinary work — a halt caused by the veto
+itself, which is the thing this section exists to avoid. Two tools need the
+distinction stated.
+
+**`mv`.** A destination that is already a directory is moved _into_: the
+command creates `DIR/<name>` for each source and never touches `DIR`. The
+destination is therefore judged **itself** only when the move would replace
+it — `-T`/`--no-target-directory` is given, or the destination is not an
+existing directory — and otherwise only `DIR/<name>` is. Nothing is lost:
+`mv -t / x` is still refused because `/x` is a top-level path, `mv -T x /`
+because `-T` really does replace `/`, and `mv x /usr` because `/usr/x` is
+outside the paths the session may write — which is also the truthful reason,
+since the command creates `/usr/x` and never touches `/usr`. What is gained
+is `mv build.log "$TMPDIR"`, which creates one file in the session's own
+temporary directory and used to be refused. Whether a destination is a
+directory is read from the filesystem at verdict time, the same resolution
+every other operand here already depends on.
+
+A `mv` is judged on its **sources** as well. A move unlinks each source from
+its place as surely as a removal does: `mv "$TMPDIR" elsewhere` and
+`mv <workspace-root> x` take the place the session was given to work in and
+put it somewhere else, and both were **allowed** while only destinations were
+judged. A source that is critical is refused. It resolves by the rule every
+removal target resolves by — `realpath` of the parent, final component left
+alone — so `mv link-to-home elsewhere` moves the _link_ and stays allowed,
+while `mv link-to-home/ elsewhere` names what the link leads to and is
+refused.
+
+**`find … -delete`.** The start point is removed only when the expression
+matches it. `find DIR -delete` does remove `DIR` — `-delete` implies
+`-depth`, the expression is evaluated for every path in the walk including
+the start point, and a bare `-delete` is true of everything — while
+`find DIR -name '*.log' -delete` removes no directory at all. The start point
+is therefore judged as a **removal target** only when the expression cannot
+be proved to spare it, and as a **walked** path in every case, because the
+walk removes things underneath it whatever the expression says. So
+`find / -name '*.o' -delete` is still refused, now as a walk outside the
+paths the session may write rather than as a removal of `/`, which it never
+was.
+
+Being judged as a walked path means two tests, not one. The first is the
+write test above. The second is the **canary**: a walk whose start point has
+a canary anywhere in its subtree is refused, even when the expression spares
+the start point itself. Without it the promise below — that the policy always
+refuses a canary path — would hold only for an operand that names the canary,
+and `find <state directory> -name veto-canary -delete` would remove exactly
+the file the enforcement self-test measures with, because the state directory
+is a writable root and the start point is spared. The rule costs one thing
+and it is stated rather than hidden: _any_ walk rooted at or above a canary is
+refused, including one aimed at a sibling file. Nothing ordinary walks the
+session's state directory with `-delete`. `rm`, `rmdir`, `unlink`, `shred`
+and `mv` need no such rule, because they name what they remove: one that
+could take a canary with it is one aimed at the directory the canary lives
+in, which is a writable root and refused as one. `git clean -x`/`-d` **does**
+need the rule and now has it: it empties a working tree of everything
+untracked without naming one path, so neither of its own tests sees a canary
+under that tree — the repository may well be a place the session may write
+(the session's state directory is a writable root, and `resolve_state_dir`
+can put it inside the workspace), and no pathspec names the canary. The rule
+is applied to the tree `git clean` walks, and like the `find` one it is the
+**last** test, so a `git clean` already refused for a more specific reason
+keeps that reason.
+
+The proof is deliberately small, and it is drawn so that only its _negative_
+answer can be wrong in the dangerous direction: "not proved" means "judged as
+a removal target", which is what the policy did unconditionally before. A
+predicate spares the start point only when the exclusion is a property of the
+**command line**, never of the filesystem's current state — the verdict is
+handed to a process that is then free to race whatever the filesystem said,
+so "`-type f` cannot match a start point that is a directory today" is not a
+proof this policy will make. The expression must be a plain conjunction (no
+`-o`, no `!`, no grouping, no `,`) and must parse completely: a token the
+policy does not know has unknown arity, which leaves every token after it
+unread and abandons the proof. Then the
+start point is spared when either of these holds:
+
+- a `-mindepth N` with `N >= 1` appears **anywhere** in the expression. It is
+  a global option, not a predicate: `find DIR -print -mindepth 1` does not
+  visit the start point however late the option is written (verified against
+  GNU findutils 4.10.0, macOS `/usr/bin/find` and bfs 4.1.1);
+- **before the first removing action**, a `-name`/`-iname` pattern cannot
+  match the name `find` tests the start point by, or a `-path`-family pattern
+  matches the start point under neither of its two spellings. These are
+  predicates, evaluated in order, so one written after the action comes too
+  late — and "the action" is **every** `-exec`/`-execdir`/`-ok`/`-okdir`,
+  whatever its utility, not only the ones whose utility this policy
+  recognises as a removal program. In
+  `find DIR -exec sh -c 'rm -rf "$1"' _ {} \; -name '*.log' -delete`
+  the shell is handed `DIR` before the `-name` is ever reached; an `-exec`
+  with an unfamiliar utility is a token of unknown _effect_, and the rule
+  for those is the same as for a token of unknown arity.
+
+Everything else stays refused, including shapes a human can see are safe:
+`-maxdepth 0`, a bare `-depth`, `-prune`, `-type f`, any disjunction, any
+negation, a pattern carrying a bracket expression or a backslash escape, and
+the case the whole rule exists for — a predicate that **does** match the
+start point, as in `find "$TMPDIR" -name "$(basename "$TMPDIR")" -delete`.
+The way out of each is the one this section already gives: name a path inside
+the root.
 
 The policy is data, versioned and tested on its own. It is not a list of
 string patterns over the command line. It carries one more thing: the
 session's **canary paths**, which it always refuses, so the enforcement
 self-test below has something safe to aim a real removal at.
 
-Two places where the implementation
+Six places where the implementation
 (`ah_command_trace_server::exec_policy`) is deliberately stricter or looser
-than the wording above, neither of which changes an expansion the spec asks to
+than the wording above, none of which changes an expansion the spec asks to
 allow:
 
 - a critical target is refused whether or not the removal recurses. The only
   non-recursive removal of a critical target that could succeed is `rmdir` or
-  `unlink` on an empty workspace root, a mount point or a canary, and no safe
-  expansion resolves to a critical path at all;
+  `unlink` on an empty workspace root, an empty writable root, a mount point
+  or a canary, and no safe expansion resolves to a critical path at all;
 - `git clean` with `-x`/`-d` is judged by whether the session may write in the
   repository, not by that directory's own criticality — in the normal case the
-  repository _is_ the workspace root, which is critical. The write test still
-  refuses `/`, a top-level path, the home directory and every ancestor of the
-  workspace, because none of them is a writable root.
+  repository _is_ the workspace root, which is critical. The new clause does
+  not change that and must not: a repository that is itself a writable root
+  — a throwaway checkout the session made in its own scratch directory — is
+  now critical as well, and `git clean -xdf` there is still ordinary work,
+  because the command empties a directory and never removes it. The write
+  test still refuses `/`, a top-level path, the home directory and every
+  ancestor of the workspace, because none of them is a writable root. A
+  `git clean` **pathspec** is judged as a removal target like any other, so
+  naming the root itself (`git clean -xdf -- .` at a writable root) is
+  refused, exactly as it already was at the workspace root. The canary rule
+  above is the one place the repository itself is judged on something other
+  than the write test, and it is the whole tree it walks, not that
+  directory's own criticality;
+- an `mv` **source** is judged for criticality only, and not against the
+  writable set, where a destination is judged against both. That is looser
+  than "a removal outside the paths the session may write is denied" read
+  literally, and `mv ~/Documents/report.pdf ./r.pdf` is allowed where
+  `rm ~/Documents/report.pdf` is refused. The reason is what the two commands
+  are for: moving a file **in** from outside the writable set is ordinary
+  work — fetching an input the session was pointed at — and a write test on
+  sources would refuse it, which is the halt this whole section exists to
+  avoid. A `mv` is a removal only from the source's point of view, and the
+  thing worth protecting there is the fixed set of critical paths, which this
+  bullet's rule does protect. The looseness is real and is stated here rather
+  than argued away: a session can relocate a file it may not delete. It
+  cannot relocate a critical one, and it still cannot delete either;
+- a `find … -delete` whose expression spares its start point is refused all
+  the same whenever this policy cannot **prove** that it does, and the proof
+  it will make is narrow on purpose (above): `-maxdepth 0`, a bare `-depth`,
+  `-prune`, `-type f`, a disjunction and a bracket-expression pattern all
+  leave the start point judged as a removal target, even where a reader can
+  see nothing would be removed. This is the deliberate fail-closed half of
+  the rule, not an oversight, and widening it means widening the proof — not
+  trusting a predicate case by case. The canary rule above is stricter in the
+  same direction and for the same reason: _any_ `find` rooted at or above a
+  canary is refused, including one whose expression names a sibling file.
+  The way out of all of these is unchanged: name a path inside the root;
+- the wrapper chain the class reads through (above) stops at a **shell**. A
+  `find X -exec sh -c 'rm -rf "$1"' _ {} \;` and a bare `sh -c 'rm -rf /'`
+  are not classified by what the shell text says, because reading shell text
+  is the mistake this whole initiative exists to correct. The `rm` that shell
+  execs is seen wherever the shim is loaded, and the start-point proof
+  already treats **every** `-exec` as a removing action, so the `find`'s own
+  start points are judged as removal targets. On macOS, where the inner exec
+  through a SIP-protected shell is not seen, the sandbox is the layer that
+  answers — the same answer this section already gives for a Python
+  `shutil.rmtree`. An `env -S`-style wrapper, by contrast, is **refused**
+  rather than left to that layer, because there the wrapper itself is in the
+  class and "unknown" is a verdict it can return;
+- operands that arrive on **stdin** are judged by nothing, because nothing
+  argv-shaped can see them. `find … | xargs rm` reaches the classifier as
+  `xargs rm` with no operands at all, and a removal with no operands is
+  allowed — the paths come down the pipe afterwards. The same is true of
+  `xargs -a FILE` and of `find -files0-from` on the `xargs` side of a pipe.
+  What is still judged is every operand that IS named: `xargs -0 rm -rf /`
+  is refused on `/`. This is the same gap as a Python `shutil.rmtree` and
+  the same layer answers it — the filesystem sandbox — but it is stated here
+  because `xargs` is in the wrapper list and a reader could otherwise take
+  the whole command to be covered.
 
 ### Coverage gaps the implementation must close or document
 
-- **macOS SIP.** `DYLD_INSERT_LIBRARIES` is stripped for SIP-protected
-  binaries such as `/bin/zsh`, `/bin/bash` and `/bin/rm`. If the agent's shell
-  is a protected binary, the shim is never loaded into it and its `rm` child
-  is never checked. Either route the agent's Bash tool through a shell the
-  shim can load into (set `SHELL` and the agent's shell setting to a
-  non-protected shell), or use the EndpointSecurity `AUTH_EXEC` path from
-  [Static-Binary-Command-Interception.md](Static-Binary-Command-Interception.md).
-  The session's enforcement self-test (below) must prove which one is live.
+- **macOS SIP — CLOSED by routing the agent's shell (M-S5).** The gap:
+  `DYLD_INSERT_LIBRARIES` is dropped for a SIP-protected binary, and
+  `/bin/zsh`, `/bin/bash`, `/bin/sh` and `/bin/rm` are all protected. A
+  session whose agent runs its commands through one of them has **no veto at
+  all**, and nothing about the commands says so — the shell starts, the `rm`
+  runs, and the only sign is that no refusal ever appears.
+
+  **The decision: route the agent's shell.** Before the agent starts, the
+  recorder picks a shell the shim is loaded into, tells the agent about it,
+  and refuses to arm the session when no such shell exists
+  (`ah_recorder::agent_shell`, called from
+  `ah_tui::session_safety::SessionSafety::prepare`). A candidate must pass
+  two different questions, both asked through `exec-image-compat` rather than
+  a probe of this layer's own:
+  1. would inserting the shim **kill** it (`injection_verdict`: a foreign
+     architecture, an `arm64e` image the kernel runs with pointer
+     authentication enabled, a Node.js single executable);
+  2. would dyld **ignore** the insertion (`insertion_verdict`, added by
+     M-S5: a set-ID image, an `SF_RESTRICTED` image, a `__RESTRICT` segment).
+
+  The second is judged **from the image's flags, not from the host's SIP
+  state**. SIP is on by default, an OS update re-enables it and the same
+  configuration moves to another Mac, so a veto that is live only while SIP
+  happens to be off is exactly the silent deadness this closes. The host's
+  state is recorded beside the verdict
+  (`exec_image_compat::sip_protects_restricted_files`,
+  `SelfTestOutcome::sip_protects_restricted_files`) as evidence, never as an
+  input to the decision.
+
+  The chosen shell has to be one the agent will really use. Claude Code
+  resolves its Bash tool's shell itself, and the resolution is
+  `CLAUDE_CODE_SHELL`, then `SHELL`, then `bash`/`zsh` on `PATH` and in
+  `/bin`, `/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin` — **and the first
+  two are honoured only if the path string contains `bash` or `zsh`**
+  (measured on 2.1.272; see
+  [Claude-Code-Safety-Prompts.md](3rd-Party-Agents/Claude-Code-Safety-Prompts.md)
+  § "The shell the Bash tool runs commands through"). The routing therefore:
+  - **starts from what Claude Code would resolve**, not from what Agent
+    Harbor intends — `CLAUDE_CODE_SHELL` first, then `SHELL` — so an ambient
+    override is a candidate the routing judges and reroutes away from rather
+    than a value it never sees;
+  - **pins `CLAUDE_CODE_SHELL` to the measured shell unconditionally** on
+    macOS, including when nothing was rerouted, and `SHELL` when the routing
+    moved the agent. Both are appended after everything else the launcher put
+    in the child's environment. Pinning only on a reroute was a real hole: an
+    operator with `CLAUDE_CODE_SHELL=/bin/zsh` exported and a routable `SHELL`
+    would have had the canary measured through the good shell while every
+    Bash tool command ran in `/bin/zsh` — recorded veto-live, no veto in
+    force. `ah agent record` has no environment allowlist on macOS
+    (`SANDBOX_RUNTIME_PARENT_ENV_VARS` is Linux-only), so the ambient value is
+    inherited verbatim unless it is overwritten;
+  - **refuses a candidate whose path Claude Code's substring rule would
+    ignore**: a shell Agent Harbor measured the veto through but the agent
+    then does not use would be worse than no routing at all.
+
+  **When the shell cannot be measured at all, the session is not armed.** Two
+  inputs can move the agent's commands after the measurement, and both are
+  checked before anything else:
+  - **`CLAUDE_CODE_SHELL_PREFIX`.** Measured on 2.1.272 by driving the real
+    binary with a recording wrapper: _every_ Bash tool command (and Claude
+    Code's own hook commands) is handed to the prefix program as a single
+    argument — the shell runs `'<prefix>' '<command>'` — so the prefix, not
+    the shell, executes the agent's work. A prefix naming a SIP-restricted
+    image (`/usr/bin/sandbox-exec` being the obvious one) drops `DYLD_*` and
+    everything below it escapes the veto, and even an unrestricted wrapper is
+    an arbitrary program that may scrub the environment or re-exec. Agent
+    Harbor does not set it and does not try to route through it: a session
+    whose environment carries a non-blank prefix is not armed, and the log
+    says so. (A blank one is ignored, exactly as Claude Code ignores it.)
+  - **A Claude Code settings document.** Measured on 2.1.272: a project
+    `.claude/settings.json` with `{"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}`
+    **beat** both `CLAUDE_CODE_SHELL` and `SHELL` in the process environment
+    — the Bash tool ran `/bin/zsh`. Agent Harbor cannot win that from the
+    environment and must not edit an operator's settings file, so a session
+    is not armed when any settings source Claude Code merges **and Agent
+    Harbor can read** pins `SHELL`, `CLAUDE_CODE_SHELL` or
+    `CLAUDE_CODE_SHELL_PREFIX` in its `env` block. The qualifier is not
+    hedging: one of the sources is a _cache_ of what a server delivered, and
+    the part of it that has not been cached yet is named below and in
+    § Coverage gaps rather than claimed.
+    Those three are the whole key set: `bys` reads no other name, and the
+    override it is given is used as an absolute path tested with
+    `accessSync(X_OK)`, so there is no indirect pin through `env.PATH`.
+
+    The sources are enumerated **once**, in
+    `ah_recorder::claude_code_settings`, and shared with
+    `ah_agents::claude_code::session_verify`, which asks a different question
+    (is `claude` itself routed elsewhere?) of the same documents under the
+    same fail-closed rules. Only the key test differs. A second, thinner copy
+    of this list is how a source goes missing from one of them, which is
+    exactly how this gap was reopened once already.
+
+    | Claude Code's name      | What is read                                                                                                                                                                                                                                                               |
+    | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+    | remote managed settings | `<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json` — the cache of the settings the server delivered. The **highest** administrator tier, above the next two. `CLAUDE_CODE_REMOTE_SETTINGS_PATH` is read **as well as** this path, never instead of it (see below) |
+    | `policySettings`        | `<managed dir>/managed-settings.json`, **and every `*.json` in `<managed dir>/managed-settings.d`** (sorted, files or symlinks, dotfiles skipped). The managed dir is `/Library/Application Support/ClaudeCode`, `/etc/claude-code` or the two Windows locations           |
+    | macOS MDM               | the `com.anthropic.claudecode` preference domain under `/Library/Managed Preferences`, and the same file in **each per-user directory**, converted with `plutil`                                                                                                           |
+    | `userSettings`          | `<CLAUDE_CONFIG_DIR or $HOME/.claude>/settings.json`, or **`cowork_settings.json`** under `CLAUDE_CODE_USE_COWORK_PLUGINS`                                                                                                                                                 |
+    | `projectSettings`       | `<cwd>/.claude/settings.json` — the **agent's cwd**, which `ah agent record --repo <dir>` run from elsewhere makes a different directory from the workspace root                                                                                                           |
+    | `localSettings`         | `<git root, else cwd>/.claude/settings.local.json`, plus the second cwd-rooted one Claude Code adds when the git root differs                                                                                                                                              |
+    | `flagSettings`          | `--settings`, a file path or inline JSON                                                                                                                                                                                                                                   |
+
+    A source that exists but cannot be read, **listed**, parsed or converted
+    counts as pinning: "could not look" is not "nothing is there". That
+    applies to the drop-in and per-user directories as directories, not only
+    to the documents in them. A source whose **path cannot be worked out at
+    all** counts as pinning for the same reason, one step earlier — see the
+    next paragraph.
+
+    **`<CLAUDE_CONFIG_DIR or $HOME/.claude>` is shorthand.** Two rows above
+    use it, and the long form decides whether those two documents are found.
+    It is Claude Code's `be()`, read out of the 2.1.272 bundle as
+    `(s() ?? join(homedir(), ".claude")).normalize("NFC")` where `s()` is the
+    bare `process.env.CLAUDE_CONFIG_DIR`. Three of its cases are not what the
+    shorthand suggests, and Agent Harbor reproduces each of them in
+    `ah_recorder::claude_code_settings::config_dir`:
+    - an **empty** `CLAUDE_CONFIG_DIR` is a value, not an absence — `??` only
+      falls through on null/undefined, so `be()` is `""`, `join("", …)` is a
+      bare file name, and both documents move to the **agent's cwd** (not to
+      the home directory);
+    - an **empty or unset** `HOME` does not mean "no document". Claude Code
+      2.1.272 is a Bun 1.4.3 executable, and Bun's POSIX `os.homedir()` takes
+      `HOME` only when it is set and non-empty and otherwise reads
+      `getpwuid_r(geteuid()).pw_dir`. A session with no `HOME` still has a
+      user settings document and a remote-settings cache, in the **passwd**
+      home;
+    - when the passwd lookup also fails, `be()` throws and there is no
+      directory at all. Agent Harbor reports that as an obstacle rather than
+      as an absence: if it cannot say where Claude Code will read its
+      settings from, it cannot say the shell is not pinned there, and the
+      session is not armed.
+
+    This is a _runtime_ property as well as a Claude Code one, so it is
+    recorded with the runtime: Node's `os.homedir()` is libuv's
+    `uv_os_homedir`, whose `HOME` lookup succeeds on an empty string, so a
+    Claude Code rebuilt on Node would put the empty-`HOME` case on the cwd
+    instead of in the passwd home. The drift guard
+    (`the_configuration_directory_is_still_resolved_the_way_this_module_resolves_it`)
+    reads the shape of `be()` out of the pinned binary — the bare
+    `process.env` accessor, the `??`, and the `.claude` joined onto the
+    module's `homedir` import — and fails when any of the three changes.
+
+    **Why the remote source is in the list, measured on 2.1.272.** Claude
+    Code fetches "remote managed settings" from `/api/claude_code/settings`
+    and caches them in the file above. There is per-key filtering on that
+    path — `policyHelper` is never honoured from remote, and
+    `spinnerTipsOverride.tipsFile` is ignored from it — so whether `env`
+    survives it had to be read rather than assumed. It does, at every step:
+    the disk read (`Hu` → `Fu` → `ifn`) strips only `$`-prefixed keys other
+    than `$schema`; an **unverified** payload is narrowed by `si`, an
+    `omitBy` over one denylist (`oi`) of proxy, endpoint, credential and
+    config-home names that contains none of the three shell keys; a
+    **verified** payload (`FR` → `ri`) skips `si` and is served raw; `C5`
+    places the result at tier 0, above the MDM plist and
+    `managed-settings.json`, and `za` unions the admin tiers' `env` per key
+    (`Ua`) with tier 0 winning, so a remote pin beats an administrator's own
+    file; `$Mr` merges `policySettings` last of all sources; and
+    `applyConfigEnvironmentVariables` copies its `env` into `process.env`
+    through `filterSettingsEnv`, whose drop sets (`k`, `x`, `J`, `z`, and the
+    project-scope set `b`) hold none of the three. The early "safe" pass
+    applies `userSettings`, `flagSettings` and `policySettings` wholesale
+    (gated only by `vr`); the `XKe` benign-key filter is the **later** pass
+    over `qo()`, and none of the three is in that benign set (`_l`) either —
+    so neither pass is a filter on them. From there `bys` reads `CLAUDE_CODE_SHELL`
+    then `SHELL`, and the Bash tool wraps with `CLAUDE_CODE_SHELL_PREFIX`.
+    An env-only payload also needs no approval in the managed-settings
+    security dialog: the consent gate (`qr` → `Hr`) fires on policy helpers,
+    marketplaces and payload slots, and `seedFromDisk` consents an env-only
+    payload unconditionally.
+
+    **Both declared overrides are dead in 2.1.272, and the live path is the
+    default.** `FV()` is `vw() ?? join(be(), "remote-settings.json")` and
+    `vw` is `function vw(){return}`, so `CLAUDE_CODE_REMOTE_SETTINGS_PATH`
+    relocates nothing: Claude Code always reads the default path.
+    `CLAUDE_CODE_MOCK_REMOTE_SETTINGS` is deader still — its three
+    occurrences in the bundle are the env-registry entry
+    (`CLAUDE_CODE_MOCK_REMOTE_SETTINGS:()=>wL`), the typed accessor
+    `wL = I.str()` and membership in the `si` denylist `oi`; nothing reads
+    it. Agent Harbor therefore enumerates the override path **in addition
+    to** the default and never instead of it. Checking only the override
+    would check a file Claude Code does not read and skip the one it does,
+    so an exported `CLAUDE_CODE_REMOTE_SETTINGS_PATH` — or one passed with
+    `ah agent record -e` — would blind the check and arm a session
+    veto-dead. Nobody should point that variable at an empty or absent file
+    expecting it to disable remote settings; it does not.
+
+    **What the cache cannot tell us.** The cache is written _after_ a fetch
+    succeeds, so settings the server has delivered but that have never been
+    cached are not on this machine at arm time. There is no local artefact to
+    read and no switch that turns the fetch off: 2.1.272 has no
+    `CLAUDE_CODE_DISABLE_REMOTE_SETTINGS`, and neither declared override is
+    live, so Agent Harbor cannot point the fetch at an empty file either.
+    Failing closed at arm time would mean refusing every session on every
+    machine signed in to a first-party account, cache or no cache, which is a
+    defence nobody would leave switched on. It is a named residual in
+    § Coverage gaps, not a covered case.
+
+    **A second channel that would make the cache go stale, currently
+    inert.** The save function `oe(e, n, s)` has a branch under
+    `if (N() && n !== undefined && !vw())` that writes the payload to the v5
+    **storage backend**, calls only `ape(FV(), s)` — the
+    `remote-settings.json.signature.json` sidecar, **not** the settings file
+    — and returns; `Fu()` correspondingly prefers `qn()?.content` over the
+    file. On that branch the file Agent Harbor reads is never written: it
+    goes stale, or never appears, while Claude Code serves the payload from
+    the backend. It is unreachable in 2.1.272 because the only thing that
+    can supply that backend is a stub: the chunk re-exports `Bdn` under its
+    own name, `tryCreateV5Backend`, and its whole body is
+    `function Bdn(){if(!N())return;return}` — `undefined` on both paths.
+    `pinStorageV5FromEnv` (`Iqn`, called with no argument from the CLI
+    entry) takes it as its default provider, so `n` is `undefined` whatever
+    the run-time pin `N()` says, and `cgt` returns early with "storage prime
+    skipped". Every literal it needs is already in the binary, so the drift
+    guard below would stay green through that switch — which is why it is
+    written down rather than left to be rediscovered, with
+    `tryCreateV5Backend` growing a body the thing to re-check.
+
+    **Keeping the list honest against a future Claude Code.**
+    `crates/ah-recorder/tests/claude_code_settings_sources.rs` reads the
+    version-pinned `claude` binary and fails when the marker of any source
+    above is no longer in it, so a renamed or removed source breaks the build
+    rather than the guarantee. It cannot catch an _added_ source — a new file
+    leaves a literal nobody is looking for — and it cannot catch a path that
+    is **already in the binary and merely switches on**, of which the remote
+    cache's storage-backend branch above is a live example: every literal it
+    needs is present today, so the guard stays green the day it becomes
+    reachable. Both limits need a person reading the changelog, which is why
+    the module cites Claude Code's own function names (`zAe`, `x2t`, `to`,
+    `Pm`, `Nm`, `ame`, and `A5`/`FR`/`Hu`/`FV`/`oe` for the remote cache) for
+    whoever re-derives the list against the next version.
+
+  Both surfaces of the gate inherit this. The MCP permission-prompt tool is a
+  _reader_ of the self-test record, and the recorder is the only party that
+  writes one, so a session the recorder refused to arm cannot be seen as
+  veto-live there either.
+
+  **The rejected alternative: the EndpointSecurity `AUTH_EXEC` path**
+  ([Static-Binary-Command-Interception.md](Static-Binary-Command-Interception.md)
+  Tier 3, `crates/ah-es-observer`). It can deny an exec SIP-on and needs no
+  shell cooperation, but it is not available in the posture `ah` runs in:
+  an ES client needs the Apple-granted
+  `com.apple.developer.endpoint-security.client` provisioning entitlement,
+  **root**, and Full Disk Access. Measured on this host (macOS 26.5.1,
+  arm64): the cargo-built `ah-es-observer` carries no entitlements at all and
+  `es_new_client` fails with `ES_NEW_CLIENT_RESULT_ERR_NOT_PRIVILEGED` for an
+  ordinary user. The self-signed substitute the crate documents
+  (`scripts/sign-es-observer.sh`) needs SIP **off** plus
+  `amfi_get_out_of_my_way` — so on the very hosts where the shell gap exists
+  (SIP on) it is the route that is unavailable, while the shell routing works
+  in both states. It also only allows or denies against the shared
+  command-trace **allowlist**, not against this spec's removal policy, so
+  adopting it would mean a second authority for the same decision. Tier 3
+  remains the right answer for a DYLD-immune _agent_ binary, which is a
+  different problem from the agent's shell.
+
+  **What is still not closed.** The routing is applied on macOS only. On
+  Linux every shell carries the veto, so a `SHELL=/bin/sh` session whose
+  agent silently uses `bash` instead costs the self-test its _precision_ (it
+  measured a sibling shell) but not the protection; moving every such session
+  onto `bash` for no safety gain was judged the worse trade, and the
+  imprecision is recorded here rather than fixed. A macOS host with no
+  unrestricted `bash` or `zsh` anywhere on `PATH`,
+  `/usr/local/bin` or `/opt/homebrew/bin` has no veto: the session is not
+  armed, every safety prompt parks, and the log names every candidate and why
+  it was refused.
+
+- **Remote managed settings the server has delivered but not yet cached.**
+  Measured on 2.1.272 (see § "Why the remote source is in the list"): an
+  `env` block fetched from `/api/claude_code/settings` is honoured in full
+  and outranks every local settings file, so it can pin `SHELL`,
+  `CLAUDE_CODE_SHELL` or `CLAUDE_CODE_SHELL_PREFIX` and leave a session
+  recorded veto-live while the agent's commands run through a shell the veto
+  is not loaded into. Agent Harbor reads the **cache** of that payload
+  (`<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json`) as a settings
+  source and refuses to arm on it, under the same fail-closed rules as the
+  files. What it cannot see is a payload that has never been cached: the
+  cache is written after a fetch succeeds, so a first-ever fetch in an
+  already-armed session can install a pin that was nowhere on disk when the
+  session was measured. There is nothing local to read and nothing to switch
+  off (2.1.272 has no `CLAUDE_CODE_DISABLE_REMOTE_SETTINGS`, and
+  `CLAUDE_CODE_REMOTE_SETTINGS_PATH`'s reader is the stub
+  `function vw(){return}`), and the only way to fail closed on it would be to
+  refuse every session on every first-party-authenticated machine. **What
+  would settle it,** either of two routes. (a) A Claude Code that lets a
+  caller disable the remote fetch or pin it to a local file — then Agent
+  Harbor points it at an empty document and the gap closes, with `vw` and
+  `tryCreateV5Backend` growing bodies the thing to re-check each version. (b) Narrow
+  the window instead of closing it: re-check mid-session and **disarm**
+  rather than only deciding at arm time. The bundle offers a better signal
+  than the settings file for this — `ape(FV(), …)` rewrites
+  `remote-settings.json.signature.json` on every successful fetch **and on a
+  304 Not Modified** (`d9e(s,{verified:!0}), await ape(FV(), h.signature)`),
+  so the sidecar's mtime is a "a fetch happened" edge even when the content
+  is unchanged. Polling that sidecar alongside the cache and disarming the
+  safety-prompt answering on a pin turns "invisible forever" into "invisible
+  for at most one polling interval". Neither is implemented here. The
+  milestone's Outstanding Tasks carries both.
 - **Static binaries** and binaries that issue `unlink`/`rmdir` syscalls
   without exec (a Python `shutil.rmtree`, a build tool) are not seen by an
   exec check. The filesystem sandbox is the protection there.
@@ -232,6 +858,14 @@ file. `ah_recorder::enforcement_self_test` runs it,
 `record_on_session` writes the outcome and its reason into the session's state
 directory, and `session_is_veto_live` is what the gate below asks — false for a
 session with no record, an unreadable record, or a negative one.
+
+**The shell is judged before the canary is run.** A shell the shim is not
+loaded into (§ Coverage gaps, macOS SIP) is reported as not veto-live
+_without the canary being run at all_: there is nothing to learn from running
+it — such a shell meets no veto by construction — and running it is the one
+way the self-test can lose a file. The reason is recorded in
+`SelfTestOutcome::shell_rejection`, so a parked prompt can say which shell was
+refused and why.
 
 ## Auto-accepting safety prompts
 
@@ -443,6 +1077,21 @@ appear only in cases that run with all seven layers.
   mode is a refusal of legitimate commands rather than a leak.
 - The coverage gaps: a SIP-protected shell on macOS, a static binary, a
   Python `shutil.rmtree`, each showing which layer stops it.
+- The **agent's own `find`**, which is not the host's: a test that runs the
+  `find` shadow function out of this host's Claude Code shell snapshot
+  through a veto-carrying shell and requires the walk to be refused, with
+  the control that removing the shim lets the same command delete its nonce
+  file in-process — no `rm`, no second exec
+  (`the_agents_own_find_is_claude_codes_bfs_and_the_veto_classifies_it`,
+  `crates/ah-recorder/tests/enforcement_self_test.rs`). An end-to-end row
+  that spawns `/usr/bin/find` itself proves the veto over a `find` the agent
+  never runs, which is why M-S4's set must drive `find … -delete` through
+  the agent's own Bash tool.
+- A removal behind a **wrapper**, refused at the wrapper's own exec — the
+  refusal line carries the wrapper's argv, which can only happen at the
+  first one — with a wrapper the classifier does not know as the control
+  that measures what the second exec is worth
+  (`a_wrapped_removal_is_refused_at_the_wrappers_own_exec`, same file).
 
 ## Related specs
 

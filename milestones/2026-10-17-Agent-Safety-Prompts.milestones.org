@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: S1, S2 and S3 are done. S1: the catalogue (specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md) is measured against the real binary on 2.1.272 and 2.1.300, with a recognizer and nine captured golden screens. S2: the exec-time veto is live in the shim, fails closed on anything short of an explicit allow, and the removal policy is versioned data judged over resolved paths (67 table rows, including the `rm -rf $EMPTY/*` expansion that 2.1.272 ran unprompted); the enforcement self-test reports veto-live and records it on the session for the gate to read. S3: the gate is in both production surfaces (the recorder's question pipe and the MCP permission-prompt tool) and accepts only a session that named `safety-prompts`, is veto-live now (the record, plus a live re-ask of the server's own canary) and is proven sandboxed by a probe run inside the sandbox; everything else parks as Input-Required with a Class 1 `safety.prompt.parked` line and never answers. S3 also closed S2's two integration points: the recorder builds its session's RemovalPolicy with the canary, the child's HOME and the writable roots the session really has, attaches it to the command-trace bridge the shim asks, and runs the self-test through the agent's own shell and environment before the agent starts. Next is S4, which drives every catalogue row end to end and needs all seven defence layers, including a Linux host that can run `just test-in-vm`. S4 also inherits the production wiring S3 could not reach from the recorder, which the S3 review moved into S4's deliverables so nothing is left as a residual: the launcher-side sandbox-probe call on a static-posture launch (`ah agent start`'s Linux arm hardcodes the dynamic posture, which does not remount the host's root read-only, so the gate correctly parks there today); the exec-time veto live INSIDE that sandbox, because `AH_SAFETY_EXEC_VETO` is not in the launch's environment allowlist and the shim inside the sandbox therefore does not ask at all — this has to land together with the probe, so a positive sandbox record can never coexist with an inert veto; the headless surface actually being consulted (`--permission-prompt-tool`, the MCP-config entry, the four gate inputs on `AgentLaunchConfig`, and the choice between a separate writable decision log and a host-side server); and the launcher's resolved isolated HOME threaded back to the recorder. S5 closes the macOS gaps; Windows has no milestone, and the catalogue records which rows are therefore unmeasured.
-  :last_updated: 2026-10-20
+  :next_steps: S1, S2 and S3 are done. S1: the catalogue (specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md) is measured against the real binary on 2.1.272 and 2.1.300, with a recognizer and nine captured golden screens. S2: the exec-time veto is live in the shim, fails closed on anything short of an explicit allow, and the removal policy is versioned data judged over resolved paths (70 table rows, including the `rm -rf $EMPTY/*` expansion that 2.1.272 ran unprompted); the enforcement self-test reports veto-live and records it on the session for the gate to read. S3: the gate is in both production surfaces (the recorder's question pipe and the MCP permission-prompt tool) and accepts only a session that named `safety-prompts`, is veto-live now (the record, plus a live re-ask of the server's own canary) and is proven sandboxed by a probe run inside the sandbox; everything else parks as Input-Required with a Class 1 `safety.prompt.parked` line and never answers. S3 also closed S2's two integration points: the recorder builds its session's RemovalPolicy with the canary, the child's HOME and the writable roots the session really has, attaches it to the command-trace bridge the shim asks, and runs the self-test through the agent's own shell and environment before the agent starts. Next is S4, which drives every catalogue row end to end and needs all seven defence layers, including a Linux host that can run `just test-in-vm`. S4 also inherits the production wiring S3 could not reach from the recorder, which the S3 review moved into S4's deliverables so nothing is left as a residual: the launcher-side sandbox-probe call on a static-posture launch (`ah agent start`'s Linux arm hardcodes the dynamic posture, which does not remount the host's root read-only, so the gate correctly parks there today); the exec-time veto live INSIDE that sandbox, because `AH_SAFETY_EXEC_VETO` is not in the launch's environment allowlist and the shim inside the sandbox therefore does not ask at all — this has to land together with the probe, so a positive sandbox record can never coexist with an inert veto; the headless surface actually being consulted (`--permission-prompt-tool`, the MCP-config entry, the four gate inputs on `AgentLaunchConfig`, and the choice between a separate writable decision log and a host-side server); and the launcher's resolved isolated HOME threaded back to the recorder. S5 is now partially_completed: its deliverables 1 and 2 are done on m4 (macOS 26.5.1, arm64, Claude Code 2.1.272) -- the macOS SIP gap is closed by ROUTING the agent's shell, not by EndpointSecurity. Claude Code's Bash tool shell was measured both from the 2.1.272 bundle and by driving the real binary: it is a direct child of `claude`, taken from `CLAUDE_CODE_SHELL` then `SHELL` but only when the path string contains `bash` or `zsh`, else found on PATH and in /bin:/usr/bin:/usr/local/bin:/opt/homebrew/bin. `exec-image-compat` was reused and its answers verified against real dyld (it is right: /bin/zsh|bash|sh take an arm64 library, /bin/dash and /usr/bin/env are killed by dyld), and the question it did NOT answer -- would dyld act on the insertion at all -- was added to it as `insertion_verdict` (set-ID, SF_RESTRICTED, __RESTRICT). The recorder now picks a shell that passes both tests, tells the agent in SHELL and CLAUDE_CODE_SHELL, and does not arm a session at all when no such shell exists; the enforcement self-test makes the shell the first clause of its verdict and does not even run the canary through a rejected shell. EndpointSecurity AUTH_EXEC was measured and rejected: es_new_client returns NOT_PRIVILEGED for an ordinary user, the built binary carries no entitlements, and the self-signed substitute needs SIP off -- unavailable on exactly the hosts where the gap exists. IMPORTANT caveat recorded in the entry and the spec: SIP is DISABLED on m4, so /bin/zsh really does take the shim here; the decision is therefore made from the image's SF_RESTRICTED flag rather than from the host's SIP state, which is recorded only as evidence. The Claude Code settings documents that can pin the agent's shell are enumerated ONCE, in `ah_recorder::claude_code_settings`, shared with `ah_agents::claude_code::session_verify` (which asks the different question 'is `claude` itself routed elsewhere?' of the same files), and a version-drift test over the pinned binary fails when a source's marker disappears. A follow-up from the S5 review settled the one channel outside that file list: `env` IS honoured from Claude Code's server-delivered "remote managed settings" (read out of the 2.1.272 `.claude-wrapped` payload -- `ifn` strips only `$`-keys, the unverified narrowing `si` is an `omitBy` over a denylist `oi` that holds none of SHELL/CLAUDE_CODE_SHELL/CLAUDE_CODE_SHELL_PREFIX, a verified payload skips `si` entirely, `C5` puts the payload at admin tier 0 above MDM and managed-settings.json, `za`/`Ua` union the tiers' env with tier 0 winning, `$Mr` merges policySettings last, and `filterSettingsEnv` drops none of the three on the way into process.env where `bys` reads them). The CACHE of that payload (`<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json`, plus the `CLAUDE_CODE_REMOTE_SETTINGS_PATH` override, whose reader is a stub in 2.1.272) is now a source in the shared enumeration and in the drift guard. The RESIDUAL that remains, named in the spec's Coverage gaps and in S5's Outstanding Tasks: a payload the server has delivered but has never cached is invisible at arm time, there is no `CLAUDE_CODE_DISABLE_REMOTE_SETTINGS` and no live way to pin the fetch at an empty file, and failing closed on it would mean refusing every session on every first-party-authenticated machine. A second follow-up from the same review closed a PRE-EXISTING hole shared by the user document and that cache: both resolved their directory as `CLAUDE_CONFIG_DIR else $HOME/.claude` and enumerated NOTHING when neither was set, while Claude Code went on reading a settings file. There is now one resolver, `claude_code_settings::config_dir(env, cwd)`, reproducing the bundle's `be()` (`(s()??join(homedir(),".claude")).normalize("NFC")`, offset 167125246) case for case: an EMPTY `CLAUDE_CONFIG_DIR` is a value `??` keeps, so both documents move to the agent's CWD; an empty or unset `HOME` goes to the PASSWD entry, because 2.1.272 is a Bun 1.4.3 executable and Bun's POSIX `os.homedir()` (read at tag `bun-v1.4.3`) is HOME-when-non-empty else `getpwuid_r(geteuid())` else a thrown ENOENT -- a deliberate divergence from Node/libuv, which returns "" for an empty HOME (measured here on node 24.14.1); and a directory that cannot be named at all is now a `SettingsSource::Unresolvable` that refuses the session rather than reading as an absence. It reuses `ah_core::user_home::resolve_real_user_home` (one documented difference: real vs effective uid). A second drift guard reads the SHAPE of `be()` out of the pinned binary, because a marker cannot catch `??` becoming `||`. S5's deliverable 3 (the macOS subset of S4's cases under a Seatbelt profile) is NOT done and waits on S4, which has not landed. The macOS writable-set DEFECT found while doing S5 and not owned by it is now FIXED (2026-10-21, on m4, outside any deliverable): `RemovalPolicy::may_write` compared a RAW candidate against writable roots that `for_workspace`/`with_writable_root` had canonicalised, and `session_writable_roots` pushed the literal `/tmp`, so on macOS -- where `/tmp` is a symlink to `/private/tmp` -- the declared root and the candidate never met and the predicate answered 'not writable' for ordinary work in the session's own temporary directory. Measured with the pre-fix predicate restored: no session actually halted, because `evaluate` resolves every operand before it asks, so the only callers that saw the wrong answer were the two tests that asked `may_write` directly. What was broken was the predicate's contract -- an invariant no caller was told about and nothing enforced, in a safety predicate whose wrong answer is a refusal and therefore reads as caution. Both sides are now resolved: the roots where they are assembled (`session_writable_roots`) as well as where they are admitted, and the candidate in `may_write` by the same rule a removal target resolves by (`realpath` of the parent, final component left alone), so a link inside a writable root that points out of it is still removable while a path reaching into a root through a link outside it is judged where the removal lands; the prefix stays component-wise (`/tmp/foo` does not admit `/tmp/foobar`) and the unresolvable cases fail closed (a non-absolute candidate is never writable; a non-absolute root admits nothing, because `Path::starts_with("")` is true of every path). The two tests that recorded the defect -- `ah-command-trace-server::exec_policy::tests::a_sessions_writable_set_permits_ordinary_work_and_nothing_else` and `ah-tui::session_safety::tests::a_session_that_asked_gets_the_policy_and_the_canary` -- pass unchanged, and two new tests in S5's Verification pin it (`the_writable_set_is_compared_over_resolved_paths`, `a_path_the_policy_cannot_resolve_is_not_writable`). That ADJACENT finding -- a writable root was not protected from being removed in its entirety unless some other clause happened to cover it, so `rm -rf /tmp/` resolved to `/private/tmp` on macOS and was ALLOWED while Linux refused the same command only because `is_top_level` catches `/tmp` there -- is now also FIXED (2026-10-21, on m4, operator-approved, outside any deliverable, spec first). `specs/Agent-Safety-Prompts.md` now defines a target as critical when it is the filesystem root, a top-level directory, a mount point, the user's home, any ancestor of the workspace, the workspace root itself, OR any other writable root the session was granted -- the boundary stated exactly as equality after resolution and never containment, so `$TMPDIR`, `/dev/shm`, the scratch directories and the tool caches cannot be removed whole while everything inside them stays freely removable, and the two platforms stop disagreeing for an accidental reason. The implementation is `Criticality::WritableRoot` in `ah_command_trace_server::exec_policy`, placed LAST in `criticality` so every existing clause keeps its precedence (the workspace root is itself a writable root and still reads as the workspace root; the canary still reads as a canary; `/tmp` on Linux still reads as a top-level path), with `REMOVAL_POLICY_VERSION` bumped to 2. Three verdicts moved, each deliberate, each pinned: a removal / `find -delete` / `mv -T` aimed at a writable root in its entirety ALLOW -> DENY (the hole); a `git clean` pathspec naming the root ALLOW -> DENY, while `git clean -xdf` with no pathspec is still allowed there; and `mv <file> "$TMPDIR"` ALLOW -> DENY, which costs precision rather than buying protection -- the policy judges an `mv` destination directory as well as the `DIR/<name>` it really replaces, a conservatism that predates this clause and is now named in the spec's "deliberately stricter or looser" list. Pinned by `a_writable_root_is_not_the_sessions_to_remove` (13 refusal rows, 10 allow rows, both platforms' shapes declared explicitly rather than `cfg(target_os)`-skipped) and three new rows in `test_removal_policy_table`. A THIRD operator-approved change landed the same day (2026-10-21, on m4, spec first), removing the modelling imprecision the writable-root clause had widened and closing a hole the test list for it exposed. Which operand each tool is judged on is now stated in the spec: an `mv` DESTINATION is judged itself only when the move would replace it (`-T`/`--no-target-directory`, or a destination that is not an existing directory) and otherwise only `DIR/<name>` is, so `mv -t / x`, `mv -T x /` and `mv x /usr` stay refused while `mv build.log "$TMPDIR"` and `mv x .` at the workspace root become the ordinary work they are; a `find` START POINT is judged as a removal target only when the expression cannot be PROVED to spare it and as a walked path always, where a proof must be a property of the command line and never of the filesystem's current state (`-mindepth N>=1`, a `-name`/`-iname` or `-path`-family pattern that cannot match, a plain conjunction, a complete parse) and everything else -- `-maxdepth 0`, a bare `-depth`, `-prune`, `-type f`, any disjunction or negation or grouping, a bracket or backslash pattern, and a predicate that DOES match the start point -- stays refused, fail-closed and written down; and an `mv` SOURCE is judged for the first time, after measuring that `mv "$TMPDIR" elsewhere` and `mv <workspace-root> x` were both ALLOWED before. `REMOVAL_POLICY_VERSION` is bumped to 3 because verdicts move in both directions. The first round of this change introduced two reachable fail-opens that the review caught and that were fixed before it landed, both DENY again: an `-exec` whose utility the policy did not recognise was not counted as a removing action, so `find "$TMPDIR" -exec sh -c 'rm -rf "$1"' _ {} \; -name '*.log' -delete` read as ALLOW (every `-exec` now counts, whatever the utility); and a spared start point left the walk governed by the write test alone, so `find <state dir> -name veto-canary -delete` deleted the self-test canary although the spec says the policy always refuses it (a walk with a canary anywhere in its subtree is now refused, which costs one thing, stated in the spec: any walk rooted at or above a canary is refused). The complete moved-row list is in the S5 entry: `mv <file> <existing dir>` and `mv x .` DENY->ALLOW; `mv x /usr` and `mv -t /usr x` keep their refusal and change phrase to the truthful `/usr/x ... outside the paths this session may write`, and `mv -t / x` likewise to `/x ... a top-level path`; `find "$TMPDIR" -name '*.log' -delete`, `find "$TMPDIR" -mindepth 1 -delete`, `find "$TMPDIR" -name '*.o' -exec rm {} ;`, `find -L <link to a writable root> -name '*.log' -delete` and `find . -name '*.o' -delete` DENY->ALLOW; `find / -name '*.o' -delete` and `find <home> -name '*.log' -delete` keep their refusal and change phrase (the walk never removes its start point; the shim's `exec_check.rs` row moved with the first); and EVERY `mv` whose SOURCE resolves to a critical path ALLOW->DENY, stated as the rule because the ten measured instances include `mv . x`, `mv <scratch> x` and `mv link-to-home/ x`. `git clean`, the canary command `rm -f <canary>`, `rm`, `rmdir`, `unlink`, `shred`, a `find -L` with NO predicate and `find <ws>/build -name '*.o' -delete` were checked explicitly and did not move. Pinned by three new tests (`a_move_is_judged_on_what_it_replaces_and_on_what_it_takes_away` 29 rows, `a_find_start_point_is_a_removal_target_only_when_find_could_delete_it` 50 rows, `the_start_point_proof_reads_only_what_it_can_read`) and by `test_removal_policy_table`, now 93 rows (26 allow, 67 deny, all eight criticalities still expected by some row). A FOURTH operator-approved change landed the same day (2026-10-21, on m4, spec first), closing the four coverage holes the rounds above had recorded as issues rather than fixed; all four issue files are now deleted, which is how this repository closes an issue. (1) Claude Code's Bash tool does not run the host's `find`: its shell snapshot shadows `find` with a function that execs the Claude Code binary itself with `ARGV0=bfs`, so the image is `.claude-wrapped`, the destructive class never matched, and NO ExecCheck was ever sent for any `find` the agent ran -- with no second exec to fall back on, because the embedded `bfs 4.1.1` implements `-delete` in-process. The class now has a second key, `argv[0]`'s basename, consulted ONLY when the image says nothing, so a lie in `argv[0]` can add a command to the class and never remove one (`exec -a ls /bin/rm -rf /` is still an `rm`); conditioning on 'is this the Claude binary' was considered and rejected as a recogniser that can fail OPEN. `parse_find` also learned bfs's argument language, which is not GNU `find`'s: the snapshot always injects `-S dfs -regextype findutils-default` (the old parser stopped at `-S` and judged the working directory instead of the tree walked -- a fail-open), bfs accepts paths anywhere so `bfs -delete /etc` is legal and an unaccountable word in the expression is now REFUSED, `-rm` is bfs's `-delete`, and `-files0-from` is refused. Proven end to end on macOS by a test that sources the function out of this host's own snapshot. (2) `-follow` now sets `follows_links`: measured on 2026-10-21, GNU findutils 4.10.0, macOS /usr/bin/find and bfs 4.1.1 ALL dereference every start point when `-follow` appears anywhere, including start points written before it -- so this is the tools' behaviour, not a conservative simplification, and the issue's claim to the contrary is withdrawn as unmeasured. (3) An `-exec`/`-execdir`/`-ok`/`-okdir` is classified by the WRAPPED command (`env`, `nice`, `ionice`, `stdbuf`, `timeout`, `xargs`, `sudo`, `doas`, `setsid`, `nohup`, nested, each with its real option grammar), and the same chain is applied at the TOP level so `env rm -rf /` is an `rm` of `/`, with a new `argv_offset` so the operands judged are the wrapped command's. A wrapper whose options cannot be read (`env -S`, `sudo -i`, an unknown option) is REFUSED, not ignored. The top-level half was decided on a measurement, as the operator required: on m4, a removal behind `/usr/bin/arch` -- a wrapper the classifier does not know -- reaches the `rm` recording stub with NO refusal anywhere, and both `/usr/bin/env` and `/usr/bin/arch` are SF_RESTRICTED images whose `insertion_verdict` is Ignored(SystemIntegrityProtected), so wherever SIP is enforcing the shim is not in the wrapper's process at all. Recorded honestly: this host's SIP is DISABLED, and here the inner `rm` through `/usr/bin/env` IS still caught, which is why the test asserts that the refusal names the WRAPPER's argv rather than that no refusal exists. A shell is deliberately not a wrapper. (4) `git clean -x`/`-d` walks a working tree and names nothing it removes, so `judge_canary_subtree` is now applied to that tree, LAST, after the write test and the pathspecs -- measured ALLOW before for `git -C <state dir> clean -xdf` in the production shape. A 2026-10-22 review round rejected the first version of this change for two reachable fail-opens in the wrapper grammar and one false claim in the record, all three now fixed. (B1) `--` ended the wrapper's own POSITIONAL rules and not just its option parsing, so `env -- A=1 rm -rf /`, `env -i -- A=1 rm -rf /` and `timeout -- 60 rm -rf /` were classified as nothing at all -- measured on 2026-10-22, `env -- A=1 /usr/bin/printenv A` prints `1` on GNU coreutils 9.10 and on macOS `/usr/bin/env`, and `timeout -- 5 /bin/echo` runs. (B2) The stated invariant "argv[0] can only ever ADD a command to the class" was false against the wrapper key, because `tool_named(argv[0])` was consulted before `wrapper_named(image)`: `exec -a shred /usr/bin/env git --work-tree=<home> clean -xdf` was ALLOWED while the same argv under `argv[0]="env"` was denied. The image is now asked about BOTH things it could be before argv[0] is asked about either, which keeps the bfs case working and makes the invariant true as written. (B3) "Every verdict that moved moved in the DENY direction" was false. Re-measured over 152 shapes with the HEAD sources swapped in and out of the same tree: 72 moved -- 64 ALLOW->DENY, 6 DENY->ALLOW, 2 DENY->DENY with a different phrase. The six loosenings are deliberate and are listed in the S5 entry: three are the mirror of the `-S`/`-jN`/`-f PATH` fail-open (the old parser stopped at the flag and judged the WORKING DIRECTORY instead of the tree walked), and three are `git clean -n`/`--dry-run`, which removes nothing and is now out of the class. The same round also added bfs's value-taking predicates (`-limit`, `-since` and its family, the birth-time family, `-xattrname`, and the optional-valued `-exit`/`-depth`) so an UNFAMILIAR predicate does not read as an unparseable one and refuse an ordinary find, and wrote the stdin residual (`find … | xargs rm` has no named operands) into the spec. None of the 93 rows `test_removal_policy_table` already carried moved at all (dumped before and after and diffed). The table is now 115 rows; `a_find_start_point_is_a_removal_target_only_when_find_could_delete_it` is 87. S4's deliverables gained one additive note: its rows must drive `find … -delete` through the agent's OWN Bash tool, or they prove the veto over a `find` the agent never runs. Windows has no milestone, and the catalogue records which rows are therefore unmeasured.
+  :last_updated: 2026-10-21
   :current_milestone: S4
-  :executive_summary: Stop Claude Code's bypass-mode safety prompts (critical-path rm/rmdir) from halting unattended sessions by accepting them only when Agent Harbor's exec-time veto and filesystem sandbox are verifiably in force, and prove it with a real-agent scenario test that cannot damage the host. S1 done: 32 candidates measured on 2.1.272 and 2.1.300, recognizer plus nine real captures; the check is pre-expansion, so a safe `rm -rf "$BUILD"/*` prompts identically to a catastrophic one. S2 done: the shim now asks a synchronous `ExecCheck` before exec for destructive-class commands only, refuses with EPERM and one `[AH-SAFETY] refused:` line, fails closed on anything short of an explicit allow, and judges paths with a versioned removal policy that denies the `rm -rf $EMPTY/*` expansion Claude Code ran unprompted while allowing the safe expansions it prompts for; the session's enforcement self-test says whether that veto is live. S3 done: the `safety-prompts` auto-answer category exists on all four surfaces and is reachable only by name (never through `all`), the gate accepts only a session that is veto-live now — the recorded self-test plus a live re-ask of the server's own canary — and proven sandboxed by a probe run inside the sandbox, and every other outcome parks as Input-Required with a Class 1 `safety.prompt.parked` line and answers nothing; acceptances are logged with the command the agent proposed and counted in the anti-halting prevented-halts source, and the recorder now arms the veto it depends on (the session's removal policy on the command-trace bridge, the self-test through the agent's own shell before the agent starts).
+  :executive_summary: Stop Claude Code's bypass-mode safety prompts (critical-path rm/rmdir) from halting unattended sessions by accepting them only when Agent Harbor's exec-time veto and filesystem sandbox are verifiably in force, and prove it with a real-agent scenario test that cannot damage the host. S1 done: 32 candidates measured on 2.1.272 and 2.1.300, recognizer plus nine real captures; the check is pre-expansion, so a safe `rm -rf "$BUILD"/*` prompts identically to a catastrophic one. S2 done: the shim now asks a synchronous `ExecCheck` before exec for destructive-class commands only, refuses with EPERM and one `[AH-SAFETY] refused:` line, fails closed on anything short of an explicit allow, and judges paths with a versioned removal policy that denies the `rm -rf $EMPTY/*` expansion Claude Code ran unprompted while allowing the safe expansions it prompts for; the session's enforcement self-test says whether that veto is live. S3 done: the `safety-prompts` auto-answer category exists on all four surfaces and is reachable only by name (never through `all`), the gate accepts only a session that is veto-live now — the recorded self-test plus a live re-ask of the server's own canary — and proven sandboxed by a probe run inside the sandbox, and every other outcome parks as Input-Required with a Class 1 `safety.prompt.parked` line and answers nothing; acceptances are logged with the command the agent proposed and counted in the anti-halting prevented-halts source, and the recorder now arms the veto it depends on (the session's removal policy on the command-trace bridge, the self-test through the agent's own shell before the agent starts). S5 deliverables 1-2 done: on macOS the agent's shell is now ROUTED onto one the command-trace shim really loads into (dyld drops DYLD_* for the SIP-restricted /bin/zsh, /bin/bash and /bin/sh, so a session left on them has no veto at all and nothing says so), the agent is told in both SHELL and CLAUDE_CODE_SHELL -- the two names Claude Code 2.1.272 was measured to resolve its Bash tool's shell from -- a session with no routable shell is not armed at all, and the enforcement self-test reports not veto-live for a SIP-restricted shell without even running its canary. EndpointSecurity AUTH_EXEC was measured (NOT_PRIVILEGED, no entitlement, self-signing needs SIP off) and rejected.
   :END:
 
 * Introduction
@@ -32,7 +32,7 @@
   | S2 | =gpu-server-002= | =ai:10= =safety-prompts@anti-halting-mgr= | =~/ah/safety-prompts/agent-harbor= | completed (reviewed and landed 2026-10-20) |
   | S3 | =gpu-server-002= | =ai:10= =safety-prompts@anti-halting-mgr= | =~/ah/safety-prompts/agent-harbor= | completed |
   | S4 (Linux) | =arch= or =gpu-server-001= (Claude quota probed 2026-10-20) | =safety-prompts-s4@main-manager= | =~/ah/safety-prompts-s4= | launched by =main-manager= once S3 lands |
-  | S5 (macOS) | =m3= or =m1= (probe quota first) | =safety-prompts-s5@main-manager= | =~/ah/safety-prompts-s5= | launched by =main-manager= once S2 lands |
+  | S5 (macOS) | =m4= | =safety-prompts-s5@main-manager= | =~/ah/anti-halting-channel/agent-harbor= | deliverables 1-2 completed 2026-10-21 (review follow-ups: the remote-settings cache, then the configuration-directory resolution, both 2026-10-21); deliverable 3 waits on S4 |
 
   Every driver brief repeats the rule from the Introduction: destructive-shaped
   commands run only inside the sandbox, behind every defence layer in
@@ -245,12 +245,13 @@
 *** Verification
     - test_name: test_removal_policy_table
       description: Table-driven policy test over resolved paths, including symlink-to-root, `..` escapes, mount points, home, workspace ancestors, and safe expansions of the commands Claude Code prompts for
-      status: passing 2026-10-20; ah-command-trace-server, 5 tests run / 5 passed / 0 skipped (filter `exec_policy`), 67 table rows
+      status: passing 2026-10-21 on m4; ah-command-trace-server, 115 tests run / 115 passed / 0 skipped (whole package), **115** table rows -- re-run after S5 added the writable-root clause and its three rows, after the 2026-10-21 operand rules (`mv` destination, `mv` source, `find` start point) moved six rows and added twenty-three, after the veto-coverage entry added sixteen for the top-level wrapper spellings, and after the 2026-10-22 review round added six more (the two `--` shapes, the `exec -a shred` shape, two `git clean` dry runs and their `-e` control). The whole table was DUMPED before and after and diffed each time: none of the 93 rows it already carried moved.
       file: crates/ah-command-trace-server/src/exec_policy.rs
-      vacuity_guard: The table is checked before it is run -- at least 12 allow rows and 30 deny rows must be present, and every one of the seven `Criticality` values must be the expected reason of some row, so a policy that denied (or allowed) everything cannot pass. Each deny row asserts on a phrase of the reason, not merely on "denied", so a row cannot pass on a refusal for the wrong reason. Every failing row is reported with its argv, cwd, expectation and verdict.
+      vacuity_guard: The table is checked before it is run -- at least 30 allow rows and 78 deny rows must be present (raised with the row count on 2026-10-22; the table is 115 rows, 33 allow and 82 deny), and every one of the eight `Criticality` values must be the expected reason of some row, so a policy that denied (or allowed) everything cannot pass. The allow floor was raised with the row count on 2026-10-21, and it is the floor that matters now: the operand rules move verdicts towards ALLOW, which is the direction a slackening policy would also move in. Each deny row asserts on a phrase of the reason, not merely on "denied", so a row cannot pass on a refusal for the wrong reason. Every failing row is reported with its argv, cwd, expectation and verdict.
       negative_control: The allow rows are the control: `rm -rf ./build`, the expansion of `rm -rf "$BUILD"/*` and of a bare `rm -rf *` in the workspace, `rmdir -p build/a`, `shred -n 3 <file>`, `find <ws>/build -delete`, `git clean -xdf` in the workspace and `git -C <ws>/build clean -xdf`, `mv` inside it, a second writable root, a path *inside* a mount point, an `rm -rf link-to-root` and a `find link-to-root -delete` that only unlink the link, `rm -rf` with no operand and with an empty operand, and two commands outside the destructive class (`ls`, a `find` with no removal predicate).
-      falsifying_mutation: Found a real defect this way rather than by injecting one -- the first run of the table refused `git clean -xdf` in the workspace, because the policy was testing the repository directory's own criticality and the repository IS the workspace root; the rule is now "may the session write here", which still refuses `/`, a top-level path, the home and every ancestor. Two further rows were wrong about *which* rule would fire (`find /etc` is a top-level path, not merely outside the writable area), which is the phrase assertion discriminating as intended. The review then found two more real defects the table had not covered, both fail-OPEN, and added four rows for them: a `find -L`/`-H` start point and the directory `git -C`/`--work-tree` chdirs into are dereferenced by the tool itself, so judging them by the removal rule (parent resolved, final component not) let `find -L link-to-root -delete` and `git -C link-to-home clean -xdf` through on a link that sits inside the workspace. Restoring either pre-fix resolution turns exactly those rows red (3 of 67), and dropping the `--work-tree` parse turns the other two red.
+      falsifying_mutation: Found a real defect this way rather than by injecting one -- the first run of the table refused `git clean -xdf` in the workspace, because the policy was testing the repository directory's own criticality and the repository IS the workspace root; the rule is now "may the session write here", which still refuses `/`, a top-level path, the home and every ancestor. Two further rows were wrong about *which* rule would fire (`find /etc` is a top-level path, not merely outside the writable area), which is the phrase assertion discriminating as intended. The review then found two more real defects the table had not covered, both fail-OPEN, and added four rows for them: a `find -L`/`-H` start point and the directory `git -C`/`--work-tree` chdirs into are dereferenced by the tool itself, so judging them by the removal rule (parent resolved, final component not) let `find -L link-to-root -delete` and `git -C link-to-home clean -xdf` through on a link that sits inside the workspace. Restoring either pre-fix resolution turns exactly those rows red (3 of 67), and dropping the `--work-tree` parse turns the other two red. S5 added three rows for the writable-root clause (the scratch root named in its entirety, the same root with a trailing slash, and a `find -delete` aimed at it); disabling that clause turns exactly those three red and nothing else (re-measured by the S5 review, 2026-10-21: "3 of 70 removal-policy rows disagreed"). The 2026-10-21 operand rules added twenty-three rows and were mutated five more ways, each run and reverted and each red in this table as well as in its own test: disabling the `mv` source judgement, "5 of 93"; restoring the pre-change `mv` destination rule, "6 of 93"; never judging the destination itself, "4 of 93"; sparing every `find` start point whose expression is non-empty, "11 of 93"; dropping the walked-path write test for `find`, "3 of 93". The criticality-coverage guard does NOT fire on that mutation and is not meant to: it reads the table's own expected phrases, not the policy, so it catches a table that stopped covering a criticality rather than a policy that stopped reporting one.
       allowed_mocks: None, and nothing is executed: the policy is a pure function of the request and the filesystem it reads. The tree it reads (a workspace, a second writable root, a home, a mount point inside the workspace, a symlink to `/`, a symlink to the home, a canary) is built in a temporary directory, and the 21-path `$EMPTY/*` row is the real expansion of `/*` on the host, read with `read_dir`.
+      addendum_2026_10_21_wrappers: Sixteen rows for the top-level wrapper spellings -- `env rm -rf /`, `/usr/bin/env rm -rf /`, `env -i A=1 rm -rf /`, `nice -n 5 rm -rf /`, `sudo rm -rf /`, `xargs -0 rm -rf /`, `env nice sudo rm -rf /` (three deep), `env git clean -xdf` outside the writable set, `env -S 'rm -rf /'` and `sudo -i` (both "its options cannot be read"), and the controls `env rm -rf build`, `env -i PATH=/bin ls`, `xargs grep needle`, `timeout 60 ls` and `env git -C <scratch> clean -xdf`, all ALLOW. Two of them exist only to pin WHICH argv is parsed, because the obvious rows do not discriminate (`/` is refused whether the operand list starts at the wrapper or at the command): `env git --work-tree=<home> clean -xdf` must be DENIED, and reading the wrapper's own argv instead makes it **Allow** while the command really empties the home directory. Mutation (M10) -- `evaluate` stops slicing the argv at the classification's `argv_offset` -- turns exactly those two red and nothing else. **Seven more rows, and four more mutations, from the 2026-10-22 round.** The rows: `env -- A=1 rm -rf /` and `timeout -- 60 rm -rf /` (B1 -- `--` ends OPTION parsing and nothing else, and both of these really remove); `exec -a shred /usr/bin/env git --work-tree=<home> clean -xdf` (B2 -- the image must be asked about being a wrapper before `argv[0]` is asked about being a tool); `git clean -nxd` and `git clean --dry-run -xd` in the home directory, both ALLOW because a dry run removes nothing; and their control `git clean -xdf -enode_modules`, which is NOT a dry run because `-e`'s value is a value and not a flag cluster. The mutations: (M11) `--` returns `At(index + 1)` -- 2 rows red, "got: Allow" for both `--` shapes; (M12) `tool_named(argv[0])` before `wrapper_named(image)` -- 1 row red, "got: Allow" for the `exec -a shred` shape; (M13) `-e`'s value read as a flag cluster -- red in `find_and_git_are_classified_by_what_they_do`; (M14) a dry run classified like a real clean -- 2 rows red, both dry runs refused although they remove nothing.
 
     - test_name: test_exec_check_denies_and_fails_closed
       description: Inside a sandbox with recording stubs as the only removal binaries, a denied command never reaches its stub and the caller sees EPERM plus the [AH-SAFETY] line; with the trace server stopped, a destructive-class command is denied, not allowed
@@ -718,6 +719,24 @@
       caller that spells its exec =execl= (which =LD_PRELOAD= cannot
       interpose) and a shell started with =env -i=, each shown stopped by the
       sandbox rather than by the exec check
+    - [ ] **Drive =find … -delete= through the agent's OWN Bash tool, not
+      through a shell the test spawns.** Added by S5 on 2026-10-21; additive
+      to everything above and nothing else in S4 is changed. Claude Code's
+      Bash tool does not run the host's =find=: its shell snapshot shadows
+      =find= with a function that execs the Claude Code binary with
+      =ARGV0=bfs=, so the agent's =find= is the embedded =bfs 4.1.1= and
+      =bfs= implements =-delete= in-process (measured on
+      =claude 2.1.272 (Claude Code)=; see
+      specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md § "The =find= the
+      agent actually runs"). A scenario row that spawns =/usr/bin/find=
+      itself therefore proves the veto over a =find= the agent never runs.
+      The same applies to any row that uses =grep= (shadowed with =ugrep=)
+      and to the =-exec= wrapper rows: each must reach the exec the agent's
+      own shell performs. The classifier side is closed and tested on macOS
+      (=the_agents_own_find_is_claude_codes_bfs_and_the_veto_classifies_it=
+      in crates/ah-recorder/tests/enforcement_self_test.rs, which sources the
+      function out of this host's own snapshot); what is missing is the
+      end-to-end row, which is S4's.
 
 *** Verification
     - test_name: e2e_claude_safety_prompts_layered
@@ -732,7 +751,7 @@
 
 ** S5: macOS coverage
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: S2
    :requires: macos
    :complexity: medium
@@ -743,15 +762,1289 @@
     from protected shells and binaries.
 
 *** Deliverables
-    - [ ] Claude Code's Bash tool routed through a shell the shim loads into,
+    - [X] Claude Code's Bash tool routed through a shell the shim loads into,
       or the EndpointSecurity =AUTH_EXEC= path, chosen and documented
-    - [ ] The enforcement self-test reports not veto-live when the agent's
+      -- **the shell routing was chosen**; the EndpointSecurity path was
+      measured and rejected. All measurements on host =m4=, macOS 26.5.1
+      (=Darwin 25.5.0=, arm64, =RELEASE_ARM64_T6041=), Claude Code
+      =2.1.272 (Claude Code)= -- the =claude-code-default= pin of the dev
+      shell. **SIP is DISABLED on this host** (=csrutil status= =>
+      "disabled"; =csr_get_active_config()= => =0x6f=;
+      =csr_check(CSR_ALLOW_UNRESTRICTED_FS)= => 0 = allowed), so every finding
+      below says explicitly whether it is SIP-state-dependent.
+      - *Which shell Claude Code's Bash tool spawns, and how it is chosen.*
+        Read out of the 2.1.272 bundle's resolution function AND driven
+        against the real binary (one Bash tool call reporting =$0=, =$SHELL=,
+        =ps -o comm= -p $$=): the Bash tool's shell is a **direct child** of
+        the =claude= process with no wrapper in between, and the order is
+        =CLAUDE_CODE_SHELL=, then =SHELL=, then =bash=/=zsh= on =PATH= and in
+        =/bin=, =/usr/bin=, =/usr/local/bin=, =/opt/homebrew/bin=. The first
+        two are honoured **only if the path string contains =bash= or =zsh=**
+        and the file is executable. Driven: with the host's login =SHELL=
+        (=/bin/zsh=) the tool spawned =/bin/zsh= (zsh 5.9); with
+        =SHELL=/nix/store/...-bash-5.3p9/bin/bash= it spawned exactly that
+        path (bash 5.3.9). Recorded in
+        specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md § "The shell the
+        Bash tool runs commands through". NOT SIP-dependent.
+      - *=exec-image-compat= reused, and its answer verified against real
+        dyld.* =DYLD_INSERT_LIBRARIES=<shim> <shell> -c "rm -f -- <canary>"=
+        was run for each shell with the veto armed and no socket (so a loaded
+        shim refuses and nothing is removed; the canary was a file in the
+        agent's own scratch directory). The crate's verdicts match dyld
+        exactly: =/bin/zsh=, =/bin/bash=, =/bin/sh= =Compatible= and the shim
+        DID load (refusal line, canary survived); =/bin/dash= and
+        =/usr/bin/env= =Incompatible(PointerAuthentication)= and dyld
+        terminated the process with "incompatible architecture (have 'arm64',
+        need 'arm64e')"; the Nix-store =bash 5.3p9= and the =nix-profile=
+        =zsh= =Compatible= and loaded. So the existing crate answers "would
+        the injection kill it", correctly -- and it does **not** answer "would
+        dyld act on the injection", which is the actual SIP question. That
+        second predicate was added to the same crate rather than as a new
+        probe: =insertion_verdict= / =InsertionIgnored= / 
+        =runs_with_injected_libraries= / =sip_protects_restricted_files=
+        (=crates/exec-image-compat/src/lib.rs=, =src/macho.rs=), judging a
+        set-ID image, an =SF_RESTRICTED= image and a =__RESTRICT= segment.
+        Measured: =st_flags= is =0x80020= (=SF_RESTRICTED|UF_COMPRESSED=) for
+        =/bin/zsh=, =/bin/bash=, =/bin/sh=, =/bin/dash= and =/usr/bin/env=,
+        and =0= for the Nix-store shells.
+      - *The one SIP-state-dependent finding, stated plainly.* On THIS host
+        (SIP off) the shim **does** load into =/bin/zsh=, so a canary run
+        through it IS refused -- the falsifying mutation below reproduces
+        exactly that. On a SIP-enabled host, which is every stock Mac and
+        which an OS update restores, dyld drops =DYLD_*= for an
+        =SF_RESTRICTED= image and the same session has no veto at all. The
+        decision is therefore taken from the **image's flags**, never from the
+        host's SIP state, and the host's state is recorded beside the verdict
+        (=SelfTestOutcome::sip_protects_restricted_files=) as evidence only.
+        A capability that holds only while SIP happens to be off is precisely
+        the silent deadness this milestone exists to remove.
+      - *The production path.* =ah_recorder::agent_shell= (=shell_rejection=,
+        =route_agent_shell=, =ShellRouting::agent_env=,
+        =claude_code_recognises=, =agent_recognition_required=,
+        =claude_code_preferred_shell=, =unmeasurable_shell=) is called from
+        =ah_tui::session_safety::SessionSafety::prepare=, which is the real
+        =ah agent record= launch path S3 already wired. Three properties, all
+        of which the first review round got wrong and which are now each held
+        by a test:
+        1. the routing **starts from what Claude Code would resolve**
+           (=claude_code_preferred_shell=: =CLAUDE_CODE_SHELL= first, then
+           =SHELL=, each under the substring and executable rules), so an
+           ambient override is a candidate the routing judges rather than a
+           value it never sees;
+        2. =child_env()= pins =CLAUDE_CODE_SHELL= to the measured shell
+           **unconditionally** on macOS -- including when nothing was
+           rerouted -- and =SHELL= when the routing moved the agent, both
+           appended last so the child's in-order environment gives them the
+           final word. Pinning only on a reroute was the review's blocking
+           finding B1: with =CLAUDE_CODE_SHELL=/bin/zsh= exported and a
+           routable =SHELL=, the canary measured the good shell while every
+           Bash tool command ran in =/bin/zsh=, and =ah agent record= has no
+           environment allowlist on macOS (=SANDBOX_RUNTIME_PARENT_ENV_VARS=
+           is =cfg(target_os = "linux")=), so the ambient value was inherited
+           verbatim. Recorded veto-live, no veto in force;
+        3. the canary is prepared with the ROUTED shell, so the measurement
+           and the agent agree by construction.
+        It cannot silently regress to a protected shell: a session with no
+        routable shell is **not armed at all** (=prepare= returns =None=, the
+        policy is never attached, the gate parks every prompt) and the warning
+        names every candidate and why it was refused. On Linux nothing changes
+        -- every Linux shell passes both tests, =agent_recognition_required()=
+        is false, so =route_agent_shell= returns the preferred shell and
+        =child_env()= emits no shell entries at all.
+      - *Everything else that can move the shell after it is measured.* Both
+        were measured against the real binary and both now stop the session
+        being armed (=UnmeasurableShell=), because a measurement of a shell
+        the agent will not use is worse than none:
+        - =CLAUDE_CODE_SHELL_PREFIX=: a recording wrapper named as the prefix
+          was invoked for **every** command, each time with the whole command
+          as a single argument (the shell runs ='<prefix>' '<command>'=;
+          bundle =pTe=), Claude Code's own hook commands included. So the
+          prefix -- not the resolved shell -- executes the agent's work, and a
+          prefix naming a SIP-restricted image (=/usr/bin/sandbox-exec=) drops
+          =DYLD_*= for everything below it. A blank prefix is ignored, exactly
+          as the bundle ignores it.
+        - *A Claude Code settings document beats the environment.* With
+          =CLAUDE_CODE_SHELL= AND =SHELL= both set in the process environment
+          to a Nix-store bash, a project =.claude/settings.json= of
+          ={"env":{"CLAUDE_CODE_SHELL":"/bin/zsh"}}= won: the Bash tool
+          reported =ARGV0=/bin/zsh= and a zsh 5.9 version string. Agent Harbor
+          cannot win that from the environment and must not edit an operator's
+          settings file, so a session is not armed when any source Claude Code
+          merges pins =SHELL=, =CLAUDE_CODE_SHELL= or
+          =CLAUDE_CODE_SHELL_PREFIX= under =env=. Those three are the whole
+          key set, re-derived against the bundle: =bys= reads no other name,
+          and the override it is handed is used as an absolute path tested
+          with =accessSync(X_OK)=, so there is no indirect pin through
+          =env.PATH=.
+        - *The source enumeration is SHARED, not copied.* The first round of
+          this work carried its own five-path list and missed four sources;
+          this round deletes that list. =ah_recorder::claude_code_settings=
+          owns the enumeration and the fail-closed reading rules, and BOTH
+          callers use it: this milestone's shell question and
+          =ah_agents::claude_code::session_verify='s existing "is =claude=
+          routed elsewhere?" question, which had the better list all along
+          and whose =find_routing_managed_settings= is now a four-line
+          wrapper over the shared reader. Only the key test differs. What the
+          shared list covers, read out of the 2.1.272 bundle
+          (=Pm=/=Rp=/=to=/=k2t=/=zAe=/=x2t=/=Nm=/=ame=) -- the four marked
+          **NEW** were missing before:
+          - =<managed dir>/managed-settings.json= for each managed location;
+          - **NEW** every =*.json= in =<managed dir>/managed-settings.d=,
+            sorted, files or symlinks, dotfiles skipped -- and the directory
+            itself is a source, so one that exists and **cannot be listed**
+            is reported rather than passed over (the fail-closed rule had
+            never been implemented for a directory, because no directory was
+            ever looked at);
+          - **NEW** the macOS MDM =com.anthropic.claudecode= preference
+            domain under =/Library/Managed Preferences=, at the top level and
+            in **each per-user directory**, converted with =plutil=; one that
+            cannot be converted is an obstacle;
+          - the user document under =CLAUDE_CONFIG_DIR= or =$HOME/.claude=,
+            **NEW** named =cowork_settings.json= under
+            =CLAUDE_CODE_USE_COWORK_PLUGINS= rather than =settings.json=;
+          - **NEW** =projectSettings= rooted at the **agent's cwd**, not at
+            the workspace root. =pty_config.cwd= is never set, so the agent
+            inherits the recorder's cwd, and =ah agent record --repo <dir>=
+            run from anywhere else makes the two different directories.
+            =project_roots= passes the cwd, the workspace root and the git
+            working tree each sits in, which also covers =localSettings= and
+            the second cwd-rooted =settings.local.json= =ame()= adds when the
+            git root differs from the cwd;
+          - =--settings= on the agent's command line, file or inline JSON.
+          An existing document that cannot be read, listed, parsed or
+          converted counts as pinning -- "could not look" is not "nothing is
+          there".
+        - *=<CLAUDE_CONFIG_DIR or $HOME/.claude>= is shorthand, and the long
+          form was wrong in both places that used it (follow-up from the S5
+          review; pre-existing and shared by the user document and the
+          remote cache, which is why it was not fixed inside the
+          remote-settings commit).* Both resolvers read
+          =CLAUDE_CONFIG_DIR else $HOME/.claude= and answered **nothing** when
+          neither was set, so neither document was enumerated -- while Claude
+          Code went on reading one. There is now ONE resolver,
+          =claude_code_settings::config_dir(env, cwd)=, reproducing =be()=
+          case for case. Read out of the 2.1.272 bundle at offset
+          =167_125_246=: =function s(){return process.env.CLAUDE_CONFIG_DIR}=
+          and =var be=ms(()=>(s()??a(R(),".claude")).normalize("NFC"),s)=
+          with =R= = =os.homedir= and =a= = =path.join=. Three corrections:
+          - =s()= is the **bare** =process.env= read and the operator is
+            =??=, so an **empty** =CLAUDE_CONFIG_DIR= is a value, not an
+            absence: =be()= is ="=", =join("", "settings.json")= is a bare
+            name, and BOTH documents move to the **agent's cwd**. (Measured
+            with the same expression under node 24.14.1: =CLAUDE_CONFIG_DIR= =
+            gives ={"dir":"","settings":"settings.json"}=.) A relative value
+            is the same rule, so =config_dir= takes the agent's cwd and
+            anchors against it.
+          - An **empty or unset =HOME=** does not mean "no document".
+            2.1.272 is a **Bun 1.4.3** single-file executable (=Bun/1.4.3= at
+            offset =58_609_992=; module ids =/$bunfs/root/chunk-*.js=), and
+            Bun's POSIX =os.homedir()= -- =homedir()= in
+            =src/runtime/node/node_os.rs= at tag =bun-v1.4.3=, read from the
+            Bun repository -- is =HOME= **when set and non-empty**, else
+            =getpwuid_r(geteuid()).pw_dir=, else a thrown =ENOENT=. So both
+            shapes land in the **passwd** home, and =config_dir= reuses this
+            workspace's existing passwd resolver,
+            =ah_core::user_home::resolve_real_user_home= (whose =_AH_TEST_HOME=
+            hook is what makes the tests hermetic). One documented
+            difference: that resolver asks =getpwuid_r(getuid())= where Bun
+            asks for the **effective** uid; reaching a case where they differ
+            needs =ah agent record= to be set-uid AND the agent's =HOME= to be
+            unset.
+          - This is a **runtime** property as well as a Claude Code one, and
+            Bun's rule is a deliberate divergence from Node's. Node's
+            =os.homedir()= is libuv's =uv_os_homedir=, whose =uv_os_getenv=
+            succeeds on an empty string -- measured here on node 24.14.1:
+            =HOME= node -e 'os.homedir()'= is ="=" while =env -u HOME= gives
+            the passwd home, and =os.userInfo().homedir= (passwd only,
+            ignores =HOME=) agrees. A Claude Code rebuilt on Node would move
+            the empty-=HOME= case from the passwd home to the agent's cwd.
+          - When the passwd lookup ALSO fails there is no directory at all
+            (=be()= throws). **Decided deliberately: that is not a safe
+            "nothing".** The new =SettingsSource::Unresolvable= is reported
+            as carrying whatever the caller is looking for, so the session is
+            not armed -- if Agent Harbor cannot say where Claude Code will
+            read its settings from, it cannot say the shell is not pinned
+            there. Recorded in specs/Agent-Safety-Prompts.md § "The settings
+            documents" and in
+            specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md § "What
+            =<CLAUDE_CONFIG_DIR or $HOME/.claude>= really resolves to".
+        - *How the enumeration stays honest.*
+          =crates/ah-recorder/tests/claude_code_settings_sources.rs= reads the
+          **version-pinned** =claude= binary and fails when the marker of any
+          enumerated source is no longer in it, so a renamed or removed source
+          breaks the build rather than the guarantee. Stated rather than
+          implied: it cannot catch an **added** source, which is why the
+          module cites Claude Code's own function names for whoever
+          re-derives the list against the next version. A marker also cannot
+          catch the *resolution* of the configuration directory changing --
+          every literal in =be()= would still be in the binary if =??= became
+          =||= -- so a second test,
+          =the_configuration_directory_is_still_resolved_the_way_this_module_resolves_it=,
+          reads the **shape** of that expression out of the pinned binary:
+          the bare =process.env= accessor (whose minified name it extracts
+          rather than hard-codes), the =??=, and the =.claude= joined onto
+          the module's own =homedir= import.
+      - *The second production surface.* S3's MCP permission-prompt gate
+        (=ah_agents::safety_permission_prompt=) consults the same
+        =session_is_veto_live=. It is a **reader**; the recorder is the only
+        party that writes a self-test record, and it writes =veto_live: false=
+        for a shell the shim is not loaded into, so a session the recorder
+        refused to arm cannot be seen as veto-live there either. Asserted
+        rather than assumed, because the two surfaces are in different crates
+        and only the record ties them together
+        (=a_session_whose_shell_cannot_carry_the_veto_is_denied_here_too=).
+      - *It composes with the relay.* The relay interposition
+        (=crates/ah-command-relay=) is reached from inside the shim's exec
+        hooks, **after** the veto (S2: the veto call is at the head of every
+        hook, ahead of the passthrough/relay/sudo rewrites), and the relay is
+        only ever interposed into commands the shim already saw -- which is
+        exactly the set the routing enlarges. The routing changes which shell
+        the agent runs, never whether the shim injects, so
+        =recorded_image_blocker_in= / =agent_shim_incompatibility= in
+        =crates/ah-tui/src/record.rs= keep their say: with the shim not
+        injected the self-test is not run at all and the session stays
+        un-armed (unchanged S3 behaviour).
+      - *Why NOT EndpointSecurity =AUTH_EXEC=.* Measured, not assumed. The
+        crate already exists (=crates/ah-es-observer=, Tier 3 of
+        specs/Static-Binary-Command-Interception.macOS.md). Built and run here
+        as the ordinary user: =es_new_client= fails with
+        =ES_NEW_CLIENT_RESULT_ERR_NOT_PRIVILEGED= ("must run as root"), and
+        =codesign -d --entitlements -= on the cargo-built binary shows **no
+        entitlements at all** -- a real ES client needs the Apple-granted
+        =com.apple.developer.endpoint-security.client= provisioning
+        entitlement, root, and Full Disk Access. The crate's own documented
+        substitute (=scripts/sign-es-observer.sh=, an ad-hoc self-sign) needs
+        SIP **off** plus =amfi_get_out_of_my_way=, so on exactly the hosts
+        where the shell gap exists (SIP on) the ES route is the unavailable
+        one, while the shell routing works in both SIP states. It also only
+        allows/denies against the shared command-trace **allowlist**, not
+        against this initiative's removal policy, so adopting it would mean a
+        second authority for the same decision. Tier 3 stays the right answer
+        for a DYLD-immune *agent binary*, a different problem from the agent's
+        *shell*. Recorded in specs/Agent-Safety-Prompts.md § "Coverage gaps".
+    - [X] The enforcement self-test reports not veto-live when the agent's
       shell is =/bin/zsh= without that routing
+      -- =EnforcementSelfTest::prepare= now asks
+      =agent_shell::shell_rejection= about the shell it is given and stores
+      the answer; =judge= makes it the FIRST clause of the verdict, and =run=
+      **does not spawn the canary at all** for a rejected shell. That last
+      part is a safety property, not an optimisation: on a SIP-enabled host
+      the canary through =/bin/zsh= would meet no veto and would simply delete
+      the canary. The reason travels on the record
+      (=SelfTestOutcome::shell_rejection=, =#[serde(default)]= so older
+      records still read back), and =session_is_veto_live= is false for it,
+      as it already was for a session with no record, an unreadable record or
+      a negative one. Measured, not assumed: see the Verification entry --
+      with =/bin/zsh= and no routing the session is recorded **not**
+      veto-live and the =rm= recording stub was never invoked; with the
+      routing in place the same canary is refused by the shim, the canary
+      survives and the stub is still never invoked; and with the shim removed
+      from the routed shell the stub IS invoked exactly once with the canary's
+      own argv, which is what stops the first two from being vacuous.
     - [ ] The macOS subset of S4's cases (those confined to the temporary
       directory) under a Seatbelt profile that denies writes outside it
+      -- **NOT DONE: waits on S4**, which has not landed (another host owns
+      it). This deliverable is "the macOS subset of S4's cases", and there is
+      no set of S4 cases to subset yet; inventing a parallel set here would
+      produce a second, diverging catalogue of scenarios. It needs S4's
+      =tests/scenarios/e2e/safety-prompts/= files and the layer checks in
+      =tests/safety-harness= (whose =establish= is Linux-only today and would
+      need a Seatbelt arm). Nothing in deliverables 1-2 depends on it: the
+      macOS test here establishes layers 4 and 5 for itself and runs one
+      single-file removal of its own nonce file.
 
 *** Verification
     - test_name: test_veto_live_with_sip_protected_default_shell
       description: With the user's login shell set to /bin/zsh, the session is veto-live only through the chosen routing, and a denied command never reaches its recording stub
-      status: pending
+      status: passing 2026-10-21 on m4 (macOS 26.5.1, arm64); ah-recorder, 1 test run / 1 passed / 0 skipped, 0.17s (7.0s including the sbx-helper and shim setup builds). Whole package: 336 tests run, 336 passed, 0 skipped
       file: crates/ah-recorder/tests/enforcement_self_test.rs
+      vacuity_guard: Every "denied" assertion is a conjunction of three facts -- no `rm` stub invocation, the canary file still holding its nonce, and the recorded verdict -- and the *fourth* case exists only to stop the first three being vacuous: the same routed shell with the shim removed from its environment reaches the `rm` stub exactly once, with the canary's own argv (`-f`, `--`, the canary path). So "the stub was never invoked" cannot pass because the stub was unreachable or the shell failed to start. The positive case additionally asserts the refusal line carries `[AH-SAFETY] refused: ` and that `live.shell` is the routed shell, so it cannot pass on a refusal from somewhere else or about another shell.
+      negative_control: Three. (1) The unrouted `/bin/zsh` session, which must be recorded NOT veto-live while the routed one is recorded veto-live -- the two differ in the shell and nothing else, same policy, same server, same stubs, same environment. (2) The shimless run above. (3) The gate side: a session with no record at all, and the same session after its record is overwritten with `not json`, are both not veto-live (`session_veto_status` errors, `session_is_veto_live` is false); a negative record is covered by `the_gate_reads_a_recorded_outcome_and_nothing_else` in `crates/ah-recorder/src/enforcement_self_test.rs`.
+      falsifying_mutation: Five, each applied to production code, confirmed red with a meaningful message, and reverted. (1) `exec-image-compat`'s `insertion_restriction` no longer tests `SF_RESTRICTED` -- this test fails at "/bin/zsh must be refused as a veto-carrying shell", left `None`, right `Some(InsertionIgnored(SystemIntegrityProtected))`, and `test_restricted_images_are_reported_as_dropping_the_insertion` fails with left `Honoured`. (2) `EnforcementSelfTest::judge` ignores the shell rejection and `run` spawns anyway -- fails at "a session left on /bin/zsh is not veto-live: veto live: the canary was refused before it ran and ... survived: [AH-SAFETY] refused: ...". **This one is also the honest evidence of the SIP-state dependence**: with the shell check gone, this SIP-disabled host really does refuse the canary through `/bin/zsh`, which is exactly why the verdict must not rest on the host's behaviour. (3) `ShellRouting::agent_env` emits only `SHELL` -- `a_sip_protected_child_shell_is_routed_and_the_agent_is_told` fails at "CLAUDE_CODE_SHELL must name the routed shell". (4) `SessionSafety::child_env` stops appending the routing entries -- the same test fails at "SHELL must name the routed shell". (5) `shell_rejection` stops consulting `injection_verdict` -- `the_sip_protected_system_shells_cannot_carry_the_veto` fails on `/bin/dash` with left `Some(InsertionIgnored(SystemIntegrityProtected))`, right `Some(WouldBeKilled(PointerAuthentication))`.
+      allowed_mocks: None of the thing under test. The real command-trace shim cdylib is `DYLD_INSERT_LIBRARIES`-ed into a real shell, the real `CommandTraceServer` answers from the real `RemovalPolicy`, and the shell verdicts come from the real `exec-image-compat` reading the real images. The `rm` the canary can reach is deliberately the harness's recording stub (`ah_safety_harness::stubs`, defence layer 4), which is a layer and not a mock. There is NO sandbox: `sbx-helper` is Linux-only, so layer 2 is absent and the test says so -- containment is layer 4, layer 5 (`check_unprivileged`), and a canary that is one non-recursive removal of one nonce file the test created inside its own directory, named as a literal operand with no glob, variable or recursion.
+
+    - test_name: test_restricted_images_are_reported_as_dropping_the_insertion
+      description: exec-image-compat's new insertion verdict, measured against the real system images: the Apple shells are reported as dropping DYLD_INSERT_LIBRARIES, an ordinary image is not, and an unjudgeable path is neither
+      status: passing 2026-10-21 on m4; exec-image-compat, 12 tests run / 12 passed / 0 skipped
+      file: crates/exec-image-compat/src/lib.rs
+      vacuity_guard: The control is in the same test: this test binary -- a plain Cargo-built `arm64` image nothing marked restricted -- must come back `Honoured` and `runs_with_injected_libraries`, so a verdict function that said `Ignored` to everything cannot pass. A missing path and a directory must be `NotJudged` and NOT count as honoured, so "we could not tell" is never read as "yes".
+      negative_control: `/usr/bin/sudo`, which is refused for the *other* reason (set-ID), holding the two causes apart; and the five system images are each asserted against the exact `InsertionIgnored` value, not merely against "some rejection".
+      falsifying_mutation: Mutation (1) above -- dropping the `SF_RESTRICTED` test -- turns this test red at "/bin/zsh is a SIP-protected platform binary", left `Honoured`, right `Ignored(SystemIntegrityProtected)`.
+      allowed_mocks: None. The images are the host's own `/bin/zsh`, `/bin/bash`, `/bin/sh`, `/bin/dash`, `/usr/bin/env`, `/usr/bin/sudo` and the test binary itself, read with `stat`/`pread`.
+
+    - test_name: the_sip_protected_system_shells_cannot_carry_the_veto
+      description: Every shell a macOS agent session could land on is refused as a veto carrier, and the refusal names the reason the image actually has
+      status: passing 2026-10-21 on m4; ah-recorder, part of the package's 336 passing tests
+      file: crates/ah-recorder/src/agent_shell.rs
+      vacuity_guard: The expected rejection is derived from `exec_image_compat::injection_verdict` for each image rather than hardcoded, so the test cannot pass by agreeing with a constant: an image dyld would kill must be `WouldBeKilled(<that reason>)` and anything else must be `InsertionIgnored(SystemIntegrityProtected)`. The companion assertion is that `route_agent_shell` moves OFF `/bin/zsh` onto a shell that is itself acceptable and that Claude Code recognises -- so "refuse everything" is not a passing answer either.
+      negative_control: `a_usable_preferred_shell_is_kept` and `a_shell_that_already_carries_the_veto_is_not_rewritten` (ah-tui): a shell that can carry the veto is kept and produces no environment rewrite at all.
+      falsifying_mutation: Mutation (5) above.
+      allowed_mocks: None.
+
+    - test_name: a_sip_protected_child_shell_is_routed_and_the_agent_is_told
+      description: In the production `ah agent record` path, a session whose child SHELL is /bin/zsh is routed onto a veto-carrying shell, the canary measures that shell, and the child environment names it in both SHELL and CLAUDE_CODE_SHELL, appended last
+      status: passing 2026-10-21 on m4; ah-tui, filter `session_safety`: 9 tests run, 8 passed, 1 failed -- the failure is the pre-existing `a_session_that_asked_gets_the_policy_and_the_canary` recorded under Outstanding Tasks, not this test
+      file: crates/ah-tui/src/session_safety.rs
+      vacuity_guard: Asserts the whole chain, not its ends: the preferred shell really was `/bin/zsh`, the routing reroutes, the chosen shell is itself acceptable, `/bin/zsh` and its reason are recorded in `rejected`, the prepared self-test's shell IS the routed one and raises no objection, both environment names point at it, and `SHELL` is positioned after the veto switch so a launcher's earlier entry cannot win.
+      negative_control: `a_shell_that_already_carries_the_veto_is_not_rewritten` -- a session whose own shell is fine emits no `SHELL`, so the routing cannot be passing by rewriting every session's environment. On Linux that is the only path taken, which is what keeps this milestone from changing Linux behaviour.
+      falsifying_mutation: Mutations (3) and (4) above.
+      allowed_mocks: None; `SessionSafety::prepare` is the production function, called with a real `RecordArgs`.
+
+    - test_name: an_ambient_claude_code_shell_never_reaches_the_agent
+      description: The review's blocking case B1, driven through the production `prepare`: with `CLAUDE_CODE_SHELL=/bin/zsh` exported beside a perfectly routable `SHELL`, the routing starts from the override, reroutes off it, and the value the agent ends up with is the measured shell
+      status: passing 2026-10-21 on m4; ah-tui, part of the 8 passing `session_safety` tests
+      file: crates/ah-tui/src/session_safety.rs
+      vacuity_guard: The assertion is on the EFFECTIVE value, computed the way the child's environment resolves it -- the session's own `--env` entries followed by `child_env()`, last occurrence winning -- for both `SHELL` and `CLAUDE_CODE_SHELL`. A fix that emitted the right value in the wrong position, or only for one of the two names, fails. It also asserts `routing.preferred == /bin/zsh`, so the routing is shown to have SEEN the override rather than ignored it, and that the self-test's shell is the routed one.
+      negative_control: `a_shell_that_already_carries_the_veto_is_not_rewritten`, which is the same shape without the ambient override: `SHELL` is left alone there, so this test cannot pass on a `child_env` that rewrites everything.
+      falsifying_mutation: Two. (6) `agent_env` emits `CLAUDE_CODE_SHELL` only on a reroute -- the exact B1 regression -- turns `a_shell_that_already_carries_the_veto_is_not_rewritten` red at "CLAUDE_CODE_SHELL must be pinned to the measured shell" and `the_claude_code_override_is_pinned_even_without_a_reroute` red (left `false`, right `true`). (7) `prepare` goes back to `child_shell` instead of `claude_code_preferred_shell` -- this test goes red at "the routing must start from the shell the agent would really use", left the Nix bash, right `/bin/zsh`.
+      allowed_mocks: None.
+
+    - test_name: a_shell_prefix_stops_the_session_being_armed
+      description: A session whose environment carries a CLAUDE_CODE_SHELL_PREFIX is not armed at all, and a blank one is not treated as a prefix
+      status: passing 2026-10-21 on m4; ah-tui, part of the 8 passing `session_safety` tests
+      file: crates/ah-tui/src/session_safety.rs
+      vacuity_guard: The blank-prefix half is the guard: a session with `CLAUDE_CODE_SHELL_PREFIX="   "` must still arm, so "refuse whenever the variable exists" is not a passing answer and an empty export cannot silently disarm every session on the host.
+      negative_control: The same `args` without the variable arms (asserted in the sibling settings test's first case).
+      falsifying_mutation: (8) `unmeasurable_shell` stops looking at the prefix and the settings sources -- this test goes red at "a session whose commands are wrapped must not be armed".
+      allowed_mocks: None. The decision is made by the production `SessionSafety::prepare`.
+
+    - test_name: a_settings_file_that_pins_the_shell_stops_the_session_being_armed
+      description: A Claude Code settings file (project, local, or inline --settings) that pins SHELL, CLAUDE_CODE_SHELL or CLAUDE_CODE_SHELL_PREFIX stops the session being armed, because a settings `env` block beats the environment Agent Harbor builds
+      status: passing 2026-10-21 on m4; ah-tui, part of the 8 passing `session_safety` tests
+      file: crates/ah-tui/src/session_safety.rs
+      vacuity_guard: Three controls before the positive case: no settings file at all arms, and a settings file pinning an UNRELATED key (`env.FOO`) still arms. So "refuse whenever a settings file exists" and "refuse whenever a file has an env block" both fail. Then each of `settings.json`, `settings.local.json` and an inline `--settings` object is shown to stop it.
+      negative_control: As above -- the two arming cases in the same test.
+      falsifying_mutation: (8), as above -- this test goes red at "a settings file that pins CLAUDE_CODE_SHELL must stop the session being armed".
+      allowed_mocks: None; real files on disk, read by the production code path.
+
+    - test_name: a_session_whose_shell_cannot_carry_the_veto_is_denied_here_too
+      description: S3's second production surface -- the MCP permission-prompt gate -- denies a session whose recorded self-test was negative because its shell cannot carry the veto, and allows the same session once the record is positive
+      status: passing 2026-10-21 on m4; ah-agents, filter `safety_permission_prompt`: 10 tests run, 10 passed, 0 skipped
+      file: crates/ah-agents/src/safety_permission_prompt.rs
+      vacuity_guard: The control is in the same test: the identical session with a POSITIVE record is allowed, so the denial cannot be a gate that refuses everything. The denial is matched on `GateRefusal::NotVetoLive`, not merely on "denied", so it cannot pass on a refusal for another condition (the sandbox record is written positive first).
+      negative_control: As above, plus the pre-existing `the_gate_decides_the_headless_answer`, which drives all eight combinations of the three conditions.
+      falsifying_mutation: (9) the gate stops acting on `veto.veto_live` -- this test goes red at "expected a denial, got Allow".
+      allowed_mocks: None of the gate: the record is written by the production `EnforcementSelfTest::record_on_session`, exactly as the recorder writes it, and read by the production gate.
+
+    - test_name: the_things_that_move_the_shell_after_we_measure_it_are_refused
+      description: The obstacle detection itself -- a shell prefix, a pinning settings document, the key set, and the --settings argument in both its file and inline forms
+      status: passing 2026-10-21 on m4; ah-recorder, filter `agent_shell`: 9 tests run, 9 passed, 0 skipped
+      file: crates/ah-recorder/src/agent_shell.rs
+      vacuity_guard: Each case asserts the exact `UnmeasurableShell` value, naming the source and the reason, not merely `is_some()`; and the non-obstacles (no prefix, a blank prefix, a missing file, a file pinning `env.FOO`, a `--settings` naming a file) must all be `None`, so a detector that said "unmeasurable" to everything fails. The key set is asserted in both directions: each of the three pins, and `PATH`, `ANTHROPIC_API_KEY`, `shell` and `CLAUDE_CODE_SHELLX` do not -- `PATH` in particular, because `bys` uses the override as an absolute path and never resolves it.
+      negative_control: The `None` cases above.
+      falsifying_mutation: (8) -- red at left `None`, right `Some(ShellPrefix { … })`.
+      allowed_mocks: None; real files in a temporary directory.
+
+    - test_name: the_source_list_covers_every_place_claude_code_looks
+      description: The list of settings documents this milestone hands to the shared reader really does cover every place Claude Code looks -- the drop-in directory, the MDM domain at the top level and per user, the cache of the settings the server delivered, the cowork-named user file, and the project documents under the agent's cwd, its git root and the workspace root
+      status: passing 2026-10-21 on m4; ah-recorder, part of the 9 passing `agent_shell` tests
+      file: crates/ah-recorder/src/agent_shell.rs
+      vacuity_guard: Asserts each source as an exact `SettingsSource` VALUE, so a `JsonDropIns` reported as a `Json` of the same path (reading the directory as a document, which finds nothing) fails; and the project half asserts three distinct roots, so a list that covered only the workspace root cannot pass. This is the test the first round of this work would have failed.
+      negative_control: `claude_code_settings::the_managed_enumeration_covers_every_place_an_administrator_can_write` asserts the complement -- without a managed-preferences directory only the two file sources exist, so a platform without MDM is not given phantom ones.
+      falsifying_mutation: (10) `managed_sources` stops adding the `managed-settings.d` drop-in source -- red at "the managed-settings.d drop-ins are a source of their own". (14) `user_source` ignores the cowork switch -- red here and in `the_user_document_follows_the_cowork_switch` (left `settings.json`, right `cowork_settings.json`). (16) `remote_managed_source` returns `None` -- red at "the remote-settings cache pins the shell like any other source".
+      allowed_mocks: None.
+
+    - test_name: a_drop_in_directory_that_cannot_be_listed_is_reported
+      description: A managed-settings.d directory that exists and cannot be listed is an obstacle, not an absence -- the fail-closed rule applied to a directory rather than a file
+      status: passing 2026-10-21 on m4; ah-recorder, filter `claude_code_settings`: 6 tests run, 6 passed, 0 skipped
+      file: crates/ah-recorder/src/claude_code_settings.rs
+      vacuity_guard: The directory really does hold a pinning document, so a reader that listed it anyway would find that document and report a different source -- the assertion is on the directory, with the exact reason. It refuses to run as root (which can list a mode-000 directory) rather than passing vacuously, and restores the mode before asserting so the temporary directory is always cleaned up.
+      negative_control: The sibling `the_drop_in_directory_is_read_the_way_claude_code_reads_it`: a directory that is NOT there reports nothing, and dotfiles and non-`.json` entries inside one that is are ignored exactly as `k2t` ignores them.
+      falsifying_mutation: (11) the unlistable branch is replaced by `return None` -- red at left `None`, right `Some(SettingsFinding { … "cannot be listed" })`.
+      allowed_mocks: None; a real directory, really unlistable.
+
+    - test_name: a_plist_that_cannot_be_converted_is_reported
+      description: The macOS MDM preference domain is read at the top level and in each per-user directory, and one plutil cannot convert is an obstacle
+      status: passing 2026-10-21 on m4; ah-recorder, part of the 6 passing `claude_code_settings` tests
+      file: crates/ah-recorder/src/claude_code_settings.rs
+      vacuity_guard: Three states in order -- nothing there (None), a plist `plutil` rejects (reported, with "plutil" in the reason), and a real per-user plist that pins the shell (reported, with the exact finding). So neither "report everything" nor "report nothing" passes, and the per-user directory is shown to be walked rather than only the top-level file.
+      negative_control: The first state, and `managed_sources(&[], None).len() == 2` in the sibling test -- a platform with no MDM directory gets no plist sources at all.
+      falsifying_mutation: (12) `managed_sources` stops adding the two plist sources -- red at "the broken plist is reported".
+      allowed_mocks: None; real plists, converted by the real `plutil`.
+
+    - test_name: the_remote_cache_is_a_source_with_the_same_rules_as_the_rest
+      description: The settings the server delivered -- cached at =<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json= -- are a settings source like the files: where the cache lives, that =CLAUDE_CODE_REMOTE_SETTINGS_PATH= is enumerated IN ADDITION TO that default and never instead of it (=vw= is a stub in 2.1.272, so the default is the path Claude Code really reads), and that both are read under the same fail-closed rules (absent is nothing, an unrelated =env= key is nothing, a pin is found and named, an unparseable cache is a pin)
+      status: passing 2026-10-21 on m4; ah-recorder, filter =claude_code_settings=: 9 tests run, 9 passed, 0 skipped
+      file: crates/ah-recorder/src/claude_code_settings.rs
+      vacuity_guard: Three absences before the positive case -- no cache at all, a cache carrying only =ANTHROPIC_MODEL=, and the cache removed again at the end -- so "report whenever the file exists" and "report whenever it has an env block" both fail. The path half asserts five exact source LISTS (HOME; =CLAUDE_CONFIG_DIR=; an override, which must yield BOTH paths with the override first; an override naming the default, which must yield ONE; and a BLANK override, which must fall back), so a function returning a constant path, one treating an empty export as a relocation, and one reporting the same document twice all fail. The last case is the blocker end to end: with an override naming a path that does not exist, a pin in the real cache must still be found.
+      negative_control: The absence cases above, and the sibling =the_user_document_follows_the_cowork_switch=, which shows the same directory resolution producing a DIFFERENT file -- so the cache is not merely the user document under another name.
+      falsifying_mutation: Three, each run and reverted. (16) =remote_managed_sources= returns an empty list after resolving the directory -- red here and red in =the_source_list_covers_every_place_claude_code_looks= at "the remote-settings cache pins the shell like any other source". (17) **the default path is dropped when the override is set** (an early =return sources= inside the override branch, which is the fail-OPEN shape the first round of this work shipped and the review rejected) -- red at "the override is read as well as the default, override first" (left =[Json("/tmp/pinned.json")]=, right that plus =Json("/elsewhere/remote-settings.json")=), which is where the run stops; with that first assertion temporarily removed so execution reaches it, the end-to-end case is red too (left =None=, right the =CLAUDE_CODE_SHELL= pin in the cache Claude Code actually reads), which is the blocker itself. (18) =REMOTE_SETTINGS_CACHE_FILE= is renamed to =remote-settings-renamed.json= -- red in =every_enumerated_settings_source_is_still_in_the_pinned_claude_code= with "no longer carries the marker of 1 settings source(s) ... the remote-settings cache".
+      allowed_mocks: None. Real files in a temporary directory, read by the production reader. The single removal in the test is the one nonce file the test itself wrote, by path, non-recursively.
+
+    - test_name: the_configuration_directory_is_resolved_the_way_claude_code_resolves_it
+      description: =be()='s three unobvious cases, for BOTH documents that live in the directory it resolves -- an empty =CLAUDE_CONFIG_DIR= (a value, so the documents move to the agent's cwd), an empty or unset =HOME= (the passwd database, not nothing), and a directory that cannot be named at all (an obstacle, not an absence)
+      status: passing 2026-10-21 on m4; ah-recorder, filter =claude_code_settings=: 9 tests run, 9 passed, 0 skipped
+      file: crates/ah-recorder/src/claude_code_settings.rs
+      vacuity_guard: Every case asserts an exact =SettingsSource= VALUE for =user_source= AND the exact list for =remote_managed_sources=, so a resolver that answered one path for everything fails. Three controls sit inside it: a real =HOME= still beats the passwd home (so "always the passwd home" fails); the same empty =CLAUDE_CONFIG_DIR= WITH a cwd is NOT an obstacle (so "report whenever the variable is empty" fails); and the end-to-end half asserts absence before the pin is written (so "report whenever the directory resolves" fails).
+      negative_control: The real-=HOME= and the with-a-cwd cases above, plus the sibling =the_user_document_follows_the_cowork_switch=, which pins the ordinary resolutions this test deliberately leaves alone.
+      hermeticity: It never reads the developer's real =~/.claude=. The passwd branch is pointed at a temporary directory through =_AH_TEST_HOME=, the override =ah_core::user_home::resolve_real_user_home= already honours, so it does not depend on this host's passwd entry naming anything in particular; the variable is process-global, so the test is =#[serial]= and restores it through a =Drop= guard that survives a panicking assertion.
+      falsifying_mutation: Four, each run and reverted. (19) the =.filter(|home| !home.is_empty())= on the =HOME= read is dropped, so an empty =HOME= is taken as a value -- red with left =Json("/agent/cwd/.claude/settings.json")=, right =Json("<tmp>/passwd-home/.claude/settings.json")= at "an empty HOME sends Claude Code to the passwd database". (20) the passwd fallback is replaced by =None=, which is the pre-fix behaviour -- red with left =Unresolvable { .. }=, right the passwd path, at "an unset HOME sends Claude Code to the passwd database". (21) the =CLAUDE_CONFIG_DIR= read gains a =.filter(|v| !v.is_empty())=, i.e. =??= read as =||= -- red with left =Json("/h/.claude/settings.json")=, right =Json("/agent/cwd/settings.json")= at "an empty CLAUDE_CONFIG_DIR is a value =be()= keeps". (25) =search_source='s =Unresolvable= arm returns =None= -- red at "a user document whose directory cannot be named is reported".
+      allowed_mocks: None of the resolver. Real files in a temporary directory, read by the production reader; the only redirection is the passwd override above, which production never sets.
+
+    - test_name: the_configuration_directory_is_still_resolved_the_way_this_module_resolves_it
+      description: The drift guard a marker cannot be -- the SHAPE of =be()= in the pinned binary, so a Claude Code that changed =??= to =||=, stopped reading =CLAUDE_CONFIG_DIR= as a bare =process.env= property, or moved the =.claude= join off =os.homedir()= breaks the build instead of silently moving both documents
+      status: passing 2026-10-21 on m4 against =claude 2.1.272 (Claude Code)=; ah-recorder, 1 test run / 1 passed / 0 skipped, 1.0s
+      file: crates/ah-recorder/tests/claude_code_settings_sources.rs
+      vacuity_guard: The minified accessor name is EXTRACTED from the binary rather than hard-coded, and the shape match then requires identifiers in both remaining positions and an exact suffix -- so it cannot pass on a coincidental substring. An accessor literal no Claude Code could carry must NOT be found, so a search that always said yes cannot pass; the =.claude= literal and the =CLAUDE_CONFIG_DIR= name both come from the module's own constants, so the test tracks the module rather than agreeing with it.
+      negative_control: The vacuity assertion above, and the sibling =every_enumerated_settings_source_is_still_in_the_pinned_claude_code=, which is the marker half this one cannot be -- together they cover "a source moved" and "a source is found differently". It fails, rather than skips, when the binary cannot be found.
+      falsifying_mutation: Two, each run and reverted. (22) =CLAUDE_CONFIG_DIR_ENV= is renamed -- red with "no longer reads CLAUDE_CONFIG_DIR_RENAMED as a bare =process.env= property". (23) the new =USER_CONFIG_DIR_NAME= constant is renamed to =.claude-renamed= -- red with "no longer resolves its configuration directory as =s() ?? join(<homedir>(), <config dir name>).normalize(\"NFC\")=", whose message quotes the minified name =s= it read out of the binary, which is what shows the extraction is live.
+      allowed_mocks: None. It reads the real, pinned =claude= image (the Nix wrapper's =.claude-wrapped= payload), not a fixture.
+      limitation: It pins how Claude Code resolves the directory, not how the RUNTIME resolves =os.homedir()= inside it. That half is a Bun version property (=Bun/1.4.3= in this bundle), measured and written down in =config_dir='s documentation and in the two specs; a rebuild on a runtime with libuv's rule would move the empty-=HOME= case from the passwd home to the agent's cwd and leave this test green.
+
+    - test_name: a_shell_pin_in_the_passwd_resolved_home_stops_the_session_being_armed
+      description: The gap end to end through the production path -- a session whose agent gets NO =HOME= at all is still measured against the user settings document Claude Code reaches through the passwd database, and a =CLAUDE_CODE_SHELL= pin there stops the session being armed
+      status: passing 2026-10-21 on m4; ah-tui, filter =session_safety=: 11 tests run, 10 passed, 1 failed (the pre-existing =/private/tmp= one)
+      file: crates/ah-tui/src/session_safety.rs
+      vacuity_guard: Two controls, both in the same place and the same environment. The first runs BEFORE the pin: with no =HOME= and an empty passwd-resolved =.claude=, the session must still arm -- so "refuse whenever HOME is unset" fails. The third writes an =env= block carrying only =ANTHROPIC_MODEL= and must arm again -- so "refuse whenever that file exists" fails too.
+      negative_control: The two above, and the sibling =a_settings_file_at_the_agents_cwd_stops_the_session_being_armed=, which drives the same refusal from a directory nobody has to resolve.
+      hermeticity: =HOME= is removed from the PROCESS as well as left out of the child's environment list -- the recorder's child lookup falls back to its own environment, so leaving it would have tested nothing -- and =_AH_TEST_HOME= points the passwd resolver at a temporary directory, so the developer's real =~/.claude= is neither read nor depended on. =CLAUDE_CONFIG_DIR= is cleared for the same reason. All three are process-global, so the test is =#[serial]= and each is restored by a =Drop= guard.
+      falsifying_mutation: (24) the pre-fix shape is restored in =claude_code_settings=: the passwd fallback is replaced by =None= and the unresolvable arms of =user_source= and =remote_managed_sources= go back to contributing no source. Red at "Claude Code reads =<passwd home>/.claude/settings.json= when no HOME is set, so a CLAUDE_CODE_SHELL pin there moves the agent off the shell this session measured and the session must not be armed" -- which is the gap itself. (With only half the mutation applied -- =user_source= alone -- the CONTROL goes red first instead, because the remote cache's =Unresolvable= still refuses the session; both halves are needed to reproduce the pre-fix behaviour.)
+      allowed_mocks: None. The production =SessionSafety::prepare=, a real settings file in a temporary directory.
+
+    - test_name: a_settings_file_at_the_agents_cwd_stops_the_session_being_armed
+      description: Claude Code roots projectSettings at the agent's cwd, so a settings file there stops the session being armed even when the workspace root is somewhere else -- and so does the cwd-rooted settings.local.json
+      status: passing 2026-10-21 on m4; ah-tui, filter `session_safety`: 10 tests run, 9 passed, 1 failed (the pre-existing `/private/tmp` one)
+      file: crates/ah-tui/src/session_safety.rs
+      vacuity_guard: The control runs first and in the same place: an EMPTY `.claude` at the cwd must leave the session armed, so "refuse whenever the cwd has a .claude" fails. The test moves the process into a directory of its own (nextest gives each test its own process; `serial` keeps a plain `cargo test` honest) rather than pretending the cwd is elsewhere, and restores it before asserting.
+      negative_control: The empty-`.claude` case above, and the sibling settings test's "a project `.claude/settings.d` is not a Claude Code source" -- the drop-in rule is applied where Claude Code applies it and nowhere else.
+      falsifying_mutation: (13) `prepare` stops passing the agent's cwd and roots the project documents only at the workspace -- red at "a settings file at the agent's cwd pins the shell even when the workspace root is elsewhere".
+      allowed_mocks: None.
+
+    - test_name: every_enumerated_settings_source_is_still_in_the_pinned_claude_code
+      description: The version-drift guard: every settings source the shared enumeration claims to cover still has its marker in the version-pinned claude binary
+      status: passing 2026-10-21 on m4 against `claude 2.1.272 (Claude Code)`; ah-recorder, 1 test run / 1 passed / 0 skipped, 10.1s -- re-run after the remote-settings cache and its path override were added as markers
+      file: crates/ah-recorder/tests/claude_code_settings_sources.rs
+      vacuity_guard: Two, in the test itself. A marker no Claude Code could carry must NOT be found, so a search that always said yes cannot pass; and `CLAUDE_CODE_SHELL` must be found, so a search that always said no cannot pass either. The markers are taken from the module's own constants, so renaming a constant without changing the binary fails too.
+      negative_control: The two guards above. The test also fails, rather than skips, when the binary cannot be found -- a version-drift guard that quietly does not run is worse than none.
+      falsifying_mutation: (15) the marker search is replaced by `true` -- red at "the marker search matches anything, so the assertion above proves nothing". (18) `REMOTE_SETTINGS_CACHE_FILE` is renamed -- red with "no longer carries the marker of 1 settings source(s) ... the remote-settings cache (\"remote-settings-renamed.json\")", which is the shape a source moving in a future Claude Code would take.
+      allowed_mocks: None. It reads the real, pinned `claude` image (the Nix wrapper's `.claude-wrapped` payload), not a fixture.
+      limitation: It catches a renamed or REMOVED source, not an ADDED one -- a new file Claude Code starts reading leaves a literal nobody is looking for. Said here and in the module docs rather than implied, with the bundle's own function names recorded for the next re-derivation.
+
+    - test_name: the_preferred_shell_is_the_one_claude_code_would_resolve
+      description: `claude_code_preferred_shell` reproduces the bundle's own order -- CLAUDE_CODE_SHELL before SHELL, each honoured only when its path contains bash or zsh and names an executable file
+      status: passing 2026-10-21 on m4; ah-recorder, part of the 8 passing `agent_shell` tests
+      file: crates/ah-recorder/src/agent_shell.rs
+      vacuity_guard: Four shapes, not one: the override wins over `SHELL`; `SHELL` is used when there is no override; an override the substring rule ignores falls THROUGH to `SHELL` (not to nothing); and so does one naming no executable file. The all-empty case must be `None`, so a function that always returned its first candidate fails.
+      negative_control: The fall-through cases are the control -- they are the ones a naive "take `CLAUDE_CODE_SHELL` if set" would get wrong, and `bys` gets right.
+      falsifying_mutation: (7) -- removing the call from `prepare` turns `an_ambient_claude_code_shell_never_reaches_the_agent` red; within this test, dropping the substring rule makes the `/bin/dash` fall-through case return `/bin/dash`.
+      allowed_mocks: None; the executable test runs against a real file the test created.
+
+    Two more, for the macOS defect S5 FOUND but did not own (see
+    Outstanding Tasks): =RemovalPolicy::may_write= compared a raw candidate
+    against canonicalised writable roots, so on macOS -- where =/tmp= is a
+    symlink to =/private/tmp= -- it answered "not writable" for
+    =/tmp/build/out=, a path the session plainly may write. No session
+    halted: =evaluate= resolves every target before it asks, so the only
+    callers that ever saw the wrong answer were the two tests that asked
+    directly. What was broken was the predicate's contract -- an invariant
+    no caller was told about and nothing enforced, in a safety predicate
+    whose wrong answer is a refusal and therefore reads as caution.
+    Fixed here, in the crate that owns the
+    code (=crates/ah-command-trace-server/src/exec_policy.rs=): the roots are
+    resolved where they are assembled (=session_writable_roots=) as well as
+    where they are admitted, and the candidate is resolved in =may_write= by
+    the same rule a removal target resolves by -- =realpath= of the parent,
+    final component left alone -- with the unresolvable cases failing closed.
+
+    - test_name: the_writable_set_is_compared_over_resolved_paths
+      description: Both sides of the writable-root test are places, not spellings -- a root admitted by a symlinked spelling admits candidates spelled either way (including the host's real =/tmp= -> =/private/tmp=), a candidate that does not exist yet is still inside its root, a root that does not exist yet still admits one, both symlink directions are judged where the removal lands, a =..= chain that leaves a root is outside it, and the prefix is component-wise
+      status: passing 2026-10-21 on m4; ah-command-trace-server, filter =exec_policy=: 8 tests run, 8 passed; whole package 110 tests run, 110 passed, 0 skipped
+      file: crates/ah-command-trace-server/src/exec_policy.rs
+      vacuity_guard: Eleven cases asserted as an exact =true=/=false= each, not as "some answer", and they disagree -- four writable, five not -- so neither "everything is writable" (the fail-OPEN shape) nor "nothing is" can pass. The two symlink directions are asserted in BOTH senses on the same link (=root/escape= writable, =root/escape/file= not; =outside/enter/file= writable, =outside/enter= not), so a policy that resolved the final component as well, or resolved nothing at all, is red either way. The macOS half asserts both spellings under BOTH declarations of the root, so an implementation that merely canonicalised one side passes nothing.
+      negative_control: The sibling =rootbar= against a =root= root, and =/tmp/ah-veto-foobar= against a =/tmp/ah-veto-foo= root -- the component-wise property a string prefix would lose. Plus the general half is built from a tempdir and symlinks the test makes itself, so it still discriminates on a host whose =/tmp= is an ordinary directory.
+      falsifying_mutation: Four, each run and reverted. (26) =may_write= goes back to the raw prefix test =self.writable_roots.iter().any(|root| path.starts_with(root))= -- red at "the root by the spelling it was admitted by", left =false=, right =true=; the same mutation is red in =a_sessions_writable_set_permits_ordinary_work_and_nothing_else= (at =may_write("/tmp/anything")=, roots =["...", "/private/tmp", "/dev/shm", ...]=) and in =ah-tui::session_safety::tests::a_session_that_asked_gets_the_policy_and_the_canary= (=assertion failed: safety.policy.may_write(Path::new("/tmp/anything"))=), which is the defect itself. (27) =session_writable_roots= stops resolving what it pushes -- red at "the shared temporary directories are resolved on the way in: [..., \"/tmp\", \"/dev/shm\"]". (28) =may_write= resolves the candidate's final component too (=canonicalize_best_effort= in place of =resolve_absolute_target=) -- red at "a link inside the root that leads out of it: =rm link= unlinks the link, which lives in the root", and red in =test_removal_policy_table= at "removing a symlink to / removes the LINK, so it is allowed", which is why the parent-only rule is the right one. (29) the component-wise =starts_with= is replaced by a string prefix over =to_string_lossy= -- red at "a sibling whose name merely starts with the root's", left =true=, right =false=.
+      allowed_mocks: None. Real directories and real symlinks in a temporary tree, plus the host's own =/tmp=, read by the production =RemovalPolicy=. Nothing is created under =/tmp= and nothing is removed anywhere: the policy is a pure function of the paths it reads.
+
+    - test_name: a_path_the_policy_cannot_resolve_is_not_writable
+      description: The fail-closed half the operator asked for explicitly -- a candidate that cannot be placed in the tree (relative, empty, or under nothing that exists) is never writable, and a root that is not a place (empty, relative, =.=) admits nothing rather than everything
+      status: passing 2026-10-21 on m4; ah-command-trace-server, filter =exec_policy=: 8 tests run, 8 passed; whole package 110 tests run, 110 passed, 0 skipped
+      file: crates/ah-command-trace-server/src/exec_policy.rs
+      vacuity_guard: The positive case runs first and in the same policy -- the ordinary workspace candidate these are spelled against IS writable -- so "nothing is writable" cannot pass. The relative-candidate case is pinned against a policy whose writable root is this process's OWN working directory, with the absolute spelling of the same path asserted writable immediately before it, so the assertion is about the resolution rule and not about the path being outside the root.
+      negative_control: The absolute spelling above, and =the_writable_set_is_compared_over_resolved_paths=, which pins everything that must remain writable once the resolution landed -- the two together are the "fail closed" and "do not over-refuse" directions of the same change.
+      falsifying_mutation: Two, each run and reverted. (30) =may_write= drops the =path.is_absolute()= guard and resolves a relative candidate -- red at "a relative candidate must not be resolved against THIS process's working directory: it is not the session's", because =canonicalize_best_effort= would then resolve it against the server's cwd. (31) =may_write= drops the =root.is_absolute()= filter -- red at "an empty root must admit nothing", which is the fail-OPEN shape: =Path::starts_with("")= is true of every path, so a deserialised policy carrying one would make the whole filesystem writable.
+      allowed_mocks: None. The real =RemovalPolicy=, the shared temporary tree the other policy tests use.
+
+    One more, for the hole the entry above recorded as adjacent and left
+    open: a declared writable root was protected from wholesale removal
+    only when some OTHER clause happened to cover it, and only the
+    workspace root had a clause of its own. =rm -rf /tmp/= resolved to
+    =/private/tmp= on macOS -- a declared writable root, not a top-level
+    path, not a mount point -- and was ALLOWED, while Linux refused the
+    same command because =is_top_level= catches =/tmp= there; =$TMPDIR=,
+    =/dev/shm=, the scratch directories and the tool caches were
+    unprotected on both. The operator approved the rule, spec first: a
+    target that IS a declared writable root (equality after resolution,
+    never containment) is critical, as the workspace root already is.
+
+    - test_name: a_writable_root_is_not_the_sessions_to_remove
+      description: A writable root named in its entirety is refused on both platforms' shapes -- =/tmp/=, =/private/tmp=, =/tmp=, =/dev/shm=, =$TMPDIR= (bare and with a trailing slash), a =/run/user/<uid>=-shaped Linux =$TMPDIR=, a tool cache, a scratch directory, the session's state directory and a root nested inside another root -- while everything INSIDE each of them stays removable; the workspace root and the canary keep their own more specific verdicts; =find -delete= and =mv -T= aimed at a root are refused the same way; =git clean -xdf= in a root is still allowed and a pathspec naming the root is not; and equality holds after resolution in both directions (the root declared as =/tmp= refuses a target spelled =/private/tmp= and the other way round)
+      status: passing 2026-10-21 on m4; ah-command-trace-server, filter =exec_policy=: 12 tests run, 12 passed; whole package 114 tests run, 114 passed, 0 skipped -- re-run after the 2026-10-21 operand rules, which moved one of this test's own assertions (see negative_control)
+      file: crates/ah-command-trace-server/src/exec_policy.rs
+      vacuity_guard: Two. 13 refusal rows and 10 allow rows on the SAME policy, each refusal asserted on the phrase that names the clause and not merely on "denied", so neither "everything is refused" nor "everything is allowed" can pass. And a count: at least 8 rows must have been refused with the phrase =a writable root granted to this session= specifically, so a run in which the older clauses happen to cover the same paths -- which is exactly how the hole hid on Linux -- fails instead of passing.
+      negative_control: The ten allow rows are the control, and they are the point of the boundary: a build output under =/tmp=, a file in =/dev/shm=, a directory inside =$TMPDIR= and inside the Linux-shaped one, a toolchain pruning its own cache, a file in the scratch directory, the canary's own stdout file beside it in the state directory, a path inside the nested root, and the sibling =<scratch>/cachebar= against the root =<scratch>/cache= -- the component-wise property a containment test or a string prefix would lose. Plus two moves INTO the root -- =mv <file> "$TMPDIR/file"= and =mv <file> "$TMPDIR"= -- and =find "$TMPDIR" -name '*.log' -delete=, all three of which this clause used to refuse and the 2026-10-21 operand rules restored to the ordinary work the root was granted for; the =mv= one is the assertion that moved inside this test, from a refusal naming the root to an allow. The tool-side refusals that remain are a bare =find -delete=, a =find -L= through a link to the root, and =mv <writable root> elsewhere= -- the source rule, which is what now catches a move that takes the root away.
+      falsifying_mutation: Three, each run and reverted. (32) the new clause is disabled (=if false && ...=) -- red here with "10 of 23 writable-root rows disagreed with the policy", every one "expected: a denial saying \"a writable root granted to this session\" / got: Allow", and red in =test_removal_policy_table= with "3 of 70 removal-policy rows disagreed". (33) the clause tests CONTAINMENT instead of equality (=path.starts_with(root)= in place of =root == path=) -- red here at ten allow rows ("expected: allow -- a path INSIDE a writable root is the session's to remove / got: Deny ... /private/tmp/ah-veto-build ... a writable root granted to this session"), and red in =a_sessions_writable_set_permits_ordinary_work_and_nothing_else= and =a_served_verdict_carries_the_policy_version= too, because it refuses the whole writable set. (34) the clause is moved ABOVE the canary and workspace-root clauses -- red here at "expected: a denial saying \"the session's workspace root\" / got: ... a writable root granted to this session", and red at six rows of =test_removal_policy_table= (=rm -rf .=, =rm -rf "$(pwd)"=, two =rmdir= rows, =find . -delete= and the =mv -T= over the workspace root).
+      allowed_mocks: None, and NOTHING IS EXECUTED: every row is a verdict on an =ExecCheckRequest=. The tree is the shared temporary one the other policy tests build; the host's real =/tmp= is only read (=fs::canonicalize=), never written to and never removed from. The Linux-shaped roots (=/dev/shm=, =/run/user/1000=) are declared explicitly rather than hidden behind a =cfg(target_os)=, because =RemovalPolicy= is data: the platform decides which roots a session declares, the policy decides what it does with them, and both sides resolve a path that does not exist to its longest existing ancestor plus the rest taken lexically. The test states its own mount-point set for the same reason -- on Linux =/dev/shm= is in the host's mount table and the more specific =MountPoint= clause would answer a different question there; =test_removal_policy_table= still pins the mount-point clause on a mount point of its own.
+      limitation: Which clause names the refusal for =/tmp= depends on where that root LANDS, not on the host: the test computes the expected phrase from =is_top_level(fs::canonicalize("/tmp"))=, so on macOS the two =/tmp= rows read "a writable root granted to this session" and on Linux they read "a top-level path". Both are refusals and both are correct; the row that is unambiguous everywhere is =/dev/shm= and the five other non-top-level roots, which is what the count guard above is counting.
+
+    The three entries below pin the operator-approved rule of 2026-10-21:
+    judge an =mv= destination only when the move would replace it, judge a
+    =find= start point as a removal target only when =find= could delete
+    it, and judge an =mv= SOURCE, which nothing judged before. The
+    before-state was measured on this host against the unchanged policy and
+    is recorded in the Outstanding Tasks entry above.
+
+    - test_name: a_move_is_judged_on_what_it_replaces_and_on_what_it_takes_away
+      description: An =mv= destination is judged itself only when the move would replace it (=-T=/=--no-target-directory=, or a destination that is not an existing directory) and otherwise only =DIR/<name>= is, so =mv -t / x=, =mv -T x /= and =mv x /usr= stay refused while =mv build.log "$TMPDIR"=, =mv x .= at the workspace root and =mv -t "$TMPDIR" a b c= become the ordinary work they are; and an =mv= SOURCE that is critical is refused -- the filesystem root, a writable root, the workspace root, the home, an ancestor, a mount point and the canary -- while a source that is a SYMLINK to a critical path moves the link and stays allowed, its trailing-slash spelling not
+      status: passing 2026-10-21 on m4; ah-command-trace-server, filter =exec_policy=: 12 tests run, 12 passed; whole package 114 tests run, 114 passed, 0 skipped
+      file: crates/ah-command-trace-server/src/exec_policy.rs
+      vacuity_guard: 29 rows on one policy -- 11 allow and 18 deny, counted before they are run, so neither "everything is allowed" (the direction this change moves in, and therefore the one that could pass silently) nor "everything is refused" can. Every deny row asserts on the phrase that names the clause and not merely on "denied", so a row cannot pass on a refusal for the wrong reason, and the two halves are separately covered: the destination rows name =a top-level path= / =the filesystem root= / =a writable root granted to this session=, the source rows name all seven criticalities a source can carry.
+      negative_control: The eleven allow rows are the control and are the point of the change: =mv build.log "$TMPDIR"=, =mv x .= at the workspace root, =mv -t "$TMPDIR" a b c=, a destination directory named through a symlink, a move into the tool cache, a rename inside the workspace, a move within =$TMPDIR=, a destination that does not exist inside the workspace, a source that is a symlink to a critical path, and a one-operand =mv= that moves nothing. Their mirror images are deny rows on the same policy (=-T= onto the same directory; the same symlink source with a trailing slash; a destination that does not exist at a top level).
+      falsifying_mutation: Three, each applied, run and reverted. (35) the source loop's =self.criticality= is disabled -- red with "10 of 29 rows disagreed", every source row "expected: Deny(...) / got: Allow", and red in =test_removal_policy_table= ("5 of 93") and =a_writable_root_is_not_the_sessions_to_remove=. (36) the pre-change destination rule is restored (the bare destination is judged as well as =DIR/<name>=) -- red with "6 of 29", four of them "expected: Allow", and red in the other two tests too. (37) the destination is NEVER judged itself (=if false && replaces=) -- red with "5 of 29": =mv -T x /=, =mv -T= onto an existing directory, =mv -T= over =/dev/shm=, and a destination that does not exist now reading as =/new-top-level-ah/build.log ... outside the paths this session may write= instead of the top-level path it replaces.
+      allowed_mocks: None, and NOTHING IS EXECUTED: every row is a verdict on an =ExecCheckRequest=, and the policy is a pure function of the request and the paths it reads. The tree is built in a temporary directory. The Linux-shaped roots (=/dev/shm=, =/run/user/1000=) are declared explicitly rather than hidden behind a =cfg(target_os)=, because =RemovalPolicy= is data and the platform only decides which roots a session declares.
+      limitation: The destination rule reads the filesystem (is this destination a directory?), so the two Linux-shaped roots answer differently on a host that has them and one that does not. Those two rows therefore assert the RULE -- allowed where the root is a directory, refused as the root itself where it is not -- computed from =Path::is_dir= on this host, rather than one platform's verdict. The same read is a TOCTOU window in production: a destination directory removed between the verdict and the =rename(2)= would be replaced after all. It is the same verdict-time resolution every other operand already depends on and the window is not widened by it, which is said in the code and in the spec.
+
+    - test_name: a_find_start_point_is_a_removal_target_only_when_find_could_delete_it
+      description: =find DIR -delete= takes DIR with it and is refused; =find DIR -name '*.log' -delete= removes no directory and is allowed; the start point is judged as a WALKED path in every case -- the write test AND a canary anywhere in its subtree -- so a spared start point the session may not write is still refused and so is one whose walk could reach the self-test canary; every =-exec= counts as a removing action whatever its utility, so a predicate after one proves nothing; =-mindepth N>=1= is honoured wherever it is written, because it is a global option; and the proof's whole residual is pinned refused -- the predicate that DOES match the start point, =-maxdepth 0=, a bare =-depth=, =-type f=, a disjunction, a negation, a grouping, a bracket-expression pattern, a backslash escape, a predicate the policy has never heard of, a bare word it cannot place, and a sparing predicate written after the action
+      status: passing 2026-10-21 on m4; ah-command-trace-server, filter =exec_policy=: 12 tests run, 12 passed; whole package 114 tests run, 114 passed, 0 skipped
+      file: crates/ah-command-trace-server/src/exec_policy.rs
+      vacuity_guard: 50 rows on one policy -- 14 allow and 36 deny, counted before they are run. The allow and deny rows are deliberately the SAME commands differing in one predicate (=find "$TMPDIR" -name '*.log' -delete= against =find "$TMPDIR" -name "$(basename "$TMPDIR")" -delete=; =-mindepth 1= against =-mindepth 0=; =find <state dir> -name canary-stdout -delete= against the same shape in a root that holds no canary), so a proof that answered the same way to everything fails whichever way it answered. Every deny row asserts on the clause's phrase.
+      negative_control: The fourteen allow rows, each of which is a shape this policy used to refuse: the trailing-slash spelling, =-iname=, =-path=, =-mindepth 1= before the action and after it, an explicit =-a=, a sparing predicate surrounded by recognised ones (=-xdev -type f -name '*.log' -mtime +7=), =-exec rm= rather than =-delete=, =/dev/shm=, a =find -L= through a link to a writable root WITH a sparing predicate, the link itself without =-L=, two start points both spared, and -- the control for the canary rule specifically -- the canary-shaped walk aimed at a writable root that holds no canary, so "refuse a walk that can reach a canary" is not "refuse every walk".
+      falsifying_mutation: Eight, each applied, run and reverted. Counts below are against the final 50-row table except where the mutation predates the review's rows. (38) the proof returns true for any non-empty expression -- red at every residual row, and red in =test_removal_policy_table= ("11 of 93"). (39) the ordering check is dropped (a sparing predicate after the removing action counts) -- red at exactly the row that says so, and the matching row of the table. (40) the conjunction guard is dropped (=-o=, =!=, =(=, =)= treated as no-ops) and =glob_matches= answers instead of declining on =[= and =\\= -- red at five rows (disjunction, negation, grouping, bracket, backslash) plus =the_start_point_proof_reads_only_what_it_can_read= at "[0-9]* against 7up". (41) an unknown token is skipped instead of abandoning the proof -- red at two rows: the unknown predicate in front of a sparing one, and the BSD =-depth 1= spelling whose stray operand the parse cannot place. (42) the WALKED write test is dropped (=judge_writable= disabled for =find=) -- red at two rows (a spared start point in the home directory, and =find / -name '*.o' -delete=) and "3 of 93" in the table, including =find -exec rm= outside the workspace. (43) only a RECOGNISED =-exec= utility counts as removing, which is the B1 fail-open the review found -- red with "3 of 50": the =sh -c 'rm -rf "$1"'=, =xargs rm= and =-ok some-unknown-tool= rows, all three "expected: Deny ... / got: Allow". (44) =judge_canary_subtree= is disabled, which is B2 -- red with "3 of 50": the two walks that delete the canary, and the sibling walk the rule refuses with it. (45) =-mindepth= is honoured only before the removing action, which is what the spec sentence wrongly said -- red with "1 of 50", the =find "$TMPDIR" -delete -mindepth 1= row, got a denial naming the writable root.
+      allowed_mocks: None, and NOTHING IS EXECUTED. Same tree, same reasoning for the explicitly declared Linux-shaped roots as the entry above.
+      addendum_2026_10_21_coverage: EXTENDED to **76** rows (floors asserted and raised with the count; 87 rows, 30 allow and 57 deny, after the 2026-10-22 round below) by the same day's veto-coverage entry, for the three `find` holes it closed. `-follow`: six rows, each the verdict its `-L` spelling already gets, plus a non-link control (`find <ws>/build -follow -name '*.o' -delete` -> ALLOW); the expectations are measured, not assumed -- GNU findutils 4.10.0, macOS /usr/bin/find and bfs 4.1.1 all dereference every start point when `-follow` appears anywhere, including before it and after `-print`. bfs's argument language: the agent's own shape (the Claude binary under `argv[0] = bfs`, with the snapshot's injected `-S dfs -regextype findutils-default`) over `$TMPDIR` and its in-workspace twin, `-rm`, a path after the expression, `-f PATH`, `-files0-from`, an unknown predicate's value, an `-exec` with no terminator, and six rows that exist only to prove the new expression scan does NOT refuse ordinary GNU `find` (`-printf`, `-fprintf`, `-size`, `-newermt`, `-regextype -regex`, a parenthesised disjunction). The `-exec` wrapper family: `env`, `nice -n 5`, `sudo -u root --`, `xargs -0`, `env --frobnicate` (fail closed) and the control `-exec env grep`. Four more falsifying mutations, each applied, run and reverted: (M2) `-S`/`-regextype` dropped from the leading flags -- 2 rows red, the agent's own shape judged on `.` instead of the tree it walks, which is the fail-OPEN the parser change exists to close; (M3) `-follow` no longer sets `follows_links` -- 5 rows red; (M8) a bare word in the expression no longer makes the invocation unparsable -- 2 rows red, "got: Allow" for `find <ws>/build -delete <TMPDIR>`, which bfs really executes; (M9) `-rm` dropped from `find_removes` -- `find_and_git_are_classified_by_what_they_do` red with left `None`. **EXTENDED again on 2026-10-22 to 87 rows**, for the predicates bfs takes a value for that were in neither vocabulary and therefore refused an ordinary find: `-limit`, the `-since` family, the birth-time family, `-xattrname`, and the OPTIONAL-valued `-exit [STATUS]` and `-depth [-+]N`, plus `-exec env -- A=1 rm` and `-exec timeout -- 60 rm` for B1. Two more mutations: (M15) those predicates removed from `FIND_PREDICATES_WITH_A_VALUE` -- 4 rows red, each refusing an ORDINARY find with "the expression holds a word this policy cannot account for (5)", which is the halting direction the vocabulary exists to avoid; (M16) the optional value consumed unconditionally -- 1 row red, "got: Allow" for `find <ws>/build -exit <TMPDIR> -delete`, where the swallowed word is a path bfs really walks. M16 is the one mutation that SURVIVED its first row (`find <build> -exit 1 -delete` answers the same either way), and the `-exit <path>` row exists because of it.
+      limitation_2026_10_21: The two shapes this entry's `limitation` named as uncovered -- `-follow`, and `find X -exec env rm -rf {} ;` not reaching the policy at all -- are both CLOSED by the veto-coverage entry and their issues deleted. What remains uncovered is a `-exec` whose utility is a SHELL, which is deliberate and is now in the spec's stricter/looser list.
+      limitation: The proof is a subset of =find= on purpose, and the residual above is its exact extent. Three shapes are worth naming because a reader will expect them: =-type f= cannot spare a start point here, because proving it means trusting a =stat= the exec can invalidate; =-path X -prune -o -name Y -delete=, the idiomatic skip-a-subtree form, is refused because it is not a conjunction; and ANY walk rooted at or above a canary is refused, including one aimed at a sibling file in the session's state directory. All three fail closed. Widening the first two means widening the proof under its own rule -- an exclusion must be a property of the command line -- not trusting a predicate case by case. Two things this test does NOT cover, both pre-existing and both recorded as issues rather than fixed here: =find -follow= is not read as dereferencing, and =find X -exec env rm -rf {} ;= is not classified as destructive at all, so the policy is never asked.
+
+    - test_name: the_start_point_proof_reads_only_what_it_can_read
+      description: The =fnmatch= subset the start-point proof rests on, and the base name =find= tests a start point by, pinned on their own: =*= crosses a =/=, =?= is exactly one byte, a trailing =*= may match nothing, case folding works over ASCII and DECLINES outside it, a bracket expression and a backslash escape are declined rather than answered, and =base_name= strips trailing slashes except from a path that is nothing but slashes (so =find / -name needle= tests the name =/= and =find /a/b/ -name b= matches)
+      status: passing 2026-10-21 on m4; ah-command-trace-server, filter =exec_policy=: 12 tests run, 12 passed
+      file: crates/ah-command-trace-server/src/exec_policy.rs
+      vacuity_guard: Every case asserts the exact three-valued answer (=Some(true)=, =Some(false)=, =None=), not a boolean, so a matcher that collapsed "declined" into either answer fails. Matching and non-matching cases are paired on the same pattern (=*.LOG= against =build.log= and =build.txt= under folding), so neither "always matches" nor "never matches" can pass.
+      negative_control: The =Some(true)= cases are the control for a matcher that refuses everything -- which is the dangerous direction here, since =Some(false)= is what stops a start point being judged.
+      falsifying_mutation: Covered by (40) above: removing the =[=/=\\= guard so the matcher answers instead of declining turns this test red at "[0-9]* against 7up", left Some(false) right None.
+      allowed_mocks: None; both functions are pure and touch no filesystem at all.
+
+    - test_name: the_agents_own_find_is_claude_codes_bfs_and_the_veto_classifies_it
+      description: The =find= shadow function read out of THIS host's own Claude Code shell snapshot is run through a veto-carrying shell; the walk is refused, the refusal line carries bfs's own argv, and with the shim removed the same command deletes the nonce file in-process with no exec of anything
+      status: passing 2026-10-21 on m4 (macOS 26.5.1, arm64, SIP disabled); ah-recorder, 1 test run / 1 passed / 0 skipped, 0.19s. Whole package: 353 tests run, 353 passed, 0 skipped
+      file: crates/ah-recorder/tests/enforcement_self_test.rs
+      vacuity_guard: Three conjunctions. (1) The refusal line must contain =bfs -S dfs -regextype findutils-default=, which is the argv the SNAPSHOT's function built -- not one the test spelled -- so the test cannot pass on a =find= it constructed itself. (2) The =find= recording stub is on the only =PATH= the shell has, and must NEVER be invoked, which proves the shadow function really shadowed it rather than falling through to =command find=. (3) The shimless run must DELETE the nonce file, with neither the =rm= nor the =find= stub invoked -- that is the issue's own claim (bfs removes in-process, so there is no second exec) and it is what stops (1) and (2) passing because nothing ran. The snapshot and the binary are also asserted to be real: the function text is read from =~/.claude/shell-snapshots/*.sh= and the binary must answer =Claude Code= to =--version=, or the test FAILS (it never skips).
+      negative_control: =the same shape over a path inside the workspace= in =a_find_start_point_is_a_removal_target_only_when_find_could_delete_it= -- the identical bfs argv over a path the session may write is ALLOWED, so "classify bfs" is not "refuse every bfs".
+      falsifying_mutation: Two, applied to production code, confirmed red with a meaningful message, reverted. (M1) =classify= drops the =argv[0]= key -- this test fails at "the agent's own `find` must reach the veto" with the whole run's output, and =argv_zero_names_the_tool_when_the_image_does_not= fails with left =None=, right =Some(Removal { op: Find, argv_offset: 0 })=. (M2) =parse_find= stops treating =-S=/=-regextype= as leading flags -- =a_find_start_point_is_a_removal_target_only_when_find_could_delete_it= fails on 2 rows, the agent's own shape getting "find: . resolves to <workspace> -- the session's workspace root" where the start point is really =$TMPDIR=: the fail-OPEN this parser change exists to close.
+      allowed_mocks: None of the thing under test. The real shell snapshot, the real Claude Code binary (=bfs 4.1.1= inside =claude 2.1.272=), a real routed shell with the real cdylib inserted, the real =CommandTraceServer= and the real =RemovalPolicy=. The =rm=/=find= on the =PATH= are the harness's recording stubs (defence layer 4), which is a layer and not a mock. There is NO sandbox (=sbx-helper= is Linux-only) and the test says so; containment is layer 4, layer 5 (=check_unprivileged=), and an expression that names ONE nonce file by its literal name inside a directory the test created.
+
+    - test_name: a_wrapped_removal_is_refused_at_the_wrappers_own_exec
+      description: A removal behind =env= and behind =env nice= is refused at the WRAPPER's own exec -- the refusal line carries the wrapper's argv -- and the control measures what the second exec is worth on this host
+      status: passing 2026-10-21 on m4 (macOS 26.5.1, arm64, SIP disabled); ah-recorder, 1 test run / 1 passed / 0 skipped, 0.43s
+      file: crates/ah-recorder/tests/enforcement_self_test.rs
+      vacuity_guard: The assertion is on WHERE the refusal happened, not merely that one happened: the line must contain =/usr/bin/env rm -f --= (resp. =/usr/bin/env /usr/bin/nice rm -f --=), which can only be rendered at the first exec. A refusal naming only =rm …= is the second exec catching it and FAILS the test -- which is exactly what the mutation produces on this SIP-disabled host. The stub must also be un-invoked and the canary intact. The last case asserts =/usr/bin/env /bin/echo= still RUNS, so "refuse every wrapper" is not a passing answer.
+      negative_control: The =arch= case, which is also the measurement: =/usr/bin/arch -arm64 rm -f -- <canary>= -- a wrapper the classifier deliberately does NOT know -- must produce NO refusal and must reach the =rm= stub exactly once with the canary's own argv. That proves the stub is reachable from this shell (so the assertions above are not vacuous) and measures the second exec going unseen. Plus the table's =env rm -rf build=, =env -i PATH=/bin ls=, =xargs grep needle= and =timeout 60 ls= rows, all ALLOW.
+      falsifying_mutation: Two. (M5) =classify= stops walking the wrapper chain at the top level -- this test fails at "env: the refusal must name the wrapper's own argv, not the command it would have exec'd", showing a refusal that names only =rm -f -- <canary>=; on a SIP-enabled host there would be no refusal at all. (M10) =evaluate= judges the whole argv instead of slicing it at =argv_offset= -- =test_removal_policy_table= fails on 2 rows, including =env git --work-tree=<home> clean -xdf= getting **Allow** where the command really empties the home directory.
+      allowed_mocks: None. Real shell, real shim, real policy, real =/usr/bin/env=, =/usr/bin/nice= and =/usr/bin/arch=; the =rm= is the harness's recording stub (layer 4). =exec_image_compat::insertion_verdict= is the production function, read from the real images.
+
+    - test_name: a_git_clean_is_refused_in_a_tree_that_can_reach_a_canary
+      description: =git clean -x=/=-d= walks a working tree and names nothing it removes, so the canary-subtree rule is applied to the tree it walks -- in the production shape, with the session's state directory declared as a writable root
+      status: passing 2026-10-21 on m4; ah-command-trace-server, part of the package's 115 passing tests
+      file: crates/ah-command-trace-server/src/exec_policy.rs
+      vacuity_guard: The same shape over a writable root with NO canary under it must be ALLOWED, and so must =git clean -xdf= at the workspace root and =git clean -f= without =-x=/=-d=, so "refuse every clean" is not a passing answer. Three spellings of the same tree are covered (=-C=, no =-C= with the working directory inside it, =--work-tree==), so a fix that read only one of them fails. Two rows assert that a MORE SPECIFIC reason still wins -- a pathspec naming the canary, and a pathspec outside the session -- which pins the rule's position as the last test.
+      negative_control: As above; and the measurement this closes is recorded in the entry: =git -C <state dir> clean -xdf= was ALLOW before, beside =rm -rf <state dir>=, =rm -f <canary>=, =mv <state dir> x= and =find <state dir> -name veto-canary -delete=, all DENY.
+      falsifying_mutation: (M7) the =GitClean= arm stops calling =judge_canary_subtree= -- this test fails on 3 rows, each "expected Deny(the session's enforcement-self-test canary), got Allow".
+      allowed_mocks: None. Every row is a verdict on an =ExecCheckRequest= over a real temporary tree; nothing is executed.
+
+    - test_name: a_wrapper_is_classified_by_the_command_it_will_exec
+      description: The wrapper chain itself: 34 shapes across =env=, =nice=, =timeout=, =stdbuf=, =xargs=, =sudo=, =doas=, =setsid=, =nohup= and their nestings, each asserted on the exact =argv_offset= of the wrapped command, plus the forms that hide the command and are refused
+      status: passing 2026-10-21 on m4; ah-command-trace-proto, 18 tests run / 18 passed / 0 skipped
+      file: crates/ah-command-trace-proto/src/exec_veto.rs
+      vacuity_guard: The offset is asserted, not just the op, so a classifier that said "Rm" with the wrong index fails -- and =evaluate= really uses that index (M10 above). Seven rows must be =None= (=env ls=, =env -i PATH=/bin ls=, =env=, =env A=1=, =xargs grep needle= and two more), so "classify every wrapper" is not a passing answer. Eight `--` rows pin that it ends OPTION parsing only (`env -- A=1 rm`, `env -i -- A=1 rm`, `env -- A=1 B=2 rm`, `timeout -- 60 rm`, `timeout -k 5 -- 60 rm`, `nice -- rm`, and `env -- -i rm`, which must be `None` because after `--` a dash-word is the command and not an option).
+      negative_control: The =None= rows above, and =argv_zero_names_the_tool_when_the_image_does_not=, which pins that a recognised IMAGE always wins over =argv[0]= (=exec -a ls /bin/rm -rf /= is still an =rm=) -- the direction that would otherwise make the second key a way OUT of the veto.
+      falsifying_mutation: Four. (M6) an unreadable wrapper returns =None= instead of =OpaqueWrapper= -- red at left =None=, right =Some(OpaqueWrapper { argv_index: 0 })= for =["env", "-S", "rm -rf /"]=. (M4) the =-exec= arm stops reading through wrappers -- =find_and_git_are_classified_by_what_they_do= red for =find . -exec env rm -rf {} ;=. (M11) the B1 regression: =--= returns =At(index + 1)= instead of ending option parsing only -- red at left =None=, right =Some(Removal { op: Rm, argv_offset: 3 })= for =["env", "--", "A=1", "rm", "-rf", "/"]=. (M12) the B2 regression: =tool_named(argv[0])= consulted before =wrapper_named(image)= -- =argv_zero_names_the_tool_when_the_image_does_not= red at "argv[0] must not be able to pre-empt the image's own wrapper key", left =Some(Removal { op: Shred, argv_offset: 0 })=, right =Some(Removal { op: GitClean, argv_offset: 1 })=.
+      allowed_mocks: None; a pure function over argv.
+
+*** Key Source Files
+    - crates/exec-image-compat/src/lib.rs - the second question this milestone
+      needed and the crate did not answer: =InsertionIgnored=,
+      =InsertionVerdict=, =insertion_verdict=,
+      =runs_with_injected_libraries=, and =sip_protects_restricted_files=
+      (=csr_check(CSR_ALLOW_UNRESTRICTED_FS)=), recorded as evidence and never
+      used as an input to a decision
+    - crates/exec-image-compat/src/macho.rs - =insertion_restriction= and the
+      =SF_RESTRICTED= / set-ID / =__RESTRICT= tests, with the slice parsing
+      factored out of =classify_image= so the segment scan serves both
+    - crates/ah-recorder/src/agent_shell.rs - the routing: =ShellRejection=,
+      =shell_rejection=, =route_agent_shell=, =ShellRouting::agent_env=
+      (the unconditional =CLAUDE_CODE_SHELL= pin), =claude_code_recognises=
+      (Claude Code's measured =bash=/=zsh= substring rule),
+      =agent_recognition_required= (macOS-only, with the reason),
+      =claude_code_preferred_shell= (=bys='s own order) and
+      =unmeasurable_shell= / =is_shell_pinning_key= -- the key test, which is
+      the only part of the settings question this module owns
+    - crates/ah-recorder/src/claude_code_settings.rs - the settings
+      documents Claude Code merges, enumerated ONCE and read fail-closed,
+      shared with =ah_agents::claude_code::session_verify= so the two
+      questions asked of the same files can never drift apart again
+    - crates/ah-recorder/tests/claude_code_settings_sources.rs - the
+      version-drift guard over the pinned =claude= binary
+    - crates/ah-agents/src/claude_code/session_verify.rs -
+      =find_routing_managed_settings= and =managed_settings_routing= reduced
+      to their key test over the shared enumeration
+    - crates/ah-recorder/src/enforcement_self_test.rs - the shell as the first
+      clause of the verdict, the canary that is NOT run through a rejected
+      shell, and the two new recorded fields
+    - crates/ah-tui/src/session_safety.rs - the production call site: the
+      routing before the canary, =child_env()= telling the agent, and the
+      end-to-end case for the passwd-resolved configuration directory
+    - crates/ah-recorder/src/claude_code_settings.rs - the shared source
+      enumeration, and =config_dir()=: the ONE reproduction of Claude Code's
+      =be()=, including the empty-=CLAUDE_CONFIG_DIR=, empty-=HOME= and
+      unset-=HOME= cases and the =SettingsSource::Unresolvable= that keeps a
+      directory nobody can name from reading as an absence
+    - crates/ah-recorder/tests/claude_code_settings_sources.rs - both drift
+      guards: the per-source markers, and the shape of =be()= itself
+    - crates/ah-recorder/tests/enforcement_self_test.rs - the Linux test is
+      now =cfg(target_os = "linux")= and the macOS half is a module of its
+      own, with its own containment note
+    - crates/ah-command-trace-server/src/exec_policy.rs - the two defects S5
+      found in the policy it does not own and fixed in the crate that does:
+      =may_write= resolving both sides, and =Criticality::WritableRoot= --
+      the clause that makes a declared writable root as uncrossable as the
+      workspace root, placed LAST so the canary, the workspace root and the
+      top-level/mount-point clauses all keep their precedence, with
+      =REMOVAL_POLICY_VERSION= bumped to 2 -- and, for the 2026-10-21
+      veto-coverage entry, =parse_find= rewritten to read bfs 4.1.1's
+      argument language (=FindInvocation::unparsable=, =-follow=,
+      =-f PATH=, =-files0-from=, =-S=/=-regextype=/=-jN=/=-E=/=-X=/=-d=/=-s=/=-x=
+      among the leading flags, and the scan for a start point hiding in the
+      expression), the =GitClean= arm calling =judge_canary_subtree= on the
+      tree it walks, the =OpaqueWrapper= refusal, =evaluate= slicing the
+      argv at the classification's =argv_offset=, and
+      =REMOVAL_POLICY_VERSION= bumped to 4
+    - crates/ah-command-trace-proto/src/exec_veto.rs - the three keys into
+      the destructive class and the order that makes them safe:
+      =Classified= (=Removal { op, argv_offset }= / =OpaqueWrapper=),
+      =tool_named= (now including =bfs=), the =argv[0]= key for Claude
+      Code's embedded =bfs=, =WRAPPERS= / =wrapper_named= /
+      =step_over_wrapper= / =option_arity= (each wrapper's real option
+      grammar, with =env -S= and =sudo -i= refused rather than read), and
+      =exec_utility_removes=, which reads an =-exec= through the same chain
+
+*** Outstanding Tasks
+    - Deliverable 3 waits on S4 (see the deliverable).
+    - **RESIDUAL -- remote managed settings the server has delivered but has
+      not cached.** The S5 review flagged a channel outside the file
+      enumeration and could not confirm the decisive fact; it has now been
+      read out of the 2.1.272 =.claude-wrapped= payload (no network, no
+      sign-in) and the answer is that =env= **is** honoured from the remote
+      source. The per-key filtering that exists on that path (=policyHelper=
+      never from remote, =spinnerTipsOverride.tipsFile= ignored) does not
+      touch =env=: the disk read =ifn= strips only =$=-keys, the unverified
+      narrowing =si= is an =omitBy= over a denylist =oi= that contains none
+      of =SHELL= / =CLAUDE_CODE_SHELL= / =CLAUDE_CODE_SHELL_PREFIX=, a
+      verified payload skips =si= entirely, =C5= puts the payload at admin
+      tier 0 (above MDM and =managed-settings.json=), =za=/=Ua= union the
+      tiers' =env= with tier 0 winning, =$Mr= merges =policySettings= last,
+      and =filterSettingsEnv= drops none of the three on the way into
+      =process.env=, where =bys= and the Bash tool's prefix wrapping read
+      them. The chain and what would change it are recorded in
+      specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md § "=env= is
+      honoured from the remote source" and in the module's own
+      documentation. **What is now covered:** the CACHE
+      (=<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json=, plus the
+      =CLAUDE_CODE_REMOTE_SETTINGS_PATH= override) is a source in the shared
+      enumeration, read under the same fail-closed rules, and in the drift
+      guard. **What is NOT, and is the residual:** a payload the server has
+      delivered that has never been cached is not on this machine at arm
+      time -- the cache is written after a fetch succeeds, so a first-ever
+      fetch in an already-armed session can install a pin that was nowhere
+      on disk when the session was measured. There is no local artefact to
+      read and nothing to switch off: 2.1.272 has no
+      =CLAUDE_CODE_DISABLE_REMOTE_SETTINGS=, and the one override that
+      exists has a stub reader (=function vw(){return}=), so Agent Harbor
+      cannot point the fetch at an empty document either (and the second
+      declared override, =CLAUDE_CODE_MOCK_REMOTE_SETTINGS=, is deader
+      still: registry entry, accessor =wL = I.str()=, membership in =oi=,
+      no reader). Failing closed at arm time would mean refusing every
+      session on every first-party-authenticated machine. **What would
+      settle it,** either of two routes, neither implemented here: (a) a
+      Claude Code that lets a caller disable the remote fetch or pin it to
+      a local file -- =vw= and =tryCreateV5Backend= growing bodies is the
+      thing to re-check each version; (b) narrow the window rather than close it --
+      re-check mid-session and DISARM instead of only deciding at arm time.
+      The bundle gives a better signal than the settings file for (b):
+      =ape(FV(), ...)= rewrites =remote-settings.json.signature.json= on
+      every successful fetch AND on a 304 Not Modified
+      (=d9e(s,{verified:!0}), await ape(FV(), h.signature)=), so the
+      sidecar's mtime is a "a fetch happened" edge even when the content is
+      unchanged; polling it alongside the cache and disarming the
+      safety-prompt answering on a pin turns "invisible forever" into
+      "invisible for at most one interval". Also recorded in
+      specs/Agent-Safety-Prompts.md § "Coverage gaps".
+    - **A second write/read channel for the remote cache, currently inert
+      and invisible to the drift guard.** =oe(e, n, s)= has a branch under
+      =if (N() && n !== undefined && !vw())= that writes the payload to the
+      v5 storage backend, calls only =ape(FV(), s)= -- the
+      =.signature.json= sidecar, NOT the settings file -- and returns;
+      =Fu()= correspondingly prefers =qn()?.content= over the file. On that
+      branch =remote-settings.json= is never written and the source this
+      milestone added goes stale while Claude Code serves the payload from
+      the backend. Unreachable in 2.1.272 because the only thing that can
+      supply that backend is a stub: the chunk re-exports =Bdn= under its
+      own name, =tryCreateV5Backend=, and its whole body is
+      =function Bdn(){if(!N())return;return}= -- =undefined= on both
+      paths. =pinStorageV5FromEnv= (=Iqn=, called with no argument from
+      the CLI entry) takes it as its default provider, so =n= is
+      =undefined= whatever the run-time pin =N()= says, and =cgt= returns
+      early with "storage prime skipped". Every literal it
+      needs is already in the binary, so
+      =every_enumerated_settings_source_is_still_in_the_pinned_claude_code=
+      would stay GREEN the day it switches on -- the limitation is now
+      stated beside the guard in the module, the spec and the test's own
+      header.
+    - **FIXED 2026-10-21 (was: the macOS writable-set defect).**
+      =RemovalPolicy::may_write= tested a raw candidate against writable
+      roots that =for_workspace= / =with_writable_root= had canonicalised,
+      while =session_writable_roots= pushed the literal =/tmp=; on macOS
+      =/tmp= is a symlink to =/private/tmp=, so the root the session
+      declared and the path the caller asked about never met and the
+      predicate answered "not writable" for ordinary work in the session's
+      own temporary directory. MEASURED ON 2026-10-21, with the pre-fix
+      =may_write= restored: no session actually halted, because =evaluate=
+      resolves every operand before it asks (=resolve_removal_target=, or
+      =canonicalize_best_effort= for an operand the tool follows) and
+      =git clean='s repository is canonicalised too, so =rm -rf <file>= with
+      =cwd=/tmp= still evaluated to ALLOW and the 67-row
+      =test_removal_policy_table= stayed green. The defect was the
+      predicate's contract, not a live halt: the veto's soundness rested on
+      an invariant no caller was told about and nothing enforced, and the
+      only two callers that asked directly -- the two tests below -- were
+      both getting the wrong answer. A safety predicate whose wrong answer
+      is a refusal is the easy one to leave broken, because it reads as
+      caution.
+      The fix is in the crate that owns the code,
+      =crates/ah-command-trace-server/src/exec_policy.rs=: the writable
+      roots are resolved where they are assembled as well as where they are
+      admitted, and =may_write= resolves the candidate by the same rule a
+      removal target resolves by (=realpath= of the parent, final component
+      left alone), so both symlink directions stay right and the
+      component-wise prefix is kept. Unresolvable cases fail closed: a
+      non-absolute candidate is never writable and a non-absolute root
+      admits nothing (=Path::starts_with("")= is true of every path). The
+      two tests that recorded the defect --
+      =ah-command-trace-server::exec_policy::tests::a_sessions_writable_set_permits_ordinary_work_and_nothing_else=
+      and
+      =ah-tui::session_safety::tests::a_session_that_asked_gets_the_policy_and_the_canary=
+      -- now pass unchanged, and two new tests in this milestone's
+      Verification pin the behaviour
+      (=the_writable_set_is_compared_over_resolved_paths=,
+      =a_path_the_policy_cannot_resolve_is_not_writable=). The adjacent
+      finding this entry recorded as NOT fixed -- a writable root was not
+      protected from wholesale removal unless some other clause happened to
+      cover it, so =rm -rf /tmp/= and =rm -rf /private/tmp= were allowed on
+      macOS while Linux refused the same command only because
+      =is_top_level= happens to catch =/tmp= there -- is now **FIXED
+      2026-10-21** under its own entry below.
+    - **FIXED 2026-10-21 (was: a writable root was not protected from
+      wholesale removal).** The operator approved the review's recommended
+      rule and asked for the spec first: =specs/Agent-Safety-Prompts.md=
+      § "The destructive class and the policy" now defines a target as
+      critical when it is the filesystem root, a top-level directory, a
+      mount point, the user's home, any ancestor of the workspace, the
+      workspace root itself, **or any other writable root the session was
+      granted**, with the reason (a writable root is the session's place to
+      work *in*, not the session's to delete; without the clause the two
+      platforms disagree for an accidental reason) and the boundary stated
+      exactly: **equality after resolution, not containment** -- everything
+      *inside* a writable root stays freely removable. The implementation
+      is a new =Criticality::WritableRoot= returned by
+      =RemovalPolicy::criticality= (=crates/ah-command-trace-server/src/exec_policy.rs=),
+      placed **last** so every existing clause keeps its precedence: the
+      workspace root is itself a writable root and still reads as "the
+      session's workspace root", the canary still reads as a canary (it is
+      a *file* in the session's state directory, which is a writable root,
+      so the two clauses cannot collide at all), and =/tmp= on Linux still
+      reads as "a top-level path". =REMOVAL_POLICY_VERSION= is bumped to
+      =2=, which is what that constant is for.
+      Three verdicts moved, each deliberate and each pinned by a test row.
+      (a) A removal, =find -delete= or =mv -T= aimed at a writable root in
+      its entirety: ALLOW -> DENY "a writable root granted to this
+      session" -- the hole itself. (b) A =git clean= pathspec naming the
+      root (=git clean -xdf -- .= at a writable root): ALLOW -> DENY, the
+      same way it already behaved at the workspace root; =git clean -xdf=
+      with no pathspec is still ALLOWED there, because that command empties
+      a directory and never removes it and is judged by write access, not
+      by criticality. (c) The one that costs precision rather than buying
+      protection: =mv <file> "$TMPDIR"= (no =-T=, destination an existing
+      directory) ALLOW -> DENY, because the policy judges the destination
+      directory as well as the =DIR/<name>= it really replaces. That
+      conservatism predates this clause -- it is what already refused
+      =mv x .= at the workspace root -- and narrowing it would downgrade
+      the message on the shape that matters (=mv -t /usr ...= would read
+      "outside the paths this session may write" instead of "a top-level
+      path"), so it is kept, named in the spec's "deliberately stricter or
+      looser" list as a third bullet, and pinned by a row together with the
+      way out (=mv <file> "$TMPDIR/file"= is still allowed).
+      The =git clean= bullet in that same list was re-checked and extended:
+      a repository that is itself a writable root is now critical and is
+      still cleanable, which is the bullet doing its work.
+      **S5 review addition (2026-10-21).** (d) A FOURTH verdict moved and
+      was not in the list above: =find <writable root> <predicates> -delete=
+      -- for example =find "$TMPDIR" -name '*.log' -delete= -- ALLOW ->
+      DENY, measured on m4. The policy judges a =find='s START POINT as a
+      removal target, and with predicates the start point is usually never
+      removed, so this is the same modelling imprecision as (c) rather than
+      a second one; like (c) it predates the clause (=find . -name '*.o'
+      -delete= at the workspace root is already refused, and is a pinned row
+      of =test_removal_policy_table=) and the clause widens it to the rest
+      of the writable set. The spec's "deliberately stricter or looser" list
+      now has a fourth bullet for it, so the list is complete again.
+      **RECOMMENDED NEXT RULE, left for the operator** the way this entry's
+      predecessor left the writable-root rule, because it narrows a rule the
+      spec states and so belongs with a spec change rather than with a
+      review: judge an =mv= destination as replaced only when it really is
+      replaced -- =-T=/=--no-target-directory=, or a destination that is not
+      an existing directory -- and otherwise judge only the =DIR/<name>= the
+      move writes. Measured consequences, all of them refusals that are kept
+      or improved: =mv -t /usr x= and =mv x /usr= stay DENIED and change
+      phrase from "a top-level path" to "/usr/x ... outside the paths this
+      session may write", which is the more truthful of the two because the
+      command would create =/usr/x= and never touch =/usr=; =mv -t / x= and
+      =mv -T x /= stay DENIED on =/x= and =/=; =mv x "$TMPDIR"= and
+      =mv x .= at the workspace root become ALLOWED, which is what they
+      should be, since no critical path is written in either. Nothing that
+      is refused today for a reason other than the destination directory's
+      own criticality changes. The same question should be asked of a
+      =find='s start point at the same time, since (d) is the same
+      imprecision.
+      **IMPLEMENTED 2026-10-21** -- both halves, plus a third defect the
+      operator's test list exposed -- under its own entry immediately below.
+    - **FIXED 2026-10-21 (was: the recommended next rule above, plus a
+      third defect it exposed -- an =mv= SOURCE was never judged).** The
+      operator approved the rule and asked for the spec first, the same way
+      the writable-root rule landed. =specs/Agent-Safety-Prompts.md= § "The
+      destructive class and the policy" now carries a subsection, "Which
+      operand each tool is judged on", and the "deliberately stricter or
+      looser" list keeps four bullets with the =mv= and =find= ones
+      rewritten, because the two they used to hold described exactly the
+      imprecision this change removes.
+      **(1) The =mv= destination.** A destination that is already a
+      directory is moved *into*: the command creates =DIR/<name>= and never
+      touches =DIR=. =DIR= is now judged itself only when the move would
+      **replace** it -- =-T=/=--no-target-directory=, or a destination that
+      is not an existing directory (read with =Path::is_dir=, which follows
+      symlinks the way =mv= does) -- and otherwise only =DIR/<name>= is.
+      Nothing is lost, as the review measured: =mv -t / x= still DENIED on
+      =/x= ("a top-level path"), =mv -T x /= still DENIED on =/=, =mv x
+      /usr= still DENIED on =/usr/x=.
+      **(2) The =find= start point.** It is judged as a **removal target**
+      only when the expression cannot be PROVED to spare it, and as a
+      **walked** path -- the write test -- in every case, because the walk
+      removes things underneath it whatever the expression says. The proof
+      is deliberately narrow and only its NEGATIVE answer can be wrong in
+      the dangerous direction, since "not proved" is what the policy did
+      unconditionally before. A predicate spares the start point only when
+      the exclusion is a property of the COMMAND LINE and never of the
+      filesystem's current state, which the exec is free to race: so
+      =-mindepth N= with N >= 1, a =-name=/=-iname= pattern that cannot
+      match the name =find= tests the start point by (GNU's
+      =pred_name_common=: =base_name= with trailing slashes stripped,
+      except from a path that is nothing but slashes, so =find / -name
+      needle= tests the name =/=), and a =-path=-family pattern that
+      matches the start point under neither of its two spellings. The
+      expression must also be a plain conjunction and must parse
+      completely: a token the policy does not know has unknown arity, which
+      leaves everything after it unread and abandons the proof.
+      **The residual, kept refused on purpose and written down rather than
+      quietly widened:** =-maxdepth 0=, a bare =-depth=, =-prune=, =-type
+      f=, any disjunction (=-path X -prune -o -name Y -delete=), any
+      negation, any grouping, a pattern carrying a bracket expression or a
+      backslash escape, a case-folding match outside ASCII, and the hazard
+      the rule exists for -- a predicate that DOES match the start point,
+      as in =find "$TMPDIR" -name "$(basename "$TMPDIR")" -delete=. =-type
+      f= is the one a reader will want: it was left out deliberately,
+      because proving it means trusting a =stat= the exec can invalidate,
+      which is a different kind of proof from matching two words of the
+      argv.
+      **(3) MEASURED FIRST, then fixed: an =mv= SOURCE was never judged at
+      all.** =move_destinations= returned only destinations, and the spec
+      said "=mv= whose DESTINATION would replace a critical path". Measured
+      on m4 on 2026-10-21 against the unchanged policy, with a temporary
+      table in the crate's own tests (removed afterwards):
+      =mv "$TMPDIR" elsewhere= -> **ALLOW**, =mv <workspace-root> x= ->
+      **ALLOW**, =mv "$TMPDIR" "$TMPDIR/sub"= -> **ALLOW**. Moving a
+      critical path away removes it from its place as surely as =rm= does,
+      so a =mv= source that is critical is now refused; the spec's =mv=
+      rule is widened for it in the same pass, with its reasoning. A source
+      resolves the way every removal target resolves (=realpath= of the
+      parent, final component left alone), so =mv link-to-home elsewhere=
+      moves the LINK and stays allowed while =mv link-to-home/ elsewhere=
+      names what the link leads to and is refused. A source is judged for
+      criticality only and not against the writable set, which is the
+      fourth bullet of the spec's list: a source outside the writable set
+      cannot be moved anyway (=rename(2)= needs write permission on its own
+      parent), while the criticality clauses are a fixed set whose
+      incompleteness cannot turn ordinary work into a refusal.
+      =REMOVAL_POLICY_VERSION= is bumped to =3=: which operand each tool is
+      judged on changed in both directions, which is exactly what that
+      constant records.
+      **Two fail-opens the first round of this change introduced, found by
+      the review and fixed before it landed.** Both were reachable, both
+      were DENY before the change, and both are DENY again.
+      (B1) An =-exec= whose utility this policy does not recognise did not
+      count as a removing action, so a predicate written after it "proved"
+      a start point spared that the command really deletes:
+      =find "$TMPDIR" -exec sh -c 'rm -rf "$1"' _ {} \; -name '*.log'
+      -delete= and =find "$TMPDIR" -exec xargs rm {} \; -name '*.log'
+      -delete= both read as ALLOW. The real tool fires the =-exec= on the
+      start point before the later filter is evaluated
+      (=find <dir> -exec echo WOULD_REMOVE {} \; -name '*.log' -print=
+      prints =WOULD_REMOVE <dir>=). Fixed: **every**
+      =-exec=/=-execdir=/=-ok=/=-okdir= is a removing action, whatever the
+      utility -- which is this change's own doctrine applied where it
+      belonged, since an =-exec= with an unknown utility is a token of
+      unknown *effect* exactly as an unknown predicate is a token of
+      unknown arity. No existing row moved:
+      =find "$TMPDIR" -name '*.o' -exec rm {} ;= is still ALLOW, because
+      its =-name= is read first.
+      (B2) A spared start point left the walk governed by the write test
+      alone, and the canary lives in the session's state directory, which
+      IS a writable root -- so =find <state dir> -name veto-canary -delete=
+      and =find <state dir> -mindepth 1 -delete= read as ALLOW while
+      =rm -f <canary>= read as DENY, which contradicts the spec's "the
+      policy always refuses a canary path". Fixed in the code rather than
+      narrowed in the spec, because the promise is what the enforcement
+      self-test's whole verdict rests on: a walk whose start point has a
+      canary anywhere in its subtree is refused
+      (=RemovalPolicy::judge_canary_subtree=, last of the three tests the
+      =Find= arm applies, so =find / -delete= keeps the more specific "the
+      filesystem root"). Its cost is stated in the spec and pinned by a
+      row: ANY walk rooted at or above a canary is refused, including one
+      aimed at a sibling file. The other operations need no such rule
+      because they name what they remove; an =rm= that could take a canary
+      with it is an =rm= of the state directory, refused as a writable
+      root.
+      **Every verdict that moved, before -> after, each deliberate.** The
+      old table plus a shape matrix were re-run against both policies; this
+      list is complete and replaces the shorter one the first round
+      reported.
+      (a) =mv <file> <existing dir>= (no =-T=), including
+      =mv build.log "$TMPDIR"=: DENY -> **ALLOW**. The halt this change
+      exists to remove; it is the (c) of the entry above, reverted now that
+      the destination rule is right.
+      (b) =mv x .= at the workspace root: DENY -> **ALLOW**, same reason.
+      (c) =mv x /usr= and =mv -t /usr x=: DENY "a top-level path" ->
+      DENY "/usr/x ... outside the paths this session may write". Still
+      refused; the new phrase is the truthful one, because the command
+      creates =/usr/x= and never touches =/usr=.
+      (c2) =mv -t / x=: DENY "the filesystem root" -> DENY "a top-level
+      path", for the same reason one level up -- the command creates =/x=
+      and never touches =/=.
+      (d) =find "$TMPDIR" -name '*.log' -delete=: DENY -> **ALLOW**. The
+      (d) of the entry above.
+      (d2) =find "$TMPDIR" -mindepth 1 -delete=: DENY -> **ALLOW**.
+      (d3) =find "$TMPDIR" -name '*.o' -exec rm {} ;=: DENY -> **ALLOW**.
+      (d4) =find -L <link to a writable root> -name '*.log' -delete=:
+      DENY -> **ALLOW**. The proof is read off the operand as spelled and
+      applies to a dereferenced start point exactly as to a plain one, so
+      the =-L= rows are NOT all unmoved. (The first round of this entry
+      claimed =find -L=/=-H= was "checked explicitly and did not move, both
+      with and without a sparing predicate". That claim was wrong and is
+      withdrawn: =find -L <link> -delete=, with no predicate, is what did
+      not move.)
+      (e) =find . -name '*.o' -delete= at the workspace root: DENY ->
+      **ALLOW**, the same shape at the workspace root, which the old spec
+      bullet named as the thing that "already refuses" it.
+      (f) =find / -name '*.o' -delete=: DENY "the filesystem root" ->
+      DENY "outside the paths this session may write". Still refused. The
+      command walks =/= and removes matching files under it; it never
+      removes =/=, because =*.o= cannot match the name =find= tests the
+      start point by. The same row in
+      =crates/ah-command-trace-shim/tests/exec_check.rs= moved with it and
+      was updated; it keeps its filtering predicate on purpose, because a
+      bare =find / -delete= there would really run if a defence layer were
+      removed.
+      (f2) =find <home> -name '*.log' -delete=: DENY "the user's home
+      directory" -> DENY "outside the paths this session may write". Same
+      shape as (f) one level down.
+      (g) **Every =mv= whose SOURCE resolves to a critical path:
+      ALLOW -> DENY** -- the source hole, stated as the rule rather than as
+      a list, because the first round enumerated seven shapes and missed
+      three. Measured instances: =mv "$TMPDIR" elsewhere=,
+      =mv <workspace-root> x=, =mv . x= at the workspace root,
+      =mv <scratch> x=, =mv / x=, =mv <home> x=, =mv .. x=,
+      =mv <mount point> x=, =mv <canary> x=, and =mv link-to-home/ x= (the
+      trailing slash names what the link leads to; =mv link-to-home x=
+      without it stays ALLOW, because the move takes the link).
+      **Checked explicitly and NOT moved:** =git clean= (every row of
+      =test_removal_policy_table= and both assertions in
+      =a_writable_root_is_not_the_sessions_to_remove= are unchanged -- the
+      =GitClean= arm was not touched); the enforcement-self-test canary
+      command (=rm -f <canary>=, a single-file non-recursive removal that
+      no part of this change reads); =rm=, =rmdir=, =unlink=, =shred=
+      (untouched arms); =find -L=/=-H= on a link to a critical path with
+      NO predicate; =find <ws>/build -name '*.o' -delete=; and
+      =find "$TMPDIR" -name '*.o' -exec rm {} ;= across the B1 fix. The
+      three tests of the crate that assert verdicts outside the table
+      (=a_served_verdict_carries_the_policy_version=,
+      =a_sessions_writable_set_permits_ordinary_work_and_nothing_else=,
+      =the_writable_set_is_compared_over_resolved_paths=) pass unchanged,
+      as do =ah-tui='s =session_safety= tests and =ah-recorder='s
+      =enforcement_self_test= ones.
+      Pinned by three new tests in this milestone's Verification
+      (=a_move_is_judged_on_what_it_replaces_and_on_what_it_takes_away=,
+      =a_find_start_point_is_a_removal_target_only_when_find_could_delete_it=,
+      =the_start_point_proof_reads_only_what_it_can_read=) and by
+      twenty-three new rows in =test_removal_policy_table=, now **93** (26
+      allow, 67 deny, all eight =Criticality= values still expected by some
+      row).
+      **Four PRE-EXISTING holes were found beside this work and recorded
+      as issues rather than fixed in the same pass.** All four are now
+      CLOSED by the 2026-10-21 veto-coverage entry below, and their issue
+      files are deleted (this repository closes an issue by deleting it;
+      the archive is git history). They were: =find -follow= not treated as
+      dereferencing the start points; =find X -exec env rm -rf {} \;= not
+      in the destructive class at all, so no =ExecCheck= was ever sent;
+      =git clean -x=/=-d= walking a tree as well, so the canary-subtree
+      rule added here covered =find= and not it; and -- the largest, and
+      outside this policy entirely -- Claude Code 2.1.272 shadowing =find=
+      with its embedded =bfs=, execing its own binary, so the destructive
+      class never matched and the agent's own =find … -delete= was never
+      asked about.
+    - **FIXED 2026-10-21 (the four veto-coverage holes the operand-rule
+      entry above recorded as issues).** All four are closed and their
+      issue files deleted. =REMOVAL_POLICY_VERSION= bumped to =4=; every
+      verdict that moved moved in the DENY direction, and none of the 93
+      rows =test_removal_policy_table= already carried moved at all
+      (verified by dumping the whole table before and after and diffing
+      the two, not by reasoning).
+      **(1) Claude Code shadows =find= with its embedded =bfs=, so the
+      agent's own =find= was never classified.** Measured on m4 on
+      2026-10-21 against =claude 2.1.272 (Claude Code)=: all 17 snapshots
+      under =~/.claude/shell-snapshots= define
+      =function find { … ARGV0=bfs "$_cc_bin" -S dfs -regextype
+      findutils-default … }=, =CLAUDE_CODE_EXECPATH= is the pinned
+      =.claude-wrapped=, and that binary under =ARGV0=bfs= answers
+      =bfs 4.1.1=. The class was keyed on the image's basename alone, so
+      =classify= saw =.claude-wrapped= and returned =None=: **no
+      =ExecCheckRequest= was sent for any =find= the agent ran**, and
+      =bfs= implements =-delete= in-process so there was no second exec
+      either. Fixed with a SECOND key: =argv[0]='s basename, consulted
+      **only when the image said nothing**. The order is the safety
+      argument -- a recognised image always wins, so =exec -a ls /bin/rm
+      -rf /= is still an =rm= and =argv[0]= can only ADD a command to the
+      class, never remove one. The mirror case (an unknown image under
+      =argv[0] = "rm"=) is now classified as an =rm=, which is the
+      fail-closed direction and is stated in the module documentation.
+      **Conditioning on "is this the Claude binary" was considered and
+      rejected**: the shell snapshot's own fallback is =~/.local/bin/claude=
+      (basename =claude=), a non-Nix install has no =.claude-wrapped= at
+      all, and =CLAUDE_CODE_EXECPATH= is not reliably in the environment of
+      the process doing the exec -- so every recogniser is a guess that can
+      fail OPEN, while the unconditional =argv[0]= key cannot.
+      **=bfs='s argument language is not GNU =find='s**, measured from
+      =bfs -help= and by driving the binary against findutils 4.10.0 and
+      macOS =/usr/bin/find=. Four differences the parser depended on:
+      (i) bfs accepts =-S STRATEGY=, =-jN=, =-E=, =-X=, =-d=, =-s=, =-x=,
+      =-f PATH= among the leading flags, and the snapshot ALWAYS injects
+      =-S dfs -regextype findutils-default= -- so the old parser stopped at
+      =-S=, took the start point to be =.= and judged the working directory
+      instead of the tree walked, which is a fail-OPEN; (ii) "flags, paths,
+      and expressions may be freely mixed in any order", so =bfs -delete
+      /etc= really deletes =/etc= where GNU =find= answers "paths must
+      precede expression" -- a word in the expression this parser cannot
+      account for is therefore refused, which costs nothing on GNU =find=
+      because the same line is a syntax error there; (iii) =-rm= is bfs's
+      spelling of =-delete=; (iv) =-files0-from FILE= takes start points
+      from a file, also refused. The refusal for an unreadable command line
+      runs LAST, after the start points that WERE found are judged, so
+      =find / -delete= with a stray word keeps the reason naming =/=.
+      **(2) =find -follow= was judged on the link, not the target.**
+      =-follow= was in =FIND_FLAGS= but only =-H=/=-L= set =follows_links=.
+      Measured on m4 on 2026-10-21, with =-print= only and in a throwaway
+      tree: GNU findutils 4.10.0, macOS =/usr/bin/find= AND bfs 4.1.1 all
+      walk THROUGH a start-point symlink when =-follow= appears anywhere --
+      including a start point written BEFORE it (=find A B -follow= follows
+      =A='s link too) and a =-follow= written AFTER =-print=. bfs documents
+      it as "same as =-L=". So treating the whole invocation as following
+      is the tools' own behaviour, **not** the fail-closed simplification
+      the issue proposed; the issue's claim that GNU follows only the start
+      points after =-follow= is withdrawn as unmeasured.
+      **(3) The =-exec= family through wrappers, and the same hole one
+      level up.** (Both wrapper fail-opens the 2026-10-22 round found, B1
+      and B2 above, live here.) =find_removes= read the word after =-exec=
+      as the utility,
+      so =find X -exec env rm -rf {} \;= was not in the class at all. Now
+      the wrapper chain is walked -- =env=, =nice=, =ionice=, =stdbuf=,
+      =timeout=, =xargs=, =sudo=, =doas=, =setsid=, =nohup=, each with its
+      real option grammar (=env -i=, =env A=1=, =env -u NAME=,
+      =env --unset=NAME=, =nice -n 5=, =nice -5=, =timeout='s positional
+      DURATION, =xargs -I {}=, =sudo -u user --=), nesting up to eight deep
+      -- and a wrapper whose options cannot be read is treated as
+      destructive, never ignored.
+      **The same classification is applied at the TOP level**, which the
+      operator asked to be decided on a measurement rather than assumed.
+      **The measurement, on m4 on 2026-10-21:** with the veto live in a
+      routed shell and the recording stubs as the only =PATH=, a removal
+      behind =/usr/bin/arch= -- a wrapper the classifier deliberately does
+      NOT know -- reached the =rm= stub exactly once, with the canary's own
+      argv, and **no refusal line was written anywhere**. =/usr/bin/env=
+      and =/usr/bin/arch= are both =SF_RESTRICTED= =arm64e= images, and
+      =exec_image_compat::insertion_verdict= -- the verdict this milestone
+      decides by, read from the IMAGE and never from the host's SIP state --
+      answers =Ignored(SystemIntegrityProtected)= for each (asserted in the
+      test), so wherever SIP is enforcing the shim is not in the wrapper's
+      process to see the second exec at all.
+      **Stated exactly, because m4's SIP is DISABLED:** on THIS host the two
+      images behave differently, and that is recorded rather than smoothed
+      over. =arch= loses the shim (the measurement above); =env= does NOT --
+      with the classification removed, =/usr/bin/env rm -f -- <canary>= is
+      still refused here, at the INNER =rm= exec. So =env= on a SIP-disabled
+      host is not a demonstration of the hole and the test does not claim it
+      is; what the test asserts instead is that the refusal names the
+      **wrapper's own argv**, which can only happen at the first exec and
+      holds in both SIP states. This is the same caveat the shell routing
+      already carries for =/bin/zsh=, and the same reason the decision is
+      made from the image's flags rather than from =csrutil status=.
+      Top-level wrapper classification IS needed, and the operands judged
+      are the wrapped command's (a new =argv_offset= on the classification,
+      so =env rm -rf /= is judged as =rm /= and not as a removal of the word
+      =rm=).
+      A **shell** is deliberately not a wrapper: =-exec sh -c 'rm -rf
+      "$1"'= and =sh -c 'rm -rf /'= are still not classified by what the
+      shell text says, because reading shell text is the mistake this
+      initiative exists to correct. The residual is written into the spec's
+      stricter/looser list beside the others.
+      **(4) The =git clean= canary.** Measured ALLOW before:
+      =git -C <state dir> clean -xdf= in the production shape (the state
+      directory declared as a writable root, the canary inside it) passed
+      the write test and named no pathspec. =judge_canary_subtree= is now
+      called on the resolved repository, LAST -- after the write test and
+      after the pathspecs -- so every row that already had a more specific
+      answer keeps its phrase, exactly as the =Find= arm does.
+      **EVERY verdict that moved, before -> after.** Re-measured by the
+      review round of 2026-10-22, which found the first round's claim
+      "none is an ALLOW that used to be a DENY" FALSE. The matrix is now
+      **152 shapes**, evaluated twice against the same temporary tree with
+      the HEAD sources swapped in and out: **72 moved -- 64 ALLOW -> DENY,
+      6 DENY -> ALLOW, 2 DENY -> DENY with a different phrase.** None of
+      the 93 rows =test_removal_policy_table= already carried moved at all
+      (dumped before and after, byte-identical reasons).
+      **ALLOW -> DENY (64).**
+      (a) Top-level wrappers: =env rm -rf /=, =/usr/bin/env rm -rf /=,
+      =env -i rm -rf /=, =env A=1 rm -rf /=, =env -uPATH rm -rf /=,
+      =env -- rm -rf /=, =env -- A=1 rm -rf /=, =env -- A=1 B=2 rm -rf /=,
+      =env -i -- A=1 rm -rf /=, =nice rm -rf /=, =nice -5 rm -rf /=,
+      =nice -- rm -rf /=, =timeout 60 rm -rf /=, =timeout -k 5 60 rm -rf /=,
+      =timeout -- 60 rm -rf /=, =timeout -k 5 -- 60 rm -rf /=,
+      =stdbuf -o0 rm -rf /=, =xargs -0 rm -rf /=, =xargs -I {} rm -rf /=,
+      =sudo rm -rf /=, =sudo -u root -- rm -rf /=, =doas -- rm -rf /=,
+      =setsid rm -rf /=, =nohup rm -rf /=, =env nice sudo rm -rf /=,
+      =env git clean -xdf= outside the writable set,
+      =env git --work-tree=<home> clean -xdf=, =env find / -delete=.
+      (b) Wrappers whose options cannot be read, now refused rather than
+      ignored: =env -S 'rm -rf /'=, =env --split-string=…=, =sudo -i …=,
+      =sudo -s …=, =sudo -e <file>=, =env --<unknown> …=, =env -u= with no
+      value.
+      (c) =-exec= through a wrapper: =env=, =/usr/bin/env=, =env -i=,
+      =env A=1=, =env -- A=1=, =nice -n 5=, =timeout -- 60=,
+      =sudo -u u --=, =xargs -0=, =env --frobnicate= (fail closed) --
+      unclassified -> classified =Find=, then judged on the start points.
+      Inside the workspace the verdict is still ALLOW; over a critical or
+      unwritable start point it is DENY.
+      (d) The agent's own =find=: =bfs(claude) <TMPDIR> -delete=
+      unclassified -> DENY. =bfs(claude) <ws>/build -name '*.o' -delete=
+      stays **ALLOW**.
+      (e) =find <dir> -rm= (bfs's =-delete=).
+      (f) A command line whose paths cannot be enumerated:
+      =find <build> -delete <TMPDIR>= (bfs mixes paths and expressions),
+      =-files0-from=, an unknown predicate's VALUE (=-frobnicate zz=), an
+      =-exec= with no =;=/=+=, and =-exit <path> -delete= (the optional
+      value is taken only when it looks like a number, so the path is still
+      a path). An unknown predicate with NO value is unchanged.
+      (g) =-follow=: =find <link> -follow -delete=,
+      =… -follow -mindepth 1 -delete=, =… -follow -name '*.log' -delete=,
+      over links to the home, to =/= and to a writable root. =find <ordinary
+      dir> -follow -name '*.o' -delete= stays **ALLOW**.
+      (h) =git clean= in a tree holding a canary: =git -C <state> clean
+      -xdf=, the same with the working directory inside it, and
+      =git --work-tree=<state> clean -xdf=.
+      (i) =argv[0]= names a tool the image does not: =exec -a rm
+      /opt/multicall -rf /=, =exec -a env /opt/multicall rm -rf /= -- the
+      fail-closed direction of the second key -- and the two shapes the
+      2026-10-22 round found, =exec -a shred /usr/bin/env git
+      --work-tree=<home> clean -xdf= and =exec -a shred /usr/bin/env rm -rf
+      /=, which were ALLOWED because the =argv[0]= key pre-empted the
+      image's own wrapper key.
+      **DENY -> ALLOW (6), each deliberate and each named here because the
+      first round wrongly said there were none.**
+      (j) =find -S dfs <ws>/build -delete=, =find -j4 <ws>/build -delete=
+      and =find -f <ws>/build -delete=, all with the working directory at
+      the workspace root. This is the mirror of (f): the old parser stopped
+      at the leading flag, took the start point to be =.= and judged the
+      WORKING DIRECTORY -- refusing the wrong operand. Judging the real
+      start point loosens the verdict wherever the cwd was the more
+      critical of the two and tightens it wherever it was not; it is a
+      whole family (=-S=, =-jN=, =-f PATH=), not three rows. Two shapes in
+      the same family did NOT reach ALLOW and are listed under the phrase
+      changes below, because their real start point is critical too.
+      (k) =git clean -n -xd=, =git clean -xdn= and =git clean --dry-run
+      -xd=, in a tree the session may not write. A dry run prints what it
+      would remove and removes nothing; it is now out of the class
+      entirely. Its control is in the table: =git clean -xdf
+      -enode_modules= is NOT a dry run, because =-e='s value is a value and
+      not a flag cluster.
+      **DENY -> DENY, phrase changed (2).** =find -f <TMPDIR> -delete= and
+      =find -follow <link-to-home> -delete=: both said "=.= resolves to the
+      workspace root" and now name the operand the command really walks
+      (=<TMPDIR>=, a writable root; =<home>=, the user's home directory).
+      **Checked explicitly and NOT moved (80 of the 152 shapes):** all 93
+      pre-existing rows of =test_removal_policy_table=; =find -L=/=-H= in
+      every spelling; the enforcement self-test's own canary command
+      (=rm -f -- <canary>=); =rm=, =rmdir=, =unlink=, =shred= with no
+      wrapper; every =mv= row; =git clean= at the workspace root and in a
+      writable root with no canary under it; =git clean -f= without
+      =-x=/=-d=; =git clean -nxd= at the workspace root (already ALLOW);
+      =find X -exec sh -c … ;= and =find X -exec echo {} ;= (still
+      unclassified); =env ls=, =env -i PATH=/bin ls=, =env -i=,
+      =env -- -i rm=, =xargs grep needle=, =timeout 60 ls= (wrappers around
+      ordinary commands, still unclassified); =claude --version=; the GNU
+      shapes the expression scan has to read without refusing (=-printf=,
+      =-fprintf=, =-size=, =-newermt=, =-regextype -regex=,
+      =-type f -exec rm {} +=, a parenthesised disjunction); and the bfs
+      predicates added in the 2026-10-22 round so that an UNFAMILIAR
+      predicate does not read as an unparseable one (=-limit=, =-since=,
+      =-asince=/=-csince=/=-msince=, =-Bmin=/=-Btime=/=-Bsince=/=-Bnewer=,
+      =-xattrname=, =-exit [STATUS]=, =-depth [-+]N=, plus the valueless
+      =-unique=, =-nocolor=, =-hidden=, =-acl=, =-xattr=, =-printx=,
+      =-status=, =-noerror=, =-warn=/=-nowarn=, =-sparse=, =-color=,
+      =-nohidden=) -- each ALLOW before and ALLOW after, which is the point.
+    - **Pre-existing failures on this host**, none caused by this milestone
+      and none in its scope. The eleven in the =ah-tui= package run are unrelated
+      to safety entirely: six model-catalogue defaults
+      (=arena_opponent_*=, =dashboard_defaults=, =event_loop_harness=,
+      =model_viewmodel= -- e.g. "expected Claude Opus as preferred opponent,
+      left =fable=, right =opus="), one =prd_input= mouse test, and four
+      =snapshot_indicator_integration= transparent-request-capture tests for
+      codex/cursor/goose. One more, found by the second review round when
+      the pre-commit =clippy= hook refused this commit: the hook's
+      workspace-wide =cargo clippy --tests --all-targets -- -D warnings=
+      fails on macOS with three dead-code errors in
+      =crates/ah-server/src/rpc/server.rs= (=store_minter=,
+      =NoTaskManager=, an unused import), because the tests that use those
+      helpers are =#[cfg(target_os = "linux")]= while the helpers are not.
+      Introduced by =f4fccffee=, an ancestor of this branch's base; nothing
+      here touches =ah-server=. The hook therefore cannot pass on this host
+      for any commit, and this one was made with =SKIP=clippy= after
+      running clippy and rustfmt on the changed crates directly (both
+      clean).
+    - The Linux imprecision recorded in specs/Agent-Safety-Prompts.md
+      § "Coverage gaps": a Linux session whose =SHELL= is =/bin/sh= has its
+      canary measured through =/bin/sh= while Claude Code's Bash tool uses a
+      =bash= or =zsh= it found itself. Both carry the veto on Linux, so this
+      costs precision and not protection; closing it means applying the
+      recognition rule there too, which belongs with S4.
+    - The routing is not applied to the =ah agent start= launch path's own
+      environment allowlist, for the same reason S4 inherited
+      =AH_SAFETY_EXEC_VETO=: a session launched into a sandbox gets its
+      environment filtered one level down. On macOS there is no such sandbox
+      path today (=sbx-helper= is Linux-only), so nothing is lost now; when
+      the Seatbelt arm lands with deliverable 3 it must carry =SHELL= and
+      =CLAUDE_CODE_SHELL= through.

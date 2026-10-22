@@ -7,6 +7,7 @@
 //! as specified in REST-Service.md. These types are shared between
 //! the mock server, production server, and REST client implementations.
 
+pub mod account_limits;
 pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
@@ -30,6 +31,7 @@ pub mod types;
 pub mod validation;
 pub mod workflow;
 
+pub use account_limits::*;
 pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
 pub use bindings::*;
 pub use channels::*;
@@ -44,9 +46,10 @@ pub use link_map::{
 };
 pub use llm_proxy::*;
 pub use login_mailboxes::{
-    CreateLoginMailboxRequest, LoginMailboxAddressResponse, LoginMailboxView,
-    OpenPendingLoginRequest, OpenPendingLoginResponse, PendingLoginSummary,
-    TakePendingLoginResponse, login_mailbox_problem,
+    ActivateLoginMailboxRequest, CreateLoginMailboxRequest, LoginMailboxAddressResponse,
+    LoginMailboxArrival, LoginMailboxView, NegativeProbeRecord, OpenPendingLoginRequest,
+    OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
+    login_mailbox_problem,
 };
 pub use recording::*;
 pub use speculation::*;
@@ -575,7 +578,19 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             llm_proxy::LlmProxyIntrospectionResponse,
             llm_proxy::LlmProxyNameConstraints,
             llm_proxy::LlmProxyRegistrationRequest,
-            llm_proxy::LlmProxyRegistration
+            llm_proxy::LlmProxyRegistration,
+            // Account limits dashboard (specs/Account-Limits-Dashboard.md) — /api/v1/account-limits/*
+            account_limits::AccountLimitsSort,
+            account_limits::AccountLimitsQuery,
+            account_limits::AccountAvailability,
+            account_limits::AccountLimitWindow,
+            account_limits::AccountCredentialFactor,
+            account_limits::AccountCredentialFacts,
+            account_limits::AccountLimitCollector,
+            account_limits::AccountLimits,
+            account_limits::AccountLimitsList,
+            account_limits::AccountLimitWindowUpdated,
+            account_limits::AccountCredentialsUpdated
         ))
     )]
     struct ApiDoc;

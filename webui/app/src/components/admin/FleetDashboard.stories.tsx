@@ -67,7 +67,7 @@ const healthyFleet: FleetStatus = {
       role: 'leader',
       status: 'online',
       lastSeen: now,
-      currentTask: 'E2E auth tests',
+      currentTask: 'Orchestrating 18-lens spec & security review',
     },
     {
       id: 'h-2',
@@ -76,7 +76,8 @@ const healthyFleet: FleetStatus = {
       arch: 'arm64',
       role: 'follower',
       status: 'online',
-      lastSeen: fiveMinAgo,
+      lastSeen: now,
+      currentTask: 'Seatbelt + APFS CoW snapshot verification',
     },
     {
       id: 'h-3',
@@ -85,21 +86,22 @@ const healthyFleet: FleetStatus = {
       arch: 'x86_64',
       role: 'follower',
       status: 'online',
-      lastSeen: fiveMinAgo,
+      lastSeen: now,
+      currentTask: 'AppContainer + ReFS clone integration suite',
     },
     {
       id: 'h-4',
-      hostname: 'linux-build-02',
+      hostname: 'linux-gpu-02',
       os: 'linux',
       arch: 'x86_64',
       role: 'follower',
       status: 'online',
       lastSeen: now,
-      currentTask: 'Unit tests',
+      currentTask: 'Q3 cloud compute ledger & department quota audit',
     },
   ],
   syncState: 'idle',
-  activeTests: 2,
+  activeTests: 4,
 };
 
 const partiallyOfflineFleet: FleetStatus = {

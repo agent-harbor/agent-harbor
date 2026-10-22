@@ -26,6 +26,7 @@
  * | `restore`       | 2 — grant restore by client class; the reference authorizes none |
  * | `enforcement`   | 6 — the site-side enforcement layer over the tool channel        |
  * | `release`       | 3-5 — the site's own check that its `<script>` tag is pinned     |
+ * | `init`          | M27 — initialization refuses when consent and the site part      |
  *
  * What is **not** here, and where it is instead: the reproducible build, the
  * append-only transparency log and the signed release manifest are the
@@ -39,3 +40,9 @@ export * from './state.js';
 export * from './restore.js';
 export * from './enforcement.js';
 export * from './release.js';
+export * from './init.js';
+
+// The TYPE only. `mintConsentAgreement` is deliberately NOT re-exported: the
+// witness must be obtainable solely from `initSiteEnforcement`, and the package's
+// `exports` map carries only `"."`, so no deep import reaches the minter either.
+export type { ConsentAgreement } from './consent-agreement.js';

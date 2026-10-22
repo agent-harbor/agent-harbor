@@ -1,7 +1,7 @@
 ---
 title: Native Session Migration Between Agents
 status: Implemented
-last_updated: 2026-10-17
+last_updated: 2026-10-21
 ---
 
 # Native Session Migration Between Agents
@@ -29,8 +29,13 @@ through a resume prompt.
 It refines the `ah session-file` row of
 [Federated-Session-Search.md](Federated-Session-Search.md) and the converter
 reuse required by [Agent-Session-Supervision.md](Agent-Session-Supervision.md)
-§"AhrImportCapability". The AntiGravity on-disk layout is described in
+§7.3 (`AhrImportCapability`). The AntiGravity on-disk layout is described in
 [docs/research/AntiGravity-Session-File-Format.md](../docs/research/AntiGravity-Session-File-Format.md).
+The same parsers and converters import native sessions into a server
+([Fleet-Session-Archive.md](Fleet-Session-Archive.md)): `ah session import`
+converts each native file to AHR and uploads it as a recorded session. Its
+dry run over real stores (`ah session import --audit`) turns every failure it
+finds into a synthetic fixture under this spec's fixture policy.
 
 ## Implementation Status
 
@@ -130,6 +135,94 @@ native store really is SQLite (OpenCode) are exempt.
 A parse is a hard error when it yields zero events, or when more than half of
 the non-empty lines fail to parse. Per-line parse failures are counted and
 reported once in the summary, not logged one per line.
+
+A record in the format's envelope whose type the parser does not know is
+not a parse failure. The agent added the type after the parser was written.
+The parser hands the record on as an unknown entry that keeps its raw line,
+for the audit to report and an import to carry. Such a record is not a
+conversation event either, so a file of only such records is still refused.
+A line outside the envelope still fails to parse. So does a record of a known
+type that does not deserialize. Today this is pinned for Codex: its envelope
+is a string `type` with a `payload`, and its records are listed in
+[docs/research/Codex-Session-File-Format.md](../docs/research/Codex-Session-File-Format.md)
+under "Record types the reader does not know" and "Records that convert to
+no event".
+
+Zero events means no record the source agent is known to write. A file whose
+records are all the agent's own non-conversational ones has nothing to
+convert, which is not an error: it reads as an empty session, with its
+records counted and no conversation events. Telling such a file from the
+wrong file, or the wrong `--agent`, takes the format's record vocabulary.
+Today that vocabulary is pinned for Claude Code only: its top-level `type`
+values, listed in
+[docs/research/Claude-Session-File-Format.md](../docs/research/Claude-Session-File-Format.md)
+under "Non-message records". So a Claude Code transcript of only `mode`,
+`permission-mode`, `cost-state`, `last-prompt`, `file-history-snapshot` or
+`system` records is an empty session. A file of records Claude Code does not
+write is still refused. For every other agent, zero conversation events
+remains a refusal until fixtures pin that agent's non-conversational records
+too. Example: an AntiGravity transcript of only `SYSTEM_MESSAGE` scaffolding.
+
+A read of a native file is deterministic: the same file always yields the
+same events, however loaded the host is. The parser reads the file once, to
+its end. Nothing about the result depends on wall-clock time: the read never
+ends because the parser has been quiet for a while. Records the parser holds
+back are released, in file order, before the read returns. Two examples:
+
+- Claude Code records whose `parentUuid` names a record the file does not
+  hold, such as a sub-agent transcript's first record or a resumed or
+  compacted session's root.
+- A last line without a newline, which stays unread.
+
+A record whose parent comes later in the same file still waits for it, so
+the causal order of Claude Code's inverted batches is restored. A parser
+that stops before the end of the input, such as a SQLite store that cannot
+be scanned, fails the read rather than returning a prefix of the session.
+A source that cannot be opened and read (missing, a directory, or not
+readable by the user) fails the read at once: a live watcher waits for such
+a source to become readable, and a complete one never will.
+Live tailing of a file an agent is still writing keeps its time-bounded
+holds. Ending a live watch follows the same stop contract as a one-shot
+read, without the clock-free gate. The consumer is the recorder or the in-VM
+recording's final replay. It stops the watcher once the watcher has read its
+source to the end (the recorder also once its own deadline passes), and reads
+the channel until it closes. So the records the causal gate still holds at
+stop reach the recording, in file order
+([AHR-Event-Fusion.md](AHR-Event-Fusion.md), "Ending a watch").
+
+A tool result completes the call that has its ID, wherever the call stands
+in the read. Every parser gives a call and its result the same ID, the
+source's own call ID (OpenCode: the part's `callID`; Claude Code:
+`tool_use.id` and `tool_use_id`). A result can come before its call: Claude
+Code's causal gate orders records only along `parentUuid`, and a result
+need not hang from the record that carries its call. Such a result waits
+for the later call with its ID, which takes it on arrival. Only as many
+results wait as there are calls with that ID still ahead, so a duplicate
+result never takes a later call's own result. AntiGravity results never
+wait: their IDs are positional, and a later call with the same ID is a
+different call. Nor does a result with an empty ID, which a reader gives a
+call and its result when the source names neither (a Gemini or Qwen call
+without an `id`): every such call shares it.
+
+A result whose ID no call of the read has is kept, not dropped. It becomes
+a tool result without its call, at the result's own place: a
+`ToolExecution` whose `args` is `{"tool_execution_id": <call ID>}` and whose
+tool name is the source's, or `unknown` when the source does not name it
+(Claude Code does not). This is the shape a REST `tool_result` event takes
+in the same conversion. Its call is in another file of the same
+conversation:
+
+- for a Claude Code sub-agent transcript
+  (`<project>/<session-id>/subagents/agent-<agent-id>.jsonl`), the parent
+  session's `<project>/<session-id>.jsonl`;
+- for a forked one, the session its `fork-context-ref` record names
+  (`parentSessionId`);
+- for a resumed or compacted session, the earlier session's file.
+
+A reader that holds both files reconciles the result with its call by that
+ID. A conversion of the one file to another agent writes it as a call named
+`unknown` followed by its result. The import audit counts such a result as
+`orphan-tool-result` (Fleet-Session-Archive.md §6).
 
 ### R3 — Session identity comes from the source (T4)
 
@@ -305,8 +398,11 @@ target's tools.
 ## Verification outline
 
 Fixtures are synthetic, built from the documented AntiGravity layout. Do not
-copy real conversations into fixtures: they contain private history. Each
-fixture provides:
+copy real conversations into fixtures: they contain private history. A
+failure found on a real store, for example by the import audit of
+[Fleet-Session-Archive.md](Fleet-Session-Archive.md) §6, is reproduced from
+its structural signature (record type, field path, agent version), never from
+its content. Each fixture provides:
 
 - a `brain/<uuid>/.system_generated/logs/` with both a truncated
   `transcript.jsonl` and a `transcript_full.jsonl`;
@@ -341,6 +437,15 @@ All in this repository:
   [claude_code/installed_version.rs](../crates/ah-agents/src/claude_code/installed_version.rs).
   Verification:
   [claude_code/session_verify.rs](../crates/ah-agents/src/claude_code/session_verify.rs).
+- One-shot reads of a complete file (R2):
+  [session_watchers/one_shot.rs](../crates/ah-agents/src/session_watchers/one_shot.rs)
+  (`read_complete_session_file`, `holds_recognized_records`), with the
+  watchers' `prepare_complete_read` / `has_read_to_end`, and
+  `stop_and_drain` in
+  [session_watchers/mod.rs](../crates/ah-agents/src/session_watchers/mod.rs),
+  which one-shot reads and live consumers share to end a watch. Its tests
+  are in
+  [one_shot_tests.rs](../crates/ah-agents/src/session_watchers/one_shot_tests.rs).
 - CLI: [session_file_cmd.rs](../crates/ah-cli/src/session_file_cmd.rs)
   (`ah session-file`: resolution, sniffing, conversion) and
   [session_migrate_cmd.rs](../crates/ah-cli/src/session_migrate_cmd.rs)
@@ -370,3 +475,15 @@ temporary `HOME` and `CLAUDE_CONFIG_DIR`:
 - `test_r5_verify_*`: `--verify` with the real `claude`, both passing and
   given a truncated copy, and with a stand-in that does not find the
   session.
+
+## Cross-references
+
+- [Federated-Session-Search.md](Federated-Session-Search.md): native session
+  discovery and the `ah session-file` row this spec refines.
+- [Agent-Session-Supervision.md](Agent-Session-Supervision.md): §7.3, the
+  `AhrImportCapability` converter reuse this spec serves.
+- [Fleet-Session-Archive.md](Fleet-Session-Archive.md): import of native
+  sessions into the server as recorded sessions, with these converters; its
+  audit of real stores feeds failure classes back as synthetic fixtures.
+- [docs/research/AntiGravity-Session-File-Format.md](../docs/research/AntiGravity-Session-File-Format.md):
+  the AntiGravity on-disk layout.

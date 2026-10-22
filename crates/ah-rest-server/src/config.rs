@@ -495,6 +495,17 @@ pub struct ServerConfig {
     /// production dependencies build the history key source from it.
     pub chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage,
 
+    /// SDS6: the human data-access policy: `[data-sources.<kind>]`
+    /// `human-access`, `masking`, `read-budget`, and `[step-up]`, resolved by
+    /// the embedding daemon with untrusted layers only narrowing
+    /// (`ah_config_types::data_sources::DataAccessPolicy::from_layers`).
+    pub data_access_policy: ah_config_types::data_sources::DataAccessPolicy,
+
+    /// SDS6: the owner-only file that keeps the enrolled step-up factors (the
+    /// history passphrase verifier, step-up passkeys); `None` keeps them in
+    /// memory only (`crate::data_access::step_up::StepUpFactorStore`).
+    pub step_up_factors_path: Option<PathBuf>,
+
     /// Event storage policy controlling how session events are persisted.
     ///
     /// - `AhrOnly`: Events in AHR files only (minimal storage)
@@ -508,6 +519,20 @@ pub struct ServerConfig {
     /// containing `recording.ahr` (PTY output) and `events.ahr` (session events).
     /// When `None`, AHR event writing is disabled.
     pub recordings_dir: Option<PathBuf>,
+
+    /// The credential registry whose accounts `/api/v1/account-limits` lists
+    /// (`specs/Account-Limits-Dashboard.md` § REST API). Only its account
+    /// names and agents are read, never a stored credential. The daemon sets it
+    /// to its own registry; `None` (a server holding no registry) lists the
+    /// accounts that have stored observations only.
+    pub credential_registry: Option<ah_credentials::CredentialsConfig>,
+
+    /// This device's id (`ah_device_id`), under which the credential expiry
+    /// facts of [`ServerConfig::credential_registry`] are derived and stored
+    /// (milestone AL6, [`crate::account_limits_facts`]). With both set, the
+    /// open server keeps `account_credential_facts` current from the
+    /// registry's local metadata; `None` derives nothing.
+    pub account_limits_device_id: Option<String>,
 
     /// AH rendezvous directory URL used to resolve cross-machine AgentHarborFS host IDs.
     pub rendezvous_url: Option<String>,
@@ -1087,8 +1112,12 @@ impl Default for ServerConfig {
             platform: PlatformConfig::default(),
             sharing: SharingConfig::default(),
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
+            data_access_policy: Default::default(),
+            step_up_factors_path: None,
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
+            credential_registry: None,
+            account_limits_device_id: None,
             rendezvous_url: None,
             workspace_root: None,
             token_encryption_key_path: None,

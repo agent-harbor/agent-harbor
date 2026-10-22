@@ -281,6 +281,122 @@ test.describe('History sidebar filters (HSF3)', () => {
     await expect(page.getByTestId('history-sign-in-required')).toHaveCount(0);
   });
 
+  // SDS6: when the read budget is spent (or the history needs a step-up for
+  // every read) the daemon answers `403 step-up-required` with the usable
+  // methods. The page prompts, posts the proof to `/api/v1/auth/step-up`, and
+  // reads again. The daemon's side is tested over real HTTP in
+  // `crates/ah-rest-server/tests/data_access_step_up.rs`.
+  const stepUpRefusal = (route: import('@playwright/test').Route) =>
+    route.fulfill({
+      status: 403,
+      contentType: 'application/problem+json',
+      body: JSON.stringify({
+        type: 'https://docs.example.com/errors/step-up-required',
+        title: 'Step-Up Required',
+        status: 403,
+        detail:
+          'the snippets-per-hour read budget is exhausted (1000 of 1000 used in the last hour)',
+        errors: { stepUpMethods: ['history-passphrase'] },
+      }),
+    });
+
+  test('history_step_up_prompt_confirms_and_reads_again', async ({ page }) => {
+    const requests = await installRoutes(page);
+    let granted = false;
+    const stepUps: unknown[] = [];
+    await page.route('**/api/v1/chat-history/sessions?**', route => {
+      requests.push(new URL(route.request().url()).searchParams);
+      if (!granted) return stepUpRefusal(route);
+      return fulfillJson(route, { items: [CHAT_ITEM], total: 1 });
+    });
+    await page.route('**/api/v1/auth/step-up', route => {
+      stepUps.push(JSON.parse(route.request().postData() ?? 'null'));
+      granted = true;
+      return fulfillJson(route, {
+        grant: { method: 'history-passphrase', expiresAt: '2026-10-21T10:15:00+00:00' },
+      });
+    });
+    await openTask(page);
+
+    const prompt = page.getByTestId('step-up-prompt');
+    await expect(prompt).toBeVisible();
+    await expect(page.getByTestId('step-up-detail')).toContainText('read budget is exhausted');
+    await expect(page.getByTestId(`chat-history-sidebar-item-${CHAT_ITEM.id}`)).toHaveCount(0);
+    await page.getByTestId('step-up-passphrase-input').fill('invented-passphrase');
+    await page.getByTestId('step-up-submit').click();
+
+    await expect(prompt).toHaveCount(0);
+    await expect(page.getByTestId(`chat-history-sidebar-item-${CHAT_ITEM.id}`)).toBeVisible();
+    expect(stepUps).toEqual([{ method: 'history-passphrase', passphrase: 'invented-passphrase' }]);
+  });
+
+  test('history_step_up_prompt_reports_a_wrong_passphrase', async ({ page }) => {
+    await installRoutes(page);
+    await page.route('**/api/v1/chat-history/sessions?**', stepUpRefusal);
+    await page.route('**/api/v1/auth/step-up', route =>
+      route.fulfill({
+        status: 403,
+        contentType: 'application/problem+json',
+        body: JSON.stringify({
+          type: 'https://docs.example.com/errors/step-up-failed',
+          title: 'Step-Up Failed',
+          status: 403,
+          detail: 'the history-passphrase step-up failed: the passphrase is wrong',
+        }),
+      }),
+    );
+    await openTask(page);
+    await page.getByTestId('step-up-passphrase-input').fill('not-the-passphrase');
+    await page.getByTestId('step-up-submit').click();
+    await expect(page.getByTestId('step-up-error')).toContainText('the passphrase is wrong');
+    await expect(page.getByTestId('step-up-prompt')).toBeVisible();
+    await page.getByTestId('step-up-dismiss').click();
+    await expect(page.getByTestId('step-up-prompt')).toHaveCount(0);
+  });
+
+  test('data_source_audit_page_lists_reads_and_the_chain', async ({ page }) => {
+    await page.route('**/api/v1/audit/data-sources?**', route =>
+      fulfillJson(route, {
+        records: [
+          {
+            seq: 4,
+            decidedAt: '2026-10-21T10:00:02+00:00',
+            verb: 'data-source.read',
+            decision: 'allow',
+            reason: 'step-up-grant',
+            resource: 'chat-history/sessions/chat-fixture-1',
+            detail: {
+              principal: { kind: 'human-ui', credential: '0a1b2c3d4e5f6071' },
+              itemCount: 1,
+              bytes: 2048,
+              masked: 0,
+              maskingLifted: true,
+            },
+          },
+          {
+            seq: 3,
+            decidedAt: '2026-10-21T10:00:01+00:00',
+            verb: 'data-source.read',
+            decision: 'deny',
+            reason: 'read-budget-exhausted',
+            resource: 'chat-history/sessions/chat-fixture-1',
+            detail: { principal: { kind: 'agent-session', sessionId: 'ses-fixture' } },
+          },
+        ],
+        chain: { verified: true },
+      }),
+    );
+    await page.goto('/audit/data-sources', { waitUntil: 'domcontentloaded' });
+    await expect(page.getByTestId('data-source-audit')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('data-source-audit-chain')).toHaveText('Audit chain: verified.');
+    const rows = page.getByTestId('data-source-audit-record');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0)).toContainText('human-ui:0a1b2c3d4e5f6071');
+    await expect(rows.nth(0)).toContainText('unmasked');
+    await expect(rows.nth(1)).toContainText('deny (read-budget-exhausted)');
+    await expect(rows.nth(1)).toContainText('agent-session:ses-fixture');
+  });
+
   test('history_search_completion_keyboard', async ({ page }) => {
     const requests = await installRoutes(page);
     await openTask(page);

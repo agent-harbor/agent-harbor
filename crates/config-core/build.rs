@@ -464,6 +464,70 @@ mod schema {
         pub key_storage: Option<HistoryKeyStorage>,
     }
 
+    /// What a human UI needs to read a source's content
+    /// (mirrors `ah_config_types::data_sources::HumanAccess`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum HumanAccess {
+        Open,
+        StepUp,
+        Locked,
+    }
+
+    /// A step-up method (mirrors `ah_config_types::data_sources::StepUpMethod`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum StepUpMethod {
+        OsUserPresence,
+        Passkey,
+        HistoryPassphrase,
+    }
+
+    /// A byte count (mirrors `ah_config_types::data_sources::ByteCount`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(untagged)]
+    pub enum ByteCount {
+        Bytes(u64),
+        Text(String),
+    }
+
+    /// Minimal read budget for schema generation
+    /// (mirrors `ah_config_types::data_sources::ReadBudgetConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ReadBudget {
+        /// Session transcripts fetched per hour.
+        pub sessions_per_hour: Option<u64>,
+        /// Search and list results carrying content snippets per hour.
+        pub snippets_per_hour: Option<u64>,
+        /// Content bytes served per hour (`"2MiB"` or a bare integer).
+        pub bytes_per_hour: Option<ByteCount>,
+    }
+
+    /// Minimal data-source access section for schema generation
+    /// (mirrors `ah_config_types::data_sources::DataSourceAccessConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct DataSourceAccess {
+        /// `open` (default), `step-up` or `locked`.
+        pub human_access: Option<HumanAccess>,
+        /// Mask secrets in content responses (default `true`).
+        pub masking: Option<bool>,
+        /// The per-principal read budget.
+        pub read_budget: Option<ReadBudget>,
+    }
+
+    /// Minimal step-up section for schema generation
+    /// (mirrors `ah_config_types::data_sources::StepUpConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct StepUp {
+        /// The methods a user may step up with (default: all three).
+        pub methods: Option<Vec<StepUpMethod>>,
+        /// How long a step-up grant lasts (default `15m`, between `1m` and `12h`).
+        pub lifetime: Option<String>,
+    }
+
     /// Minimal remote LLM proxy section for schema generation
     /// (mirrors `ah_config_types::llm_proxy::LlmProxyConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -507,6 +571,10 @@ mod schema {
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
         pub history: Option<History>,
+        #[serde(rename = "data-sources")]
+        pub data_sources: Option<std::collections::BTreeMap<String, DataSourceAccess>>,
+        #[serde(rename = "step-up")]
+        pub step_up: Option<StepUp>,
         #[serde(rename = "llm-proxy")]
         pub llm_proxy: Option<LlmProxy>,
         #[serde(default)]

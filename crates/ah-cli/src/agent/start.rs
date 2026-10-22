@@ -3766,23 +3766,31 @@ impl AgentStartArgs {
             .filter(|backend| !backend.is_empty())
     }
 
+    /// Whether this launch wraps the agent with transparent request capture.
+    ///
+    /// Capture is on by default; the decision, its opt-outs and the launches
+    /// that keep an endpoint of their own are the shared predicate's
+    /// ([`ah_agents::request_capture::transparent_request_capture_enabled`],
+    /// `specs/LLM-Request-Capture.md` § "When capture runs"). This only
+    /// supplies the launch's own facts. AntiGravity's `--llm-api` backend is
+    /// reached through the wrapper, so for it the flag is the capture route
+    /// rather than an endpoint of its own.
     fn request_capture_should_wrap_agent(&self, agent_software: AgentSoftware) -> bool {
-        if self.no_monitoring {
-            return false;
-        }
-        if std::env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() == Some("1") {
-            return false;
-        }
-        let explicitly_requested = std::env::var("AH_REQUEST_CAPTURE")
-            .ok()
-            .map(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on" | "required"
-                )
-            })
-            .unwrap_or(false);
-        explicitly_requested || self.custom_llm_api_capture_backend(agent_software).is_some()
+        use ah_agents::request_capture::{
+            CaptureLaunch, process_env, provider_endpoint_overridden_in_env,
+            transparent_request_capture_enabled_in_process_env,
+        };
+        let capture_is_the_route = self.custom_llm_api_capture_backend(agent_software).is_some();
+        let flag_is_set =
+            |value: &Option<String>| value.as_deref().is_some_and(|value| !value.trim().is_empty());
+        let endpoint_overridden = (!capture_is_the_route && flag_is_set(&self.llm_api))
+            || flag_is_set(&self.llm_api_proxy_url)
+            || provider_endpoint_overridden_in_env(agent_software, process_env);
+        transparent_request_capture_enabled_in_process_env(CaptureLaunch {
+            monitoring_enabled: !self.no_monitoring,
+            capture_is_the_route,
+            endpoint_overridden,
+        })
     }
 
     /// How a captured Codex launch built from `config` authenticates.
@@ -3878,7 +3886,31 @@ impl AgentStartArgs {
         ) {
             cmd.stdin(Stdio::inherit());
         }
-        let status = cmd.status().await.with_context(|| format!("Failed to execute {context}"))?;
+        // This process is the launcher its callers know: a session stop, a
+        // closed terminal or a killed launcher addresses its PID. On Linux the
+        // command runs as its stand-in, so those signals reach the command
+        // (the request-capture wrapper, which passes them on to the agent),
+        // the command dies with this process, and the exit code is the
+        // command's, as it would have been had the agent replaced this
+        // process. See `ah_proc_contain::forward_signals`.
+        #[cfg(target_os = "linux")]
+        let code = {
+            let mut std_cmd = cmd.into_std();
+            let status = tokio::task::spawn_blocking(move || {
+                ah_proc_contain::forward_signals::run_as_stand_in(&mut std_cmd)
+            })
+            .await
+            .context("the launch thread panicked")?
+            .with_context(|| format!("Failed to execute {context}"))?;
+            ah_proc_contain::forward_signals::stand_in_exit_code(status)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let code = cmd
+            .status()
+            .await
+            .with_context(|| format!("Failed to execute {context}"))?
+            .code()
+            .unwrap_or(1);
         if let Some((agent, home_dir)) = agent_home_cleanup {
             Self::prune_agent_home_session_artifacts(agent, &home_dir).await;
         }
@@ -3889,7 +3921,7 @@ impl AgentStartArgs {
         if let Some(guard) = extras_teardown_guard.as_mut() {
             guard.teardown_now();
         }
-        std::process::exit(status.code().unwrap_or(1));
+        std::process::exit(code);
     }
 
     /// Prepare the final agent command, wrapping it with transparent request
@@ -9006,6 +9038,9 @@ impl AgentStartArgs {
             return None;
         };
         let registry = self.launch_affinity.registry.clone();
+        // Account Limits Dashboard AL2: the proxy records the limit headers of
+        // the session's responses into its database under this device's id.
+        let device_id = registry.as_ref().and_then(|_| Self::proxy_limit_device_id());
         Some(llm_api_proxy::rate_limit_wait::SessionAccountBinding {
             session_id: registry.as_ref().map(|registry| registry.session_id.clone()),
             database: registry.map(|registry| registry.database),
@@ -9023,7 +9058,27 @@ impl AgentStartArgs {
             preferred_accounts: repo_llm_policy
                 .map(|policy| policy.preferred_accounts.clone())
                 .unwrap_or_default(),
+            device_id,
         })
+    }
+
+    /// This device's id for the proxy's limit observations
+    /// (`specs/Account-Limits-Dashboard.md` § Rank 1), or `None` when it
+    /// cannot be resolved: the session then runs without passive limit
+    /// recording, never without its proxy.
+    fn proxy_limit_device_id() -> Option<String> {
+        let resolved = crate::config::load_config(None, None, None)
+            .and_then(|config| crate::servers_proxy::this_device_id(&config));
+        match resolved {
+            Ok(device_id) => Some(device_id),
+            Err(error) => {
+                tracing::debug!(
+                    error = %format!("{error:#}"),
+                    "account limits: no device id, so the proxy records no limit headers"
+                );
+                None
+            }
+        }
     }
 
     async fn proxy_credential_materials(

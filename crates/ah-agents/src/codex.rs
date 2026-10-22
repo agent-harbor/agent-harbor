@@ -1953,7 +1953,12 @@ impl AgentExecutor for CodexAgent {
 
         // Add security and capability flags
         if config.unrestricted {
-            cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+            if !crate::passthrough_args::contains_option(
+                &config.passthrough_args,
+                &crate::passthrough_args::DANGEROUSLY_BYPASS_APPROVALS_AND_SANDBOX,
+            ) {
+                cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+            }
         } else {
             // Codex 0.144.1 removed the top-level `--full-auto` flag. Preserve
             // its former restricted policy with the supported explicit flags.

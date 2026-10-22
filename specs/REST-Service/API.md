@@ -1,6 +1,7 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
 <!-- cspell:words unenroll -->
+<!-- cspell:ignore Awork -->
 
 ### Purpose
 
@@ -1124,6 +1125,16 @@ Optional fields (present only when available):
 - `phase`: Current execution phase from the loop driver's `loop-state.json` file. Values: `manager`, `implementation`, `coordination`, `review`, `supervision`, `planning`, `completed`, `failed`, `paused`. Absent for one-off tasks or before the loop driver starts. (The `manager` phase covers what older drafts called the "startup" phase — i.e., the Manager Agent bootstrapping the task; see [Manager-Agent.md](../Manager-Agent.md) for the role definition.)
 - `executive_summary`: Human-readable summary of task progress from the loop driver. Absent when not written by the loop driver.
 - `elapsed_ms`: Milliseconds elapsed since `created_at`. Server-computed.
+
+In a hosted deployment the loop-driver fields (`loop_state`, `iteration`,
+`phase`, `executive_summary` and the loop-state session ids) are read from
+`.ah/loop-state/loop-state.json` in the task's workspace on the task's
+executor, with a bounded wait (5 s), and so are `GET /api/v1/tasks/{id}/sessions`
+(with `task-config.json`) and `GET /api/v1/tasks/{id}/features`
+(`feature-catalog.json`). An executor that is not connected or does not answer
+leaves them absent and the route still answers `200`. `GET /api/v1/tasks` never
+reads them in a hosted deployment
+([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
 
 Response `404 Not Found` when the task does not exist.
 
@@ -2579,6 +2590,8 @@ Implemented M7 snapshot endpoints:
 - `GET /api/v1/snapshots/{a}/diff?against={b}` — diff two AgentHarborFS snapshots by local id or `ah1s:` content id. This is the fundamental primitive every other snapshot-derived diff endpoint reduces to.
 - `PUT /api/v1/snapshots/{id}/files/{path}`, `DELETE /api/v1/snapshots/{id}/files/{path}`, and `POST /api/v1/snapshots/{id}/directories/{path}` — registered mutation guards that return `403 Forbidden` because snapshots are immutable/read-only resources.
 
+**Hosted deployments.** A hosted session's snapshots are held by its executor, and the server keeps their registry entries. `GET /api/v1/snapshots` lists the organization's executor-held snapshots (of the sessions the caller may address) with its own, filtered by `sessionId` and `branchId`; `GET /api/v1/snapshots/{id}` answers the registry's record; `GET /api/v1/snapshots/{a}/diff?against={b}` is computed by the executor, and both must be snapshots of the same session (`400` otherwise); `DELETE /api/v1/snapshots/{id}` and `POST /api/v1/sessions/{id}/fs-snapshots/reclaim` delete the snapshot on its executor, then its registry entry. Another organization's snapshot answers as a missing one; an executor that is not connected is `503 {"code": "executor_unavailable"}` and the entry is kept ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+
 Implemented M8 AgentHarborFS branch endpoints:
 
 - `GET /api/v1/branches` — list AgentHarborFS task-management branches, optionally filtered by `workspacePath` or `sessionId`.
@@ -2606,7 +2619,7 @@ implementations.
 
 Implemented Editor-Support M29 AgentHarborFS sync endpoints:
 
-- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors. In a multi-tenant deployment a blob is served only when one of the caller's own snapshots or branches contains it, or one of its own imports holds it (carried in the upload, or fetched and verified from the import's source); otherwise `404`. A hash an import's manifest only names is not the importer's ([Cross-Machine-Branch-Sharing.md](../AgentHarborFS/Cross-Machine-Branch-Sharing.md#lazy-blob-fetch)). In a hosted deployment the blob of a hosted session's snapshot is read from the session's executor, which holds the content: the request names the snapshot (`?snapshot={id}`), and the executor releases the blob only if that snapshot contains it. `GET /api/v1/agentharborfs/snapshots/{id}/manifest` likewise serves such a snapshot's manifest from its executor.
+- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors. In a multi-tenant deployment a blob is served only when one of the caller's own snapshots or branches contains it, or one of its own imports holds it (carried in the upload, or fetched and verified from the import's source); otherwise `404`. A hash an import's manifest only names is not the importer's ([Cross-Machine-Branch-Sharing.md](../AgentHarborFS/Cross-Machine-Branch-Sharing.md#lazy-blob-fetch)). In a hosted deployment the blob of a hosted session's snapshot is read from the session's executor, which holds the content: the request names the snapshot (`?snapshot={id}`), and the executor releases the blob only if that snapshot contains it; without `?snapshot` a blob the server does not hold itself is `404`, and the answer names that form. `GET /api/v1/agentharborfs/snapshots/{id}/manifest` likewise serves such a snapshot's manifest from its executor.
 - `GET /api/v1/agentharborfs/branches/{id}/manifest` — return the branch head snapshot manifest. Supports `prefix`, `limit`, and `cursor`; `ETag` is the full canonical manifest hash.
 - `GET /api/v1/agentharborfs/snapshots/{id}/manifest` — return a snapshot manifest by local snapshot id or `ah1s:` content id, with the same pagination semantics.
 - `GET /api/v1/agentharborfs/branches/{id}/ahr` — export the branch head as `application/vnd.ah.ahr`, defaulting to `includeSnapshot=full` so the returned recording carries the manifest, blobs, and snapshot index needed for offline import.
@@ -2627,7 +2640,7 @@ Implemented M10 session branching endpoint:
 
 - `POST /api/v1/sessions/{id}/branch` — forks a new session from a persisted AgentHarborFS snapshot owned by the parent session. The request must include `snapshotId`, `momentId`, or both. A `momentId` is the minimal M10 fork reference and resolves against the parent session's snapshots by local snapshot id, content id, or snapshot `name`. M12 adds the richer `POST /api/v1/sessions/{id}/session-branch` endpoint for branching by timeline timestamp, moment, or filesystem snapshot.
 
-  **Hosted deployments.** A hosted branch runs on its parent's executor, which holds the parent's snapshot. The snapshot is resolved against the parent's timeline (the server's registry of the snapshots that executor holds); the executor then forks it into a new workspace beside the parent's (`<parent of the workspace>/.ah-session-branches/<child>`) with an AgentHarborFS branch of its own, and the child is placed on that executor, and only there, atomically with its row. `workspaceMount` and `branchId` are the executor's. The server never materializes a snapshot or runs a branch itself. Another organization's session is `404`; a parent whose executor is not connected is `503 {"code": "executor_unavailable"}`, before any session exists ([Hosted-Tenant-Isolation.md §Branches](../Hosted-Tenant-Isolation.md#branches)).
+  **Hosted deployments.** A hosted branch runs on its parent's executor, which holds the parent's snapshot. The snapshot is resolved against the parent's timeline (the server's registry of the snapshots that executor holds); the executor then forks it into a new workspace beside the parent's (`<parent of the workspace>/.ah-session-branches/<child>`) with an AgentHarborFS branch of its own, and the child is placed on that executor, and only there, atomically with its row. `workspaceMount` and `branchId` are the executor's. The server never materializes a snapshot or runs a branch itself. Another organization's session is `404`; a parent whose executor is not connected is `503 {"code": "executor_unavailable"}`, before any session exists. The child carries its parent's conversation by prompt replay: the parent's executor answers the user turns its own recording of the parent holds, the child is launched with them and then the injected message, and the response carries `"contextReconstruction": "replay"` with a warning (an executor's launch cannot resume a native session); a parent its executor recorded nothing for leaves both absent. A branch that fails after the fork (its placement, or a dropped request) has its fork discarded on the executor ([Hosted-Tenant-Isolation.md §Branches](../Hosted-Tenant-Isolation.md#branches)).
 
   Request:
 
@@ -5093,6 +5106,8 @@ not a marketplace-specific RPC.
   | `POST /login-mailboxes/{account}/pending-logins`              | `{profile, ttlSeconds?}` | `201 {nonce, profile, senderDomains, expiresAt}`                                   | `400 unknown-sender-profile`, `invalid-ttl` (60-900, default 300), `invalid-request`; `404`                                  |
   | `POST /login-mailboxes/{account}/pending-logins/{nonce}/take` | —                        | `200 {nonce, senderDomain, link?, code?, consumedAt}`; `204` while nothing is held | `410 pending-login-gone`; `503 login-mail-key-mismatch`; `404`                                                               |
   | `DELETE /login-mailboxes/{account}/pending-logins/{nonce}`    | —                        | `204`                                                                              | `410 pending-login-gone`; `404`                                                                                              |
+  | `GET /login-mailboxes/{account}/arrivals?since=`              | —                        | `200 [{arrivedAt, senderDomain, authenticated, outcome}]` (metadata only)          | `400 invalid-request` (`since` not RFC 3339); `404`                                                                          |
+  | `POST /login-mailboxes/{account}/activate`                    | the verification record  | `200` (the mailbox, `channelState: active`)                                        | `400 verification-incomplete`, `confirmation-domain-refused`; `409 verification-failed`, `login-mailbox-active`; `404`       |
 
   The address appears only in the setup and rotate answers (the server keeps only its token's
   SHA-256); the link or code only in the take answer, which consumes the login. Setup is capped
@@ -5101,7 +5116,15 @@ not a marketplace-specific RPC.
   `yahoo-forwarding-confirmation` (M23 part B), `proton-forwarding-confirmation` (M23 part C), or a
   deployment-defined `[[inbound-email.login-sender-profiles]]` entry — never raw sender domains;
   opening one supersedes the mailbox's previous login. Rotate and revoke close the open login and
-  delete its held mail in the same transaction. Contract:
+  delete its held mail in the same transaction. M23 Tier 2 part T2A adds the channel state: setup
+  takes an optional `channelState` (`active`, the default, or `pending-verification`); the views
+  carry `channelState` and `activatedAt`; on a `pending-verification` mailbox a `purpose: login`
+  open with a login sender profile is `409 channel-not-active`, while an open with `purpose: probe`
+  (the take wipes the link or code) or a forwarding-confirmation profile — including
+  `custom-forwarding-confirmation` with its `confirmationSenderDomain` — is allowed; `arrivals`
+  reads the mailbox's metadata-only arrival record (24-hour retention) and `activate` moves it to
+  `active` after the scope and delivery gate, checking the record against the probe the server saw
+  taken and the arrival record. Contract:
   [Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point);
   the OpenAPI document lists the routes under the `login-mailboxes` tag.
 
@@ -5165,11 +5188,65 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
 "permitted_dns": [...], "permitted_ip": [...], "excluded_dns": [...],
 "excluded_ip": [...] } }` (unknown fields refused, so no key can be sent).
   The proxy pushes it at start and after every CA rotation; one report per
-  organization, replaced by each push.
+  organization, replaced by each push. ☐ Planned: an optional
+  `held_accounts` array, `[{ "agent", "account", "holder_device", "since",
+"state", "state_changed_at" }]` with `state` one of `ok`, `refreshing`,
+  `refresh_unavailable`, `needs_login`, `reuse_detected`: the rotating
+  logins the proxy host holds, names and states only, pushed again whenever
+  the set or a state changes
+  ([Remote-LLM-Proxy.md § Sync of held logins](../Remote-LLM-Proxy.md#sync-of-held-logins)).
 - `GET /api/v1/llm-proxy/registration` (user session) → `200`
   `LlmProxyRegistration` (the pushed fields plus `updated_at`), `404` when no
   proxy registered. This is the authenticated fingerprint report a device
   verifies the CA the proxy serves against.
+
+#### Account Limits
+
+The account limits dashboard's read-only routes
+([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § REST API,
+milestone AL3) live under `/api/v1/account-limits`, on the daemon and the open
+server (not the real-hosted branch, whose posture classifies the tables as
+unserved). They are an SDS5 **data endpoint** of the `account-limits` source
+([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Daemon
+authentication as implemented (SDS5)): a single-user daemon accepts the GUI
+token (`AhUiToken`), the WebUI's `ah_ui_session` cookie (`GET`), a validated
+REST credential, or a session capability token whose grant lists
+`account-limits` (no grant does by default); anything else is `401`
+`data-auth-required`, and a session token without the grant `403`
+`data-source-not-granted`. Every query is scoped to the caller's
+organization. No response field can carry a token, cookie or seed. Contract
+types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
+`listAccountLimits` / `subscribeAccountLimits` in `js-libs/rest-client`.
+
+- `GET /api/v1/account-limits[?provider=…][&agent=…][&sort=availability|provider][&changed_since=<ms>]`
+  → `200` `{ "now_ms", "accounts": [AccountLimits] }`. The accounts are the
+  daemon's credential registry (only names and agents are read) joined with
+  every account that has a stored window, credential fact or collector row; a
+  registry account with nothing stored is listed with no windows and
+  availability `unknown`/`no_source`. Each account carries `account_id`
+  (`<agent>:<name>`), `agent`, `name`, `limit_provider`, `plan_tier`,
+  `signed_in`, `availability {state, available_at_ms, reason, stale}`,
+  `windows [...]`, `credentials [...]` (one per device), `collectors [...]` and
+  `no_limit_source` (the provider exposes no limits, for example a Gemini API
+  key). Freshness (`held`, `rolled_over`, `fresh`, `stale`) and availability
+  are computed at `now_ms`; a `rolled_over` window is served as surfaces show
+  it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
+  (the default) is the spec's four-group order. `changed_since` keeps the
+  accounts with a row written after it. An unknown `sort` is `400`; other
+  query fields are ignored. An unreadable registry is `503`.
+- `GET /api/v1/account-limits/{account_id}` → `200` one `AccountLimits`;
+  `account_id` is percent-encoded (`claude%3Awork-a`). `404` when neither the
+  registry nor the store knows it.
+- `GET /api/v1/account-limits/events[?provider=…][&agent=…][&sort=…]` → SSE. The
+  first event is `snapshot` (the list), then `window_updated`
+  (`{account_id, availability, window, now_ms}`) for each window that changed or
+  appeared, and `credentials_updated`
+  (`{account_id, signed_in, plan_tier, availability, credentials, now_ms}`) for
+  each account whose facts changed; a `: keep-alive` comment every 15 s. The
+  proxy writes from its own process, so the stream learns of changes from an
+  in-process broadcast and from a watcher of SQLite's `PRAGMA data_version`
+  (PostgreSQL: a digest of the tables' row versions), polled once a
+  second while anyone subscribes; a write appears within about a second.
 
 ### Authentication Examples
 

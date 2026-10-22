@@ -2313,59 +2313,163 @@ fn proxy_alternate_compatibility_preserves_subscription_billing_mode() {
     ));
 }
 
-#[test]
-#[serial_test::serial(env)]
-fn agent_start_request_capture_wraps_only_when_explicitly_requested() {
-    let _log = create_test_log("agent-start-explicit-request-capture");
+/// `AgentStartArgs` as `ah agent start --agent <agent> ... [extra]` parses it.
+fn capture_test_args(agent: &str, extra: &[&str]) -> AgentStartArgs {
     #[derive(Parser)]
     struct Wrapper {
         #[command(flatten)]
         args: AgentStartArgs,
     }
+    let mut argv = vec![
+        "cmd",
+        "--agent",
+        agent,
+        "--prompt",
+        "say hi",
+        "--non-interactive",
+    ];
+    argv.extend_from_slice(extra);
+    Wrapper::parse_from(argv).args
+}
 
+/// The `--agent` spelling of `agent`.
+fn agent_cli_name(agent: AgentSoftware) -> String {
+    clap::ValueEnum::to_possible_value(&agent)
+        .unwrap_or_else(|| panic!("{agent:?} has no --agent spelling"))
+        .get_name()
+        .to_string()
+}
+
+/// Clear every variable the capture decision reads, so the launch sees the
+/// default: no `AH_REQUEST_CAPTURE`, no nesting marker, and no agent's
+/// base-URL variable.
+fn clear_request_capture_env() -> Vec<EnvVarGuard> {
+    let mut guards = vec![
+        EnvVarGuard::remove("AH_REQUEST_CAPTURE"),
+        EnvVarGuard::remove("AH_REQUEST_CAPTURE_ACTIVE"),
+    ];
+    let mut base_url_vars: Vec<&'static str> = AgentSoftware::all()
+        .iter()
+        .flat_map(|agent| ah_agents::request_capture::provider_endpoint_env_vars(*agent))
+        .copied()
+        .collect();
+    base_url_vars.sort_unstable();
+    base_url_vars.dedup();
+    guards.extend(base_url_vars.into_iter().map(EnvVarGuard::remove));
+    guards
+}
+
+/// HL4 (G1): with `AH_REQUEST_CAPTURE` unset and monitoring on, every agent
+/// is wrapped with transparent request capture. Before HL4 the gate wrapped
+/// only when the variable was set to an enabling value.
+#[test]
+#[serial_test::serial(env)]
+fn request_capture_enabled_by_default_without_env() {
+    let _log = create_test_log("request-capture-enabled-by-default");
+    let _env = clear_request_capture_env();
+    // A notification socket is what a recorded launch has; it does not
+    // change the decision either way.
     let _socket = EnvVarGuard::set("AH_NOTIFICATION_SOCKET", "/tmp/ah-monitoring.sock");
-    let _capture = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
-    let wrapper = Wrapper::parse_from([
-        "cmd",
-        "--agent",
-        "codex",
-        "--prompt",
-        "say hi",
-        "--non-interactive",
-    ]);
 
+    for agent in AgentSoftware::all() {
+        let args = capture_test_args(&agent_cli_name(*agent), &[]);
+        assert!(
+            args.request_capture_should_wrap_agent(*agent),
+            "{agent:?}: request capture must be on by default for a monitored launch"
+        );
+    }
+
+    // `required` keeps wrapping, as before HL4.
+    let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
     assert!(
-        wrapper.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
-        "ah agent start should enable transparent request capture when the recorder explicitly requests it"
+        capture_test_args("codex", &[]).request_capture_should_wrap_agent(AgentSoftware::Codex)
+    );
+}
+
+/// HL4 (G1): the two existing opt-outs each turn the default off:
+/// `AH_REQUEST_CAPTURE` set to 0/false/off (or no, in any case) and
+/// `--no-monitoring`. Neither is overridden by the other switches, and a
+/// launch inside a captured session is never wrapped again.
+#[test]
+#[serial_test::serial(env)]
+fn request_capture_env_zero_disables_default_capture() {
+    let _log = create_test_log("request-capture-env-zero-disables-default");
+    let _env = clear_request_capture_env();
+
+    // Control: the same launch is wrapped while nothing opts out.
+    assert!(
+        capture_test_args("claude", &[]).request_capture_should_wrap_agent(AgentSoftware::Claude)
     );
 
-    let disabled = Wrapper::parse_from([
-        "cmd",
-        "--agent",
-        "codex",
-        "--prompt",
-        "say hi",
-        "--non-interactive",
-        "--no-monitoring",
-    ]);
+    for value in ["0", "false", "off", "no", " OFF ", "False"] {
+        let _off = EnvVarGuard::set("AH_REQUEST_CAPTURE", value);
+        for agent in AgentSoftware::all() {
+            assert!(
+                !capture_test_args(&agent_cli_name(*agent), &[])
+                    .request_capture_should_wrap_agent(*agent),
+                "{agent:?}: AH_REQUEST_CAPTURE={value:?} must disable the default"
+            );
+        }
+    }
+
+    // `--no-monitoring` with the variable unset, and even with capture
+    // required, or with AntiGravity's capture-routed `--llm-api` backend.
+    for agent in AgentSoftware::all() {
+        assert!(
+            !capture_test_args(&agent_cli_name(*agent), &["--no-monitoring"])
+                .request_capture_should_wrap_agent(*agent),
+            "{agent:?}: --no-monitoring must disable the default"
+        );
+    }
+    {
+        let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
+        assert!(
+            !capture_test_args("claude", &["--no-monitoring"])
+                .request_capture_should_wrap_agent(AgentSoftware::Claude)
+        );
+    }
     assert!(
-        !disabled.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
-        "--no-monitoring should disable transparent request capture"
+        !capture_test_args(
+            "anti-gravity",
+            &["--no-monitoring", "--llm-api", "http://127.0.0.1:18081/v1"]
+        )
+        .request_capture_should_wrap_agent(AgentSoftware::AntiGravity)
     );
 
-    let _capture = EnvVarGuard::remove("AH_REQUEST_CAPTURE");
-    let socket_only = Wrapper::parse_from([
-        "cmd",
-        "--agent",
-        "codex",
-        "--prompt",
-        "say hi",
-        "--non-interactive",
-    ]);
+    // Inside a captured session (the wrapper's marker), nothing nests.
+    let _nested = EnvVarGuard::set("AH_REQUEST_CAPTURE_ACTIVE", "1");
     assert!(
-        !socket_only.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
-        "a notification socket alone is also used by config-override monitoring and must not imply transparent request capture"
+        !capture_test_args("claude", &[]).request_capture_should_wrap_agent(AgentSoftware::Claude)
     );
+}
+
+/// A launch that points the agent at an endpoint of its own keeps it: the
+/// default does not wrap it, because capture routes only production hosts
+/// and Claude's wrapper would replace `ANTHROPIC_BASE_URL`. Requiring
+/// capture still wraps it, which hermetic tests rely on.
+#[test]
+#[serial_test::serial(env)]
+fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
+    let _log = create_test_log("request-capture-default-own-endpoint");
+    let _env = clear_request_capture_env();
+
+    let llm_api = capture_test_args("claude", &["--llm-api", "http://127.0.0.1:18081"]);
+    let proxy_url = capture_test_args("claude", &["--llm-api-proxy-url", "http://127.0.0.1:18082"]);
+    let plain = capture_test_args("claude", &[]);
+    assert!(!llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(!proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    {
+        let _base = EnvVarGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:18083");
+        assert!(!plain.request_capture_should_wrap_agent(AgentSoftware::Claude));
+        // Another agent's base-URL variable is not this agent's endpoint.
+        assert!(
+            capture_test_args("codex", &[]).request_capture_should_wrap_agent(AgentSoftware::Codex)
+        );
+    }
+
+    let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "1");
+    assert!(llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
 }
 
 #[test]
@@ -2925,15 +3029,19 @@ async fn home_isolation_host_uses_real_home_without_copying_credentials() {
 }
 
 /// A fake ChatGPT-login `auth.json` (no real token anywhere in it).
+#[cfg(unix)]
 const FAKE_CODEX_CHATGPT_AUTH: &str = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"fake-access-token-for-tests","id_token":"fake-id-token-for-tests","refresh_token":"fake-refresh-token-for-tests","account_id":"fake-account-for-tests"}}"#;
 /// A fake API-key `auth.json`.
+#[cfg(unix)]
 const FAKE_CODEX_API_KEY_AUTH: &str =
     r#"{"auth_mode":"apikey","OPENAI_API_KEY":"fake-openai-key-for-tests"}"#;
 /// An `auth.json` holding only a known placeholder, which is no credential.
+#[cfg(unix)]
 const PLACEHOLDER_ONLY_CODEX_AUTH: &str = r#"{"OPENAI_API_KEY":"ah-mock-api-key"}"#;
 
 /// How a captured Codex launch must authenticate in one
 /// `codex_capture_preserves_native_auth_and_codex_home` case.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExpectedCodexCaptureAuth {
     /// The caller's credential and Codex home are kept.
@@ -2943,6 +3051,7 @@ enum ExpectedCodexCaptureAuth {
 }
 
 /// One case of `codex_capture_preserves_native_auth_and_codex_home`.
+#[cfg(unix)]
 struct CodexCaptureCase {
     name: &'static str,
     home_isolation: &'static str,
@@ -13901,4 +14010,112 @@ fn sandboxed_sessions_reach_only_the_session_listener_with_their_token() {
         sandbox_daemon_session_access(Some("  "), Some(listener), true),
         SandboxDaemonSessionAccess::default()
     );
+}
+
+/// Account Limits Dashboard AL2: `ah agent start` stamps this device's id on
+/// the `/prepare-session` binding of a stored-account launch the daemon
+/// registry tracks, so the proxy's passive limit recorder attributes the
+/// session's limit headers to this device
+/// (`specs/Account-Limits-Dashboard.md` § Rank 1). Without the registry row
+/// the binding has no database to write to, and carries no device id.
+///
+/// The expected id is derived independently from this host's enrollment
+/// state directory with `ah_device_id`, the derivation every other recorder
+/// of this device uses (the `accounts.toml` import, `ah servers`). The
+/// binding is also checked in its wire form, since the proxy reads it from
+/// the request body. No mock: the real argument parser, the real stored
+/// account (an invented key) and the real binding builder.
+///
+/// @tag ah-cli
+/// @tag unit
+#[tokio::test]
+#[serial_test::serial(custom_llm_api_env)]
+async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
+    use super::super::account_resolution::ResolvedCredentials;
+
+    let _log = create_test_log("proxy-binding-device-id");
+    let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+
+    let account = ah_credentials::Account::new(
+        "al2-device".to_string(),
+        ah_credentials::AgentSoftware::Codex,
+    );
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &account,
+        &serde_json::json!({ "OPENAI_API_KEY": "sk-invented-al2-device-fixture" }),
+        None,
+        None,
+    )
+    .await
+    .expect("stored account credentials should be written");
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "codex",
+        "--account",
+        "al2-device",
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ])
+    .args;
+    let resolved = ResolvedCredentials::Account(Box::new(account));
+    let materials = args
+        .proxy_credential_materials(&ah_agents::codex(), AgentSoftware::Codex, &resolved, None)
+        .await
+        .expect("proxy materials of the stored account");
+
+    let config = crate::config::load_config(None, None, None).expect("configuration loads");
+    let state_dir =
+        crate::enroll::paths::EnrollmentPaths::resolve_for_host(&config.resolved_json, None, None)
+            .expect("enrollment paths resolve")
+            .state_dir;
+    let expected = ah_device_id::DeviceIdentity::for_host(&state_dir)
+        .expect("device identity")
+        .resolve()
+        .expect("device id resolves")
+        .as_str()
+        .to_string();
+    assert_eq!(expected.len(), 32, "a device id is 32 hex digits");
+
+    // Not tracked by the daemon registry: nothing to record into.
+    let untracked = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(untracked.device_id, None);
+    assert_eq!(untracked.database, None);
+
+    args.launch_affinity.registry = Some(SessionRegistryRef {
+        database: temp_dir.path().join("daemon.sqlite"),
+        session_id: "ses-al2-device-fixture".to_string(),
+    });
+    let binding = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(binding.device_id.as_deref(), Some(expected.as_str()));
+    assert_eq!(binding.associated_account.as_deref(), Some("al2-device"));
+    assert_eq!(
+        binding.session_id.as_deref(),
+        Some("ses-al2-device-fixture")
+    );
+
+    let wire = serde_json::to_value(&binding).expect("the binding serializes");
+    assert_eq!(wire["device_id"], serde_json::json!(expected));
+    let decoded: llm_api_proxy::rate_limit_wait::SessionAccountBinding =
+        serde_json::from_value(wire).expect("the proxy decodes the binding");
+    assert_eq!(decoded.device_id.as_deref(), Some(expected.as_str()));
+
+    // The id is stable: a second launch of this device stamps the same id.
+    let again = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(again.device_id, binding.device_id);
 }

@@ -239,6 +239,11 @@ fn run_tesseract(image_path: &std::path::Path) -> Result<Vec<OcrWord>> {
 
 impl OcrArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_ocr(&ga, &self).await;
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &self;

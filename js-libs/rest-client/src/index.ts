@@ -49,7 +49,7 @@ export {
 export type { ApiClientOptions } from './client.js';
 
 // Re-export error types
-export { ApiClientError, TimeoutError, NetworkError } from './errors.js';
+export { ApiClientError, TimeoutError, NetworkError, isNonJsonResponseError } from './errors.js';
 export type { ApiError } from './errors.js';
 
 // Re-export all types
@@ -654,6 +654,19 @@ export type {
   MarketplaceReloadResult,
   ConfigReloadRequest,
   ConfigReloadResponse,
+  // Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
+  AccountLimitsSort,
+  AccountLimitsQuery,
+  AccountAvailability,
+  AccountLimitWindow,
+  AccountCredentialFactor,
+  AccountCredentialFacts,
+  AccountLimitCollector,
+  AccountLimits,
+  AccountLimitsList,
+  AccountLimitWindowUpdated,
+  AccountCredentialsUpdated,
+  AccountLimitsEvent,
 } from './types.js';
 
 // EX16 — the removal → disabled fail-safe render model (disabled card + badge)

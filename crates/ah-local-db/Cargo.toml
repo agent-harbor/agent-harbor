@@ -14,6 +14,10 @@ repository.workspace = true
 ah-core-integration = []
 
 [dependencies]
+# Account limits dashboard (AL1): the model types and the merge key the store
+# applies (`src/account_limits.rs`). A leaf crate that depends on neither this
+# crate nor `ah-credentials`.
+ah-account-limits = { workspace = true }
 ah-activation-store = { workspace = true }
 # The schema-migration runner (normalized-SQL checksums, forward-only planning,
 # legacy-database recreation) is shared with the billing database in the

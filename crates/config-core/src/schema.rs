@@ -109,6 +109,21 @@ pub struct SchemaRoot {
     #[serde(default)]
     pub history: Option<ah_config_types::history::HistoryConfig>,
 
+    /// `[data-sources.<kind>]`: how human UIs may read a sensitive data source
+    /// (`human-access`, `masking`, `read-budget`). See
+    /// `specs/Sensitive-Data-Sources.md` § "Configuration"; resolved, with
+    /// untrusted layers only narrowing, by
+    /// `ah_config_types::data_sources::DataAccessPolicy::from_layers`.
+    #[serde(default, rename = "data-sources")]
+    pub data_sources: Option<
+        std::collections::BTreeMap<String, ah_config_types::data_sources::DataSourceAccessConfig>,
+    >,
+
+    /// `[step-up]`: the step-up methods a user may confirm with and how long a
+    /// grant lasts. See `specs/Sensitive-Data-Sources.md` § "Step-up".
+    #[serde(default, rename = "step-up")]
+    pub step_up: Option<ah_config_types::data_sources::StepUpConfig>,
+
     /// `[llm-proxy]`: the remote LLM API proxy agent launches route through
     /// (`url`), the Agent Harbor server that vouches for it (`server`) and an
     /// optional CA fingerprint pin (`ca-sha256`). See

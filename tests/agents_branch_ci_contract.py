@@ -71,7 +71,8 @@ PUSH_GATED_JOBS = (
     "commitlint",
     "webui",
     "editor-support-benchmarks",
-    "choose-windows-runner",
+    "build-electron-windows",
+    "test-rust-windows",
     "cache-substitution-windows",
     "build-linux-packages",
 )

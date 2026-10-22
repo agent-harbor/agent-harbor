@@ -1215,6 +1215,25 @@ list-sandbox-repository-boundary-zfs-tests:
 test-gosti-binding *args: clean-ci-skipped-tests
     AH_REQUIRE_GOSTI_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-vm --profile single --test t_ah_creates_vm_via_gosti --test gosti_crud_contract --lib -E "binary(t_ah_creates_vm_via_gosti) | binary(gosti_crud_contract) | test(/^backends::gosti::/)"'"$({{quote-args}})"
 
+# GuiAssert Desktop Substrate GA3 gate (specs/Computer-Use/GuiAssert-Substrate.md
+# § Correctness gate): the `ah-desktop-guiassert` binding's unit tests and its
+# contract tests against the Nix-pinned `guiassert-fixture` (CLI and
+# `guiassert serve`), then `ah-cli`'s substrate-selection test
+# (`test_ah_desktop_substrate_defaults_to_native`). AH_REQUIRE_GUIASSERT_FIXTURE=1
+# turns a missing `guiassert-fixture` into a failure instead of a recorded skip.
+#
+# Unlike `test-gosti-binding` there is no ephemeral Postgres: nothing here opens
+# a database, mounts AgentHarborFS or takes a snapshot — the tests spawn only the
+# GuiAssert binary (and `ah` with the mock desktop backend). The run still goes
+# through scripts/run-test-suite.sh, because every nextest run in this repo does
+# (its resource guard refuses a bare `cargo nextest`). The two packages run as
+# two nextest invocations so only `ah-cli`'s one test binary is built, not its
+# whole integration suite. `--no-tests=fail`: a renamed test cannot turn the gate
+# into a run of nothing.
+[positional-arguments]
+test-guiassert-binding *args: clean-ci-skipped-tests
+    AH_REQUIRE_GUIASSERT_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-desktop-guiassert --profile single --no-tests=fail "$@" && CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-cli --profile single --no-tests=fail --test desktop_substrate_selection "$@"' bash "$@"
+
 # Active Proxy M0 mutation gate. Run every generated semantic mutant in the
 # M0 architecture contract, cost harness, fixture, and report CLI. The
 # in-place mode is required while reviewing an uncommitted milestone; cargo-
@@ -1354,6 +1373,61 @@ test-platform *args:
     fi
     exec just test-platform-impl platform "$@"
 
+# TPWI M27's consent-copy gate, parent half.
+#
+# Four of the seven user-visible surface classes the spec enumerates live in THIS
+# repository: product docs, SDK examples, quick-starts and in-product
+# micro-copy. The platform test
+# (`ah-platform-api::tpwi_m27_consent_copy`) owns the rule and the
+# platform-resident surfaces; this owns the parent-resident walk. Neither tree
+# can read both in every checkout, and a gate that skips when a tree is absent
+# is a false green.
+#
+# The prohibited phrases and the parent surface list are READ OUT of the
+# platform module rather than restated, so the two walks cannot disagree about
+# what they are looking for — which is the failure the whole milestone is about,
+# one level up. `--self-test` calibrates the scanner on a known-present positive
+# per phrase and a known-absent negative before the walk, because "found no
+# violations" and "read nothing" are the same output.
+#
+# Exit 2 means the rule could not be read (platform absent, or the extraction
+# found less than its floor); exit 1 means violations.
+check-consent-copy:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{root-dir}}"
+    python3 scripts/check-consent-copy.py --self-test
+    python3 scripts/check-consent-copy.py
+
+# The embed SDK's build order, which M27 had to introduce (M14 residual 1).
+#
+# `@agent-harbor/embed` now DEPENDS on `@agent-harbor/embed-protocol`: the
+# site-side enforcement layer calls `manifestAgreementDefects` from its own
+# initialization and refuses to initialize when the consented manifest document
+# and the site's declaration disagree. M14 shipped that comparison and declined
+# to wire it, because wiring it needs a `package.json` dependency, a `yarn.lock`
+# entry **and** this build order — `embed-protocol`'s `package.json` resolves to
+# `dist/`, so `embed` cannot type-check or run until the protocol package has
+# been emitted.
+#
+# Declared as a recipe rather than left to a `pre`-script because Yarn 4 runs no
+# `pretest`/`pretypecheck` hook: an ordering that exists only in a developer's
+# habit is an ordering that is not enforced.
+js-libs-embed-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{root-dir}}"
+    # 1. The dependency, first. Its own suite also runs here, because a protocol
+    #    package that does not build is the cause of every failure downstream and
+    #    reading it off `embed`'s errors wastes a round.
+    yarn workspace @agent-harbor/embed-protocol run build
+    yarn workspace @agent-harbor/embed-protocol run typecheck:tests
+    yarn workspace @agent-harbor/embed-protocol run test
+    # 2. Then the dependent.
+    yarn workspace @agent-harbor/embed run typecheck
+    yarn workspace @agent-harbor/embed run typecheck:tests
+    yarn workspace @agent-harbor/embed run test
+
 # Re-render every artifact the platform generator writes into BOTH repositories
 # and require each committed copy to be byte-identical to the render.
 #
@@ -1407,6 +1481,7 @@ check-cross-tree-generated-artifacts:
       "js-libs/embed-protocol/src/generated/redteam-catalog.ts"
       "js-libs/embed-protocol/src/generated/manifest-vectors.ts"
       "js-libs/embed-protocol/src/generated/manifest-fold-table.ts"
+      "js-libs/embed-protocol/src/generated/manifest-screen-tables.ts"
     )
     for copy in "${copies[@]}"; do
       if [ ! -f "$copy" ]; then
@@ -1433,7 +1508,8 @@ check-cross-tree-generated-artifacts:
     if ! prettier_out="$(yarn prettier --write \
       js-libs/embed-protocol/src/generated/redteam-catalog.ts \
       js-libs/embed-protocol/src/generated/manifest-vectors.ts \
-      js-libs/embed-protocol/src/generated/manifest-fold-table.ts 2>&1)"; then
+      js-libs/embed-protocol/src/generated/manifest-fold-table.ts \
+      js-libs/embed-protocol/src/generated/manifest-screen-tables.ts 2>&1)"; then
       echo "$prettier_out" >&2
       echo "ERROR: prettier could not normalize the re-rendered .ts copies (run \`yarn install\` first)." >&2
       exit 1
@@ -4432,6 +4508,18 @@ test-agents-branch-ci-contract:
 # Exercise the real shared hook, including exact vendored-byte approval.
 test-large-file-hook:
     @python3 "{{root-dir}}/tests/large_file_hook_tests.py"
+
+# The public connector-host registration rule, against the platform constants
+# that the refusal message interpolates (TPWI M28, M15 residual 3).
+#
+# A **job rather than a test** for the reason
+# `check-cross-tree-generated-artifacts` is: the rule's text is a constant in the
+# platform crate and the public guide is a file here, so the comparison needs
+# both trees. A Rust test in `platform` reading this repository breaks a
+# standalone `platform` checkout, and a check that skips when `platform/` is
+# absent is a false green — so this errors instead.
+check-connector-host-doc:
+    @python3 "{{root-dir}}/tests/connector_host_doc_contract.py"
 
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,

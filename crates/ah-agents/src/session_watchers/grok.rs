@@ -373,6 +373,14 @@ fn parse_tool_arguments(arguments: Option<&Value>) -> Value {
     }
 }
 
+/// Dropping a running watcher ends its watch task; see
+/// [`super::signal_watch_task_stop`].
+impl Drop for GrokSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
+    }
+}
+
 #[async_trait]
 impl SessionFileWatcher for GrokSessionWatcher {
     fn agent_type(&self) -> AgentType {

@@ -1,7 +1,7 @@
 ---
 title: LLM Request Capture Design Rationale
 status: Draft
-last_updated: 2026-05-14
+last_updated: 2026-10-20
 ---
 
 # LLM Request Capture Design Rationale
@@ -259,6 +259,79 @@ ah agent start ... --no-monitoring
 
 Users should not need to select `mitm` as a separate mode. The implementation
 can choose the appropriate monitoring transport for each agent and platform.
+
+#### When capture runs: the default and the opt-outs
+
+Transparent request capture is **on by default**. Every `ah <agent>` direct
+launcher and every `ah agent start` wraps the agent in the capture proxy
+whenever monitoring is on. Nothing has to be set to get it. Two existing
+switches turn it off:
+
+- **`--no-monitoring`** turns monitoring off as a whole, and request capture
+  with it. The recording reports the "Monitoring disabled" profile
+  ([Monitoring Capability Model](#monitoring-capability-model)).
+- **`AH_REQUEST_CAPTURE` set to `0`, `false`, `no` or `off`** (in any case)
+  turns off request capture only. Monitoring stays on, and the recording
+  reports the degraded profile. This is a developer override, used mainly by
+  tests whose agent must reach its endpoint directly.
+
+`AH_REQUEST_CAPTURE` set to `1`, `true`, `yes`, `on` or `required`
+**requires** capture. That differs from the default only for a launch that
+already points the agent at an endpoint of its own. Unset, empty and any other
+value leave the default in place.
+
+**A launch with its own endpoint is not wrapped by default.** Such a launch
+uses `--llm-api` or `--llm-api-proxy-url`, or the agent's own base-URL variable
+is set in its environment: `ANTHROPIC_BASE_URL` (Claude); `OPENAI_BASE_URL`,
+`OPENAI_API_BASE` or `CODEX_API_BASE` (Codex); `OPENAI_BASE_URL` (OpenCode and
+Qwen); `GOOGLE_GEMINI_BASE_URL` (Gemini); `GROK_CLI_CHAT_PROXY_BASE_URL`,
+`GROK_API_BASE_URL` or `GROK_MODELS_BASE_URL` (Grok); `CURSOR_API_ENDPOINT`
+(Cursor); `COPILOT_PROVIDER_BASE_URL` (Copilot); `AGY_API_BASE_URL`
+(AntiGravity); `OPENAI_HOST` (Goose); and `AMP_URL` (Amp). There are two reasons. Capture routes
+cover the providers' production hosts only, so the wrapper has nothing to
+observe at another endpoint. And the wrapper would move Claude off that
+endpoint, because it points `ANTHROPIC_BASE_URL` at the MITM. Such a launch
+keeps its endpoint and records the degraded profile. When that endpoint is
+an Agent Harbor LLM API proxy, the
+[explicit proxy path](#explicit-proxyconfiguration-override-path) observes
+it. Requiring capture wraps the launch anyway; hermetic tests that route a
+provider host to a local backend do this.
+
+Two cases take precedence over the rules above:
+
+- **AntiGravity with `--llm-api`** is wrapped whenever monitoring is on and
+  the launch is not nested, whatever `AH_REQUEST_CAPTURE` says. `agy` has no base-URL override, so the
+  capture wrapper is the only way its custom backend is reached.
+- **Capture never nests.** An agent launched inside a captured session is
+  already in the outer proxy's path. The wrapper marks its child with
+  `AH_REQUEST_CAPTURE_ACTIVE=1`, and a launch that sees the marker is not
+  wrapped again.
+
+One predicate makes this decision for every entry point:
+`ah_agents::request_capture::transparent_request_capture_enabled`. The Grok
+adapter consults it too, because it moves an API-key Grok launch to the
+`cli-chat-proxy.grok.com` origin only when capture runs.
+
+A captured launch must look the same to its caller as an uncaptured one, in
+which the agent replaces the launcher process. The wrapper adds two processes
+between them: `ah agent start` waits for `llm-api-proxy`, and the proxy waits
+for the agent. On Linux each of them runs its child as a stand-in
+(`ah_proc_contain::forward_signals::run_as_stand_in`). `SIGTERM`, `SIGHUP`
+and `SIGINT` addressed to the launcher reach the agent. The terminal's own
+Ctrl-C, which the agent already received, is not sent a second time. The
+child is killed when its parent dies (`PR_SET_PDEATHSIG`), and the launcher
+exits with the agent's code. A session stop, a closed terminal or a killed
+launcher therefore ends the agent as it did before capture was on by default.
+For the same reason the command-trace shim that the wrapper loads into the agent
+does not log to the agent's stderr unless `AH_CMDTRACE_LOG` (or
+`STACKABLE_HOOKS_LOG`) is set.
+
+A default that cannot be met fails open, as described under
+[Current Implementation Status](#current-implementation-status): the agent
+launches and the recording reports the degraded profile. The installed
+`agent-harbor` package ships `llm-api-proxy` in `bin/` and the command-trace
+shim in `lib/`, next to `ah`, so the default also works outside a development
+tree.
 
 ## Process-Scoped Trust Injection
 
@@ -700,7 +773,9 @@ The first production integration is in place:
   third-party process with transparent request capture when monitoring is
   enabled.
 - Launch wrapping is **fail-open only for trusted local sessions**: if the proxy
-  binary, redirect shim, routes, or connect origins cannot be resolved, a trusted
+  binary, redirect shim, routes, or connect origins cannot be resolved, or the
+  capture directory or socket directory cannot be written (a read-only static
+  sandbox), a trusted
   session still launches and the AHR capability profile records the degraded
   monitoring mode (see [Monitoring Capability Model](#monitoring-capability-model)
   for how the recorder knows). An explicitly configured `AH_LLM_API_PROXY_BIN`
@@ -718,8 +793,10 @@ The first production integration is in place:
 
 Useful developer overrides:
 
-- `AH_REQUEST_CAPTURE=0` disables transparent request capture even when
-  monitoring is otherwise enabled.
+- `AH_REQUEST_CAPTURE=0` (or `false`, `no`, `off`) disables transparent
+  request capture even when monitoring is otherwise enabled, and
+  `AH_REQUEST_CAPTURE=1` (or `required`) requires it. See
+  [When capture runs](#when-capture-runs-the-default-and-the-opt-outs).
 - `AH_REQUEST_CAPTURE_ROUTES` supplies semicolon-separated
   `HOST=UPSTREAM[,backend=CUSTOM_BACKEND]` routes.
 - `AH_REQUEST_CAPTURE_ROUTE` supplies one route.
@@ -912,6 +989,18 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 On start the service prints
 `[llm-api-proxy] serve-remote listening on ADDR ca_sha256=HEX`; `rotate-ca`
 prints the new fingerprint and `rotated_at`.
+
+☐ **Planned: held rotating logins.** The service will serve Codex ChatGPT and
+Grok OIDC logins that the proxy host holds, refreshing them itself and
+injecting the current access token per request. For that it intercepts the
+agents' token endpoint hosts (`auth.openai.com`, `auth.x.ai`, which join the
+route table and the CA's name constraints): a refresh grant carrying the
+device's placeholder refresh token is answered by the proxy and never
+forwarded, the issuer's discovery document is forwarded without credentials,
+and everything else on those hosts is refused (`403`
+`remote_proxy_auth_host_refused`). The capture-session `201` answer gains a
+`placeholder` descriptor, and the registration gains `held_accounts`
+([Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)).
 
 ### Remote-mode launch (device relay)
 

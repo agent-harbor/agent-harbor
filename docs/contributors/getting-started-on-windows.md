@@ -1,3 +1,5 @@
+<!-- cspell:words Maketext -->
+
 # Getting Started on Windows
 
 This guide documents the Windows development environment for Agent Harbor.
@@ -109,6 +111,12 @@ the same reason — they cannot live in a per-user content-addressed store:
   signed machine-wide install. Get it from
   <https://github.com/winfsp/winfsp/releases>. Without it the AgentHarborFS
   WinFSP cases skip rather than run.
+
+A third is needed on the host's `PATH` as well: **a Windows Perl**. The
+SQLCipher link builds OpenSSL from source (`libsqlite3-sys` → `openssl-sys`),
+and OpenSSL's `Configure` needs a native Perl; Git for Windows' MSYS `perl`
+fails it ("Can't locate Locale/Maketext/Simple.pm in @INC"). Put Strawberry
+Perl (what CI installs) or scoop's `perl` ahead of Git's on `PATH`.
 
 ### Notes
 

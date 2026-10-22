@@ -39,13 +39,15 @@ use std::time::{Duration, Instant};
 use crate::login_mail_channel::LoginMailChannel;
 
 use super::PlaybookError;
-use super::browser::{BrowserError, ElementInfo, PageSnapshot, SetupBrowser};
+use super::browser::{ElementInfo, PageSnapshot, SetupBrowser};
 use super::html::Locator;
 use super::provider::MailProvider;
 use super::scope::{ForwardingState, ScopeReport, ScopeViolation, verify_scope};
 use super::session::{ConfirmationFollower, ForwardingSetupSession};
-use super::step_up::{OperatorPrompter, SetupCancel, StepUpKind, StepUpPrompt, detect_step_up};
-use super::target::WindowMode;
+use super::step_up::{
+    ChallengeProbe, OperatorPrompter, PauseContext, SetupCancel, StepUpKind, StepUpPrompt,
+    detect_step_up, pause_for_step_up,
+};
 use super::target::{PlaybookTarget, enforce_window_policy};
 
 /// The kind of a playbook step.
@@ -866,43 +868,26 @@ impl<'r> PlaybookRunner<'r> {
     ) -> Result<(), PlaybookError> {
         let browser = cx.browser()?;
         let prompt = StepUpPrompt::new(cx.provider, kind, step);
-        // The window may be behind other windows: show it before asking.
-        // Only a closed window stops the run here; failing to raise it is
-        // not a reason to give up on the operator.
-        if let Err(BrowserError::WindowClosed) = browser.bring_to_front().await {
-            return Err(PlaybookError::WindowClosed);
-        }
-        // The operator must see the window to complete the step-up: prove it
-        // again (the backend repairs once), as before the first step.
-        let mode = browser.window_mode();
-        if mode != WindowMode::Hidden {
-            let evidence = match browser.verify_visible().await {
-                Ok(evidence) => evidence,
-                Err(BrowserError::WindowClosed) => return Err(PlaybookError::WindowClosed),
-                Err(error) => {
-                    return Err(PlaybookError::WindowNotVisible(format!(
-                        "the window's visibility could not be read: {error}"
-                    )));
-                }
-            };
-            enforce_window_policy(mode, Some(&evidence), cx.target())?;
-        }
-        self.prompter.step_up_required(&prompt).await;
-        let deadline = Instant::now() + self.config.step_up_timeout;
-        loop {
-            if self.cancel.is_cancelled() {
-                return Err(PlaybookError::Cancelled);
-            }
-            let page = browser.snapshot().await?;
-            if detect_step_up(cx.provider, &page, cx.target()).is_none() {
-                self.prompter.step_up_cleared(&prompt).await;
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(PlaybookError::StepUpTimedOut(step));
-            }
-            tokio::time::sleep(self.config.poll_interval).await;
-        }
+        let probe = ProviderChallenge {
+            browser,
+            provider: cx.provider,
+            target: cx.target(),
+        };
+        // The window is brought to the front and proven visible again (the
+        // backend repairs once), as before the first step.
+        pause_for_step_up(
+            &PauseContext {
+                browser,
+                prompter: self.prompter,
+                cancel: &self.cancel,
+                target: cx.target(),
+                timeout: self.config.step_up_timeout,
+                poll: self.config.poll_interval,
+            },
+            &prompt,
+            &probe,
+        )
+        .await
     }
 
     /// Wait for the confirmation, confirm the destination, and wait until the
@@ -946,6 +931,21 @@ impl<'r> PlaybookRunner<'r> {
             }
             tokio::time::sleep(self.config.poll_interval).await;
         }
+    }
+}
+
+/// A Tier-1 provider's challenge detectors on the active page.
+struct ProviderChallenge<'a> {
+    browser: &'a dyn SetupBrowser,
+    provider: MailProvider,
+    target: &'a PlaybookTarget,
+}
+
+#[async_trait::async_trait]
+impl ChallengeProbe for ProviderChallenge<'_> {
+    async fn challenged(&self) -> Result<Option<StepUpKind>, PlaybookError> {
+        let page = self.browser.snapshot().await?;
+        Ok(detect_step_up(self.provider, &page, self.target))
     }
 }
 

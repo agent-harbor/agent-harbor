@@ -83,6 +83,24 @@ pub enum CredentialCommands {
         #[arg(long)]
         browser_cmd: Option<String>,
     },
+    /// Survey this machine's personal browser profiles (read-only): per
+    /// profile, its directory, display name, signed-in email, and the
+    /// AI-provider and web-mail sessions it holds. Never reads cookie values,
+    /// never unlocks the OS keystore, never opens saved-password stores. See
+    /// `specs/Credential-Minting-and-Sync.md` § "Browser Scan".
+    Scan {
+        /// Scan installed personal browsers (the only scan source today).
+        #[arg(long)]
+        browsers: bool,
+        /// Resolve browser locations under this directory instead of the
+        /// user's home (env: `AH_PERSONAL_BROWSER_HOME`; the flag wins).
+        #[arg(long, value_name = "DIR")]
+        browser_home: Option<PathBuf>,
+        /// Emit the `ah-browser-scan/v1` JSON document. Accepted here as well
+        /// as before the subcommand, like `resolve --json`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Acquire and store credentials for an agent, or (with `--service`) seal a
     /// named service credential — a secret beyond the agent logins, e.g. a Figma
     /// PAT — into the vault, keyed by `(--credential, --service)`.
@@ -188,6 +206,30 @@ pub enum CredentialCommands {
         /// agent-login accounts.
         #[arg(long)]
         services: bool,
+    },
+    /// Show usage-limit windows, reset times, availability and credential
+    /// expiry for every account (or one), from the daemon's account limits
+    /// store. Never prints a secret. With no daemon reachable it reads the
+    /// stored observations (`specs/Account-Limits-Dashboard.md` § CLI).
+    Status {
+        /// One account: `<agent>:<name>`, a registry name or an alias.
+        account: Option<String>,
+        /// Only accounts of this limit provider (`anthropic`, `openai-chatgpt`, …).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Only accounts of this agent (`claude`, `codex`, …).
+        #[arg(long)]
+        agent: Option<String>,
+        /// The order of the accounts.
+        #[arg(long, value_enum, default_value_t = crate::credentials::status::StatusSort::Provider)]
+        sort: crate::credentials::status::StatusSort,
+        /// Machine-readable output (the REST list shape); with `--watch`, one
+        /// JSON event per line (NDJSON).
+        #[arg(long)]
+        json: bool,
+        /// Keep the view live over the daemon's event stream until Ctrl-C.
+        #[arg(long)]
+        watch: bool,
     },
     /// Remove an account and its credentials, or (with `--service`) a named
     /// service credential from the vault. An account whose login mailbox was
@@ -763,6 +805,15 @@ impl CredentialsArgs {
                 .await?;
                 Ok(())
             }
+            CredentialCommands::Scan {
+                browsers,
+                browser_home,
+                json,
+            } => crate::credentials::scan::run_scan(crate::credentials::scan::ScanArgs {
+                browsers,
+                browser_home,
+                json: self.json || json,
+            }),
             CredentialCommands::Add {
                 agent,
                 name,
@@ -880,6 +931,27 @@ impl CredentialsArgs {
                 } else {
                     list_accounts(&credentials_config, self.json, self.compact).await
                 }
+            }
+            CredentialCommands::Status {
+                account,
+                provider,
+                agent,
+                sort,
+                json,
+                watch,
+            } => {
+                crate::credentials::status::run_status(
+                    &credentials_config,
+                    crate::credentials::status::StatusOptions {
+                        account,
+                        provider,
+                        agent,
+                        sort,
+                        json: json || self.json,
+                        watch,
+                    },
+                )
+                .await
             }
             CredentialCommands::Remove {
                 account,

@@ -30,6 +30,9 @@
   ],
   "author": "Schelling Point Labs Inc",
   "license": "AGPL-3.0-only",
+  "dependencies": {
+    "@agent-harbor/embed-protocol": "workspace:*"
+  },
   "devDependencies": {
     "@types/node": "^24.10.1",
     "typescript": "5.9.3",

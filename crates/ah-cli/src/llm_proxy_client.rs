@@ -797,6 +797,7 @@ impl RemoteProxyClient {
             Ok(metadata) if metadata.file_type().is_dir() => {}
             Ok(_) => return Err(cache_error("not a directory".to_string())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
                 {

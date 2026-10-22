@@ -1,0 +1,277 @@
+#+TITLE: Workspace Templates and Org-Chart Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1: Add workspace-template category and [workspace_template] manifest schema to crates/ah-extensions/src/schema.rs
+  :last_updated: 2026-10-22
+  :current_milestone: M1
+  :executive_summary: Workspace Templates (ah workspace init --template) with 4 Department-Owner and 2 Zero-Human built-in templates in ah-lib, parameter overrides, dry-run preview, and the WebUI Org-Chart & Heartbeat view rendered from [org.roles], [org.escalation], [org.spend], and scheduled tasks.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Package complete organizational operating models as standard Extensions (categories = ["workspace-template"]), ship 6 built-in templates (solo-full-company, engineering-department, marketing-and-docs, finance-and-legal, zero-human-company, zero-human-maintainer), implement ah workspace init --template / ah workspace templates list|show with --dry-run and --set overrides, and deliver the WebUI Org-Chart & Heartbeat view over [org.roles], [org.escalation], [org.spend], persistent oracles, and scheduled tasks.
+  :related_specs: [[file:../specs/Workspace-Templates.md][Workspace-Templates.md]], [[file:../specs/Workspaces.md][Workspaces.md]], [[file:../specs/Organizational-Context.md][Organizational-Context.md]], [[file:../specs/Enabled-Practices.md][Enabled-Practices.md]], [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/Scheduled-Tasks.md][Scheduled-Tasks.md]], [[file:../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]]
+  :END:
+
+  Implementation tracker for the Workspace Templates and WebUI Org-Chart /
+  Heartbeat View initiative. Delivers turnkey workspace bootstrapping for both
+  One-Human-Per-Department (`department-owner`) and Unattended (`zero-human`)
+  operating models, backed by the unified Extension and Configuration layers.
+
+* Milestones
+
+** M0: Plan committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Expanded specification in specs/Workspace-Templates.md covering the 6 built-in templates, CLI flags, parameter overrides, and WebUI Org-Chart & Heartbeat architecture.
+    - [x] Milestone plan landed in milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org and verified with ah lint.
+
+*** Verification
+    - test_name: git status
+      description: Verifies specification and milestone plan files are tracked cleanly in git and pass milestone linting
+      status: passing
+
+*** Implementation Details
+    Established the architecture for Workspace Templates as standard Extensions
+    (`categories = ["workspace-template"]`), detailed the 4 Department-Owner and
+    2 Zero-Human templates, specified `ah workspace init --template`, and
+    defined the `GET /api/v1/workspaces/{id}/org-chart` projection and WebUI
+    Org-Chart & Heartbeat view.
+
+*** Key Source Files
+    - specs/Workspace-Templates.md - Authoritative specification for Workspace Templates and WebUI Org-Chart
+    - milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org - Milestone implementation plan
+
+** M1: Workspace Template Extension Schema and BuiltinCatalog Support
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add `"workspace-template"` to `REGISTERED_CATEGORIES` in `crates/ah-extensions/src/schema.rs`.
+    - [ ] Define `WorkspaceTemplateSpec`, `AutonomyMode` (`DepartmentOwner`, `ZeroHuman`), `TemplateDirectorySpec`, `TemplateRoleSpec`, `TemplateScheduleSpec`, and `TemplateTriggerSpec` in `crates/ah-extensions/src/schema.rs` with `#[serde(deny_unknown_fields)]`.
+    - [ ] Validate relative directory paths (rejecting `..` traversal or absolute paths), role ID uniqueness, escalation category references, and `${options.<key>}` interpolation across template fields in `ExtraManifest::validate`.
+    - [ ] Expose `BuiltinCatalog::workspace_templates()` and `LayeredExtensionStore::list_by_category("workspace-template")` in `crates/ah-extensions/src/builtin.rs` and `crates/ah-extensions/src/store.rs`.
+
+*** Verification
+    - test_name: test_workspace_template_manifest_parses_and_validates_all_sections
+      file: crates/ah-extensions/src/schema.rs
+      description: Verifies that an extension.toml with categories = ["workspace-template"] and [workspace_template] roles, directories, schedules, escalation, and options parses cleanly and interpolates ${options.<key>} defaults
+      status: pending
+
+    - test_name: test_workspace_template_rejects_traversal_and_unknown_fields
+      file: crates/ah-extensions/src/schema.rs
+      description: Verifies that directory paths containing .. or absolute roots and unknown TOML keys in [workspace_template] fail validation with clear diagnostics
+      status: pending
+
+    - test_name: test_layered_store_filters_workspace_template_category
+      file: crates/ah-extensions/src/builtin.rs
+      description: Verifies that BuiltinCatalog and LayeredExtensionStore return all workspace-template extensions and allow installed overrides to shadow built-ins
+      status: pending
+
+*** Implementation Details
+    Extend `ExtraManifest` with `pub workspace_template: Option<WorkspaceTemplateSpec>`.
+    Ensure `ExtraManifest::resolve_options` interpolates option values into
+    `[workspace_template.practice_options]`, `[[workspace_template.roles]]`
+    spend caps, and `[[workspace_template.schedules]]` cron expressions.
+
+*** Key Source Files
+    - crates/ah-extensions/src/schema.rs - Extension manifest types and validation
+    - crates/ah-extensions/src/builtin.rs - Built-in extension discovery and category filtering
+    - crates/ah-extensions/src/store.rs - Layered extension store lookup
+
+** M2: Six Built-In Workspace Templates in ah-lib
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Author built-in template manifests and starter README payloads under `ah-lib/extensions/solo-full-company/`, `ah-lib/extensions/engineering-department/`, `ah-lib/extensions/marketing-and-docs/`, and `ah-lib/extensions/finance-and-legal/`.
+    - [ ] Author built-in Zero-Human template manifests and governance payloads under `ah-lib/extensions/zero-human-company/` and `ah-lib/extensions/zero-human-maintainer/`.
+    - [ ] Wire each template's `enabled_practices`, `recommended_connectors`, `[workspace_template.roles]`, `[workspace_template.escalation]`, and `[[workspace_template.schedules]]` to match `specs/Workspace-Templates.md`.
+    - [ ] Add an embedded-catalog integrity test in `crates/ah-extensions/src/builtin.rs` asserting all 6 built-in templates load and pass `ExtraManifest::validate` with zero problems.
+
+*** Verification
+    - test_name: test_all_six_builtin_workspace_templates_load_and_validate
+      file: crates/ah-extensions/src/builtin.rs
+      description: Verifies that BuiltinCatalog::discover(&AhLib::embedded()) resolves solo-full-company, engineering-department, marketing-and-docs, finance-and-legal, zero-human-company, and zero-human-maintainer with zero validation errors
+      status: pending
+
+    - test_name: test_builtin_templates_declare_expected_autonomy_modes_and_roles
+      file: crates/ah-extensions/src/builtin.rs
+      description: Verifies that the 4 department-owner templates declare AutonomyMode::DepartmentOwner and the 2 zero-human templates declare AutonomyMode::ZeroHuman with non-empty escalation chains and schedules
+      status: pending
+
+*** Implementation Details
+    Place each built-in template under `ah-lib/extensions/<template-name>/extension.toml`
+    with an accompanying `README.md`. Update `specs/ah-lib/ah-lib-file-inventory.md`
+    if required by the ah-lib inventory check.
+
+*** Key Source Files
+    - ah-lib/extensions/solo-full-company/extension.toml - Full-company 1-human-per-department template
+    - ah-lib/extensions/engineering-department/extension.toml - Engineering department template
+    - ah-lib/extensions/marketing-and-docs/extension.toml - Marketing and docs department template
+    - ah-lib/extensions/finance-and-legal/extension.toml - Finance and legal department template
+    - ah-lib/extensions/zero-human-company/extension.toml - Unattended autonomous company template
+    - ah-lib/extensions/zero-human-maintainer/extension.toml - Autonomous OSS/repo maintainer template
+    - crates/ah-extensions/src/builtin.rs - Embedded built-in verification tests
+
+** M3: CLI Workspace Init, Template Listing, Overrides, and Dry-Run Materializer
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1, M2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Add `WorkspaceCommands::Init(InitArgs)` and `WorkspaceCommands::Templates(TemplatesArgs)` (`list` and `show`) to `crates/ah-cli/src/workspace_cmd.rs`.
+    - [ ] Support `--template <NAME>`, `--list-templates`, `--dry-run`, `--set <KEY=VALUE>`, `--with <CONNECTOR>`, and `--name <NAME>` on `ah workspace init`.
+    - [ ] Implement `WorkspaceTemplatePlan` computation and idempotent materialization: write/preserve `.ah-workspace`, merge template configuration into `.agents/workspace.toml` (`Scope::WorkspaceFile`), create missing `[[workspace_template.directories]]` and starter `README.md` files without overwriting existing files, and emit missing connector credential setup hints.
+    - [ ] Add `ah repo init --template <NAME>` alias forwarding in `crates/ah-cli/src/repo.rs` for single-repo workspaces.
+
+*** Verification
+    - test_name: test_workspace_init_template_scaffolds_directories_and_workspace_toml
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Verifies that ah workspace init --template solo-full-company writes .ah-workspace, .agents/workspace.toml with enabled practices and org roles, and creates starter README.md files in specs/, milestones/, issues/, and departments/*
+      status: pending
+
+    - test_name: test_workspace_init_dry_run_leaves_disk_untouched
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Verifies that ah workspace init --template finance-and-legal --dry-run prints the planned configuration keys, roles, schedules, and directories while creating no files on disk
+      status: pending
+
+    - test_name: test_workspace_init_is_idempotent_and_preserves_existing_readmes
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Verifies that re-running ah workspace init --template marketing-and-docs on an existing workspace preserves its ws_<ULID> identity and never overwrites user-modified README.md files
+      status: pending
+
+    - test_name: test_workspace_init_set_override_validates_and_interpolates
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Verifies that --set promote_target=main and --set monthly_spend_cap_usd=1000 override template defaults in .agents/workspace.toml, while an unknown --set key fails closed
+      status: pending
+
+*** Implementation Details
+    Implement `run_workspace_init` and `run_workspace_templates` in
+    `crates/ah-cli/src/workspace_cmd.rs`. Use `config_core::workspace_file` to
+    read/merge `.agents/workspace.toml` cleanly so existing workspace keys are
+    preserved while template-managed keys are updated deterministically.
+
+*** Key Source Files
+    - crates/ah-cli/src/workspace_cmd.rs - `ah workspace init` and `ah workspace templates` implementation
+    - crates/ah-cli/src/repo.rs - `ah repo init` integration with workspace templates
+    - crates/config-core/src/workspace_file.rs - `.agents/workspace.toml` read/write helpers
+
+** M4: Zero-Human Governance, Oracle Question Consensus, and Spend Circuit-Breakers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Extend `crates/ah-org-context/src/lib.rs` with `AutonomyMode` and `CircuitBreakerPolicy` (`daily_ceiling_usd`, `monthly_ceiling_usd`, `min_consensus_vendors`, `escalation_target_role`).
+    - [ ] Wire `autonomy_mode = "zero-human"` in `crates/ah-cli/src/auto_answer.rs` and `crates/ah-rest-server/` so clarifying questions route to `oracle-consensus` (forking `@spec-index` and `@coordinator`) instead of blocking in the human Inbox.
+    - [ ] Enforce cumulative daily/monthly spend circuit-breakers in `crates/ah-rest-server/`: when a workspace or role exceeds its `[org.spend]` envelope or trips a policy gate, freeze branch promotion / task dispatch, transition circuit-breaker state to `tripped`, and dispatch an escalation alert to `OrgContext::escalation_chain("spend.approve")`.
+
+*** Verification
+    - test_name: test_zero_human_template_routes_questions_to_oracle_consensus
+      file: crates/ah-org-context/src/lib.rs
+      description: Verifies that a workspace initialized with zero-human-company resolves question_automation.mode = oracle-consensus and requires 3-vendor review consensus
+      status: pending
+
+    - test_name: test_spend_circuit_breaker_trips_and_escalates_on_envelope_exhaustion
+      file: crates/ah-org-context/src/lib.rs
+      description: Verifies that exceeding the configured daily or monthly USD spend cap transitions the circuit breaker from armed to tripped, blocks further autonomous spend proposals, and resolves the human_trustee escalation chain
+      status: pending
+
+*** Implementation Details
+    Connect `OrgContext::spend_envelope` in `crates/ah-org-context/src/lib.rs` to
+    a running workspace/role spend ledger in `crates/ah-local-db/` and
+    `crates/ah-rest-server/`, and surface the circuit-breaker state (`armed`,
+    `tripped`, `unlimited`) for both enforcement and the Org-Chart API.
+
+*** Key Source Files
+    - crates/ah-org-context/src/lib.rs - OrgContext spend envelope and circuit-breaker evaluation
+    - crates/ah-cli/src/auto_answer.rs - Oracle-consensus question routing for zero-human mode
+    - crates/ah-rest-server/src/handlers/ - Server-side spend ledger check and escalation dispatch
+
+** M5: Server Org-Chart & Heartbeat Projection REST API
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M4
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Define `WorkspaceOrgChartResponse`, `OrgRoleNode`, `OrgPersonNode`, `EscalationChainProjection`, `OracleHeartbeatNode`, `DepartmentScheduleHeartbeat`, and `CircuitBreakerStatus` in `crates/ah-rest-api-contract/src/org.rs`.
+    - [ ] Implement `GET /api/v1/workspaces/{id}/org-chart` in `crates/ah-rest-server/` joining the workspace's resolved `[org.roles]`, `[[org.people]]`, `[org.escalation]`, `[org.spend]`, persistent agent sessions (`@coordinator`, `@spec-index`), and scheduled tasks / trigger bindings.
+    - [ ] Add `ah workspace org-chart [--json]` CLI subcommand in `crates/ah-cli/src/workspace_cmd.rs` rendering the ASCII/styled org-chart and heartbeat table in the terminal.
+
+*** Verification
+    - test_name: test_workspace_org_chart_endpoint_projects_roles_escalation_and_heartbeats
+      file: crates/ah-rest-api-contract/src/org.rs
+      description: Verifies that GET /api/v1/workspaces/{id}/org-chart returns the complete role topology, category escalation chains, spend utilization, persistent oracle statuses, and scheduled task heartbeats
+      status: pending
+
+    - test_name: test_cli_workspace_org_chart_renders_text_and_json
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Verifies that ah workspace org-chart and ah workspace org-chart --json output matches the workspace's configured roles, escalation paths, and schedules
+      status: pending
+
+*** Implementation Details
+    Build the projection deterministically from the merged workspace configuration
+    plus live session/schedule state from `ScheduledTaskStore` so that even an
+    offline or newly initialized workspace renders its complete structural
+    org-chart and declared schedule cadences.
+
+*** Key Source Files
+    - crates/ah-rest-api-contract/src/org.rs - REST contract types for Org-Chart & Heartbeat projection
+    - crates/ah-rest-server/src/handlers/workspaces.rs - `GET /api/v1/workspaces/{id}/org-chart` handler
+    - crates/ah-cli/src/workspace_cmd.rs - `ah workspace org-chart` CLI command
+
+** M6: WebUI Org-Chart & Heartbeat View and New-Workspace Template Picker
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Create `webui/app/src/routes/(app)/org-chart.tsx` rendering the interactive Department & Role Topology Graph, Escalation Path Highlighter, Spend & Circuit-Breaker Gauge, and Recurring Heartbeats Timeline.
+    - [ ] Add a role/person inspection drawer showing granted `RequestCategory` permissions, bound communication channels, spend envelope utilization, and held approval proposals.
+    - [ ] Add the **Workspace Template Picker** modal to the WebUI New/Enroll Workspace flow (`webui/app/src/components/layout/WorkspaceSwitcher.tsx`), grouped into **Department-Owner (1 Human Per Department)** and **Zero-Human Autonomous** cards with `--with <connector>` chips and a dry-run preview tab.
+    - [ ] Add Storybook stories and Vitest component tests for the Org-Chart & Heartbeat view and Template Picker.
+
+*** Verification
+    - test_name: renders department role nodes, escalation chains, and schedule heartbeats
+      file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
+      description: Verifies that the WebUI Org-Chart & Heartbeat view renders role authority badges, highlights category escalation chains on selection, displays circuit-breaker spend gauges, and lists recurring schedule statuses
+      status: pending
+
+    - test_name: workspace template picker groups department-owner and zero-human templates with dry-run preview
+      file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
+      description: Verifies that selecting a template card in the New Workspace modal displays its directories, roles, schedules, and connector chips and submits the selected template and overrides
+      status: pending
+
+*** Implementation Details
+    Follow the WebUI MVVM pattern (`webui/app/src/routes/(app)/`): bind the view
+    model to `GET /api/v1/workspaces/{id}/org-chart` and
+    `GET /api/v1/extensions?category=workspace-template`, and provide one-click
+    "Run Now" schedule triggering and session transcript navigation.
+
+*** Key Source Files
+    - webui/app/src/routes/(app)/org-chart.tsx - WebUI Org-Chart & Heartbeat route and components
+    - webui/app/src/routes/(app)/__tests__/org-chart.test.tsx - Component and interaction tests
+    - webui/app/src/components/layout/WorkspaceSwitcher.tsx - New/Enroll Workspace template picker dialog
+    - webui/app/src/components/layout/Navbar.tsx - Navigation link to Org & Heartbeat view

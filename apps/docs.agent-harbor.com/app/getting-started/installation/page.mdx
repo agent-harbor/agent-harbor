@@ -1,13 +1,19 @@
 # Installation
 
-Agent Harbor runs on macOS and Linux.
+Agent Harbor runs on macOS, Linux, and Windows.
 
 ## Quick Install (Recommended)
 
-The easiest way to install Agent Harbor is using our install script, which handles Nix installation and Agent Harbor setup automatically:
+The easiest way to install Agent Harbor on macOS, Linux, or WSL is using our install script:
 
 ```bash
 curl -fsSL https://install.agent-harbor.com | bash
+```
+
+Or on Windows (PowerShell):
+
+```powershell
+irm https://install.agent-harbor.com/windows | iex
 ```
 
 Or with a GitHub token for private repository access:
@@ -18,8 +24,8 @@ curl -fsSL https://install.agent-harbor.com | GITHUB_TOKEN=xxx bash
 
 This script will:
 
-1. Install Nix package manager (if not already installed)
-2. Configure Cachix binary cache for fast downloads
+1. Detect your OS and CPU architecture (or install Nix package manager if needed)
+2. Configure the signed binary repository / Cachix binary cache for fast downloads
 3. Install the Agent Harbor CLI (`ah`)
 
 ## Install via Nix
@@ -38,19 +44,19 @@ curl -L https://nixos.org/nix/install | sh
 
 After installation, enable flake support by adding to `~/.config/nix/nix.conf`:
 
-```
+```text
 experimental-features = nix-command flakes
 ```
 
 ### Install Agent Harbor
 
 ```bash
-nix profile install github:agent-harbor/agent-harbor-public
+nix profile install github:agent-harbor/agent-harbor
 ```
 
-## Linux Packages
+## Linux, macOS & Windows Packages
 
-Native packages are available for Debian/Ubuntu (APT) and Fedora/RHEL (YUM).
+Native packages are available for Debian/Ubuntu (APT), Fedora/RHEL (YUM/DNF), macOS (Homebrew), and Windows (Scoop / Winget).
 
 ### Debian / Ubuntu (APT)
 
@@ -77,6 +83,24 @@ sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor.repo -o /etc/yum.repos
 
 # Install
 sudo dnf install agent-harbor
+```
+
+### macOS (Homebrew)
+
+```bash
+brew tap metacraft-labs/metacraft
+brew install agent-harbor
+```
+
+### Windows (Scoop & Winget)
+
+```powershell
+# Scoop
+scoop bucket add metacraft https://github.com/metacraft-labs/metacraft-desktop-packages
+scoop install metacraft/agent-harbor
+
+# Winget
+winget install AgentHarbor.AgentHarbor
 ```
 
 ### GPG Signing Key
@@ -108,7 +132,7 @@ rpm -qa gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\t%{SUMMARY}\n' | grep -i 
 ### Clone and Build
 
 ```bash
-git clone https://github.com/agent-harbor/agent-harbor-public.git
+git clone https://github.com/agent-harbor/agent-harbor.git
 cd agent-harbor
 direnv allow  # or: nix develop
 cargo build --bin ah
@@ -146,9 +170,9 @@ This checks:
 
 ![Output of ah health command](/screenshots/ah-health.png)
 
-## Agent Credentials
+## Agent Credentials & Fleet Login
 
-Agent Harbor uses each agent's native credential system. Before using an agent, authenticate with it directly:
+Agent Harbor uses each agent's native credential system and can also synchronize credentials across your fleet via `ah login` and `ah credentials`. Before using an agent, authenticate with it directly or import it:
 
 ### Claude Code
 
@@ -161,6 +185,17 @@ claude
 
 ```bash
 codex auth
+```
+
+### Import or Manage Credentials via Agent Harbor
+
+```bash
+# Optional: sign in to agent-harbor.com (or --server <url>) to sync encrypted credentials
+ah login
+
+# Import existing host logins into the Agent Harbor credential registry
+ah credentials import claude
+ah credentials import codex
 ```
 
 ### Verify Credentials

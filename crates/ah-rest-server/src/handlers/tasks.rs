@@ -2425,6 +2425,10 @@ pub async fn list_tasks(
         team_ctx.team().map(|team| team.as_str()),
         records,
         sessions_by_task,
+        // A hosted listing never asks the executors: its projections stay
+        // absent (`specs/Hosted-Tenant-Isolation.md` §"The server's own
+        // filesystem").
+        HashMap::new(),
     )
     .await?;
     if let Some(status) = filters.status.as_deref() {
@@ -2663,16 +2667,46 @@ async fn task_sessions_for_task_events(
         .await
         .map_err(|err| ServerError::Internal(format!("Failed to list task sessions: {err}")))?;
     reconcile_task_sessions(state, tenant_ctx, &mut sessions).await?;
-    append_loop_state_sessions_to_task_sessions(
-        state,
-        tenant_ctx,
-        task_id,
-        task.workspace_path.as_deref(),
-        &mut sessions,
-    )
-    .await?;
+    let source = task_loop_state_source(state, tenant_ctx, &task).await;
+    let loop_state_ids = loop_state_session_ids_of(&source, &task, &sessions).await?;
+    append_loop_state_sessions_to_task_sessions(state, tenant_ctx, loop_state_ids, &mut sessions)
+        .await?;
 
     Ok(sessions)
+}
+
+/// Where a single task's loop state is read from: its workspace on this
+/// server, or a hosted task's executor.
+async fn task_loop_state_source(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task: &ah_local_db::TaskRecord,
+) -> LoopStateSource {
+    if task_workspace_readable(state) {
+        LoopStateSource::Workspace
+    } else {
+        hosted_loop_state_source(state, tenant_ctx, task).await
+    }
+}
+
+/// The loop state's own session ids for `task`, whose known sessions are
+/// `sessions` (read off the async workers: a local source reads the disk).
+async fn loop_state_session_ids_of(
+    source: &LoopStateSource,
+    task: &ah_local_db::TaskRecord,
+    sessions: &[Session],
+) -> ServerResult<Vec<String>> {
+    let known_session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+    let (source, workspace_path, task_id) = (
+        source.clone(),
+        task.workspace_path.clone(),
+        task.id.0.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        source.session_ids(workspace_path.as_deref(), &task_id, &known_session_ids)
+    })
+    .await
+    .map_err(|error| ServerError::Internal(format!("failed to read the loop state: {error}")))
 }
 
 fn task_session_event_to_sse(
@@ -2741,24 +2775,40 @@ async fn task_response_from_record(
         .get_sessions(&task.id)
         .await
         .map_err(|error| ServerError::Internal(format!("failed to list task sessions: {error}")))?;
+    // One task: a hosted server reads its loop state from the task's
+    // executor, where the listing leaves it absent.
+    let sources = if task_workspace_readable(state) {
+        HashMap::new()
+    } else {
+        HashMap::from([(
+            task_id.clone(),
+            hosted_loop_state_source(state, tenant_ctx, &task).await,
+        )])
+    };
     task_responses_from_records(
         state,
         tenant_ctx,
         team,
         vec![task],
         HashMap::from([(task_id, sessions)]),
+        sources,
     )
     .await?
     .pop()
     .ok_or_else(|| ServerError::Internal("task projection returned no row".to_string()))
 }
 
+/// The task responses of `records`. Each task's loop-state projections come
+/// from `sources` when it names the task, else from its workspace on this
+/// server when this server may read it ([`task_workspace_readable`]), else
+/// they are absent.
 async fn task_responses_from_records(
     state: &AppState,
     tenant_ctx: &TenantContext,
     team: Option<&str>,
     records: Vec<ah_local_db::TaskRecord>,
     sessions_by_task: HashMap<String, Vec<SessionRecord>>,
+    mut sources: HashMap<String, LoopStateSource>,
 ) -> ServerResult<Vec<LongHorizonTaskResponse>> {
     let session_ids_by_task = sessions_by_task
         .iter()
@@ -2769,13 +2819,19 @@ async fn task_responses_from_records(
             )
         })
         .collect::<HashMap<_, _>>();
-    let read_workspace = task_workspace_readable(state);
+    let default_source = if task_workspace_readable(state) {
+        LoopStateSource::Workspace
+    } else {
+        LoopStateSource::Absent
+    };
     let mut responses = tokio::task::spawn_blocking(move || {
         records
             .into_iter()
             .map(|task| {
                 let ids = session_ids_by_task.get(task.id.0.as_str()).cloned().unwrap_or_default();
-                task_response_from_parts_with(task, ids.len() as i64, ids, read_workspace)
+                let source =
+                    sources.remove(task.id.0.as_str()).unwrap_or_else(|| default_source.clone());
+                task_response_from_parts_with(task, ids.len() as i64, ids, &source)
             })
             .collect::<Vec<_>>()
     })
@@ -2914,7 +2970,157 @@ fn task_response_from_parts(
     session_count: i64,
     session_ids: Vec<String>,
 ) -> LongHorizonTaskResponse {
-    task_response_from_parts_with(task, session_count, session_ids, true)
+    task_response_from_parts_with(
+        task,
+        session_count,
+        session_ids,
+        &LoopStateSource::Workspace,
+    )
+}
+
+/// How long a hosted single-task route waits for the task's executor to
+/// answer a loop-state read (`specs/Hosted-Tenant-Isolation.md` §"The server's
+/// own filesystem").
+pub(crate) const HOSTED_PROJECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Where a task response's loop-state projections come from.
+#[derive(Debug, Clone)]
+pub(crate) enum LoopStateSource {
+    /// The task's workspace on this server's disk (a local server), including
+    /// the newest loop-driver dump directory as a fallback.
+    Workspace,
+    /// Files already read (a hosted single task, from its executor): the
+    /// standard `.ah/loop-state/loop-state.json` with its modification time,
+    /// and `.ah/loop-state/task-config.json`.
+    Read {
+        loop_state: Option<(String, Option<chrono::DateTime<chrono::Utc>>)>,
+        task_config: Option<String>,
+    },
+    /// No projection (a hosted listing, or an executor that did not answer).
+    Absent,
+}
+
+impl LoopStateSource {
+    /// The loop-state metadata this source holds for `task_id`.
+    fn metadata(
+        &self,
+        workspace_path: Option<&str>,
+        task_id: &str,
+        ids: &[String],
+    ) -> LoopStateMetadata {
+        match (self, workspace_path) {
+            (LoopStateSource::Workspace, Some(workspace_path)) => {
+                read_loop_state_metadata(workspace_path, task_id, ids)
+            }
+            (
+                LoopStateSource::Read {
+                    loop_state: Some((content, modified_at)),
+                    ..
+                },
+                _,
+            ) => {
+                let mut metadata = parse_loop_state_metadata(content);
+                metadata.modified_at = *modified_at;
+                metadata
+            }
+            _ => LoopStateMetadata::default(),
+        }
+    }
+
+    /// The loop driver's own session (`parentSessionId` of its task config).
+    fn parent_session_id(
+        &self,
+        workspace_path: Option<&str>,
+        task_id: &str,
+        ids: &[String],
+    ) -> Option<String> {
+        match (self, workspace_path) {
+            (LoopStateSource::Workspace, Some(workspace_path)) => {
+                read_loop_state_parent_session_id(workspace_path, task_id, ids)
+            }
+            (
+                LoopStateSource::Read {
+                    task_config: Some(content),
+                    ..
+                },
+                _,
+            ) => parent_session_id_from_task_config(content),
+            _ => None,
+        }
+    }
+
+    /// The loop state's own session ids: the driver's session, then
+    /// `sessionIds`.
+    fn session_ids(
+        &self,
+        workspace_path: Option<&str>,
+        task_id: &str,
+        ids: &[String],
+    ) -> Vec<String> {
+        let metadata = self.metadata(workspace_path, task_id, ids);
+        let parent = self.parent_session_id(workspace_path, task_id, ids);
+        loop_state_session_ids_from(&metadata, parent)
+    }
+}
+
+/// Read `.ah/loop-state/<file_name>` of a hosted `task` from its executor,
+/// waiting at most [`HOSTED_PROJECTION_TIMEOUT`]: `None` when it is absent,
+/// not UTF-8, or the executor is not connected, does not answer in time or
+/// fails the read. A projection never fails the route that shows it.
+async fn hosted_loop_state_file(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task: &ah_local_db::TaskRecord,
+    file_name: &str,
+) -> Option<(String, Option<chrono::DateTime<chrono::Utc>>)> {
+    let path = format!(".ah/loop-state/{file_name}");
+    let read = async {
+        let workspace =
+            crate::hosted_workspace::HostedWorkspace::for_task(state, tenant_ctx, task).await?;
+        workspace
+            .read(
+                ah_executor_control_proto::WorkspaceScope::TaskState,
+                &path,
+                ah_executor_control_proto::workspace::MAX_WORKSPACE_READ_BYTES,
+            )
+            .await
+    };
+    match tokio::time::timeout(HOSTED_PROJECTION_TIMEOUT, read).await {
+        Ok(Ok(Some(file))) => {
+            let modified_at = file
+                .entry
+                .modified_unix_nanos
+                .and_then(|nanos| i64::try_from(nanos).ok())
+                .map(chrono::DateTime::<chrono::Utc>::from_timestamp_nanos);
+            String::from_utf8(file.bytes).ok().map(|content| (content, modified_at))
+        }
+        Ok(Ok(None)) => None,
+        Ok(Err(error)) => {
+            tracing::debug!(task_id = %task.id.0, file = %path, error = %error, "hosted loop-state projection is absent");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(task_id = %task.id.0, file = %path, "hosted loop-state projection timed out");
+            None
+        }
+    }
+}
+
+/// The loop-state projections of a hosted `task`, from its executor
+/// (`loop-state.json` and `task-config.json`, read concurrently).
+async fn hosted_loop_state_source(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task: &ah_local_db::TaskRecord,
+) -> LoopStateSource {
+    let (loop_state, task_config) = tokio::join!(
+        hosted_loop_state_file(state, tenant_ctx, task, "loop-state.json"),
+        hosted_loop_state_file(state, tenant_ctx, task, "task-config.json"),
+    );
+    LoopStateSource::Read {
+        loop_state,
+        task_config: task_config.map(|(content, _)| content),
+    }
 }
 
 /// Whether this server may read a task's workspace for its loop-state
@@ -2925,22 +3131,20 @@ fn task_workspace_readable(state: &AppState) -> bool {
     crate::hosted_placement::local_execution_allowed(&state.config)
 }
 
-/// [`task_response_from_parts`], reading the task's workspace loop state only
-/// when `read_workspace` ([`task_workspace_readable`]).
+/// [`task_response_from_parts`], with the loop-state projections from
+/// `source`.
 fn task_response_from_parts_with(
     task: ah_local_db::TaskRecord,
     session_count: i64,
     session_ids: Vec<String>,
-    read_workspace: bool,
+    source: &LoopStateSource,
 ) -> LongHorizonTaskResponse {
     let task_id = task.id.0.clone();
     let workspace_path = task.workspace_path.clone();
-    let readable_workspace = workspace_path.as_deref().filter(|_| read_workspace);
-    let loop_metadata = readable_workspace
-        .map(|workspace_path| read_loop_state_metadata(workspace_path, &task_id, &session_ids))
-        .unwrap_or_default();
+    let loop_metadata = source.metadata(workspace_path.as_deref(), &task_id, &session_ids);
+    let loop_state_ids = source.session_ids(workspace_path.as_deref(), &task_id, &session_ids);
     let mut loop_state = loop_metadata.state_json;
-    let session_ids = task_response_session_ids(readable_workspace, &task_id, session_ids);
+    let session_ids = task_response_session_ids(loop_state_ids, session_ids);
     let session_count = session_count.max(session_ids.len() as i64);
     merge_task_session_ids_into_loop_state(&mut loop_state, &session_ids);
     let elapsed_ms = chrono::DateTime::parse_from_rfc3339(&task.created_at).ok().map(|created| {
@@ -3001,13 +3205,9 @@ where
 }
 
 fn task_response_session_ids(
-    workspace_path: Option<&str>,
-    task_id: &str,
+    loop_state_session_ids: Vec<String>,
     session_ids: Vec<String>,
 ) -> Vec<String> {
-    let loop_state_session_ids = workspace_path
-        .map(|workspace_path| loop_state_session_ids(workspace_path, task_id, &session_ids))
-        .unwrap_or_default();
     let mut seen = BTreeSet::new();
     let mut merged = Vec::new();
     for session_id in session_ids.into_iter().chain(loop_state_session_ids) {
@@ -4143,24 +4343,24 @@ pub async fn get_task_sessions(
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list sessions: {}", e)))?;
     reconcile_task_sessions(&state, &tenant_ctx, &mut sessions).await?;
-    append_loop_state_sessions_to_task_sessions(
-        &state,
-        &tenant_ctx,
-        &task_id,
-        task.workspace_path.as_deref(),
-        &mut sessions,
-    )
-    .await?;
+    // The loop state's own sessions: from the workspace on this server, or a
+    // hosted task's from its executor (absent when it does not answer).
+    let source = task_loop_state_source(&state, &tenant_ctx, &task).await;
+    let loop_state_ids = loop_state_session_ids_of(&source, &task, &sessions).await?;
+    append_loop_state_sessions_to_task_sessions(&state, &tenant_ctx, loop_state_ids, &mut sessions)
+        .await?;
+    let workspace_path = task.workspace_path.clone();
 
-    let startup_session_id = task
-        .workspace_path
-        .as_deref()
-        .filter(|_| task_workspace_readable(&state))
-        .and_then(|workspace_path| {
-            let known_session_ids =
-                sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
-            read_loop_state_parent_session_id(workspace_path, &task_id, &known_session_ids)
-        });
+    let startup_session_id = {
+        let known_session_ids =
+            sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+        let task_id = task_id.clone();
+        tokio::task::spawn_blocking(move || {
+            source.parent_session_id(workspace_path.as_deref(), &task_id, &known_session_ids)
+        })
+        .await
+        .map_err(|error| ServerError::Internal(format!("failed to read the loop state: {error}")))?
+    };
     let total = sessions.len() as i64;
 
     let session_infos: Vec<TaskSessionInfo> = sessions
@@ -4261,16 +4461,11 @@ fn task_session_response_role(
 async fn append_loop_state_sessions_to_task_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
-    task_id: &str,
-    workspace_path: Option<&str>,
+    loop_state_session_ids: Vec<String>,
     sessions: &mut Vec<Session>,
 ) -> ServerResult<()> {
-    let Some(workspace_path) = workspace_path.filter(|_| task_workspace_readable(state)) else {
-        return Ok(());
-    };
     let mut seen = sessions.iter().map(|session| session.id.clone()).collect::<BTreeSet<_>>();
-    let known_session_ids = seen.iter().cloned().collect::<Vec<_>>();
-    for session_id in loop_state_session_ids(workspace_path, task_id, &known_session_ids) {
+    for session_id in loop_state_session_ids {
         if !seen.insert(session_id.clone()) {
             continue;
         }
@@ -4348,18 +4543,25 @@ fn latest_session_status_event(events: &[SessionEvent]) -> Option<(SessionStatus
         .max_by_key(|(_, timestamp)| *timestamp)
 }
 
+#[cfg(test)]
 fn loop_state_session_ids(
     workspace_path: &str,
     task_id: &str,
     known_session_ids: &[String],
 ) -> Vec<String> {
-    let metadata = read_loop_state_metadata(workspace_path, task_id, known_session_ids);
+    LoopStateSource::Workspace.session_ids(Some(workspace_path), task_id, known_session_ids)
+}
+
+/// The loop state's own session ids: `parent` (the driver's session), then
+/// `sessionIds`, each once.
+fn loop_state_session_ids_from(
+    metadata: &LoopStateMetadata,
+    parent: Option<String>,
+) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut session_ids = Vec::new();
 
-    if let Some(parent_session_id) =
-        read_loop_state_parent_session_id(workspace_path, task_id, known_session_ids)
-    {
+    if let Some(parent_session_id) = parent {
         if seen.insert(parent_session_id.clone()) {
             session_ids.push(parent_session_id);
         }
@@ -4395,7 +4597,12 @@ fn read_loop_state_parent_session_id(
     let content = std::fs::read_to_string(&standard_task_config_path).ok().or_else(|| {
         read_newest_task_dump_file(workspace_path, task_id, session_ids, "task-config.json")
     })?;
-    let parsed: serde_json::Value = serde_json::from_str(&content).ok()?;
+    parent_session_id_from_task_config(&content)
+}
+
+/// The loop driver's session named by a `task-config.json`.
+fn parent_session_id_from_task_config(content: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(content).ok()?;
     ["parentSessionId", "parent_session_id"]
         .into_iter()
         .filter_map(|key| parsed.get(key).and_then(|value| value.as_str()))
@@ -4876,6 +5083,13 @@ pub async fn get_features(
         tokio::task::spawn_blocking(move || read_feature_catalog(&ws_path))
             .await
             .expect("read_feature_catalog must not panic")
+    } else if task.workspace_path.is_some() {
+        // A hosted task's catalog is read from its executor, and is empty
+        // when that executor does not answer.
+        hosted_loop_state_file(&state, &tenant_ctx, &task, "feature-catalog.json")
+            .await
+            .map(|(content, _)| parse_feature_catalog(&content))
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -4918,10 +5132,14 @@ fn read_feature_catalog(workspace_path: &str) -> Vec<ah_rest_api_contract::Featu
         .join("feature-catalog.json");
 
     match std::fs::read_to_string(&feature_catalog_path) {
-        Ok(content) => serde_json::from_str::<Vec<ah_rest_api_contract::FeatureEntry>>(&content)
-            .unwrap_or_default(),
+        Ok(content) => parse_feature_catalog(&content),
         Err(_) => Vec::new(),
     }
+}
+
+/// A `feature-catalog.json`'s features; none when it does not parse.
+fn parse_feature_catalog(content: &str) -> Vec<ah_rest_api_contract::FeatureEntry> {
+    serde_json::from_str::<Vec<ah_rest_api_contract::FeatureEntry>>(content).unwrap_or_default()
 }
 
 // =============================================================================

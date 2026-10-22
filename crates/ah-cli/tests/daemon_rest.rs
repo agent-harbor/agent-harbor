@@ -12,6 +12,11 @@
 //! - SDS5 — `webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none`
 //!   (the WebUI login link, the GUI token, and the control socket's refusal
 //!   of a peer in a nested PID namespace)
+//! - SDS6 — `cli_passphrase_and_audit_commands_drive_the_daemons_step_up`
+//!   (`ah chat-history passphrase set` and `ah audit data-sources` against
+//!   the daemon's step-up and audit log)
+//! - Account limits AL3 — `daemon_lists_its_credential_registry_on_the_account_limits_endpoint`
+//!   (the daemon's registry wiring behind the SDS5 data-endpoint guard)
 
 #![cfg(unix)]
 
@@ -1923,6 +1928,10 @@ async fn agent_record_terminal_reaches_daemon_pty_stream_live_and_after_restart(
 /// the history handler answered, with the status (`200`) or, when this host
 /// keeps no history key the daemon can load, `503 history-unavailable`.
 /// Either way it is not the `401 data-auth-required` of a refused caller.
+/// Only the `cfg(target_os = "linux")` tests below call this, so on every other
+/// target it is dead code and the workspace's `-D warnings` clippy hook refuses
+/// the build. The gate matches its callers'.
+#[cfg(target_os = "linux")]
 fn passed_data_auth(status: reqwest::StatusCode, body: &str) -> bool {
     let problem = serde_json::from_str::<Value>(body)
         .ok()
@@ -2111,6 +2120,339 @@ async fn webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none()
         }
         other => panic!("unexpected reply to the nested peer: {other:?}"),
     }
+
+    daemon.abort();
+    let _ = daemon.await;
+    let _ = std::fs::remove_file(&env.pid_file);
+    let _ = std::fs::remove_file(&env.control_sock);
+    let _ = std::fs::remove_file(&env.webui_pid_file);
+}
+
+/// SDS6 (`specs/Sensitive-Data-Sources.md` § "Step-up, budgets, masking and
+/// audit as implemented (SDS6)"): against a real daemon, `ah chat-history
+/// passphrase set` sets the first history passphrase (no OS presence on
+/// Linux, so the first factor needs no prior step-up), replacing it steps up
+/// with the current one first, and `ah audit data-sources` shows both changes
+/// and the step-up in a verified chain. The factor file sits beside the daemon
+/// database, owner-only, and holds no passphrase. Every passphrase is an
+/// invented fixture.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn cli_passphrase_and_audit_commands_drive_the_daemons_step_up() {
+    use ah_cli::data_access_cmd::{
+        AuditDataSourcesArgs, PassphraseArgs, PassphraseCommands, PassphraseSetArgs,
+        run_audit_data_sources,
+    };
+
+    let env = TestEnv::new();
+    // The daemon keeps its step-up factors beside its database: give this
+    // test's database a directory of its own.
+    let db_dir = tempfile::tempdir().expect("db dir");
+    let db_path = db_dir.path().join("daemon.sqlite");
+    std::fs::copy(seeded_daemon_db(), &db_path).expect("copy seeded daemon db");
+    let _db = EnvVarGuard::set("AH_DAEMON_DB_PATH", &db_path.to_string_lossy());
+    let _bus = EnvVarGuard::remove("DBUS_SESSION_BUS_ADDRESS");
+
+    let spawn_args = env.serve_args_with_rest(60);
+    let payload_version = ah_cli::daemon::payload_version_for_executable(
+        &std::env::current_exe().expect("locate current test executable"),
+    );
+    let _payload = EnvVarGuard::set("AH_DAEMON_PAYLOAD_VERSION", &payload_version);
+    let daemon = tokio::spawn(async move {
+        let _ = spawn_args.run().await;
+    });
+    wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .expect("daemon should advertise REST endpoint");
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
+    while Instant::now() < deadline && !env.control_sock.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _pid_env = EnvVarGuard::set("AH_DAEMON_PID_FILE", &env.pid_file.to_string_lossy());
+    let _sock_env = EnvVarGuard::set(
+        "AH_DAEMON_CONTROL_SOCK",
+        &env.control_sock.to_string_lossy(),
+    );
+
+    let secrets = tempfile::tempdir().expect("passphrase dir");
+    let first = secrets.path().join("first");
+    let second = secrets.path().join("second");
+    std::fs::write(&first, "invented-first-passphrase\n").expect("write");
+    std::fs::write(&second, "invented-second-passphrase\n").expect("write");
+
+    PassphraseArgs {
+        command: PassphraseCommands::Set(PassphraseSetArgs {
+            passphrase_file: Some(first.clone()),
+            current_passphrase_file: None,
+        }),
+    }
+    .run(false)
+    .await
+    .expect("ah chat-history passphrase set (first factor)");
+
+    // Replacing it needs a step-up; without the current passphrase it fails.
+    let refused = PassphraseArgs {
+        command: PassphraseCommands::Set(PassphraseSetArgs {
+            passphrase_file: Some(second.clone()),
+            current_passphrase_file: Some(second.clone()),
+        }),
+    }
+    .run(false)
+    .await
+    .expect_err("a wrong current passphrase is refused");
+    assert!(format!("{refused:#}").contains("step-up"), "{refused:#}");
+    PassphraseArgs {
+        command: PassphraseCommands::Set(PassphraseSetArgs {
+            passphrase_file: Some(second.clone()),
+            current_passphrase_file: Some(first.clone()),
+        }),
+    }
+    .run(false)
+    .await
+    .expect("ah chat-history passphrase set (replace, after a step-up)");
+
+    let factors = db_dir.path().join("step-up-factors.json");
+    let text = std::fs::read_to_string(&factors).expect("the factor file beside the database");
+    assert!(!text.contains("invented-"), "only the verifier is stored");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&factors).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    run_audit_data_sources(
+        AuditDataSourcesArgs {
+            limit: 100,
+            since: None,
+            verify: true,
+            json: true,
+        },
+        &mut out,
+    )
+    .await
+    .expect("ah audit data-sources --json --verify");
+    let listing: Value = serde_json::from_slice(&out).expect("JSON");
+    assert_eq!(listing["chain"]["verified"], true);
+    let records = listing["records"].as_array().expect("records");
+    let reasons: Vec<(&str, &str, &str)> = records
+        .iter()
+        .map(|record| {
+            (
+                record["verb"].as_str().unwrap_or_default(),
+                record["decision"].as_str().unwrap_or_default(),
+                record["reason"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            ("data-source.step-up-factor", "allow", "passphrase-replaced"),
+            ("data-source.step-up", "allow", "granted"),
+            ("data-source.step-up", "deny", "verification-failed"),
+            ("data-source.step-up-factor", "allow", "passphrase-set"),
+        ],
+        "newest first"
+    );
+    assert_eq!(records[0]["detail"]["basis"], "step-up-grant");
+    assert_eq!(records[3]["detail"]["basis"], "first-factor");
+    assert!(!String::from_utf8_lossy(&out).contains("invented-"));
+
+    daemon.abort();
+    let _ = daemon.await;
+    let _ = std::fs::remove_file(&env.pid_file);
+    let _ = std::fs::remove_file(&env.control_sock);
+    let _ = std::fs::remove_file(&env.webui_pid_file);
+}
+
+/// Account Limits Dashboard AL3 (`specs/Account-Limits-Dashboard.md`
+/// § REST API): a real daemon lists the accounts of the credential registry
+/// its own configuration names (`run_unified_server` sets
+/// `ServerConfig::credential_registry` from it), before any limit was
+/// observed, behind the SDS5 data-endpoint guard, and never with a stored
+/// credential. AL6: it also derives each account's credential expiry facts
+/// under this host's device id (`ServerConfig::account_limits_device_id`).
+///
+/// `AH_HOME` points the configuration and the registry at a temporary
+/// directory holding two invented accounts, each with a marker "secret" in
+/// its credential file. No mock: the real daemon, the real registry files and
+/// the GUI token from `ah webui --gui-token`, which is not printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn daemon_lists_its_credential_registry_on_the_account_limits_endpoint() {
+    const MARKER: &str = "AL3DAEMONMARKER";
+
+    let env = TestEnv::new();
+    let ah_home = tempfile::tempdir().expect("AH_HOME");
+    let _ah_home = EnvVarGuard::set("AH_HOME", &ah_home.path().to_string_lossy());
+    let credentials = ah_credentials::CredentialsConfig::default();
+    let mut registry = ah_credentials::types::AccountRegistry::new();
+    for (name, agent, data) in [
+        (
+            "al3-daemon-work",
+            ah_credentials::AgentSoftware::Claude,
+            serde_json::json!({ "claudeAiOauth": {
+                "accessToken": format!("sk-ant-oat01-{MARKER}-work"),
+                "expiresAt": 4_102_444_800_000_u64
+            }}),
+        ),
+        (
+            "al3-daemon-key",
+            ah_credentials::AgentSoftware::Codex,
+            serde_json::json!({ "OPENAI_API_KEY": format!("sk-{MARKER}-key") }),
+        ),
+    ] {
+        let account = ah_credentials::Account::new(name.to_string(), agent);
+        registry.add_account(account.clone());
+        ah_credentials::storage::write_account_credentials(
+            &credentials,
+            &account,
+            &data,
+            None,
+            None,
+        )
+        .await
+        .expect("write the fixture account");
+    }
+    ah_credentials::storage::save_registry(&credentials, &registry)
+        .await
+        .expect("write the fixture registry");
+
+    let spawn_args = env.serve_args_with_rest(60);
+    let payload_version = ah_cli::daemon::payload_version_for_executable(
+        &std::env::current_exe().expect("locate current test executable"),
+    );
+    let _payload = EnvVarGuard::set("AH_DAEMON_PAYLOAD_VERSION", &payload_version);
+    let daemon = tokio::spawn(async move {
+        let _ = spawn_args.run().await;
+    });
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .expect("daemon should advertise REST endpoint");
+    let rest = pid.rest.clone().expect("rest endpoint");
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
+    while Instant::now() < deadline && !env.control_sock.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        env.control_sock.exists(),
+        "control socket should have appeared"
+    );
+    let _pid_env = EnvVarGuard::set("AH_DAEMON_PID_FILE", &env.pid_file.to_string_lossy());
+    let _sock_env = EnvVarGuard::set(
+        "AH_DAEMON_CONTROL_SOCK",
+        &env.control_sock.to_string_lossy(),
+    );
+
+    let url = format!("http://{}:{}/api/v1/account-limits", rest.host, rest.port);
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+
+    // The tenant-zero fallback of other routes does not reach this one.
+    let response = http.get(&url).send().await.expect("plain request");
+    let status = response.status();
+    let body = response.text().await.expect("body");
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{body}");
+    assert!(body.contains("data-auth-required"), "{body}");
+
+    let mut out: Vec<u8> = Vec::new();
+    run_thin(
+        WebuiArgs {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: None,
+            open: false,
+            login_url: false,
+            gui_token: true,
+        },
+        &mut out,
+    )
+    .await
+    .expect("ah webui --gui-token");
+    let printed: Value = serde_json::from_slice(&out).expect("the GUI token is one JSON line");
+    let token = printed["token"].as_str().expect("token").to_string();
+    let authorization = format!("AhUiToken {token}");
+
+    let response = http
+        .get(&url)
+        .header(reqwest::header::AUTHORIZATION, &authorization)
+        .send()
+        .await
+        .expect("list request");
+    let status = response.status();
+    let body = response.text().await.expect("body");
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert!(
+        !body.contains(MARKER),
+        "a stored credential reached the list"
+    );
+    let list: Value = serde_json::from_str(&body).expect("JSON list");
+    let accounts = list["accounts"].as_array().expect("accounts");
+    let ids: Vec<&str> =
+        accounts.iter().filter_map(|account| account["account_id"].as_str()).collect();
+    assert!(ids.contains(&"claude:al3-daemon-work"), "{ids:?}");
+    assert!(ids.contains(&"codex:al3-daemon-key"), "{ids:?}");
+    let work = accounts
+        .iter()
+        .find(|account| account["account_id"] == "claude:al3-daemon-work")
+        .expect("the work account");
+    assert_eq!(work["windows"], serde_json::json!([]));
+    assert_eq!(work["availability"]["state"], "unknown");
+    assert_eq!(work["limit_provider"], "anthropic");
+
+    let response = http
+        .get(format!("{url}/claude%3Aal3-daemon-work"))
+        .header(reqwest::header::AUTHORIZATION, &authorization)
+        .send()
+        .await
+        .expect("account request");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body = response.text().await.expect("body");
+    assert!(
+        !body.contains(MARKER),
+        "a stored credential reached the account"
+    );
+
+    // AL6: `run_unified_server` also sets `account_limits_device_id`, so the
+    // daemon derives the registry's credential facts on this host's device.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let derived = loop {
+        let response = http
+            .get(format!("{url}/claude%3Aal3-daemon-work"))
+            .header(reqwest::header::AUTHORIZATION, &authorization)
+            .send()
+            .await
+            .expect("account request");
+        let body = response.text().await.expect("body");
+        assert!(
+            !body.contains(MARKER),
+            "a stored credential reached the account's facts"
+        );
+        let account: Value = serde_json::from_str(&body).expect("JSON account");
+        let derived = account["credentials"].as_array().and_then(|credentials| {
+            credentials
+                .iter()
+                .find(|facts| facts["source"] == "credential_metadata")
+                .cloned()
+        });
+        if let Some(derived) = derived {
+            break derived;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon derives its registry's credential facts: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(derived["access_expires_at_ms"], 4_102_444_800_000_i64);
+    let device_id = derived["device_id"].as_str().expect("device id");
+    assert!(
+        device_id.len() == 32 && device_id.chars().all(|c| c.is_ascii_hexdigit()),
+        "the facts carry this host's device id"
+    );
 
     daemon.abort();
     let _ = daemon.await;

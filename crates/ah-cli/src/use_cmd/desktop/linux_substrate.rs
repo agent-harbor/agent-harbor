@@ -350,7 +350,8 @@ impl LinuxSubstrate {
             .with_context(|| format!("clone D-Bus log {}", log_path.display()))?;
         let mut command = Command::new("dbus-daemon");
         command
-            .args(["--session", "--nofork", "--nopidfile", "--nosyslog"])
+            .arg(session_bus_config_arg())
+            .args(["--nofork", "--nopidfile", "--nosyslog"])
             .arg(format!("--address={address}"))
             .env("XDG_RUNTIME_DIR", runtime_dir)
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
@@ -374,6 +375,40 @@ impl LinuxSubstrate {
         self.dbus_daemon = Some(child);
         self.dbus_session_bus_address = Some(address);
         Ok(())
+    }
+}
+
+/// The session-bus config argument for the `dbus-daemon` on PATH.
+///
+/// `--session` makes dbus-daemon open the session config at the path it was
+/// built with. The Nix-built daemon the dev shell provides was built with
+/// `sysconfdir=/etc`, so it opens `/etc/dbus-1/session.conf`. NixOS hosts
+/// have that file; Debian/Ubuntu hosts ship the session config under
+/// `/usr/share/dbus-1` and do not. There the daemon exits 1 ("Failed to open
+/// /etc/dbus-1/session.conf") before it creates its socket. Prefer the
+/// session config that ships beside the resolved binary
+/// (`<prefix>/bin/dbus-daemon` -> `<prefix>/share/dbus-1/session.conf`), and
+/// keep `--session` when there is none, as for a distro daemon in `/usr/bin`
+/// whose config lives in `/usr/share`.
+#[cfg(target_os = "linux")]
+fn session_bus_config_arg() -> std::ffi::OsString {
+    let bundled = which::which("dbus-daemon")
+        .ok()
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        .and_then(|binary| {
+            binary
+                .parent()
+                .and_then(Path::parent)
+                .map(|prefix| prefix.join("share/dbus-1/session.conf"))
+        })
+        .filter(|config| config.is_file());
+    match bundled {
+        Some(config) => {
+            let mut arg = std::ffi::OsString::from("--config-file=");
+            arg.push(config.as_os_str());
+            arg
+        }
+        None => std::ffi::OsString::from("--session"),
     }
 }
 

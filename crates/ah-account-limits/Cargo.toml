@@ -1,0 +1,32 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-account-limits"
+description = "Pure model of the Agent Harbor account limits dashboard: window kinds, the merge key, freshness and availability"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# specs/Account-Limits-Dashboard.md § Data model: this crate is shared by the
+# proxy, the CLI, the daemon and the server. It must depend on neither
+# `ah-credentials` (which holds the login drivers and `RefreshOrchestrator`)
+# nor `ah-local-db` (which depends on this crate for the store's merge rule).
+# `tests/dependency_closure.rs` enforces the first rule over the whole
+# dependency closure.
+[dependencies]
+# `AgentSoftware`, the agent half of an account id and of `limit_provider_for`.
+ah-domain-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Deterministic observation ids for idempotent imports (`ObservationId::derived`).
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+# The 80 random bits of a fresh observation id (`ObservationId::generate`).
+uuid = { workspace = true }
+
+[dev-dependencies]
+# The merge key's order-independence property test.
+proptest = "1.6"

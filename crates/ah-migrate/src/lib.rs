@@ -316,12 +316,16 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// * `events`: the legacy per-session event log. Its only hosted accessor is
 ///   the admin usage count inside `begin_tenant_operation`; nothing writes it,
 ///   so the request role may only read it.
-/// * `fs_snapshots`: the REST session timeline's snapshot metadata.
+/// * `fs_snapshots`: the REST session timeline's snapshot metadata, and a
+///   hosted deployment's registry of the snapshots its executors hold.
 ///   `FsSnapshotStore` inserts a row when a snapshot, moment or checkpoint is
-///   created and lists a session's rows for the timeline. Nothing hosted
-///   updates or deletes one (rows go with their session through the
-///   `session_id` foreign key's cascade), so the request role gets SELECT and
-///   INSERT. Its inserts draw the id from the owned `fs_snapshots_id_seq`.
+///   created, lists a session's rows for the timeline and the organization's
+///   executor-held rows for `GET /api/v1/snapshots`, and deletes an
+///   executor-held snapshot's rows once its executor deleted it
+///   (`DELETE /api/v1/snapshots/{id}`, the reclaim route;
+///   Hosted-Tenant-Isolation.md §"The server's own filesystem"). Nothing
+///   updates one, so the request role gets SELECT, INSERT and DELETE. Its
+///   inserts draw the id from the owned `fs_snapshots_id_seq`.
 /// * `image_gc_reconciliation_runs`: the daemon's startup image-GC
 ///   reconciliation outcomes. Only the daemon's SQLite
 ///   `ImageGcReconciliationStore` writes them; the hosted image-GC status
@@ -399,7 +403,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 15] = [
     ("execution_profile_binding_revisions", "SELECT, INSERT"),
     ("execution_profile_bindings", "SELECT, INSERT"),
     ("execution_profile_revisions", "SELECT, INSERT"),
-    ("fs_snapshots", "SELECT, INSERT"),
+    ("fs_snapshots", "SELECT, INSERT, DELETE"),
     ("image_gc_reconciliation_runs", "SELECT"),
     (
         "inbound_login_mailbox_owners",
@@ -539,6 +543,16 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 /// * `llm_proxy_revoked_devices`: device revocations;
 /// * `llm_proxy_registrations`: the proxy's CA fingerprint report.
 ///
+/// Account limits dashboard state (Account-Limits-Dashboard.md; migration
+/// `20261021000100_account_limits`), whose stores run in the local daemon and
+/// on the open server only:
+///
+/// * `account_limit_windows`, `account_limit_observations`: usage-limit
+///   windows and their history;
+/// * `account_credential_facts`: per-device credential expiry facts;
+/// * `account_limit_collector_state`, `account_limit_sync_cursors`,
+///   `account_limit_sync_devices`: refresh and synchronization bookkeeping.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -546,7 +560,7 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 11] = [
+const UNSERVED_TENANT_TABLES: [&str; 17] = [
     "agents",
     "runtimes",
     "operations",
@@ -558,6 +572,12 @@ const UNSERVED_TENANT_TABLES: [&str; 11] = [
     "llm_proxy_tokens",
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
+    "account_limit_windows",
+    "account_limit_observations",
+    "account_credential_facts",
+    "account_limit_collector_state",
+    "account_limit_sync_cursors",
+    "account_limit_sync_devices",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

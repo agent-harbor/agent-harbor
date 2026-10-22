@@ -904,6 +904,142 @@ pub(crate) async fn locate_executor_snapshot(
     Ok(Some(LocatedExecutorSnapshot { workspace }))
 }
 
+/// The executor-held snapshot `snapshot_id` of `tenant_ctx`'s organization,
+/// from its registry entry, with the session it was taken for; `None` when
+/// the organization has no such entry. The session is authorized like every
+/// session route, so a session the caller may not address is refused as it
+/// would be there. Nothing is asked of the executor.
+pub(crate) async fn executor_held_snapshot(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    snapshot_id: &str,
+) -> ServerResult<Option<(String, SnapshotMetadata)>> {
+    let record = FsSnapshotStore::new(state.db.as_ref(), tenant_ctx)
+        .find_by_ref(EXECUTOR_SNAPSHOT_PROVIDER, snapshot_id)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to look up a snapshot: {err}")))?;
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    require_tenant_session(state, tenant_ctx, &record.session_id).await?;
+    Ok(parse_timeline_metadata(&record)
+        .executor
+        .map(|held| (record.session_id, held.snapshot)))
+}
+
+/// Every executor-held snapshot of `tenant_ctx`'s organization the caller may
+/// address, from the registry (`GET /api/v1/snapshots` in a hosted
+/// deployment), filtered by session and branch as the server's own are.
+pub(crate) async fn list_executor_held_snapshots(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: Option<&str>,
+    branch_id: Option<&str>,
+) -> ServerResult<Vec<SnapshotMetadata>> {
+    let records = FsSnapshotStore::new(state.db.as_ref(), tenant_ctx)
+        .list_by_provider(EXECUTOR_SNAPSHOT_PROVIDER)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to list snapshots: {err}")))?;
+    let mut addressable: HashMap<String, bool> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut snapshots = Vec::new();
+    for record in records {
+        if session_id.is_some_and(|session_id| session_id != record.session_id) {
+            continue;
+        }
+        let Some(held) = parse_timeline_metadata(&record).executor else {
+            continue;
+        };
+        if branch_id.is_some_and(|branch_id| held.snapshot.branch_id.as_deref() != Some(branch_id))
+            || !seen.insert(held.snapshot.id.clone())
+        {
+            continue;
+        }
+        let may_address = match addressable.get(&record.session_id) {
+            Some(may_address) => *may_address,
+            None => {
+                let may_address =
+                    match require_tenant_session(state, tenant_ctx, &record.session_id).await {
+                        Ok(_) => true,
+                        Err(ServerError::SessionNotFound(_) | ServerError::NotFound(_)) => false,
+                        Err(err) => return Err(err),
+                    };
+                addressable.insert(record.session_id.clone(), may_address);
+                may_address
+            }
+        };
+        if may_address {
+            snapshots.push(held.snapshot);
+        }
+    }
+    Ok(snapshots)
+}
+
+/// `GET /api/v1/snapshots/{id}/diff` of two executor-held snapshots, computed
+/// by their executor; `None` when `snapshot_id` is not executor-held. Both must
+/// be the same session's: that executor holds both.
+pub(crate) async fn diff_executor_held_snapshots(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    snapshot_id: &str,
+    against: &str,
+) -> ServerResult<Option<SnapshotDiffResponse>> {
+    let Some((session_id, _)) = executor_held_snapshot(state, tenant_ctx, snapshot_id).await?
+    else {
+        return Ok(None);
+    };
+    match executor_held_snapshot(state, tenant_ctx, against).await? {
+        Some((against_session, _)) if against_session == session_id => {}
+        _ => {
+            return Err(ServerError::BadRequest(format!(
+                "snapshot '{against}' is not a snapshot of session '{session_id}', whose \
+                 executor holds snapshot '{snapshot_id}': a hosted diff compares two snapshots \
+                 of one session"
+            )));
+        }
+    }
+    let Some(located) = locate_executor_snapshot(state, tenant_ctx, snapshot_id).await? else {
+        return Ok(None);
+    };
+    located
+        .workspace
+        .call_json(ah_executor_control_proto::WorkspaceOp::SnapshotDiff {
+            snapshot_id: snapshot_id.to_string(),
+            against: against.to_string(),
+        })
+        .await
+        .map(Some)
+}
+
+/// Delete the executor-held snapshot `snapshot_id` on its executor, then its
+/// registry entry; `None` when it is not executor-held. An executor that is
+/// not connected is `503`, and the entry is kept.
+pub(crate) async fn delete_executor_held_snapshot(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    snapshot_id: &str,
+) -> ServerResult<Option<DeleteSnapshotResponse>> {
+    let Some(located) = locate_executor_snapshot(state, tenant_ctx, snapshot_id).await? else {
+        return Ok(None);
+    };
+    let deleted: DeleteSnapshotResponse = located
+        .workspace
+        .call_json(ah_executor_control_proto::WorkspaceOp::SnapshotDelete {
+            snapshot_id: snapshot_id.to_string(),
+        })
+        .await?;
+    FsSnapshotStore::new(state.db.as_ref(), tenant_ctx)
+        .delete_by_ref(EXECUTOR_SNAPSHOT_PROVIDER, snapshot_id)
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!(
+                "snapshot '{snapshot_id}' was deleted on its executor but its registry entry \
+                 could not be removed: {err}"
+            ))
+        })?;
+    Ok(Some(deleted))
+}
+
 /// Take a timeline snapshot of `internal_session`'s workspace: on this
 /// server's snapshot service, or, in a hosted deployment, on the session's
 /// executor (whose id is returned with it).
@@ -4613,6 +4749,19 @@ async fn create_hosted_session_branch(
         .clone()
         .or_else(|| request.moment_id.as_ref().map(|moment| format!("branch-{moment}")))
         .unwrap_or_else(|| format!("branch-{}", &child_session_id[..8]));
+    // The parent's conversation, from the parent's executor's own recording of
+    // its run, read before anything is forked: a branch whose conversation
+    // cannot be read is refused having created nothing.
+    let conversation: RecordedConversation = workspace
+        .call_json(ah_executor_control_proto::WorkspaceOp::SessionConversation {})
+        .await?;
+    // Until the child's row exists the fork is the child's alone, and is
+    // discarded on the executor when the branch fails (or the request is
+    // dropped) before that. Armed before the fork is asked for: a fork the
+    // executor made although its answer never arrived (a timeout, a dropped
+    // connection) is discarded too, and discarding one that was never made
+    // is no error.
+    let rollback = HostedForkRollback::new(tenant_ctx, &workspace, &child_session_id);
     let forked: MaterializedSnapshot = workspace
         .call_json(
             ah_executor_control_proto::WorkspaceOp::SnapshotMaterialize {
@@ -4641,16 +4790,35 @@ async fn create_hosted_session_branch(
         .injected_message
         .as_ref()
         .map(|_| format!("msg-{}", uuid::Uuid::new_v4()));
-    let prompt = request
-        .injected_message
-        .clone()
-        .unwrap_or_else(|| parent.session.task.prompt.clone());
     let child_labels = envelope.map(|envelope| envelope.labels.clone()).unwrap_or_else(|| {
         crate::sub_session_workspace::inherited_by_branch(&parent.session.task.labels)
     });
     let child_agent = envelope
         .map(|envelope| envelope.agent.clone())
         .unwrap_or_else(|| parent.session.agent.clone());
+    // The child carries the parent's conversation by prompt replay: its
+    // executor's `ExecuteAgent` launch takes no native resume arguments
+    // (`specs/Hosted-Tenant-Isolation.md` §"Branches").
+    let own_prompt = request
+        .injected_message
+        .clone()
+        .unwrap_or_else(|| parent.session.task.prompt.clone());
+    let replay = hosted_branch_replay(&conversation, &own_prompt, &child_agent);
+    let (prompt, context_reconstruction_warning) = match replay {
+        Some((prompt, warning)) => (prompt, Some(warning)),
+        None => (own_prompt, None),
+    };
+    let context_reconstruction = context_reconstruction_warning
+        .as_ref()
+        .map(|_| ah_core::RestoreMethod::Replay.as_str().to_string());
+    let context_reconstruction_events = match context_reconstruction_warning.as_deref() {
+        Some(warning) => crate::resume_machinery::context_reconstruction_events(
+            ah_core::RestoreMethod::Replay,
+            Some(warning),
+            now.timestamp_millis() as u64,
+        ),
+        None => Vec::new(),
+    };
 
     let child_session = Session {
         id: child_session_id.clone(),
@@ -4691,17 +4859,23 @@ async fn create_hosted_session_branch(
         starting_point_selection: None,
         starting_point_fallback_reason: None,
         head_snapshot: Some(head_snapshot.clone()),
-        activity: Default::default(),
+        activity: ah_rest_api_contract::types::SessionActivity {
+            context_reconstruction: context_reconstruction.clone(),
+            context_reconstruction_warning: context_reconstruction_warning.clone(),
+            ..Default::default()
+        },
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
             logs: format!("/api/v1/sessions/{}/logs", child_session_id),
         },
     };
+    let mut child_events = vec![status_event];
+    child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
         session: child_session,
         logs: vec![],
-        events: vec![status_event],
+        events: child_events,
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
@@ -4755,6 +4929,8 @@ async fn create_hosted_session_branch(
         },
     )
     .await?;
+    // The child's row exists: the fork is its workspace from here on.
+    rollback.keep();
     if let Err(err) = state
         .session_store
         .register_parent_session(&child_session_id, parent_session_id)
@@ -4787,11 +4963,137 @@ async fn create_hosted_session_branch(
         workspace_mount,
         status: SessionStatus::Queued,
         injected_message_id,
-        // A hosted branch does not seed its parent's agent conversation yet
-        // (it starts fresh on the fork), so no context is reconstructed.
-        context_reconstruction: None,
-        context_reconstruction_warning: None,
+        context_reconstruction,
+        context_reconstruction_warning,
     })
+}
+
+/// What a hosted parent's executor recorded of its conversation
+/// (`WorkspaceOp::SessionConversation`).
+#[derive(Debug, Default, Deserialize)]
+struct RecordedConversation {
+    /// The user turns, oldest first.
+    #[serde(default)]
+    turns: Vec<String>,
+    /// Older turns were left out to keep the answer bounded.
+    #[serde(default)]
+    truncated: bool,
+}
+
+/// The prompt a hosted branch's child replays its parent's conversation with,
+/// and the warning that says so; `None` when the parent's executor recorded no
+/// user turn (the child starts from `own_prompt` alone, as a local branch of a
+/// parent with no observed timeline does).
+///
+/// The turns, then `own_prompt`, joined as a local branch's replay prompt is
+/// (`ah_core::replay_turns`).
+fn hosted_branch_replay(
+    conversation: &RecordedConversation,
+    own_prompt: &str,
+    agent: &AgentChoice,
+) -> Option<(String, String)> {
+    if conversation.turns.is_empty() {
+        return None;
+    }
+    let mut turns = conversation.turns.clone();
+    turns.push(own_prompt.to_string());
+    let agent = native_fork_agent_type(agent)
+        .map(|agent| agent.display_name().to_string())
+        .unwrap_or_else(|| agent.agent.software.to_string());
+    let mut warning = format!(
+        "{agent} runs on an executor whose launch cannot resume a restored native session; \
+         falling back to prompt replay, which reconstructs the conversation context only \
+         approximately"
+    );
+    if conversation.truncated {
+        warning.push_str(
+            "; the oldest turns of the parent's conversation were left out to keep the replay \
+             bounded",
+        );
+    }
+    Some((turns.join("\n\n"), warning))
+}
+
+/// The fork a hosted branch made on its parent's executor, discarded there
+/// when the branch fails before the child's session row exists
+/// (`specs/Hosted-Tenant-Isolation.md` §"Branches").
+///
+/// The discard runs on drop unless [`Self::keep`] was called, so every way out
+/// of the handler before the row is written is covered: an early return, and a
+/// request whose future is dropped (the client went away). It is an
+/// executor-side operation, so it runs as its own task: the AgentHarborFS
+/// branch registered for the fork, then the fork's directory
+/// (`WorkspaceOp::ForkDiscard`). A failure is logged, not returned: the
+/// caller is already reporting the error that made the branch fail.
+struct HostedForkRollback {
+    tenant: TenantContext,
+    workspace: crate::hosted_workspace::HostedWorkspace,
+    child_session_id: String,
+    armed: bool,
+}
+
+impl HostedForkRollback {
+    fn new(
+        tenant: &TenantContext,
+        workspace: &crate::hosted_workspace::HostedWorkspace,
+        child_session_id: &str,
+    ) -> Self {
+        Self {
+            tenant: tenant.clone(),
+            workspace: workspace.clone(),
+            child_session_id: child_session_id.to_string(),
+            armed: true,
+        }
+    }
+
+    /// The child's session row exists: its fork goes with the child.
+    fn keep(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HostedForkRollback {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let workspace = self.workspace.clone();
+        let child_session_id = self.child_session_id.clone();
+        let tenant = self.tenant.clone();
+        let discard = async move {
+            let result = workspace
+                .call_json::<serde_json::Value>(
+                    ah_executor_control_proto::WorkspaceOp::ForkDiscard {
+                        child_session_id: child_session_id.clone(),
+                    },
+                )
+                .await;
+            match result {
+                Ok(answer) => tracing::info!(
+                    child_session_id,
+                    executor_id = %workspace.executor_id(),
+                    org_id = %tenant.org_id().as_str(),
+                    discarded = %answer,
+                    "discarded the fork of a hosted branch that was not created"
+                ),
+                Err(err) => tracing::warn!(
+                    child_session_id,
+                    executor_id = %workspace.executor_id(),
+                    error = %err,
+                    "failed to discard the fork of a hosted branch that was not created"
+                ),
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(discard);
+            }
+            Err(_) => tracing::warn!(
+                child_session_id = %self.child_session_id,
+                "no runtime to discard the fork of a hosted branch that was not created"
+            ),
+        }
+    }
 }
 
 async fn create_session_branch_from_request(
@@ -5329,8 +5631,20 @@ pub async fn reclaim_session_fs_snapshots(
         // Guard passed — perform the physical delete through the AgentHarborFS
         // snapshot service (the wired reclaim backend for session
         // timeline snapshots; ZFS/btrfs route through the provider's
-        // trait-level delete verb).
-        state.agentharborfs_snapshots.delete_snapshot(id)?;
+        // trait-level delete verb). A hosted session's snapshots are held by
+        // its executor, which deletes it; then its registry entry goes.
+        if crate::hosted_workspace::served_by_executors(&state) {
+            if delete_executor_held_snapshot(&state, &tenant_ctx, id).await?.is_none() {
+                rejected.push(ReclaimSnapshotRejection {
+                    id: id.clone(),
+                    reason: "notFound".to_string(),
+                    message: "snapshot is not held by this session's executor".to_string(),
+                });
+                continue;
+            }
+        } else {
+            state.agentharborfs_snapshots.delete_snapshot(id)?;
+        }
         deleted.push(id.clone());
     }
 
@@ -11259,6 +11573,7 @@ async fn record_attach_decision(
         access_epoch: policy.access_epoch,
         trace_id: String::new(),
         decided_at: chrono::Utc::now().timestamp(),
+        detail: None,
     };
     if let Err(error) = ah_local_db::PolicyDecisionLogStore::new(&state.db).append(&decision).await
     {

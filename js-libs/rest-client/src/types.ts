@@ -7785,3 +7785,140 @@ export interface DowngradeParticipantRequest {
   /** The mode the participant is downgraded to (`view` | `suggest`). */
   toMode?: ShareMode;
 }
+
+// =============================================================================
+// Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
+// Mirrors crates/ah-rest-api-contract/src/account_limits.rs (snake_case wire
+// form). The enumerated values are strings in the store's spellings, so a
+// client accepts the values later milestones add.
+// =============================================================================
+
+/** Order of `GET /api/v1/account-limits`. */
+export type AccountLimitsSort = 'availability' | 'provider';
+
+/** Query of `GET /api/v1/account-limits` and its event stream. */
+export interface AccountLimitsQuery {
+  /** Only accounts of this limit provider (`anthropic`, `openai-chatgpt`, …). */
+  provider?: string;
+  /** Only accounts of this agent (`claude`, `codex`, …). */
+  agent?: string;
+  /** `availability` (default) or `provider`. */
+  sort?: AccountLimitsSort;
+  /** Only accounts with rows written after this time (Unix ms); list only. */
+  changed_since?: number;
+}
+
+/** Whether an account can be used now (spec § Availability). */
+export interface AccountAvailability {
+  /** `now`, `at` (see `available_at_ms`) or `unknown` (see `reason`). */
+  state: 'now' | 'at' | 'unknown' | (string & {});
+  available_at_ms: number | null;
+  /** `signed_out`, `invalid`, `no_source`, `limited_reset_unknown` or `stale`. */
+  reason: string | null;
+  stale: boolean;
+}
+
+/** One limit window, as shown (a `rolled_over` window reads 0 % and `unknown`). */
+export interface AccountLimitWindow {
+  window_kind: string;
+  /** `""` for the account-wide window. */
+  scope: string;
+  label: string | null;
+  used_percent: number | null;
+  used: number | null;
+  limit_value: number | null;
+  unit: string | null;
+  /** `ok`, `warning`, `limited` or `unknown`. */
+  status: string;
+  reset_at_ms: number | null;
+  window_seconds: number | null;
+  observed_at_ms: number;
+  /** `held`, `rolled_over`, `fresh` or `stale`. */
+  freshness: 'held' | 'rolled_over' | 'fresh' | 'stale' | (string & {});
+  source: string;
+  source_detail: string | null;
+  device_id: string;
+}
+
+/** One enrolled factor: never a seed, code or secret. */
+export interface AccountCredentialFactor {
+  kind: string;
+  label: string;
+  enrolled_at: number;
+}
+
+/** Credential expiry and health of an account on one device. */
+export interface AccountCredentialFacts {
+  device_id: string;
+  signed_in: string;
+  credential_kind: string | null;
+  access_expires_at_ms: number | null;
+  /** `null` reads as "not stated". */
+  refresh_expires_at_ms: number | null;
+  issued_token_expires_at_ms: number | null;
+  session_expires_at_ms: number | null;
+  plan_tier: string | null;
+  last_verified_at_ms: number | null;
+  last_verify_result: string | null;
+  refresh_urgency: string | null;
+  factors: AccountCredentialFactor[];
+  observed_at_ms: number;
+  source: string;
+}
+
+/** One collector's bookkeeping for an account. */
+export interface AccountLimitCollector {
+  collector: string;
+  last_outcome: string | null;
+  last_success_at_ms: number | null;
+  next_due_at_ms: number | null;
+  backoff_until_ms: number | null;
+}
+
+/** One account's limits. */
+export interface AccountLimits {
+  /** `<agent>:<name>`. */
+  account_id: string;
+  agent: string;
+  name: string;
+  limit_provider: string;
+  plan_tier: string | null;
+  signed_in: string;
+  availability: AccountAvailability;
+  windows: AccountLimitWindow[];
+  credentials: AccountCredentialFacts[];
+  collectors: AccountLimitCollector[];
+  /** The provider exposes no limits ("no limit source"); not an error. */
+  no_limit_source: boolean;
+}
+
+/** `GET /api/v1/account-limits` and the SSE `snapshot` event. */
+export interface AccountLimitsList {
+  /** The server time freshness and availability were computed at (Unix ms). */
+  now_ms: number;
+  accounts: AccountLimits[];
+}
+
+/** SSE `window_updated`. */
+export interface AccountLimitWindowUpdated {
+  account_id: string;
+  availability: AccountAvailability;
+  window: AccountLimitWindow;
+  now_ms: number;
+}
+
+/** SSE `credentials_updated`. */
+export interface AccountCredentialsUpdated {
+  account_id: string;
+  signed_in: string;
+  plan_tier: string | null;
+  availability: AccountAvailability;
+  credentials: AccountCredentialFacts[];
+  now_ms: number;
+}
+
+/** One event of `GET /api/v1/account-limits/events`. */
+export type AccountLimitsEvent =
+  | { type: 'snapshot'; data: AccountLimitsList }
+  | { type: 'window_updated'; data: AccountLimitWindowUpdated }
+  | { type: 'credentials_updated'; data: AccountCredentialsUpdated };

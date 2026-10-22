@@ -456,6 +456,11 @@ another config directory, export a placeholder over it, or write the credential
 file. Codex is the case where this needed a rule, because its capture route
 once replaced `CODEX_HOME` and the key: see
 [LLM Request Capture § Codex keeps its own authentication](LLM-Request-Capture.md#codex-keeps-its-own-authentication).
+This matters for every monitored launch, because capture is on by default. A
+launch whose endpoint is set explicitly (`--llm-api`, `--llm-api-proxy-url`, or
+the agent's own base-URL variable) keeps that endpoint and is not wrapped
+unless capture is required
+([LLM Request Capture § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
 
 ### Remote proxy accounts
 
@@ -488,7 +493,31 @@ precedence above therefore changes in remote mode:
    refreshes it would trip refresh-token reuse detection and invalidate the
    token family. The check reads the declared credential kind and also
    searches the stored payload for refresh tokens and cookies
-   (`CredentialKind::rotates_on_use`).
+   (`CredentialKind::rotates_on_use`). It refuses every OAuth login that
+   carries a refresh token, including a Google login (agy, Gemini CLI) whose
+   refresh token does not rotate and which `ah credentials push` therefore
+   syncs by default
+   ([Credential-Automation.md](Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy)):
+   the proxy has no single-holder design for OAuth logins yet, so it keeps
+   the conservative check.
+
+   ☐ **Planned: held logins.** A Codex ChatGPT or `grok login` OIDC login
+   that the proxy host has taken into custody (`ah credentials hold`) carries
+   a **holder record** in its `accounts.toml` entry
+   (`[accounts.holder]`: holder device, `since`,
+   `handed_over_refresh_token_sha256`, `last_refresh`,
+   `last_refresh_error`). The proxy refreshes such a login itself, serialized
+   per account under the credential-file lock with a write-ahead refresh
+   journal (`keys/<account>/.<agent>.refresh.json`), and serves it; the
+   refusal above stays for every rotating login the host does not hold.
+   Every other copy is **retired**: an Agent-Harbor-owned copy is renamed
+   and its entry gets `status = "retired"` until `ah credentials remove`; a
+   native copy is moved aside only on the operator's confirmation. A held
+   login is never projected into an AH-managed agent home and a local launch
+   that selects it is refused (`credential_held_by_llm_proxy`). The design,
+   decisions Q17-Q27 and the tests are in
+   [Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes).
+
 5. **A credential is presented only to its own provider's hosts.** An
    Anthropic key is never sent to an OpenAI host, even for an agent that talks
    to both. OpenCode's own key belongs to `opencode.ai` only. A request to
@@ -507,7 +536,11 @@ On the device, a remote-mode launch holds only a placeholder
 - The agent adapter is given the placeholder `ah-proxy-managed` instead of a
   credential and copies none, so the session home is seeded neither from the
   developer's own agent login nor from a stored account of the device's
-  registry.
+  registry. ☐ For a held login the placeholder is a login in the agent's own
+  format (a ChatGPT-mode Codex `auth.json`, a Grok OIDC entry) with a
+  far-future expiry and the placeholder refresh token, written to a
+  session-scoped config directory
+  ([Remote-LLM-Proxy.md § What the device's agent sees](Remote-LLM-Proxy.md#what-the-devices-agent-sees)).
 - `--account NAME` is the capture session's account name (item 2 above). It
   is not resolved against the device's registry, so an account that exists
   only on the proxy host can be selected, and one the proxy host does not

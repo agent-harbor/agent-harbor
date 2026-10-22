@@ -328,6 +328,102 @@ Claude sessions use a sophisticated threading model to track conversation flow:
 - Allows for handling interruptions and context switches
 - Maintains conversation coherence across complex interactions
 
+### Chains that leave the file
+
+A `parentUuid` does not always name a record in the same file:
+
+- **Sub-agent transcripts** live at
+  `<project>/<session-id>/subagents/agent-<agent-id>.jsonl`. Every record
+  carries `agentId` and `isSidechain: true`. The first record's `parentUuid`
+  names a record in the parent session's file, so in its own file the whole
+  sub-agent conversation hangs from a parent that is missing.
+- **Resumed, forked and compacted sessions** start a chain part-way through
+  the file whose root's parent is in another file, or nowhere.
+
+A reader that orders records by the chain must treat a parent the file does
+not hold as a root. Agent Harbor's one-shot read does this
+(`ParentChainGate::for_complete_file`): it knows every `uuid` in a complete
+file, so such a record passes at once, in file order. A live watcher cannot
+know whether the parent is still to come, so it holds the record for up to
+5 s (`CAUSAL_HOLD_LIMIT`).
+
+### Tool results and their calls
+
+A `tool_result` block names its call by `tool_use_id`, the `id` of a
+`tool_use` block. In 2.1.170 and later a result record also carries
+`sourceToolAssistantUUID`, the `uuid` of the assistant record that holds
+the call. In the 2.1.280 and 2.1.300 transcripts of one host (335 files,
+33,000 results; FSA2 round C), every assistant record carries one
+content block and every user record at most one `tool_result`, a result's
+`parentUuid` is that assistant record, and that record comes before it
+(record structure only, counted with `jq`).
+
+Two things still separate a result from its call in a read:
+
+- The causal gate orders records only along `parentUuid`. A result that
+  does not hang from the record carrying its call can be handed over first,
+  and a live gate releases a call whose own parent is in another file only
+  after its hold limit, while the result passes at once.
+- The call is in another file. A sub-agent or forked transcript can open
+  with the result of the call its parent session made (2.1.280 and later
+  forks copy that call into the fork file, after a `fork-context-ref`
+  record with `agentId`, `parentSessionId`, `parentLastUuid` and
+  `contextLength`), and a resumed or compacted session can continue a call
+  the earlier file made.
+
+Agent Harbor's conversion pairs a result with a later call of the same ID,
+and keeps a result whose call is in no record of the file as a tool result
+without its call, with the call's ID (Native-Session-Migration.md R2). The
+import audit found ~120 unpaired results in 2.1.170–2.1.300 (mostly 2.1.220)
+on four hosts; its signatures now say whether the call is absent
+(`call=absent`), in a block the reader did not convert
+(`call=unread-block`), or converted and already paired with another result
+(`call=already-paired`, a duplicate result). The reader converts only the
+first `tool_use` of an assistant record, so a record with several calls
+would show as
+`call=unread-block`. It also converts only the first `tool_result` of a user
+record; a second one is lost without a trace in the audit. No transcript
+on that host holds either shape.
+
+## Non-message records
+
+<!-- cspell:ignore atis -->
+
+Only `user` and `assistant` records carry conversation. Claude Code also
+writes session metadata into the transcript under other top-level `type`
+values. Agent Harbor reads them, forwards them as non-conversational events,
+and recognizes them as Claude Code's own (`CLAUDE_RECORD_TYPES` in
+`crates/ah-agents/src/session_watchers/claude_code.rs`).
+
+The list below is what the import audit found in Claude Code 2.1.170 to
+2.1.300 transcripts (record types only, no content), plus `summary` from
+older versions:
+
+- `system`
+- `summary`
+- `attachment`
+- `agent-name`
+- `ai-title`
+- `api-request`, `api-request-blob`, `api-request-shape`
+- `atis-latch`
+- `bridge-session`
+- `cost-state`
+- `file-history-delta`, `file-history-snapshot`
+- `fork-context-ref`
+- `history-suppression`
+- `last-prompt`
+- `mode`
+- `permission-mode`
+- `pr-link`
+- `queue-operation`
+
+A transcript can hold nothing but such records, for example `mode`,
+`permission-mode`, `cost-state`, `last-prompt`, `file-history-snapshot` and
+`system/informational`. It is a session with nothing to convert, not a
+malformed file (Native-Session-Migration.md R2). A `type` missing from the
+list makes such a transcript a refused read, which the audit reports with
+the record's signature. The type is then added to the list.
+
 ## Git Integration
 
 Each entry captures git repository state:

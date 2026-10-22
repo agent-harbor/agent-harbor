@@ -38,6 +38,7 @@
 
 use async_trait::async_trait;
 use std::fmt;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::time::Duration;
 

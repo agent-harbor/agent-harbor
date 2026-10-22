@@ -1,0 +1,269 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Keeps `account_credential_facts` current from local metadata
+//! (`specs/Account-Limits-Dashboard.md` § `account_credential_facts`;
+//! milestone AL6 of
+//! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
+//!
+//! The daemon's server holds the credential registry
+//! ([`crate::config::ServerConfig::credential_registry`]) and knows its device
+//! ([`crate::config::ServerConfig::account_limits_device_id`]). With both set,
+//! [`spawn_credential_facts_deriver`] derives every registry account's facts
+//! with `ah_credentials::account_limits::derive_registry_credential_facts`
+//! and stores those that changed through the notifying store, so the
+//! dashboard's SSE stream sends `credentials_updated` at once.
+//!
+//! **When.** At start, and whenever the registry or the stored credentials
+//! change: `accounts.toml`, and every file under `keys/` (credentials,
+//! factor sidecars, executor-scoped objects). That covers a vault sync
+//! materializing an account, `ah credentials verify` (which writes its
+//! telemetry to `accounts.toml`), a refresh or re-login (which rewrites the
+//! credential), and an enrollment, whichever process made the change. The
+//! files' sizes and modification times are compared once a second; nothing
+//! is read until they change. The facts are also recomputed every
+//! [`PERIODIC_RECOMPUTE`], because the signed-in state and the refresh
+//! urgency depend on the time as well as on the files.
+//!
+//! **What is stored.** A derived row replaces this device's stored row only
+//! when a column other than its observation time and id differs
+//! (`ah_credentials::account_limits::same_facts`), so an unchanged
+//! recomputation writes nothing and the stream stays quiet. The store's merge
+//! rule still applies: a stored row observed later is kept.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use ah_credentials::CredentialsConfig;
+use ah_credentials::account_limits::{derive_registry_credential_facts, same_facts};
+use ah_local_db::{AccountLimitStore, Database};
+
+/// How often the registry's and credentials' file metadata is compared.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often the facts are recomputed although no file changed.
+pub const PERIODIC_RECOMPUTE: Duration = Duration::from_secs(5 * 60);
+
+/// The deepest directory level under `keys/` that is fingerprinted:
+/// `keys/{account}/executors/{executor}/{agent}.json` is four levels down.
+const MAX_KEYS_DEPTH: usize = 5;
+
+/// The most files under `keys/` that are fingerprinted each second. A
+/// registry holds a few files per account (one credential per agent, the
+/// factor sidecars and seeds, executor-scoped objects), so this covers
+/// thousands of accounts while bounding the once-a-second walk. Changes past
+/// the bound are picked up by the periodic recomputation.
+const MAX_WATCHED_FILES: usize = 20_000;
+
+/// What [`recompute_credential_facts`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecomputeReport {
+    /// Accounts derived.
+    pub derived: usize,
+    /// Rows stored because they changed.
+    pub stored: usize,
+}
+
+/// Derive the facts of every account of `registry` on `device_id` and store
+/// those that differ from this device's stored row, in organization
+/// `org_id`. Writes go through the notifying store of `database`.
+pub async fn recompute_credential_facts(
+    database: &Database,
+    registry: &CredentialsConfig,
+    device_id: &str,
+    org_id: &str,
+) -> anyhow::Result<RecomputeReport> {
+    let now = chrono::Utc::now();
+    let derived = derive_registry_credential_facts(registry, device_id, now)
+        .await
+        // Never the registry's own diagnostic: a TOML error can quote a line
+        // of `accounts.toml`, which can hold a secret.
+        .map_err(|_| anyhow::anyhow!("the credential account registry could not be loaded"))?;
+    let store = AccountLimitStore::for_database(database);
+    let stored_rows = store.credential_facts(org_id, None).await?;
+    let mut report = RecomputeReport {
+        derived: derived.len(),
+        stored: 0,
+    };
+    for facts in &derived {
+        let unchanged = stored_rows.iter().any(|stored| {
+            stored.account_id == facts.account_id
+                && stored.device_id == facts.device_id
+                && same_facts(stored, facts)
+        });
+        if unchanged {
+            continue;
+        }
+        if store.upsert_credential_facts(org_id, facts, now.timestamp_millis()).await? {
+            report.stored += 1;
+        }
+    }
+    Ok(report)
+}
+
+/// The files whose change triggers a recomputation: the registry and every
+/// regular file under `keys/`, except lock and temporary files (their names
+/// start with `.`), at most [`MAX_WATCHED_FILES`] of them and at most
+/// [`MAX_KEYS_DEPTH`] directories down. Symbolic links are not followed, so a
+/// link cycle cannot make the walk unbounded.
+fn watched_paths(registry: &CredentialsConfig) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(accounts) = registry.accounts_file() {
+        paths.push(accounts);
+    }
+    if let Ok(keys) = registry.keys_dir() {
+        collect_files(&keys, 0, &mut paths);
+    }
+    paths.sort();
+    paths
+}
+
+fn collect_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_KEYS_DEPTH {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() > MAX_WATCHED_FILES {
+            return;
+        }
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_files(&entry.path(), depth + 1, out);
+        } else if file_type.is_file() {
+            out.push(entry.path());
+        }
+    }
+}
+
+/// A fingerprint of the watched files' paths, sizes and modification times.
+/// Only file metadata is read, never a file's contents.
+fn fingerprint(registry: &CredentialsConfig) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for path in watched_paths(registry) {
+        path.hash(&mut hasher);
+        match std::fs::metadata(&path) {
+            Ok(metadata) => {
+                metadata.len().hash(&mut hasher);
+                metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .hash(&mut hasher);
+            }
+            Err(_) => 0_u8.hash(&mut hasher),
+        }
+    }
+    hasher.finish()
+}
+
+async fn fingerprint_off_thread(registry: &CredentialsConfig) -> Option<u64> {
+    let registry = registry.clone();
+    tokio::task::spawn_blocking(move || fingerprint(&registry)).await.ok()
+}
+
+/// Keep the facts of `registry`'s accounts on `device_id` current in
+/// `database`, organization `org_id`, until the task is aborted. A failed
+/// recomputation is logged and retried at the next change or period.
+pub fn spawn_credential_facts_deriver(
+    database: Arc<Database>,
+    registry: CredentialsConfig,
+    device_id: String,
+    org_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_fingerprint = None;
+        let mut last_recompute: Option<tokio::time::Instant> = None;
+        loop {
+            let current = fingerprint_off_thread(&registry).await;
+            let changed = current != last_fingerprint;
+            let due = last_recompute.is_none_or(|at| at.elapsed() >= PERIODIC_RECOMPUTE);
+            if changed || due {
+                match recompute_credential_facts(&database, &registry, &device_id, &org_id).await {
+                    Ok(report) => {
+                        if report.stored > 0 {
+                            tracing::debug!(
+                                derived = report.derived,
+                                stored = report.stored,
+                                "account limits: credential facts recomputed"
+                            );
+                        }
+                    }
+                    // The registry's error is replaced by a fixed message in
+                    // `recompute_credential_facts`; a database error names no
+                    // credential.
+                    Err(error) => tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "account limits: credential facts could not be recomputed"
+                    ),
+                }
+                // A failure is retried at the next change or period, not every
+                // second.
+                last_fingerprint = current;
+                last_recompute = Some(tokio::time::Instant::now());
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The once-a-second walk lists the registry and the credential files,
+    /// skips lock and temporary files, does not follow a symbolic-link cycle
+    /// and stops at the depth bound; a rewrite changes the fingerprint.
+    #[test]
+    fn watched_paths_are_bounded_and_skip_links_and_temporary_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = CredentialsConfig {
+            storage_path: Some(dir.path().join("credentials")),
+            ..Default::default()
+        };
+        let keys = registry.keys_dir().expect("keys");
+        let account = keys.join("work");
+        std::fs::create_dir_all(account.join("two-factor")).expect("dirs");
+        std::fs::write(registry.accounts_file().expect("accounts"), "x").expect("registry");
+        std::fs::write(account.join("claude.json"), "{}").expect("credential");
+        std::fs::write(account.join("two-factor/phone.meta.json"), "{}").expect("sidecar");
+        std::fs::write(account.join(".claude.json.lock"), "").expect("lock");
+        // Deeper than any credential lives.
+        let deep = keys.join("a/b/c/d/e/f/g");
+        std::fs::create_dir_all(&deep).expect("deep");
+        std::fs::write(deep.join("too-deep.json"), "{}").expect("deep file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&keys, account.join("loop")).expect("link cycle");
+
+        let paths = watched_paths(&registry);
+        let relative: Vec<String> = paths
+            .iter()
+            .map(|path| {
+                path.strip_prefix(dir.path()).expect("under the root").display().to_string()
+            })
+            .collect();
+        assert_eq!(
+            relative,
+            [
+                "credentials/accounts.toml",
+                "credentials/keys/work/claude.json",
+                "credentials/keys/work/two-factor/phone.meta.json",
+            ]
+        );
+
+        let before = fingerprint(&registry);
+        assert_eq!(before, fingerprint(&registry), "nothing changed");
+        std::fs::write(account.join("claude.json"), "{\"rewritten\":true}").expect("rewrite");
+        assert_ne!(before, fingerprint(&registry), "a rewrite is seen");
+    }
+}

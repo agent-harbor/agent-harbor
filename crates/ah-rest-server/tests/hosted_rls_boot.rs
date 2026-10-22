@@ -2031,8 +2031,8 @@ async fn hosted_server_refuses_drifted_snapshot_and_image_gc_relation() {
         ),
         (
             "fs_snapshots",
-            format!("GRANT DELETE ON TABLE public.fs_snapshots TO {request}"),
             format!("REVOKE DELETE ON TABLE public.fs_snapshots FROM {request}"),
+            format!("GRANT DELETE ON TABLE public.fs_snapshots TO {request}"),
         ),
         (
             "fs_snapshots",

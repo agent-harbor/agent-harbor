@@ -36,11 +36,16 @@
 //!   * **One request per connection**, however many lines arrive.
 
 use std::future::Future;
+// These four are used only by the Unix endpoint below (`use super::{..}`);
+// ungated, `-D warnings` failed the Windows build on them.
+#[cfg(unix)]
 use std::path::Path;
 use std::pin::Pin;
+#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(unix)]
 use anyhow::{Context, Result};
 use serde::Serialize;
 

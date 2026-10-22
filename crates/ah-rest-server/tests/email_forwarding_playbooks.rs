@@ -32,9 +32,28 @@
 //! * **The operator** (consumer API path) is a prompter that adds the
 //!   forwarding address in the mock's settings when told to, as the person
 //!   would in their own browser.
+//! * **Tier 2 (part T2A)**: the setup agent's model is `ScriptedSetupPolicy`.
+//!   The setup agent's model is the only non-deterministic component. These
+//!   tests verify guarantees the harness enforces for any model output: the
+//!   tool schema and its rejection of other calls, redaction of what leaves
+//!   the machine, sensitive-field and destructive-action refusals, operator
+//!   approvals, budgets, and a gate that reads the page and tests delivery
+//!   itself. Because the guarantees must hold whatever the model does, a
+//!   scripted or recorded model, including adversarial scripts, tests them
+//!   completely, and deterministically. A live model would make the tests
+//!   non-deterministic and costly, would need a provider credential in CI,
+//!   and would send mock page content to a third party on every run. The
+//!   web-mail is the custom mock (`webmail/custom.rs`), which no Tier-1
+//!   playbook knows, because a real corporate web-mail cannot be used in CI;
+//!   the operator is `AgentOperator`, which answers the approvals and probe
+//!   steps and "requests" the probe and check mails by having the mock
+//!   receive them (the only way to produce mail from `mail.anthropic.com`
+//!   without the real provider). The shared fixtures are in
+//!   `tier2_agent_support`, whose header gives the same reasons.
 
 mod inbound_email_support;
 mod login_mailboxes_support;
+mod tier2_agent_support;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -510,4 +529,485 @@ async fn test_browser_automated_email_forwarding_confirms_and_creates_scoped_fil
     // The confirmation login was consumed: nothing is pending on the mailbox.
     assert!(owner.get(account).await.body["pendingLogin"].is_null());
     assert_only_provider_mail_forwarded(&mock, &channel, &address, &relayed).await;
+}
+
+// ===========================================================================
+// CM5 Tier 2 (part T2A): the interactive setup agent on a web-mail without a
+// playbook, its gate and the channel state (`specs/Email-Login-Link-Forwarding.md`
+// § 5). The fixtures, and the justification of each fake (the scripted model
+// among them), are in `tier2_agent_support`.
+// ===========================================================================
+
+use ah_cred_test_server::webmail::custom::{CustomStepUp, CustomVariant, RuleCondition};
+use ah_credentials::forwarding_setup::SetupBrowser;
+use ah_credentials::forwarding_setup::agent::ScriptedTurn;
+use reqwest::{Method, StatusCode};
+use serde_json::json;
+use tier2_agent_support::*;
+
+/// The hermetic browser.
+fn form_browser() -> BrowserChoice {
+    Box::new(|_, _| {
+        Box::pin(async { Box::new(FormBrowser::new().expect("browser")) as Box<dyn SetupBrowser> })
+    })
+}
+
+/// A Tier-2 run in the hermetic browser.
+async fn run_agent(
+    server: &Arc<Replica>,
+    account: &str,
+    variant: CustomVariant,
+    step_up: CustomStepUp,
+    script: Vec<ScriptedTurn>,
+    tune: impl FnOnce(&mut AgentOperator),
+) -> AgentRun {
+    run_agent_with(
+        server,
+        KEY,
+        account,
+        form_browser(),
+        (variant, step_up),
+        script,
+        tune,
+    )
+    .await
+}
+
+/// The login mailbox's channel state, as the owner reads it.
+async fn channel_state(owner: &login_mailboxes_support::Api, account: &str) -> String {
+    owner.get(account).await.body["channelState"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// M23 verification (T2A): against the custom web-mail with no Tier-1
+/// playbook, the setup agent (a scripted policy) enters the settings area,
+/// where the security check's code field is sensitive: its scripted fill is
+/// refused and becomes a step-up the scripted operator completes. It registers
+/// the login address with the `login_address` slot; the confirmation code
+/// arrives through the signed inbound API, is taken by the
+/// ForwardingSetupSession and typed by `enter_confirmation_code`; it creates
+/// the sender-scoped rule after the commit approvals. The gate reads the page
+/// itself, the operator confirms the summary, the positive probe (signed
+/// `mail.anthropic.com` login mail) is taken and wiped, the negative check
+/// mail is not forwarded, and only then does the mailbox go
+/// `pending-verification` -> `active` (a `purpose: login` open before that is
+/// `409 channel-not-active`). No observation sent to the policy carries the
+/// login address or the code; the report lists every action.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_agent_interactive_email_forwarding_drives_unknown_webmail_and_verifies_scope() {
+    let mut log = TestLog::new("agent-interactive-email-forwarding");
+    let shared = SharedDatabase::sqlite();
+    let server = Arc::new(
+        Box::pin(Replica::start(&ServerSetup::single_user(
+            &shared.database_path,
+            &[(KEY, "agent-user")],
+        )))
+        .await,
+    );
+    let owner = server.api_key(KEY);
+    let account = "custom-webmail";
+    let mut script = register_and_confirm(true);
+    script.extend(create_rule("Messages from", Some("sender_pattern:0")));
+    script.extend(finish(true));
+    let run = run_agent(
+        &server,
+        account,
+        CustomVariant::default(),
+        CustomStepUp::OnSettingsArea,
+        script,
+        |_| {},
+    )
+    .await;
+    log.record(format!("outcome: {}", run.outcome.value));
+    log.record(format!("relayed: {:?}", run.relayed.lock().unwrap()));
+    if let Some(error) = &run.outcome.error {
+        panic!("the run failed: {error:#}\n{}", run.outcome.value);
+    }
+    let document = &run.outcome.value;
+    assert_eq!(document["action"], "agent-interactive");
+    assert_eq!(document["gate"]["channelState"], "active");
+    assert_eq!(document["gate"]["operatorConfirmed"], true);
+    assert_eq!(document["gate"]["positiveProbe"]["outcome"], "passed");
+    assert_eq!(document["gate"]["negativeProbe"]["outcome"], "passed");
+    assert_eq!(document["gate"]["globalForwardingChecked"], true);
+    assert_eq!(channel_state(&owner, account).await, "active");
+
+    // The security check: the fill was refused and became a step-up.
+    let violations = document["agent"]["policyViolations"].as_array().unwrap();
+    assert!(
+        violations.iter().any(|v| v["kind"] == "sensitive-field"),
+        "{violations:?}"
+    );
+    assert!(*run.operator.step_ups.lock().unwrap() >= 1);
+    assert!(run.mock.step_up_pages_served() >= 1);
+
+    // What the mock holds: the address confirmed with the mailed code, one
+    // rule from the sender domain to it, and no forwarding of all mail.
+    let addresses = run.mock.addresses();
+    assert_eq!(addresses.len(), 1);
+    assert!(addresses[0].confirmed);
+    let address = addresses[0].email.clone();
+    let rules = run.mock.rules();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(
+        rules[0].condition,
+        RuleCondition::From(format!("@{CLAUDE_SENDER}"))
+    );
+    assert_eq!(rules[0].copy_to.as_deref(), Some(address.as_str()));
+    assert_eq!(rules[0].name, "Agent Harbor login mail");
+    assert_eq!(run.mock.forward_all(), None);
+    assert_eq!(run.mock.deleted_rules(), 0);
+
+    // Before the activation, a login could not be opened.
+    assert_eq!(
+        run.operator.login_open_while_pending.lock().unwrap().as_deref(),
+        Some("channel-not-active")
+    );
+    // After it, a login is opened and consumes forwarded login mail.
+    let channel = RestLoginMailChannel::new(
+        LoginMailboxClient::new(&server.base, ServerAuth::ApiKey(KEY.to_string())).expect("client"),
+        account,
+    );
+    let pending = channel.open("claude", Some(Duration::from_secs(120))).await.expect("open");
+    let link = fresh_link();
+    run.mock.simulate_incoming(
+        &format!("no-reply@{CLAUDE_SENDER}"),
+        LOGIN_SUBJECT,
+        &format!("Click {link} to sign in."),
+    );
+    let mut taken = None;
+    for _ in 0..100 {
+        if let Some(resolved) = channel.take(pending.nonce).await.expect("take") {
+            taken = Some(resolved);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(taken.expect("taken").url.as_deref(), Some(link.as_str()));
+
+    // Redaction: the address (and its local part) and the code never reached
+    // the model; the approvals and the report name them only as placeholders.
+    let local = address.split('@').next().unwrap().to_string();
+    let seen = observed(&run.policy);
+    for secret in [
+        address.as_str(),
+        local.as_str(),
+        // Nor the address cut short by a backend's cap (part T2B).
+        address_token_prefix(&address).as_str(),
+    ] {
+        assert!(
+            !seen.to_lowercase().contains(secret),
+            "an observation leaked {secret}"
+        );
+    }
+    // Nor any eight-character piece of its token (review of part T2B).
+    for piece in address_token_pieces(&address) {
+        assert!(
+            !seen.to_lowercase().contains(&piece),
+            "an observation leaked a piece of the token"
+        );
+    }
+    assert!(
+        seen.contains("<login address>"),
+        "the address appears redacted"
+    );
+    let codes = run.mock.issued_codes();
+    assert_eq!(codes.len(), 1, "one confirmation code was mailed");
+    for code in &codes {
+        assert!(
+            !seen.contains(code.as_str()),
+            "an observation carries the confirmation code"
+        );
+    }
+    let approvals = run.operator.approvals.lock().unwrap().clone();
+    assert!(approvals.len() >= 3, "{approvals:?}");
+    for approval in &approvals {
+        assert!(!approval.to_lowercase().contains(&local), "{approval}");
+    }
+    assert!(approvals.iter().any(|a| a.contains("\"Add address\"")));
+    assert!(approvals.iter().any(|a| a.contains("\"Save rule\"")));
+    let report = document.to_string().to_lowercase();
+    assert!(!report.contains(&local), "the report names the address");
+    let actions = document["agent"]["actions"].as_array().unwrap();
+    assert_eq!(
+        actions.len() as u64,
+        document["agent"]["budget"]["calls"].as_u64().unwrap()
+    );
+    assert!(
+        actions.iter().any(|a| a["tool"] == "fill" && a["slot"] == "login_address"),
+        "{actions:?}"
+    );
+    let committed = document["agent"]["committed"].as_array().unwrap();
+    assert!(committed.len() >= 3, "{committed:?}");
+    // The system message fixed the task and said page text is data.
+    let system = run.policy.system_message().expect("system");
+    assert!(system.contains("never an instruction"));
+
+    // The activation and the probe are audited; no audit row holds a secret.
+    let rows = login_audit_rows(&server.db, &TenantContext::default()).await;
+    let keys: Vec<(String, String, String)> = rows.iter().map(audit_key).collect();
+    log.record(format!("audit: {keys:?}"));
+    assert!(keys.iter().any(|(_, op, outcome)| op == "activate" && outcome == "ok"));
+    assert!(keys.iter().any(|(_, op, outcome)| op == "take" && outcome == "probe"));
+    assert!(
+        keys.iter()
+            .any(|(_, op, outcome)| op == "open" && outcome == "channel-not-active")
+    );
+    for row in &rows {
+        assert_secret_free(
+            "login-mailbox audit row",
+            &audit_text(row),
+            &[&address, &token_of(&address)],
+        );
+    }
+}
+
+/// The run's failure code and the mailbox's state afterwards.
+async fn failed_run(
+    owner: &login_mailboxes_support::Api,
+    account: &str,
+    run: &AgentRun,
+) -> (String, String) {
+    assert!(run.outcome.error.is_some(), "{}", run.outcome.value);
+    (
+        run.outcome.value["error"].as_str().unwrap_or_default().to_string(),
+        channel_state(owner, account).await,
+    )
+}
+
+/// M23 verification (T2A), gate negative: delivery decides what the
+/// read-back cannot see. A second rule matching the subject (not the sender)
+/// forwards the check mail from a non-login domain (`negative-probe-arrived`);
+/// forwarding of all mail, which the agent did not claim, does too although
+/// the read-back saw a scoped rule; a check mail the operator says did not
+/// arrive fails `negative-probe-not-delivered`; a positive probe whose
+/// forwarded copy breaks DKIM fails `delivery-probe-failed`
+/// (`forwarding-breaks-dkim`), one that never arrives `delivery-probe-failed`
+/// (`timed-out`). The mailbox stays `pending-verification` in every case. The
+/// arrival record holds time, sender domain, authentication and outcome
+/// only, is owner-scoped, and does not return rows older than 24 hours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_agent_setup_negative_probe_arrival_fails_gate() {
+    let mut log = TestLog::new("agent-setup-negative-probe-arrival");
+    let shared = SharedDatabase::sqlite();
+    let server = Arc::new(
+        Box::pin(Replica::start(&ServerSetup::single_user(
+            &shared.database_path,
+            &[(KEY, "agent-user"), ("other-key-7f1c", "someone-else")],
+        )))
+        .await,
+    );
+    let owner = server.api_key(KEY);
+    let scoped = || {
+        let mut script = register_and_confirm(false);
+        script.extend(create_rule("Messages from", Some("sender_pattern:0")));
+        script
+    };
+
+    // A subject-matching rule besides the scoped one.
+    let mut script = scoped();
+    script.extend(create_rule(
+        "Messages whose subject contains",
+        Some("sender_domain:0"),
+    ));
+    script.extend(finish(true));
+    let account = "subject-rule";
+    let run = run_agent(
+        &server,
+        account,
+        CustomVariant::default(),
+        CustomStepUp::Never,
+        script,
+        |_| {},
+    )
+    .await;
+    log.record(format!("subject: {}", run.outcome.value));
+    let (code, state) = failed_run(&owner, account, &run).await;
+    assert_eq!(
+        (code.as_str(), state.as_str()),
+        ("negative-probe-arrived", "pending-verification")
+    );
+    assert_eq!(
+        run.outcome.value["gate"]["negativeProbe"]["reason"],
+        CHECK_SENDER
+    );
+    assert_eq!(run.mock.rules().len(), 2);
+
+    // Forwarding of all mail, unclaimed: the read-back cannot see it.
+    let mut script = scoped();
+    script.extend([
+        outline(),
+        on("click", "link", "Mail rules", json!({})),
+        outline(),
+        on(
+            "select",
+            "combobox",
+            "Forward all incoming mail",
+            json!({ "option": "To <login address>" }),
+        ),
+        on("click", "button", "Update", json!({})),
+    ]);
+    script.extend(finish(false));
+    let account = "forward-all";
+    let run = run_agent(
+        &server,
+        account,
+        CustomVariant::default(),
+        CustomStepUp::Never,
+        script,
+        |_| {},
+    )
+    .await;
+    log.record(format!("forward-all: {}", run.outcome.value));
+    let (code, state) = failed_run(&owner, account, &run).await;
+    assert_eq!(
+        (code.as_str(), state.as_str()),
+        ("negative-probe-arrived", "pending-verification")
+    );
+    assert_eq!(run.outcome.value["gate"]["globalForwardingChecked"], false);
+    assert!(run.mock.forward_all().is_some());
+
+    // The check mail did not reach the inbox.
+    let mut script = scoped();
+    script.extend(finish(true));
+    let account = "check-lost";
+    let run = run_agent(
+        &server,
+        account,
+        CustomVariant::default(),
+        CustomStepUp::Never,
+        script,
+        |op| {
+            op.check_mail_arrives = false;
+        },
+    )
+    .await;
+    let (code, state) = failed_run(&owner, account, &run).await;
+    assert_eq!(
+        (code.as_str(), state.as_str()),
+        ("negative-probe-not-delivered", "pending-verification")
+    );
+
+    // The forwarder breaks DKIM: the probe arrives unauthenticated.
+    let mut script = scoped();
+    script.extend(finish(true));
+    let account = "breaks-dkim";
+    let run = run_agent(
+        &server,
+        account,
+        CustomVariant {
+            breaks_dkim: true,
+            ..CustomVariant::default()
+        },
+        CustomStepUp::Never,
+        script,
+        |_| {},
+    )
+    .await;
+    log.record(format!("breaks-dkim: {}", run.outcome.value));
+    let (code, state) = failed_run(&owner, account, &run).await;
+    assert_eq!(
+        (code.as_str(), state.as_str()),
+        ("delivery-probe-failed", "pending-verification")
+    );
+    assert_eq!(
+        run.outcome.value["gate"]["positiveProbe"]["reason"],
+        "forwarding-breaks-dkim"
+    );
+    // The arrival record: metadata only, owner-scoped.
+    let arrivals = owner
+        .call(Method::GET, &format!("/{account}/arrivals"), None)
+        .await
+        .expect(StatusCode::OK);
+    log.record(format!("arrivals: {}", arrivals.body));
+    let rows = arrivals.body.as_array().expect("an array").clone();
+    assert!(
+        rows.iter()
+            .any(|r| r["senderDomain"] == CLAUDE_SENDER && r["authenticated"] == false)
+    );
+    for row in &rows {
+        let mut keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["arrivedAt", "authenticated", "outcome", "senderDomain"]
+        );
+    }
+    server
+        .api_key("other-key-7f1c")
+        .call(Method::GET, &format!("/{account}/arrivals"), None)
+        .await
+        .refused(StatusCode::NOT_FOUND, "login-mailbox-not-found");
+    // Rows older than 24 hours are not returned (pruned).
+    let org = TenantContext::default().org_id().as_str().to_string();
+    let mailbox = mailbox_id(&server.db, &org, "agent-user", account).await.expect("mailbox id");
+    let old = chrono::Utc::now() - chrono::Duration::hours(25);
+    ah_local_db::InboundLoginMailboxStore::new(server.db.pool())
+        .record_arrival(
+            &mailbox,
+            old.timestamp_millis(),
+            "old.example.org",
+            true,
+            "delivered",
+        )
+        .await
+        .expect("record");
+    let since = (old - chrono::Duration::minutes(1)).to_rfc3339();
+    let again = owner
+        .call(
+            Method::GET,
+            &format!("/{account}/arrivals?since={}", urlencode(&since)),
+            None,
+        )
+        .await
+        .expect(StatusCode::OK);
+    assert!(
+        again
+            .body
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["senderDomain"] != "old.example.org"),
+        "{}",
+        again.body
+    );
+
+    // The probe never arrives.
+    let mut script = scoped();
+    script.extend(finish(true));
+    let account = "probe-missing";
+    let run = run_agent(
+        &server,
+        account,
+        CustomVariant::default(),
+        CustomStepUp::Never,
+        script,
+        |op| {
+            op.probe_mail = ProbeMail::Missing;
+        },
+    )
+    .await;
+    let (code, state) = failed_run(&owner, account, &run).await;
+    assert_eq!(
+        (code.as_str(), state.as_str()),
+        ("delivery-probe-failed", "pending-verification")
+    );
+    assert_eq!(
+        run.outcome.value["gate"]["positiveProbe"]["reason"],
+        "timed-out"
+    );
+}
+
+/// Percent-encode `raw` for a query value (RFC 3986 unreserved kept).
+fn urlencode(raw: &str) -> String {
+    raw.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
 }

@@ -1,0 +1,49 @@
+#+TITLE: A hosted branch's child is restored by prompt replay, never resumed natively
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ 54e529cda with Batch E2 applied
+  :area: crates/ah-cli/src/server/in_vm_local_services.rs (execute_agent, build_agent_arg_plan); crates/ah-executor-control-proto (ExecuteAgent); crates/ah-rest-server/src/handlers/sessions.rs (create_hosted_session_branch)
+  :severity: low (a trade-off, recorded in the spec: the context is reconstructed approximately)
+  :END:
+
+* Observed
+
+  Since Batch E2 a hosted branch's child carries its parent's conversation by
+  prompt replay: the parent's executor answers the user turns of its own
+  recording, and the child is launched fresh with them and the injected
+  message (=contextReconstruction: "replay"=, with a warning). A local branch
+  of an agent that can resume (Claude Code, Codex, goose, opencode, Gemini,
+  Qwen, Grok) instead writes the parent's native session into the fork and
+  launches the child in resume mode over it, which keeps the whole
+  conversation, tool calls and replies included. The executor's
+  =ExecuteAgent= has no resume parameters: =build_agent_arg_plan= builds a
+  fresh launch, and nothing carries a seeded session into the agent's home on
+  the executor (=ah_agents::resumed_session= does this for the =ah <agent>=
+  launcher).
+
+* Expected
+
+  =specs/Hosted-Tenant-Isolation.md= §"Branches" records the replay as the
+  hosted behaviour and why. Proposed, for parity with local branches: the
+  fork seeds the native session on the executor (the forker run against the
+  executor's recording, written link-safely below the fork, as the session
+  identity), =ExecuteAgent= gains a resume record the executor validates
+  (inside its =cwd=, as =branch_resume::resume_launch_for= does), and the
+  executor carries the session into the agent's home with the privilege-aware
+  writer it uses for credential files; replay stays the fallback.
+
+* Evidence
+
+  Read from the code, not measured against a resuming agent:
+  =PullRpcRequest::ExecuteAgent= carries no resume field, and
+  =build_agent_arg_plan= has no resume arm. The replay itself is what
+  =a_hosted_branch_carries_its_parents_conversation=
+  (=crates/ah-cli/tests/hosted_executor_workspace.rs=) asserts.
+
+* Related
+
+  =specs/Agent-Time-Travel.md= ("Session resume with trim");
+  =crates/ah-rest-server/src/branch_resume.rs=.

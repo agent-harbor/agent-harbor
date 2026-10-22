@@ -174,22 +174,25 @@ impl RegistryVaultPayload {
             && self.credential == other.credential
     }
 
-    /// Whether the sealed credential is a **rotating** OAuth credential — it
-    /// carries a refresh token somewhere in its (possibly nested) shape: Claude
-    /// `claudeAiOauth.refreshToken`, Codex `tokens.refresh_token`, Gemini
-    /// `oauth_creds.json.refresh_token`.
+    /// Whether the sealed credential is a **rotating** OAuth credential: its
+    /// declared kind is executor-scoped, or it carries a refresh token
+    /// somewhere in its (possibly nested) shape (Claude
+    /// `claudeAiOauth.refreshToken`, Codex `tokens.refresh_token`) whose
+    /// provider rotates refresh tokens
+    /// ([`CredentialKind::refresh_token_rotates`]).
     ///
-    /// [`CredentialKind::classify`] only inspects top-level keys, so it reports
-    /// these nested shapes as static keys; this deeper check exists because
-    /// syncing a rotating credential to a second machine is hazardous: when one
-    /// copy refreshes, providers that enforce refresh-token reuse detection
-    /// invalidate the other. Callers use it to warn, and to keep the automatic
-    /// push reconcile from fanning such a credential out without an opt-in.
+    /// Syncing a rotating credential to a second machine is hazardous: when
+    /// one copy refreshes, providers that enforce refresh-token reuse
+    /// detection invalidate the other. Callers use this to warn, and to keep
+    /// the automatic push reconcile from fanning such a credential out
+    /// without an opt-in. A Google login (agy, Gemini CLI) keeps one refresh
+    /// token valid across refreshes, so it is not rotating here unless its
+    /// account was recorded with an executor-scoped kind.
     pub fn is_rotating(&self) -> bool {
         matches!(
             self.account.credential_kind,
             Some(CredentialKind::RotatingToken | CredentialKind::BrowserSession)
-        ) || has_refresh_token(&self.credential, 3)
+        ) || CredentialKind::refresh_token_rotates(&self.account.agent, &self.credential)
     }
 
     /// The registry [`Account`] a receiving device creates for this envelope.
@@ -215,18 +218,6 @@ impl RegistryVaultPayload {
             login_mailbox_server: None,
         }
     }
-}
-
-/// Whether `value` holds a non-empty `refresh_token`/`refreshToken` within
-/// `depth` levels of object nesting.
-fn has_refresh_token(value: &Value, depth: usize) -> bool {
-    let Some(obj) = value.as_object() else {
-        return false;
-    };
-    let direct = ["refresh_token", "refreshToken"]
-        .iter()
-        .any(|key| obj.get(*key).and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false));
-    direct || (depth > 0 && obj.values().any(|child| has_refresh_token(child, depth - 1)))
 }
 
 /// The credential's own "last refreshed" moment, if it records one (Codex
@@ -262,7 +253,7 @@ fn intrinsic_expiry(credential: &Value) -> Option<DateTime<Utc>> {
 /// Parse an RFC 3339 string or an epoch number (seconds or milliseconds —
 /// anything above 10^12 is taken as milliseconds, which covers every date past
 /// 2001 in millis and every plausible date in seconds).
-fn parse_timestamp(value: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_timestamp(value: &Value) -> Option<DateTime<Utc>> {
     match value {
         Value::String(s) => DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.with_timezone(&Utc)),
         Value::Number(n) => {
@@ -392,36 +383,68 @@ mod tests {
     #[test]
     fn rotating_detection_sees_nested_refresh_tokens() {
         let _log = TestLog::new("vault_payload_rotating");
-        let mut plain = account(AgentSoftware::Claude);
-        plain.credential_kind = None;
-        let rotating = |credential: Value| {
+        let rotating = |agent: AgentSoftware, credential: Value| {
+            let mut plain = account(agent);
+            plain.credential_kind = None;
             RegistryVaultPayload::from_account(&plain, credential, None).is_rotating()
         };
         assert!(rotating(
+            AgentSoftware::Claude,
             json!({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r"}})
         ));
         assert!(rotating(
+            AgentSoftware::Codex,
             json!({"tokens": {"access_token": "a", "refresh_token": "r"}})
-        ));
-        assert!(rotating(
-            json!({"oauth_creds.json": {"refresh_token": "r"}})
         ));
         // `grok login` keys its `auth.json` by `<issuer>::<client id>`, with
         // the refresh token one level down.
-        assert!(rotating(json!({
-            "https://auth.x.ai::fixture-client": {
-                "key": "a", "auth_mode": "oidc", "refresh_token": "r"
-            }
-        })));
-        // AntiGravity's go-keyring / token-file StoredToken shape.
-        assert!(rotating(json!({
-            "auth_method": "consumer",
-            "token": {"access_token": "a", "refresh_token": "r"}
-        })));
+        assert!(rotating(
+            AgentSoftware::Grok,
+            json!({
+                "https://auth.x.ai::fixture-client": {
+                    "key": "a", "auth_mode": "oidc", "refresh_token": "r"
+                }
+            })
+        ));
         assert!(!rotating(
+            AgentSoftware::Claude,
             json!({"CLAUDE_CODE_OAUTH_TOKEN": "t", "token_kind": "setup-token"})
         ));
-        assert!(!rotating(json!({"api_key": "k", "refresh_token": ""})));
+        assert!(!rotating(
+            AgentSoftware::Codex,
+            json!({"api_key": "k", "refresh_token": ""})
+        ));
+    }
+
+    /// Google refresh tokens do not rotate, so a Google login carrying one is
+    /// not rotating unless its account recorded an executor-scoped kind. The
+    /// same shape under a rotating provider is rotating.
+    #[test]
+    fn google_logins_are_not_rotating_unless_declared() {
+        let _log = TestLog::new("vault_payload_google_not_rotating");
+        let agy = json!({
+            "auth_method": "consumer",
+            "token": {"access_token": "a", "refresh_token": "r"}
+        });
+        let gemini = json!({"oauth_creds.json": {"access_token": "a", "refresh_token": "r"}});
+        let envelope = |agent: AgentSoftware, kind: Option<CredentialKind>, credential: &Value| {
+            let mut origin = account(agent);
+            origin.credential_kind = kind;
+            RegistryVaultPayload::from_account(&origin, credential.clone(), None)
+        };
+        assert!(!envelope(AgentSoftware::AntiGravity, None, &agy).is_rotating());
+        assert!(!envelope(AgentSoftware::Gemini, None, &gemini).is_rotating());
+        // An account imported before the provider table, recorded rotating.
+        assert!(
+            envelope(
+                AgentSoftware::AntiGravity,
+                Some(CredentialKind::RotatingToken),
+                &agy
+            )
+            .is_rotating()
+        );
+        // The same nested shape from a provider that rotates refresh tokens.
+        assert!(envelope(AgentSoftware::Codex, None, &gemini).is_rotating());
     }
 
     #[test]

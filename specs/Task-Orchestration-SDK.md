@@ -510,7 +510,8 @@ implementation strategies in parallel from the same review point").
 
 In a hosted deployment the inherited fleet is the source session's
 executor: that executor forks the snapshot it holds into the branch's
-workspace and the branch runs there, never on the hosted server
+workspace and the branch runs there, never on the hosted server, carrying the
+source session's conversation by prompt replay
 ([Hosted-Tenant-Isolation.md §Branches](Hosted-Tenant-Isolation.md#branches)).
 
 #### `subscribeEvents`

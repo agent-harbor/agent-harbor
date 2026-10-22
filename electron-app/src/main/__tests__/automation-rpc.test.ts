@@ -5526,6 +5526,22 @@ interface FakeSetupBrowser {
   userAgent: string;
   /** How many elements a locator matches (the query truncation check). */
   matchCount: number;
+  /** Tier 2: the AX nodes `Accessibility.getFullAXTree` reports. */
+  axNodes: unknown[];
+  /** Tier 2: the text the host's read-text function returns. */
+  nodeText: string;
+  /** Tier 2: what `findText`'s page script returns. */
+  found: unknown[];
+  /** Tier 2: the `refAct` calls of the host's node function, as `action:value:node`. */
+  refActions: string[];
+  /** Tier 2: the trusted input the host sent (`mouse:x,y`, `key:Enter`). */
+  inputs: string[];
+  /** Tier 2: what the hit-target guard reports after a trusted input. */
+  guardState: { hit: boolean; blocked: boolean } | null;
+  /** Tier 2: the checked state the host reads back after a check click. */
+  checkedAfter: boolean;
+  /** Tier 2: the isolated worlds the host created. */
+  worlds: number;
   closePage: () => void;
   context: Record<string, unknown>;
 }
@@ -5543,6 +5559,14 @@ function createFakeSetupBrowser(): FakeSetupBrowser {
     userAgent:
       'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36',
     matchCount: 1,
+    axNodes: [],
+    nodeText: '',
+    found: [],
+    refActions: [],
+    inputs: [],
+    guardState: { hit: true, blocked: false },
+    checkedAfter: true,
+    worlds: 0,
     closePage: () => undefined,
     context: {},
   };
@@ -5579,7 +5603,23 @@ function createFakeSetupBrowser(): FakeSetupBrowser {
         availHeight: 1080,
       };
     },
-    locator: () => ({ allTextContents: async () => ['Settings'] }),
+    locator: (selector: string) => ({
+      allTextContents: async () => ['Settings'],
+      count: async () => {
+        fake.calls.push(`locator:${selector}`);
+        return 1;
+      },
+    }),
+    mouse: {
+      click: async (x: number, y: number) => {
+        fake.inputs.push(`mouse:${x},${y}`);
+      },
+    },
+    keyboard: {
+      press: async (key: string) => {
+        fake.inputs.push(`key:${key}`);
+      },
+    },
     getByRole: () => ({
       count: async () => fake.matchCount,
       click: async () => undefined,
@@ -5619,6 +5659,69 @@ function createFakeSetupBrowser(): FakeSetupBrowser {
         }
         if (method === 'Browser.getVersion') {
           return { product: fake.product, userAgent: fake.userAgent };
+        }
+        if (method === 'Accessibility.getFullAXTree') {
+          return { nodes: fake.axNodes };
+        }
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { id: 'main-frame' } } };
+        }
+        if (method === 'Page.createIsolatedWorld') {
+          fake.worlds += 1;
+          return { executionContextId: 900 + fake.worlds };
+        }
+        if (method === 'DOM.resolveNode') {
+          const { backendNodeId, executionContextId } = params as {
+            backendNodeId: number;
+            executionContextId?: number;
+          };
+          return { object: { objectId: `node-${backendNodeId}@${executionContextId ?? 'page'}` } };
+        }
+        if (method === 'Runtime.evaluate') {
+          const { expression } = params as { expression: string };
+          if (expression.includes('createTreeWalker')) {
+            return { result: { value: fake.found } };
+          }
+          if (expression.includes('g.remove()')) {
+            return { result: { value: fake.guardState } };
+          }
+          return { result: { value: null } };
+        }
+        if (method === 'Runtime.callFunctionOn') {
+          const {
+            functionDeclaration: fn,
+            objectId,
+            arguments: args,
+          } = params as {
+            functionDeclaration: string;
+            objectId: string;
+            arguments: Array<{ value: unknown }>;
+          };
+          const node = objectId.replace(/@.*$/, '');
+          if (fn.includes('maxOptions')) {
+            return {
+              result: {
+                value: {
+                  inputType: node === 'node-6' ? 'email' : null,
+                  autocomplete: node === 'node-6' ? 'off' : null,
+                  value: '',
+                  options: [],
+                },
+              },
+            };
+          }
+          if (fn.includes('stopImmediatePropagation')) {
+            const [action, value] = args.map(arg => arg.value);
+            fake.refActions.push(`${String(action)}:${String(value)}:${node}`);
+            if (action === 'fill' || action === 'select')
+              return { result: { value: { done: true } } };
+            if (action === 'press') return { result: { value: { key: true } } };
+            return { result: { value: { click: { x: 40, y: 30 } } } };
+          }
+          if (fn.includes('aria-checked') && !fn.includes('stopImmediatePropagation')) {
+            return { result: { value: fake.checkedAfter } };
+          }
+          return { result: { value: fake.nodeText } };
         }
         if (method === 'Browser.setWindowBounds') {
           const bounds = (params as { bounds: Record<string, number> }).bounds;
@@ -5872,6 +5975,205 @@ test.describe('forwarding-setup window', () => {
           id,
         );
         expect((gone.error as { code: number }).code).toBe(JsonRpcErrorCode.SessionNotFound);
+        await shutdownServer(server);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  /**
+   * CM5 Tier 2 (part T2A): the setup agent's read actions. The outline comes
+   * from CDP `Accessibility.getFullAXTree`, filtered to the outline roles,
+   * with references bound to the page that was read; `readText`, `refAct`
+   * and `findText` take only their own closed parameters; a reference is
+   * refused once a click navigated (and was never assigned); `refAct` acts
+   * on the referenced node itself, resolved in an isolated world the host
+   * creates (never through a selector or any page-visible mark), and a click
+   * whose trusted event the hit-target guard saw land elsewhere is refused.
+   * Every node function and the text search run in an isolated world.
+   */
+  test('test_setup_browser_tier2_outline_and_reference_actions', async () => {
+    await withAutomationRpcModule(async (module, state) => {
+      const dir = await mkdtemp(join(tmpdir(), 'setup-browser-tier2-test-'));
+      try {
+        const executablePath = join(dir, 'chromium');
+        await writeFile(executablePath, '#!/bin/sh\n');
+        const userDataDir = join(dir, 'profile');
+        await mkdir(userDataDir);
+        const fake = createFakeSetupBrowser();
+        fake.axNodes = [
+          { role: { value: 'RootWebArea' }, name: { value: 'Mail rules' }, backendDOMNodeId: 1 },
+          { role: { value: 'heading' }, name: { value: 'Your rules' }, backendDOMNodeId: 2 },
+          { role: { value: 'StaticText' }, name: { value: 'static text' }, backendDOMNodeId: 3 },
+          {
+            role: { value: 'row' },
+            name: { value: 'Agent Harbor login mail' },
+            backendDOMNodeId: 4,
+          },
+          {
+            role: { value: 'button' },
+            name: { value: 'Ghost' },
+            ignored: true,
+            backendDOMNodeId: 5,
+          },
+          {
+            role: { value: 'textbox' },
+            name: { value: 'Destination address' },
+            backendDOMNodeId: 6,
+          },
+          {
+            role: { value: 'checkbox' },
+            name: { value: 'Keep a copy' },
+            properties: [{ name: 'checked', value: { value: 'true' } }],
+            backendDOMNodeId: 7,
+          },
+          { role: { value: 'button' }, name: { value: 'No node' } },
+        ];
+        fake.nodeText = 'Agent Harbor login mail · When the sender is @mail.anthropic.com';
+        fake.found = [{ role: 'row', text: 'a row', truncated: false }];
+        state.setupLaunch = async () => fake.context;
+        const server = new module.AutomationRpcServer();
+        let id = 1;
+        const call = async (method: string, params: Record<string, unknown>) => {
+          const response = rpcResponse(await invokeRpc(server, method, params, id), id);
+          id += 1;
+          return response;
+        };
+        const opened = await call('setupBrowserOpen', {
+          executablePath,
+          userDataDir,
+          settingsOrigins: ['http://127.0.0.1:4567'],
+          dialogOrigins: [],
+          startUrl: 'http://127.0.0.1:4567/lark/settings/rules',
+        });
+        const sessionId = (opened.result as { sessionId: string }).sessionId;
+        const act = (params: Record<string, unknown>) =>
+          call('setupBrowserAct', { sessionId, ...params });
+        const kind = (response: Record<string, unknown>) =>
+          (response.error as { data?: { browserError?: string } } | undefined)?.data?.browserError;
+        const code = (response: Record<string, unknown>) =>
+          (response.error as { code?: number } | undefined)?.code;
+
+        const outline = (await act({ action: 'outline' })).result as {
+          url: string;
+          headings: string[];
+          elements: Array<Record<string, unknown>>;
+          truncated: boolean;
+        };
+        expect(fake.cdpCalls.map(c => c.method)).toContain('Accessibility.getFullAXTree');
+        expect(outline.headings).toEqual(['Your rules']);
+        expect(outline.elements.map(e => [e.reference, e.role, e.name])).toEqual([
+          ['e1', 'heading', 'Your rules'],
+          ['e2', 'row', 'Agent Harbor login mail'],
+          ['e3', 'textbox', 'Destination address'],
+          ['e4', 'checkbox', 'Keep a copy'],
+        ]);
+        expect(outline.elements[2].inputType).toBe('email');
+        expect(outline.elements[2].autocomplete).toBe('off');
+        expect(outline.elements[0].inputType).toBeUndefined();
+        expect(outline.elements[3].checked).toBe(true);
+        expect(outline.truncated).toBe(false);
+
+        const text = await act({ action: 'readText', ref: 'e2' });
+        expect(text.result).toEqual({ text: fake.nodeText, truncated: false });
+        expect(kind(await act({ action: 'readText', ref: 'e9' }))).toBe('stale-reference');
+
+        // The closed parameter grammar.
+        for (const bad of [
+          { action: 'readText', ref: '#rule' },
+          { action: 'readText' },
+          { action: 'refAct', ref: 'e3', refAction: 'evaluate' },
+          { action: 'refAct', ref: 'e3', refAction: 'fill' },
+          { action: 'refAct', ref: 'e3', refAction: 'click', value: 'x' },
+          { action: 'refAct', refAction: 'click' },
+          { action: 'outline', ref: 'e1' },
+          { action: 'findText' },
+          { action: 'findText', needle: 'x', ref: 'e1' },
+          { action: 'outline', locator: { role: 'row' } },
+          { action: 'refAct', ref: 'e3', refAction: 'click', locator: { role: 'button' } },
+        ]) {
+          expect(code(await act(bad))).toBe(JsonRpcErrorCode.InvalidParams);
+        }
+
+        const filled = await act({
+          action: 'refAct',
+          ref: 'e3',
+          refAction: 'fill',
+          value: 'owner.login-fixture@ah.example.test',
+        });
+        expect(filled.error).toBeUndefined();
+        // The fill ran on node 6 (e3) itself, with no trusted input and no
+        // selector: nothing page-visible names the node.
+        expect(fake.refActions).toEqual(['fill:owner.login-fixture@ah.example.test:node-6']);
+        expect(fake.inputs).toEqual([]);
+        expect(fake.calls.some(c => c.startsWith('locator:['))).toBe(false);
+        // Every node function resolved its node in an isolated world the host
+        // created, never in the page's own world.
+        const resolves = fake.cdpCalls.filter(c => c.method === 'DOM.resolveNode');
+        expect(resolves.length).toBeGreaterThan(0);
+        for (const resolve of resolves) {
+          expect(
+            (resolve.params as { executionContextId?: number }).executionContextId,
+          ).toBeGreaterThan(900);
+        }
+        expect(fake.cdpCalls.filter(c => c.method === 'Page.createIsolatedWorld')).toHaveLength(
+          fake.worlds,
+        );
+        // A fill does not navigate: the references stay valid.
+        expect((await act({ action: 'readText', ref: 'e2' })).error).toBeUndefined();
+        const found = await act({ action: 'findText', needle: 'owner.login-fixture' });
+        expect(found.result).toEqual({ found: fake.found });
+        const search = fake.cdpCalls.filter(
+          c =>
+            c.method === 'Runtime.evaluate' &&
+            (c.params as { expression: string }).expression.includes('createTreeWalker'),
+        );
+        expect(search).toHaveLength(1);
+        expect((search[0].params as { contextId?: number }).contextId).toBeGreaterThan(900);
+
+        // A click the guard saw land on another element is refused, and the
+        // references stay as they were (nothing navigated).
+        fake.guardState = { hit: false, blocked: true };
+        expect(kind(await act({ action: 'refAct', ref: 'e4', refAction: 'click' }))).toBe(
+          'wrong-element',
+        );
+        expect(fake.inputs).toEqual(['mouse:40,30']);
+        // A check whose click left the box in the other state is refused.
+        fake.guardState = { hit: true, blocked: false };
+        fake.checkedAfter = false;
+        expect(kind(await act({ action: 'refAct', ref: 'e4', refAction: 'check' }))).toBe(
+          'wrong-element',
+        );
+        fake.checkedAfter = true;
+        expect(
+          (await act({ action: 'refAct', ref: 'e4', refAction: 'check' })).error,
+        ).toBeUndefined();
+        expect((await act({ action: 'readText', ref: 'e2' })).error).toBeUndefined();
+
+        // A click may navigate: every reference is void afterwards.
+        expect(
+          (await act({ action: 'refAct', ref: 'e4', refAction: 'click' })).error,
+        ).toBeUndefined();
+        expect(fake.inputs).toEqual(['mouse:40,30', 'mouse:40,30', 'mouse:40,30', 'mouse:40,30']);
+        expect(fake.refActions.slice(1)).toEqual([
+          'click:null:node-7',
+          'check:null:node-7',
+          'check:null:node-7',
+          'click:null:node-7',
+        ]);
+        expect(kind(await act({ action: 'readText', ref: 'e2' }))).toBe('stale-reference');
+        expect(kind(await act({ action: 'refAct', ref: 'e3', refAction: 'check' }))).toBe(
+          'stale-reference',
+        );
+        // Enter is one trusted key press on the focused node, guarded alike.
+        await act({ action: 'outline' });
+        expect(
+          (await act({ action: 'refAct', ref: 'e3', refAction: 'press' })).error,
+        ).toBeUndefined();
+        expect(fake.inputs.at(-1)).toBe('key:Enter');
+        expect(fake.refActions.at(-1)).toBe('press:null:node-6');
+        await call('setupBrowserClose', { sessionId });
         await shutdownServer(server);
       } finally {
         await rm(dir, { recursive: true, force: true });

@@ -35,13 +35,17 @@
 //! Nothing here logs the inbound address, a confirmation link or code, or a
 //! token.
 
+pub mod agent;
 pub mod browser;
 pub mod dom;
 pub mod fastmail;
+pub mod gate;
 pub mod gmail;
 pub mod gmail_api;
 pub mod graph_api;
 pub mod html;
+pub mod manual;
+pub mod outline;
 pub mod outlook;
 pub mod proton;
 pub mod provider;
@@ -63,6 +67,8 @@ pub use graph_api::{
     DeviceCodeGrant, DeviceCodeSignIn, GraphApiPlaybook, GraphRules, GraphToken, MicrosoftAccount,
 };
 pub use html::Locator;
+pub use manual::{ManualRecipe, generic_recipe, manual_recipe};
+pub use outline::{ElementRef, FoundText, Outline, OutlineElement, RefAction};
 pub use outlook::{OutlookUiLocators, OutlookUiPlaybook, parse_outlook_rule};
 pub use proton::{ProtonUiLocators, ProtonUiPlaybook, parse_proton_row};
 pub use provider::MailProvider;
@@ -76,7 +82,8 @@ pub use scope::{
 };
 pub use session::{ConfirmationFollower, ForwardingConfirmation, ForwardingSetupSession};
 pub use step_up::{
-    OperatorPrompter, SetupCancel, SilentPrompter, StepUpDetector, StepUpKind, StepUpPrompt,
+    ApprovalRequest, OperatorPrompter, OperatorQuestion, SetupCancel, SilentPrompter,
+    StepUpDetector, StepUpKind, StepUpPrompt,
 };
 pub use target::{HermeticEndpoint, PlaybookTarget, WindowMode, enforce_window_policy};
 pub use yahoo::{EditorProbe, YahooUiLocators, YahooUiPlaybook, parse_yahoo_filter_row};

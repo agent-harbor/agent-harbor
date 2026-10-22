@@ -28,7 +28,7 @@ const manrope = Manrope({
 export const metadata: Metadata = {
   title: siteName,
   description:
-    'Documentation for Agent Harbor - A powerful YOLO-mode harness for long-horizon vibe engineering, enabling local orchestration of Claude, Gemini, and Codex with advanced sandboxing and instant rollbacks.',
+    'Documentation for Agent Harbor — multi-host orchestration, OS-native sandboxing, copy-on-write branching, outbound secret shielding, and session time travel for AI agents.',
   openGraph: {
     url: siteUrl,
     images: [

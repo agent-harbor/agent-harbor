@@ -2486,6 +2486,27 @@
         "type": "github"
       }
     },
+    "guiassert": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1792558225,
+        "narHash": "sha256-7IYir8DyhNDwVRe8b6IfuW6wCpANc8xLp3oEhVNFkkA=",
+        "owner": "metacraft-labs",
+        "repo": "GuiAssert",
+        "rev": "85b2dc3a151a65689f25483c55b04b48e74ec8c6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "metacraft-labs",
+        "ref": "agents",
+        "repo": "GuiAssert",
+        "type": "github"
+      }
+    },
     "hercules-ci-effects": {
       "inputs": {
         "flake-parts": [
@@ -4893,11 +4914,11 @@
     "platform": {
       "flake": false,
       "locked": {
-        "lastModified": 1792532222,
-        "narHash": "sha256-y7q5vLo5Rmu2dkehlvbQV/t+wmlGKJtLPigqOsa02QI=",
+        "lastModified": 1792620537,
+        "narHash": "sha256-/VZVByZtAC4n/CKZ6WR9zDwpJN+V3yZI1AYY+AUG+Og=",
         "owner": "agent-harbor",
         "repo": "platform",
-        "rev": "d3e704231e1ceed89c5cea67ec6ec68ec6b76230",
+        "rev": "d54370d244da315b8fdbe9e1882b9f519bdc4c84",
         "type": "github"
       },
       "original": {
@@ -5171,6 +5192,7 @@
           "nixos-modules",
           "git-hooks-nix"
         ],
+        "guiassert": "guiassert",
         "llm-agents": "llm-agents",
         "nix-appimage": "nix-appimage_2",
         "nixos-modules": "nixos-modules",

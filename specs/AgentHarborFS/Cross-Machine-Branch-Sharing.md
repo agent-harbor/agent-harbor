@@ -218,7 +218,11 @@ server, and so is a blob, read with the snapshot it belongs to
 executor releases the blob only if that snapshot's manifest names it, so a
 content hash alone is still not a capability (design rule 12). A seek view and
 a branch's fork are materialized on the executor, beside the workspace. The
-hosted server's own blob store never holds that content.
+hosted server's own blob store never holds that content. The generic snapshot
+routes (`GET /api/v1/snapshots`, a snapshot, a diff, a deletion and the reclaim
+route) resolve such a snapshot through its registry entry too: the list and the
+snapshot from the registry, the diff and the deletion on the executor
+([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
 
 ### Prefetch and warm-up
 

@@ -10,7 +10,8 @@
 //!
 //! - the daemon database (`daemon.sqlite`) and the CLI state database
 //!   (`state.db`), with their SQLite `-wal`, `-shm` and `-journal` companions;
-//! - the key files (`chat-history.master.key`, `sandbox-capability.key`);
+//! - the key files (`chat-history.master.key`, `sandbox-capability.key`) and
+//!   the step-up factors (`step-up-factors.json`);
 //! - the session recordings (`recordings/`);
 //! - the credential vault (`credentials/vault/`).
 //!
@@ -35,7 +36,8 @@
 //! `AH_HOME` adds a root (and `AH_HOME/credentials`); `AH_DAEMON_DB_PATH`,
 //! `AH_CHAT_HISTORY_KEY_FILE` and `AH_RECORDINGS_DIR` add their explicit paths
 //! (for `AH_DAEMON_DB_PATH` also the database's SQLite companions and the
-//! `sandbox-capability.key` the daemon keeps beside it).
+//! `sandbox-capability.key` and `step-up-factors.json` the daemon keeps beside
+//! it).
 //!
 //! The platform is a value ([`StatePlatform`]) and the environment is a lookup
 //! function, so the macOS and Windows sets are computed and tested on every
@@ -62,6 +64,10 @@ pub const SENSITIVE_STATE_FILE_NAMES: &[&str] = &[
     "state.db-journal",
     "chat-history.master.key",
     "sandbox-capability.key",
+    // The step-up factors (SDS6): the history passphrase's Argon2id verifier,
+    // which a sandboxed agent could brute-force offline, and the step-up
+    // passkeys, which it must not be able to replace.
+    "step-up-factors.json",
 ];
 
 /// Directory names inside a state root whose whole content is sensitive.
@@ -220,6 +226,11 @@ pub fn agent_harbor_state_roots(
             &mut roots.explicit_paths,
             db.with_file_name("sandbox-capability.key"),
         );
+        // And its step-up factors (`ah_cli::daemon::runtime`).
+        push_unique(
+            &mut roots.explicit_paths,
+            db.with_file_name("step-up-factors.json"),
+        );
     }
     for key in ["AH_CHAT_HISTORY_KEY_FILE", "AH_RECORDINGS_DIR"] {
         if let Some(path) = absolute_var(env, key) {
@@ -328,6 +339,7 @@ mod tests {
             "/home/u/.local/share/agent-harbor/daemon.sqlite",
             "/home/u/.local/share/agent-harbor/daemon.sqlite-wal",
             "/home/u/.local/share/agent-harbor/sandbox-capability.key",
+            "/home/u/.local/share/agent-harbor/step-up-factors.json",
             "/home/u/.local/share/agent-harbor/recordings",
             "/home/u/.config/agent-harbor/credentials/vault",
         ] {
@@ -368,6 +380,7 @@ mod tests {
             app.join("state.db"),
             app.join("chat-history.master.key"),
             app.join("sandbox-capability.key"),
+            app.join("step-up-factors.json"),
             app.join("recordings"),
             app.join("credentials").join("vault"),
             PathBuf::from("/Users/u/.config/agent-harbor/credentials/vault"),
@@ -397,6 +410,7 @@ mod tests {
             local.join("chat-history.master.key"),
             roaming.join("daemon.sqlite"),
             roaming.join("sandbox-capability.key"),
+            roaming.join("step-up-factors.json"),
             roaming.join("recordings"),
             roaming.join("credentials").join("vault"),
         ] {
@@ -428,6 +442,7 @@ mod tests {
             "/db/d.sqlite-wal",
             "/db/d.sqlite-shm",
             "/db/sandbox-capability.key",
+            "/db/step-up-factors.json",
             "/keys/h.key",
             "/rec",
         ] {

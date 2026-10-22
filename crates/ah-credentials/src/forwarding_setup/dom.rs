@@ -37,6 +37,9 @@ use super::browser::{ElementInfo, ElementOption, MAX_ELEMENT_TEXT};
 use super::html::{
     Element, Locator, LocatorKind, decode_entities, normalize_text, parse_start_tag,
 };
+use super::outline::{
+    MAX_OUTLINE_NAME_CHARS, MAX_OUTLINE_OPTIONS, OutlineElement, cap_chars, is_outline_role,
+};
 
 /// Elements that never have content (<https://html.spec.whatwg.org/#void-elements>).
 const VOID_ELEMENTS: &[&str] = &[
@@ -587,6 +590,162 @@ impl Document {
             disabled: node.has_attr("disabled"),
             options,
         }
+    }
+
+    /// The role node `id` has in a Tier-2 outline: its ARIA role, and
+    /// `textbox` for a password input (which has no ARIA role, but which
+    /// Chromium's accessibility tree exposes as a text field, and which the
+    /// sensitive-field rule must see).
+    fn outline_role(&self, id: usize) -> Option<String> {
+        let node = &self.nodes[id];
+        if node.tag == "input" && node.input_type() == "password" {
+            return Some("textbox".to_string());
+        }
+        self.role(id)
+    }
+
+    fn aria_state(&self, id: usize, name: &str) -> Option<bool> {
+        match self.nodes[id].attr(name) {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The elements of a Tier-2 outline, in document order, without their
+    /// references ([`super::outline`]; the browser assigns those and applies
+    /// the bounds).
+    pub fn outline_nodes(&self) -> Vec<(usize, OutlineElement)> {
+        let mut out = Vec::new();
+        for id in self.all() {
+            if self.is_hidden(id) {
+                continue;
+            }
+            let Some(role) = self.outline_role(id) else {
+                continue;
+            };
+            if !is_outline_role(&role) {
+                continue;
+            }
+            let node = &self.nodes[id];
+            let input_type = (node.tag == "input").then(|| node.input_type());
+            let options: Vec<ElementOption> = if node.tag == "select" {
+                self.options(id).into_iter().take(MAX_OUTLINE_OPTIONS).collect()
+            } else {
+                Vec::new()
+            };
+            let value = match node.tag.as_str() {
+                "input" => match input_type.as_deref() {
+                    // Never the value of a password field; buttons and
+                    // checkable inputs have no typed value.
+                    Some(
+                        "password" | "checkbox" | "radio" | "submit" | "button" | "reset" | "image"
+                        | "hidden",
+                    ) => None,
+                    _ => Some(node.attr("value").unwrap_or_default().to_string()),
+                },
+                "textarea" => Some(self.text_content(id)),
+                "select" => options.iter().find(|o| o.selected).map(|o| o.value.clone()),
+                _ => None,
+            };
+            let checked = if node.tag == "input"
+                && matches!(input_type.as_deref(), Some("checkbox" | "radio"))
+            {
+                Some(node.has_attr("checked"))
+            } else {
+                self.aria_state(id, "aria-checked")
+            };
+            // A record container without an accessible name is named by its
+            // text, as the production backend does.
+            let mut name = self.accessible_name(id);
+            if name.is_empty() && matches!(role.as_str(), "row" | "listitem" | "group") {
+                name = self.text_content(id);
+            }
+            out.push((
+                id,
+                OutlineElement {
+                    reference: super::outline::ElementRef(String::new()),
+                    role,
+                    name: cap_chars(&name, MAX_OUTLINE_NAME_CHARS),
+                    value,
+                    checked,
+                    selected: self.aria_state(id, "aria-selected"),
+                    expanded: self.aria_state(id, "aria-expanded"),
+                    disabled: node.has_attr("disabled")
+                        || self.aria_state(id, "aria-disabled") == Some(true),
+                    options,
+                    input_type,
+                    autocomplete: node.attr("autocomplete").map(|a| a.trim().to_ascii_lowercase()),
+                },
+            ));
+        }
+        out
+    }
+
+    /// Whether node `id` is, or is inside, a form control whose text is a
+    /// value (`select`, `option`, `textarea`) rather than page text.
+    fn inside_value_control(&self, id: usize) -> bool {
+        let mut current = Some(id);
+        while let Some(n) = current {
+            if matches!(self.nodes[n].tag.as_str(), "select" | "option" | "textarea") {
+                return true;
+            }
+            current = self.nodes[n].parent;
+        }
+        false
+    }
+
+    /// The nearest record container of node `id` (itself included): a row,
+    /// list item, group, article, dialog or named region; `id` itself when
+    /// there is none.
+    fn record_container(&self, id: usize) -> usize {
+        let mut current = Some(id);
+        while let Some(n) = current {
+            let container = matches!(
+                self.nodes[n].tag.as_str(),
+                "tr" | "li" | "fieldset" | "article" | "dialog"
+            ) || matches!(
+                self.role(n).as_deref(),
+                Some("row" | "listitem" | "group" | "article" | "dialog" | "region")
+            );
+            if container {
+                return n;
+            }
+            current = self.nodes[n].parent;
+        }
+        id
+    }
+
+    /// The record containers whose page text (not form-control values)
+    /// contains `needle`, case-insensitively, in document order, without
+    /// duplicates (the Tier-2 harness-only text search).
+    pub fn find_text_containers(&self, needle: &str) -> Vec<usize> {
+        let needle = needle.to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for id in self.all() {
+            if self.is_hidden(id) || self.inside_value_control(id) {
+                continue;
+            }
+            let own: String = self.nodes[id]
+                .children
+                .iter()
+                .filter_map(|c| match c {
+                    Child::Text(text) => Some(text.as_str()),
+                    Child::Element(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if normalize_text(&own).to_lowercase().contains(&needle) {
+                let container = self.record_container(id);
+                if !out.contains(&container) {
+                    out.push(container);
+                }
+            }
+        }
+        out
     }
 
     /// The text of every heading of the page, in document order.
