@@ -153,6 +153,11 @@ const CLAUDE_UI_NOTICE_SUBTYPES: &[&str] = &[
     "agents_killed",
     "bridge_status",
     "compact_boundary",
+    // The warning Claude Code shows when the API refused a response and it
+    // retried on a fallback model (`originalModel`, `fallbackModel`). The
+    // retracted response it names (`retractedMessageUuids`) is still in the
+    // file and converts as written.
+    "model_refusal_fallback",
 ];
 
 /// The `attachment` kinds (`attachment.type`) the reader knows and does not
@@ -1893,7 +1898,7 @@ mod tests {
             ("queue-log", 1),
             ("runtime-state", 14),
             ("session-metadata", 12),
-            ("ui-notice", 10),
+            ("ui-notice", 11),
         ]
         .into_iter()
         .collect();
