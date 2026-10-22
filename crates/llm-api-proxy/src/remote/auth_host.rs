@@ -522,11 +522,15 @@ mod tests {
         vec![("content-type".to_string(), content_type.to_string())]
     }
 
+    /// One classification case: the request headers, its body, and the
+    /// classification expected.
+    type AuthCase<'a> = (&'a [(String, String)], &'a str, AuthRequest);
+
     #[test]
     fn refresh_grants_are_classified_by_their_refresh_token_in_both_encodings() {
         let json = headers("application/json");
         let form = headers("application/x-www-form-urlencoded");
-        let cases: &[(&[(String, String)], &str, AuthRequest)] = &[
+        let cases: &[AuthCase<'_>] = &[
             (
                 &json,
                 r#"{"client_id":"c","grant_type":"refresh_token","refresh_token":"ah-proxy-managed"}"#,
