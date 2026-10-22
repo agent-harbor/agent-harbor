@@ -8,6 +8,7 @@ pub mod live_state;
 pub mod metadata;
 pub mod session_writer;
 pub mod source;
+pub mod trajectory;
 
 pub use session_writer::{
     AntiGravitySessionWriter, AntiGravityToolCall, AntiGravityTranscriptEntry,

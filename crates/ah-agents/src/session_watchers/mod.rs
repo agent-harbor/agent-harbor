@@ -103,7 +103,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 // Re-exports for convenience
-pub use agy::AntiGravitySessionWatcher;
+pub use agy::{AntiGravityNoEventReason, AntiGravitySessionWatcher};
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::{CodexNoEventReason, CodexSessionWatcher};
 pub use copilot::CopilotSessionWatcher;
@@ -1148,6 +1148,12 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
     // accepting the historical `antigravity-cli/brain/…/transcript{,_full}.jsonl`
     // shape. (`agy` stores nothing under ~/.antigravity — see
     // docs/research/AntiGravity-Session-File-Format.md.)
+    // A conversation with no transcript is read from its trajectory store,
+    // <data-root>/conversations/<conversation-id>.db (or the IDE's sealed
+    // .pb).
+    if crate::agy_session::source::is_agy_store_path(path) {
+        return AgentType::AntiGravity;
+    }
     if crate::agy_session::source::is_agy_transcript_path(path)
         || (path_str.contains("antigravity-cli/brain/")
             && path
@@ -1401,7 +1407,8 @@ mod tests {
 
     /// Both transcripts under both data-root layouts classify as AntiGravity:
     /// the default `antigravity-cli` root, the `--app_data_dir=antigravity`
-    /// root, and any other `--app_data_dir` name.
+    /// root, and any other `--app_data_dir` name; so do the trajectory
+    /// stores under an `antigravity*` root.
     #[test]
     fn test_infer_agent_type_antigravity_roots_and_transcripts() {
         for path in [
@@ -1413,6 +1420,10 @@ mod tests {
             // directory: both transcript names, not only the lossy one.
             "/home/user/.gemini/antigravity-cli/brain/c875e7a8-ca15-4b83-9e96-6498b7d3e0db/transcript.jsonl",
             "/home/user/.gemini/antigravity-cli/brain/c875e7a8-ca15-4b83-9e96-6498b7d3e0db/transcript_full.jsonl",
+            // A conversation with no transcript is read from its trajectory
+            // store, step by step and never as JSONL (FSA2m M4, M5).
+            "/home/user/.gemini/antigravity/conversations/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.db",
+            "/home/user/.gemini/antigravity-ide/conversations/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.pb",
         ] {
             assert_eq!(
                 infer_agent_type_from_path(Path::new(path)),
@@ -1422,7 +1433,10 @@ mod tests {
         }
         for path in [
             "/home/user/.gemini/antigravity/brain/x/.system_generated/logs/chunks.jsonl",
-            "/home/user/.gemini/antigravity/conversations/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.db",
+            // Not conversations: the summary store, and a store outside a
+            // `conversations/` directory.
+            "/home/user/.gemini/antigravity/conversation_summaries.db",
+            "/home/user/elsewhere/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.db",
         ] {
             assert!(
                 matches!(

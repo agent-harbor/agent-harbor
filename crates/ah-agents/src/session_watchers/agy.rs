@@ -30,8 +30,12 @@
 //! to tail.
 //!
 //! The authoritative store is `conversations/<id>.db` (SQLite holding
-//! undocumented protobuf blobs); we deliberately parse the plain-text
-//! transcripts instead. See
+//! protobuf step messages), or the IDE's sealed `conversations/<id>.pb`. A
+//! conversation with a transcript is read from the transcript, and its
+//! database is consulted only for a call the transcript lost. A conversation
+//! with only a store is read from the store: [`crate::agy_session::trajectory`]
+//! renders each step as the transcript record the mirror would hold, so one
+//! parser converts both. See
 //! [`docs/research/AntiGravity-Session-File-Format.md`] for the full derivation.
 //!
 //! # Entry Format
@@ -48,13 +52,16 @@
 //!
 //! * `tool_calls[].args` values are **JSON-encoded strings** (double-encoded),
 //!   so each value is decoded once before being surfaced.
-//! * There is **no native tool-call id**. Correlation is positional, so we
-//!   synthesize `agy:<step_index>:<ordinal>` as the tool id and pair each
-//!   tool-result entry with the most recent pending call.
+//! * There is **no native tool-call id** in a transcript. Correlation is
+//!   positional, so we synthesize `agy:<step_index>:<ordinal>` as the tool id
+//!   and pair each tool-result entry with the oldest pending call of the
+//!   latest planner step. A store names its calls, and its IDs are used as
+//!   they are.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
@@ -69,6 +76,8 @@ use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
     SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
 };
+use crate::agy_session::source::database_of_transcript;
+use crate::agy_session::trajectory::{self, AgyStoreKind};
 
 /// Build the positional tool id used to correlate a call with its result.
 ///
@@ -126,30 +135,234 @@ fn decode_tool_args(args: Option<&Value>) -> Value {
     Value::Object(decoded)
 }
 
+/// The step types `agy` writes for the result of a tool call. `agy` names
+/// them after the tool that ran rather than tagging them with a shared
+/// "result" type, so the set is closed and kept in sync with the research
+/// doc. A trajectory store also names the call a step answers
+/// (`tool_call`), which makes any step type a result; see
+/// [`AntiGravitySessionWatcher`].
+const TOOL_RESULT_TYPES: &[&str] = &[
+    "VIEW_FILE",
+    "RUN_COMMAND",
+    "GREP_SEARCH",
+    "CODE_ACTION",
+    "LIST_DIRECTORY",
+    "FIND",
+    "SEARCH_WEB",
+    "READ_URL_CONTENT",
+    "INVOKE_SUBAGENT",
+    "GENERIC",
+];
+
+/// Why the converter deliberately projects an AntiGravity step to no event.
+///
+/// Each is a documented skip, so `ah session-file audit` can tell a record
+/// skipped by design from a lost one
+/// (`docs/research/AntiGravity-Session-File-Format.md`, "Steps that convert
+/// to no event"). `SYSTEM_MESSAGE`, `CHECKPOINT` and `ERROR_MESSAGE` also
+/// project to nothing; their decision belongs to FSA2's class 10 and they
+/// are not named here yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AntiGravityNoEventReason {
+    /// `CONVERSATION_HISTORY`: the digest of *other*, earlier conversations
+    /// `agy` injects as context. It is not a turn of this conversation, and
+    /// indexing it would make this session match the other sessions' text.
+    PriorConversationDigest,
+    /// `EPHEMERAL_MESSAGE`, `KNOWLEDGE_ARTIFACTS`, `DIRECTORY_RULES`: context
+    /// the harness injects for one model call (reminders, knowledge items,
+    /// rule files), not a turn.
+    InjectedContext,
+    /// A user, planner or question step with no text and no calls: a step
+    /// whose content was cleared (`status` `CLEARED`) or never generated.
+    EmptyStep,
+    /// `CODE_ACKNOWLEDGEMENT` without written feedback: the user accepted or
+    /// rejected an edit in the IDE; the decision has no text to convert.
+    CodeAcknowledgement,
+}
+
+impl AntiGravityNoEventReason {
+    /// A stable kebab-case name, for reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PriorConversationDigest => "prior-conversation-digest",
+            Self::InjectedContext => "injected-context",
+            Self::EmptyStep => "empty-step",
+            Self::CodeAcknowledgement => "code-acknowledgement",
+        }
+    }
+}
+
+/// A string field of a record that holds more than whitespace.
+fn text_field<'a>(record: &'a Value, key: &str) -> Option<&'a str> {
+    record.get(key).and_then(Value::as_str).filter(|text| !text.trim().is_empty())
+}
+
+/// The call a store record says its step answers (`tool_call` with a name).
+fn answered_call(record: &Value) -> Option<&Value> {
+    record.get("tool_call").filter(|call| text_field(call, "name").is_some())
+}
+
+/// Where the trajectory a watcher reads comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// `transcript_full.jsonl` or `transcript.jsonl`, tailed line by line.
+    Transcript,
+    /// A trajectory store, whose steps are rendered as transcript records
+    /// ([`trajectory`]).
+    Store(AgyStoreKind),
+}
+
+/// The conversation database consulted for calls a transcript lost.
+#[derive(Debug, Default)]
+enum DatabaseLookup {
+    /// Not looked for yet.
+    #[default]
+    Unresolved,
+    /// No database next to the transcript, or it could not be opened.
+    Unavailable,
+    Open(rusqlite::Connection),
+}
+
+/// Per-file state of the conversion: which calls are still waiting for the
+/// step that answers them.
+#[derive(Debug, Default)]
+struct PairingState {
+    /// `(step index, call ID)` of every call announced and not yet answered,
+    /// in order.
+    pending: Vec<(Option<u64>, String)>,
+    /// Every call ID announced so far.
+    announced: HashSet<String>,
+    /// The step index of the latest `PLANNER_RESPONSE`, whatever it holds:
+    /// the step whose calls a result without a call ID answers. `None`
+    /// before the first planner step.
+    latest_planner: Option<Option<u64>>,
+    database: DatabaseLookup,
+}
+
+impl PairingState {
+    /// Take the call a result step without a call ID answers: the oldest
+    /// pending call of the latest planner step. `agy` answers a planner
+    /// step's calls in call order, right after it. A call an earlier planner
+    /// step left unanswered (a command still running, a call cancelled) never
+    /// takes a later step's result: when the latest planner step announced no
+    /// call that is still pending (its content was cleared, FSA2m class M9),
+    /// there is none to take.
+    fn take_positional(&mut self) -> Option<String> {
+        let latest = self.latest_planner?;
+        let position = self.pending.iter().position(|(step, _)| *step == latest)?;
+        Some(self.pending.remove(position).1)
+    }
+
+    /// Mark `id` answered.
+    fn answer(&mut self, id: &str) {
+        if let Some(position) = self.pending.iter().position(|(_, pending)| pending == id) {
+            self.pending.remove(position);
+        }
+    }
+
+    /// The conversation database next to `transcript`, opened once.
+    fn database(&mut self, transcript: &Path) -> Option<&rusqlite::Connection> {
+        if matches!(self.database, DatabaseLookup::Unresolved) {
+            self.database = database_of_transcript(transcript)
+                .and_then(|db| trajectory::open_database(&db).ok())
+                .map_or(DatabaseLookup::Unavailable, DatabaseLookup::Open);
+        }
+        match &self.database {
+            DatabaseLookup::Open(conn) => Some(conn),
+            _ => None,
+        }
+    }
+}
+
 /// AntiGravity CLI session file watcher.
 ///
-/// Monitors one transcript (`transcript_full.jsonl` or `transcript.jsonl`)
-/// and emits [`SessionFileEvent`]s for user messages, assistant text, tool
-/// calls, and tool results.
+/// Monitors one transcript (`transcript_full.jsonl` or `transcript.jsonl`),
+/// or one trajectory store (`conversations/<id>.db`, or the IDE's sealed
+/// `conversations/<id>.pb`, whose steps it renders as transcript records,
+/// [`trajectory`]), and emits [`SessionFileEvent`]s for user messages,
+/// assistant text, tool calls, and tool results.
+///
+/// # Pairing a call with its result
+///
+/// A transcript names no call IDs: a result step answers the oldest pending
+/// call of the latest planner step, and both get the
+/// positional ID `agy:<planner step>:<ordinal>`. A store names them: a planner
+/// step's `tool_calls[].id`, and the `tool_call` a tool step answers. A tool
+/// step whose call no planner step announced (the planner step's content was
+/// cleared, FSA2m class M9) yields the call from its own `tool_call` first.
+/// A transcript result with no pending call is looked up in the
+/// conversation database next to the transcript, which records the call on
+/// that step; only when neither has it is the result left without its call.
+/// A tool step whose `source` is `USER_EXPLICIT` (an edit or a terminal
+/// command the user ran in the IDE) answers no call: it converts to an
+/// execution of its own, named after the step type (`run_command`,
+/// `code_action`) with `args` `{"initiated_by": "user"}`.
 #[derive(Debug)]
 pub struct AntiGravitySessionWatcher {
     session_path: PathBuf,
+    source: Source,
     running: Arc<AtomicBool>,
     offset: Arc<AtomicU64>,
+    /// A store watcher has read every step the store held once.
+    store_read: Arc<AtomicBool>,
     /// Entries that failed to parse; see [`EntryParseFailures`].
     parse_failures: Arc<EntryParseFailures>,
+    pairing: Arc<Mutex<PairingState>>,
+    /// The source is read once as a complete source
+    /// ([`SessionFileWatcher::prepare_complete_read`]): a store that cannot
+    /// be read then ends the read instead of being retried on the next poll.
+    complete_read: bool,
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
 
 impl AntiGravitySessionWatcher {
-    /// Create a new AntiGravity session watcher for one transcript file.
+    /// Create a new AntiGravity session watcher for one transcript file or
+    /// trajectory store.
     pub fn new(session_path: PathBuf) -> Self {
+        let source = AgyStoreKind::of_path(&session_path).map_or(Source::Transcript, Source::Store);
         Self {
             session_path,
+            source,
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
+            store_read: Arc::new(AtomicBool::new(false)),
             parse_failures: EntryParseFailures::new(),
+            pairing: Arc::new(Mutex::new(PairingState::default())),
+            complete_read: false,
             shutdown_tx: None,
+        }
+    }
+
+    /// Why the converter projects `record` to no event by design, or `None`
+    /// when it converts the record or does not say
+    /// ([`AntiGravityNoEventReason`]). Depends only on the record.
+    pub fn no_event_reason(record: &Value) -> Option<AntiGravityNoEventReason> {
+        let kind = record.get("type").and_then(Value::as_str)?;
+        if answered_call(record).is_some() {
+            return None;
+        }
+        match kind {
+            "CONVERSATION_HISTORY" => Some(AntiGravityNoEventReason::PriorConversationDigest),
+            "EPHEMERAL_MESSAGE" | "KNOWLEDGE_ARTIFACTS" | "DIRECTORY_RULES" => {
+                Some(AntiGravityNoEventReason::InjectedContext)
+            }
+            "CODE_ACKNOWLEDGEMENT" if text_field(record, "content").is_none() => {
+                Some(AntiGravityNoEventReason::CodeAcknowledgement)
+            }
+            "USER_INPUT" | "ASK_QUESTION" if text_field(record, "content").is_none() => {
+                Some(AntiGravityNoEventReason::EmptyStep)
+            }
+            "PLANNER_RESPONSE"
+                if text_field(record, "content").is_none()
+                    && text_field(record, "thinking").is_none()
+                    && record
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_none_or(|calls| calls.is_empty()) =>
+            {
+                Some(AntiGravityNoEventReason::EmptyStep)
+            }
+            _ => None,
         }
     }
 
@@ -157,7 +370,8 @@ impl AntiGravitySessionWatcher {
     ///
     /// Exposed so the session writer's round-trip test can assert that what AH
     /// writes is what AH reads back — the property that actually matters for
-    /// session forking, and the one a writer-only test cannot check.
+    /// session forking, and the one a writer-only test cannot check. Lines
+    /// parsed through one watcher share its call pairing.
     pub fn parse_entry_for_test(
         &self,
         line_offset: u64,
@@ -166,7 +380,8 @@ impl AntiGravitySessionWatcher {
         self.parse_entry(line_offset, json_line)
     }
 
-    /// Parse a transcript line into one or more events.
+    /// Parse a transcript line (or a rendered store record) into zero or
+    /// more events.
     fn parse_entry(
         &self,
         line_offset: u64,
@@ -178,15 +393,51 @@ impl AntiGravitySessionWatcher {
                 message: format!("Failed to parse AntiGravity transcript entry: {e}"),
             })?;
 
+        let entries = {
+            let mut pairing = self.pairing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.convert_record(&value, &mut pairing)
+        };
+
+        // The step's own time, so the AHR and the index keep when it
+        // happened rather than when it was read.
+        let created_at = value
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+            .map(|stamp| stamp.with_timezone(&chrono::Utc));
+
+        let mut file_events = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let event_id = format!("agy-{}", Uuid::new_v4());
+            let mut event =
+                SessionFileEvent::new(event_id, entry, line_offset, AgentType::AntiGravity);
+            event.raw_json = Some(json_line.to_string());
+            if let Some(created_at) = created_at {
+                event.detected_at = created_at;
+            }
+            file_events.push(event);
+        }
+
+        Ok(file_events)
+    }
+
+    /// The entries one record converts to, advancing the call pairing.
+    fn convert_record(&self, value: &Value, pairing: &mut PairingState) -> Vec<SessionEntryType> {
         let entry_type = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let step_index = value.get("step_index").and_then(Value::as_u64);
 
-        let events = match entry_type {
+        // A store record that answers a call: a result, whatever the step's
+        // type (an `ERROR_MESSAGE` that answers a call is its failure).
+        if let Some(call) = answered_call(value) {
+            return Self::answer_recorded_call(value, call, step_index, pairing);
+        }
+
+        match entry_type {
             // The only user-authored entry type. `content` is an envelope, not
             // the raw prompt, so unwrap `<USER_REQUEST>` and drop the trailing
             // `<ADDITIONAL_METADATA>` block (wall clock, workspace listing) —
             // otherwise a forked session replays a stale clock as user intent.
-            "USER_INPUT" => match value.get("content").and_then(|v| v.as_str()) {
+            "USER_INPUT" => match text_field(value, "content") {
                 Some(content) => vec![SessionEntryType::UserMessage {
                     content: extract_user_request(content).to_string(),
                 }],
@@ -194,22 +445,20 @@ impl AntiGravitySessionWatcher {
             },
 
             // The assistant turn: prose in `content`, reasoning in `thinking`,
-            // and zero or more calls in `tool_calls`.
+            // and zero or more calls in `tool_calls`. One whose content was
+            // cleared converts to nothing (`EmptyStep`).
             "PLANNER_RESPONSE" => {
+                pairing.latest_planner = Some(step_index);
                 let mut entries = Vec::new();
 
-                if let Some(thinking) =
-                    value.get("thinking").and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty())
-                {
+                if let Some(thinking) = text_field(value, "thinking") {
                     entries.push(SessionEntryType::AgentMessage {
                         content: thinking.to_string(),
                         is_thinking: true,
                     });
                 }
 
-                if let Some(content) =
-                    value.get("content").and_then(|v| v.as_str()).filter(|c| !c.trim().is_empty())
-                {
+                if let Some(content) = text_field(value, "content") {
                     entries.push(SessionEntryType::AgentMessage {
                         content: content.to_string(),
                         is_thinking: false,
@@ -218,44 +467,47 @@ impl AntiGravitySessionWatcher {
 
                 if let Some(tool_calls) = value.get("tool_calls").and_then(|v| v.as_array()) {
                     for (ordinal, tool_call) in tool_calls.iter().enumerate() {
+                        // A store names the call; a transcript does not, so
+                        // the ID is positional.
+                        let tool_id = text_field(tool_call, "id")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| synthetic_tool_id(step_index, ordinal));
+                        pairing.announced.insert(tool_id.clone());
+                        pairing.pending.push((step_index, tool_id.clone()));
                         entries.push(SessionEntryType::ToolUse {
                             tool_name: tool_call
                                 .get("name")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("unknown")
                                 .to_string(),
-                            // No native id exists; synthesize a positional one
-                            // so the result entry below can pair with it.
-                            tool_id: Some(synthetic_tool_id(step_index, ordinal)),
+                            tool_id: Some(tool_id),
                             args: decode_tool_args(tool_call.get("args")),
                         });
                     }
                 }
 
-                if entries.is_empty() {
-                    entries.push(SessionEntryType::Unknown {
-                        description: "PLANNER_RESPONSE with no content, thinking, or tool_calls"
-                            .to_string(),
-                    });
-                }
-
                 entries
             }
 
-            // Tool-result entries. `agy` names them after the tool that ran
-            // rather than tagging them with a shared "result" type, so the set
-            // is closed and must be kept in sync with the research spec.
-            "VIEW_FILE" | "RUN_COMMAND" | "GREP_SEARCH" | "CODE_ACTION" | "LIST_DIRECTORY"
-            | "FIND" | "SEARCH_WEB" | "READ_URL_CONTENT" | "INVOKE_SUBAGENT" | "GENERIC" => {
-                let content =
-                    value.get("content").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                vec![SessionEntryType::ToolResult {
-                    // Results carry no back-reference, so pair positionally
-                    // with the call emitted by the preceding PLANNER_RESPONSE.
-                    tool_id: synthetic_tool_id(step_index.map(|i| i.saturating_sub(1)), 0),
-                    content,
-                    is_error: false,
-                }]
+            // A tool step the user ran in the IDE (an edit, a terminal
+            // command): no model call announced it and none waits for it, so
+            // it is converted as an execution of its own.
+            kind if TOOL_RESULT_TYPES.contains(&kind)
+                && value.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT") =>
+            {
+                let tool_id = format!("{}:user", synthetic_tool_id(step_index, 0));
+                vec![
+                    SessionEntryType::ToolUse {
+                        tool_name: kind.to_ascii_lowercase(),
+                        tool_id: Some(tool_id.clone()),
+                        args: serde_json::json!({ "initiated_by": "user" }),
+                    },
+                    Self::tool_result(value, tool_id),
+                ]
+            }
+
+            kind if TOOL_RESULT_TYPES.contains(&kind) => {
+                self.answer_positional(value, step_index, pairing)
             }
 
             // SYSTEM-owned retry diagnostics do not identify a tool call and
@@ -266,7 +518,7 @@ impl AntiGravitySessionWatcher {
             // its contract has a dedicated model-retry event.
             "ERROR_MESSAGE" => Vec::new(),
 
-            "ASK_QUESTION" => match value.get("content").and_then(|v| v.as_str()) {
+            "ASK_QUESTION" => match text_field(value, "content") {
                 Some(content) => vec![SessionEntryType::AgentMessage {
                     content: content.to_string(),
                     is_thinking: false,
@@ -274,45 +526,245 @@ impl AntiGravitySessionWatcher {
                 None => Vec::new(),
             },
 
+            // The user's written feedback on an edit is a user turn; a bare
+            // accept or reject has no text (`CodeAcknowledgement`).
+            "CODE_ACKNOWLEDGEMENT" => match text_field(value, "content") {
+                Some(feedback) => vec![SessionEntryType::UserMessage {
+                    content: feedback.to_string(),
+                }],
+                None => Vec::new(),
+            },
+
             // Prompt scaffolding and context bookkeeping. These are real,
             // expected entry types — emitting `Unknown` for them would bury the
             // genuinely unrecognized ones under tens of thousands of events
-            // (SYSTEM_MESSAGE alone is 60% of a transcript).
-            "SYSTEM_MESSAGE" | "CHECKPOINT" | "CONVERSATION_HISTORY" => Vec::new(),
+            // (SYSTEM_MESSAGE alone is 60% of a transcript). The documented
+            // reasons are [`AntiGravityNoEventReason`].
+            "SYSTEM_MESSAGE"
+            | "CHECKPOINT"
+            | "CONVERSATION_HISTORY"
+            | "EPHEMERAL_MESSAGE"
+            | "KNOWLEDGE_ARTIFACTS"
+            | "DIRECTORY_RULES" => Vec::new(),
 
             other => vec![SessionEntryType::Unknown {
                 description: format!("Unknown AntiGravity transcript type: {other}"),
             }],
-        };
-
-        let mut file_events = Vec::with_capacity(events.len());
-        for entry in events {
-            let event_id = format!("agy-{}", Uuid::new_v4());
-            let mut event =
-                SessionFileEvent::new(event_id, entry, line_offset, AgentType::AntiGravity);
-            event.raw_json = Some(json_line.to_string());
-            file_events.push(event);
         }
-
-        Ok(file_events)
     }
 
-    async fn watch_loop(
-        session_path: PathBuf,
-        running: Arc<AtomicBool>,
-        offset: Arc<AtomicU64>,
-        parse_failures: Arc<EntryParseFailures>,
+    /// A result step of a store, which names the call it answers: the call
+    /// first when no planner step announced it, then the result.
+    fn answer_recorded_call(
+        value: &Value,
+        call: &Value,
+        step_index: Option<u64>,
+        pairing: &mut PairingState,
+    ) -> Vec<SessionEntryType> {
+        let tool_id = text_field(call, "id")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}:answered", synthetic_tool_id(step_index, 0)));
+        let mut entries = Vec::new();
+        if pairing.announced.insert(tool_id.clone()) {
+            entries.push(SessionEntryType::ToolUse {
+                tool_name: text_field(call, "name").unwrap_or("unknown").to_string(),
+                tool_id: Some(tool_id.clone()),
+                args: decode_tool_args(call.get("args")),
+            });
+        } else {
+            pairing.answer(&tool_id);
+        }
+        entries.push(Self::tool_result(value, tool_id));
+        entries
+    }
+
+    /// A transcript result step, which names no call: it answers the call
+    /// [`PairingState::take_positional`] picks; with none pending, the call
+    /// the conversation database records on this step; with neither, it is a
+    /// result without its call, kept under the positional ID of the step
+    /// before it.
+    fn answer_positional(
+        &self,
+        value: &Value,
+        step_index: Option<u64>,
+        pairing: &mut PairingState,
+    ) -> Vec<SessionEntryType> {
+        if let Some(tool_id) = pairing.take_positional() {
+            return vec![Self::tool_result(value, tool_id)];
+        }
+        let recorded = match (self.source, step_index) {
+            (Source::Transcript, Some(index)) => pairing
+                .database(&self.session_path)
+                .and_then(|conn| trajectory::recorded_tool_call(conn, index).ok().flatten()),
+            _ => None,
+        };
+        if let Some(call) = recorded {
+            let tool_id = format!("{}:recorded", synthetic_tool_id(step_index, 0));
+            pairing.announced.insert(tool_id.clone());
+            return vec![
+                SessionEntryType::ToolUse {
+                    tool_name: text_field(&call, "name").unwrap_or("unknown").to_string(),
+                    tool_id: Some(tool_id.clone()),
+                    args: decode_tool_args(call.get("args")),
+                },
+                Self::tool_result(value, tool_id),
+            ];
+        }
+        vec![Self::tool_result(
+            value,
+            synthetic_tool_id(step_index.map(|i| i.saturating_sub(1)), 0),
+        )]
+    }
+
+    /// The result entry of a step: its `content`, an error when the step
+    /// failed (a store's `error`, or status `ERROR`).
+    fn tool_result(value: &Value, tool_id: String) -> SessionEntryType {
+        let error = text_field(value, "error");
+        let failed = error.is_some()
+            || value.get("status").and_then(Value::as_str) == Some("ERROR")
+            || value.get("type").and_then(Value::as_str) == Some("ERROR_MESSAGE");
+        let content = match (text_field(value, "content"), error) {
+            (Some(content), _) => content.to_string(),
+            (None, Some(error)) => error.to_string(),
+            (None, None) => String::new(),
+        };
+        SessionEntryType::ToolResult {
+            tool_id,
+            content,
+            is_error: failed,
+        }
+    }
+
+    /// Read a trajectory store's steps from `next_index` on, rendered, in
+    /// order. A `.pb` is re-read whole (it is rewritten whole); a `.db` is
+    /// queried for the new rows.
+    fn read_store_steps(
+        path: &Path,
+        kind: AgyStoreKind,
+        next_index: u64,
+    ) -> Result<Vec<trajectory::AgyStoreRecord>, trajectory::AgyStoreError> {
+        let read = match kind {
+            AgyStoreKind::Database => trajectory::read_database(path, next_index)?,
+            AgyStoreKind::Protobuf => trajectory::read_protobuf(path)?,
+        };
+        Ok(read
+            .records
+            .into_iter()
+            .filter(|record| record.step_index >= next_index)
+            .collect())
+    }
+
+    /// The watch loop of a trajectory store: poll the store, emit the steps
+    /// not seen yet, and mark the store read once a poll found nothing new.
+    /// `offset` is the index of the next step to read.
+    async fn watch_store_loop(
+        watcher: AntiGravitySessionWatcher,
+        kind: AgyStoreKind,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
     ) {
-        let watcher = AntiGravitySessionWatcher {
-            session_path: session_path.clone(),
-            running: running.clone(),
-            offset: offset.clone(),
-            parse_failures: Arc::clone(&parse_failures),
+        let running = watcher.running.clone();
+        let offset = watcher.offset.clone();
+        let path = watcher.session_path.clone();
+        let mut skip_existing = start_from_end;
+        loop {
+            if !running.load(Ordering::Relaxed) {
+                return;
+            }
+            if shutdown_rx.try_recv().is_ok() {
+                running.store(false, Ordering::Relaxed);
+                return;
+            }
+            let next_index = offset.load(Ordering::Relaxed);
+            let path_for_read = path.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                Self::read_store_steps(&path_for_read, kind, next_index)
+            })
+            .await;
+            match read {
+                Ok(Ok(records)) if records.is_empty() => {
+                    watcher.store_read.store(true, Ordering::Release);
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                }
+                Ok(Ok(records)) => {
+                    for record in records {
+                        let next = record.step_index.saturating_add(1);
+                        if !skip_existing {
+                            match watcher.parse_entry(record.step_index, &record.json) {
+                                Ok(events) => {
+                                    for event in events {
+                                        if event_tx.send(event).await.is_err() {
+                                            running.store(false, Ordering::Relaxed);
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(error) => watcher.parse_failures.record(
+                                    "AntiGravitySessionWatcher",
+                                    Some(record.step_index),
+                                    &error,
+                                ),
+                            }
+                        }
+                        offset.store(next, Ordering::Relaxed);
+                    }
+                    skip_existing = false;
+                }
+                Ok(Err(error)) if watcher.complete_read => {
+                    // Nobody writes a complete store, so a failed read (a
+                    // `.pb` that does not decrypt, a `.db` that does not
+                    // open) will fail again: end the read, which the reader
+                    // reports as incomplete, rather than retry it forever.
+                    warn!(
+                        "AntiGravitySessionWatcher: cannot read store {} during a complete read: \
+                         {error}",
+                        path.display()
+                    );
+                    running.store(false, Ordering::Relaxed);
+                    return;
+                }
+                Ok(Err(error)) => {
+                    // A live store may be mid-write or locked: retry.
+                    warn!(
+                        "AntiGravitySessionWatcher: cannot read store {}: {error}",
+                        path.display()
+                    );
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                }
+                Err(join_error) => {
+                    warn!("AntiGravitySessionWatcher: store read task failed: {join_error}");
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                }
+            }
+        }
+    }
+
+    /// A second handle on this watcher's state, for its watch task.
+    fn sibling(&self) -> Self {
+        Self {
+            session_path: self.session_path.clone(),
+            source: self.source,
+            running: Arc::clone(&self.running),
+            offset: Arc::clone(&self.offset),
+            store_read: Arc::clone(&self.store_read),
+            parse_failures: Arc::clone(&self.parse_failures),
+            pairing: Arc::clone(&self.pairing),
+            complete_read: self.complete_read,
             shutdown_tx: None,
-        };
+        }
+    }
+
+    async fn watch_loop(
+        watcher: AntiGravitySessionWatcher,
+        event_tx: mpsc::Sender<SessionFileEvent>,
+        mut shutdown_rx: mpsc::Receiver<()>,
+        start_from_end: bool,
+    ) {
+        let session_path = watcher.session_path.clone();
+        let running = watcher.running.clone();
+        let offset = watcher.offset.clone();
+        let parse_failures = Arc::clone(&watcher.parse_failures);
 
         let mut parser = IncrementalJsonlParser::new(0);
         let mut buffer = vec![0u8; 8192];
@@ -462,23 +914,26 @@ impl SessionFileWatcher for AntiGravitySessionWatcher {
         self.running.store(true, Ordering::Relaxed);
         self.shutdown_tx = Some(shutdown_tx);
 
-        let session_path = self.session_path.clone();
-        let running = self.running.clone();
-        let offset = self.offset.clone();
-        let parse_failures = self.parse_failures.clone();
-
-        tokio::spawn(async move {
-            Self::watch_loop(
-                session_path,
-                running,
-                offset,
-                parse_failures,
-                event_tx,
-                shutdown_rx,
-                start_from_end,
-            )
-            .await;
-        });
+        let watcher = self.sibling();
+        match self.source {
+            Source::Transcript => {
+                tokio::spawn(Self::watch_loop(
+                    watcher,
+                    event_tx,
+                    shutdown_rx,
+                    start_from_end,
+                ));
+            }
+            Source::Store(kind) => {
+                tokio::spawn(Self::watch_store_loop(
+                    watcher,
+                    kind,
+                    event_tx,
+                    shutdown_rx,
+                    start_from_end,
+                ));
+            }
+        }
 
         debug!(
             "AntiGravitySessionWatcher: Started watching {}",
@@ -513,8 +968,23 @@ impl SessionFileWatcher for AntiGravitySessionWatcher {
         self.offset.load(Ordering::Relaxed)
     }
 
+    /// A transcript is caught up at its end byte; a store once a poll found
+    /// no step it had not read (its offset is a step index, not a byte).
+    fn is_caught_up(&self) -> bool {
+        match self.source {
+            Source::Transcript => {
+                super::byte_offset_reached_end(&self.session_path, self.current_offset())
+            }
+            Source::Store(_) => self.store_read.load(Ordering::Acquire),
+        }
+    }
+
     fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
         Some(Arc::clone(&self.parse_failures))
+    }
+
+    fn prepare_complete_read(&mut self) {
+        self.complete_read = true;
     }
 }
 
@@ -657,5 +1127,489 @@ mod tests {
             let events = watcher.parse_entry_for_test(0, &line).expect("parses");
             assert!(events.is_empty(), "{entry_type} must not emit an event");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // FSA2m classes M4, M5 and M9
+    // -----------------------------------------------------------------------
+
+    use crate::agy_session::trajectory::fixture::{
+        self as store_fixture, FixtureStep, source, status, step_type,
+    };
+
+    /// A per-test log under `target/test-logs/`, named after the test.
+    struct TestLog {
+        path: PathBuf,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/test-logs/antigravity-session-watcher");
+            std::fs::create_dir_all(&dir).expect("create test log directory");
+            let path = dir.join(format!(
+                "{name}-{}-{}.log",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            std::fs::write(&path, format!("{name}\n")).expect("create test log");
+            Self { path }
+        }
+
+        fn note(&self, line: impl AsRef<str>) {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .expect("open test log");
+            writeln!(file, "{}", line.as_ref()).expect("write test log");
+        }
+
+        fn hint(&self) -> String {
+            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            format!("log={} ({size} bytes)", self.path.display())
+        }
+    }
+
+    const M9_TRANSCRIPT: &str =
+        include_str!("../../tests/fixtures/antigravity/m9-cleared-planner.jsonl.fixture");
+
+    /// A short, comparable form of an entry.
+    fn summarize(entry: &SessionEntryType) -> String {
+        match entry {
+            SessionEntryType::UserMessage { content } => format!("user:{content}"),
+            SessionEntryType::AgentMessage {
+                content,
+                is_thinking,
+            } => format!(
+                "{}:{content}",
+                if *is_thinking { "thinking" } else { "agent" }
+            ),
+            SessionEntryType::ToolUse {
+                tool_name, tool_id, ..
+            } => format!("call:{tool_name}:{}", tool_id.as_deref().unwrap_or("-")),
+            SessionEntryType::ToolResult {
+                tool_id,
+                content,
+                is_error,
+            } => format!(
+                "result:{tool_id}:{content}:{}",
+                if *is_error { "error" } else { "ok" }
+            ),
+            SessionEntryType::SessionHeader { .. } => "header".to_string(),
+            SessionEntryType::Unknown { description } => format!("unknown:{description}"),
+        }
+    }
+
+    /// Read `path` once, completely, as `ah session-file` does.
+    async fn read_all(path: &Path) -> Vec<SessionFileEvent> {
+        let mut watcher = AntiGravitySessionWatcher::new(path.to_path_buf());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::session_watchers::read_complete_session_file(&mut watcher),
+        )
+        .await
+        .expect("the read finishes")
+        .expect("the read succeeds")
+    }
+
+    /// `<root>/brain/<id>/…/transcript_full.jsonl` holding `content`.
+    fn write_transcript(root: &Path, id: &str, content: &str) -> PathBuf {
+        let logs = crate::agy_session::source::logs_dir_of_brain_dir(&root.join("brain").join(id));
+        std::fs::create_dir_all(&logs).expect("create logs dir");
+        let transcript = logs.join("transcript_full.jsonl");
+        std::fs::write(&transcript, content).expect("write transcript");
+        transcript
+    }
+
+    /// The database steps of the M9 fixture: only step 5, the grep result
+    /// whose planner step was cleared, names its call.
+    fn m9_database_steps() -> Vec<FixtureStep> {
+        (0..7)
+            .map(|index| FixtureStep {
+                step_type: if index == 5 {
+                    step_type::GREP_SEARCH
+                } else {
+                    step_type::SYSTEM_MESSAGE
+                },
+                status: status::DONE,
+                source: source::MODEL,
+                created_at: 1_767_323_045 + index,
+                answers: (index == 5).then(|| {
+                    (
+                        "call-grep".to_string(),
+                        "grep_search".to_string(),
+                        r#"{"Query":"widget"}"#.to_string(),
+                    )
+                }),
+                ..FixtureStep::default()
+            })
+            .collect()
+    }
+
+    /// M9 (failed before the fix: the cleared planner step converted to
+    /// `Unknown`, and the grep result after it to an orphan): a planner step
+    /// whose content `agy` cleared converts to nothing, and the result of
+    /// the call it made pairs with the call the conversation database
+    /// records on the result's step.
+    #[tokio::test]
+    async fn m9_cleared_planner_steps_call_is_recovered_from_the_database() {
+        let log = TestLog::new("m9-cleared-planner-recovered");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("antigravity-cli");
+        let id = "71111111-2222-4333-8444-555555555555";
+        let transcript = write_transcript(&root, id, M9_TRANSCRIPT);
+        store_fixture::write_database(
+            &root.join("conversations").join(format!("{id}.db")),
+            id,
+            &m9_database_steps(),
+        );
+
+        let events = read_all(&transcript).await;
+        let summary: Vec<String> = events.iter().map(|e| summarize(&e.entry_type)).collect();
+        log.note(format!("{summary:#?}"));
+        assert_eq!(
+            summary,
+            vec![
+                "user:List the widgets",
+                "agent:Listing.",
+                "call:list_dir:agy:2:0",
+                "result:agy:2:0:a.txt\nb.txt:ok",
+                "call:grep_search:agy:5:0:recorded",
+                "result:agy:5:0:recorded:a.txt:1: widget:ok",
+                "agent:Two widgets.",
+            ],
+            "{}",
+            log.hint()
+        );
+        // The original step times are kept.
+        assert_eq!(
+            events[0].detected_at.to_rfc3339(),
+            "2026-01-02T03:04:05+00:00"
+        );
+    }
+
+    /// M9: without a database the transcript still converts, and the result
+    /// whose call was cleared is kept as a result without its call.
+    #[tokio::test]
+    async fn m9_without_a_database_the_result_is_kept_without_its_call() {
+        let log = TestLog::new("m9-cleared-planner-no-database");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transcript = write_transcript(
+            &dir.path().join("antigravity-cli"),
+            "81111111-2222-4333-8444-555555555555",
+            M9_TRANSCRIPT,
+        );
+        let events = read_all(&transcript).await;
+        let summary: Vec<String> = events.iter().map(|e| summarize(&e.entry_type)).collect();
+        log.note(format!("{summary:#?}"));
+        assert!(
+            summary.contains(&"result:agy:4:0:a.txt:1: widget:ok".to_string())
+                && !summary.iter().any(|entry| entry.starts_with("unknown:")),
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// M9: every step type that converts to nothing names its reason, and
+    /// the cleared planner step is one of them, not `Unknown`.
+    #[test]
+    fn m9_skipped_steps_name_their_reason() {
+        let log = TestLog::new("m9-skipped-steps-name-their-reason");
+        let reason = |line: &str| {
+            AntiGravitySessionWatcher::no_event_reason(&serde_json::from_str(line).unwrap())
+                .map(AntiGravityNoEventReason::as_str)
+        };
+        let lines: Vec<&str> = M9_TRANSCRIPT.lines().collect();
+        assert_eq!(reason(lines[1]), Some("prior-conversation-digest"));
+        assert_eq!(reason(lines[4]), Some("empty-step"));
+        assert_eq!(reason(lines[2]), None);
+        assert_eq!(
+            reason(
+                r#"{"step_index":9,"source":"SYSTEM","type":"EPHEMERAL_MESSAGE","status":"DONE"}"#
+            ),
+            Some("injected-context")
+        );
+        assert_eq!(
+            reason(
+                r#"{"step_index":9,"source":"USER_EXPLICIT","type":"CODE_ACKNOWLEDGEMENT","status":"DONE","accepted":true}"#
+            ),
+            Some("code-acknowledgement")
+        );
+        let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
+        let events = watcher.parse_entry_for_test(0, lines[4]).expect("parses");
+        log.note(format!("cleared planner step -> {} events", events.len()));
+        assert!(
+            events.is_empty(),
+            "a cleared planner step converts to nothing; {}",
+            log.hint()
+        );
+    }
+
+    /// A planner step with two calls: its results take the calls in order,
+    /// each under its own positional ID.
+    #[test]
+    fn results_take_a_multi_call_steps_calls_in_order() {
+        let log = TestLog::new("results-take-multi-call-steps-calls-in-order");
+        let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
+        let lines = [
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"view_file","args":{}},{"name":"grep_search","args":{}}]}"#,
+            r#"{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"x"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"VIEW_FILE","status":"DONE","content":"one"}"#,
+            r#"{"step_index":6,"source":"MODEL","type":"GREP_SEARCH","status":"DONE","content":"two"}"#,
+        ];
+        let summary: Vec<String> = lines
+            .iter()
+            .flat_map(|line| watcher.parse_entry_for_test(0, line).expect("parses"))
+            .map(|event| summarize(&event.entry_type))
+            .collect();
+        log.note(format!("{summary:#?}"));
+        assert_eq!(
+            summary,
+            vec![
+                "call:view_file:agy:3:0",
+                "call:grep_search:agy:3:1",
+                "result:agy:3:0:one:ok",
+                "result:agy:3:1:two:ok",
+            ],
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// A result after a cleared planner step answers that step's lost call,
+    /// not a call an earlier planner step left pending (a command still
+    /// running): without a database it is kept without its call, and the
+    /// earlier call stays unanswered rather than taking a result that is not
+    /// its own.
+    #[test]
+    fn a_result_after_a_cleared_planner_step_takes_no_earlier_call() {
+        let log = TestLog::new("result-after-cleared-planner-takes-no-earlier-call");
+        let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
+        let lines = [
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"view_file","args":{}},{"name":"run_command","args":{}}]}"#,
+            r#"{"step_index":4,"source":"MODEL","type":"VIEW_FILE","status":"DONE","content":"one"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CLEARED"}"#,
+            r#"{"step_index":6,"source":"MODEL","type":"GREP_SEARCH","status":"DONE","content":"hit"}"#,
+        ];
+        let summary: Vec<String> = lines
+            .iter()
+            .flat_map(|line| watcher.parse_entry_for_test(0, line).expect("parses"))
+            .map(|event| summarize(&event.entry_type))
+            .collect();
+        log.note(format!("{summary:#?}"));
+        assert_eq!(
+            summary,
+            vec![
+                "call:view_file:agy:3:0",
+                "call:run_command:agy:3:1",
+                "result:agy:3:0:one:ok",
+                "result:agy:5:0:hit:ok",
+            ],
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// A complete read of a store that cannot be read (a `.pb` not sealed
+    /// with the language server's key) ends with an error instead of
+    /// retrying the store forever.
+    #[tokio::test]
+    async fn a_complete_read_of_an_undecryptable_store_fails_instead_of_waiting() {
+        let log = TestLog::new("complete-read-of-undecryptable-store");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pb = dir
+            .path()
+            .join("antigravity-ide")
+            .join("conversations")
+            .join("c1111111-2222-4333-8444-555555555555.pb");
+        std::fs::create_dir_all(pb.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&pb, [0x5a_u8; 96]).expect("write");
+        let mut watcher = AntiGravitySessionWatcher::new(pb);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::session_watchers::read_complete_session_file(&mut watcher),
+        )
+        .await;
+        log.note(format!("{result:?}"));
+        assert!(
+            matches!(result, Ok(Err(SessionWatcherError::Stopped))),
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// A tool step the user ran in the IDE answers no call; it is an
+    /// execution of its own, not an orphan.
+    #[test]
+    fn a_user_run_tool_step_is_its_own_execution() {
+        let log = TestLog::new("user-run-tool-step-is-its-own-execution");
+        let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
+        let line = r#"{"step_index":8,"source":"USER_EXPLICIT","type":"RUN_COMMAND","status":"DONE","content":"ls\na.txt"}"#;
+        let summary: Vec<String> = watcher
+            .parse_entry_for_test(0, line)
+            .expect("parses")
+            .iter()
+            .map(|event| summarize(&event.entry_type))
+            .collect();
+        log.note(format!("{summary:#?}"));
+        assert_eq!(
+            summary,
+            vec![
+                "call:run_command:agy:8:0:user",
+                "result:agy:8:0:user:ls\na.txt:ok"
+            ],
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// The conversation of the trajectory-store tests: a prompt, a planner
+    /// step with one call and its answer, a cleared planner step whose call
+    /// only its answer records, that answer, an injected digest, and a
+    /// sub-agent dispatch.
+    fn store_conversation() -> Vec<FixtureStep> {
+        let s = str::to_string;
+        vec![
+            FixtureStep {
+                step_type: step_type::USER_INPUT,
+                status: status::DONE,
+                source: source::USER_EXPLICIT,
+                created_at: 1_700_000_000,
+                user_query: Some(s("Find the widget")),
+                ..FixtureStep::default()
+            },
+            FixtureStep {
+                step_type: step_type::PLANNER_RESPONSE,
+                status: status::DONE,
+                source: source::MODEL,
+                created_at: 1_700_000_001,
+                planner: Some((
+                    s("Looking."),
+                    s("Where?"),
+                    vec![(
+                        s("call-1"),
+                        s("view_file"),
+                        s(r#"{"AbsolutePath":"/w/a.txt"}"#),
+                    )],
+                )),
+                ..FixtureStep::default()
+            },
+            FixtureStep {
+                step_type: step_type::VIEW_FILE,
+                status: status::DONE,
+                source: source::MODEL,
+                created_at: 1_700_000_002,
+                answers: Some((
+                    s("call-1"),
+                    s("view_file"),
+                    s(r#"{"AbsolutePath":"/w/a.txt"}"#),
+                )),
+                view_file: Some((s("file:///w/a.txt"), s("widget = 1"))),
+                ..FixtureStep::default()
+            },
+            FixtureStep {
+                step_type: step_type::PLANNER_RESPONSE,
+                status: status::CLEARED,
+                source: source::MODEL,
+                created_at: 1_700_000_003,
+                ..FixtureStep::default()
+            },
+            FixtureStep {
+                step_type: step_type::RUN_COMMAND,
+                status: status::DONE,
+                source: source::MODEL,
+                created_at: 1_700_000_004,
+                answers: Some((s("call-2"), s("run_command"), s(r#"{"CommandLine":"ls"}"#))),
+                run_command: Some((s("ls"), s("a.txt"), 0)),
+                ..FixtureStep::default()
+            },
+            FixtureStep {
+                step_type: step_type::CONVERSATION_HISTORY,
+                status: status::DONE,
+                source: source::SYSTEM,
+                created_at: 1_700_000_005,
+                conversation_history: Some(s("digest of an earlier conversation")),
+                ..FixtureStep::default()
+            },
+            FixtureStep {
+                step_type: step_type::INVOKE_SUBAGENT,
+                status: status::DONE,
+                source: source::MODEL,
+                created_at: 1_700_000_006,
+                answers: Some((s("call-3"), s("invoke_subagent"), s(r#"{"Name":"helper"}"#))),
+                invoke_subagent: Some((
+                    s("helper"),
+                    s("Check b.txt"),
+                    vec![s("91111111-2222-4333-8444-555555555555")],
+                )),
+                ..FixtureStep::default()
+            },
+        ]
+    }
+
+    /// The events every store test expects of [`store_conversation`].
+    fn expected_store_events() -> Vec<String> {
+        [
+            "user:Find the widget",
+            "thinking:Where?",
+            "agent:Looking.",
+            "call:view_file:call-1",
+            "result:call-1:file:///w/a.txt\nwidget = 1:ok",
+            "call:run_command:call-2",
+            "result:call-2:ls\na.txt\nExit code: 0:ok",
+            "call:invoke_subagent:call-3",
+            "result:call-3:helper\nCheck b.txt\nSub-agent conversation: \
+             91111111-2222-4333-8444-555555555555:ok",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    }
+
+    /// M5 (failed before the fix: a `.db` was refused as a transcript): a
+    /// conversation with only its database converts from the database, with
+    /// the store's call IDs, the cleared planner step's call taken from its
+    /// answer, and the original step times.
+    #[tokio::test]
+    async fn m5_a_database_only_conversation_converts_from_its_steps() {
+        let log = TestLog::new("m5-database-only");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = "a1111111-2222-4333-8444-555555555555";
+        let db = dir.path().join("antigravity").join("conversations").join(format!("{id}.db"));
+        store_fixture::write_database(&db, id, &store_conversation());
+
+        let events = read_all(&db).await;
+        let summary: Vec<String> = events.iter().map(|e| summarize(&e.entry_type)).collect();
+        log.note(format!("{summary:#?}"));
+        assert_eq!(summary, expected_store_events(), "{}", log.hint());
+        assert_eq!(events[0].detected_at.timestamp(), 1_700_000_000);
+        // Each event carries the rendered step it came from.
+        assert!(events.iter().all(|event| {
+            event
+                .raw_json
+                .as_deref()
+                .is_some_and(|raw| raw.contains("\"record_origin\":\"conversation-database\""))
+        }));
+    }
+
+    /// M4 (failed before the fix: a `.pb` was never read): the IDE's sealed
+    /// trajectory converts like a database.
+    #[tokio::test]
+    async fn m4_a_sealed_ide_trajectory_converts_from_its_steps() {
+        let log = TestLog::new("m4-sealed-trajectory");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = "b1111111-2222-4333-8444-555555555555";
+        let pb = dir
+            .path()
+            .join("antigravity-ide")
+            .join("conversations")
+            .join(format!("{id}.pb"));
+        store_fixture::write_protobuf(&pb, id, Some("file:///w"), &store_conversation());
+
+        let events = read_all(&pb).await;
+        let summary: Vec<String> = events.iter().map(|e| summarize(&e.entry_type)).collect();
+        log.note(format!("{summary:#?}"));
+        assert_eq!(summary, expected_store_events(), "{}", log.hint());
     }
 }
