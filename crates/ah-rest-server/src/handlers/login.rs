@@ -167,72 +167,60 @@ async fn create_login_request_inner(
 }
 
 /// The hard-credential enrollment intent captured at raise time, persisted as a
-/// request-scoped sidecar and consumed by the completion driver.
+/// request-scoped sidecar and consumed by the completion drivers
+/// (`ah_credentials::enrollment::complete_login_enrollment`, M17).
 ///
-/// See `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.4–1.5.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
-pub struct EnrollmentIntent {
-    pub request_id: String,
-    pub provider: String,
-    pub profile_path: String,
-    pub owner: String,
-    pub purpose: LoginPurpose,
-    pub autonomy: LoginAutonomy,
-    pub enroll: Vec<EnrollFactor>,
-}
+/// The sidecar schema is owned by `ah-credentials` so the writer here and the
+/// drivers there cannot drift; see
+/// `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.4–1.5.
+pub use ah_credentials::enrollment::EnrollmentIntent;
 
-impl EnrollmentIntent {
-    /// Whether this intent asks for anything beyond a plain session-only login.
-    pub fn is_actionable(&self) -> bool {
-        self.purpose != LoginPurpose::SessionOnly
-            || self.autonomy != LoginAutonomy::HumanAlways
-            || !self.enroll.is_empty()
+/// The `ah-credentials` intent of a create request (the contract enums map
+/// one-to-one onto the enrollment enums and `AutonomyLevel`).
+fn enrollment_intent_of(
+    record: &LoginRequestRecord,
+    request: &CreateLoginRequest,
+) -> EnrollmentIntent {
+    use ah_credentials::enrollment::{EnrollFactor as Factor, EnrollPurpose};
+    use ah_credentials::two_factor::AutonomyLevel;
+    EnrollmentIntent {
+        request_id: record.id.0.to_string(),
+        provider: record.provider.clone(),
+        account: String::new(),
+        profile_path: record.profile_path.clone(),
+        owner: record.owner.clone().unwrap_or_default(),
+        purpose: match request.purpose {
+            LoginPurpose::SessionOnly => EnrollPurpose::SessionOnly,
+            LoginPurpose::PersistentAccount => EnrollPurpose::PersistentAccount,
+            LoginPurpose::MintIssuedToken => EnrollPurpose::MintIssuedToken,
+        },
+        autonomy: match request.autonomy {
+            LoginAutonomy::HumanAlways => AutonomyLevel::HumanAlways,
+            LoginAutonomy::StoredFactors => AutonomyLevel::StoredFactors,
+            LoginAutonomy::PlusEmail => AutonomyLevel::PlusEmail,
+            LoginAutonomy::PlusSms => AutonomyLevel::PlusSms,
+        },
+        enroll: request
+            .enroll
+            .iter()
+            .map(|factor| match factor {
+                EnrollFactor::Passkey => Factor::Passkey,
+                EnrollFactor::Totp => Factor::Totp,
+                EnrollFactor::EmailChannel => Factor::EmailChannel,
+            })
+            .collect(),
     }
-}
-
-/// On-disk path for a request's enrollment-intent sidecar (alongside the surface
-/// registry). Returns `None` for a `request_id` that could escape the directory.
-fn enrollment_intent_path(request_id: &str) -> Option<std::path::PathBuf> {
-    if request_id.is_empty()
-        || request_id
-            .chars()
-            .any(|c| c == '/' || c == '\\' || c == std::path::MAIN_SEPARATOR || c == '\0')
-        || request_id == ".."
-        || request_id == "."
-    {
-        return None;
-    }
-    Some(
-        ah_domain_types::login_surface::registry_dir()
-            .join(format!("login-enrollment-{request_id}.json")),
-    )
 }
 
 /// Persist the enrollment intent for a freshly-created request (best-effort).
 fn persist_enrollment_intent(record: &LoginRequestRecord, request: &CreateLoginRequest) {
-    let intent = EnrollmentIntent {
-        request_id: record.id.0.to_string(),
-        provider: record.provider.clone(),
-        profile_path: record.profile_path.clone(),
-        owner: record.owner.clone().unwrap_or_default(),
-        purpose: request.purpose,
-        autonomy: request.autonomy,
-        enroll: request.enroll.clone(),
-    };
+    let intent = enrollment_intent_of(record, request);
     if !intent.is_actionable() {
         return; // plain session-only login — nothing to enroll
     }
-    let Some(path) = enrollment_intent_path(&intent.request_id) else {
-        return;
-    };
-    let Ok(json) = serde_json::to_string_pretty(&intent) else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    match std::fs::write(&path, json) {
-        Ok(()) => tracing::info!(
+    let dir = ah_credentials::enrollment::default_intent_dir();
+    match ah_credentials::enrollment::persist_intent(&dir, &intent) {
+        Ok(_) => tracing::info!(
             request_id = %intent.request_id,
             provider = %intent.provider,
             enroll = ?intent.enroll,
@@ -246,12 +234,10 @@ fn persist_enrollment_intent(record: &LoginRequestRecord, request: &CreateLoginR
     }
 }
 
-/// Load the enrollment intent for a request, if one was persisted. Used by the
-/// completion driver (H3) to decide what hard credentials to enroll.
+/// Load the enrollment intent for a request, if one was persisted.
 pub fn load_enrollment_intent(request_id: &str) -> Option<EnrollmentIntent> {
-    let path = enrollment_intent_path(request_id)?;
-    let data = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&data).ok()
+    let dir = ah_credentials::enrollment::default_intent_dir();
+    ah_credentials::enrollment::load_intent(&dir, request_id).ok().flatten()
 }
 
 /// Build the `ah desktop login-session` argument vector that provisions the
@@ -1107,7 +1093,6 @@ mod login_capabilities_tests {
 /// terminal state is rejected with a `400 Bad Request`.
 pub async fn transition_login_request(
     Extension(tenant_ctx): Extension<TenantContext>,
-    principal: Option<Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>>,
     State(state): State<AppState>,
     Path(login_id): Path<String>,
     Json(request): Json<TransitionLoginRequest>,
@@ -1149,51 +1134,23 @@ pub async fn transition_login_request(
     // unblocks by long-polling this record's status (the M1 gateway wait), so it
     // needs no delivery. `Withdrawn` / `Expired` do not resume: the requester
     // observes them as a clean failure.
+    //
+    // Credential-Automation M17: a completed login whose request recorded a
+    // hard-credential enrollment intent keeps that intent for the enrollment
+    // drivers. They run on the host that holds the account's Agent Browser
+    // Profile and fleet vault — `ah credentials enroll --request <id>` — in
+    // a window the developer sees, not inside this handler: the server holds
+    // neither the vault passphrase nor a display the developer watches
+    // (`specs/Hard-Credential-Enrollment-and-Transfer.md` § 1.5.1). The
+    // response names the command; it never carries a credential.
+    let mut enrollment_pending = false;
     if matches!(record.status, DbLoginStatus::Completed) {
-        if let Some(credentials) = state.credentials.as_ref() {
-            let user_id = principal
-                .and_then(|Extension(p)| p.user_id)
-                .unwrap_or_else(|| "local-operator".to_string());
-            let owner = crate::credentials_provider::CredentialOwner {
-                tenant: tenant_ctx.org_id().as_str().to_string(),
-                user_id,
-            };
-            let (factors, mint_token) = match load_enrollment_intent(&login_id) {
-                Some(intent) => {
-                    let autonomy = match intent.autonomy {
-                        LoginAutonomy::HumanAlways => "human-always",
-                        LoginAutonomy::StoredFactors => "stored-factors",
-                        LoginAutonomy::PlusEmail => "plus-email",
-                        LoginAutonomy::PlusSms => "plus-sms",
-                    };
-                    let mapped = intent
-                        .enroll
-                        .iter()
-                        .map(|f| {
-                            let kind = match f {
-                                EnrollFactor::Passkey => "passkey",
-                                EnrollFactor::Totp => "totp",
-                                EnrollFactor::EmailChannel => "email_channel",
-                            };
-                            (kind.to_string(), autonomy.to_string())
-                        })
-                        .collect();
-                    (
-                        mapped,
-                        matches!(intent.purpose, LoginPurpose::MintIssuedToken),
-                    )
-                }
-                None => (Vec::new(), false),
-            };
-            let _ = credentials
-                .enroll_from_login(
-                    &owner,
-                    &record.provider,
-                    &record.profile_path,
-                    factors,
-                    mint_token,
-                )
-                .await;
+        enrollment_pending = load_enrollment_intent(&record.id.0.to_string()).is_some();
+        if enrollment_pending {
+            tracing::info!(
+                request_id = %login_id,
+                "login completed; hard-credential enrollment awaits `ah credentials enroll`"
+            );
         }
         deliver_login_completion_to_session(&state, &record).await;
     }
@@ -1211,7 +1168,16 @@ pub async fn transition_login_request(
     Ok(Json(TransitionLoginResponse {
         id: record.id.0.to_string(),
         status: db_to_contract_status(&record.status),
-        message: Some(format!("Login request transitioned to {}", record.status)),
+        message: Some(if enrollment_pending {
+            format!(
+                "Login request transitioned to {}; to establish the requested hard credentials, \
+                 run `ah credentials enroll --request {}` where the account's browser profile \
+                 and vault live",
+                record.status, record.id.0
+            )
+        } else {
+            format!("Login request transitioned to {}", record.status)
+        }),
     }))
 }
 

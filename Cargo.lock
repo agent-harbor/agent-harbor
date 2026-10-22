@@ -1217,6 +1217,7 @@ dependencies = [
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
+ "ah-authenticator",
  "ah-automation-sessions",
  "ah-background-proc",
  "ah-bot-manager",

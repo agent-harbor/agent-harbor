@@ -596,6 +596,19 @@ pub enum CredentialCommands {
     /// See `specs/Email-Login-Link-Forwarding.md`.
     #[command(name = "email-forwarding", subcommand)]
     EmailForwarding(crate::credentials::email_forwarding::EmailForwardingCommands),
+    /// Establish the hard credentials a completed Add-account login asked
+    /// for (Credential-Automation M17): an AH-managed passkey created at the
+    /// provider and a TOTP seed captured from its authenticator setup — both
+    /// in a browser window over the account's Agent Browser Profile, sealed
+    /// in the vault — and the account's login mailbox. Consumes the login
+    /// request's recorded intent only when every credential was established.
+    /// Never prints a seed or key. See
+    /// `specs/Hard-Credential-Enrollment-and-Transfer.md` § 1.5.1.
+    Enroll {
+        /// The options (boxed: they make the variant large).
+        #[command(flatten)]
+        args: Box<crate::credentials::enroll::EnrollArgs>,
+    },
 }
 
 /// `ah credentials 2fa …` — unattended-authentication factor enrollment (M3).
@@ -1048,6 +1061,10 @@ impl CredentialsArgs {
                     self.json,
                 )
                 .await
+            }
+            CredentialCommands::Enroll { mut args } => {
+                args.json |= self.json;
+                crate::credentials::enroll::run_enroll(config, &credentials_config, *args).await
             }
             CredentialCommands::Verify {
                 account,

@@ -524,9 +524,11 @@ mod tests {
 
     #[test]
     fn refresh_grants_are_classified_by_their_refresh_token_in_both_encodings() {
+        // (request headers, request body, expected classification)
+        type Case<'a> = (&'a [(String, String)], &'a str, AuthRequest);
         let json = headers("application/json");
         let form = headers("application/x-www-form-urlencoded");
-        let cases: &[(&[(String, String)], &str, AuthRequest)] = &[
+        let cases: &[Case<'_>] = &[
             (
                 &json,
                 r#"{"client_id":"c","grant_type":"refresh_token","refresh_token":"ah-proxy-managed"}"#,

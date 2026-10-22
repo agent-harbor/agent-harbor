@@ -32,6 +32,7 @@
 //! crate.
 
 pub mod claude_login;
+pub mod enrollment;
 pub mod inference;
 pub mod live_secret;
 pub mod quarantine;
@@ -132,6 +133,9 @@ struct Inner {
     /// The usage-endpoint fixtures' script and call counts (Account Limits
     /// Dashboard AL8; [`crate::usage`]).
     usage: crate::usage::UsageState,
+    /// The hard-credential enrollment pages' sessions and pending setups
+    /// (Credential-Automation M17; [`crate::enrollment`]).
+    enrollment: crate::enrollment::EnrollmentState,
 }
 
 /// Shared, cheaply-cloneable server state.
@@ -152,6 +156,7 @@ impl AppState {
                 inference: crate::inference::InferenceState::default(),
                 soft_probe: crate::soft_probe::SoftProbeState::default(),
                 usage: crate::usage::UsageState::default(),
+                enrollment: crate::enrollment::EnrollmentState::default(),
             })),
         }
     }
@@ -347,6 +352,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/whoami", get(soft_probe::whoami))
         .route("/api/ceremonies", get(soft_probe::ceremonies))
+        // Hard-credential enrollment pages (Credential-Automation M17).
+        .merge(enrollment::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             soft_probe::count_login_ceremonies,

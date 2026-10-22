@@ -626,6 +626,9 @@ x509-parser = "0.16"
 # Account Limits AL4: `credentials_status` seeds the daemon database with the
 # store's own observation types.
 ah-account-limits = { workspace = true }
+# Credential-Automation M17: `credential_enrollment_m17` signs an assertion
+# with the passkey `ah credentials enroll` sealed, for the mock RP to verify.
+ah-authenticator = { workspace = true }
 # `live_anti_halting_record` runs the `ah-command-relay` BINARY and the
 # command-trace shim from the build directory; `testing::require_fresh`
 # refuses a stale one rather than letting the test pass vacuously.

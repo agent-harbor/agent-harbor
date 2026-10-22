@@ -226,6 +226,33 @@ impl SoftTokenCredential {
             public_key_sec1,
         })
     }
+
+    /// Adopt an existing ES256 (P-256) credential from its PKCS#8-DER private
+    /// key, deriving the SEC1-uncompressed public key from it.
+    ///
+    /// This is how a credential created by an *external* authenticator becomes
+    /// an AH-managed soft-token credential: the hard-credential enrollment
+    /// driver (Credential-Automation M17) lets a CDP virtual authenticator run
+    /// the provider's `navigator.credentials.create()` ceremony, exports the
+    /// new credential's private key (`WebAuthn.getCredentials`, which returns
+    /// it as PKCS#8), and adopts it here before sealing it in the vault.
+    ///
+    /// The key is validated by decoding it; a key that is not a P-256 PKCS#8
+    /// document is refused. The buffer is taken by value in a [`Zeroizing`]
+    /// wrapper so the caller's copy is the one that is wiped.
+    pub fn from_pkcs8_der(
+        private_key_pkcs8_der: Zeroizing<Vec<u8>>,
+    ) -> Result<Self, AuthenticatorError> {
+        let signing_key = SigningKey::from_pkcs8_der(&private_key_pkcs8_der).map_err(|e| {
+            AuthenticatorError::WebAuthn(format!("invalid P-256 PKCS#8 private key: {e}"))
+        })?;
+        let public_key_sec1 =
+            signing_key.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+        Ok(Self {
+            private_key_pkcs8_der,
+            public_key_sec1,
+        })
+    }
 }
 
 /// Construct the default production signer for the relying party `rp_id`,
