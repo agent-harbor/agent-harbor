@@ -34,12 +34,48 @@ pub(crate) fn resolve_preferred_binary(
     binary_name: &str,
     override_env_var: &str,
 ) -> ResolvedBinary {
+    resolve_preferred_binary_in(binary_name, &BinaryLookup::of_process(override_env_var))
+}
+
+/// What [`resolve_preferred_binary`] consults: the override variable's value,
+/// the real user home and `PATH`. Production reads them from the process
+/// ([`Self::of_process`]); tests hand them in, because the process
+/// environment is shared by every test of the crate, and a `PATH` narrowed to
+/// a test's stubs would break every other test's spawn of a bare `sh` meanwhile.
+#[derive(Clone, Debug)]
+struct BinaryLookup {
+    override_value: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    path: Option<std::ffi::OsString>,
+}
+
+impl BinaryLookup {
+    fn of_process(override_env_var: &str) -> Self {
+        Self {
+            override_value: std::env::var_os(override_env_var),
+            home: ah_core::resolve_real_user_home(),
+            path: std::env::var_os("PATH"),
+        }
+    }
+
+    /// Every executable named `binary_name` on [`Self::path`], in order.
+    fn which_all(&self, binary_name: &str) -> Vec<PathBuf> {
+        let Ok(cwd) = std::env::current_dir() else {
+            return Vec::new();
+        };
+        which::which_in_all(binary_name, self.path.as_ref(), cwd)
+            .map(Iterator::collect)
+            .unwrap_or_default()
+    }
+}
+
+fn resolve_preferred_binary_in(binary_name: &str, lookup: &BinaryLookup) -> ResolvedBinary {
     // 1. Explicit environment variable override takes highest priority.
-    if let Some(value) = std::env::var_os(override_env_var) {
+    if let Some(value) = &lookup.override_value {
         let value = value.to_string_lossy();
         let trimmed = value.trim();
         if !trimmed.is_empty() {
-            let expanded = expand_tilde(trimmed);
+            let expanded = expand_tilde(trimmed, lookup.home.as_deref());
             return ResolvedBinary {
                 path: expanded.to_string_lossy().to_string(),
                 source: ResolvedBinarySource::EnvOverride,
@@ -50,8 +86,8 @@ pub(crate) fn resolve_preferred_binary(
     // 2. Check user-preferred directories FIRST (e.g., ~/.local/bin, ~/.cargo/bin).
     //    This ensures locally-installed binaries are preferred over Nix devshell
     //    versions even when the Nix binary is on PATH.
-    if let Some(home) = ah_core::resolve_real_user_home() {
-        for candidate_dir in preferred_user_bin_dirs(&home) {
+    if let Some(home) = &lookup.home {
+        for candidate_dir in preferred_user_bin_dirs(home) {
             let candidate = candidate_dir.join(binary_name);
             if is_executable_candidate(&candidate) {
                 return ResolvedBinary {
@@ -77,7 +113,7 @@ pub(crate) fn resolve_preferred_binary(
     // 3. For Codex specifically, do version-aware PATH resolution to pick the
     //    highest version available (preferring non-Nix binaries when available).
     if binary_name.eq_ignore_ascii_case("codex") {
-        if let Some(path) = resolve_latest_codex_on_path(binary_name) {
+        if let Some(path) = resolve_latest_codex_on_path(binary_name, lookup) {
             return ResolvedBinary {
                 path,
                 source: ResolvedBinarySource::Path,
@@ -86,8 +122,11 @@ pub(crate) fn resolve_preferred_binary(
     }
 
     // 4. Fall back to standard PATH lookup.
-    let binary_path =
-        which::which(binary_name).ok().and_then(|p| p.to_str().map(|s| s.to_string()));
+    let binary_path = lookup
+        .which_all(binary_name)
+        .into_iter()
+        .next()
+        .and_then(|p| p.to_str().map(|s| s.to_string()));
     if let Some(path) = binary_path {
         return ResolvedBinary {
             path,
@@ -325,11 +364,11 @@ fn is_node_interpreter(path: &Path) -> bool {
         .is_some_and(|stem| stem.eq_ignore_ascii_case("node"))
 }
 
-fn resolve_latest_codex_on_path(binary_name: &str) -> Option<String> {
+fn resolve_latest_codex_on_path(binary_name: &str, lookup: &BinaryLookup) -> Option<String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
-    for candidate in which::which_all(binary_name).ok()? {
+    for candidate in lookup.which_all(binary_name) {
         if seen.insert(candidate.clone()) {
             candidates.push(candidate);
         }
@@ -456,15 +495,15 @@ fn preferred_user_bin_dirs(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
-fn expand_tilde(value: &str) -> PathBuf {
+fn expand_tilde(value: &str, home: Option<&Path>) -> PathBuf {
     if value == "~" {
-        if let Some(home) = ah_core::resolve_real_user_home() {
-            return home;
+        if let Some(home) = home {
+            return home.to_path_buf();
         }
     }
 
     if let Some(stripped) = value.strip_prefix("~/") {
-        if let Some(home) = ah_core::resolve_real_user_home() {
+        if let Some(home) = home {
             return home.join(stripped);
         }
     }
@@ -496,7 +535,6 @@ fn is_executable_candidate(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::EnvVarGuard;
     use std::io::Write;
     use std::time::SystemTime;
     use tempfile::TempDir;
@@ -557,16 +595,17 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(env)]
     fn uses_env_override_and_expands_tilde() {
         let (mut log, log_path) = create_test_log("uses_env_override_and_expands_tilde");
 
         let home = TempDir::new().expect("temp home");
-        let _home_guard = EnvVarGuard::set_home(home.path());
+        let lookup = BinaryLookup {
+            override_value: Some("~/bin/codex-custom".into()),
+            home: Some(home.path().to_path_buf()),
+            path: None,
+        };
 
-        let _override_guard = EnvVarGuard::set("AH_CODEX_BINARY", "~/bin/codex-custom");
-
-        let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        let resolved = resolve_preferred_binary_in("codex", &lookup);
         writeln!(log, "Resolved: {:?}", resolved).ok();
 
         let expected = home.path().join("bin").join("codex-custom");
@@ -586,14 +625,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(env)]
     fn codex_prefers_highest_version_on_path() {
         let (mut log, log_path) = create_test_log("codex_prefers_highest_version_on_path");
 
         let home = TempDir::new().expect("temp home");
-        let _home_guard = EnvVarGuard::set_home(home.path());
-        let _override_guard = EnvVarGuard::remove("AH_CODEX_BINARY");
-        let _nix_guard = EnvVarGuard::remove("IN_NIX_SHELL");
 
         let old_dir = TempDir::new().expect("old path dir");
         let old_codex = old_dir.path().join("codex");
@@ -606,9 +641,13 @@ mod tests {
         // Intentionally put the older Codex first in PATH to verify version-based
         // selection rather than first-hit ordering.
         let joined = std::env::join_paths([old_dir.path(), new_dir.path()]).expect("join PATH");
-        let _path_guard = EnvVarGuard::set("PATH", joined);
+        let lookup = BinaryLookup {
+            override_value: None,
+            home: Some(home.path().to_path_buf()),
+            path: Some(joined),
+        };
 
-        let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        let resolved = resolve_preferred_binary_in("codex", &lookup);
         writeln!(log, "Resolved: {:?}", resolved).ok();
 
         assert_eq!(
@@ -627,15 +666,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(env)]
     fn codex_prefers_user_local_bin_over_nix_store() {
         let (mut log, log_path) = create_test_log("codex_prefers_user_local_bin_over_nix_store");
 
         let home = TempDir::new().expect("temp home");
-        let _home_guard = EnvVarGuard::set_home(home.path());
-        let _override_guard = EnvVarGuard::remove("AH_CODEX_BINARY");
-        // Even inside a nix shell, local installs should be preferred.
-        let _nix_guard = EnvVarGuard::set("IN_NIX_SHELL", "1");
 
         // Put a codex in the user-preferred directory (~/.local/bin)
         let local_bin = home.path().join(".local").join("bin");
@@ -649,9 +683,13 @@ mod tests {
 
         // Only nix Codex is on PATH; local install is in user-preferred dir.
         let joined = std::env::join_paths([&nix_bin]).expect("join PATH");
-        let _path_guard = EnvVarGuard::set("PATH", joined);
+        let lookup = BinaryLookup {
+            override_value: None,
+            home: Some(home.path().to_path_buf()),
+            path: Some(joined),
+        };
 
-        let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        let resolved = resolve_preferred_binary_in("codex", &lookup);
         writeln!(log, "Resolved: {:?}", resolved).ok();
 
         assert_eq!(
@@ -670,15 +708,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(env)]
     fn codex_falls_back_to_nix_store_when_no_local_install() {
         let (mut log, log_path) =
             create_test_log("codex_falls_back_to_nix_store_when_no_local_install");
 
         let home = TempDir::new().expect("temp home");
-        let _home_guard = EnvVarGuard::set_home(home.path());
-        let _override_guard = EnvVarGuard::remove("AH_CODEX_BINARY");
-        let _nix_guard = EnvVarGuard::set("IN_NIX_SHELL", "1");
 
         // Only provide a nix-store Codex (no local install).
         let nix_root = TempDir::new().expect("nix path root");
@@ -687,9 +721,13 @@ mod tests {
         write_codex_executable(&nix_codex, "0.64.0");
 
         let joined = std::env::join_paths([&nix_bin]).expect("join PATH");
-        let _path_guard = EnvVarGuard::set("PATH", joined);
+        let lookup = BinaryLookup {
+            override_value: None,
+            home: Some(home.path().to_path_buf()),
+            path: Some(joined),
+        };
 
-        let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        let resolved = resolve_preferred_binary_in("codex", &lookup);
         writeln!(log, "Resolved: {:?}", resolved).ok();
 
         assert_eq!(
@@ -708,22 +746,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(env)]
     fn falls_back_to_path_when_no_user_candidate() {
         let (mut log, log_path) = create_test_log("falls_back_to_path_when_no_user_candidate");
 
         let home = TempDir::new().expect("temp home");
-        let _home_guard = EnvVarGuard::set_home(home.path());
-        let _override_guard = EnvVarGuard::remove("AH_CODEX_BINARY");
 
         let path_dir = TempDir::new().expect("temp path dir");
         let path_codex = path_dir.path().join("codex");
         write_executable(&path_codex);
 
         let joined = std::env::join_paths([path_dir.path()]).expect("join PATH");
-        let _path_guard = EnvVarGuard::set("PATH", joined);
+        let lookup = BinaryLookup {
+            override_value: None,
+            home: Some(home.path().to_path_buf()),
+            path: Some(joined),
+        };
 
-        let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        let resolved = resolve_preferred_binary_in("codex", &lookup);
         writeln!(log, "Resolved: {:?}", resolved).ok();
 
         assert_eq!(
