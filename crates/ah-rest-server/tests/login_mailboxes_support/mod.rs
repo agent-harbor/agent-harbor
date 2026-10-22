@@ -269,10 +269,27 @@ impl Replica {
 
     /// Post `mail` to `recipient` through this server and return the outcome
     /// code of its dispatch record.
+    ///
+    /// A `503` is the inbound message API's "retry later" (a transient replay
+    /// store failure, or the same delivery still being processed;
+    /// `specs/Communication-Channels.md` "Retries and replays"), which a
+    /// sender adapter answers by retrying the same delivery (same nonce and
+    /// digest). This relay does the same, a bounded number of times, so a
+    /// store hiccup under parallel test load is not mistaken for a refused
+    /// mail. Any other non-`202` answer still fails at once.
     pub async fn deliver(&self, mail: &str, recipient: &str) -> String {
+        const RETRIES_ON_503: u32 = 10;
         let mut delivery = Delivery::new(mail.to_string());
         delivery.envelope_to = vec![recipient.to_string()];
-        let reply = delivery.send(self).await;
+        let mut reply = delivery.send(self).await;
+        for _ in 0..RETRIES_ON_503 {
+            if reply.status != StatusCode::SERVICE_UNAVAILABLE {
+                break;
+            }
+            tracing::warn!(body = %reply.body, "inbound message API answered 503; retrying");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            reply = delivery.send(self).await;
+        }
         assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
         dispatch_outcome(&self.db, &delivery.nonce).await
     }
