@@ -312,7 +312,12 @@ Two properties matter for the adapter:
   call order. The ownership-pinned watcher synthesizes
   `agy:<step_index>:<call-ordinal>` within that session file, and each REST/VM
   projector scopes its correlation state to the file rather than treating this
-  synthetic value as a globally unique native id.
+  synthetic value as a globally unique native id. The value holds no tool
+  name: a result whose call the projector has not seen keeps the whole ID
+  as its execution ID and names its tool `unknown`. Until FSA2 round C2 the
+  REST projection split such an ID at its first `:`, a rule meant for an
+  OpenCode `<tool>:<callID>` that no reader writes any more, and named the
+  tool `agy`.
 
 Observed tool names: `view_file` (2,516), `run_command` (2,112),
 `grep_search` (1,532), `manage_task` (469), `schedule` (453),
