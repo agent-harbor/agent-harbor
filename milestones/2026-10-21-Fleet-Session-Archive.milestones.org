@@ -1425,6 +1425,41 @@ This round's Codex change is only the numbering in
 =CodexSessionEventParser::sequence=, so its records' events stay apart
 in the in-VM recording too.
 
+*Review (adversarial pass).* Each fix was undone in place, one mutant at a
+time, and the tests rerun:
+- the old one-event reader (first call or result, else first event): the
+  complete-read, live, partly-written-line and block-edge-case tests in
+  =ah-agents=, both =session_file_cmd= =c2_= tests and the in-VM replay
+  test fail;
+- the gate fed one block at a time: the complete-read and live tests fail;
+- the in-VM key without =record_part=: the replay test fails;
+- the audit's old ranking: the paired-and-orphan test fails;
+- the OpenCode readers ignoring =state.error=: the both-layouts test fails;
+  the writer writing =output= for a failed call:
+  =test_error_tool_result_marks_error_state= fails;
+- =split_native_tool_result_id= restored: both recorder tests fail.
+The changed recorder expectation is a correction, not a weakening: the
+duplicate result still proves the call's state is not retained (it would
+otherwise take =run_command=), and only the wrong split it pinned is gone.
+=test_default_catalog_per_model_entries= no longer covers Grok, so
+=test_agent_catalog_lists_grok= now also asserts what it checked of Grok
+(one offline entry, its choice showing its display name). Added tests:
+=claude_code::tests::test_parse_record_block_edge_cases= (redacted thinking
+is no event and does not split the text around it; thinking and text runs
+join; a record left with nothing keeps its old event; parts numbered at
+one offset) and
+=one_shot_tests::c2_live_watcher_converts_a_partly_written_multi_block_record_once_whole=.
+The fixture and the tests' records are synthetic. =mod.rs= against round
+C: every removed line is the gate's single event becoming a record's
+events; nothing else was lost.
+
+Runs after rebasing onto =origin/agents= (=a88e9f36a=, =MemoryMax=31G=):
+=ah-agents= 1607 of 1615 (the 8 known), =ah-core= 808 of 808, the five
+=ah-cli= integration tests 63 of 63, =ah-cli= lib filters 449 of 450 (the
+known =an_account_that_can_read_the_daemons_secrets_is_refused=), =ah-tui=
+=record::= 130 of 130; clippy on the four crates, all targets, =-D
+warnings=, is clean.
+
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
 :status: in_progress
