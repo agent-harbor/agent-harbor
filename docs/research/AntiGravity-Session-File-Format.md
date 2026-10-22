@@ -94,8 +94,37 @@ steps (one line per step). `transcript.jsonl` **elides long fields** and lists
 the elided names in `truncated_fields`; `transcript_full.jsonl` keeps the
 complete content. For one real conversation they were 8.1 MB and 17.7 MB with
 the same 4,003 steps. Conversion and migration therefore read
-`transcript_full.jsonl` and fall back to `transcript.jsonl` only with a
-lossy-input warning (`--require-full` refuses the fallback).
+`transcript_full.jsonl`, then the conversation's trajectory store, and fall
+back to `transcript.jsonl` only when neither exists, with a lossy-input
+warning (`--require-full` refuses the fallback). See "Reading a
+conversation: which source" for why the store outranks the lossy transcript.
+
+What the lossy transcript loses, observed on m4 (2026-10-22, structure and
+counts only) in the one conversation that has `transcript.jsonl` without
+`transcript_full.jsonl`, an `antigravity` conversation written by an older
+`agy` in 2026-05:
+
+- **Long fields are cut.** 55 `content` values end at 4,096 to 4,121
+  characters, with an elision marker appended to the text; no line carries
+  `truncated_fields`, so that release did not list what it cut. The cap was
+  not seen on `thinking` (longest 1,801 characters).
+- **A step is written more than once.** 294 lines hold 241 distinct
+  `step_index` values: 53 steps were appended again as they progressed
+  (`RUNNING`, then `DONE`, 2 `CLEARED`).
+- **The mirror skips a step.** Its store holds 242 steps (0 to 241); the
+  transcript lacks index 4, a `CHECKPOINT`. Each of the three m4
+  conversations with both transcripts lacks the same `CHECKPOINT` in both
+  (158 and 115 lines against 159 and 116 store steps; the third, 2 steps,
+  lacks none).
+
+And what the store loses: 42 of its 242 steps are `CLEARED` (their payloads
+are 159 to about 2,300 bytes, the rest of the content gone). For those steps
+the transcript still holds the content of 20 (tool outputs up to the cap,
+and one 2,048-character prompt), the thinking of one planner step, and the
+calls of 19 planner steps; the store names each of those calls on the step
+that answers it. The transcript was last modified on 2026-05-28 and the
+store on 2026-05-30, so neither file is simply newer and complete: the store
+is the superset of steps, the transcript of cleared content.
 
 The live recorder (`session_watchers/recorder_ingest.rs`) applies the same
 precedence when it picks the file to tail: `transcript_full.jsonl` when its
@@ -387,19 +416,26 @@ their call.
 ### Reading a conversation: which source
 
 A conversation can be held by a transcript, a `.db`, a `.pb`, or several of
-them, and in several data roots. Agent Harbor reads it once
-(`crates/ah-cli/src/session_file_cmd.rs`,
-`keep_one_copy_per_agy_conversation`, used by `ah session-file list`,
-`convert` and `audit`):
+them, and in several data roots. Agent Harbor reads one copy, the most
+complete, by one rule that the resolver (`ah session-file convert|inspect`,
+`ah session migrate`) and directory discovery (`ah session-file list`,
+`convert`, `audit`) share: `AgyCopyCompleteness` and `AgyCopyRank` in
+`crates/ah-agents/src/agy_session/source.rs`
+(`keep_one_copy_per_agy_conversation` in `crates/ah-cli/src/session_file_cmd.rs`
+applies it across roots).
 
-1. **A transcript first.** `transcript_full.jsonl` (else the lossy
-   `transcript.jsonl`) is what the live recorder tails, what forks write, and
-   it mirrors the store step for step, so a conversation with one is read from
-   it. Its database is consulted for one thing only: the call of a result
-   step that no pending call answers (below).
-2. **Else the store**: `conversations/<id>.db`, else `conversations/<id>.pb`.
-   Each step is rendered as the transcript record the mirror would hold for
-   it (`step_index`, `source`, `type`, `status`, `created_at`, `content`,
+1. **`transcript_full.jsonl`.** Nothing is elided, and it keeps the content
+   of steps the store later cleared, so it holds everything the
+   conversation shows; it lacks only the call IDs and the `CHECKPOINT` steps
+   the mirror skips (which convert to no event). It is what the live
+   recorder tails and what forks write. Its database is consulted for one
+   thing only: the call of a result step that no pending call answers
+   (below).
+2. **The store**: `conversations/<id>.db`, else `conversations/<id>.pb`.
+   Every step, complete, with the call IDs and sub-agent links the
+   transcripts lack, except the steps `agy` cleared (above). Each step is
+   rendered as the transcript record the mirror would hold for it
+   (`step_index`, `source`, `type`, `status`, `created_at`, `content`,
    `thinking`, `tool_calls`), plus `tool_calls[].id`, `tool_call` (the call
    the step answers), `error`, `subagent_conversations` and `record_origin`
    (`conversation-database` or `conversation-protobuf`). One parser, the
@@ -408,9 +444,49 @@ them, and in several data roots. Agent Harbor reads it once
    file's content with its URI, a command line with its output and exit
    code, a search's raw output, and so on. A step type without a decoder
    keeps its `type` and gets no `content`.
-3. **Across roots**: a copy outside `antigravity-backup` before one in it,
-   then the most recently modified. The others are counted as
-   `duplicate-copy` by `ah session-file audit`.
+3. **The lossy `transcript.jsonl`**, only when neither of the above exists
+   (reported as a lossy input; `--require-full` refuses it).
+4. **A store file too short to hold a trajectory** (under SQLite's 100-byte
+   header, or a `.pb` shorter than its nonce and tag), only when nothing
+   else exists. Size is all that is checked: discovery ranks every copy and
+   must not open each one.
+
+Neither the store nor the lossy transcript is a superset of the other, so
+the store is never read alone when that transcript sits beside it: the
+reader merges them step by step (`crates/ah-agents/src/agy_session/overlay.rs`,
+used by the converter and by the audit's structure scan alike). The
+transcript is folded to one record per `step_index` (a field a later line
+leaves blank keeps its earlier value). For each store step of the same
+`type`, a text field the store lacks (`content`, `thinking`, `error`) is
+taken from the transcript; a cleared planner step gets back the
+`tool_calls` that no later store step names in its own `tool_call`, so a
+call is never announced twice. The record then carries
+`transcript_fill: {"file": "transcript.jsonl", "fields": [...]}`, and
+`truncated_fields` names the filled fields the transcript elided. A step
+whose type differs between the two is left alone. In a complete read, a
+transcript step the store does not hold is added with `record_origin`
+`transcript`, which covers a store that lags its mirror. A store that cannot
+be read at all (a `.db` that does not open) is replaced by the transcript
+beside it in a complete read, and the store's failure is counted as a
+skipped record; without a transcript it ends the read with an error, as
+before. Reading the store therefore keeps everything the lossy transcript
+held, and the provenance is at least as good: the workspace and
+conversation ID still come from the store's metadata, step times from the
+store, and the store adds the call IDs and sub-agent links.
+
+On m4 this moved the one conversation above from the lossy transcript to its
+`.db`: `lossy inputs` in the audit went from 1 to 0.
+
+**Across roots** the copy with the smallest rank is read: the most complete
+first, then one outside `antigravity-backup`, then the most recently
+modified. `ah session-file audit` counts the others as `duplicate-copy`. A
+bare conversation ID that matches two distinct transcripts tying on the
+first two keys is refused as ambiguous rather than picked. A path reference
+(a transcript, `brain/<id>/` or a store) resolves in its own data root first,
+and a more complete copy in another root replaces it; a named store is never
+swapped for another store. The merge reads the transcript in the store's own
+data root: the demo-mode backup is a renamed copy of a whole root, so its
+stores and transcripts move together.
 
 ### Steps that convert to no event
 
@@ -738,6 +814,11 @@ confined to one module and gated on a tested-version allowlist.
   `--resume <transcript path>`. The 1.3.6 binary documents only
   `--conversation <ID>` and `--continue` for resuming, so that spelling is not
   known to work with a real `agy`.
-- `truncated_fields` marks content elided in `transcript.jsonl`. A session
-  converted or forked from it is lossy; prefer `transcript_full.jsonl`, which
-  carries the same steps without elision.
+- `truncated_fields` marks content elided in `transcript.jsonl`, but the
+  older release observed on m4 cut content without writing it. A session
+  converted or forked from that file alone is lossy; `transcript_full.jsonl`
+  carries the same steps without elision, and the store carries them
+  complete except for the steps it cleared, which the reader fills from the
+  transcript. Whether a current `agy` still clears store steps that
+  `transcript_full.jsonl` keeps, and whether a live store ever lags its
+  mirror by more than one step, has not been measured.

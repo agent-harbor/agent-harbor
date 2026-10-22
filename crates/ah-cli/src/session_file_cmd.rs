@@ -2412,10 +2412,10 @@ pub(crate) fn discover_session_files_with(
             if agent == SessionFileAgent::AntiGravity
                 && agy_source::is_conversation_store_path(&entry_path)
             {
-                // A trajectory store: the conversation's transcript when it
-                // has one (the same file the brain/ walk reports), else the
-                // store itself.
-                let found = agy_source::transcript_of_store(&entry_path)
+                // A trajectory store: the copy of its conversation that its
+                // data root keeps (the same file the brain/ walk reports),
+                // else the store itself.
+                let found = agy_source::conversation_source_of_store(&entry_path)
                     .map(|found| (found.transcript, found.lossy))
                     .unwrap_or_else(|| (canonical_or_self(&entry_path), None));
                 discovered.entry(found.0.clone()).or_insert(DiscoveredSessionFile {
@@ -2427,7 +2427,11 @@ pub(crate) fn discover_session_files_with(
             }
             if agent == SessionFileAgent::AntiGravity {
                 let logs_dir = entry_path.parent().unwrap_or(Path::new("."));
-                if let Some(found) = agy_source::transcript_in_logs_dir(logs_dir, agy_options)? {
+                // The transcript, or the conversation's store when that is
+                // more complete (`AgyCopyCompleteness`).
+                if let Some(found) =
+                    agy_source::conversation_source_in_logs_dir(logs_dir, agy_options)?
+                {
                     discovered.entry(found.transcript.clone()).or_insert(DiscoveredSessionFile {
                         path: found.transcript,
                         agent,
@@ -2454,34 +2458,24 @@ pub(crate) fn discover_session_files_with(
 /// other copies were dropped.
 ///
 /// One conversation can be found more than once: as a transcript and as
-/// its trajectory store (the walk reports the transcript for both), and in
-/// several data roots (the Antigravity app's `antigravity`, the IDE's
-/// `antigravity-ide` and the IDE's demo-mode `antigravity-backup` hold
-/// copies of the same conversations). The copy kept is, in order: a
-/// transcript before a store (`transcript_full.jsonl`, then the lossy
-/// `transcript.jsonl`, then `conversations/<id>.db`, then the IDE's
-/// `conversations/<id>.pb`), a copy outside the demo-mode backup, the most
+/// its trajectory store, and in several data roots (the Antigravity app's
+/// `antigravity`, the IDE's `antigravity-ide` and the IDE's demo-mode
+/// `antigravity-backup` hold copies of the same conversations). The copy
+/// kept has the smallest [`agy_source::AgyCopyRank`], the rule the
+/// resolver applies too: the most complete (`transcript_full.jsonl`, then
+/// `conversations/<id>.db`, then the IDE's `conversations/<id>.pb`, then the
+/// lossy `transcript.jsonl`), a copy outside the demo-mode backup, the most
 /// recently modified, and the first path. Files of other agents, and
 /// AntiGravity files whose conversation the path does not name, are kept as
 /// they are.
 pub(crate) fn keep_one_copy_per_agy_conversation(
     discovered: Vec<DiscoveredSessionFile>,
 ) -> (Vec<DiscoveredSessionFile>, u64) {
-    fn rank(
-        file: &DiscoveredSessionFile,
-    ) -> (u8, bool, std::cmp::Reverse<Option<std::time::SystemTime>>) {
-        let kind = match AgyStoreKind::of_path(&file.path) {
-            Some(AgyStoreKind::Database) => 2,
-            Some(AgyStoreKind::Protobuf) => 3,
-            None if file.lossy_fallback.is_some() => 1,
-            None => 0,
-        };
-        let in_backup = file.path.components().any(|component| {
-            component.as_os_str() == std::ffi::OsStr::new(agy_source::BACKUP_DATA_ROOT_NAME)
-        });
-        let modified = std::fs::metadata(&file.path).and_then(|metadata| metadata.modified()).ok();
-        (kind, in_backup, std::cmp::Reverse(modified))
-    }
+    // A file that is neither a transcript nor a store ranks after every copy.
+    let rank = |file: &DiscoveredSessionFile| {
+        let rank = agy_source::AgyCopyRank::of_path(&file.path);
+        (rank.is_none(), rank)
+    };
     let mut best: HashMap<String, usize> = HashMap::new();
     for (index, file) in discovered.iter().enumerate() {
         if file.agent != SessionFileAgent::AntiGravity {

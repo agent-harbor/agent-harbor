@@ -100,6 +100,23 @@ impl AgyStoreKind {
         }
     }
 
+    /// Can a store file of `len` bytes hold any step at all?
+    ///
+    /// A SQLite database starts with its 100-byte header
+    /// (<https://www.sqlite.org/fileformat.html#the_database_header>), and a
+    /// sealed `.pb` is at least its nonce and tag. A shorter file (an empty
+    /// placeholder, a truncated copy) holds no trajectory, so it must not
+    /// shadow a transcript of the same conversation
+    /// ([`super::source::AgyCopyCompleteness`]). Size is all that is checked:
+    /// discovery ranks hundreds of copies and must not open each one.
+    pub fn may_hold_steps(self, len: u64) -> bool {
+        const SQLITE_HEADER_LEN: u64 = 100;
+        match self {
+            Self::Database => len >= SQLITE_HEADER_LEN,
+            Self::Protobuf => len >= (PB_NONCE_LEN + PB_TAG_LEN) as u64,
+        }
+    }
+
     /// The value of a rendered record's `record_origin` field.
     pub fn record_origin(self) -> &'static str {
         match self {

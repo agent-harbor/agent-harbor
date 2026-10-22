@@ -1474,3 +1474,98 @@ fn store_files_that_are_not_sessions_are_classified_not_failed() {
         "the text report names the reason"
     );
 }
+
+/// FSA2m residual: a conversation with only the lossy `transcript.jsonl`
+/// and a trajectory store is read from the store, which the reader fills
+/// from that transcript where `agy` cleared it, so it is no lossy input;
+/// one with the lossy transcript alone still is. Before the fix, both were
+/// read from the lossy transcript and reported as lossy inputs.
+#[test]
+fn antigravity_lossy_transcript_yields_to_its_store() {
+    use ah_agents::agy_session::trajectory::fixture::{
+        FixtureStep, source, status, step_type, write_database,
+    };
+    let mut log = FailureLog::new("session_file_audit", "agy_lossy_transcript_yields_to_store");
+    let fixture = Fixture::new();
+    let gemini = fixture.root.join(".gemini");
+    let lossy_transcript = |id: &str, records: &[Value]| {
+        let path = gemini
+            .join("antigravity/brain")
+            .join(id)
+            .join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("logs dir");
+        std::fs::write(&path, jsonl(records)).expect("write lossy transcript");
+    };
+    let cleared = |step_type: i32, created_at: i64| FixtureStep {
+        step_type,
+        status: status::CLEARED,
+        source: source::MODEL,
+        created_at,
+        ..FixtureStep::default()
+    };
+
+    // E: the lossy transcript and a store whose prompt, planner step and
+    // file read were cleared; the read still names its call.
+    let e = "0b0e2f8e-7777-4777-8777-0000000000e1";
+    lossy_transcript(
+        e,
+        &[
+            json!({"type": "USER_INPUT", "step_index": 0, "source": "USER_EXPLICIT",
+                   "content": format!("<USER_REQUEST>hi {SECRET}</USER_REQUEST>")}),
+            json!({"type": "PLANNER_RESPONSE", "step_index": 1, "thinking": "Reading.",
+                   "tool_calls": [{"name": "view_file", "args": {"AbsolutePath": "\"/w\""}}]}),
+            json!({"type": "VIEW_FILE", "step_index": 2, "content": SECRET,
+                   "truncated_fields": ["content"]}),
+        ],
+    );
+    write_database(
+        &gemini.join("antigravity/conversations").join(format!("{e}.db")),
+        e,
+        &[
+            FixtureStep {
+                source: source::USER_EXPLICIT,
+                ..cleared(step_type::USER_INPUT, 1_790_000_300)
+            },
+            cleared(step_type::PLANNER_RESPONSE, 1_790_000_301),
+            FixtureStep {
+                answers: Some((
+                    "call-e".to_string(),
+                    "view_file".to_string(),
+                    r#"{"AbsolutePath":"/w"}"#.to_string(),
+                )),
+                ..cleared(step_type::VIEW_FILE, 1_790_000_302)
+            },
+        ],
+    );
+
+    // F: the lossy transcript alone.
+    let f = "0b0e2f8e-7777-4777-8777-0000000000f1";
+    lossy_transcript(
+        f,
+        &[
+            json!({"type": "USER_INPUT", "step_index": 0, "created_at": "2026-10-01T00:00:00Z",
+                   "content": format!("<USER_REQUEST>hi {SECRET}</USER_REQUEST>")}),
+            json!({"type": "PLANNER_RESPONSE", "step_index": 1, "content": "Hello."}),
+        ],
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of a lossy transcript and its store",
+        &fixture.root,
+    );
+    let agy = agent_counts(&report, "anti-gravity");
+    assert_eq!(agy["sessions"], 2, "E and F, each once: {report:#}");
+    assert_eq!(agy["lossy_inputs"], 1, "only F: {report:#}");
+    assert_eq!(agy["parse_failures"], 0, "{report:#}");
+    // E: 3 store steps, every one converted with what it lost filled; F: 2.
+    assert_eq!(agy["records"], 5, "{report:#}");
+    assert_eq!(agy["converted_records"], 5, "{report:#}");
+    assert_eq!(agy["no_event_records"], 0, "{report:#}");
+    assert_eq!(agy["unknown_records"], 0, "{report:#}");
+    assert_eq!(agy["orphan_tool_results"], 0, "{report:#}");
+    assert_eq!(agy["sessions_without_timestamps"], 0, "{report:#}");
+    assert_eq!(report["store_files"]["anti-gravity"]["db"], 1, "{report:#}");
+}

@@ -42,6 +42,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ah_agents::agy_session::overlay as agy_overlay;
 use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
@@ -234,10 +235,11 @@ impl ScannedSession {
 pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
     if job.agent == SessionFileAgent::AntiGravity && AgyStoreKind::of_path(&job.path).is_some() {
         // A conversation read from its trajectory store: its records are the
-        // steps, rendered as the transcript records the converter parses, so
-        // they are scanned like transcript lines and every step is accounted
-        // for by signature.
-        let read = agy_trajectory::read_store(&job.path)
+        // steps, rendered as the transcript records the converter parses and
+        // filled from the transcript beside the store as the converter fills
+        // them, so they are scanned like transcript lines and every step is
+        // accounted for by signature.
+        let (read, _) = agy_overlay::read_store_filled(&job.path)
             .map_err(|error| format!("store:{}", agy_store_error_class(&error)))?;
         let mut text = String::new();
         for record in &read.records {

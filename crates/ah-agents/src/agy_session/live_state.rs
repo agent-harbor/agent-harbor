@@ -109,11 +109,12 @@ pub fn extract_agy_live_state(
     transcript: &Path,
     database: Option<&Path>,
 ) -> Result<AgyLiveStateExtraction, AgyLiveStateError> {
-    // A conversation with no transcript is read from its trajectory store,
-    // whose steps render as transcript records.
+    // A conversation read from its trajectory store: its steps render as
+    // transcript records, filled from the transcript beside the store as the
+    // converter fills them (a cleared step's calls and output).
     let text = if super::trajectory::AgyStoreKind::of_path(transcript).is_some() {
-        super::trajectory::read_store(transcript)
-            .map(|read| {
+        super::overlay::read_store_filled(transcript)
+            .map(|(read, _)| {
                 read.records
                     .into_iter()
                     .map(|record| record.json)

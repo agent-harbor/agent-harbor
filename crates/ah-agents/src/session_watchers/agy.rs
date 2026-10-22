@@ -76,6 +76,7 @@ use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
     SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
 };
+use crate::agy_session::overlay::{OverlayStats, TranscriptOverlay};
 use crate::agy_session::source::database_of_transcript;
 use crate::agy_session::trajectory::{self, AgyStoreKind};
 
@@ -636,27 +637,77 @@ impl AntiGravitySessionWatcher {
     }
 
     /// Read a trajectory store's steps from `next_index` on, rendered, in
-    /// order. A `.pb` is re-read whole (it is rewritten whole); a `.db` is
-    /// queried for the new rows.
+    /// order, with what the store lost filled from the transcript beside it
+    /// (`overlay`, [`TranscriptOverlay`]); `add_missing` also adds the
+    /// transcript steps the store does not hold (a complete read). A `.pb`
+    /// is re-read whole (it is rewritten whole); a `.db` is queried for the
+    /// new rows.
     fn read_store_steps(
         path: &Path,
         kind: AgyStoreKind,
         next_index: u64,
+        overlay: Option<&TranscriptOverlay>,
+        add_missing: bool,
     ) -> Result<Vec<trajectory::AgyStoreRecord>, trajectory::AgyStoreError> {
         let read = match kind {
             AgyStoreKind::Database => trajectory::read_database(path, next_index)?,
             AgyStoreKind::Protobuf => trajectory::read_protobuf(path)?,
         };
-        Ok(read
+        let records: Vec<_> = read
             .records
             .into_iter()
             .filter(|record| record.step_index >= next_index)
-            .collect())
+            .collect();
+        let Some(overlay) = overlay else {
+            return Ok(records);
+        };
+        let (records, stats) = overlay.apply(records, next_index, add_missing);
+        if stats != OverlayStats::default() {
+            debug!(
+                "AntiGravitySessionWatcher: {} filled from its transcript: {stats:?}",
+                path.display()
+            );
+        }
+        Ok(records)
+    }
+
+    /// Convert and send `records`, advancing `offset` past each (only
+    /// advancing it while `skip_existing`). `false` when the receiver is
+    /// gone.
+    async fn emit_store_records(
+        &self,
+        records: Vec<trajectory::AgyStoreRecord>,
+        skip_existing: bool,
+        event_tx: &mpsc::Sender<SessionFileEvent>,
+    ) -> bool {
+        for record in records {
+            let next = record.step_index.saturating_add(1);
+            if !skip_existing {
+                match self.parse_entry(record.step_index, &record.json) {
+                    Ok(events) => {
+                        for event in events {
+                            if event_tx.send(event).await.is_err() {
+                                return false;
+                            }
+                        }
+                    }
+                    Err(error) => self.parse_failures.record(
+                        "AntiGravitySessionWatcher",
+                        Some(record.step_index),
+                        &error,
+                    ),
+                }
+            }
+            self.offset.store(next, Ordering::Relaxed);
+        }
+        true
     }
 
     /// The watch loop of a trajectory store: poll the store, emit the steps
     /// not seen yet, and mark the store read once a poll found nothing new.
-    /// `offset` is the index of the next step to read.
+    /// `offset` is the index of the next step to read. The transcript
+    /// beside the store, when there is one, fills what the store lost
+    /// ([`TranscriptOverlay`]).
     async fn watch_store_loop(
         watcher: AntiGravitySessionWatcher,
         kind: AgyStoreKind,
@@ -668,6 +719,19 @@ impl AntiGravitySessionWatcher {
         let offset = watcher.offset.clone();
         let path = watcher.session_path.clone();
         let mut skip_existing = start_from_end;
+        let overlay_path = path.clone();
+        let overlay = tokio::task::spawn_blocking(move || {
+            TranscriptOverlay::beside_store(&overlay_path).filter(|overlay| !overlay.is_empty())
+        })
+        .await
+        .ok()
+        .flatten()
+        .map(Arc::new);
+        // A complete read reads the store once, so the transcript steps it
+        // lacks are added; a live store may still be catching up.
+        let add_missing = watcher.complete_read;
+        // Set once a complete read fell back to the transcript.
+        let mut exhausted = false;
         loop {
             if !running.load(Ordering::Relaxed) {
                 return;
@@ -676,10 +740,21 @@ impl AntiGravitySessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
+            if exhausted {
+                tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                continue;
+            }
             let next_index = offset.load(Ordering::Relaxed);
             let path_for_read = path.clone();
+            let overlay_for_read = overlay.clone();
             let read = tokio::task::spawn_blocking(move || {
-                Self::read_store_steps(&path_for_read, kind, next_index)
+                Self::read_store_steps(
+                    &path_for_read,
+                    kind,
+                    next_index,
+                    overlay_for_read.as_deref(),
+                    add_missing,
+                )
             })
             .await;
             match read {
@@ -688,41 +763,45 @@ impl AntiGravitySessionWatcher {
                     tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
                 }
                 Ok(Ok(records)) => {
-                    for record in records {
-                        let next = record.step_index.saturating_add(1);
-                        if !skip_existing {
-                            match watcher.parse_entry(record.step_index, &record.json) {
-                                Ok(events) => {
-                                    for event in events {
-                                        if event_tx.send(event).await.is_err() {
-                                            running.store(false, Ordering::Relaxed);
-                                            return;
-                                        }
-                                    }
-                                }
-                                Err(error) => watcher.parse_failures.record(
-                                    "AntiGravitySessionWatcher",
-                                    Some(record.step_index),
-                                    &error,
-                                ),
-                            }
-                        }
-                        offset.store(next, Ordering::Relaxed);
+                    if !watcher.emit_store_records(records, skip_existing, &event_tx).await {
+                        running.store(false, Ordering::Relaxed);
+                        return;
                     }
                     skip_existing = false;
                 }
                 Ok(Err(error)) if watcher.complete_read => {
-                    // Nobody writes a complete store, so a failed read (a
-                    // `.pb` that does not decrypt, a `.db` that does not
-                    // open) will fail again: end the read, which the reader
-                    // reports as incomplete, rather than retry it forever.
-                    warn!(
-                        "AntiGravitySessionWatcher: cannot read store {} during a complete read: \
-                         {error}",
-                        path.display()
+                    let Some(overlay) = overlay.as_deref() else {
+                        // Nobody writes a complete store, so a failed read (a
+                        // `.pb` that does not decrypt, a `.db` that does not
+                        // open) will fail again: end the read, which the
+                        // reader reports as incomplete, rather than retry it
+                        // forever.
+                        warn!(
+                            "AntiGravitySessionWatcher: cannot read store {} during a complete \
+                             read: {error}",
+                            path.display()
+                        );
+                        running.store(false, Ordering::Relaxed);
+                        return;
+                    };
+                    // The conversation is not lost with its store: read the
+                    // transcript beside it, and count the store's failure.
+                    watcher.parse_failures.record(
+                        "AntiGravitySessionWatcher",
+                        None,
+                        &format!(
+                            "cannot read store {}, so the transcript beside it is read \
+                             instead: {error}",
+                            path.display()
+                        ),
                     );
-                    running.store(false, Ordering::Relaxed);
-                    return;
+                    let records = overlay.records_from(next_index);
+                    if !watcher.emit_store_records(records, skip_existing, &event_tx).await {
+                        running.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                    exhausted = true;
+                    watcher.store_read.store(true, Ordering::Release);
                 }
                 Ok(Err(error)) => {
                     // A live store may be mid-write or locked: retry.
@@ -1611,5 +1690,167 @@ mod tests {
         let summary: Vec<String> = events.iter().map(|e| summarize(&e.entry_type)).collect();
         log.note(format!("{summary:#?}"));
         assert_eq!(summary, expected_store_events(), "{}", log.hint());
+    }
+
+    // -----------------------------------------------------------------------
+    // FSA2m residual: a store read with its lossy transcript
+    // -----------------------------------------------------------------------
+
+    /// The store steps of a conversation `agy` partly cleared: the prompt,
+    /// the planner step and the file read lost their payloads (`CLEARED`);
+    /// the read still names its call.
+    fn cleared_store_steps() -> Vec<FixtureStep> {
+        let step = |step_type: i32, status: i32, source: i32, offset: i64| FixtureStep {
+            step_type,
+            status,
+            source,
+            created_at: 1_700_000_000 + offset,
+            ..FixtureStep::default()
+        };
+        vec![
+            step(
+                step_type::USER_INPUT,
+                status::CLEARED,
+                source::USER_EXPLICIT,
+                0,
+            ),
+            step(
+                step_type::PLANNER_RESPONSE,
+                status::CLEARED,
+                source::MODEL,
+                1,
+            ),
+            FixtureStep {
+                answers: Some((
+                    "call-view".to_string(),
+                    "view_file".to_string(),
+                    r#"{"AbsolutePath":"/w/notes.txt"}"#.to_string(),
+                )),
+                ..step(step_type::VIEW_FILE, status::CLEARED, source::MODEL, 2)
+            },
+            FixtureStep {
+                planner: Some(("Done.".to_string(), String::new(), Vec::new())),
+                ..step(step_type::PLANNER_RESPONSE, status::DONE, source::MODEL, 3)
+            },
+        ]
+    }
+
+    /// The lossy transcript of the same conversation: it still holds what
+    /// the store cleared (the file content elided, as `truncated_fields`
+    /// says), and one step the store does not hold yet.
+    const CLEARED_STORE_TRANSCRIPT: &str = concat!(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2023-11-14T22:13:20Z","content":"<USER_REQUEST>\nShow the notes\n</USER_REQUEST>"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2023-11-14T22:13:21Z","thinking":"Reading the notes.","tool_calls":[{"name":"view_file","args":{"AbsolutePath":"\"/w/notes.txt\""}}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"VIEW_FILE","status":"RUNNING","created_at":"2023-11-14T22:13:22Z"}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"VIEW_FILE","status":"DONE","created_at":"2023-11-14T22:13:22Z","content":"notes, cut","truncated_fields":["content"]}"#,
+        "\n",
+        r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2023-11-14T22:13:23Z","content":"Done."}"#,
+        "\n",
+        r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2023-11-14T22:13:24Z","content":"A step the store lags behind."}"#,
+        "\n",
+    );
+
+    /// `<root>/brain/<id>/…/transcript.jsonl` (the lossy one) holding
+    /// `content`.
+    fn write_lossy_transcript(root: &Path, id: &str, content: &str) -> PathBuf {
+        let logs = crate::agy_session::source::logs_dir_of_brain_dir(&root.join("brain").join(id));
+        std::fs::create_dir_all(&logs).expect("create logs dir");
+        let transcript = logs.join("transcript.jsonl");
+        std::fs::write(&transcript, content).expect("write transcript");
+        transcript
+    }
+
+    /// FSA2m residual (failed before the fix: the cleared prompt, thinking
+    /// and file content were lost, and the transcript-only step with them):
+    /// a store read next to its lossy transcript keeps the store's steps,
+    /// call IDs and times, and takes from the transcript what the store
+    /// cleared and the step it does not hold. The cleared planner step's
+    /// call is not announced twice: the store names it on the file read.
+    #[tokio::test]
+    async fn a_store_is_filled_from_the_transcript_beside_it() {
+        let log = TestLog::new("store-filled-from-lossy-transcript");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("antigravity");
+        let id = "d1111111-2222-4333-8444-555555555555";
+        write_lossy_transcript(&root, id, CLEARED_STORE_TRANSCRIPT);
+        let db = root.join("conversations").join(format!("{id}.db"));
+        store_fixture::write_database(&db, id, &cleared_store_steps());
+
+        let events = read_all(&db).await;
+        let summary: Vec<String> = events.iter().map(|e| summarize(&e.entry_type)).collect();
+        log.note(format!("{summary:#?}"));
+        assert_eq!(
+            summary,
+            vec![
+                "user:Show the notes",
+                "thinking:Reading the notes.",
+                "call:view_file:call-view",
+                "result:call-view:notes, cut:ok",
+                "agent:Done.",
+                "agent:A step the store lags behind.",
+            ],
+            "{}",
+            log.hint()
+        );
+        assert_eq!(events[0].detected_at.timestamp(), 1_700_000_000);
+        let raw = |index: usize| events[index].raw_json.as_deref().unwrap_or_default();
+        assert!(
+            raw(3)
+                .contains(r#""transcript_fill":{"fields":["content"],"file":"transcript.jsonl"}"#)
+                && raw(3).contains(r#""truncated_fields":["content"]"#)
+                && raw(3).contains(r#""record_origin":"conversation-database""#),
+            "{}; {}",
+            raw(3),
+            log.hint()
+        );
+        assert!(
+            raw(5).contains(r#""record_origin":"transcript""#),
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// A store that cannot be read does not lose the conversation (failed
+    /// before the fix: the read ended with an error): the transcript beside
+    /// it is read instead, and the store's failure is counted.
+    #[tokio::test]
+    async fn an_unreadable_store_falls_back_to_the_transcript_beside_it() {
+        let log = TestLog::new("unreadable-store-falls-back-to-transcript");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("antigravity");
+        let id = "e1111111-2222-4333-8444-555555555555";
+        write_lossy_transcript(&root, id, CLEARED_STORE_TRANSCRIPT);
+        let db = root.join("conversations").join(format!("{id}.db"));
+        std::fs::create_dir_all(db.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&db, [0x5a_u8; 4096]).expect("write");
+
+        let mut watcher = AntiGravitySessionWatcher::new(db);
+        let failures = watcher.entry_parse_failures().expect("counted");
+        let events = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::session_watchers::read_complete_session_file(&mut watcher),
+        )
+        .await
+        .expect("the read finishes")
+        .expect("the read succeeds");
+        let summary: Vec<String> = events.iter().map(|e| summarize(&e.entry_type)).collect();
+        log.note(format!("{summary:#?}"));
+        assert_eq!(
+            summary,
+            vec![
+                "user:Show the notes",
+                "thinking:Reading the notes.",
+                "call:view_file:agy:1:0",
+                "result:agy:1:0:notes, cut:ok",
+                "agent:Done.",
+                "agent:A step the store lags behind.",
+            ],
+            "{}",
+            log.hint()
+        );
+        assert_eq!(failures.count(), 1, "{}", log.hint());
     }
 }

@@ -13,13 +13,14 @@
 //! - `…/brain/<id>/.system_generated/logs/transcript.jsonl` or
 //!   `transcript_full.jsonl`.
 //!
-//! Resolution prefers `transcript_full.jsonl`, which carries the complete
-//! content. `transcript.jsonl` elides long fields (it lists them in
-//! `truncated_fields`), so falling back to it is reported as lossy, and
-//! [`AgyResolveOptions::require_full`] refuses it. A conversation with no
-//! transcript at all (one the IDE held, or whose mirror was never written)
-//! resolves to its trajectory store, the `.db` before the `.pb`, which the
-//! converter reads step by step (`super::trajectory`); a store is complete,
+//! Every reference resolves to the most complete copy of the conversation
+//! ([`AgyCopyCompleteness`], the rule directory discovery applies too):
+//! `transcript_full.jsonl`, else its trajectory store (the `.db` before the
+//! `.pb`), which the converter reads step by step (`super::trajectory`) and
+//! fills from the transcript beside it where the store lost content
+//! (`super::overlay`), else the lossy `transcript.jsonl`. That one elides
+//! long fields, so falling back to it is reported as lossy, and
+//! [`AgyResolveOptions::require_full`] refuses it. A store is complete,
 //! never lossy.
 //!
 //! # Data roots
@@ -209,27 +210,214 @@ pub fn is_agy_store_path(path: &Path) -> bool {
         || root.join("brain").is_dir()
 }
 
-/// The trajectory store of conversation `id` in `root`:
-/// `conversations/<id>.db` when it exists, else `conversations/<id>.pb`.
+/// The trajectory store of conversation `id` in `root` that a reader keeps:
+/// the most complete ([`AgyCopyCompleteness`]) of `conversations/<id>.db`
+/// and `conversations/<id>.pb`, the `.db` on a tie.
 pub fn conversation_store(root: &Path, id: &str) -> Option<PathBuf> {
+    conversation_stores(root, id)
+        .into_iter()
+        .filter_map(|store| Some((AgyCopyCompleteness::of_path(&store)?, store)))
+        .min_by_key(|(completeness, _)| *completeness)
+        .map(|(_, store)| store)
+}
+
+/// The copy of the conversation a trajectory store belongs to that its data
+/// root holds and a reader keeps ([`best_copy_in_root`]): the store itself,
+/// its sibling store, or a transcript in `<root>/brain/<id>/`, whichever is
+/// most complete ([`AgyCopyCompleteness`]). `None` when `store` is not in
+/// the `<root>/conversations/` layout.
+pub fn conversation_source_of_store(store: &Path) -> Option<FoundTranscript> {
+    let reference = database_reference(store)?;
+    let root = canonical_or_self(reference.data_root.as_deref()?);
+    let logs_dir = logs_dir_of_brain_dir(&root.join("brain").join(&reference.id));
+    let stores = conversation_stores(&root, &reference.id);
+    best_copy_in_root(&logs_dir, &stores, AgyResolveOptions::default())
+        .ok()
+        .flatten()
+}
+
+/// The transcript in the `brain/<id>/` directory next to a trajectory
+/// store, by the transcript precedence ([`preferred_transcript_in_logs_dir`]),
+/// with symlinks resolved. The store reader fills what the store lost from
+/// it ([`super::overlay`]).
+pub fn transcript_beside_store(store: &Path) -> Option<PathBuf> {
+    let reference = database_reference(&canonical_or_self(store))?;
+    let root = reference.data_root?;
+    let logs_dir = logs_dir_of_brain_dir(&root.join("brain").join(&reference.id));
+    preferred_transcript_in_logs_dir(&logs_dir, Path::is_file).map(|path| canonical_or_self(&path))
+}
+
+/// Every trajectory store of conversation `id` in `root` that exists:
+/// `conversations/<id>.db`, then `conversations/<id>.pb`.
+fn conversation_stores(root: &Path, id: &str) -> Vec<PathBuf> {
     ["db", "pb"]
         .into_iter()
         .map(|extension| root.join("conversations").join(format!("{id}.{extension}")))
-        .find(|store| store.is_file())
+        .filter(|store| store.is_file())
+        .collect()
 }
 
-/// The transcript of the conversation a trajectory store belongs to: the
-/// preferred transcript in `<root>/brain/<id>/` next to
-/// `<root>/conversations/<id>.{db,pb}`, when there is one.
-pub fn transcript_of_store(store: &Path) -> Option<FoundTranscript> {
-    let reference = database_reference(store)?;
-    let brain_dir = reference.data_root?.join("brain").join(&reference.id);
-    transcript_in_logs_dir(
-        &logs_dir_of_brain_dir(&brain_dir),
-        AgyResolveOptions::default(),
-    )
-    .ok()
-    .flatten()
+// ---------------------------------------------------------------------------
+// Which copy of a conversation is read
+// ---------------------------------------------------------------------------
+
+/// How complete one copy of an AntiGravity conversation is, most complete
+/// first (the derived order). Every reader that picks one copy of a
+/// conversation, the resolver here and directory discovery
+/// (`ah session-file list|convert|audit`), ranks copies by
+/// [`AgyCopyRank`], whose first key this is. The evidence is in
+/// `docs/research/AntiGravity-Session-File-Format.md`, "Reading a
+/// conversation: which source":
+///
+/// 1. `transcript_full.jsonl` mirrors every step the conversation shows,
+///    with nothing elided, and keeps the content of steps the store later
+///    cleared (`status` `CLEARED`). It lacks the call IDs, which the reader
+///    takes from the database next to it.
+/// 2. A trajectory store, `conversations/<id>.db` then the IDE's `.pb`:
+///    every step, complete, with call IDs and sub-agent links, except the
+///    content of cleared steps. Its reader fills those, and any step the
+///    store lacks, from the transcript beside it ([`super::overlay`]), so
+///    choosing the store over a lossy transcript loses nothing.
+/// 3. The lossy `transcript.jsonl`: long fields elided (at about 4 KiB;
+///    newer releases list them in `truncated_fields`, older ones do not).
+/// 4. A store file too short to hold a trajectory
+///    ([`AgyStoreKind::may_hold_steps`]): read only when nothing else exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgyCopyCompleteness {
+    FullTranscript,
+    Database,
+    Protobuf,
+    LossyTranscript,
+    EmptyStore,
+}
+
+impl AgyCopyCompleteness {
+    /// What kind of copy `path` is, by its file name (and, for a store, its
+    /// size), or `None` when it is neither a transcript nor a store.
+    pub fn of_path(path: &Path) -> Option<Self> {
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some(TRANSCRIPT_FULL_FILE_NAME) => return Some(Self::FullTranscript),
+            Some(TRANSCRIPT_FILE_NAME) => return Some(Self::LossyTranscript),
+            _ => {}
+        }
+        let kind = AgyStoreKind::of_path(path)?;
+        let len = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        Some(match kind {
+            _ if !kind.may_hold_steps(len) => Self::EmptyStore,
+            AgyStoreKind::Database => Self::Database,
+            AgyStoreKind::Protobuf => Self::Protobuf,
+        })
+    }
+
+    /// Is this a transcript (rather than a store)?
+    pub fn is_transcript(self) -> bool {
+        matches!(self, Self::FullTranscript | Self::LossyTranscript)
+    }
+}
+
+/// The rank of one copy of a conversation among its copies; the smallest is
+/// read. In order: its [`AgyCopyCompleteness`], a copy outside the
+/// demo-mode backup root ([`BACKUP_DATA_ROOT_NAME`]) before one in it, and
+/// the most recently modified first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AgyCopyRank {
+    pub completeness: AgyCopyCompleteness,
+    pub in_backup: bool,
+    pub newest_first: std::cmp::Reverse<Option<std::time::SystemTime>>,
+}
+
+impl AgyCopyRank {
+    /// The rank of the copy at `path`, or `None` when it is neither a
+    /// transcript nor a store.
+    pub fn of_path(path: &Path) -> Option<Self> {
+        Some(Self {
+            completeness: AgyCopyCompleteness::of_path(path)?,
+            in_backup: is_in_backup_root(path),
+            newest_first: std::cmp::Reverse(
+                std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok(),
+            ),
+        })
+    }
+}
+
+/// Is `path` under the demo-mode backup root ([`BACKUP_DATA_ROOT_NAME`])?
+pub fn is_in_backup_root(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str() == std::ffi::OsStr::new(BACKUP_DATA_ROOT_NAME))
+}
+
+/// The copy of one conversation that one data root holds and a reader
+/// keeps: the most complete ([`AgyCopyCompleteness`]) of the transcripts in
+/// `logs_dir` and the `stores` given (the root's own, or the one store a
+/// reference named), the first on a tie. `None` when there is none.
+///
+/// A lossy transcript chosen here is reported ([`LossyFallback`]), and
+/// refused with [`AgyResolveOptions::require_full`].
+fn best_copy_in_root(
+    logs_dir: &Path,
+    stores: &[PathBuf],
+    options: AgyResolveOptions,
+) -> Result<Option<FoundTranscript>, AgySourceError> {
+    let best = transcript_paths_in_logs_dir(logs_dir)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .chain(stores.iter().filter(|store| store.is_file()).cloned())
+        .filter_map(|path| Some((AgyCopyCompleteness::of_path(&path)?, path)))
+        .min_by_key(|(completeness, _)| *completeness);
+    let Some((completeness, path)) = best else {
+        return Ok(None);
+    };
+    found_copy(logs_dir, &path, completeness, options).map(Some)
+}
+
+/// `path` as the [`FoundTranscript`] of `logs_dir`'s conversation: with
+/// symlinks resolved, and with the lossy fallback reported (or refused).
+fn found_copy(
+    logs_dir: &Path,
+    path: &Path,
+    completeness: AgyCopyCompleteness,
+    options: AgyResolveOptions,
+) -> Result<FoundTranscript, AgySourceError> {
+    let transcript = canonical_or_self(path);
+    if completeness != AgyCopyCompleteness::LossyTranscript {
+        return Ok(FoundTranscript {
+            transcript,
+            lossy: None,
+        });
+    }
+    let missing_full = canonical_or_self(logs_dir).join(TRANSCRIPT_FULL_FILE_NAME);
+    if options.require_full {
+        return Err(AgySourceError::FullTranscriptRequired {
+            missing_full,
+            fallback: transcript,
+        });
+    }
+    Ok(FoundTranscript {
+        transcript,
+        lossy: Some(LossyFallback { missing_full }),
+    })
+}
+
+/// The copy of the conversation in a logs directory that a reader keeps
+/// ([`best_copy_in_root`] over its transcripts and the stores of its data
+/// root): what the resolver returns for a `brain/<id>/`, logs-directory or
+/// transcript reference, and what directory discovery reports for a
+/// transcript it walks. A logs directory outside the `brain/<id>/` layout
+/// has no stores, only its transcripts.
+pub fn conversation_source_in_logs_dir(
+    logs_dir: &Path,
+    options: AgyResolveOptions,
+) -> Result<Option<FoundTranscript>, AgySourceError> {
+    let canonical_logs = canonical_or_self(logs_dir);
+    let stores = brain_dir_of_logs_dir(&canonical_logs)
+        .and_then(|brain_dir| {
+            let id = brain_dir.file_name()?.to_str()?;
+            let root = brain_dir.parent()?.parent()?;
+            Some(conversation_stores(root, id))
+        })
+        .unwrap_or_default();
+    best_copy_in_root(logs_dir, &stores, options)
 }
 
 /// A `brain/<id>` directory: its parent is named `brain`, or it already has
@@ -543,7 +731,8 @@ pub struct ResolvedAgyTranscript {
     /// conversation's trajectory store (`conversations/<id>.db` or `.pb`)
     /// when it has no transcript.
     pub transcript: PathBuf,
-    /// Set when only `transcript.jsonl` exists.
+    /// Set when the conversation is read from `transcript.jsonl`: neither
+    /// `transcript_full.jsonl` nor a store that holds steps exists.
     pub lossy: Option<LossyFallback>,
     /// The `<id>` of `brain/<id>/` or `conversations/<id>.db`, when the
     /// reference has that layout.
@@ -570,8 +759,9 @@ impl ResolvedAgyTranscript {
 /// The lossy-input warning for a fallback from `missing_full` to `used`.
 pub fn lossy_warning(missing_full: &Path, used: &Path) -> String {
     format!(
-        "lossy input: {} does not exist, so {} is used; it elides long fields (listed in \
-         truncated_fields). Pass --require-full to refuse lossy input.",
+        "lossy input: {} does not exist, nor does a trajectory store of the conversation, so \
+         {} is used; it elides long fields (listed in truncated_fields). Pass --require-full to \
+         refuse lossy input.",
         missing_full.display(),
         used.display()
     )
@@ -669,28 +859,17 @@ pub fn resolve_agy_source(
         } else {
             return Err(AgySourceError::NotAReference(reference.to_path_buf()));
         };
-        return match transcript_in_logs_dir(&logs_dir, options)? {
-            Some(found) => Ok(found.into_resolved(brain_dir.as_deref())),
-            None => Err(AgySourceError::NoTranscript {
-                reference: reference.to_path_buf(),
-                expected_logs_dirs: vec![logs_dir],
-            }),
-        };
+        return resolve_logs_dir(reference, &logs_dir, brain_dir.as_deref(), roots, options);
     }
 
     let file_name = reference.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     if is_transcript_file_name(file_name) {
         // The other transcript sits in the same directory, so a reference to
-        // `transcript.jsonl` still resolves to `transcript_full.jsonl`.
+        // `transcript.jsonl` still resolves to `transcript_full.jsonl`, or
+        // to the conversation's store when that is more complete.
         let logs_dir = reference.parent().unwrap_or(Path::new("."));
         let brain_dir = brain_dir_of_logs_dir(logs_dir).map(Path::to_path_buf);
-        return match transcript_in_logs_dir(logs_dir, options)? {
-            Some(found) => Ok(found.into_resolved(brain_dir.as_deref())),
-            None => Err(AgySourceError::NoTranscript {
-                reference: reference.to_path_buf(),
-                expected_logs_dirs: vec![logs_dir.to_path_buf()],
-            }),
-        };
+        return resolve_logs_dir(reference, logs_dir, brain_dir.as_deref(), roots, options);
     }
 
     if let Some(db) = database_reference(reference) {
@@ -705,7 +884,7 @@ pub fn resolve_agy_source(
 /// `transcript.jsonl` when `exists` accepts that, else `None`.
 ///
 /// This is the one place the precedence lives. `exists` decides what counts
-/// as present: [`transcript_in_logs_dir`] passes [`Path::is_file`], and the
+/// as present: [`conversation_source_in_logs_dir`] passes [`Path::is_file`], and the
 /// live recorder passes membership in its symlink-free discovery scan. The
 /// returned path is `logs_dir` joined with the file name, not canonicalized.
 pub fn preferred_transcript_in_logs_dir(
@@ -775,40 +954,11 @@ pub fn is_lossy_transcript_path(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == TRANSCRIPT_FILE_NAME)
 }
 
-/// Resolve the transcript in a logs directory: `transcript_full.jsonl`, else
-/// the lossy `transcript.jsonl`, else `None`. Shared with directory discovery
-/// so that both report the same file for a conversation.
-pub fn transcript_in_logs_dir(
-    logs_dir: &Path,
-    options: AgyResolveOptions,
-) -> Result<Option<FoundTranscript>, AgySourceError> {
-    let Some(found) = preferred_transcript_in_logs_dir(logs_dir, Path::is_file) else {
-        return Ok(None);
-    };
-    if !is_lossy_transcript_path(&found) {
-        return Ok(Some(FoundTranscript {
-            transcript: canonical_or_self(&found),
-            lossy: None,
-        }));
-    }
-    let missing_full = canonical_or_self(logs_dir).join(TRANSCRIPT_FULL_FILE_NAME);
-    let transcript = canonical_or_self(&found);
-    if options.require_full {
-        return Err(AgySourceError::FullTranscriptRequired {
-            missing_full,
-            fallback: transcript,
-        });
-    }
-    Ok(Some(FoundTranscript {
-        transcript,
-        lossy: Some(LossyFallback { missing_full }),
-    }))
-}
-
-/// A transcript found in a logs directory.
+/// The copy of a conversation found for a logs directory or a store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundTranscript {
-    /// The transcript, with symlinks resolved.
+    /// The transcript, or the trajectory store when that is more complete
+    /// ([`AgyCopyCompleteness`]), with symlinks resolved.
     pub transcript: PathBuf,
     pub lossy: Option<LossyFallback>,
 }
@@ -866,33 +1016,29 @@ fn resolve_database(
     roots: &AgyDataRoots,
     options: AgyResolveOptions,
 ) -> Result<ResolvedAgyTranscript, AgySourceError> {
-    // The brain directory next to the database comes first: it belongs to the
-    // same data root, whether or not that root is a known one.
+    let lookup = AgyResolveOptions {
+        require_full: false,
+    };
     let sibling_brain = db.data_root.as_ref().map(|root| root.join("brain").join(&db.id));
-    if let Some(brain_dir) = sibling_brain.as_ref().filter(|dir| dir.is_dir()) {
-        if let Some(found) = transcript_in_logs_dir(&logs_dir_of_brain_dir(brain_dir), options)? {
-            return Ok(with_database(
-                found.into_resolved(Some(brain_dir)),
-                reference,
-            ));
+    // A reference to one store stands for its data root's stores: it is read
+    // as named, never swapped for the sibling store.
+    let named_store: Vec<PathBuf> = (is_store_reference(reference) && reference.is_file())
+        .then(|| reference.to_path_buf())
+        .into_iter()
+        .collect();
+    // The copy in the named store's own data root comes first: it belongs to
+    // the same root, whether or not that root is a known one.
+    let own = match &sibling_brain {
+        Some(brain_dir) => {
+            best_copy_in_root(&logs_dir_of_brain_dir(brain_dir), &named_store, lookup)?
+                .map(|found| resolved_copy(found, brain_dir, &db.id))
         }
-    }
-    // Otherwise the same conversation may be mirrored under another root.
-    if is_conversation_id(&db.id) {
-        match search_conversation_id(&db.id, roots, options) {
-            // A transcript in another root; a store found there instead is
-            // not preferred to the one the operator named.
-            Ok(resolved) if !is_store_reference(&resolved.transcript) => {
-                return Ok(with_database(resolved, reference));
-            }
-            Ok(_) | Err(AgySourceError::NotFound { .. } | AgySourceError::NoTranscript { .. }) => {}
-            Err(other) => return Err(other),
-        }
-    }
-    // No transcript anywhere: the named store is the conversation (a
-    // trajectory store is complete, so this is never a lossy fallback).
-    if is_store_reference(reference) && reference.is_file() {
-        return Ok(resolved_store(reference, sibling_brain.as_deref(), &db.id));
+        None => named_store.first().map(|store| resolved_store(store, None, &db.id)),
+    };
+    // A more complete copy may be mirrored under another root.
+    let id = is_conversation_id(&db.id).then_some(db.id.as_str());
+    if let Some(resolved) = prefer_more_complete_elsewhere(own, id, roots)? {
+        return refuse_lossy_if_required(with_database(resolved, reference), options);
     }
     let expected_logs_dirs = match sibling_brain {
         Some(brain_dir) => vec![logs_dir_of_brain_dir(&brain_dir)],
@@ -908,12 +1054,114 @@ fn resolve_database(
     })
 }
 
+/// Resolve a `brain/<id>/`, logs-directory or transcript reference: the
+/// copy its data root keeps ([`conversation_source_in_logs_dir`]), or a more
+/// complete copy in another root ([`prefer_more_complete_elsewhere`]).
+fn resolve_logs_dir(
+    reference: &Path,
+    logs_dir: &Path,
+    brain_dir: Option<&Path>,
+    roots: &AgyDataRoots,
+    options: AgyResolveOptions,
+) -> Result<ResolvedAgyTranscript, AgySourceError> {
+    let lookup = AgyResolveOptions {
+        require_full: false,
+    };
+    let own = conversation_source_in_logs_dir(logs_dir, lookup)?
+        .map(|found| found.into_resolved(brain_dir));
+    let id = brain_dir
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|id| is_conversation_id(id));
+    match prefer_more_complete_elsewhere(own, id, roots)? {
+        Some(resolved) => refuse_lossy_if_required(resolved, options),
+        None => Err(AgySourceError::NoTranscript {
+            reference: reference.to_path_buf(),
+            expected_logs_dirs: vec![logs_dir.to_path_buf()],
+        }),
+    }
+}
+
+/// `own` (the copy a path reference resolved to in its own data root), or
+/// the copy of conversation `id` that [`search_conversation_id`] finds in
+/// the other roots when that one is more complete, so that a path reference
+/// and directory discovery read the same copy. Not searched when `own` is
+/// already `transcript_full.jsonl`, or the conversation has no ID.
+fn prefer_more_complete_elsewhere(
+    own: Option<ResolvedAgyTranscript>,
+    id: Option<&str>,
+    roots: &AgyDataRoots,
+) -> Result<Option<ResolvedAgyTranscript>, AgySourceError> {
+    let own_completeness =
+        own.as_ref().and_then(|own| AgyCopyCompleteness::of_path(&own.transcript));
+    let Some(id) = id.filter(|_| own_completeness != Some(AgyCopyCompleteness::FullTranscript))
+    else {
+        return Ok(own);
+    };
+    let lookup = AgyResolveOptions {
+        require_full: false,
+    };
+    match search_conversation_id(id, roots, lookup) {
+        Ok(elsewhere)
+            if outranks_own_copy(
+                AgyCopyCompleteness::of_path(&elsewhere.transcript),
+                own_completeness,
+            ) =>
+        {
+            Ok(Some(elsewhere))
+        }
+        Ok(_) | Err(AgySourceError::NotFound { .. } | AgySourceError::NoTranscript { .. }) => {
+            Ok(own)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Does a copy found in another root (`other`) replace the copy a path
+/// reference resolved to in its own root (`own`)? Only when it is more
+/// complete; two complete stores (`.db`, `.pb`) are equal here, so a named
+/// store is read as named.
+fn outranks_own_copy(other: Option<AgyCopyCompleteness>, own: Option<AgyCopyCompleteness>) -> bool {
+    use AgyCopyCompleteness::{Database, Protobuf};
+    match (other, own) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(Database | Protobuf), Some(Database | Protobuf)) => false,
+        (Some(other), Some(own)) => other < own,
+    }
+}
+
+/// `resolved`, or [`AgySourceError::FullTranscriptRequired`] when it is the
+/// lossy transcript and `options` refuses that.
+fn refuse_lossy_if_required(
+    resolved: ResolvedAgyTranscript,
+    options: AgyResolveOptions,
+) -> Result<ResolvedAgyTranscript, AgySourceError> {
+    match &resolved.lossy {
+        Some(lossy) if options.require_full => Err(AgySourceError::FullTranscriptRequired {
+            missing_full: lossy.missing_full.clone(),
+            fallback: resolved.transcript.clone(),
+        }),
+        _ => Ok(resolved),
+    }
+}
+
 /// Is `path` a trajectory store by its file name (`<uuid>.db` or `.pb`)?
 fn is_store_reference(path: &Path) -> bool {
     AgyStoreKind::of_path(path).is_some()
 }
 
-/// The resolution of a conversation with no transcript: its store.
+/// The resolution of the copy [`best_copy_in_root`] found for conversation
+/// `id` in `brain_dir`'s data root: a transcript, or a store.
+fn resolved_copy(found: FoundTranscript, brain_dir: &Path, id: &str) -> ResolvedAgyTranscript {
+    if is_store_reference(&found.transcript) {
+        resolved_store(&found.transcript, Some(brain_dir), id)
+    } else {
+        found.into_resolved(Some(brain_dir))
+    }
+}
+
+/// The resolution of a conversation read from its store.
 fn resolved_store(store: &Path, brain_dir: Option<&Path>, id: &str) -> ResolvedAgyTranscript {
     let store = canonical_or_self(store);
     let database =
@@ -943,14 +1191,14 @@ fn with_database(mut resolved: ResolvedAgyTranscript, db: &Path) -> ResolvedAgyT
     resolved
 }
 
-/// Search every root for `brain/<id>` (and `conversations/<id>.db` or
-/// `.pb`).
+/// Search every root for `brain/<id>` and `conversations/<id>.{db,pb}`.
 ///
-/// A transcript is preferred to a store. A copy in the demo-mode backup
-/// root ([`AgyDataRootOrigin::Backup`]) is used only when no other root has
-/// the conversation. Distinct transcripts in two other roots are ambiguous;
-/// with no transcript anywhere, the first root's store (the `.db` before
-/// the `.pb`) is the conversation.
+/// Each root contributes the copy it holds that [`best_copy_in_root`]
+/// keeps, and the copy read is the one with the smallest [`AgyCopyRank`],
+/// the rule directory discovery applies: the most complete, then outside
+/// the demo-mode backup root ([`AgyDataRootOrigin::Backup`]), then the most
+/// recently modified. Two distinct transcripts that tie on completeness and
+/// backup are ambiguous: a bare ID does not say which to read.
 fn search_conversation_id(
     id: &str,
     roots: &AgyDataRoots,
@@ -959,78 +1207,61 @@ fn search_conversation_id(
     let lookup = AgyResolveOptions {
         require_full: false,
     };
-    let mut found: Vec<(bool, ResolvedAgyTranscript)> = Vec::new();
+    let mut found: Vec<(AgyCopyRank, ResolvedAgyTranscript)> = Vec::new();
     let mut transcript_less: Vec<PathBuf> = Vec::new();
-    let mut stores: Vec<(bool, PathBuf, PathBuf)> = Vec::new();
     for root in roots.roots() {
-        let backup = root.origin == AgyDataRootOrigin::Backup;
         let brain_dir = root.path.join("brain").join(id);
-        let store = conversation_store(&root.path, id);
-        if let Some(store) = &store {
-            stores.push((backup, store.clone(), brain_dir.clone()));
-        }
-        if brain_dir.is_dir() {
-            match transcript_in_logs_dir(&logs_dir_of_brain_dir(&brain_dir), lookup)? {
-                Some(hit) => {
-                    let resolved = hit.into_resolved(Some(&brain_dir));
-                    // A symlinked brain dir (antigravity-cli -> antigravity)
-                    // is the same conversation, not a second match.
-                    if !found.iter().any(|(_, other)| other.transcript == resolved.transcript) {
-                        found.push((backup, resolved));
-                    }
-                }
-                None => transcript_less.push(logs_dir_of_brain_dir(&brain_dir)),
+        let logs_dir = logs_dir_of_brain_dir(&brain_dir);
+        let stores = conversation_stores(&root.path, id);
+        let Some(copy) = best_copy_in_root(&logs_dir, &stores, lookup)? else {
+            if brain_dir.is_dir() {
+                transcript_less.push(logs_dir);
             }
-        } else if store.is_some() {
-            transcript_less.push(logs_dir_of_brain_dir(&brain_dir));
+            continue;
+        };
+        let resolved = resolved_copy(copy, &brain_dir, id);
+        // A symlinked brain dir (antigravity-cli -> antigravity) is the same
+        // conversation, not a second match.
+        if found.iter().any(|(_, other)| other.transcript == resolved.transcript) {
+            continue;
+        }
+        let Some(mut rank) = AgyCopyRank::of_path(&resolved.transcript) else {
+            continue;
+        };
+        rank.in_backup = root.origin == AgyDataRootOrigin::Backup;
+        found.push((rank, resolved));
+    }
+    // Stable: on a full tie the earlier root is read.
+    found.sort_by_key(|(rank, _)| *rank);
+    let Some(&(best, _)) = found.first() else {
+        return if transcript_less.is_empty() {
+            Err(AgySourceError::NotFound {
+                id: id.to_string(),
+                searched: roots.describe(),
+            })
+        } else {
+            Err(AgySourceError::NoTranscript {
+                reference: PathBuf::from(id),
+                expected_logs_dirs: transcript_less,
+            })
+        };
+    };
+    if best.completeness.is_transcript() {
+        let tied: Vec<PathBuf> = found
+            .iter()
+            .filter(|(rank, _)| {
+                rank.completeness == best.completeness && rank.in_backup == best.in_backup
+            })
+            .map(|(_, resolved)| resolved.transcript.clone())
+            .collect();
+        if tied.len() > 1 {
+            return Err(AgySourceError::Ambiguous {
+                id: id.to_string(),
+                matches: tied,
+            });
         }
     }
-    // The backup's copy is shadowed by any other root's.
-    if found.iter().any(|(backup, _)| !backup) {
-        found.retain(|(backup, _)| !backup);
-    }
-    if stores.iter().any(|(backup, ..)| !backup) {
-        stores.retain(|(backup, ..)| !backup);
-    }
-    let mut found: Vec<ResolvedAgyTranscript> =
-        found.into_iter().map(|(_, resolved)| resolved).collect();
-    match found.len() {
-        0 => {
-            let first_database = stores
-                .iter()
-                .find(|(_, store, _)| AgyStoreKind::of_path(store) == Some(AgyStoreKind::Database));
-            if let Some((_, store, brain_dir)) = first_database.or_else(|| stores.first()) {
-                return Ok(resolved_store(store, Some(brain_dir), id));
-            }
-            if transcript_less.is_empty() {
-                Err(AgySourceError::NotFound {
-                    id: id.to_string(),
-                    searched: roots.describe(),
-                })
-            } else {
-                Err(AgySourceError::NoTranscript {
-                    reference: PathBuf::from(id),
-                    expected_logs_dirs: transcript_less,
-                })
-            }
-        }
-        1 => {
-            let resolved = found.remove(0);
-            if options.require_full {
-                if let Some(lossy) = &resolved.lossy {
-                    return Err(AgySourceError::FullTranscriptRequired {
-                        missing_full: lossy.missing_full.clone(),
-                        fallback: resolved.transcript.clone(),
-                    });
-                }
-            }
-            Ok(resolved)
-        }
-        _ => Err(AgySourceError::Ambiguous {
-            id: id.to_string(),
-            matches: found.into_iter().map(|resolved| resolved.transcript).collect(),
-        }),
-    }
+    refuse_lossy_if_required(found.remove(0).1, options)
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -1240,7 +1471,7 @@ mod tests {
     }
 
     /// The one precedence rule, independent of what counts as present: the
-    /// live recorder passes its scan, `transcript_in_logs_dir` the filesystem.
+    /// live recorder passes its scan, `conversation_source_in_logs_dir` the filesystem.
     #[test]
     fn preferred_transcript_prefers_full_under_any_presence_test() {
         let logs = Path::new("/r/brain/c/.system_generated/logs");
@@ -1545,6 +1776,117 @@ mod tests {
         );
     }
 
+    /// A store that holds a trajectory: one synthetic step, enough for the
+    /// size test of [`AgyStoreKind::may_hold_steps`].
+    fn write_store_with_steps(root: &Path, id: &str) -> PathBuf {
+        use crate::agy_session::trajectory::fixture::{
+            FixtureStep, source, status, step_type, write_database,
+        };
+        let db = root.join("conversations").join(format!("{id}.db"));
+        if db.exists() {
+            std::fs::remove_file(&db).unwrap();
+        }
+        write_database(
+            &db,
+            id,
+            &[FixtureStep {
+                step_type: step_type::USER_INPUT,
+                status: status::DONE,
+                source: source::USER_EXPLICIT,
+                created_at: 1_700_000_000,
+                user_query: Some("synthetic prompt".to_string()),
+                ..FixtureStep::default()
+            }],
+        );
+        db
+    }
+
+    /// FSA2m residual (failed before the fix: every form resolved to the
+    /// lossy `transcript.jsonl`, and `--require-full` refused it): a
+    /// conversation with only the lossy transcript and a store that holds
+    /// its steps resolves to the store from every reference form, not lossy,
+    /// with the brain directory and database kept. `transcript_full.jsonl`
+    /// still comes first, and a store too short to hold a trajectory never
+    /// shadows the transcript.
+    #[test]
+    fn a_store_outranks_the_lossy_transcript_but_not_the_full_one() {
+        let (_temp, gemini) = temp_gemini();
+        let root = gemini.join("antigravity");
+        let id = uuid::Uuid::new_v4().to_string();
+        let logs = write_conversation(&root, &id, false, true);
+        let db = write_store_with_steps(&root, &id);
+        let brain = root.join("brain").join(&id);
+        let roots = roots_under(&gemini, &[]);
+        let references = [
+            PathBuf::from(&id),
+            db.clone(),
+            brain.clone(),
+            logs.clone(),
+            logs.join(TRANSCRIPT_FILE_NAME),
+        ];
+        for options in [
+            AgyResolveOptions::default(),
+            AgyResolveOptions { require_full: true },
+        ] {
+            for reference in &references {
+                let resolved = resolve_agy_source(reference, &roots, options)
+                    .unwrap_or_else(|err| panic!("{}: {err}", reference.display()));
+                assert_eq!(resolved.transcript, db, "{}", reference.display());
+                assert!(!resolved.is_lossy(), "{}", reference.display());
+                assert_eq!(resolved.conversation_id.as_deref(), Some(id.as_str()));
+                assert_eq!(resolved.brain_dir.as_deref(), Some(brain.as_path()));
+                assert_eq!(resolved.database.as_deref(), Some(db.as_path()));
+            }
+        }
+
+        // The complete transcript outranks the store.
+        std::fs::write(logs.join(TRANSCRIPT_FULL_FILE_NAME), "{}\n").unwrap();
+        for reference in &references {
+            let resolved =
+                resolve_agy_source(reference, &roots, AgyResolveOptions::default()).unwrap();
+            assert_eq!(
+                resolved.transcript,
+                logs.join(TRANSCRIPT_FULL_FILE_NAME),
+                "{}",
+                reference.display()
+            );
+        }
+
+        // A store file too short to hold a trajectory does not shadow the
+        // lossy transcript.
+        std::fs::remove_file(logs.join(TRANSCRIPT_FULL_FILE_NAME)).unwrap();
+        std::fs::write(&db, b"").unwrap();
+        let resolved =
+            resolve_agy_source(Path::new(&id), &roots, AgyResolveOptions::default()).unwrap();
+        assert_eq!(resolved.transcript, logs.join(TRANSCRIPT_FILE_NAME));
+        assert!(resolved.is_lossy());
+    }
+
+    /// The same rule across roots (failed before the fix: the lossy
+    /// transcript was read): a store in one root outranks the lossy
+    /// transcript of another, from a bare ID, the transcript's path and the
+    /// store's path alike, as directory discovery keeps it.
+    #[test]
+    fn a_store_in_another_root_outranks_a_lossy_transcript() {
+        let (_temp, gemini) = temp_gemini();
+        let id = uuid::Uuid::new_v4().to_string();
+        let cli = gemini.join("antigravity-cli");
+        let logs = write_conversation(&cli, &id, false, true);
+        std::fs::remove_file(cli.join("conversations").join(format!("{id}.db"))).unwrap();
+        let db = write_store_with_steps(&gemini.join("antigravity"), &id);
+        let roots = roots_under(&gemini, &[]);
+        for reference in [
+            PathBuf::from(&id),
+            logs.join(TRANSCRIPT_FILE_NAME),
+            db.clone(),
+        ] {
+            let resolved = resolve_agy_source(&reference, &roots, AgyResolveOptions::default())
+                .unwrap_or_else(|err| panic!("{}: {err}", reference.display()));
+            assert_eq!(resolved.transcript, db, "{}", reference.display());
+            assert!(!resolved.is_lossy(), "{}", reference.display());
+        }
+    }
+
     /// A transcript is preferred to a store, and the backup root's
     /// transcript to nothing only: a live root's copy shadows it.
     #[test]
@@ -1564,7 +1906,7 @@ mod tests {
             .expect("the backup's copy is no ambiguity");
         assert_eq!(both.transcript, live.join(TRANSCRIPT_FULL_FILE_NAME));
         let store = gemini.join("antigravity").join("conversations").join(format!("{id}.db"));
-        let found = transcript_of_store(&store).expect("the store's transcript");
+        let found = conversation_source_of_store(&store).expect("the store's transcript");
         assert_eq!(found.transcript, live.join(TRANSCRIPT_FULL_FILE_NAME));
     }
 }
