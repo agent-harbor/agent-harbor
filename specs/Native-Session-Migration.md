@@ -204,6 +204,12 @@ event's place in the record, not by the position alone
 ([docs/research/Claude-Session-File-Format.md](../docs/research/Claude-Session-File-Format.md),
 "Records with several content blocks").
 
+A failed call's result carries the failure message and is marked failed
+(`ToolResult.is_error`), wherever the source keeps the message: OpenCode
+keeps it in a tool part's `state.error`, not in `state.output`
+([docs/research/OpenCode-Session-File-Format.md](../docs/research/OpenCode-Session-File-Format.md),
+"Tool parts"). A writer writes a failed call in its target's own shape.
+
 A tool result completes the call that has its ID, wherever the call stands
 in the read. Every parser gives a call and its result the same ID, the
 source's own call ID (OpenCode: the part's `callID`; Claude Code:

@@ -190,7 +190,32 @@ that OpenCode rewrites in place as the call runs
 
 `state.status` moves from `pending` to `running` and then to `completed` or
 `error`. Every state keeps `input`; only `completed` has `output`, and
-`error` holds the failure message in `error` instead.
+`error` holds the failure message in `error` instead (`ToolStateError`:
+`status`, `input`, `error`, optional `metadata`, `time.start` and
+`time.end`):
+
+```json
+{
+  "type": "tool",
+  "tool": "bash",
+  "callID": "call_…",
+  "state": {
+    "status": "error",
+    "input": { "command": "false" },
+    "error": "…",
+    "time": { "start": 0, "end": 0 }
+  }
+}
+```
+
+The result of a failed call is that `error` message, marked failed
+(`ToolResult.is_error`, which an AHR tool result carries as its failed
+status). Both readers read it there since FSA2 round C2; before, they read
+only `output`, so a failed call converted with an empty result. A failed
+part that has an `output` and no `error` keeps the `output`: Agent
+Harbor's OpenCode writer wrote failed calls that way before round C2,
+which is not OpenCode's shape. The writer now writes a failed call as
+OpenCode does, with the message in `error` and no `output`.
 
 Agent Harbor's reader (`session_watchers/opencode.rs`), for both layouts,
 emits the call (`ToolUse`) when the part runs and the result (`ToolResult`)
