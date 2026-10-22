@@ -449,6 +449,29 @@ Converters are tested on synthetic fixtures only; real transcripts are never
 committed (Native-Session-Migration.md). Importing the fleet's real stores is
 still the best way to find their bugs, so:
 
+- **Read-only on native stores.** A real store is read in place and left
+  exactly as it was found: no file in it is modified, moved or deleted, and
+  no file is added beside it. SQLite needs care here. A read-only connection
+  to a WAL-mode database creates its `-wal` and `-shm` files when they are
+  missing, and writes the WAL index into an existing `-shm`
+  (<https://www.sqlite.org/wal.html#readonly>). An `sqlite3 "file:…?mode=ro"`
+  survey of the Cursor stores on m4 did both (FSA2m class M6). Every reader of
+  a native SQLite store (OpenCode `opencode*.db`, Goose `sessions.db`,
+  AntiGravity `conversations/*.db`, Cursor's `store.db` and `state.vscdb`)
+  therefore opens it through `ah_foreign_sqlite` with
+  `ForeignOpenMode::NoSideFiles`. With a `-wal` beside the store, that mode
+  reads the WAL through the existing `-shm` and never writes it
+  (`readonly_shm=1`). A WAL-mode store without one is read as an immutable
+  snapshot. A rollback-journal store gets a plain read-only open. The
+  trade-off is staleness in one case only. A `-wal` whose `-shm` is gone
+  cannot be read without creating one, so that store's main file is read
+  as a snapshot without the WAL frames. A writer always keeps its `-shm`.
+  The tests are `crates/ah-foreign-sqlite/tests/no_side_files.rs`, which
+  covers every state, a live writer in another process included, and one
+  per store kind in `ah-agents`
+  (`test_support::assert_reads_leave_store_untouched`). Surveys of real
+  stores follow the same rule. An ad-hoc `sqlite3` open of a WAL store uses
+  `immutable=1`, never plain `mode=ro`.
 - `ah session-file audit [--agents …] [--json] [--root <dir>] [--jobs <n>]
 [--file-timeout-secs <s>]` runs the import in dry run over every native
   session on a machine (FSA1; command reference in

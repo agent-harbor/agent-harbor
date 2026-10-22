@@ -100,9 +100,10 @@ pub enum AgyMetadataError {
 /// from the IDE's sealed `conversations/<id>.pb` (its `cascade_id` and its
 /// `CortexTrajectoryMetadata`, [`super::trajectory`]).
 ///
-/// The database is opened read-only. `agy` keeps it in WAL mode while it
-/// runs; when a read-only open fails (for example because the `-shm` file
-/// cannot be created), it is retried as an immutable snapshot.
+/// The database is opened read-only, creating and writing no file beside
+/// it. `agy` keeps it in WAL mode while it runs: its WAL is read through the
+/// existing `-shm`, and a store with no usable `-shm` is read as an
+/// immutable snapshot (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
 pub fn read_conversation_metadata(
     database: &Path,
 ) -> Result<AgyConversationMetadata, AgyMetadataError> {
@@ -223,24 +224,18 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
 }
 
 /// Open agy's store, a foreign file, with the untrusted-database hardening
-/// (`ah-foreign-sqlite`, `quick_check` included).
+/// (`ah-foreign-sqlite`, `quick_check` included), creating and writing no
+/// file beside it: the WAL is honoured through an existing `-shm`, and a
+/// store without a usable one is read as an immutable snapshot
+/// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
 fn open_read_only(database: &Path) -> Result<rusqlite::Connection, AgyMetadataError> {
     use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
-    match open_foreign_sqlite(database, ForeignOpenOptions::new()) {
-        Ok(conn) => Ok(conn),
-        Err(first) => {
-            // `immutable=1` reads the file as a snapshot without the WAL
-            // shared-memory file (https://www.sqlite.org/uri.html), for a
-            // store whose `-shm` file cannot be opened. The first error is
-            // the one reported.
-            open_foreign_sqlite(database, ForeignOpenOptions::new().immutable()).map_err(|_| {
-                AgyMetadataError::Open {
-                    path: database.to_path_buf(),
-                    source: Box::new(first),
-                }
-            })
-        }
-    }
+    open_foreign_sqlite(database, ForeignOpenOptions::new().without_side_files()).map_err(
+        |source| AgyMetadataError::Open {
+            path: database.to_path_buf(),
+            source: Box::new(source),
+        },
+    )
 }
 
 /// `CortexStepStatus` values stored in the `steps.status` column, from the

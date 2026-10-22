@@ -2282,8 +2282,14 @@ fn declared_opencode_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFil
 
     // A third-party agent's store is a foreign file. Discovery may re-read it
     // while it waits for a new session, so the whole-file `quick_check` is
-    // skipped; every other untrusted-database setting applies.
-    let conn = open_foreign_sqlite(path, ForeignOpenOptions::new().polling()).ok()?;
+    // skipped; every other untrusted-database setting applies, and no file
+    // is created or written beside the store
+    // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+    let conn = open_foreign_sqlite(
+        path,
+        ForeignOpenOptions::new().without_side_files().polling(),
+    )
+    .ok()?;
     let mut statement = conn.prepare("SELECT id, directory, time_created FROM session").ok()?;
     let mut rows = statement.query([]).ok()?;
     let mut sessions = Vec::new();
@@ -2312,8 +2318,14 @@ fn declared_goose_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFileMe
 
     // A third-party agent's store is a foreign file. Discovery may re-read it
     // while it waits for a new session, so the whole-file `quick_check` is
-    // skipped; every other untrusted-database setting applies.
-    let conn = open_foreign_sqlite(path, ForeignOpenOptions::new().polling()).ok()?;
+    // skipped; every other untrusted-database setting applies, and no file
+    // is created or written beside the store
+    // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+    let conn = open_foreign_sqlite(
+        path,
+        ForeignOpenOptions::new().without_side_files().polling(),
+    )
+    .ok()?;
     let mut statement = conn
         .prepare(
             "SELECT id, working_dir, \

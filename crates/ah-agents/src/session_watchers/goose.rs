@@ -195,8 +195,9 @@ impl GooseSessionWatcher {
     pub fn list_sqlite_sessions(db_path: &Path) -> SessionWatcherResult<Vec<SqliteStoreSession>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // A one-shot read of a foreign file: full untrusted-database
-        // hardening, `quick_check` included.
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
+        // hardening, `quick_check` included, and no file is created or written beside the store
+        // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let has_working_dir = conn
             .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'working_dir'")
@@ -285,7 +286,7 @@ impl GooseSessionWatcher {
             }
         }
         let io_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
-        let conn = open_foreign_sqlite(&db_path, ForeignOpenOptions::new())
+        let conn = open_foreign_sqlite(&db_path, ForeignOpenOptions::new().without_side_files())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let in_store = conn
             .prepare("SELECT 1 FROM sessions WHERE id = ?1")
@@ -697,9 +698,13 @@ impl GooseSessionWatcher {
         // Goose's store is a foreign file, reopened on every poll: the
         // untrusted-database hardening applies, without the whole-file
         // `quick_check` an every-poll reopen cannot afford (see
-        // `ah_foreign_sqlite::IntegrityScan::PerPageChecksOnly`).
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().polling())
-            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        // `ah_foreign_sqlite::IntegrityScan::PerPageChecksOnly`). No file is
+        // created or written beside the store (`ForeignOpenMode::NoSideFiles`).
+        let conn = open_foreign_sqlite(
+            db_path,
+            ForeignOpenOptions::new().without_side_files().polling(),
+        )
+        .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
         let session_id = match selected_session_id.as_ref() {
             Some(session_id) => session_id.clone(),
@@ -1610,6 +1615,53 @@ mod tests {
                     message_count: 2,
                 },
             ]
+        );
+        Ok(())
+    }
+
+    /// Goose's `sessions.db` belongs to Goose: the store-wide listing and the
+    /// watcher's poll leave its directory as it was, creating no `-wal` or
+    /// `-shm` and writing none
+    /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
+    #[test]
+    fn test_sqlite_reads_create_and_write_no_file_beside_the_store() -> anyhow::Result<()> {
+        let temp_dir = TempDir::new()?;
+        let db_path = temp_dir.path().join("sessions.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE sessions (\
+                 id TEXT PRIMARY KEY, working_dir TEXT NOT NULL, \
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL\
+             );\
+             CREATE TABLE messages (\
+                 id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, \
+                 content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL\
+             );\
+             INSERT INTO sessions (id, working_dir, created_at, updated_at) VALUES \
+                 ('invented', '/work/a', '2026-08-01 12:00:00', '2026-08-01 12:00:05');\
+             INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES \
+                 ('invented', 'user', '[{\"type\":\"text\",\"text\":\"hello\"}]', 1);",
+        )?;
+        drop(conn);
+        crate::test_support::assert_reads_leave_store_untouched(
+            "goose_sqlite_store",
+            &db_path,
+            |db_path| {
+                let sessions =
+                    GooseSessionWatcher::list_sqlite_sessions(db_path).expect("list the sessions");
+                assert_eq!(sessions.len(), 1);
+                let mut selected = None;
+                let events = GooseSessionWatcher::read_latest_sqlite_events(
+                    db_path,
+                    &mut selected,
+                    &mut HashSet::new(),
+                    false,
+                    &mut 0,
+                )
+                .expect("poll the store");
+                assert_eq!(selected.as_deref(), Some("invented"));
+                assert!(!events.is_empty(), "the poll read the session");
+            },
         );
         Ok(())
     }

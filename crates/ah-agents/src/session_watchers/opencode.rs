@@ -1383,8 +1383,9 @@ impl OpenCodeSessionWatcher {
     ) -> SessionWatcherResult<Vec<OpenCodeSqliteSessionRow>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // OpenCode's store is a foreign file; a one-shot read gets the full
-        // untrusted-database hardening, `quick_check` included.
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
+        // untrusted-database hardening, `quick_check` included, and no file is created or written beside the store
+        // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let directory_column = Self::sqlite_directory_column(&conn)?;
         let version_column = Self::sqlite_session_column_or_null(&conn, "version")?;
@@ -1437,8 +1438,9 @@ impl OpenCodeSessionWatcher {
     ) -> SessionWatcherResult<Vec<OpenCodeSqliteSession>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // OpenCode's store is a foreign file; a one-shot read gets the full
-        // untrusted-database hardening, `quick_check` included.
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
+        // untrusted-database hardening, `quick_check` included, and no file is created or written beside the store
+        // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let session_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
@@ -1479,9 +1481,14 @@ impl OpenCodeSessionWatcher {
     ) -> SessionWatcherResult<SqliteScan> {
         // Reopened on every poll: the untrusted-database hardening applies,
         // without the whole-file `quick_check` an every-poll reopen cannot
-        // afford (`ah_foreign_sqlite::IntegrityScan::PerPageChecksOnly`).
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().polling())
-            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        // afford (`ah_foreign_sqlite::IntegrityScan::PerPageChecksOnly`). No
+        // file is created or written beside the store
+        // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+        let conn = open_foreign_sqlite(
+            db_path,
+            ForeignOpenOptions::new().without_side_files().polling(),
+        )
+        .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
         let session_id = match pinned_session_id {
             Some(session_id) => session_id.to_owned(),
@@ -3811,6 +3818,40 @@ mod tests {
         assert_eq!(
             OpenCodeSessionWatcher::sqlite_session_by_id(&db_path, "ses_missing").expect("lookup"),
             None
+        );
+    }
+
+    /// OpenCode's store belongs to OpenCode: every read (the one-shot
+    /// selection and listing, and the watcher's poll) leaves its directory as
+    /// it was, creating no `-wal` or `-shm` and writing none
+    /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
+    #[test]
+    fn test_sqlite_reads_create_and_write_no_file_beside_the_store() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        crate::test_support::assert_reads_leave_store_untouched(
+            "opencode_sqlite_store",
+            &db_path,
+            |db_path| {
+                let session = OpenCodeSessionWatcher::select_sqlite_session(db_path)
+                    .expect("select the session");
+                assert_eq!(
+                    session.map(|session| session.id).as_deref(),
+                    Some("ses_sqlite")
+                );
+                let rows = OpenCodeSessionWatcher::list_sqlite_session_rows(db_path)
+                    .expect("list the sessions");
+                assert_eq!(rows.len(), 1);
+                let scan = OpenCodeSessionWatcher::read_latest_sqlite_events(
+                    db_path,
+                    Some("ses_sqlite"),
+                    &mut HashMap::new(),
+                    false,
+                    &mut 0,
+                )
+                .expect("poll the store");
+                assert!(!scan.events.is_empty(), "the poll read the session");
+            },
         );
     }
 
