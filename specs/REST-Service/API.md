@@ -5188,7 +5188,13 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
 "permitted_dns": [...], "permitted_ip": [...], "excluded_dns": [...],
 "excluded_ip": [...] } }` (unknown fields refused, so no key can be sent).
   The proxy pushes it at start and after every CA rotation; one report per
-  organization, replaced by each push.
+  organization, replaced by each push. ☐ Planned: an optional
+  `held_accounts` array, `[{ "agent", "account", "holder_device", "since",
+"state", "state_changed_at" }]` with `state` one of `ok`, `refreshing`,
+  `refresh_unavailable`, `needs_login`, `reuse_detected`: the rotating
+  logins the proxy host holds, names and states only, pushed again whenever
+  the set or a state changes
+  ([Remote-LLM-Proxy.md § Sync of held logins](../Remote-LLM-Proxy.md#sync-of-held-logins)).
 - `GET /api/v1/llm-proxy/registration` (user session) → `200`
   `LlmProxyRegistration` (the pushed fields plus `updated_at`), `404` when no
   proxy registered. This is the authenticated fingerprint report a device

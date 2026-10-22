@@ -663,6 +663,53 @@ DESCRIPTION
   proxy (part T2B), tested hermetically; the live-model evaluation and a run against a real
   web-mail are pending. `--mode auto` and `--all-claude` remain planned
   ([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
+- ☐ **Single-holder custody for the remote LLM proxy (`ah credentials hold`, Q18):**
+
+  ```text
+  ah credentials hold <ACCOUNT> [--on <DEVICE_ID>] [--server <NAME|URL>]
+
+  DESCRIPTION
+    Make one vault device the only holder of a rotating subscription login
+    (a Codex ChatGPT login or a `grok login` OIDC login), so the remote LLM
+    proxy on that device refreshes and injects it for every device.
+
+    Without --on (or with this device's id), run on the proxy host: take
+    custody of <ACCOUNT> from this host's registry (after `add` or `import`)
+    or from a handover object addressed to this device. Retires every other
+    copy on this host, records the holder in the account entry, replaces the
+    account's vault object with a secret-free tombstone, and refreshes the
+    login once so a dead login fails here.
+
+    With --on <DEVICE_ID> naming another device (an id from `ah credentials
+    device list`), run on the device that has the login: refuses while an
+    Agent Harbor session using the account is running, retires every copy on
+    this device, seals the login to that device alone and uploads it. Run
+    on the current holder, this moves custody to another proxy host.
+
+    Refuses an encrypted account (the proxy cannot open one; decrypt it
+    first) and any login other than the two shapes above.
+
+    Copies Agent Harbor owns are renamed and marked `retired` (removed later
+    with `ah credentials remove`). Copies in the agent's own files
+    (~/.codex/auth.json, ~/.grok/auth.json, $CODEX_HOME, $GROK_HOME) are
+    moved aside only after a per-file confirmation on the terminal; without a
+    terminal, or when one is declined, nothing is changed and the command
+    exits non-zero listing them. Never retire a Codex copy with `codex
+    logout`: it revokes the login at the provider.
+
+  OPTIONS
+    --on <DEVICE_ID>             The vault device that will hold the login (default: this device).
+    --server <NAME|URL>          Server for the vault relay and the proxy registration (as `push`).
+  ```
+
+  Other commands change with it: `push` never uploads a held or retired
+  account and refuses one the server's proxy registration lists as held
+  (`credential_held_by_llm_proxy`); `pull` retires local copies of a held
+  account; `list` shows `held` (with the state of its last refresh) and
+  `retired` accounts; `status` shows a held login's state in the CREDENTIAL
+  column; `remove` deletes a retired account's renamed files
+  ([Remote-LLM-Proxy.md § Planned Changes](../Remote-LLM-Proxy.md#planned-changes)).
+
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
   and `ah credentials import <FILE.ahc> [--overwrite]`
