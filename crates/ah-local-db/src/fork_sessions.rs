@@ -96,6 +96,7 @@ pub fn short_lived_fork_record(
         effective_allowed_providers: None,
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
+        governing_data_sources: Vec::new(),
     };
     // The fork runs in the parent's working directory over the parent's
     // repositories with the parent's transcript, so it inherits the parent's
@@ -171,6 +172,7 @@ mod tests {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            governing_data_sources: Vec::new(),
         }
     }
 

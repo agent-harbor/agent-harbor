@@ -7631,6 +7631,9 @@ async fn test_mcp_config_tilde_expansion() {
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
         role_without_extras: Vec::new(),
+        data_sources: Vec::new(),
+        data_sources_write: Vec::new(),
+        directory_exposure: Default::default(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
@@ -7762,6 +7765,9 @@ async fn test_mcp_config_absolute_path() {
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
         role_without_extras: Vec::new(),
+        data_sources: Vec::new(),
+        data_sources_write: Vec::new(),
+        directory_exposure: Default::default(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
@@ -8358,6 +8364,9 @@ fn agent_start_removes_internal_env_vars() {
         crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET,
         crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
         crate::notification_drain::ENV_SANDBOX_SESSION_ID,
+        // SDS7: the daemon's data-source grant is a launch input, never the
+        // agent's (a nested launch must not inherit the enclosing grant).
+        crate::agent::data_source_grant::DATA_SOURCE_GRANT_ENV,
     ];
     for var in &expected {
         assert!(
@@ -10841,6 +10850,9 @@ fn vm_orch_test_args(
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
         role_without_extras: Vec::new(),
+        data_sources: Vec::new(),
+        data_sources_write: Vec::new(),
+        directory_exposure: Default::default(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,

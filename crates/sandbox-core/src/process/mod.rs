@@ -2866,7 +2866,24 @@ impl ProcessManager {
             StatePlatform, agent_harbor_sensitive_paths_on_host,
         };
         let lookup = |key: &str| child_env.get(key).map(std::ffi::OsStr::to_os_string);
-        let paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
+        let mut paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
+        // SDS7: the directory data sources this session is not granted are
+        // hidden the same way and with the same failure rule
+        // (`sandbox_fs::FilesystemConfig::hidden_paths`).
+        if let Some(fs) = self.filesystem_config.as_ref() {
+            for hidden in &fs.hidden_paths {
+                let hidden = std::path::PathBuf::from(hidden);
+                if !hidden.is_absolute() {
+                    return Err(Error::Execution(format!(
+                        "refusing to hide the relative path {}",
+                        hidden.display()
+                    )));
+                }
+                if !paths.contains(&hidden) {
+                    paths.push(hidden);
+                }
+            }
+        }
         let mut carry = self.sandbox_mount_targets();
         carry.extend(mounted_overlays.iter().cloned());
         let mut hidden = 0usize;
@@ -4158,6 +4175,7 @@ mod tests {
             static_mode: false,
             ipc_endpoint_dirs: Vec::new(),
             readonly_bind_mounts: Vec::new(),
+            hidden_paths: Vec::new(),
         };
         let refused = |manager: ProcessManager| matches!(manager.prepare_launch(), Err(Error::Config(m)) if m.contains("pinned bind"));
         assert!(refused(with_ns().with_pinned_bind(&pinned)));

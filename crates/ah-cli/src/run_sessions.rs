@@ -1126,6 +1126,7 @@ pub(crate) fn blank_record(id: &str) -> SessionRecord {
         effective_allowed_providers: None,
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
+        governing_data_sources: Vec::new(),
     }
 }
 

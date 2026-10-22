@@ -345,6 +345,23 @@ pub async fn launch_policy_inputs(
         // a line of `accounts.toml`.
         Err(_) => Vec::new(),
     };
+    // SDS7: every custom provider the configuration defines
+    // (`[llm-providers.<id>]`) is an account too (`custom:<id>`), so a
+    // policy naming one can be satisfied by the self-hosted model. A
+    // malformed `[llm-providers]` table adds none and is reported.
+    let custom = ah_config_types::custom_llm_providers::CustomLlmProviders::from_layers(
+        base.iter()
+            .map(|layer| (layer.scope.tag.as_str(), layer.scope.tier, &layer.document)),
+    )
+    .unwrap_or_else(|error| {
+        tracing::warn!(error = %error, "ignoring an invalid [llm-providers] configuration");
+        Default::default()
+    });
+    for ignored in custom.ignored() {
+        tracing::warn!(target: "ah_audit", "{ignored}");
+    }
+    let configured_accounts =
+        ah_credentials::routing::with_custom_provider_accounts(configured_accounts, custom.ids());
 
     let inputs = RepoLlmPolicyInputs {
         workspace_repositories,

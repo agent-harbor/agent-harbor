@@ -633,6 +633,36 @@ impl AgentSoftware {
         Self::from_str_flexible(spelling)
     }
 
+    /// The configuration id of the upstream LLM provider an account of this
+    /// agent software reaches (`ah_config_types::llm_policy::UpstreamLlmProvider::id`:
+    /// `anthropic`, `openai`, …), or `None` for agent software that can reach
+    /// several providers (OpenCode, Goose, ACP, Qwen, Amp).
+    ///
+    /// The one table behind both the launch-time routing resolver
+    /// (`ah_credentials::routing::provider_for_agent`) and the session's
+    /// data-source governance (`crate::DataSourceGovernance::permits`), so an
+    /// `<agent>:<label>` account token means the same account in both.
+    pub const fn upstream_provider_id(&self) -> Option<&'static str> {
+        match self {
+            AgentSoftware::Claude => Some("anthropic"),
+            AgentSoftware::Codex | AgentSoftware::CloudCodex => Some("openai"),
+            AgentSoftware::Gemini
+            | AgentSoftware::AntiGravity
+            | AgentSoftware::Antigravity
+            | AgentSoftware::CloudJules => Some("google"),
+            AgentSoftware::Grok => Some("xai"),
+            AgentSoftware::Cursor | AgentSoftware::CursorCli | AgentSoftware::CloudCursor => {
+                Some("cursor")
+            }
+            AgentSoftware::Copilot | AgentSoftware::CloudCopilot => Some("github"),
+            AgentSoftware::Opencode
+            | AgentSoftware::Goose
+            | AgentSoftware::Acp
+            | AgentSoftware::Qwen
+            | AgentSoftware::Amp => None,
+        }
+    }
+
     /// Get all available agent software variants.
     pub fn all() -> &'static [AgentSoftware] {
         &[

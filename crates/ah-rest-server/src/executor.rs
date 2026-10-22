@@ -2111,15 +2111,19 @@ impl TaskExecutor {
         &self,
         env_vars: &mut Vec<(String, String)>,
         session_id: &str,
+        contract: Option<&crate::admission::AdmittedContract>,
     ) -> anyhow::Result<()> {
         let Some(capabilities) = self.session_capabilities.as_ref() else {
             return Ok(());
         };
-        let entries = capabilities
-            .environment(session_id)
-            .map_err(|error| anyhow::anyhow!("mint the session capability token: {error}"))?;
+        let entries =
+            capabilities
+                .environment(session_id, &contract_data_source_grant(contract))
+                .map_err(|error| anyhow::anyhow!("mint the session capability token: {error}"))?;
         env_vars.retain(|(key, _)| {
-            key != crate::data_auth::SESSION_TOKEN_ENV && key != crate::data_auth::SESSION_URL_ENV
+            key != crate::data_auth::SESSION_TOKEN_ENV
+                && key != crate::data_auth::SESSION_URL_ENV
+                && key != crate::data_auth::DATA_SOURCE_GRANT_ENV
         });
         env_vars.extend(entries);
         Ok(())
@@ -3557,8 +3561,13 @@ impl TaskExecutor {
 
         let envelope = envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
         let mut extra_cli_args = envelope.args;
-        // SDS5: a relaunched session gets a fresh capability token.
-        self.push_session_capability_env(&mut env_vars, session_id)?;
+        // SDS5: a relaunched session gets a fresh capability token (SDS7: listing
+        // its contract's `data-sources` grant).
+        self.push_session_capability_env(
+            &mut env_vars,
+            session_id,
+            launch_context.contract.as_ref(),
+        )?;
         // The relaunch runs in the session's own output mode: a session first
         // launched `--non-interactive` takes the pending turn and exits, as its
         // first launch did. A relaunch with no turn to deliver has nothing to
@@ -5018,8 +5027,13 @@ impl TaskExecutor {
         );
         extra_cli_args.extend(envelope.args.iter().cloned());
         // SDS5: the session's capability token, after the envelope so no
-        // plan or override can replace it.
-        self.push_session_capability_env(&mut env_vars, session_id)?;
+        // plan or override can replace it. SDS7: it lists the contract's
+        // `data-sources` grant.
+        self.push_session_capability_env(
+            &mut env_vars,
+            session_id,
+            launch_context.contract.as_ref(),
+        )?;
         // Reporting is a resolved launch fact, even when this SDK session's
         // ledger lives on a different host from its launcher. Scope the
         // snapshot to this id so a nested launch cannot inherit it as its own.
@@ -10273,6 +10287,18 @@ struct TaskLaunchContext {
     contract: Option<crate::admission::AdmittedContract>,
 }
 
+/// SDS7: the data sources a session's execution contract grants
+/// (`data-sources`). A session without a contract, or a contract without the
+/// grant, is granted none (`specs/Sensitive-Data-Sources.md` § "Session
+/// availability": "An unset grant grants nothing").
+fn contract_data_source_grant(
+    contract: Option<&crate::admission::AdmittedContract>,
+) -> Vec<String> {
+    contract
+        .and_then(|contract| contract.contract.grants.data_sources.clone())
+        .unwrap_or_default()
+}
+
 fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
     match session.org_id.as_deref() {
         Some(org_id) => Ok(TenantContext::new(
@@ -10972,6 +10998,7 @@ mod tests {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            governing_data_sources: Vec::new(),
         }
     }
 
@@ -11310,7 +11337,7 @@ mod tests {
             ),
             ("OTHER".to_string(), "kept".to_string()),
         ];
-        executor.push_session_capability_env(&mut env, "ses-launch-1")?;
+        executor.push_session_capability_env(&mut env, "ses-launch-1", None)?;
         let tokens: Vec<&str> = env
             .iter()
             .filter(|(key, _)| key == crate::data_auth::SESSION_TOKEN_ENV)
@@ -11327,7 +11354,7 @@ mod tests {
 
         let bare = TaskExecutor::new(db, store, None);
         let mut env = Vec::new();
-        bare.push_session_capability_env(&mut env, "ses-launch-1")?;
+        bare.push_session_capability_env(&mut env, "ses-launch-1", None)?;
         assert!(env.is_empty());
         Ok(())
     }
