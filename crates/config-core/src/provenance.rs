@@ -208,22 +208,6 @@ mod scope_tier_tests {
     use super::*;
     use ah_config_types::policy_floor::ConfigScopeTier as Tier;
 
-    /// **The whole `Scope` -> `ConfigScopeTier` mapping, swept, against an
-    /// independently transcribed expectation.**
-    ///
-    /// Census row `CC02` moved `Env`/`CliConfig`/`Flags` from `InvokingUser` to
-    /// `Configured` and **survived** the `ah-config-types` +
-    /// `ah-extensions` + `config-core` loop. The reason is worth recording: an
-    /// exhaustive sweep over all eleven variants already existed, in
-    /// `ah_extensions::floor`, and it asserts
-    /// `is_trusted_floor_scope` (now `is_trusted_layer`) — a *boolean* that is `true` for both of those
-    /// tiers. A sweep over the right domain comparing the wrong property is not
-    /// coverage of this mapping, and the crate that owns the mapping had no test at
-    /// all.
-    ///
-    /// The expected column below is transcribed from `specs/Configuration.md`
-    /// §"Configuration Layers and Precedence" and from each variant's own doc
-    /// comment, not derived from `trust_tier`.
     /// SDS7: `ah_config_types::policy_floor::REPOSITORY_AND_WORKSPACE_SCOPE_TAGS`
     /// names exactly the repository and workspace scopes, which may only
     /// narrow a data-source key. Exhaustive over [`Scope`] by a `match`, so a
@@ -256,6 +240,22 @@ mod scope_tier_tests {
         assert_eq!(TAGS.len(), 5);
     }
 
+    /// **The whole `Scope` -> `ConfigScopeTier` mapping, swept, against an
+    /// independently transcribed expectation.**
+    ///
+    /// Census row `CC02` moved `Env`/`CliConfig`/`Flags` from `InvokingUser` to
+    /// `Configured` and **survived** the `ah-config-types` +
+    /// `ah-extensions` + `config-core` loop. The reason is worth recording: an
+    /// exhaustive sweep over all eleven variants already existed, in
+    /// `ah_extensions::floor`, and it asserts
+    /// `is_trusted_floor_scope` (now `is_trusted_layer`) — a *boolean* that is `true` for both of those
+    /// tiers. A sweep over the right domain comparing the wrong property is not
+    /// coverage of this mapping, and the crate that owns the mapping had no test at
+    /// all.
+    ///
+    /// The expected column below is transcribed from `specs/Configuration.md`
+    /// §"Configuration Layers and Precedence" and from each variant's own doc
+    /// comment, not derived from `trust_tier`.
     #[test]
     fn t_every_scope_variant_maps_to_the_expected_trust_tier() {
         let expected: &[(Scope, Tier)] = &[

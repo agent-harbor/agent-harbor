@@ -3520,9 +3520,10 @@ impl LlmApiProxy {
             // SDS7: a data source the agent read since launch narrows which
             // accounts may receive this session's requests. Read the session
             // row's governing set now, so the decision below only sees
-            // alternates every such source allows. A failed read leaves the
-            // binding as it was; the row refuses a disallowed switch anyway
-            // (`record_switch` below).
+            // alternates every such source allows. When it cannot be read,
+            // no switch to another account is made (below): the binding's
+            // copy may predate a read, so it cannot vouch for an alternate.
+            let mut governing_set_unread = false;
             if let Some(ledger) = ledger.as_deref() {
                 match ledger.governing_data_sources().await {
                     Ok(governing) => {
@@ -3530,10 +3531,14 @@ impl LlmApiProxy {
                             .refresh_governing_data_sources(api_key, governing)
                             .await;
                     }
-                    Err(error) => warn!(
-                        error = %format!("{error:#}"),
-                        "Could not read the session's data-source governing set before switching"
-                    ),
+                    Err(error) => {
+                        governing_set_unread = true;
+                        warn!(
+                            error = %format!("{error:#}"),
+                            "Could not read the session's data-source governing set before \
+                             switching; no switch to another account will be made"
+                        );
+                    }
                 }
             }
 
@@ -3747,46 +3752,65 @@ impl LlmApiProxy {
             // of the same account is not a re-binding).
             if credential.account_name != account_label {
                 if let Some(ledger) = ledger.as_deref() {
-                    if let Err(error) = ledger
-                        .record_switch(
-                            &credential.account_name,
-                            Some(&provider_label),
-                            reason,
-                            unix_now_ms(),
+                    // SDS7: the session row is the authority on the governing
+                    // set, so a switch it did not accept is not made. It
+                    // refuses an account outside a source the agent read
+                    // (`disjoint-data-source-policy`); a set that could not be
+                    // read above, or a write that failed, leaves the account
+                    // unchecked, which is refused the same way. Either way the
+                    // previous credential is put back and the request fails
+                    // closed: it must not reach an account the row has not
+                    // vouched for.
+                    let refusal = if governing_set_unread {
+                        Some(
+                            "the session's data-source governing set could not be read".to_string(),
                         )
-                        .await
-                    {
-                        // SDS7: the session row refused the account (a data
-                        // source read since the binding was refreshed does
-                        // not allow it). Undo the switch and fail closed:
-                        // the request must not reach that account.
-                        if crate::rate_limit_wait::is_data_source_policy_refusal(&error) {
-                            if let Some(snapshot) = before_switch {
-                                self.session_manager
-                                    .restore_provider_credential(
-                                        api_key,
-                                        &active_provider.name,
-                                        snapshot,
-                                    )
-                                    .await;
+                    } else {
+                        match ledger
+                            .record_switch(
+                                &credential.account_name,
+                                Some(&provider_label),
+                                reason,
+                                unix_now_ms(),
+                            )
+                            .await
+                        {
+                            Ok(_) => None,
+                            Err(error)
+                                if crate::rate_limit_wait::is_data_source_policy_refusal(
+                                    &error,
+                                ) =>
+                            {
+                                Some(error.to_string())
                             }
-                            warn!(
-                                to_account = %credential.account_name,
-                                "The session's data-source governing set refuses the alternate account; not switching"
-                            );
-                            return Err(Error::CredentialsExhausted {
-                                provider: active_provider.name,
-                                message: format!(
-                                    "HTTP {status} credential fault and no alternate account is \
-                                     permitted: {error}"
-                                ),
-                            });
+                            Err(error) => Some(format!(
+                                "the switch could not be recorded on the session row, so its \
+                                 data-source governing set could not check it: {error:#}"
+                            )),
+                        }
+                    };
+                    if let Some(why) = refusal {
+                        if let Some(snapshot) = before_switch {
+                            self.session_manager
+                                .restore_provider_credential(
+                                    api_key,
+                                    &active_provider.name,
+                                    snapshot,
+                                )
+                                .await;
                         }
                         warn!(
-                            error = %format!("{error:#}"),
                             to_account = %credential.account_name,
-                            "Could not persist the session's new associated_account"
+                            reason = %why,
+                            "Not switching the session to another account"
                         );
+                        return Err(Error::CredentialsExhausted {
+                            provider: active_provider.name,
+                            message: format!(
+                                "HTTP {status} credential fault and no alternate account is \
+                                 permitted: {why}"
+                            ),
+                        });
                     }
                 }
             }

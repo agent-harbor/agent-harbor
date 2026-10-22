@@ -1068,8 +1068,9 @@ api = "openai-compatible"                      # or anthropic-compatible
 in `allowed-providers` of both `[repo.llm-policy]` and `[data-sources]`, and,
 since a URL has no accounts of its own, also as its single account in
 `allowed-accounts`. Ids are 1 to 64 lowercase letters, digits and `-`, and
-cannot be a hosted provider's id. Only the user's own layers define one;
-another layer's definition is ignored and reported. The routing resolver
+cannot be a hosted provider's id. Only a layer that may widen defines one
+(the rule above for `path`); a repository or workspace layer's definition
+is ignored and reported. The routing resolver
 treats each defined provider as a configured account (`agent = "custom"`,
 `ConfiguredAccount::custom`), so a repository or a source that allows only
 `custom:home-llm` permits that account and no hosted account, not even one
@@ -1092,8 +1093,12 @@ grant restricted to the sources offered to agents
 launcher as `AH_DATA_SOURCE_GRANT` (a JSON array); `ah agent start
 --data-source <source>` adds to it, and `--data-source-write
 directory:<name>` asks for write access to a granted, `writable = true`
-directory. The direct launchers (`ah claude`, …) take the grant only from the
-daemon so far.
+directory. An execution profile's grant cannot ask for write access yet,
+so the directories of a session the daemon launches are read-only. The
+launcher reads `AH_DATA_SOURCE_GRANT` and then removes it from the agent's
+environment with Agent Harbor's other launch inputs, so a nested launch
+never inherits the enclosing session's grant. The direct launchers
+(`ah claude`, …) take the grant only from the daemon so far.
 
 **The governing set.** A session row carries `governing_data_sources`
 (migration `20261022000200_session_governing_data_sources`, SQLite and
@@ -1103,12 +1108,21 @@ so a later configuration change cannot let that content reach an account the
 source excluded then. `SessionAccountAffinity::permits` checks the repository
 policy and every entry; an entry restricting providers refuses an unknown
 provider, and a `custom:<id>` account token is satisfied only by that
-provider. The set only grows: `SessionStore::record_data_source_read`,
-`record_account_affinity` (which keeps the row's entries whatever its caller
-read earlier) and `record_account_switch` change it under the row's lock, a
-lifecycle upsert never does, and a fork (`inherited_by_fork`,
+provider. A bare account token (`personal`) names that label under any
+agent software; a qualified one (`claude:personal`) names only that agent's
+account, as the launch resolver reads it. The row records a label and a
+provider, so the token's agent is checked through the provider its agent
+software reaches (`AgentSoftware::upstream_provider_id`, the table behind
+`provider_for_agent` too); an agent without a fixed provider (`opencode`)
+matches only an unknown provider. The set only grows:
+`SessionStore::record_data_source_read`, `record_account_affinity` (which
+keeps the row's entries whatever its caller read earlier) and
+`record_account_switch` change it under the row's lock, a lifecycle upsert
+never does, and a fork (`inherited_by_fork`,
 `resolve_fork_account_affinity`), a `switch-os` handoff and the proxy
-binding carry it.
+binding carry it. Once the set is not empty, a lifecycle upsert that
+carries a binding no longer rebinds the row either: only the two gated
+calls change the account from then on.
 
 - **Reading a source adds it** (`ContentRead`): before anything is loaded,
   an agent session's read is refused with `403 data-source-not-granted` when
@@ -1133,7 +1147,11 @@ DataSourcePolicy` and changes nothing, for every switcher (the proxy, the
   each switch decision, so it only considers allowed alternates (a far-off
   limit with none left parks the session on its account); when the row
   nonetheless refuses the switch, the proxy restores the previous credential,
-  marks the provider exhausted and fails the request closed.
+  marks the provider exhausted and fails the request closed. It does the same
+  when the governing set cannot be read before the decision, or the switch
+  cannot be written to the row: an account the row has not checked never
+  receives the request. A switch to another credential of the same account
+  is not a re-binding and is not affected.
 
 **Directory sources.** At launch (`ah agent start`), every configured
 directory the session is not granted is **hidden**, and a granted one is

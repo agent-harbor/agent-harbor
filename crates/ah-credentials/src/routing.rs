@@ -41,24 +41,10 @@ use serde::Serialize;
 /// mapping"), so an account of theirs is never assumed to satisfy a provider
 /// restriction — it is permitted only where providers are unrestricted.
 pub fn provider_for_agent(agent: AgentSoftware) -> Option<UpstreamLlmProvider> {
-    match agent {
-        AgentSoftware::Claude => Some(UpstreamLlmProvider::Anthropic),
-        AgentSoftware::Codex | AgentSoftware::CloudCodex => Some(UpstreamLlmProvider::Openai),
-        AgentSoftware::Gemini
-        | AgentSoftware::AntiGravity
-        | AgentSoftware::Antigravity
-        | AgentSoftware::CloudJules => Some(UpstreamLlmProvider::Google),
-        AgentSoftware::Grok => Some(UpstreamLlmProvider::Xai),
-        AgentSoftware::Cursor | AgentSoftware::CursorCli | AgentSoftware::CloudCursor => {
-            Some(UpstreamLlmProvider::Cursor)
-        }
-        AgentSoftware::Copilot | AgentSoftware::CloudCopilot => Some(UpstreamLlmProvider::Github),
-        AgentSoftware::Opencode
-        | AgentSoftware::Goose
-        | AgentSoftware::Acp
-        | AgentSoftware::Qwen
-        | AgentSoftware::Amp => None,
-    }
+    // The table lives with `AgentSoftware` so the session's data-source
+    // governance (`ah_domain_types::DataSourceGovernance::permits`), which
+    // cannot depend on this crate, reads the same mapping (SDS7).
+    agent.upstream_provider_id().and_then(UpstreamLlmProvider::from_id)
 }
 
 /// The agent spelling of a custom provider's account (`custom:<id>`, SDS7).
@@ -603,6 +589,25 @@ pub fn manager_policy_permits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SDS7: every provider id `AgentSoftware::upstream_provider_id` names is a
+    /// provider of the routing vocabulary, so the governance check and the
+    /// launch resolver cannot disagree about which provider an agent reaches.
+    #[test]
+    fn every_agents_provider_id_is_a_routing_provider() {
+        for agent in AgentSoftware::all() {
+            assert_eq!(
+                provider_for_agent(*agent).map(UpstreamLlmProvider::id),
+                agent.upstream_provider_id(),
+                "{agent}"
+            );
+        }
+        assert_eq!(
+            provider_for_agent(AgentSoftware::Claude),
+            Some(UpstreamLlmProvider::Anthropic)
+        );
+        assert_eq!(provider_for_agent(AgentSoftware::Goose), None);
+    }
 
     fn subject() -> RepoMatchSubject {
         RepoMatchSubject {

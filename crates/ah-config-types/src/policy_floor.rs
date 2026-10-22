@@ -3524,22 +3524,6 @@ mod tests {
         assert_eq!(ids.len(), before);
     }
 
-    /// **Strictness is irreflexive, and this is asserted at the predicate rather
-    /// than through a caller.**
-    ///
-    /// Census rows `PF07` and `PF08` both survived: dropping the second conjunct of
-    /// the `BoolSafe` arm, and loosening the `Ladder` arm's `>` to `>=`, are both
-    /// unobservable through `apply_scope_floor`, whose condition is
-    /// `is_stricter(..) || winner_value == floor_value` — the sibling disjunct
-    /// already accepts equal values, so a mutant that calls equal values "stricter"
-    /// changes no outcome there. Over the whole domain, through that caller, the
-    /// mutants are equivalent.
-    ///
-    /// That is not a licence to leave them. `is_stricter` is **`pub`**, and
-    /// "unreachable through the current supervisor" is not a defence for a public
-    /// API — the next consumer of these keys may call it without the disjunct, and
-    /// then "equal is stricter" means a repo value *identical* to a trusted scope's
-    /// reads as an improvement on it. So the property is asserted where it lives.
     #[test]
     fn t_strictness_is_irreflexive_and_directional_sds7_shapes_included() {
         // The SDS7 shapes are swept by `t_strictness_is_irreflexive_and_directional`
@@ -3720,6 +3704,22 @@ mod tests {
         }
     }
 
+    /// **Strictness is irreflexive, and this is asserted at the predicate rather
+    /// than through a caller.**
+    ///
+    /// Census rows `PF07` and `PF08` both survived: dropping the second conjunct of
+    /// the `BoolSafe` arm, and loosening the `Ladder` arm's `>` to `>=`, are both
+    /// unobservable through `apply_scope_floor`, whose condition is
+    /// `is_stricter(..) || winner_value == floor_value` — the sibling disjunct
+    /// already accepts equal values, so a mutant that calls equal values "stricter"
+    /// changes no outcome there. Over the whole domain, through that caller, the
+    /// mutants are equivalent.
+    ///
+    /// That is not a licence to leave them. `is_stricter` is **`pub`**, and
+    /// "unreachable through the current supervisor" is not a defence for a public
+    /// API — the next consumer of these keys may call it without the disjunct, and
+    /// then "equal is stricter" means a repo value *identical* to a trusted scope's
+    /// reads as an improvement on it. So the property is asserted where it lives.
     #[test]
     fn t_strictness_is_irreflexive_and_directional() {
         for key in SecurityCriticalKey::ALL {

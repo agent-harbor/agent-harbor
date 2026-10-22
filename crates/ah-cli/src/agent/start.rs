@@ -3245,6 +3245,10 @@ const INTERNAL_ENV_VARS: &[&str] = &[
     "AH_TASK_MANAGER_SOCKET",
     // Consumed by the re-run they were meant for; never the agent's.
     RERUN_PREPARED_WORKSPACE_ENV,
+    // SDS7: the daemon's data-source grant for this launch, read before the
+    // scrub. A nested launch takes its own grant from the daemon or its own
+    // flags, never the enclosing session's.
+    crate::agent::data_source_grant::DATA_SOURCE_GRANT_ENV,
     ah_agents::launcher_lifecycle::DIE_WITH_LAUNCHER_ENV,
     // AH_TMUX_SOCKET is set by the dashboard launcher to direct tmux operations to
     // the correct named socket. If leaked to agent children (e.g. `just test-rust`),

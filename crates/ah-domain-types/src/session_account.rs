@@ -203,8 +203,17 @@ impl DataSourceGovernance {
     ///
     /// Fails closed: a restriction cannot be checked against an unknown
     /// account or provider (a session on ambient credentials), so an unknown
-    /// one is refused whenever the matching list is restricted. Accounts
-    /// match on their label, as [`SessionAccountAffinity::permits`] does.
+    /// one is refused whenever the matching list is restricted.
+    ///
+    /// A bare token (`personal`) names the account with that label under any
+    /// agent software. A qualified token (`claude:personal`) names only that
+    /// agent's account, as the launch resolver reads it
+    /// (`ah_credentials::routing::ConfiguredAccount::matches_token`): the
+    /// session records a bare label and its provider, so the token's agent is
+    /// checked through the provider it reaches
+    /// ([`crate::AgentSoftware::upstream_provider_id`]). Otherwise a source
+    /// restricted to `claude:personal` would admit an OpenAI account that
+    /// happens to be labelled `personal`.
     pub fn permits(&self, account: Option<&str>, provider: Option<&str>) -> bool {
         let account_ok = match (&self.allowed_accounts, account) {
             (None, _) => true,
@@ -212,15 +221,24 @@ impl DataSourceGovernance {
             (Some(allowed), Some(account)) => {
                 let label = account_label(account);
                 allowed.iter().any(|token| {
+                    let token = token.trim();
                     // A custom provider's account (`custom:<id>`) is that
                     // provider and nothing else: a hosted account that
                     // happens to share the label does not satisfy it.
                     if token.starts_with(CUSTOM_ACCOUNT_PREFIX) {
-                        return provider.is_some_and(|provider| {
-                            provider.trim().eq_ignore_ascii_case(token.trim())
-                        }) && account_label(token) == label;
+                        return provider
+                            .is_some_and(|provider| provider.trim().eq_ignore_ascii_case(token))
+                            && account_label(token) == label;
                     }
-                    token == account || account_label(token) == label
+                    if token == account {
+                        return true;
+                    }
+                    match token.split_once(':') {
+                        None => token == label,
+                        Some((agent, token_label)) => {
+                            token_label == label && qualified_token_names(agent, account, provider)
+                        }
+                    }
                 })
             }
         };
@@ -299,6 +317,32 @@ impl std::fmt::Display for DisjointDataSourcePolicy {
 }
 
 impl std::error::Error for DisjointDataSourcePolicy {}
+
+/// Whether a qualified account token's agent (`claude` of `claude:personal`)
+/// is the agent of the session's `account` (whose label already matched).
+///
+/// A qualified `account` names its agent and is compared directly. A bare
+/// one is judged by its `provider`: the token's agent software must reach
+/// exactly that provider ([`crate::AgentSoftware::upstream_provider_id`]).
+/// An agent that can reach several providers (`opencode`) is not identified
+/// by a provider, so only an account whose provider is unknown can be one of
+/// its accounts. An unknown agent, or a fixed-provider agent against an
+/// unknown provider, fails closed.
+fn qualified_token_names(token_agent: &str, account: &str, provider: Option<&str>) -> bool {
+    if let Some((account_agent, _)) = account.split_once(':') {
+        return account_agent == token_agent;
+    }
+    let Some(agent) =
+        crate::AgentSoftware::all().iter().find(|agent| agent.cli_arg() == token_agent)
+    else {
+        return false;
+    };
+    match (agent.upstream_provider_id(), provider) {
+        (Some(expected), Some(actual)) => actual.trim().eq_ignore_ascii_case(expected),
+        (Some(_), None) => false,
+        (None, actual) => actual.is_none(),
+    }
+}
 
 /// Whether two token lists share a token, comparing account labels when
 /// `by_label` (an `<agent>:<label>` token names its label's account) and
@@ -1000,6 +1044,65 @@ mod tests {
             Ok(true),
             "an unrestricted source needs no account"
         );
+    }
+
+    /// SDS7: a qualified token (`claude:fixture-label`) names only that agent's
+    /// account, as the launch resolver reads it. An account of another agent
+    /// that happens to share the label is refused, both at the source's
+    /// `permits` and once the source is in a session's governing set; a bare
+    /// token still admits the label under any agent.
+    #[test]
+    fn test_a_qualified_account_token_admits_only_that_agents_account() {
+        let claude_only = governance("email", Some(&["claude:fixture-label"]), None);
+        assert!(claude_only.permits(Some("fixture-label"), Some("anthropic")));
+        assert!(claude_only.permits(Some("claude:fixture-label"), None));
+        assert!(
+            !claude_only.permits(Some("fixture-label"), Some("openai")),
+            "a Codex account with the same label is another account"
+        );
+        assert!(!claude_only.permits(Some("codex:fixture-label"), Some("anthropic")));
+        assert!(
+            !claude_only.permits(Some("fixture-label"), None),
+            "an unknown provider cannot be shown to be Claude's"
+        );
+        assert!(
+            !governance("email", Some(&["no-such-agent:fixture-label"]), None)
+                .permits(Some("fixture-label"), Some("anthropic")),
+            "an unknown agent names no account"
+        );
+        // An agent without a fixed provider is identified only by an unknown one.
+        let goose_only = governance("email", Some(&["goose:fixture-label"]), None);
+        assert!(goose_only.permits(Some("fixture-label"), None));
+        assert!(!goose_only.permits(Some("fixture-label"), Some("anthropic")));
+        // A bare label names that label under every agent.
+        let bare = governance("email", Some(&["fixture-label"]), None);
+        assert!(bare.permits(Some("fixture-label"), Some("openai")));
+        assert!(bare.permits(Some("codex:fixture-label"), Some("openai")));
+
+        // In a governing set: a session on the OpenAI account cannot join the
+        // source, and one on the Claude account that read it cannot switch to
+        // the OpenAI account with the same label.
+        let mut on_openai = SessionAccountAffinity::default();
+        on_openai.bind(
+            "fixture-label",
+            Some("openai".into()),
+            AccountLineageReason::Initial,
+            1,
+        );
+        assert!(matches!(
+            on_openai.govern_data_source(claude_only.clone()).map_err(|e| e.reason),
+            Err(DisjointDataSourceReason::AccountOutsideSource { .. })
+        ));
+        let mut on_claude = SessionAccountAffinity::default();
+        on_claude.bind(
+            "fixture-label",
+            Some("anthropic".into()),
+            AccountLineageReason::Initial,
+            1,
+        );
+        assert_eq!(on_claude.govern_data_source(claude_only), Ok(true));
+        assert!(on_claude.permits("fixture-label", Some("anthropic")));
+        assert!(!on_claude.permits("fixture-label", Some("openai")));
     }
 
     /// SDS7: `custom:<id>` names the custom provider's own account only; a

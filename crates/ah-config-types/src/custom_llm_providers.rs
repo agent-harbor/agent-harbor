@@ -19,9 +19,12 @@
 //! hosted providers an account resolves to from its agent software; a custom
 //! provider is the open extension next to it ([`ProviderToken`]).
 //!
-//! Only the user's own layers may define one ([`data_source_layer_may_widen`]):
-//! a provider a repository defined would be an endpoint chosen by the
-//! repository. A definition from another layer is ignored and reported.
+//! Only a layer that may widen a data-source key defines one
+//! ([`data_source_layer_may_widen`]: the user's, the organization's, the
+//! system's, the environment's and the command line's, never a repository or
+//! workspace layer): a provider a repository defined would be an endpoint
+//! chosen by the repository. A definition from another layer is ignored and
+//! reported.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -137,6 +140,10 @@ pub fn validate_custom_provider_id(id: &str) -> Result<(), String> {
 /// no user information, query or fragment, so no credential can be written
 /// into the routing vocabulary.
 ///
+/// The errors never repeat the URL: a rejected URL is exactly the one that
+/// may carry a key (`?api_key=…`, `user:key@host`), and these errors are
+/// logged.
+///
 /// # Errors
 ///
 /// When the URL breaks one of those rules.
@@ -144,10 +151,12 @@ pub fn validate_custom_provider_base_url(raw: &str) -> Result<(), String> {
     let rest = raw
         .strip_prefix("https://")
         .or_else(|| raw.strip_prefix("http://"))
-        .ok_or_else(|| format!("{raw:?} is not an http:// or https:// URL"))?;
+        .ok_or_else(|| {
+            "a custom provider's base-url must start with http:// or https://".to_string()
+        })?;
     let authority = rest.split('/').next().unwrap_or_default();
     if authority.is_empty() {
-        return Err(format!("{raw:?} has no host"));
+        return Err("a custom provider's base-url has no host".to_string());
     }
     if authority.contains('@') {
         return Err(
@@ -156,10 +165,18 @@ pub fn validate_custom_provider_base_url(raw: &str) -> Result<(), String> {
                 .to_string(),
         );
     }
-    if raw.contains(['?', '#']) || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(format!(
-            "{raw:?} must not contain a query, a fragment or whitespace"
-        ));
+    if raw.contains(['?', '#']) {
+        return Err(
+            "a custom provider's base-url must not contain a query or a fragment; keep any key \
+             in the credential store"
+                .to_string(),
+        );
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "a custom provider's base-url must not contain whitespace or control characters"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -199,8 +216,8 @@ impl CustomLlmProviders {
                     .map_err(|e| format!("{tag}: llm-providers.{id}.base-url: {e}"))?;
                 if !data_source_layer_may_widen(&ScopeRef::new(tag, tier)) {
                     resolved.ignored.push(format!(
-                        "{tag}: [llm-providers.{id}] may be defined only by the user's own \
-                         configuration and was ignored"
+                        "{tag}: [llm-providers.{id}] may not be defined by a repository or \
+                         workspace layer and was ignored"
                     ));
                     continue;
                 }
@@ -265,7 +282,13 @@ mod tests {
             "https://llm.example.test/v1#frag",
             "https://llm.example.test/ v1",
         ] {
-            assert!(validate_custom_provider_base_url(bad).is_err(), "{bad}");
+            let error = validate_custom_provider_base_url(bad).expect_err(bad);
+            // The error is logged, and a rejected URL may carry a key.
+            assert!(!error.contains("llm.example.test"), "{error}");
+            assert!(
+                !error.contains("fixture") && !error.contains("pass"),
+                "{error}"
+            );
         }
     }
 

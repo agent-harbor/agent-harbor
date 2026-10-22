@@ -665,6 +665,63 @@ mod tests {
         }
     }
 
+    /// SDS7: a `switch-os` handoff carries the session's data-source governing
+    /// set on the wire, and an `--allow-account-switch` alternate must satisfy
+    /// it. The session read a source allowed only for `corp-account-a`; its
+    /// host-bound account cannot move, and `corp-account-b`, which its
+    /// repositories permit, is refused because of the source. Without the
+    /// read (the negative control) the same plan switches to
+    /// `corp-account-b`.
+    #[test]
+    fn test_switch_os_handoff_carries_the_data_source_governing_set() {
+        let source = ah_domain_types::DataSourceGovernance {
+            source: "llm-chat-history".into(),
+            allowed_providers: None,
+            allowed_accounts: Some(vec!["claude:corp-account-a".into()]),
+        };
+        let mut affinity = corp_session_handoff().policy();
+        affinity.govern_data_source(source.clone()).expect("the session may read it");
+        let handoff = SwitchOsAccountHandoff::from_affinity(&affinity);
+
+        let wire = serde_json::to_value(&handoff).expect("serialize handoff");
+        assert_eq!(
+            wire["governing_data_sources"],
+            serde_json::json!([{
+                "source": "llm-chat-history",
+                "allowed_accounts": ["claude:corp-account-a"]
+            }])
+        );
+        let decoded: SwitchOsAccountHandoff =
+            serde_json::from_value(wire).expect("deserialize handoff");
+        assert_eq!(decoded.governing_data_sources, vec![source]);
+        assert_eq!(
+            decoded.policy().governing_data_sources,
+            decoded.governing_data_sources
+        );
+
+        let candidates = [
+            candidate("corp-account-a", AccountPortability::HostBound),
+            candidate("corp-account-b", AccountPortability::LongLivedIssuedToken),
+        ];
+        let refused = plan_switch_os_account(&decoded, None, &candidates, true)
+            .expect_err("no alternate satisfies the source");
+        assert!(
+            matches!(
+                refused,
+                SwitchOsAccountPlanError::NoPermittedAlternate { .. }
+            ),
+            "{refused:?}"
+        );
+
+        let unread = corp_session_handoff();
+        let plan = plan_switch_os_account(&unread, None, &candidates, true)
+            .expect("without the read the alternate is permitted");
+        assert_eq!(
+            plan.handoff.associated_account.as_deref(),
+            Some("corp-account-b")
+        );
+    }
+
     #[test]
     fn test_switch_os_leadership_migration_preserves_associated_account_and_portability() {
         let handoff = corp_session_handoff();

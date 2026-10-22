@@ -2143,17 +2143,29 @@ impl SessionStore {
                 -- projection written by a component that never selected one)
                 -- must not erase a binding recorded by the launch that did:
                 -- the affinity columns are only ever replaced by a row that
-                -- carries a binding of its own.
-                associated_account = COALESCE(excluded.associated_account, sessions.associated_account),
+                -- carries a binding of its own. SDS7: and never once the
+                -- session has a data-source governing set; from then on only
+                -- record_account_affinity and record_account_switch, which
+                -- check the binding against that set under the row lock, may
+                -- change them, so an upsert cannot rebind the session to an
+                -- account a source it read excludes.
+                associated_account = CASE WHEN excluded.associated_account IS NULL
+                    OR sessions.governing_data_sources <> '[]'
+                    THEN sessions.associated_account ELSE excluded.associated_account END,
                 associated_provider = CASE WHEN excluded.associated_account IS NULL
+                    OR sessions.governing_data_sources <> '[]'
                     THEN sessions.associated_provider ELSE excluded.associated_provider END,
                 account_lineage = CASE WHEN excluded.associated_account IS NULL
+                    OR sessions.governing_data_sources <> '[]'
                     THEN sessions.account_lineage ELSE excluded.account_lineage END,
                 effective_allowed_providers = CASE WHEN excluded.associated_account IS NULL
+                    OR sessions.governing_data_sources <> '[]'
                     THEN sessions.effective_allowed_providers ELSE excluded.effective_allowed_providers END,
                 effective_allowed_accounts = CASE WHEN excluded.associated_account IS NULL
+                    OR sessions.governing_data_sources <> '[]'
                     THEN sessions.effective_allowed_accounts ELSE excluded.effective_allowed_accounts END,
                 history_exposed_repositories = CASE WHEN excluded.associated_account IS NULL
+                    OR sessions.governing_data_sources <> '[]'
                     THEN sessions.history_exposed_repositories ELSE excluded.history_exposed_repositories END
             WHERE sessions.org_id = excluded.org_id
             "#

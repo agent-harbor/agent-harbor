@@ -112,7 +112,7 @@ pub fn directory_exposure(
         let Some(directory) = policy.directory(name) else {
             anyhow::bail!(
                 "the launch is granted {name}, but the configuration defines no such directory \
-                 source (with a path, in the user's own configuration)"
+                 source (with a path, set outside the repository and workspace configuration)"
             );
         };
         if !policy.offers_to_agents(name) {

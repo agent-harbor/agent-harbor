@@ -345,7 +345,7 @@ pub async fn launch_policy_inputs(
         // a line of `accounts.toml`.
         Err(_) => Vec::new(),
     };
-    // SDS7: every custom provider the user's own configuration defines
+    // SDS7: every custom provider the configuration defines
     // (`[llm-providers.<id>]`) is an account too (`custom:<id>`), so a
     // policy naming one can be satisfied by the self-hosted model. A
     // malformed `[llm-providers]` table adds none and is reported.

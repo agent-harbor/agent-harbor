@@ -656,10 +656,10 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   falsifying_mutation: Not filtering by =offers_to_agents= in =token_sources= failed it. (Applied 2026-10-22; reverted.)
 - test_name: test_a_data_source_read_confines_the_runtime_switcher
   file: crates/llm-api-proxy/src/credential_broker.rs
-  description: Through the real proxy with a loopback upstream, a session whose row recorded a read allowed only for its primary account never reaches the backup on a far-off 429 (it parks); an identical unread session switches; the row refuses a ledger switch, which the proxy tells apart from a write failure.
+  description: Through the real proxy with a loopback upstream, a session whose row recorded a read allowed only for its primary account never reaches the backup on a far-off 429 and parks on its account (a ParkDormant wait-out, which only the proxy's refresh of the governing set produces); an identical unread session switches; a session whose governing set cannot be read is not switched and fails closed; the row refuses a ledger switch, which the proxy tells apart from a write failure.
   status: passing on Linux 2026-10-22
   allowed_mocks: The upstream provider is a loopback server that answers 429 on demand; the proxy, session registry and credential registry are the production ones.
-  falsifying_mutation: Dropping both the proxy's governing-set refresh and the row's switch gate let the backup serve the turn (200). (Applied 2026-10-22; reverted.) With only the refresh dropped the row gate still keeps the backup out (defence in depth), so the test does not single out the refresh.
+  falsifying_mutation: Dropping both the proxy's governing-set refresh and the row's switch gate let the backup serve the turn (200). (Applied 2026-10-22; reverted.) Review, 2026-10-22: dropping only the refresh now fails the park assertions (the switch is attempted and refused instead), and treating an unreadable governing set as before (switching anyway) lets the backup serve the unreadable session's turn.
 - test_name: test_repository_and_workspace_layers_only_narrow_data_source_keys
   file: crates/ah-config-types/src/data_sources/tests.rs
   description: repo, repo-user, db-repo, db-workspace and workspace-file layers (trusted or not) cannot offer a source, widen its lists, move or make writable a directory, or define one; each attempt is reported; the user's, the organization's and the environment's layers can.
@@ -697,13 +697,32 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   file: crates/ah-domain-types/src/session_account.rs
   description: govern_data_source admits, deduplicates and refuses (disjoint sets, account outside, unbound) without changing the affinity; with test_custom_provider_tokens_admit_only_that_provider.
   status: passing on Linux 2026-10-22
+- test_name: test_a_qualified_account_token_admits_only_that_agents_account
+  file: crates/ah-domain-types/src/session_account.rs
+  description: A source restricted to claude:<label> refuses an account of another agent with the same label (judged by its provider), at the source and once the source is in the governing set; a bare label still names it under every agent. Added by the review (2026-10-22).
+  status: passing on Linux 2026-10-22
+  falsifying_mutation: Matching qualified tokens on the label alone (the implementation before the review) fails it.
+- test_name: every_agents_provider_id_is_a_routing_provider
+  file: crates/ah-credentials/src/routing.rs
+  description: The agent-to-provider table that the governance check now reads (AgentSoftware::upstream_provider_id) is the one provider_for_agent uses, provider for provider.
+  status: passing on Linux 2026-10-22
+- test_name: test_the_governing_set_gates_every_account_binding_write
+  file: crates/ah-local-db/tests/data_source_governing_set.rs
+  description: On SQLite and PostgreSQL, once a source restricted to A is recorded, the atomic switch, a stale whole-affinity write and a lifecycle upsert carrying a binding all leave the session on A with its governing set; an identical unread session moves to B through each. Added by the review (2026-10-22).
+  status: passing on Linux 2026-10-22
+  falsifying_mutation: Letting the upsert rebind a governed row (dropping the governing-set condition from its ON CONFLICT clause) fails it.
+- test_name: test_switch_os_handoff_carries_the_data_source_governing_set
+  file: crates/ah-rest-api-contract/src/switch_os.rs
+  description: A switch-os handoff carries the governing set on the wire, and an --allow-account-switch alternate outside it is refused (NoPermittedAlternate); without the read the same plan switches. Added by the review (2026-10-22).
+  status: passing on Linux 2026-10-22
+  falsifying_mutation: Dropping the set from SwitchOsAccountHandoff::from_affinity fails it.
 
 *** Implementation Details
 
 - Design decisions are in specs/Sensitive-Data-Sources.md § "Data sources, grants and routing as implemented (SDS7)".
 - SDS3 has not landed; nothing here depends on it. The read-path governance wraps the history handlers (=ContentRead=), like SDS6, and the per-item partition of a history item is not known, so a read of a source is governed by all its configured partitions together until SDS8's conversation model can tell them apart.
 - The spec conflict on unmasking after a step-up (SDS-AREQ12/SDS27) is untouched.
-- Deviation, stricter than SDS6: the trusted =db-repo=, =db-workspace= and enrolled =workspace-file= layers can no longer relax the human keys either (the spec's "Repository and workspace layers may only narrow them").
+- Behaviour change from SDS6, as the spec requires: the trusted =db-repo=, =db-workspace= and enrolled =workspace-file= layers can no longer relax the human keys either. SDS6 let them, which contradicted the spec's § "Configuration" ("Repository and workspace layers may only narrow them. Only user and organization layers may widen them"); the spec's SDS6 and SDS7 "as implemented" sections record the change. Confirmed by the review (2026-10-22).
 - Linux verification, 2026-10-22 (base dbb81516f5; disk and snapshot-daemon checks met before every run): =just lint-rust= clean; prek over every changed and new file clean; =ah lint --check-tests= on this file clean; the =ah-local-db= migration checksum manifest and the published =public-repo/api/openapi.json= were regenerated for the new migration and contract fields. Package suites (=just test-rust-package=): ah-config-types 268/268, ah-domain-types 267/267, config-core 90/90, ah-execution-profiles 31/31, sandbox-fs 58/58, sandbox-core 161/161, ah-credentials 354/357, ah-rest-api-contract 296/296 (after the OpenAPI regeneration), ah-local-db 625/625 (after the manifest update), ah-core 807/809, llm-api-proxy 870/871, ah-rest-server 2658/2660, ah-cli 4539/4594. Every remaining failure (3 + 2 + 1 + 2 + 55) also fails on the base commit dbb81516f5 in a separate worktree, by exact name: the 3 =config_precedence_integration= tests, the 2 grok catalog tests, the M20 broker process test, the live devcontainer launch and =a_relaunch_delivers_the_pending_turn_in_the_sessions_output_mode= (stack overflow on base too), and all 55 ah-cli failures (AgentHarborFS interpose, sandboxed sub-session reporting, remote agent matrix, command monitoring, executor placement and others). The Linux sandbox directory test ran through =scripts/in-delegated-cgroup.sh= (1/1). Mutation checks (all reverted): skipping the agent-access check, not filtering token sources, letting repository and workspace layers widen, not recording the governing set on read, disabling the row switch gate, and disabling both the proxy refresh and the row gate each failed the named tests.
 
 *** Key Source Files

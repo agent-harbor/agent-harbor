@@ -36,7 +36,7 @@
 //! so a policy for one is never silently ignored. An unknown kind or key is an
 //! error for the same reason.
 //!
-//! **Only the user's own layers may widen.** Every key here is a
+//! **Only the user's and the organization's layers may widen.** Every key here is a
 //! security-critical key of [`crate::policy_floor`] (`data-sources.*.<field>`,
 //! `step-up.*`), and the layers are folded in precedence order by
 //! [`crate::policy_floor::narrow_layer`]. A layer for which
@@ -440,7 +440,7 @@ pub struct DataSourceAccessConfig {
     /// The per-principal read budget. Not for directories.
     pub read_budget: Option<ReadBudgetConfig>,
     /// A directory source's path (`~` is the home directory). Directories
-    /// only, and only from the user's own layers.
+    /// only, and never from a repository or workspace layer.
     pub path: Option<String>,
     /// Whether a granted directory may be exposed read-write (default
     /// `false`). Directories only.
@@ -1158,8 +1158,8 @@ fn fold_source(
             // Never from a narrow-only layer: moving a granted directory
             // chooses what the session sees.
             ignored.push(format!(
-                "{}: data-sources.{source}.path may be set only by the user's own configuration \
-                 and was ignored",
+                "{}: data-sources.{source}.path may not be set by a repository or workspace \
+                 layer and was ignored",
                 layer.tag
             ));
         } else {

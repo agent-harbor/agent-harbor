@@ -8364,6 +8364,9 @@ fn agent_start_removes_internal_env_vars() {
         crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET,
         crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
         crate::notification_drain::ENV_SANDBOX_SESSION_ID,
+        // SDS7: the daemon's data-source grant is a launch input, never the
+        // agent's (a nested launch must not inherit the enclosing grant).
+        crate::agent::data_source_grant::DATA_SOURCE_GRANT_ENV,
     ];
     for var in &expected {
         assert!(
