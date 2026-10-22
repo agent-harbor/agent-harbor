@@ -517,6 +517,29 @@ jobs:
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
         run: just test-rust-package-focused sandbox-fs
 
+      # TPWI M23 residual 4: the ah-vault `tpm` feature's tests. They are NOT
+      # in the default-feature `--lib` shard below, because `tpm` is off by
+      # default and `tests/tpwi_m23_tpm_pcr_binding.rs` is
+      # `#![cfg(tpm_backend)]`. Before this step
+      # `grep -rn "features tpm|all-features" .github/workflows/*.yml Justfile`
+      # printed NOTHING: `.pre-commit-config.yaml`'s clippy hook sets
+      # `FEATURES="--all-features"` on Linux, so these tests were COMPILED at
+      # every commit and RUN by nothing. The PCR refusal is the only assertion
+      # that distinguishes a TPM-bound pin policy from a file, so a
+      # compile-only gate leaves it as a check that exists and is never called.
+      #
+      # Linux and shard 1 only: `nix/devshell.nix` lists `pkgs.swtpm` and
+      # `pkgs.tpm2-tools` inside its `linuxPackages` block, so the software TPM
+      # exists on these runners through `devshell: default` and on no macOS
+      # one. The suite needs no Postgres, daemon, display or privilege: it
+      # starts its own `swtpm` on loopback ports in its own TempDir. It REFUSES
+      # rather than skips when swtpm or a `tpm2_*` tool is unreachable, so a
+      # runner image that loses them fails loudly here instead of going
+      # vacuously green.
+      - name: Run ah-vault TPM seal/unseal and PCR-binding tests (swtpm, --features tpm)
+        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
+        run: just test-rust-package-focused ah-vault --locked --features tpm --retries 0
+
       - name: Check compilation
         if: matrix.shard == 1
         run: just check

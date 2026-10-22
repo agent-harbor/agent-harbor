@@ -452,6 +452,116 @@ impl OsKeychainBackend {
 // TPM 2.0 sealing backend
 // =============================================================================
 
+/// A PCR bank: the hash algorithm of the Platform Configuration Register values
+/// an authorization policy is computed over.
+///
+/// A TPM keeps one bank per supported algorithm, and the *same* PCR index holds
+/// a different value in each, so a selection that does not name its bank does
+/// not name a platform state. Deliberately **no `Default`**: a bank is a
+/// measured fact about how a blob was sealed, and the one place a default would
+/// be consulted — a legacy record that recorded nothing — is the place that must
+/// be refused rather than guessed at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PcrBank {
+    /// SHA-256. The bank every TPM 2.0 platform profile requires and the one
+    /// UEFI measured boot populates.
+    Sha256,
+    /// SHA-384.
+    Sha384,
+    /// SHA-512.
+    Sha512,
+}
+
+impl PcrBank {
+    /// The bank's name as `tpm2-tools` spells it (`sha256`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+            Self::Sha384 => "sha384",
+            Self::Sha512 => "sha512",
+        }
+    }
+}
+
+/// The PCR set a TPM-sealed blob's authorization policy was computed over.
+///
+/// Persisted **beside** the sealed blob, because the policy digest inside the
+/// blob's public area is opaque: replaying `TPM2_PolicyPCR` at unseal time needs
+/// the selection, and a blob that does not record its own selection cannot be
+/// checked against the platform it claims to be bound to. See
+/// [`crate::unlock::tpm::SealedRuk`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcrBinding {
+    /// Which bank the selected PCR values are read from.
+    pub bank: PcrBank,
+    /// The selected PCR indices, ascending and de-duplicated, each `0..=23`.
+    pub pcrs: Vec<u8>,
+}
+
+impl PcrBinding {
+    /// The measured-boot selection a headless executor seals under by default:
+    /// SHA-256 PCRs **0, 2, 4 and 7**.
+    ///
+    /// | PCR | what UEFI measures into it            |
+    /// |-----|---------------------------------------|
+    /// | 0   | firmware code (the SRTM)              |
+    /// | 2   | option-ROM / add-in adapter code      |
+    /// | 4   | boot-manager and bootloader code      |
+    /// | 7   | Secure Boot policy and its key stores |
+    ///
+    /// Chosen over the two tempting alternatives for stated reasons rather than
+    /// taste. **PCR 16 is excluded**: it is the debug PCR, resettable with
+    /// `TPM2_PCR_Reset` from locality 0 by any process that can reach the TPM,
+    /// so a blob bound to it is bound to a value an attacker can reproduce — it
+    /// is the right choice *only* for a test that needs to move a PCR and move
+    /// it back, which is what `tests/tpwi_m23_tpm_pcr_binding.rs` uses it for,
+    /// through [`crate::unlock::tpm::seal_to_pcrs`]. **PCRs 8..=10 are
+    /// excluded** because what lands in them is bootloader- and
+    /// distribution-specific (GRUB's command line, the IMA log), which would
+    /// make an ordinary kernel update an unlock failure rather than a detection.
+    pub fn measured_boot() -> Self {
+        Self {
+            bank: PcrBank::Sha256,
+            pcrs: vec![0, 2, 4, 7],
+        }
+    }
+
+    /// A validated binding: at least one PCR, every index `0..=23`, sorted and
+    /// de-duplicated so two spellings of the same selection are one value.
+    ///
+    /// The empty selection is **refused** rather than normalised. An empty
+    /// `TPML_PCR_SELECTION` still yields a well-formed, deterministic policy
+    /// digest — one that every platform state reproduces — so it would seal
+    /// successfully and unseal everywhere, which is a binding in name only and
+    /// indistinguishable from the state this code was in before it had one.
+    pub fn new(bank: PcrBank, pcrs: &[u8]) -> Result<Self> {
+        if pcrs.is_empty() {
+            return Err(VaultError::Tpm(
+                "a PCR binding needs at least one PCR: a policy over the empty selection is \
+                 reproduced by every platform state, so it binds the blob to nothing"
+                    .to_string(),
+            ));
+        }
+        if let Some(bad) = pcrs.iter().find(|i| **i > 23) {
+            return Err(VaultError::Tpm(format!(
+                "PCR index {bad} is out of range: TPM 2.0 defines PCRs 0..=23"
+            )));
+        }
+        let mut pcrs = pcrs.to_vec();
+        pcrs.sort_unstable();
+        pcrs.dedup();
+        Ok(Self { bank, pcrs })
+    }
+
+    /// The selection as `tpm2-tools` spells it, e.g. `sha256:0,2,4,7`. Used in
+    /// refusal messages so the operator can re-read the same PCRs by hand.
+    pub fn describe(&self) -> String {
+        let indices: Vec<String> = self.pcrs.iter().map(|i| i.to_string()).collect();
+        format!("{}:{}", self.bank.as_str(), indices.join(","))
+    }
+}
+
 /// The TPM 2.0 unlock backend: holds the (non-secret) sealed RUK blob and
 /// unseals it on this host's TPM to produce the RUK.
 ///
@@ -465,25 +575,42 @@ pub struct TpmBackend {
     sealed_public: Vec<u8>,
     /// The marshalled sealed private area.
     sealed_private: Vec<u8>,
+    /// The PCR set the blob's authorization policy was computed over, or `None`
+    /// for an entry recorded before the blob was bound to a platform state at
+    /// all. `None` is not a usable binding: see
+    /// [`root_unlock_key`](Self::root_unlock_key).
+    pcrs: Option<PcrBinding>,
 }
 
 impl TpmBackend {
-    /// Build a backend from the persisted sealed-blob bytes (public, private).
-    pub fn new(sealed_public: Vec<u8>, sealed_private: Vec<u8>) -> Self {
+    /// Build a backend from the persisted sealed-blob bytes and the PCR set they
+    /// were sealed under.
+    ///
+    /// `pcrs` is a third **required** parameter rather than a field some call
+    /// sites set later, because a blob and the selection its policy was computed
+    /// over are one fact: with the selection missing the blob cannot be unsealed
+    /// at all, and with the wrong selection it cannot be unsealed either. Making
+    /// it an argument means every construction site has to decide.
+    pub fn new(sealed_public: Vec<u8>, sealed_private: Vec<u8>, pcrs: Option<PcrBinding>) -> Self {
         Self {
             sealed_public,
             sealed_private,
+            pcrs,
         }
     }
 
-    /// Seal a fresh RUK to the host TPM and return both the live RUK and a
-    /// backend bound to the resulting blob. Used at enrollment / rotation.
-    /// Requires the `tpm` feature and a reachable TPM.
+    /// Seal a fresh RUK to the host TPM under [`PcrBinding::measured_boot`] and
+    /// return both the live RUK and a backend bound to the resulting blob. Used
+    /// at enrollment / rotation. Requires the `tpm` feature and a reachable TPM.
     #[cfg(tpm_backend)]
     pub fn provision(ruk: &RootUnlockKey) -> Result<(Self, tpm::SealedRuk)> {
         let sealed = tpm::seal(ruk)?;
         Ok((
-            Self::new(sealed.public.clone(), sealed.private.clone()),
+            Self::new(
+                sealed.public.clone(),
+                sealed.private.clone(),
+                Some(sealed.pcrs.clone()),
+            ),
             sealed,
         ))
     }
@@ -492,15 +619,29 @@ impl TpmBackend {
     pub fn root_unlock_key(&self) -> Result<RootUnlockKey> {
         #[cfg(tpm_backend)]
         {
+            // A blob with no recorded PCR selection is REFUSED rather than
+            // unsealed under a guessed one. Such an entry was written by a build
+            // whose sealed template carried `userWithAuth` SET and no
+            // `authPolicy`: the blob is bound to this TPM and to no platform
+            // state, so there is no selection to invent that would be a true
+            // statement about it, and replaying a policy against an object with
+            // an empty `authPolicy` does not work in any case. The operator's
+            // remedy is re-enrollment, which the message names.
+            let pcrs = self.pcrs.clone().ok_or(VaultError::Malformed(
+                "this TPM unlock entry records no PCR binding: it was sealed by a build that \
+                 bound the blob to the TPM but to no measured platform state, so unsealing it \
+                 cannot be checked against the platform. Re-enroll the TPM unlock method.",
+            ))?;
             let sealed = tpm::SealedRuk {
                 public: self.sealed_public.clone(),
                 private: self.sealed_private.clone(),
+                pcrs,
             };
             tpm::unseal(&sealed)
         }
         #[cfg(not(tpm_backend))]
         {
-            let _ = (&self.sealed_public, &self.sealed_private);
+            let _ = (&self.sealed_public, &self.sealed_private, &self.pcrs);
             Err(VaultError::BackendUnavailable(
                 "built without the `tpm` feature; cannot unseal the TPM-bound RUK",
             ))
@@ -565,6 +706,20 @@ pub struct WrappedUnlockEntry {
     /// For `tpm`: the (non-secret) sealed RUK private area, marshalled by the TPM.
     #[serde(with = "crate::hex::vec", default)]
     pub tpm_sealed_private: Vec<u8>,
+    /// For `tpm`: the PCR set the sealed blob's authorization policy was
+    /// computed over.
+    ///
+    /// `#[serde(default)]`, so an `unlock.json` written before the blob was
+    /// bound to a platform state still **parses** — and every other method
+    /// enrolled in that file keeps working, which is the half a hard
+    /// deserialization error would break for no gain. The refusal lands where it
+    /// belongs instead: [`TpmBackend::root_unlock_key`] turns `None` into a
+    /// named error rather than unsealing under a guessed selection. Resolving an
+    /// absent field to [`PcrBinding::measured_boot`] would make every legacy
+    /// entry silently *claim* to be bound to measured boot, which is the mistake
+    /// [`prf_derivation`](Self::prf_derivation) above documents one field over.
+    #[serde(default)]
+    pub tpm_pcr_binding: Option<PcrBinding>,
 }
 
 impl WrappedUnlockEntry {
@@ -585,6 +740,7 @@ impl WrappedUnlockEntry {
             credential_id: String::new(),
             tpm_sealed_public: Vec::new(),
             tpm_sealed_private: Vec::new(),
+            tpm_pcr_binding: None,
         }
     }
 
@@ -594,10 +750,16 @@ impl WrappedUnlockEntry {
         self
     }
 
-    /// Attach the TPM sealed blob.
-    pub fn with_tpm_blob(mut self, public: Vec<u8>, private: Vec<u8>) -> Self {
+    /// Attach the TPM sealed blob **and** the PCR set its authorization policy
+    /// was computed over.
+    ///
+    /// The three travel together for the same reason the M9 passkey material
+    /// does: a blob whose selection was recorded by a separate setter is a blob
+    /// that can be persisted without one, and that entry is unusable.
+    pub fn with_tpm_blob(mut self, public: Vec<u8>, private: Vec<u8>, pcrs: PcrBinding) -> Self {
         self.tpm_sealed_public = public;
         self.tpm_sealed_private = private;
+        self.tpm_pcr_binding = Some(pcrs);
         self
     }
 
