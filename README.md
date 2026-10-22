@@ -9,9 +9,9 @@
 
 **Efficiently manage hundreds of concurrent agents on tasks across development, marketing, finance, and legal. A one-stop solution for building fully agentic companies.**
 
-Agent Harbor is a **sandboxed execution environment and orchestration layer for AI coding and specialist agents**.
-
 ## What is Agent Harbor?
+
+Agent Harbor is a **sandboxed execution environment and orchestration layer for AI coding and specialist agents** — engineered from the ground up so you can:
 
 ### Run multi-day autonomous campaigns and drive hundreds of agents at once
 
@@ -25,7 +25,7 @@ This multi-day autonomy — paired with a **Smart Inbox** that routes and priori
 
 ### Synthesize feature maps, accurate specs, and comprehensive plans via online web LLMs
 
-Multi-day autonomous execution is only as good as the specification driving it. Agent Harbor interfaces directly with online web LLM services — including **OpenAI Deep Research**, **ChatGPT Pro**, **Gemini Deep Research**, **Claude Web**, and **Grok** — via automated browser sessions and API bridges (`ah ask`, `ah ask --deep-research`, `ah ask --deep-think`).
+Multi-day autonomous execution is only as good as the specification driving it. Agent Harbor interfaces directly with the highest-capability online web LLM modes — including **ChatGPT** (**Pro** and **Deep Research**) and **Gemini** (**Deep Think** and **Deep Research**) — via automated browser sessions and API bridges (`ah ask`, `ah ask --deep-research`, `ah ask --deep-think`).
 
 Building on these online frontier models, Agent Harbor provides specialized phase workflows (`ah research`, `ah spec`, `ah plan`, `ah implement`) that use multi-provider deep research to produce exhaustive **feature maps** (`ah research`), apply Pro / Deep-Think level refinement to author sound **specifications** (`ah spec`) and milestone **plans** (`ah plan`), and execute the resulting multi-milestone campaign with parallel agents working across multiple computers (`ah implement`) — making it possible to **plan and implement entire software products from a single prompt**.
 
@@ -65,7 +65,7 @@ Agent Harbor separates coordination, sandboxed execution, and human control surf
   <img src="./docs/assets/architecture.svg" alt="Agent Harbor Three-Pillar Architecture" width="100%" />
 </p>
 
-1. **The Central Hub (`agent-harbor.com` or Self-Hosted)**: Coordinates multi-milestone campaigns, runs the Executive Manager Agent and scheduled tasks, bridges online web LLM services (Deep Research, ChatGPT Pro), routes async input requests to the Smart Inbox, synchronizes the zero-knowledge encrypted credential vault, and indexes `.ahr` session recordings.
+1. **The Central Hub (`agent-harbor.com` or Self-Hosted)**: Coordinates multi-milestone campaigns, runs the Executive Manager Agent and scheduled tasks, bridges online web LLM services (ChatGPT Pro & Deep Research, Gemini Deep Think & Deep Research), routes async input requests to the Smart Inbox, synchronizes the zero-knowledge encrypted credential vault, and indexes `.ahr` session recordings.
 2. **Enlisted Executors (Workstations, Bare-Metal Servers & Cloud VMs)**: Any machine where you run `ah login` dials outbound to the hub over mutually authenticated **SPIFFE/SVID QUIC**. Executors run specialist agents inside Agent Harbor's **custom cross-platform sandbox** (providing Linux-namespace-like session isolation across Linux, macOS, and Windows), **sub-second copy-on-write filesystem snapshots** (`AgentHarborFS`, `ZFS`, `Btrfs`, `APFS`, `ReFS`), **live anti-halting diagnostics**, and **Outbound Secret Shielding**.
 3. **Personal Devices as Control Surfaces**: Every enlisted executor and running session is controllable in real time from the **Web UI (`agent-harbor.com`)**, **Native Desktop App** (macOS, Linux, Windows), **Terminal TUI (`ah` / `ah tui`)**, **Editor Plugins** (CodeTracer, Neovim/Vim, VS Code, Emacs, JetBrains), **Mobile PWA**, **Chat & Email Bridges**, and **Real-Time Voice (`ah voice`)**.
 
@@ -189,13 +189,14 @@ ah login --server https://harbor.yourcompany.com
 ## Documentation
 
 - **[User Documentation (`docs.agent-harbor.com`)](https://docs.agent-harbor.com)**: Comprehensive guides and CLI reference for every feature of Agent Harbor.
+- **[Extending Agent Harbor (`docs.agent-harbor.com/extending`)](https://docs.agent-harbor.com/extending)**: Authoring guides for both humans and AI agents covering portable `--with` extensions (`extension.toml`), customizable workspace and task UI plugins (`plugin.toml`), the Task Orchestration & Embed SDKs, and custom agent, chat, and cloud adapters.
 - **[Project Specifications](./specs)**: Agent Harbor follows a rigorous **spec-driven development** process. You can read the engineering specifications for every component in the [`specs/`](./specs) directory.
 
 ### Some Unique Things Agent Harbor Can Do
 
 Beyond the headline features, it is the combination of many thoughtful engineering enhancements that makes Agent Harbor delightful to use every day:
 
-- **[Consult web-only frontier models from the CLI (`ah ask`)](https://docs.agent-harbor.com/cli/commands/spec-and-implement)** — query authenticated browser sessions for ChatGPT Pro, OpenAI Deep Research (`ah ask --deep-research`), Gemini Deep Research, Claude Web, and Grok (`--deep-think`, `--all`, `--attach-bundle`) directly from your terminal.
+- **[Consult web-only frontier models from the CLI (`ah ask`)](https://docs.agent-harbor.com/cli/commands/spec-and-implement)** — query authenticated browser sessions for **ChatGPT** (**Pro** and **Deep Research**) and **Gemini** (**Deep Think** and **Deep Research**) via `ah ask`, `--deep-research`, `--deep-think`, `--all`, and `--attach-bundle` directly from your terminal.
 - **[Plan and implement entire software products from a single prompt (`ah research` → `ah spec` → `ah plan` → `ah implement`)](https://docs.agent-harbor.com/cli/commands/spec-and-implement)** — fan out across deep-research services to build and refine comprehensive **feature maps** (`ah research`), drive specifications and milestone plans to convergence with Pro / Deep-Think models (`ah spec`, `ah plan`), and execute the resulting multi-milestone campaign (`ah implement`) with parallel agents working on multiple computers.
 - **[Run parallel adversarial cross-vendor code reviews (`ah review`)](https://docs.agent-harbor.com/cli/commands/review)** — cheap copy-on-write workspace isolation makes it practical to fan out multiple parallel review sessions across different vendors and models (e.g., Codex, Claude, Grok) and synthesize their findings.
 - **[Automate desktop GUIs and browsers with live WebUI streaming and interaction](https://docs.agent-harbor.com/features/desktop-and-browser-automation)** — let agents drive full desktop environments and browsers while you watch recordings or interactively take over the agent's desktop GUI, browser, or native TUI directly through the Agent Harbor WebUI.
@@ -218,19 +219,19 @@ Beyond the headline features, it is the combination of many thoughtful engineeri
 
 Agent Harbor is architected around modular, trait-based interfaces in Rust, making it straightforward to swap or combine implementations across agents, filesystems, communication protocols, terminals, and clouds:
 
-| Interface / Category                        | Supported Implementations                                                                                                                                                                |
-| :------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **CLI & IDE Coding Agents**                 | **Claude Code**, **OpenAI Codex**, **xAI Grok**, **GitHub Copilot**, **Cursor**, **Amp**, **OpenCode**, **Qwen Code**, **Goose**, **AntiGravity (`agy`)**                                |
-| **Online Web LLMs & Cloud Coding Services** | **ChatGPT Pro**, **OpenAI Deep Research**, **Gemini Deep Research**, **Claude Web**, **Grok Web**, **Jules Cloud**, **Codex Cloud**, **Cursor Cloud**, **GitHub Copilot Cloud**          |
-| **Copy-on-Write Filesystems**               | **AgentHarborFS** (cross-platform FUSE, macOS FSKit & Windows WinFsp), **ZFS**, **Btrfs**, **APFS**, **ReFS**, **Git worktree** (fallback)                                               |
-| **Sandbox & VM Isolation Backends**         | **Custom Cross-Platform OS Sandbox** (Linux, macOS, Windows), **QEMU/KVM**, **libvirt**, **Apple Virtualization / Tart / Lima / UTM**, **Hyper-V / WSL2**, **Docker**                    |
-| **Conversational & Notification Channels**  | **Slack** (Socket Mode & Webhooks), **Telegram**, **WhatsApp**, **Matrix**, **Zulip**, **IRC**, **Email** (IMAP/SMTP & Maildir), **Real-Time Voice** (`ah voice`)                        |
-| **Voice ASR / TTS / VAD Backends**          | **Whisper (local)**, **Sherpa-ONNX (streaming & offline ASR / TTS)**, local VAD & cloud voice pipelines                                                                                  |
-| **Git Forges & Issue Trackers**             | **GitHub**, **GitLab**, **Linear**, local Markdown (`issues/*.md`) & Org-mode (`milestones/*.org`)                                                                                       |
-| **Cloud VM & Cluster Provisioners**         | **AWS EC2**, **Google Cloud (GCE)**, **Microsoft Azure**, **Hetzner Cloud**, **DigitalOcean**, **Oracle Cloud (OCI)**, **OVHcloud**, **OpenStack**, **Kubernetes / KubeVirt**, **Nomad** |
-| **Terminal Multiplexers & Emulators**       | **tmux**, **zellij**, **GNU Screen**, **iTerm2**, **Kitty**, **WezTerm**, **Ghostty**, **Tilix**, **Windows Terminal**                                                                   |
-| **Editor & IDE Integrations**               | **CodeTracer**, **Neovim**, **Vim** (`ah editor install vim`), **VS Code**, **Emacs**, **JetBrains** ([`ide-plugins/`](./ide-plugins))                                                   |
-| **Control Plane & Agent Protocols**         | **ACP** (Agent Client Protocol), **MCP** (Model Context Protocol with egress policing), **SPIFFE/SVID mTLS over QUIC**, **REST / SSE / WebSocket**                                       |
+| Interface / Category                        | Supported Implementations                                                                                                                                                                              |
+| :------------------------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **CLI & IDE Coding Agents**                 | **Claude Code**, **OpenAI Codex**, **xAI Grok**, **GitHub Copilot**, **Cursor**, **Amp**, **OpenCode**, **Qwen Code**, **Goose**, **AntiGravity (`agy`)**                                              |
+| **Online Web LLMs & Cloud Coding Services** | **ChatGPT** (**Pro** & **Deep Research**), **Gemini** (**Deep Think** & **Deep Research**), **Claude Web**, **Grok Web**, **Jules Cloud**, **Codex Cloud**, **Cursor Cloud**, **GitHub Copilot Cloud** |
+| **Copy-on-Write Filesystems**               | **AgentHarborFS** (cross-platform FUSE, macOS FSKit & Windows WinFsp), **ZFS**, **Btrfs**, **APFS**, **ReFS**, **Git worktree** (fallback)                                                             |
+| **Sandbox & VM Isolation Backends**         | **Custom Cross-Platform OS Sandbox** (Linux, macOS, Windows), **QEMU/KVM**, **libvirt**, **Apple Virtualization / Tart / Lima / UTM**, **Hyper-V / WSL2**, **Docker**                                  |
+| **Conversational & Notification Channels**  | **Slack** (Socket Mode & Webhooks), **Telegram**, **WhatsApp**, **Matrix**, **Zulip**, **IRC**, **Email** (IMAP/SMTP & Maildir), **Real-Time Voice** (`ah voice`)                                      |
+| **Voice ASR / TTS / VAD Backends**          | **Whisper (local)**, **Sherpa-ONNX (streaming & offline ASR / TTS)**, local VAD & cloud voice pipelines                                                                                                |
+| **Git Forges & Issue Trackers**             | **GitHub**, **GitLab**, **Linear**, local Markdown (`issues/*.md`) & Org-mode (`milestones/*.org`)                                                                                                     |
+| **Cloud VM & Cluster Provisioners**         | **AWS EC2**, **Google Cloud (GCE)**, **Microsoft Azure**, **Hetzner Cloud**, **DigitalOcean**, **Oracle Cloud (OCI)**, **OVHcloud**, **OpenStack**, **Kubernetes / KubeVirt**, **Nomad**               |
+| **Terminal Multiplexers & Emulators**       | **tmux**, **zellij**, **GNU Screen**, **iTerm2**, **Kitty**, **WezTerm**, **Ghostty**, **Tilix**, **Windows Terminal**                                                                                 |
+| **Editor & IDE Integrations**               | **CodeTracer**, **Neovim**, **Vim** (`ah editor install vim`), **VS Code**, **Emacs**, **JetBrains** ([`ide-plugins/`](./ide-plugins))                                                                 |
+| **Control Plane & Agent Protocols**         | **ACP** (Agent Client Protocol), **MCP** (Model Context Protocol with egress policing), **SPIFFE/SVID mTLS over QUIC**, **REST / SSE / WebSocket**                                                     |
 
 ---
 
