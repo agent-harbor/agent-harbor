@@ -20,12 +20,21 @@
 //! conversation is audited once ([`keep_one_copy_per_agy_conversation`]);
 //! every other copy is counted as `duplicate-copy`.
 //!
+//! Goose 1.10+ imports each legacy `sessions/<id>.jsonl` into `sessions.db`
+//! and leaves the file in place; a file whose every message the store's
+//! session holds is counted as `duplicate-copy` and the store's session is
+//! audited ([`is_imported_goose_legacy_session`]).
+//!
 //! OpenCode keeps a session in its legacy JSON storage, in a SQLite store,
 //! or in both (its JSON-to-SQLite migration copies the JSON storage and
 //! leaves it in place), and in more than one store when builds of several
 //! release channels ran. Its files are planned together through
 //! [`OpenCodeSessionIndex`], which keeps one copy per session; every other
 //! copy is counted as `duplicate-copy`, never audited a second time.
+//!
+//! A pre-0.4x Gemini CLI `session-*.json` that a later Gemini CLI migrated to
+//! the `.jsonl` beside it is counted as `duplicate-copy` too
+//! ([`is_migrated_legacy_session_document`]).
 //!
 //! A store file that is, by its name and place, no session (Claude Code's
 //! workflow journal, Grok's search index, Gemini CLI's project marker; see
@@ -44,7 +53,7 @@ use ah_agents::agy_session::source::{AgyDataRoots, AgyResolveOptions};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
     GooseSessionWatcher, OpenCodeSessionCopy, OpenCodeSessionIndex,
-    grok_sessions_without_transcript, non_session_store_file,
+    grok_sessions_without_transcript, is_migrated_legacy_session_document, non_session_store_file,
 };
 
 use super::session_audit::{AuditJob, SessionAudit, SessionOutcome};
@@ -255,12 +264,23 @@ pub(crate) fn plan(
                 if !seen.insert(key) {
                     continue;
                 }
+                if agent == SessionFileAgent::Gemini
+                    && is_migrated_legacy_session_document(&file.path)
+                {
+                    plan.skip(agent, "duplicate-copy");
+                    continue;
+                }
                 if agent == SessionFileAgent::Opencode {
                     opencode_files.push(file.path);
                     continue;
                 }
                 if agent == SessionFileAgent::AntiGravity {
                     agy_files.push(file);
+                    continue;
+                }
+                if agent == SessionFileAgent::Goose && is_imported_goose_legacy_session(&file.path)
+                {
+                    plan.skip(agent, "duplicate-copy");
                     continue;
                 }
                 plan_file(
@@ -419,6 +439,17 @@ fn plan_opencode(plan: &mut Plan, files: Vec<PathBuf>, context: &PlanContext<'_>
     for _ in &left_active {
         plan.skip(agent, "active");
     }
+}
+
+/// Whether `path` is a legacy Goose JSONL session that Goose 1.10+ imported
+/// into the `sessions.db` beside it, every message of it: that store's
+/// session is audited, and the file is a `duplicate-copy`
+/// ([`GooseSessionWatcher::sqlite_store_holds_legacy_session`]). A file that
+/// holds more than the store's session, or a store that cannot be read,
+/// leaves the file to be audited on its own.
+fn is_imported_goose_legacy_session(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "jsonl")
+        && GooseSessionWatcher::sqlite_store_holds_legacy_session(path).unwrap_or(false)
 }
 
 fn is_sqlite_store(path: &Path) -> bool {

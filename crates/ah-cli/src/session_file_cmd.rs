@@ -1756,6 +1756,8 @@ pub(crate) fn reads_jsonl(agent: SessionFileAgent, path: &Path) -> bool {
     match agent {
         SessionFileAgent::Opencode => false,
         SessionFileAgent::Goose => path.extension().is_none_or(|extension| extension != "db"),
+        // A pre-0.4x session is one JSON document, read whole.
+        SessionFileAgent::Gemini => !ah_agents::session_watchers::is_legacy_session_document(path),
         // A conversation with no transcript is read from its trajectory
         // store (`conversations/<id>.db` or `.pb`).
         SessionFileAgent::AntiGravity => AgyStoreKind::of_path(path).is_none(),
@@ -2548,7 +2550,12 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
                         || !is_inside_opencode_json_storage(path)))
         }
         SessionFileAgent::Grok => file_name == "chat_history.jsonl",
-        SessionFileAgent::Gemini => file_name.starts_with("session-") && extension == "jsonl",
+        // `session-*.jsonl`, and the whole-document `session-*.json` that
+        // Gemini CLI wrote before 0.4x (`specs/3rd-Party-Agents/Gemini-CLI.md`,
+        // "Session store layout").
+        SessionFileAgent::Gemini => {
+            file_name.starts_with("session-") && (extension == "jsonl" || extension == "json")
+        }
         // Qwen names its session file `<sessionId>.jsonl` (a UUID); accept any
         // `.jsonl` under a qwen chats dir. See QwenSessionWriter STEP-0 notes.
         SessionFileAgent::Qwen => extension == "jsonl",
@@ -3017,7 +3024,9 @@ impl SessionFileAgent {
                 "expected opencode.db, opencode-stable.db or storage/session/<project>/ses_*.json files"
             }
             SessionFileAgent::Grok => "expected chat_history.jsonl files",
-            SessionFileAgent::Gemini => "expected session-*.jsonl files under chats/",
+            SessionFileAgent::Gemini => {
+                "expected session-*.jsonl (or legacy session-*.json) files under chats/"
+            }
             SessionFileAgent::Qwen => "expected <session-id>.jsonl files under chats/",
             SessionFileAgent::Copilot => "expected events.jsonl files under session-state/<id>/",
             SessionFileAgent::AntiGravity => agy_source::ACCEPTED_TRANSCRIPTS_HINT,

@@ -627,6 +627,10 @@ which = "6.0"
 x509-parser = "0.16"
 
 [dev-dependencies]
+# `e2e_import_resolves_names_emails_and_unlocks_the_keystore_once` encrypts the
+# fixture cookies the way Chromium's `v10` OSCrypt does (AES-128-CBC under a
+# PBKDF2-HMAC-SHA1 Safe Storage key), on every OS.
+aes = "0.8"
 # `live_anti_halting_record` runs the `ah-command-relay` BINARY and the
 # command-trace shim from the build directory; `testing::require_fresh`
 # refuses a stale one rather than letting the test pass vacuously.
@@ -676,6 +680,7 @@ assert_cmd = "2.0"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["tokio", "macros"] }
 bytes = "1"
+cbc = { version = "0.1", features = ["alloc"] }
 # Inbound Email M3B: `credentials_email_forwarding` reuses ah-rest-server's
 # inbound-email test fixtures (DKIM-signed forwarded mail over the fixture
 # DNS), which sign with cfdkim's signer over an Ed25519 test key.
@@ -706,6 +711,7 @@ jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
 ] }
 mailparse = "0.14"
+pbkdf2 = "0.12"
 # M13 access-point handshake test parses the SVID PEMs returned by
 # the rest-server's `/enroll` endpoint.
 pem = "3"
@@ -713,6 +719,7 @@ prost = "0.14"
 prost-types = "0.14"
 serde_yaml = "0.9"
 serial_test = "3"
+sha1 = "0.10"
 slog = "2.7"
 spiffe = { version = "0.11", default-features = false, features = [
   "workload-api",

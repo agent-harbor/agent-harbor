@@ -187,9 +187,12 @@ DESCRIPTION
   each selected pair maps 1:1 to a distinct Agent Harbor account (`<provider>-<slug>`) and a
   dedicated managed Agent Browser Profile of the same name — several profiles are never
   merged into a single `default` profile. Provider cookies are decrypted to cleartext on this
-  machine (the OS keystore key is resolved once and reused across a browser installation's
-  profiles), written into the managed profile's Chromium store, and the profile is sealed
-  into the vault. The managed profile's `metadata.json` records the login expectation and a
+  machine (the Safe Storage key is resolved once per run and reused across all profiles read), written into the managed profile's Chromium store, and the profile is sealed
+  into the vault. The sealed object is the managed profile's
+  `acct/<account>/browser-profile` vault object. Setting `AH_CHROME_SAFE_STORAGE_PASSWORD` to a non-empty value makes
+  that password the only Safe Storage key source: the macOS keychain is not consulted and there
+  is no fallback to it, so a wrong password yields sessions that cannot be decrypted (skipped
+  with a reason). Unset it to use the keychain. The managed profile's `metadata.json` records the login expectation and a
   `sourceBrowserProfile` provenance block so a later `--refresh` re-reads the same source.
 
   Only `active`, `migratable` AI-provider sessions are imported; an expired session, a
@@ -223,7 +226,11 @@ OPTIONS
   --json                     Emit the `ah-browser-import/v1` document (one result per pair:
                              `browser`, `profile`, `provider`, `account`, `status`
                              (`imported`/`refreshed`/`would-import`/`skipped`/`failed`),
-                             `detail`, `vaultObject`). With `--mint-tokens` each result also carries
+                             `detail`, `vaultObject`, plus the source profile's human name `profileName` and signed-in `email`
+                             from the browser's `Local State` (null when unknown), and a top-level
+                             `keystoreUnlocks`: how many times the run resolved the Safe Storage key
+                             (a Keychain lookup on macOS unless the password override is set),
+                             0 or 1 however many profiles were read). With `--mint-tokens` each result also carries
                              `mint` (additive; consumers of `v1` that ignore unknown fields are
                              unaffected, and the `schema` tag stays `ah-browser-import/v1`):
                              `status` (`minted`/`duplicate-org`/`skipped`/`failed`/`would-mint`),
@@ -983,7 +990,7 @@ DESCRIPTION
   ([ah credentials import --from-browser](#ah-credentials-import---from-browser)): each selected
   `(browser_profile, provider)` pair maps 1:1 to a distinct Agent Harbor account
   (`<provider>-<profile-slug>`) and isolated managed Agent Browser Profile (never clobbering a
-  single `default` profile; the OS browser keystore key is resolved once per installation), the
+  single `default` profile; the Safe Storage key is resolved once per run), the
   decrypted cookies are written into the profile and sealed into the vault, and `sourceBrowserProfile`
   provenance is recorded so `--refresh` re-reads the same source. Batch CLI token minting (`--mint-tokens`: the CDP consent mint per claude profile with the 1-token
   inference probe for account uniqueness) is implemented for `claude`; `codex login` minting and

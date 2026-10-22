@@ -556,15 +556,19 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     reason; files written within 60 seconds are left out as `active`; a
     session that discovery found in more than one copy (an OpenCode
     session in its JSON storage and a store, an AntiGravity conversation
-    as a transcript and a store or in several data roots) is audited once
-    and every other copy counted as `duplicate-copy`. The
+    as a transcript and a store or in several data roots, a legacy Goose
+    JSONL session that Goose 1.10+ imported into `sessions.db`, a pre-0.4x
+    Gemini CLI `session-*.json` migrated to the `.jsonl` beside it) is
+    audited once and every other copy counted as `duplicate-copy`. The
     audit does not yet apply the "recorded by Agent Harbor" rules, which
     FSA6 builds with the upload.
   - **Store files that are no sessions** (Federated-Session-Search.md §4)
     are never read as sessions and never counted as failures. Each is
     counted with the files left out, under the reason
     `not-a-session:<kind>`. The kinds are `workflow-journal` (Claude
-    Code), `search-index` (Grok) and `project-root-marker` (Gemini CLI).
+    Code), `search-index` (Grok), and `project-root-marker`, `prompt-log`
+    (`logs.json`) and `chat-checkpoint` (`checkpoint-<tag>.json`) (Gemini
+    CLI; specs/3rd-Party-Agents/Gemini-CLI.md, "Session store layout").
     A Grok session directory that holds a `summary.json` and no transcript
     is a session, and the audit reads its summary. When the summary's message counts (`num_messages`,
     `num_chat_messages`) are zero, the session is `empty`, and its working

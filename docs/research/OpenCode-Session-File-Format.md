@@ -257,6 +257,44 @@ trip through Agent Harbor's own OpenCode writer reproduced it. The 1.1.x
 watcher also remembered a part as seen once its call was emitted, so a live
 watcher never delivered the result of a call it had seen running.
 
+### File parts
+
+A prompt's attachment is a part of `type: "file"` (`MessageV2.FilePart` in
+[`message-v2.ts`](https://github.com/sst/opencode/blob/v1.0.105/packages/opencode/src/session/message-v2.ts)):
+`mime`, an optional `filename`, a `url`, and, for an `@` mention, a `source`
+of `{type: "file", path, text: {value, start, end}}` or a `symbol` source
+(`path`, `range`, `name`, `kind`, `text`):
+
+```json
+{
+  "type": "file",
+  "mime": "text/plain",
+  "filename": "README",
+  "url": "file:///work/project/README",
+  "source": {
+    "type": "file",
+    "path": "/work/project/README",
+    "text": { "value": "@README", "start": 8, "end": 15 }
+  }
+}
+```
+
+The attachment's content is not in the part. When the prompt is sent,
+OpenCode expands a `file:` text file or directory into `synthetic` text
+parts written beside the file part: "Called the Read tool with the
+following input: {…}" and the tool's output (`SessionPrompt.prompt` in
+[`prompt.ts`](https://github.com/sst/opencode/blob/v1.0.105/packages/opencode/src/session/prompt.ts));
+those convert as the prompt's text. An image or a PDF keeps its bytes in the
+part, as a `data:<mime>;base64,…` `url`.
+
+Both readers convert a file part to a message of its message's role whose
+text is a reference to the attachment, `[attached file: <filename>, <mime>,
+<path>]`; the path is `source.path`, else the `file:` URL's path, and a
+`data:` URL becomes `inline data`, so an attachment's bytes never reach the
+AHR text or the index (the raw part keeps them). Until FSA2m both readers
+made it an `Unknown` entry: the fleet audit reported one on m4 (OpenCode
+1.0.105, `source.type=file type=file`).
+
 ## Storage Migration: JSON Storage and SQLite Stores
 
 Since 1.1 OpenCode keeps its data under `~/.local/share/opencode`

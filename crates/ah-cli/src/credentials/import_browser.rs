@@ -105,6 +105,11 @@ struct Outcome {
     slug: String,
     status: OutcomeStatus,
     detail: String,
+    /// The source profile's human-chosen name (`Personal`), resolved from the
+    /// browser's `Local State`; `None` when unknown or for a refresh row.
+    profile_name: Option<String>,
+    /// The source profile's signed-in email, resolved the same way.
+    email: Option<String>,
     sealed_object: Option<String>,
     /// The `--mint-tokens` result for this pair, when one was attempted.
     mint: Option<MintOutcome>,
@@ -209,6 +214,8 @@ async fn import_new(
             slug: "-".to_string(),
             status: OutcomeStatus::Skipped,
             detail: skip.reason.clone(),
+            profile_name: None,
+            email: None,
             sealed_object: None,
             mint: None,
         });
@@ -232,6 +239,8 @@ async fn import_new(
                     "would create account and profile '{}' from {} / {}",
                     target.slug, target.browser_name, target.profile_dir
                 ),
+                profile_name: target.display_name.clone(),
+                email: target.email.clone(),
                 sealed_object: None,
                 mint: None,
             }),
@@ -245,6 +254,8 @@ async fn import_new(
                 slug: target.slug.clone(),
                 status: skip_or_fail(&e),
                 detail: format!("{e:#}"),
+                profile_name: target.display_name.clone(),
+                email: target.email.clone(),
                 sealed_object: None,
                 mint: None,
             }),
@@ -266,6 +277,8 @@ async fn import_new(
                 slug: target.slug.clone(),
                 status: OutcomeStatus::Imported,
                 detail: seal_detail(&profile_dir, &sealed_object),
+                profile_name: target.display_name.clone(),
+                email: target.email.clone(),
                 sealed_object,
                 mint: None,
             });
@@ -648,6 +661,8 @@ fn refresh_outcome(
         slug: slug.to_string(),
         status,
         detail,
+        profile_name: None,
+        email: None,
         sealed_object,
         mint: None,
     }
@@ -912,6 +927,8 @@ fn render(outcomes: &[Outcome], json_output: bool) -> Result<()> {
                     "account": o.slug,
                     "status": o.status.as_str(),
                     "detail": o.detail,
+                    "profileName": o.profile_name,
+                    "email": o.email,
                     "vaultObject": o.sealed_object,
                 });
                 // Additive to `ah-browser-import/v1`: present only when a mint
@@ -926,6 +943,10 @@ fn render(outcomes: &[Outcome], json_output: bool) -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&json!({
                 "schema": IMPORT_REPORT_SCHEMA,
+                // How often this run resolved the Safe Storage key: the process
+                // cache makes it 0 (no encrypted cookie) or 1, never one per
+                // profile (on macOS a lookup can be an interactive OS prompt).
+                "keystoreUnlocks": browser_credentials_migration::chromium::keystore_unlock_count(),
                 "results": results,
             }))?
         );
