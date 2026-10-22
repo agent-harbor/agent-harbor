@@ -36,7 +36,9 @@ SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@dev"
 OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # Kept in step with tests/attic_workflow_contract.py's EXPECTED_CALLERS, which
 # owns the reviewed per-workflow breakdown of these calls.
-EXPECTED_SETUP_CALLS = 58
+# 59 since TPWI M28 unit 4 added sdk-release.yml, whose one `measure` job needs
+# the devshell to run `just sdk-release` (yarn + cargo).
+EXPECTED_SETUP_CALLS = 59
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when

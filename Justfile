@@ -6395,6 +6395,57 @@ test-embed:
     cd js-libs/embed && node ../../node_modules/vitest/vitest.mjs run
     cd js-libs/embed && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
 
+# Run the SDK release job (TPWI M13 residual 1).
+#
+# Three steps, and only the middle one is Rust: the SDK package's own `build`
+# script writes `js-libs/embed/dist`, `ah-sdk-release` measures THAT output
+# through `BundleBuilder::conforming` and writes the record the deployment plan
+# reads plus the tree head an auditor fetches, and CI uploads them.
+#
+# Everything the record identifies the build by is DERIVED here rather than
+# passed in: the release id from the package's own `version`, the commit and
+# `SOURCE_DATE_EPOCH` from git. A transcribed commit id would be exactly the
+# "published constant that is not a check" this campaign keeps finding.
+#
+# `channel` defaults to `preview`. `production` is expected to FAIL today and
+# that is the point: a production record must carry an ES256 signature over the
+# manifest and over the tree head, no P-256 release key is provisioned in this
+# repository family, and the job refuses rather than publishing an unsigned
+# record. See the module header of
+# `platform/crates/ah-platform-api/src/bin/ah-sdk-release.rs`.
+#
+# The measurer lives in the PRIVATE platform workspace, because that is where
+# the bundler and the transparency log's release layer live, and the dependency
+# direction is platform -> parent and never the reverse. A checkout without the
+# submodule cannot run this recipe, and it says so rather than measuring
+# nothing.
+sdk-release out="target/sdk-release" channel="preview" release-id="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{root-dir}}"
+    if [ ! -d platform/crates/ah-platform-api ]; then
+      echo "ERROR: the private platform checkout is absent, so the SDK measurer cannot be built." >&2
+      exit 1
+    fi
+    release_id="{{release-id}}"
+    if [ -z "$release_id" ]; then
+      version="$(node -e 'process.stdout.write(require("./js-libs/embed/package.json").version)')"
+      release_id="ah-embed@${version}"
+    fi
+    commit="$(git rev-parse HEAD)"
+    epoch="$(git log -1 --format=%ct HEAD)"
+    echo "building @agent-harbor/embed ${release_id} from ${commit} (SOURCE_DATE_EPOCH=${epoch})"
+    rm -rf js-libs/embed/dist
+    (cd js-libs/embed && node ../../node_modules/typescript/bin/tsc)
+    cargo run --locked --manifest-path platform/Cargo.toml -p ah-platform-api --bin ah-sdk-release -- \
+      --dist "{{root-dir}}/js-libs/embed/dist" \
+      --build-root "{{root-dir}}" \
+      --release-id "$release_id" \
+      --source-commit "$commit" \
+      --source-date-epoch "$epoch" \
+      --out "{{out}}" \
+      --channel "{{channel}}"
+
 # Run the loop-mode E2E matrix: every loop mode through the real `ah` binary AND
 # the real agent CLI, with only the LLM provider mocked by `llm-api-proxy
 # test-server`. The agents do not share an argv contract — nor even an API
