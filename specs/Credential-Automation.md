@@ -257,7 +257,8 @@ interactive login or `grok login`):**
   `ah credentials push` / `sync` seals and transfers the credential while emitting an explicit
   refresh-token reuse warning.
 - ☐ **Held by a remote LLM proxy (single holder).** A Codex ChatGPT or `grok login` login can
-  instead be taken into custody by the remote LLM proxy host (`ah credentials hold`): that host's
+  instead be taken into custody by the remote LLM proxy host (`ah credentials add` or `import` on
+  the proxy's credential store, or `push` from a device and `pull` on that host): that host's
   credential store becomes the only holder, the proxy refreshes the login itself (serialized, with
   a write-ahead journal) and injects it for every device, and devices hold only a placeholder.
   Every other copy is retired, `push` never uploads a held login (its vault object becomes a
@@ -600,7 +601,8 @@ Serves: CRED-AREQ7.
 ## Planned Changes
 
 - ☐ **Single-holder ownership of rotating logins through the remote LLM proxy** (Codex ChatGPT,
-  `grok login`): `ah credentials hold`, proxy-side refresh with a write-ahead journal, retirement
+  `grok login`): custody through the existing `add`/`import`/`push`/`pull` on the proxy's
+  credential store, proxy-side refresh with a write-ahead journal, retirement
   of every other copy, holder tombstones in the vault and `held_accounts` in the proxy
   registration. Specified in [Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)
   (decisions Q17-Q27).

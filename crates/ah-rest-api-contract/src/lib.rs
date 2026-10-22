@@ -579,6 +579,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             llm_proxy::LlmProxyNameConstraints,
             llm_proxy::LlmProxyRegistrationRequest,
             llm_proxy::LlmProxyRegistration,
+            llm_proxy::LlmProxyHeldAccount,
+            llm_proxy::LlmProxyHeldState,
             // Account limits dashboard (specs/Account-Limits-Dashboard.md) — /api/v1/account-limits/*
             account_limits::AccountLimitsSort,
             account_limits::AccountLimitsQuery,

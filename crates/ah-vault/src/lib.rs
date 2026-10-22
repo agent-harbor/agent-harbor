@@ -59,7 +59,8 @@ pub use device::{
 };
 pub use error::{Result, VaultError};
 pub use object::{
-    ObjectState, SealedObject, ServiceCredentialKind, SyncState, object_id, secret_id,
+    HANDOVER_PREFIX, ObjectState, SealedObject, ServiceCredentialKind, SyncState,
+    handover_account_object_id, handover_object_id, handover_target, object_id, secret_id,
     svc_object_id, svc_secret_id, validate_object_id,
 };
 pub use paths::VaultPaths;

@@ -504,6 +504,7 @@ fn test_openapi_publishes_llm_proxy_contract() {
         "LlmProxyRegistrationRequest",
         "LlmProxyRegistration",
         "LlmProxyNameConstraints",
+        "LlmProxyHeldAccount",
     ] {
         let properties = schemas
             .get(schema)

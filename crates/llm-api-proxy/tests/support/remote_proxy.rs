@@ -44,6 +44,27 @@ pub const HOST_CODEX_KEY: &str = "sk-fake-proxy-host-codex-key";
 pub const HOST_CLAUDE_ACCOUNT: &str = "host-claude";
 pub const HOST_CODEX_ACCOUNT: &str = "host-codex";
 
+/// The `llm-api-proxy` binary: Cargo names it to this crate's own tests;
+/// another crate's tests that include these fixtures (`ah-cli`'s custody
+/// tests) find it in the same target directory as their own executable.
+pub fn proxy_binary() -> PathBuf {
+    if let Some(path) = option_env!("CARGO_BIN_EXE_llm-api-proxy") {
+        return PathBuf::from(path);
+    }
+    let exe = std::env::current_exe().expect("the test executable");
+    let profile_dir = exe
+        .parent()
+        .and_then(Path::parent)
+        .expect("the test executable lives in <target>/<profile>/deps");
+    let binary = profile_dir.join(format!("llm-api-proxy{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        binary.is_file(),
+        "{} is missing; build it first (`just build-rust-test-binaries`)",
+        binary.display()
+    );
+    binary
+}
+
 // ---------------------------------------------------------------------------
 // Test log
 // ---------------------------------------------------------------------------
@@ -498,7 +519,7 @@ impl ProxySetup {
     pub async fn start(&self, log: &mut TestLog, run: &str) -> ProxyProcess {
         let stdout_path = self.work.join(format!("proxy-{run}.stdout"));
         let stderr_path = self.work.join(format!("proxy-{run}.stderr"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"));
+        let mut command = Command::new(proxy_binary());
         command
             .arg("serve-remote")
             .args(["--listen", "127.0.0.1:0"])
@@ -545,7 +566,7 @@ impl ProxySetup {
 
     /// `serve-remote rotate-ca` on this state directory.
     pub fn rotate_ca(&self, log: &mut TestLog) {
-        let output = Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"))
+        let output = Command::new(proxy_binary())
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])

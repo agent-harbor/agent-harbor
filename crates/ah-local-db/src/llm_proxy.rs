@@ -8,7 +8,8 @@
 //!
 //! Backs `llm_proxy_tokens`, `llm_proxy_revoked_devices` and
 //! `llm_proxy_registrations`, introduced by
-//! `20261018000001_llm_proxy_tokens.up.sql`. The REST handlers
+//! `20261018000001_llm_proxy_tokens.up.sql` (the registration's `custody` column
+//! by `20261022000100_llm_proxy_registration_custody.up.sql`). The REST handlers
 //! (`ah_rest_server::handlers::llm_proxy`) own the token format and the
 //! authorization rules; this module stores and answers:
 //!
@@ -165,6 +166,10 @@ pub struct ProxyRegistrationRow {
     pub service_token_id: String,
     /// When it was pushed.
     pub updated_at: i64,
+    /// The custody fields (`vault_device`, `vault_fingerprint`,
+    /// `held_accounts`), JSON as reported, or `None` when the proxy reported
+    /// none (`specs/Remote-LLM-Proxy.md` § Sync of held logins).
+    pub custody: Option<String>,
 }
 
 /// Store over the remote proxy tables.
@@ -214,6 +219,7 @@ fn registration_row(row: &sqlx::any::AnyRow) -> Result<ProxyRegistrationRow> {
         name_constraints: row.try_get("name_constraints")?,
         service_token_id: row.try_get("service_token_id")?,
         updated_at: row.try_get("updated_at")?,
+        custody: row.try_get("custody")?,
     })
 }
 
@@ -476,13 +482,14 @@ impl<'a> LlmProxyStore<'a> {
             self.pool,
             "INSERT INTO llm_proxy_registrations \
                (org_id, url, ca_sha256, not_after, rotated_at, name_constraints, \
-                service_token_id, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                service_token_id, updated_at, custody) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (org_id) DO UPDATE SET \
                url = excluded.url, ca_sha256 = excluded.ca_sha256, \
                not_after = excluded.not_after, rotated_at = excluded.rotated_at, \
                name_constraints = excluded.name_constraints, \
-               service_token_id = excluded.service_token_id, updated_at = excluded.updated_at",
+               service_token_id = excluded.service_token_id, updated_at = excluded.updated_at, \
+               custody = excluded.custody",
         )
         .await?;
         sqlx::query(&sql)
@@ -494,6 +501,7 @@ impl<'a> LlmProxyStore<'a> {
             .bind(&registration.name_constraints)
             .bind(&registration.service_token_id)
             .bind(registration.updated_at)
+            .bind(registration.custody.as_deref())
             .execute(self.pool)
             .await?;
         Ok(())
@@ -504,7 +512,7 @@ impl<'a> LlmProxyStore<'a> {
         let sql = portable(
             self.pool,
             "SELECT org_id, url, ca_sha256, not_after, rotated_at, name_constraints, \
-               service_token_id, updated_at \
+               service_token_id, updated_at, custody \
              FROM llm_proxy_registrations WHERE org_id = ?",
         )
         .await?;

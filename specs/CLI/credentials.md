@@ -173,6 +173,19 @@ DESCRIPTION
   `import` includes `credential_kind` and `vault_object` (null when not sealed); the notes
   go to stderr.
 
+  On the remote LLM proxy's credential store (a store whose `llm-proxy-store.json`, written
+  by `llm-api-proxy serve-remote`, names this host's vault device), `add` and `import` of a
+  Codex ChatGPT login or a `grok login` OIDC login take the login into custody instead of
+  sealing it: they retire the other local copies (a native file such as `~/.codex/auth.json`
+  only after a per-file confirmation on the terminal; without a terminal nothing is stored
+  and the command exits non-zero listing the files), write a holder record into the account
+  entry, replace the account's vault object with a secret-free tombstone, and refresh the
+  login once so a dead login fails here. `--encrypted` is refused for `codex` and `grok` on
+  such a store before anything is acquired (the proxy cannot open an encrypted entry). With
+  `--json`, the output adds `"held": true`. Never retire a Codex copy with `codex logout`:
+  it revokes the login at the provider
+  ([Remote-LLM-Proxy.md § How a login reaches the proxy host](../Remote-LLM-Proxy.md#how-a-login-reaches-the-proxy-host)).
+
 OPTIONS
   --encrypted                   Store the new account encrypted at rest.
   --passphrase <P>              Passphrase to use when `--encrypted` is set (prompts if omitted).
@@ -292,6 +305,14 @@ DESCRIPTION
   `email-forwarding revoke` command to run later. A server answer of `404` counts as already
   revoked.
 
+  A **retired** account (the copy of a login another device now holds, see
+  `ah credentials list`) is removed with its renamed `.retired-<timestamp>` key file and the
+  AH-managed agent home copies that carry the same refresh token; this is how the operator
+  confirms a retirement. A **held** account on the proxy host is removed with its key file
+  and refresh journal; its tombstone stays in the vault (nothing is revoked at the provider,
+  and no device revives a retired copy of it), and a later login under the same name
+  replaces it.
+
 OPTIONS
   --service <NAME>              Remove the named service credential from the vault instead
   --force                       Remove the account even when its login mailbox cannot be revoked
@@ -318,6 +339,9 @@ DESCRIPTION
   Re-run acquisition for an existing account, replacing stored credentials and refreshing
   `last_used`/status. `--method native` runs the agent's normal login flow; `--method web`
   routes browser-based subscription login through an Agent Harbor browser profile.
+  For a login held by the remote LLM proxy on this host, the holder record is kept, its
+  recorded refresh failure is cleared, the status is set back to `active`, and any refresh
+  journal of the replaced login is removed under the credential-file lock.
 
 OPTIONS
   --passphrase <P>              Passphrase for encrypted accounts.
@@ -341,6 +365,7 @@ ah credentials encrypt-status [ACCOUNT] [--json] [--compact]
 DESCRIPTION
   `encrypt` converts a plaintext account to AES-256-GCM using Argon2id-derived key
   (tunables from `credentials.crypto`). Removes the plaintext file after writing encrypted payload.
+  `encrypt` refuses an account held by the remote LLM proxy (the proxy cannot open it).
   `decrypt` decrypts an encrypted account back to plaintext and removes the encrypted file.
   `encrypt-status` reports encryption state (`encrypted`/`plaintext`) for all accounts or a specific one.
 ```
@@ -478,6 +503,27 @@ DESCRIPTION
   refresh token is kept out of the vault until `push --include-rotating` (see
   `ah credentials add / import`). A Google login (`agy`, `gemini`) carries a refresh token
   that does not rotate, so it syncs by default.
+
+  Logins held by the remote LLM proxy
+  ([Remote-LLM-Proxy.md § Sync of held logins](../Remote-LLM-Proxy.md#sync-of-held-logins)):
+
+  - `push` never uploads a held or retired account. When the server's proxy registration
+    (`GET /api/v1/llm-proxy/registration`) names a proxy store of this device's vault, `push`
+    hands each Codex ChatGPT and Grok OIDC login it would seal (`--include-rotating`, or an
+    account already opted into sync) over to that store instead: it refuses while an Agent
+    Harbor session uses the account, retires the local copies (a native file only after a
+    per-file terminal confirmation; otherwise nothing is changed or uploaded and the command
+    exits non-zero), and uploads a handover object `handover_<DEVICE_ID>_<object id>` that
+    only the proxy host's device can open, plus a tombstone for the account. Run on the
+    current holder, this moves custody to a newly registered proxy host.
+  - `push` fails with `credential_held_by_llm_proxy`, before anything is sealed or
+    uploaded, when the registration's `held_accounts` lists an account this device still
+    has as a live copy (only within the proxy's own vault); `pull` retires that copy.
+  - `pull` retires the local copies of an account whose vault object is a holder tombstone
+    (renamed `.retired-<timestamp>`, `status = "retired"`, nothing deleted; native files are
+    reported, never moved) and never materializes a held login. On the proxy host it takes
+    custody of a handover object addressed to this device and uploads the tombstones that
+    replace it at once.
 
 OPTIONS
   --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL
@@ -739,51 +785,13 @@ DESCRIPTION
   proxy (part T2B), tested hermetically; the live-model evaluation and a run against a real
   web-mail are pending. `--mode auto` and `--all-claude` remain planned
   ([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
-- ☐ **Single-holder custody for the remote LLM proxy (`ah credentials hold`, Q18):**
-
-  ```text
-  ah credentials hold <ACCOUNT> [--on <DEVICE_ID>] [--server <NAME|URL>]
-
-  DESCRIPTION
-    Make one vault device the only holder of a rotating subscription login
-    (a Codex ChatGPT login or a `grok login` OIDC login), so the remote LLM
-    proxy on that device refreshes and injects it for every device.
-
-    Without --on (or with this device's id), run on the proxy host: take
-    custody of <ACCOUNT> from this host's registry (after `add` or `import`)
-    or from a handover object addressed to this device. Retires every other
-    copy on this host, records the holder in the account entry, replaces the
-    account's vault object with a secret-free tombstone, and refreshes the
-    login once so a dead login fails here.
-
-    With --on <DEVICE_ID> naming another device (an id from `ah credentials
-    device list`), run on the device that has the login: refuses while an
-    Agent Harbor session using the account is running, retires every copy on
-    this device, seals the login to that device alone and uploads it. Run
-    on the current holder, this moves custody to another proxy host.
-
-    Refuses an encrypted account (the proxy cannot open one; decrypt it
-    first) and any login other than the two shapes above.
-
-    Copies Agent Harbor owns are renamed and marked `retired` (removed later
-    with `ah credentials remove`). Copies in the agent's own files
-    (~/.codex/auth.json, ~/.grok/auth.json, $CODEX_HOME, $GROK_HOME) are
-    moved aside only after a per-file confirmation on the terminal; without a
-    terminal, or when one is declined, nothing is changed and the command
-    exits non-zero listing them. Never retire a Codex copy with `codex
-    logout`: it revokes the login at the provider.
-
-  OPTIONS
-    --on <DEVICE_ID>             The vault device that will hold the login (default: this device).
-    --server <NAME|URL>          Server for the vault relay and the proxy registration (as `push`).
-  ```
-
-  Other commands change with it: `push` never uploads a held or retired
-  account and refuses one the server's proxy registration lists as held
-  (`credential_held_by_llm_proxy`); `pull` retires local copies of a held
-  account; `list` shows `held` (with the state of its last refresh) and
-  `retired` accounts; `status` shows a held login's state in the CREDENTIAL
-  column; `remove` deletes a retired account's renamed files
+- ◐ **Single-holder custody for the remote LLM proxy (Q18, revised):** no new subcommand.
+  Custody is taken by `add`, `import` and `pull` on the proxy's credential store and a
+  login is moved there by `push` from a device of the same vault, as described under
+  [add / import](#ah-credentials-add--import), [remove](#ah-credentials-remove--delete) and
+  [sync / push / pull](#ah-credentials-sync--push--pull); `list` shows `held` (with the state
+  of its last refresh) and `retired` accounts and `status` a held login's state in the
+  CREDENTIAL column
   ([Remote-LLM-Proxy.md § Planned Changes](../Remote-LLM-Proxy.md#planned-changes)).
 
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**

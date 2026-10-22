@@ -70,9 +70,10 @@ use ah_local_db::{
 use ah_rest_api_contract::{
     IssueDeviceTokenRequest, IssueServiceTokenRequest, IssuedLlmProxyToken,
     LLM_PROXY_DEVICE_TOKEN_PREFIX, LLM_PROXY_SERVICE_TOKEN_PREFIX, LlmProxyDeviceState,
-    LlmProxyInactiveReason, LlmProxyIntrospectionRequest, LlmProxyIntrospectionResponse,
-    LlmProxyNameConstraints, LlmProxyRegistration, LlmProxyRegistrationRequest, LlmProxyTokenKind,
-    LlmProxyTokenList, LlmProxyTokenSummary, RevokeLlmProxyDeviceRequest,
+    LlmProxyHeldAccount, LlmProxyInactiveReason, LlmProxyIntrospectionRequest,
+    LlmProxyIntrospectionResponse, LlmProxyNameConstraints, LlmProxyRegistration,
+    LlmProxyRegistrationRequest, LlmProxyTokenKind, LlmProxyTokenList, LlmProxyTokenSummary,
+    RevokeLlmProxyDeviceRequest,
 };
 
 use crate::error::{ServerError, ServerResult};
@@ -104,6 +105,10 @@ const MAX_REASON_LEN: usize = 256;
 const MAX_URL_LEN: usize = 2048;
 const MAX_CONSTRAINT_ENTRIES: usize = 256;
 const MAX_CONSTRAINT_LEN: usize = 253;
+/// Bounds of the custody fields of a registration
+/// (`specs/Remote-LLM-Proxy.md` § Sync of held logins).
+const MAX_HELD_ACCOUNTS: usize = 512;
+const MAX_CUSTODY_NAME_LEN: usize = 128;
 
 /// `GET /llm-proxy/tokens` filters.
 #[derive(Debug, Default, Deserialize)]
@@ -671,7 +676,92 @@ fn validate_registration(request: &LlmProxyRegistrationRequest) -> ServerResult<
             "name_constraints.permitted_dns must not be empty: the proxy CA is name-constrained",
         );
     }
+    validate_custody(request)?;
     Ok(())
+}
+
+/// A vault device id: 1-128 lowercase hexadecimal characters (enrollment
+/// draws 128 random bits, 32 characters).
+fn is_device_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CUSTODY_NAME_LEN
+        && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// An agent or account name: 1-128 printable characters, no whitespace.
+fn is_custody_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CUSTODY_NAME_LEN
+        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// The custody fields of a registration: the store the proxy serves and the
+/// rotating logins it holds (`specs/REST-Service/API.md`,
+/// `PUT /api/v1/llm-proxy/registration`). `held_accounts` names a vault's
+/// accounts, so it means nothing without the vault it belongs to.
+fn validate_custody(request: &LlmProxyRegistrationRequest) -> ServerResult<()> {
+    let bad = |message: &str| Err(ServerError::BadRequest(message.to_string()));
+    if let Some(device) = &request.vault_device {
+        if !is_device_id(device) {
+            return bad("vault_device must be 1-128 lowercase hexadecimal characters");
+        }
+    }
+    if let Some(fingerprint) = &request.vault_fingerprint {
+        if !is_sha256_hex(fingerprint) {
+            return bad("vault_fingerprint must be 64 lowercase hexadecimal characters");
+        }
+    }
+    if request.held_accounts.is_empty() {
+        return Ok(());
+    }
+    if request.vault_device.is_none() || request.vault_fingerprint.is_none() {
+        return bad("held_accounts requires vault_device and vault_fingerprint");
+    }
+    if request.held_accounts.len() > MAX_HELD_ACCOUNTS {
+        return bad("held_accounts must have at most 512 entries");
+    }
+    for held in &request.held_accounts {
+        if !is_custody_name(&held.agent) || !is_custody_name(&held.account) {
+            return bad(
+                "held_accounts agent and account must be 1-128 printable characters without \
+                 whitespace",
+            );
+        }
+        if !is_device_id(&held.holder_device) {
+            return bad(
+                "held_accounts holder_device must be 1-128 lowercase hexadecimal characters",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The stored form of the custody fields (the `custody` column), `None` when
+/// the proxy reported none.
+#[derive(Debug, Default, serde::Serialize, Deserialize)]
+struct StoredCustody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held_accounts: Vec<LlmProxyHeldAccount>,
+}
+
+fn custody_json(request: &LlmProxyRegistrationRequest) -> ServerResult<Option<String>> {
+    if request.vault_device.is_none()
+        && request.vault_fingerprint.is_none()
+        && request.held_accounts.is_empty()
+    {
+        return Ok(None);
+    }
+    serde_json::to_string(&StoredCustody {
+        vault_device: request.vault_device.clone(),
+        vault_fingerprint: request.vault_fingerprint.clone(),
+        held_accounts: request.held_accounts.clone(),
+    })
+    .map(Some)
+    .map_err(|error| ServerError::Internal(format!("serialize registration custody: {error}")))
 }
 
 fn rfc3339(time: &DateTime<Utc>) -> String {
@@ -694,6 +784,14 @@ fn registration_of(row: ProxyRegistrationRow) -> ServerResult<LlmProxyRegistrati
                 "stored llm proxy registration has malformed name constraints".to_string(),
             )
         })?;
+    let custody: StoredCustody = match row.custody.as_deref() {
+        None => StoredCustody::default(),
+        Some(text) => serde_json::from_str(text).map_err(|_| {
+            ServerError::Internal(
+                "stored llm proxy registration has a malformed custody record".to_string(),
+            )
+        })?,
+    };
     Ok(LlmProxyRegistration {
         url: row.url,
         sha256: row.ca_sha256,
@@ -701,6 +799,9 @@ fn registration_of(row: ProxyRegistrationRow) -> ServerResult<LlmProxyRegistrati
         rotated_at: parse_time(&row.rotated_at)?,
         name_constraints,
         updated_at: time_of(row.updated_at),
+        vault_device: custody.vault_device,
+        vault_fingerprint: custody.vault_fingerprint,
+        held_accounts: custody.held_accounts,
     })
 }
 
@@ -735,6 +836,7 @@ pub async fn put_registration(
         })?,
         service_token_id: caller.token_id.clone(),
         updated_at: now_ms(),
+        custody: custody_json(&request)?,
     };
     store(&state).upsert_registration(&row).await?;
     tracing::info!(
@@ -743,6 +845,7 @@ pub async fn put_registration(
         org_id = %caller.org_id,
         service_token_id = %caller.token_id,
         ca_sha256 = %request.sha256,
+        held_accounts = request.held_accounts.len(),
         "stored the remote proxy's CA fingerprint report"
     );
     Ok(Json(registration_of(row)?))
@@ -802,7 +905,85 @@ mod tests {
                 permitted_dns: dns.iter().map(|s| s.to_string()).collect(),
                 ..Default::default()
             },
+            vault_device: None,
+            vault_fingerprint: None,
+            held_accounts: Vec::new(),
         }
+    }
+
+    fn held(agent: &str, account: &str, device: &str) -> LlmProxyHeldAccount {
+        LlmProxyHeldAccount {
+            agent: agent.into(),
+            account: account.into(),
+            holder_device: device.into(),
+            since: Utc::now(),
+            state: ah_rest_api_contract::LlmProxyHeldState::Ok,
+            state_changed_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn custody_validation_and_storage() {
+        let sha = "a".repeat(64);
+        let device = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        let base = || registration("https://proxy.example.com", &sha, &["chatgpt.com"]);
+
+        let none = base();
+        assert!(validate_registration(&none).is_ok());
+        assert_eq!(custody_json(&none).unwrap(), None, "no custody, no column");
+
+        let mut full = base();
+        full.vault_device = Some(device.into());
+        full.vault_fingerprint = Some("b".repeat(64));
+        full.held_accounts = vec![held("codex", "work", device)];
+        assert!(validate_registration(&full).is_ok());
+        let stored = custody_json(&full).unwrap().expect("custody column");
+        let row = ProxyRegistrationRow {
+            org_id: "org".into(),
+            url: full.url.clone(),
+            ca_sha256: sha.clone(),
+            not_after: rfc3339(&full.not_after),
+            rotated_at: rfc3339(&full.rotated_at),
+            name_constraints: serde_json::to_string(&full.name_constraints).unwrap(),
+            service_token_id: "svc".into(),
+            updated_at: 0,
+            custody: Some(stored),
+        };
+        let read = registration_of(row).unwrap();
+        assert_eq!(read.vault_device, full.vault_device);
+        assert_eq!(read.vault_fingerprint, full.vault_fingerprint);
+        assert_eq!(read.held_accounts, full.held_accounts);
+
+        let mut orphan = base();
+        orphan.held_accounts = vec![held("codex", "work", device)];
+        assert!(
+            validate_registration(&orphan).is_err(),
+            "held_accounts without its vault"
+        );
+
+        for (field, value) in [
+            ("vault_device", "ABCDEF"),
+            ("vault_device", ""),
+            ("vault_fingerprint", "abc"),
+        ] {
+            let mut bad = full.clone();
+            match field {
+                "vault_device" => bad.vault_device = Some(value.into()),
+                _ => bad.vault_fingerprint = Some(value.into()),
+            }
+            assert!(validate_registration(&bad).is_err(), "{field} = {value:?}");
+        }
+        let mut bad_name = full.clone();
+        bad_name.held_accounts = vec![held("codex", "a b", device)];
+        assert!(validate_registration(&bad_name).is_err());
+        let mut bad_holder = full.clone();
+        bad_holder.held_accounts = vec![held("codex", "work", "not-hex")];
+        assert!(validate_registration(&bad_holder).is_err());
+        let mut too_many = full.clone();
+        too_many.held_accounts = (0..=MAX_HELD_ACCOUNTS)
+            .map(|index| held("codex", &format!("a{index}"), device))
+            .collect();
+        assert!(validate_registration(&too_many).is_err());
     }
 
     #[test]

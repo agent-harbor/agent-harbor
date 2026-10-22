@@ -291,6 +291,7 @@ fn journal_serialises_with_a_state_tag_and_redacts_tokens_in_debug() {
     );
     let received = RefreshJournal::Received {
         received_at: Utc::now(),
+        presented_refresh_token_sha256: String::new(),
         response: TokenResponse {
             access_token: Some("secret-access".into()),
             refresh_token: Some("secret-refresh".into()),
@@ -402,6 +403,7 @@ async fn received_journal_is_committed_on_recovery_without_a_provider_call() {
         &store.account,
         &RefreshJournal::Received {
             received_at: Utc::now(),
+            presented_refresh_token_sha256: String::new(),
             response: TokenResponse {
                 access_token: Some(jwt(fresh(), NEW_ACCESS_MARKER)),
                 refresh_token: Some(NEW_REFRESH.into()),
@@ -919,4 +921,83 @@ fn this_host_device_id_reads_only_the_id() {
     )
     .expect("this-device");
     assert_eq!(this_host_device_id(&config).as_deref(), Some(DEVICE));
+}
+
+/// A login replaced by `ah credentials reauth` (a new token family) after a
+/// refresh's answer was journaled as `received` must not get that stale
+/// answer merged over it; the journal of its own token family is committed.
+#[tokio::test]
+async fn stale_received_journal_is_not_merged_over_a_reauthenticated_login() {
+    let log = TestLog::new("held_stale_received_journal_after_reauth");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(codex_answer())
+        .expect(0)
+        .mount(&server)
+        .await;
+    const REAUTH_REFRESH: &str = "fake-refresh-token-new-family-0";
+    // The journal answered a grant that presented OLD_REFRESH; the login on
+    // disk is the re-authenticated one.
+    let store = Store::new(AgentSoftware::Codex, &codex_login(fresh(), REAUTH_REFRESH)).await;
+    let stale = RefreshJournal::Received {
+        received_at: Utc::now(),
+        presented_refresh_token_sha256: sha256_hex(OLD_REFRESH),
+        response: TokenResponse {
+            access_token: Some(jwt(fresh(), NEW_ACCESS_MARKER)),
+            refresh_token: Some(NEW_REFRESH.into()),
+            ..Default::default()
+        },
+    };
+    write_journal(&store.config, &store.account, &stale).await.expect("journal");
+    let report = refresh_held_login(
+        &store.config,
+        &store.account,
+        &endpoints(&server),
+        &RefreshRequest::default(),
+    )
+    .await
+    .expect("not due after dropping the stale journal");
+    log.append(format!("outcome {:?}", report.outcome));
+    assert_eq!(report.outcome, RefreshOutcome::NotDue);
+    assert_eq!(
+        store.stored().await["tokens"]["refresh_token"],
+        REAUTH_REFRESH,
+        "the re-authenticated login is kept"
+    );
+    assert_eq!(store.journal().await, None, "the stale journal is removed");
+
+    // A journal whose presented token is the stored one is committed.
+    let own = RefreshJournal::Received {
+        received_at: Utc::now(),
+        presented_refresh_token_sha256: sha256_hex(REAUTH_REFRESH),
+        response: TokenResponse {
+            access_token: Some(jwt(fresh(), NEW_ACCESS_MARKER)),
+            refresh_token: Some(NEW_REFRESH.into()),
+            ..Default::default()
+        },
+    };
+    write_journal(&store.config, &store.account, &own).await.expect("journal");
+    let report = refresh_held_login(
+        &store.config,
+        &store.account,
+        &endpoints(&server),
+        &RefreshRequest::default(),
+    )
+    .await
+    .expect("recovered");
+    assert_eq!(report.outcome, RefreshOutcome::Recovered);
+    assert_eq!(store.stored().await["tokens"]["refresh_token"], NEW_REFRESH);
+    // Committing it again (a crash after the key file was replaced) is
+    // still idempotent: the stored token is the one the answer issued.
+    write_journal(&store.config, &store.account, &own).await.expect("journal");
+    let report = refresh_held_login(
+        &store.config,
+        &store.account,
+        &endpoints(&server),
+        &RefreshRequest::default(),
+    )
+    .await
+    .expect("recovered again");
+    assert_eq!(report.outcome, RefreshOutcome::Recovered);
+    assert_eq!(store.journal().await, None);
 }

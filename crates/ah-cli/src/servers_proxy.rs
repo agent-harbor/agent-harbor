@@ -163,6 +163,32 @@ pub fn this_device_id(config: &ConfigResult) -> Result<String> {
     Ok(device_id.as_str().to_string())
 }
 
+/// The human lines of `ah servers proxy status` for the credential store the
+/// proxy serves and the rotating logins it holds
+/// (`specs/Remote-LLM-Proxy.md` § Sync of held logins). Names, device ids, a
+/// fingerprint and states only, as the server reports them.
+pub fn custody_lines(registration: &LlmProxyRegistration) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(device) = &registration.vault_device {
+        lines.push(format!("vault_device: {device}"));
+    }
+    if let Some(fingerprint) = &registration.vault_fingerprint {
+        lines.push(format!("vault:        {fingerprint}"));
+    }
+    for held in &registration.held_accounts {
+        lines.push(format!(
+            "held:         {}:{} on {} since {} \u{2014} {} (since {})",
+            held.agent,
+            held.account,
+            held.holder_device,
+            held.since.to_rfc3339(),
+            held.state.as_str(),
+            held.state_changed_at.to_rfc3339(),
+        ));
+    }
+    lines
+}
+
 /// Write `token` to a new owner-only file. An existing file is refused, so a
 /// token is never silently replaced.
 pub fn write_token_file(path: &Path, token: &str) -> Result<()> {
@@ -253,7 +279,10 @@ fn print_tokens(tokens: &[LlmProxyTokenSummary]) {
 /// credential in the REST environment variables wins, as for every
 /// REST-backed command). A server with no credential at all is refused here
 /// rather than by a `401` from every route.
-fn resolve_target(server: Option<&str>, config: &ConfigResult) -> Result<(String, RestTarget)> {
+pub(crate) fn resolve_target(
+    server: Option<&str>,
+    config: &ConfigResult,
+) -> Result<(String, RestTarget)> {
     let server = match server {
         Some(server) => server.to_string(),
         None => crate::login::resolve_server(None, config)?,
@@ -326,6 +355,9 @@ impl ServersProxyArgs {
                         registration.name_constraints.permitted_dns.join(", ")
                     );
                     println!("updated_at:   {}", registration.updated_at.to_rfc3339());
+                    for line in custody_lines(&registration) {
+                        println!("{line}");
+                    }
                 }
                 Ok(())
             }
