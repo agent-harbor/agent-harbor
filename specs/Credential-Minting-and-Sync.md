@@ -292,7 +292,16 @@ credentials work for real agent and browser-chat sessions:
      a target executor environment with no hard credentials mounted, and verifies live execution via
      `ah ask` / authenticated probes. This continuously tests soft-credential consumption and
      cross-host propagation while minimizing hard-credential exposure and full-login rate-limit
-     pressure.
+     pressure. It drives the real `ah credentials push` / `pull` against an in-process OSS
+     `ah-rest-server` blind relay, so the relay only ever holds opaque ciphertext (CM4). The test
+     asserts that no stored relay object contains any credential value.
+   - Its hermetic counterpart
+     (`e2e_hermetic_cached_soft_credentials_propagate_without_login_ceremony`, run on every PR)
+     drives the same pipeline over invented soft credentials accepted by `ah-cred-test-server`.
+     Both tests live in
+     [`e2e_live_soft_credentials_m15.rs`](../crates/ah-cli/tests/e2e_live_soft_credentials_m15.rs);
+     [Credential-Automation.md](Credential-Automation.md) §Testing Strategy (Tier 2a) has the gate
+     and probe contract.
 
 ## Hard Credential: Claude Magic-Link Email Channel
 

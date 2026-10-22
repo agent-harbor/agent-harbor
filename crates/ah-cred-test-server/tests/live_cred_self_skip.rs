@@ -67,7 +67,7 @@ fn test_live_cred_suite_self_skips_without_secrets() {
     //           real presence check, not an unconditional skip.
     let dir = tempfile::tempdir().expect("tempdir");
     let first = &registry.accounts[0];
-    for secret_ref in &first.secret_refs {
+    for secret_ref in &first.secret_refs() {
         std::fs::write(dir.path().join(secret_ref), b"dummy-not-a-real-secret\n")
             .expect("write dummy secret");
     }

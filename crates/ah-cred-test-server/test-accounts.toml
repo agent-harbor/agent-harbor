@@ -1,23 +1,42 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Tier-2 live-account registry for the Credential-Automation test harness (M0).
+# Tier-2 live-account registry for the Credential-Automation test harness (M0,
+# split into soft/hard tiers by M15 Tier 2a).
 #
 # This file is the SINGLE SOURCE OF TRUTH for which dedicated per-provider live
-# accounts the gated suite (`AH_LIVE_CRED_TESTS=1`) exercises, and for the
-# `secret_ref` basenames it expects to find decrypted on a trusted runner.
+# accounts the gated suites exercise, and for the `secret_ref` basenames they
+# expect to find decrypted on a trusted runner. It holds REFERENCES ONLY: no
+# account name, email address, token, cookie or seed ever lands here.
+#
+# Each account splits its references into two tiers
+# (`specs/Credential-Automation.md` §Testing Strategy):
+#
+#   soft_secret_refs  cached soft credentials consumed as-is by a warm start:
+#                     `*-setup-token` (LongLivedIssuedToken), `*-api-key` /
+#                     `*-xai-key` / `*-pat` (StaticKey), `*-consumer-lineage`
+#                     (RotatingToken, synced only on explicit opt-in) and
+#                     `*-browser-session` / `*-session` (SessionBundle
+#                     storageState). Tier 2a (`AH_LIVE_SOFT_CRED_TESTS=1`)
+#                     decrypts ONLY these, onto a runner with no hard
+#                     credentials mounted.
+#   hard_secret_refs  account-takeover factors only a full unattended login
+#                     needs: `*-totp-seed`, `*-soft-passkey`, `*-email-channel`.
+#                     Only Tier 2b (`AH_LIVE_CRED_TESTS=1`) decrypts them, on the
+#                     locked-down `cred-live` runner.
+#
+# The tier is checked against the reference NAME when this file is parsed
+# (`registry::classify_secret_ref`): a hard reference listed as soft, or a
+# reference of unknown shape, fails the parse instead of being decrypted onto a
+# soft-only runner.
 #
 # The secrets themselves are age-encrypted in the sibling `infra` repo under
 # `machines/ci/secrets/cred-live/<secret_ref>.age` and are decrypted, on a
-# trusted host only, to the fixed per-user tmpfs location that
-# `live_secret::LiveSecretResolver` probes (see that module + infra
-# `modules/cred-live/default.nix`). NO secret material EVER lands here or in AH.
-#
-# Keep the `secret_ref` set below in sync with the `names` default in
-# infra `modules/cred-live/default.nix` and the roster in
-# infra `machines/ci/secrets/cred-live/secrets.nix`.
+# trusted host only, to the per-run directory that `live_secret` probes
+# (`AH_CRED_LIVE_DIR`). Keep the `secret_ref` set below in sync with the infra
+# cred-live roster.
 
-# --- M5: Claude (Pro/Max subscription setup-token + TOTP seed) ---
+# --- M5: Claude (Pro/Max subscription setup-token + captured web session) ---
 [[accounts]]
 id = "claude"
 provider = "anthropic"
@@ -25,38 +44,47 @@ provider = "anthropic"
 # is passwordless, so the long-lived minted setup-token is the credential and
 # the email link is the (semi-attended) factor.
 login_class = "email"
-secret_refs = ["claude-setup-token", "claude-totp-seed"]
+soft_secret_refs = ["claude-setup-token", "claude-browser-session"]
+hard_secret_refs = ["claude-totp-seed"]
 
-# --- M8: Codex / ChatGPT (consumer OAuth lineage JSON + TOTP seed) ---
+# --- M8: Codex / ChatGPT (consumer OAuth lineage JSON + captured web session) ---
 [[accounts]]
 id = "codex"
 provider = "openai"
 login_class = "password"
-secret_refs = ["codex-consumer-lineage", "codex-totp-seed"]
+# The consumer lineage rotates its refresh token: Tier 2a syncs it only with
+# AH_LIVE_SOFT_CRED_INCLUDE_ROTATING=1 (the `push --include-rotating` opt-in).
+soft_secret_refs = ["codex-consumer-lineage", "chatgpt-browser-session"]
+hard_secret_refs = ["codex-totp-seed"]
 
 # --- M15: remaining providers (full live matrix) ---
 [[accounts]]
 id = "cursor"
 provider = "cursor"
 login_class = "password"
-secret_refs = ["cursor-api-key", "cursor-totp-seed", "cursor-browser-session"]
+soft_secret_refs = ["cursor-api-key", "cursor-browser-session"]
+hard_secret_refs = ["cursor-totp-seed"]
 
 [[accounts]]
 id = "copilot"
 provider = "github-copilot"
 login_class = "oauth"
-secret_refs = ["copilot-pat"]
+soft_secret_refs = ["copilot-pat"]
+hard_secret_refs = []
 
 [[accounts]]
 id = "grok"
 provider = "xai"
 login_class = "password"
-secret_refs = ["grok-xai-key", "grok-totp-seed"]
+soft_secret_refs = ["grok-xai-key", "grok-browser-session"]
+hard_secret_refs = ["grok-totp-seed"]
 
 [[accounts]]
 id = "gemini"
 provider = "google"
 # Google/Gemini is escalation-first (DBSC + push); the stored artifact is a
-# reused browser session captured on the automation host (D2).
+# reused browser session captured on the automation host (D2). It is DEVICE-
+# BOUND, so Tier 2a structurally refuses to propagate it (re-auth on target).
 login_class = "webauthn"
-secret_refs = ["gemini-session"]
+soft_secret_refs = ["gemini-session"]
+hard_secret_refs = []
