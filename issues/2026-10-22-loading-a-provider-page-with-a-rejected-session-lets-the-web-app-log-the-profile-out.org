@@ -1,0 +1,87 @@
+#+TITLE: Loading a provider page with a rejected session lets the provider's web app log the managed profile out
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: the read-only HBR6 live check of 2026-10-22 (spec Chat-History-Sync-State.md §5.6 "Live checks"), a standalone Electron probe that loads the provider page the way the backfill host does; the product's backfill was not run. Code read from agent-harbor @ a88e9f36a9
+  :area: electron-app/src/main/automation-rpc.ts (the backfill host's page load: =page.goto(validatedStartUrl)= after =primePlaywrightContextCookiesFromManagedProfile=), electron-app/src/main/browser-automation/chat-history/backfill.ts (the in-page listing and reads)
+  :END:
+
+* Observed
+
+  The probe loaded =https://claude.ai/= headless in managed profile P1, with
+  the profile's stored cookies primed into the session, as the backfill host
+  does. Its first API request, =GET /api/organizations=, answered 403 (the
+  same request answered 403 =account_session_invalid= on two other profiles
+  whose sessions were also rejected). The recorded page load of the second
+  probe run in the same profile, under a minute later, shows what the
+  claude.ai web app itself did with the rejected session:
+
+  1. its own bootstrap (=/edge-api/bootstrap/<org>/app_start=) requests
+     answered 403;
+  2. it navigated the main frame to =/logout?involuntary=1&returnTo=…=, while
+     its listing request
+     (=/api/organizations/<org>/chat_conversations_v2?limit=30&offset=0&archived=false&consistency=eventual=)
+     also answered 403;
+  3. =POST /api/auth/logout= was sent and answered 200, and the page ended
+     on =/new=.
+
+  The evidence is
+  =specs/evidence/chat-history-sync-state/hbr6-live-checks-2026-10-22/P1-claude-full.json=
+  (the first run) and =P1-claude-discover.json= (the second run's
+  =pageRequestsAtLoad=).
+
+  The probe wrote nothing to the profile directory (the on-disk cookies were
+  not changed), but the logout was answered by the server, so the server may
+  have revoked whatever was left of P1's Claude session. Whether the session
+  was already dead before the first load, or was ended by the web app's
+  logout, cannot be told from the evidence. After the probe added a guard
+  that cancels such requests (any =logout= / =signout= path or =/auth/logout=
+  request, and navigation requests to them), the later profiles recorded no
+  blocked request: P2 and P3 stopped at their first, rejected API request,
+  and P4 and P6 had valid sessions. So the guard is untested against a
+  logout.
+
+  The product's backfill host does the same: it loads the provider's page
+  headless and runs the listing and the reads inside it. Nothing in it stops
+  the page's own scripts from logging the profile out, so a backfill of a
+  profile whose provider session the server has rejected can turn a
+  recoverable session (one the provider would still refresh) into a signed-out
+  profile, without the user having done anything.
+
+* Expected
+
+  specs/Encrypted-Chat-History-Database.md §6.3 ("Never steal focus or prompt
+  for login": the backfill is non-interactive and a provider that is not
+  authenticated is skipped until the user next logs in) and §6.5 (a signed-out
+  sweep is reported as =not-authenticated=, with the session's staleness)
+  treat sign-in state as the user's: the backfill observes it and reports it,
+  and never changes it. The same spec ("Moving history between devices")
+  relies on "managed browser profiles synced through the credentials vault"
+  (specs/Credentials-Management.md) being signed in on whichever device runs
+  the backfill; a sweep that lets the provider log the profile out destroys
+  a signed-in session the user did not ask to end.
+
+  No spec says how the host keeps the page from logging out. Proposed: the
+  host should:
+
+  - check the session with an API request (Claude =/api/organizations= or
+    =/api/bootstrap=, ChatGPT =/api/auth/session=, Grok and Gemini their
+    login checks) before it lets the provider's page scripts run, and stop
+    the sweep as =not-authenticated= when the check is rejected, without
+    loading the app;
+  - while the page is under automation, cancel every request and navigation
+    that would sign the profile out (=POST /api/auth/logout=, =/logout=
+    navigation requests, =signout= / =sign-out= paths), and report each one it
+    cancelled in the sweep's diagnostics.
+
+* Suggested direction
+
+  - A request interceptor on the automation context (Playwright =route= or
+    Electron =webRequest.onBeforeRequest=) installed before the first
+    navigation, with a path matcher shared by all four providers.
+  - Regression test: a local fixture origin whose page script, on a 403 from
+    its listing, posts to =/api/auth/logout= and navigates to =/logout=; the
+    sweep must end =not-authenticated=, and the fixture must record no logout
+    request.

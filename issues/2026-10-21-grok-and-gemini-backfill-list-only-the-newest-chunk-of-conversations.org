@@ -36,6 +36,8 @@
   ChatGPT and Claude are not affected: their listings do not take =maxThreads=.
   The HBR5 run's Grok and Gemini accounts all held fewer conversations than the
   cut (at most 60 and 33), so the run neither shows nor rules out the defect.
+  (Corrected 2026-10-22: 60 was the cut itself, because Grok pages hold at
+  most 60; see "Live evidence" below.)
 
 * Expected
 
@@ -72,3 +74,18 @@
   all listed) in
   electron-app/src/main/browser-automation/adapters/__tests__/chat-history-sync-listing.test.ts;
   it fails when the Gemini cut is restored.
+
+* Live evidence (2026-10-22)
+
+  The read-only HBR6 live check (specs/Chat-History-Sync-State.md §5.6
+  "Live checks") confirms the defect on a real account and corrects one
+  number above. Grok answers at most 60 conversations a page even when
+  =pageSize=100= is asked for, so the cut is one page of 60, not 100. Managed
+  profile P1 lists 399 Grok conversations (7 pages), and HBR5 captured 60 of
+  them ("ok 60/60" in the HBR5 outcome matrix): the HBR5 bundles
+  (=hbr5-history-2026-10-21.ahh= and =hbr5-history-2026-10-21-p1-complete.ahh=)
+  lack about 339 of P1's Grok conversations, and so does the workstation
+  store they were imported into. The other Grok accounts of the HBR5 run
+  (5 conversations each) were below the cut. Recovering the missing ones
+  needs a Grok re-sweep of P1 with the HBR6 code, then a new export and
+  import; it has not been run.
