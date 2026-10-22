@@ -854,6 +854,8 @@ backfill-history = false     # Opt in to background chat history backfill
 backfill-interval-secs = 900 # Seconds between background sweeps
 backfill-batch-limit = 50    # Conversations per background sweep
 backfill-request-spacing-ms = 2000  # Least ms between two backfill requests to a provider
+backfill-full-listing-interval-days = 7  # Days between complete listings of an account
+backfill-unversioned-refresh-days = 30   # Days before a conversation listed without an update time is read again
 ```
 
 - `ask.service-preference`: Ordered list of chat services to try. First with an authenticated profile is used.
@@ -876,6 +878,16 @@ backfill-request-spacing-ms = 2000  # Least ms between two backfill requests to 
   sends to a provider; `--request-spacing-ms` overrides it. `0` turns the
   spacing off; values above 600000 are rejected. Default: 2000
   ([Encrypted-Chat-History-Database.md §6.6](Encrypted-Chat-History-Database.md#66-paced-resumable-reads-and-reported-fallbacks)).
+- `ask.backfill-full-listing-interval-days`: days after which a backfill lists
+  an account context to the end again instead of stopping early at its
+  watermark, so deletions are seen and a missed change is caught up;
+  `ah chat-history backfill --full-listing` forces one. Default: 7
+  ([Chat-History-Sync-State.md §5.2](Chat-History-Sync-State.md#52-the-early-stop-and-the-watermark)).
+- `ask.backfill-unversioned-refresh-days`: days after which a conversation
+  the provider lists without an update time (Gemini without `MaZiqc`) is
+  read again; its stored body is replaced only if its content changed.
+  Default: 30
+  ([Chat-History-Sync-State.md §5.6.1](Chat-History-Sync-State.md#561-conversations-without-an-update-time)).
 
 ### `[history]` Section
 

@@ -114,6 +114,8 @@ export interface PageFetchBatch {
   outOfTime?: boolean;
   /** ChatGPT only: the signed-in account's email from the session endpoint. */
   sessionEmail?: string;
+  /** ChatGPT only: the signed-in user's id (`user.id`) from the session endpoint. */
+  sessionUserId?: string;
 }
 
 /** The error of a ChatGPT request not sent because no bearer token could be read. */
@@ -156,7 +158,7 @@ export async function pageFetchTexts(args: PageFetchArgs): Promise<PageFetchBatc
     const cacheKey = '__ahBackfillChatGptSession';
     const holder = window as unknown as Record<
       string,
-      { token?: string; email?: string; at: number } | undefined
+      { token?: string; email?: string; userId?: string; at: number } | undefined
     >;
     let session = holder[cacheKey];
     if (!session || Date.now() - session.at > 5 * 60_000) {
@@ -174,9 +176,14 @@ export async function pageFetchTexts(args: PageFetchArgs): Promise<PageFetchBatc
           if ((resp.headers.get('content-type') ?? '').includes('json')) {
             const body = (await resp.json()) as {
               accessToken?: string;
-              user?: { email?: string };
+              user?: { email?: string; id?: string };
             };
-            session = { token: body.accessToken, email: body.user?.email, at: Date.now() };
+            session = {
+              token: body.accessToken,
+              email: body.user?.email,
+              userId: typeof body.user?.id === 'string' ? body.user.id : undefined,
+              at: Date.now(),
+            };
           }
         } catch {
           /* retry */
@@ -185,6 +192,7 @@ export async function pageFetchTexts(args: PageFetchArgs): Promise<PageFetchBatc
       if (session?.token) holder[cacheKey] = session;
     }
     out.sessionEmail = session?.email;
+    out.sessionUserId = session?.userId;
     if (!session?.token) {
       // Never send a ChatGPT request without the token: it would be answered
       // for a signed-out visitor and could look like a missing conversation.

@@ -17,7 +17,8 @@
 //! - **The Electron automation host** (`AH_ELECTRON_PATH`): the real host reads
 //!   conversations from chatgpt.com with a signed-in account, which a test can
 //!   neither reach nor own. The stand-in speaks the host's real stdio JSON-RPC
-//!   (`ready`, `backfillThreads`, `shutdown`), and refuses the request unless
+//!   (`ready`, `listConversationEnvelopes`, `fetchConversations`, `shutdown`),
+//!   and refuses a request unless
 //!   it names the email-named profile's directory, so the backfill only passes
 //!   when the name reached the automation layer intact. Everything after the
 //!   RPC (session storage, cursors, the report) is the production code.
@@ -218,35 +219,41 @@ fn strings(value: &Value) -> Vec<String> {
 }
 
 /// Write the stand-in Electron automation host (see the module docs). It only
-/// answers a `backfillThreads` request whose `profilePath` is `profile_dir`:
-/// the first chunk returns one conversation, read as through its endpoint (so
-/// with a source capture; a page-scraped one would make the sweep `partial`,
-/// §6.6), and the follow-up chunk (which skips it) returns nothing.
+/// answers requests whose `profilePath` is `profile_dir`, in one session as
+/// the real host does (`specs/Chat-History-Sync-State.md` §5.7): the listing
+/// (`listConversationEnvelopes`: one conversation, then an empty archived
+/// listing) and the read of that conversation (`fetchConversations`), read
+/// as through its endpoint, so with a source capture (a page-scraped one
+/// would make the sweep `partial`, §6.6 of the domain spec).
 fn write_fake_automation_host(dir: &Path, profile_dir: &Path) -> PathBuf {
     let host = dir.join("fake-automation-host");
     let script = format!(
         r#"#!/bin/sh
 printf '%s\n' '{{"jsonrpc":"2.0","method":"ready"}}'
-IFS= read -r request || exit 10
-case "$request" in
-  *'"method":"backfillThreads"'*) ;;
-  *) exit 11 ;;
-esac
-case "$request" in
-  *'"profilePath":"{profile}"'*) ;;
-  *) exit 12 ;;
-esac
-id="$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')"
-test -n "$id" || exit 13
-case "$request" in
-  *'"skipSessionIds":[]'*)
-    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"provider":"chatgpt","accountEmail":"{email}","discoveredThreads":[{{"id":"{conv}","title":"Email-named profile"}}],"threads":[{{"id":"{conv}","title":"Email-named profile","turns":[{{"role":"user","content":"hello from an email-named profile"}},{{"role":"assistant","content":"stored for the email-named profile"}}],"source":{{"provider":"chatgpt","schema":"chatgpt.backend-api.conversation/v1","capturedAt":"2026-10-18T09:00:00Z","body":"{{}}"}}}}]}}}}\n' "$id"
-    ;;
-  *)
-    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"provider":"chatgpt","discoveredThreads":[{{"id":"{conv}"}}],"threads":[]}}}}\n' "$id"
-    ;;
-esac
-while IFS= read -r _line; do :; done
+while IFS= read -r request; do
+  case "$request" in
+    *'"method":"shutdown"'*) exit 0 ;;
+    *'"method":"listConversationEnvelopes"'*|*'"method":"fetchConversations"'*) ;;
+    *) exit 11 ;;
+  esac
+  case "$request" in
+    *'"profilePath":"{profile}"'*) ;;
+    *) exit 12 ;;
+  esac
+  id="$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')"
+  test -n "$id" || exit 13
+  case "$request" in
+    *'"method":"fetchConversations"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"threads":[{{"id":"{conv}","title":"Email-named profile","turns":[{{"role":"user","content":"hello from an email-named profile"}},{{"role":"assistant","content":"stored for the email-named profile"}}],"source":{{"provider":"chatgpt","schema":"chatgpt.backend-api.conversation/v1","capturedAt":"2026-10-18T09:00:00Z","body":"{{}}"}}}}],"empty":[],"failures":[],"deferred":[]}}}}\n' "$id"
+      ;;
+    *'"archived":true'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"items":[],"end":true,"total":0,"listingSource":"api"}}}}\n' "$id"
+      ;;
+    *)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"accountEmail":"{email}","contexts":["default"],"items":[{{"id":"{conv}","title":"Email-named profile","updatedAt":"2026-10-18T08:00:00.000Z","archived":false,"accountContext":"default"}}],"end":true,"total":1,"listingSource":"api"}}}}\n' "$id"
+      ;;
+  esac
+done
 "#,
         profile = profile_dir.display(),
         email = EMAIL_PROFILE,

@@ -220,14 +220,37 @@ export async function callGeminiBatchExecute(
   rpcId: string,
   payload: unknown,
 ): Promise<unknown> {
-  const body = await frame
+  return (await callGeminiBatchExecuteWithStatus(frame, rpcId, payload)).payload;
+}
+
+/** The outcome of one `batchexecute` call, for callers that must tell failures apart. */
+export interface GeminiBatchExecuteAnswer {
+  /** HTTP status; 0 when the request was not sent (no XSRF token) or never completed. */
+  status: number;
+  /** The decoded payload, when the response held one for the RPC. */
+  payload: unknown;
+  /** The server answered 2xx but the body held no decodable payload for the RPC. */
+  unparseable: boolean;
+}
+
+/**
+ * {@link callGeminiBatchExecute}, keeping the HTTP status and whether a 2xx
+ * body could not be decoded (the chat-history sync reports that as a
+ * `parse` failure, `specs/Chat-History-Sync-State.md` §5.5).
+ */
+export async function callGeminiBatchExecuteWithStatus(
+  frame: Frame,
+  rpcId: string,
+  payload: unknown,
+): Promise<GeminiBatchExecuteAnswer> {
+  const answer = await frame
     .evaluate(
       async ({ rpcId: id, payloadJson }: { rpcId: string; payloadJson: string }) => {
         // `WIZ_global_data` is the Google app bootstrap config: `SNlM0e` is the
         // XSRF token, `FdrFJe` the session id, `cfb2h` the server build label.
         const wiz = (window as unknown as { WIZ_global_data?: Record<string, string> })
           .WIZ_global_data;
-        if (!wiz?.SNlM0e) return undefined;
+        if (!wiz?.SNlM0e) return { status: 0 };
         const params = new URLSearchParams({
           rpcids: id,
           'source-path': location.pathname || '/app',
@@ -246,12 +269,16 @@ export async function callGeminiBatchExecute(
           headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
           body: form.toString(),
         });
-        return resp.ok ? await resp.text() : undefined;
+        return { status: resp.status, text: resp.ok ? await resp.text() : undefined };
       },
       { rpcId, payloadJson: JSON.stringify(payload) },
     )
-    .catch(() => undefined);
-  return typeof body === 'string' ? parseBatchExecuteResponse(body, rpcId) : undefined;
+    .catch((): { status: number; text?: string } => ({ status: 0 }));
+  if (typeof answer.text !== 'string') {
+    return { status: answer.status, payload: undefined, unparseable: false };
+  }
+  const decoded = parseBatchExecuteResponse(answer.text, rpcId);
+  return { status: answer.status, payload: decoded, unparseable: decoded === undefined };
 }
 
 /** The `MaZiqc` listing, and whether the server answered it at all. */
@@ -264,6 +291,13 @@ export interface GeminiConversationListing {
   answered: boolean;
   /** Conversations in the sidebar's order (newest first). */
   items: GeminiConversationListItem[];
+  /**
+   * The listing was followed to its end: a page without a next token, or a
+   * page that added nothing new. False when a request failed part-way, the
+   * page bound was hit, or `maxItems` cut the list
+   * (`specs/Chat-History-Sync-State.md` §5.4).
+   */
+  complete: boolean;
 }
 
 /**
@@ -282,6 +316,7 @@ export async function listGeminiConversationsWithStatus(
   const out: GeminiConversationListItem[] = [];
   const seen = new Set<string>();
   let answered = false;
+  let complete = false;
   let token: string | undefined;
   for (let page = 0; page < MAX_PAGES && out.length < maxItems; page++) {
     const payload = await callGeminiBatchExecute(frame, 'MaZiqc', [
@@ -300,12 +335,18 @@ export async function listGeminiConversationsWithStatus(
     }
     // Stop on the last page, and on a page that adds nothing new (a token the
     // server keeps re-issuing would otherwise spin until MAX_PAGES).
-    if (!parsed.nextPageToken || out.length === before || parsed.nextPageToken === token) {
+    if (!parsed.nextPageToken || out.length === before) {
+      complete = true;
       break;
     }
+    if (parsed.nextPageToken === token) break;
     token = parsed.nextPageToken;
   }
-  return { answered, items: out.slice(0, maxItems) };
+  return {
+    answered,
+    items: out.slice(0, maxItems),
+    complete: complete && out.length <= maxItems,
+  };
 }
 
 /**
@@ -333,11 +374,36 @@ export async function fetchGeminiConversationPages(
   frame: Frame,
   conversationId: string,
 ): Promise<unknown[]> {
+  return (await fetchGeminiConversationPagesWithStatus(frame, conversationId)).pages;
+}
+
+/** A `hNvQHb` read, with how its first request ended. */
+export interface GeminiConversationRead {
+  /** The decoded payload of every page with exchanges, in fetch order. */
+  pages: unknown[];
+  /** The first request returned a decoded payload (possibly with no exchanges). */
+  answered: boolean;
+  /** HTTP status of the first request (0 when it was not sent or never completed). */
+  status: number;
+  /** The first request answered 2xx with a body that held no decodable payload. */
+  unparseable: boolean;
+}
+
+/**
+ * {@link fetchGeminiConversationPages}, telling an answered read with no
+ * exchanges (an empty conversation) apart from one that got no answer or an
+ * undecodable body (`specs/Chat-History-Sync-State.md` §5.5).
+ */
+export async function fetchGeminiConversationPagesWithStatus(
+  frame: Frame,
+  conversationId: string,
+): Promise<GeminiConversationRead> {
   const cid = conversationId.startsWith('c_') ? conversationId : `c_${conversationId}`;
   const pages: unknown[] = [];
+  const read: GeminiConversationRead = { pages, answered: false, status: 0, unparseable: false };
   let token: string | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
-    const payload = await callGeminiBatchExecute(frame, 'hNvQHb', [
+    const answer = await callGeminiBatchExecuteWithStatus(frame, 'hNvQHb', [
       cid,
       READ_PAGE_SIZE,
       token ?? null,
@@ -347,13 +413,19 @@ export async function fetchGeminiConversationPages(
       null,
       1,
     ]);
+    const payload = answer.payload;
+    if (page === 0) {
+      read.status = answer.status;
+      read.unparseable = answer.unparseable;
+      read.answered = Array.isArray(payload);
+    }
     const parsed = parseGeminiConversationExchangeTimes(payload);
     if (parsed.items.length === 0) break;
     pages.push(payload);
     if (!parsed.nextPageToken || parsed.nextPageToken === token) break;
     token = parsed.nextPageToken;
   }
-  return pages;
+  return read;
 }
 
 /** Exchange times of already-fetched `hNvQHb` pages, oldest first. */

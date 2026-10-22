@@ -18,7 +18,7 @@
 | Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                            |
 | Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                 |
 | History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                            |
-| Per-conversation sync state (envelopes, body states, early-stop listing) | ☐      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) (HBR6)                                                                                                                                   |
+| Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                      |
 
 ## Known Defects
 
@@ -944,8 +944,8 @@ already captured.
   read again and its turns and source capture are replaced. It is still
   paced. It never stores a page-scraped copy over a captured row (§3.4), and
   it does not override the throttle window.
-- **Planned replacement.** [Chat-History-Sync-State.md](./Chat-History-Sync-State.md)
-  (HBR6) replaces these resume rules with a per-conversation sync state
+- **Replaced (HBR6).** [Chat-History-Sync-State.md](./Chat-History-Sync-State.md)
+  replaces these resume rules with a per-conversation sync state
   keyed by provider, account and conversation id: each run lists once,
   stops early where the provider's listing allows it (an unchanged page
   below the last clean listing's watermark), re-reads only conversations
