@@ -108,6 +108,7 @@ pub mod quic_recording_ingest;
 /// RAR5: wakes sessions parked until their account's rate-limit reset.
 pub mod rate_limit_wake;
 pub mod recording_upload_auth;
+pub mod registry_credentials_provider;
 pub mod resume_machinery;
 pub mod safety_fallback;
 pub mod sandbox_defaults;

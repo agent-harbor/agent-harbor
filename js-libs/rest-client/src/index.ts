@@ -549,6 +549,7 @@ export type {
   CredentialKind,
   ExecutorHealthEntry,
   CredentialHealthView,
+  CredentialLimitsSummary,
   CredentialFactorView,
   CredentialBrowserSessionView,
   CredentialVerifyOutcome,

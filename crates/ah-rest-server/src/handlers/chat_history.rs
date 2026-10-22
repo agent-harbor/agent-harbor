@@ -423,7 +423,8 @@ pub async fn get_status(
 
 /// The sources the history endpoints serve (both, until SDS8 splits them).
 fn history_sources() -> &'static [&'static str] {
-    crate::data_auth::data_endpoint_sources("/api/v1/chat-history").unwrap_or(&[])
+    crate::data_auth::data_endpoint_sources(&axum::http::Method::GET, "/api/v1/chat-history")
+        .unwrap_or(&[])
 }
 
 /// The organization whose audit chain a read is recorded in: the request's

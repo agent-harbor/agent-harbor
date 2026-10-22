@@ -1,16 +1,21 @@
 # Run Your First Task
 
-The primary way to run agent tasks is through the command line. The TUI dashboard provides a visual interface for the same operations.
+On first use, running `ah` (or opening the Agent Harbor Desktop App) automatically starts the interactive onboarding wizard (`ah onboard`), which guides you through logging in (`ah login`) as one of its first steps. Once logged in:
 
-## Quick Start with CLI
+- Your existing account data and synced encrypted credentials are automatically pulled down, so onboarding skips importing credentials that are already in your account.
+- Your machine is automatically enlisted as an executor in your account, so you can launch and monitor tasks on it from the CLI, TUI (`ah`), [Web UI](https://agent-harbor.com), Desktop App, or mobile.
 
-Start an agent directly from the command line:
+## Quick Start with Direct Launchers or `ah task`
+
+You can either prepend `ah` to any coding agent you already use (`ah claude`, `ah codex`, `ah agy`, `ah grok`) or launch an isolated copy-on-write task via `ah task` / `ah agent start`:
 
 ```bash
-ah agent start --agent claude --prompt "Add a README file to this project"
-```
+# Prepend ah to run in-place with sandboxing and anti-halting supervision
+ah claude "Add a README file to this project"
 
-This launches Claude Code agent in your current directory with the specified prompt.
+# Or launch an isolated task in a sub-second copy-on-write workspace branch
+ah task --agent claude --prompt "Add a README file to this project"
+```
 
 ### With a Specific Model
 
@@ -28,9 +33,9 @@ ah agent start --agent claude --non-interactive --prompt "Generate unit tests"
 
 The agent executes a single turn and exits.
 
-## Using the TUI Dashboard
+## Using the TUI Dashboard, Web UI, or Desktop App
 
-For interactive task management, launch the TUI:
+For interactive task management across all of your enlisted machines, launch the TUI:
 
 ```bash
 ah
@@ -44,26 +49,25 @@ ah tui
 
 ![TUI dashboard overview](/screenshots/tui-dashboard.png)
 
-The TUI opens a dashboard where you can:
+In the TUI, Web UI, or Desktop App you can:
 
-1. Write a task description in the draft card
-2. Select an agent (Claude, Codex, etc.)
-3. Press `Enter` to launch the task
+1. Write a task description in the draft card (or speak it via `ah voice`)
+2. Select an agent (`claude`, `codex`, `grok`, `agy`, etc.) and target executor
+3. Press `Enter` to launch the task in an isolated copy-on-write workspace
 
-## Agent Options
+## Supported Coding Agents
 
-| Agent          | Flag              | Description                                |
-| -------------- | ----------------- | ------------------------------------------ |
-| Claude Code    | `--agent claude`  | Anthropic's Claude Code agent              |
-| OpenAI Codex   | `--agent codex`   | OpenAI's Codex CLI                         |
-| GitHub Copilot | `--agent copilot` | Requires `--experimental-features copilot` |
-| Google Gemini  | `--agent gemini`  | Requires `--experimental-features gemini`  |
-
-### Enable Experimental Agents
-
-```bash
-ah agent start --agent gemini --experimental-features gemini --prompt "Your task"
-```
+| Agent          | Direct Launcher | Flag               |
+| -------------- | --------------- | ------------------ |
+| Claude Code    | `ah claude`     | `--agent claude`   |
+| OpenAI Codex   | `ah codex`      | `--agent codex`    |
+| xAI Grok       | `ah grok`       | `--agent grok`     |
+| AntiGravity    | `ah agy`        | `--agent agy`      |
+| GitHub Copilot | `ah copilot`    | `--agent copilot`  |
+| Cursor         | `ah cursor`     | `--agent cursor`   |
+| Amp            | `ah amp`        | `--agent amp`      |
+| OpenCode       | `ah opencode`   | `--agent opencode` |
+| Qwen Code      | `ah qwen`       | `--agent qwen`     |
 
 ## Output Formats
 
@@ -92,9 +96,9 @@ ah agent start --agent claude --sandbox --prompt "Install dependencies and run t
 | `--allow-network true`    | Allow network access       |
 | `--allow-containers true` | Allow container operations |
 
-## Record the Session
+## Record and Replay the Session
 
-Record the agent session for later replay:
+Record the agent session for later replay or mid-turn time-travel branching:
 
 ```bash
 ah agent record --out-file session.ahr -- ah agent start --agent claude --prompt "Fix the bug"

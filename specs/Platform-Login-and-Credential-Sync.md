@@ -169,7 +169,14 @@ ah login [--server <NAME|URL>] [--device-name <NAME>]
      secret interactively; it simply waits for the wrap from a device that can
      actually produce it.
 4. **Sync** the user's and teams' encrypted credential objects to the local
-   registry, then verify they decrypt under the unlocked key.
+   registry (`vault_bridge::materialize_into_registry`) and managed browser
+   profiles (`vault_bridge::materialize_browser_profiles_from_vault`), then
+   verify they decrypt under the unlocked key. When triggered from the
+   first-use onboarding wizard ([User-Onboarding.md](User-Onboarding.md)),
+   this immediate post-login sync runs at the start of onboarding (Step 1 in
+   TUI, Step 2 in GUI) so subsequent onboarding steps automatically skip
+   importing coding-agent credentials and browser sessions that were already
+   imported and synced from the user's vault.
 
 `--unlock auto` selects the strongest unlock backend available on the host
 (passkey > OS keystore > TPM > password), which is the recommended default; an

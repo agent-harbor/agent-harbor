@@ -49,6 +49,11 @@ export interface AccountLimitsDashboardProps {
   filters: AccountLimitsFilters;
   onFiltersChange: (filters: AccountLimitsFilters) => void;
   live: LiveMode;
+  /**
+   * The account a link opened the page on (`#<account_id>`, from the
+   * Credentials page): its card is marked and the route scrolls to it.
+   */
+  focusAccountId?: string | null;
 }
 
 // =============================================================================
@@ -259,11 +264,17 @@ function CredentialFacts(props: { device: CredentialDeviceModel; accountTestId: 
   );
 }
 
-function AccountCard(props: { card: AccountCardModel }) {
+function AccountCard(props: { card: AccountCardModel; focused: boolean }) {
   const testId = () => testIdOf(props.card.accountId);
   return (
     <article
-      class="flex flex-col gap-3 rounded-lg border border-bdr bg-surface-card p-4"
+      // The fragment target of `/portal/account-limits#<account_id>`.
+      id={props.card.accountId}
+      tabIndex={-1}
+      class={`flex flex-col gap-3 rounded-lg border bg-surface-card p-4 ${
+        props.focused ? 'border-brand-primary ring-2 ring-brand-primary' : 'border-bdr'
+      }`}
+      data-focused={props.focused ? 'true' : undefined}
       data-testid={`account-limits-card-${testId()}`}
       data-account-id={props.card.accountId}
       aria-labelledby={`account-limits-title-${testId()}`}
@@ -505,7 +516,12 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
                 </Show>
                 <div class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
                   <KeyedFor each={group().cards} keyOf={card => card.accountId}>
-                    {card => <AccountCard card={card()} />}
+                    {card => (
+                      <AccountCard
+                        card={card()}
+                        focused={props.focusAccountId === card().accountId}
+                      />
+                    )}
                   </KeyedFor>
                 </div>
               </section>

@@ -703,6 +703,16 @@ impl Vault {
             }
             let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
             let mut object: SealedObject = serde_json::from_slice(&bytes)?;
+            // A pending handover object's DEK is wrapped to one device's key,
+            // not to the UMK, so there is nothing to re-wrap: its inner layer
+            // stays under the old UMK, and the sending device seals it again
+            // if the target cannot open it. (A handover id that was replaced
+            // by a tombstone is an ordinary UMK object and is re-wrapped.)
+            if object.id.starts_with(crate::object::HANDOVER_PREFIX)
+                && unwrap_dek(old_umk, &object.wrapped_dek).is_err()
+            {
+                continue;
+            }
             // Unwrap the DEK under the old UMK, re-wrap it under the new UMK.
             let dek = unwrap_dek(old_umk, &object.wrapped_dek)?;
             object.wrapped_dek = wrap_dek(new_umk, &dek)?;
@@ -756,6 +766,98 @@ impl Vault {
         plaintext: &[u8],
     ) -> Result<String> {
         self.seal_personal_object(object_id(account, agent), plaintext)
+    }
+
+    /// Seal `plaintext` as a personal object under the explicit id `id` (UMK
+    /// wrapping, as [`seal_registry_credential`](Self::seal_registry_credential)).
+    /// Used to replace a handover object with a tombstone under its own id.
+    pub fn seal_personal_with_id(&mut self, id: &str, plaintext: &[u8]) -> Result<String> {
+        validate_object_id(id)?;
+        self.seal_personal_object(id.to_string(), plaintext)
+    }
+
+    /// Seal `plaintext` (a registry credential envelope) as a **handover
+    /// object** addressed to the enrolled device `target_device`
+    /// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host),
+    /// persist it under [`handover_object_id`](crate::object::handover_object_id)
+    /// and record it in the sync ledger. Returns the object id.
+    ///
+    /// Two layers, with no new primitive: the plaintext is first sealed under
+    /// the UMK exactly like a registry object, and that sealed object is
+    /// sealed again under a fresh DEK wrapped only to the target device's
+    /// X25519 public key from the roster ([`wrap_to_recipient`], the wrapping
+    /// enrollment uses for the UMK). Opening needs both the target device's
+    /// private key and the UMK, so no other enrolled device can open it, and
+    /// only a holder of the UMK can have written it (the relay knows the
+    /// target's public key, so the outer layer alone would let it plant one).
+    ///
+    /// On the wire it is an ordinary personal object; its id is what tells
+    /// it apart. Requires an unlocked session.
+    pub fn seal_handover(
+        &mut self,
+        target_device: &str,
+        account: &str,
+        agent: &str,
+        plaintext: &[u8],
+    ) -> Result<String> {
+        let roster = self.read_devices()?;
+        let target = roster
+            .get(target_device)
+            .ok_or_else(|| VaultError::DeviceNotFound(target_device.to_string()))?;
+        let recipient = RecipientPublicKey::from_bytes(target.x25519_public);
+        let id = crate::object::handover_object_id(target_device, account, agent);
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let inner = SealedObject::seal(id.clone(), &umk, plaintext)?;
+        let inner_bytes = serde_json::to_vec(&inner)?;
+        let dek = ah_vault_crypto::envelope::generate_dek();
+        let outer = SealedObject {
+            version: inner.version,
+            id: id.clone(),
+            wrapped_dek: wrap_to_recipient(&recipient, &dek)?,
+            sealed_secret: ah_vault_crypto::envelope::seal_secret(&dek, &inner_bytes)?,
+        };
+        self.ensure_objects_dir()?;
+        self.write_object(&outer)?;
+        let mut state = self.read_sync_state()?;
+        state.record_write(&id);
+        self.write_sync_state(&state)?;
+        Ok(id)
+    }
+
+    /// Open the handover object `object_id` addressed to this device (see
+    /// [`seal_handover`](Self::seal_handover)), returning the plaintext.
+    ///
+    /// The device's X25519 private key is wrapped at rest under the
+    /// passphrase-derived Root Unlock Key (`vault/this-device.json`), so this
+    /// needs a session unlocked with the passphrase; a session unlocked
+    /// another way is [`VaultError::Locked`]. A handover addressed to another
+    /// device, or not written by a holder of this vault's UMK, fails with a
+    /// crypto error.
+    pub fn open_handover(&mut self, object_id: &str) -> Result<Vec<u8>> {
+        let Some(outer) = self.read_sealed_object(object_id)? else {
+            return Err(VaultError::ObjectNotFound(object_id.to_string()));
+        };
+        let passphrase = self.session_passphrase()?;
+        let wrapped = self.read_wrapped()?;
+        let ruk = PassphraseBackend::from_wrapped(&wrapped, &passphrase).root_unlock_key()?;
+        let keypair = self.read_this_device()?.unlock(&ruk)?;
+        let dek =
+            ah_vault_crypto::wrap::unwrap_with_recipient(&keypair.x25519, &outer.wrapped_dek)?;
+        let inner_bytes = ah_vault_crypto::envelope::open_secret(&dek, &outer.sealed_secret)?;
+        let inner: SealedObject = serde_json::from_slice(&inner_bytes)?;
+        if inner.id != object_id {
+            return Err(VaultError::Malformed(
+                "handover object names another object id inside",
+            ));
+        }
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        inner.open(&umk)
     }
 
     /// Seal a **named service credential** (a secret beyond the agent logins —

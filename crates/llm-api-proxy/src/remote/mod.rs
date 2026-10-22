@@ -20,10 +20,13 @@
 //! - [`server_verifier`]: the Agent Harbor server link — token introspection
 //!   ([`server_verifier::ServerIntrospectionVerifier`]) and the CA fingerprint
 //!   registration push.
+//! - [`custody`]: the proxy-store marker and the custody fields of the
+//!   registration (the vault device and the rotating logins held here).
 
 pub mod auth;
 pub mod ca;
 pub mod capture;
+pub mod custody;
 pub mod injection;
 pub mod relay;
 pub mod server;
@@ -38,6 +41,7 @@ pub use capture::{
     CaptureSession, CaptureSessionError, CaptureSessionIssued, CaptureSessionLimits,
     CaptureSessionRecord, CaptureSessionRequest, CaptureSessions, WELL_KNOWN_CAPTURE_SESSIONS,
 };
+pub use custody::{CustodyTracker, RegistrationCustody, mark_store};
 pub use injection::{
     AccountSelection, CredentialAudience, InjectionError, ROTATING_CREDENTIAL_UNSUPPORTED,
     RegistryCredentialSource, UpstreamCredential, UpstreamCredentialSource,

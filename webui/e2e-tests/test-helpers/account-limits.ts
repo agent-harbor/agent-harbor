@@ -12,6 +12,9 @@
  * WebUI login code and redeems it through the real
  * `GET /api/v1/auth/ui-login`, which sets the `ah_ui_session` cookie the
  * data-endpoint gate accepts.
+ *
+ * The mock server holds a credential registry of its own, as a daemon does
+ * (AL7): seeding adds accounts to it, and a reset empties it.
  */
 
 import type { BrowserContext } from '@playwright/test';
@@ -56,9 +59,21 @@ export interface CredentialFactsSeed {
   source: string;
 }
 
+/** A credential registry account (the agent's CLI name and the account name). */
+export interface RegistryAccountSeed {
+  agent: string;
+  name: string;
+}
+
 export interface AccountLimitsSeed {
   windows?: WindowSeed[];
   credentials?: CredentialFactsSeed[];
+  /**
+   * Accounts to add to the mock daemon's credential registry. A daemon lists
+   * only its registry's accounts, so every account a spec expects to see must
+   * be here; rows of any other account are stored but not shown.
+   */
+  registry?: RegistryAccountSeed[];
 }
 
 async function check(response: Response, what: string): Promise<Response> {
@@ -68,7 +83,10 @@ async function check(response: Response, what: string): Promise<Response> {
   return response;
 }
 
-/** Remove every account limits row of the mock's default organization. */
+/**
+ * Remove every account limits row of the mock's default organization, and every
+ * registry account.
+ */
 export async function resetAccountLimits(): Promise<void> {
   await check(
     await fetch(`${getMockApiBaseUrl()}/__mock__/account-limits`, { method: 'DELETE' }),
@@ -76,11 +94,12 @@ export async function resetAccountLimits(): Promise<void> {
   );
 }
 
-/** Store observations and facts, as the proxy and collectors would. */
+/** Add registry accounts, then store observations and facts, as the proxy and collectors would. */
 export async function seedAccountLimits(seed: AccountLimitsSeed): Promise<void> {
   const body = {
     windows: (seed.windows ?? []).map(window => ({ scope: '', ...window })),
     credentials: (seed.credentials ?? []).map(facts => ({ factors: [], ...facts })),
+    registry: seed.registry ?? [],
   };
   await check(
     await fetch(`${getMockApiBaseUrl()}/__mock__/account-limits`, {

@@ -129,7 +129,8 @@ pub struct StepUpStatus {
 }
 
 fn history_sources() -> &'static [&'static str] {
-    crate::data_auth::data_endpoint_sources("/api/v1/chat-history").unwrap_or(&[])
+    crate::data_auth::data_endpoint_sources(&axum::http::Method::GET, "/api/v1/chat-history")
+        .unwrap_or(&[])
 }
 
 pub async fn step_up_status(

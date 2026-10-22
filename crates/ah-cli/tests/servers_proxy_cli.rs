@@ -396,6 +396,60 @@ async fn servers_proxy_cli_issues_lists_revokes_and_mints_service_token() {
     assert_eq!(status["sha256"], sha.as_str());
     assert_eq!(status["url"], "https://proxy.example.com:18443");
 
+    // The custody fields of the proxy's store: JSON as pushed, and one
+    // human line per held login (names and states only).
+    let device = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+    let fingerprint = "cd".repeat(32);
+    let pushed = http
+        .put(format!("{base}/api/v1/llm-proxy/registration"))
+        .header("authorization", format!("Bearer {service}"))
+        .json(&json!({
+            "url": "https://proxy.example.com:18443",
+            "sha256": sha,
+            "not_after": "2036-10-17T00:00:00Z",
+            "rotated_at": "2026-10-17T00:00:00Z",
+            "name_constraints": {"permitted_dns": ["api.anthropic.com"]},
+            "vault_device": device,
+            "vault_fingerprint": fingerprint,
+            "held_accounts": [{
+                "agent": "codex", "account": "work", "holder_device": device,
+                "since": "2026-10-22T09:00:00Z", "state": "needs_login",
+                "state_changed_at": "2026-10-22T10:00:00Z"
+            }]
+        }))
+        .send()
+        .await
+        .expect("push custody");
+    assert_eq!(pushed.status().as_u16(), 200);
+    let status = cli.json(
+        &mut log,
+        &["servers", "proxy", "--server", "home", "status"],
+    );
+    assert_eq!(status["vault_device"], device);
+    assert_eq!(status["vault_fingerprint"], fingerprint.as_str());
+    assert_eq!(status["held_accounts"][0]["state"], "needs_login");
+    let human = cli.run(
+        &mut log,
+        &["servers", "proxy", "--server", "home", "status"],
+    );
+    assert!(human.status.success());
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains(&format!("vault_device: {device}")), "{text}");
+    assert!(
+        text.contains(&format!("vault:        {fingerprint}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "held:         codex:work on {device} since 2026-10-22T09:00:00+00:00"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("needs_login (since 2026-10-22T10:00:00+00:00)"),
+        "{text}"
+    );
+
     // Without a credential the command refuses before calling the server.
     std::fs::write(
         cli.ah_home.join("config.toml"),

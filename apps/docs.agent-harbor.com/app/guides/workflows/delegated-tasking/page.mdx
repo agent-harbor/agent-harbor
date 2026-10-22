@@ -1,320 +1,104 @@
-# Delegated Tasking
+---
+title: Cross-Client Subagents, Cross-Host Messaging & Delegated Tasking
+description: Spawn interoperable subagents across different coding agents and remote computers, exchange messages across your fleet, and run parallel adversarial code reviews.
+---
 
-<Callout type="warning">
-  **Coming Soon** — Delegated tasking, automated code review, and research delegation are under
-  active development and not yet functional end-to-end. The workflows described here reflect the
-  planned design and will change before release.
-</Callout>
+import { Callout } from 'nextra/components';
 
-Break down complex tasks by delegating subtasks to specialized agents, enabling supervisor-worker patterns and automated code review workflows.
+# Cross-Client Subagents, Cross-Host Messaging & Delegated Tasking
 
-## Overview
+Agent Harbor abstracts the notion of subagents and delegation so that **subagents are interoperable across different agent clients, can be spawned on remote computers, and can exchange attributed messages across your entire fleet**.
 
-Delegated tasking enables:
+---
 
-- **Supervisor-Worker Pattern**: Main agent delegates subtasks to specialists
-- **Automated Code Review**: Specialized reviewers validate each aspect of changes
-- **Research Delegation**: Spawn research agents when blocked on technical challenges
-- **Parallel Review**: Multiple reviewers work simultaneously in isolated workspaces
+## 1. Cross-Client, Fleet-Wide Subagents
 
-## Supervisor-Worker Pattern
+In single-vendor harnesses, a subagent is locked to the same vendor CLI and the same local machine as its parent. Agent Harbor provides a universal subagent layer across **Claude Code**, **OpenAI Codex**, **xAI Grok**, **AntiGravity (`agy`)**, **Cursor**, **GitHub Copilot**, **Amp**, **OpenCode**, and **Qwen Code**:
 
-Within the long-horizon task execution system, the supervisor agent can spawn worker agents for subtasks:
+- **Mix and Match Agent Clients**: A parent Claude Code session can spawn a Codex subagent for algorithmic refactoring, a Grok subagent for fast codebase-wide sweeps, and an AntiGravity subagent for deep verification.
+- **Spawn on Remote Fleet Executors (`--executor` / `--requires`)**: Child subagents can be launched on any machine enlisted in your account (`ah login`), automatically provisioning an isolated copy-on-write workspace on the target host.
+- **Unified Hierarchy Tracking**: Every spawned subagent—whether local or remote, regardless of client—is linked to its parent in `ah session children <id>` and `ah session tree <id>`.
 
 ```bash
-ah task create --agent claude --prompt "Build a REST API with proper security and performance optimization"
+# Inside a parent session (or from the CLI), spawn cross-client subagents across your fleet:
+BACKEND_ID=$(ah codex --detach --executor linux-zen4 --branch work/query-engine \
+  "Vectorize the roaring bitmap intersection loop and run cargo bench")
+
+MACOS_QA_ID=$(ah claude --detach --requires os=macos,arch=arm64 --branch work/macos-fskit \
+  "Run the macOS FSKit mount integration tests and fix any entitlement issues")
+
+# Inspect the cross-host parent/child hierarchy
+ah session tree
 ```
 
-### How It Works
+---
 
-1. **Supervisor** coordinates the overall task via the loop driver
-2. Identifies subtasks benefiting from specialization
-3. Spawns worker agents via `ah agent start` in isolated workspaces
-4. Workers run in isolated filesystem branches
-5. Supervisor merges and coordinates results
+## 2. Cross-Host & Capability-Addressed Messaging
 
-### Example Workflow
+An agent frequently needs something it **cannot do from inside its own sandbox**: build and test on a different operating system, access specialized hardware (such as an NVIDIA GPU or FPGA rig), act on a staging environment another agent maintains, or get a decision only a human owner can make.
 
-```
-Supervisor Agent
-├── Spawns: Security Reviewer
-│   └── Audits authentication, validates inputs
-├── Spawns: Performance Optimizer
-│   └── Profiles queries, optimizes hot paths
-└── Spawns: Test Writer
-    └── Adds comprehensive test coverage
+Rather than broadening its sandbox or halting, an agent **sends an attributed message to the agent or person responsible for that resource** and optionally waits for the reply:
+
+- **Address by Capability, Responsibility, or Session ID**: Route messages to a specific session (`ah session prompt <id>`), a role (`@coordinator`, `@spec-index`), a hardware/OS capability (`os=macos`, `gpu=rtx4090`), or a subsystem owner.
+- **Uniform Agent & Human Delivery**: Agent recipients receive an attributed multi-participant turn in their session (`Session::deliver`). Human recipients are reached on their preferred channel (Slack, Telegram, WhatsApp, Matrix, Zulip, Email, or the **Smart Inbox**), and their reply returns directly to the requesting agent.
+- **Policy-Governed & Auditable**: Organizational policy governs which sessions may message which recipients and whether sensitive requests require Manager Agent or human approval. Every cross-host exchange is recorded in both sessions' `.ahr` transcripts.
+
+```bash
+# Send a steering prompt or cross-agent request and wait for the response
+ah session prompt "$MACOS_QA_ID" --wait \
+  "Please re-run test_fskit_clone_permissions on commit $(git rev-parse --short HEAD) and report the exit status"
 ```
 
-## Automated Code Review
+---
 
-At milestone boundaries, specialized review agents validate code quality.
+## 3. Parallel Adversarial Cross-Vendor Code Reviews (`ah review`)
 
-### Available Reviewers
+Because copy-on-write workspace snapshots (`ZFS`, `Btrfs`, `APFS`, `ReFS`, `AgentHarborFS`) are practically free in both time and disk space, Agent Harbor makes it effortless to fan out **parallel adversarial code reviews across multiple vendors and models** (`ah review`):
 
-| Reviewer               | Focus                                   | Blocking           |
-| ---------------------- | --------------------------------------- | ------------------ |
-| **Security**           | Vulnerabilities, injection, auth bypass | Yes (if unfixable) |
-| **Test Integrity**     | Test cheating, weakened assertions      | Yes (if unfixable) |
-| **Goal Adherence**     | Milestone requirements match            | Yes (if unfixable) |
-| **Dependency Hygiene** | Outdated deps, supply chain risks       | Warning            |
-| **Architecture**       | Module boundaries, cycles               | Warning            |
-| **Duplication**        | Code clones, repeated logic             | Warning            |
-| **Performance**        | Algorithms, data structures             | Conditional        |
-| **Concurrency**        | Threading, synchronization              | Warning            |
-| **Idioms**             | Project style, patterns                 | No                 |
+| Reviewer Lens                | Focus                                                                      | Blocking    |
+| :--------------------------- | :------------------------------------------------------------------------- | :---------- |
+| **`goal-adherence`**         | Verifies every specification and milestone requirement is implemented      | Yes         |
+| **`test-integrity`**         | Detects test cheating, weakened assertions, or skipped edge cases          | Yes         |
+| **`security`**               | Audits OWASP Top 10, injection, auth bypass, and sandbox/secret boundaries | Yes         |
+| **`architecture`**           | Enforces module boundaries, trait contracts, and layering                  | Warning     |
+| **`concurrency`**            | Checks for deadlocks, race conditions, and async cancellation hazards      | Warning     |
+| **`performance`**            | Identifies asymptotic regressions and unnecessary allocations              | Conditional |
+| **`dependency-hygiene`**     | Flags untrusted dependencies, version drift, and license issues            | Warning     |
+| **`duplication` & `idioms`** | Eliminates duplicated logic and enforces project idioms                    | No          |
 
-### Review Design Principles
+```bash
+# Run multi-lens adversarial reviews across different agent vendors
+ah review changes --agent codex --reviewers security,test-integrity,goal-adherence
+ah review changes --agent claude --reviewers architecture,concurrency,performance
+```
 
-1. **Fix, Don't Just Complain**: Reviewers implement fixes in isolated workspaces
-2. **Narrow Scope**: Each reviewer has one job and a clear checklist
-3. **Require Evidence**: Issues must cite specific code and be reproducible
-4. **Standardized Output**: Structured verdicts for automated processing
+### Custom Project Reviewers (`.agents/reviewers/`)
 
-### Enabling Code Review
+Define domain-specific reviewer prompts triggered by file paths or labels:
 
 ```toml
 # .agents/config.toml
-
-[code_review]
-# Enable automated code review
-enabled = true
-
-# Run reviews in parallel (requires AgentHarborFS or similar)
-parallel = true
-
-# Reviewers to run
-reviewers = [
-  "security",
-  "test-integrity",
-  "goal-adherence",
-  "architecture"
-]
-```
-
-### Sequential vs Parallel Reviews
-
-**Sequential Mode**:
-
-- Each reviewer runs after the previous
-- Later reviewers see fixes from earlier ones
-- Simpler but slower
-
-**Parallel Mode** (recommended with AgentHarborFS):
-
-- All reviewers run simultaneously
-- Each gets isolated copy-on-write workspace
-- Fixes merged after all complete
-
-```toml
-[code_review]
-# Enable parallel reviews
-parallel = true
-```
-
-## Custom Review Agents
-
-Define project-specific reviewers for domain-specific rules.
-
-### Directory Structure
-
-```
-.agents/reviewers/
-├── migrations.md      # Database migration reviewer
-├── api_contracts.md   # API compatibility reviewer
-└── branding.md        # UI/branding consistency reviewer
-```
-
-### Configuration
-
-```toml
-# .agents/config.toml
-
 [[review_agents]]
 name = "migrations"
 model = "sonnet"
 blocking = true
 prompt_file = ".agents/reviewers/migrations.md"
-trigger = "path:migrations/**"  # Only when migrations change
+trigger = "path:migrations/**"
 
 [[review_agents]]
 name = "api_contracts"
-model = "sonnet"
+model = "o3"
 blocking = true
 prompt_file = ".agents/reviewers/api_contracts.md"
 trigger = "path:src/api/**"
-
-[[review_agents]]
-name = "branding"
-model = "haiku"
-blocking = false
-prompt_file = ".agents/reviewers/branding.md"
-trigger = "always"
 ```
 
-### Trigger Types
+---
 
-| Trigger        | Description                      |
-| -------------- | -------------------------------- |
-| `always`       | Run on every review cycle        |
-| `path:pattern` | Run when matching files change   |
-| `label:name`   | Run when task has specific label |
+## 4. Scoped External Delegated Agents
 
-### Writing Reviewer Prompts
+Beyond engineering subagents, the **Manager Agent** can dispatch **Delegated Agents** to external communication and community platforms under tightly scoped per-session sandboxes and approval policies:
 
-```markdown
-# migrations.md
-
-You are a database migration reviewer. Your job is to ensure migrations are:
-
-1. **Reversible**: Every migration has a working rollback
-2. **Safe**: No data loss, proper null handling
-3. **Performant**: Indexed columns, no table locks on large tables
-
-## Review Checklist
-
-- [ ] Migration has both up and down methods
-- [ ] Down method correctly reverses up
-- [ ] New columns have appropriate defaults
-- [ ] Indexes added for foreign keys
-- [ ] No raw SQL without parameterization
-
-## When You Find Issues
-
-1. Reproduce the issue
-2. Implement the fix
-3. Verify the fix works
-4. Report in standard JSON format
-```
-
-## Research Delegation
-
-When agents encounter blocking technical challenges, they can delegate research.
-
-### Enabling Research
-
-```bash
-ah task create --agent claude --allow-web-search --prompt "Implement OAuth2 with the latest best practices"
-```
-
-### Research Flow
-
-1. Implementation agent detects it's blocked
-2. Coordinator identifies abandonment (agent deviated from plan)
-3. Research agent spawned with web search capabilities
-4. Research findings injected via session forking
-5. Implementation agent continues with new knowledge
-
-### Research Agent Behavior
-
-The research agent:
-
-- Investigates the technical challenge
-- Searches documentation and resources
-- Creates a forked session from the best moment
-- Injects targeted instructions to unstuck the agent
-
-### Configuration
-
-```toml
-[research]
-# Enable research delegation
-enabled = true
-
-# Model for research agent
-model = "sonnet"
-
-# Allow web search
-web_search = true
-
-# Maximum research duration
-timeout = "5m"
-```
-
-## Coordinator Agent
-
-The coordinator examines implementation work and decides next steps.
-
-### Coordinator Responsibilities
-
-1. **Detect Abandonment**: Did the agent deviate due to blockers?
-2. **Select Reviewers**: Which specialists should examine changes?
-3. **Route to Research**: If blocked, spawn research agent
-
-### Abandonment Criteria
-
-The coordinator detects abandonment when:
-
-- Agent loops on the same error
-- Agent explicitly noted a blocker
-- Agent chose simpler alternative that doesn't meet goals
-- Code changes are unrelated to milestone goals
-
-### Coordinator Output
-
-```json
-{
-  "outcome": "request-reviews",
-  "reviewers": ["security", "test-integrity"]
-}
-```
-
-or
-
-```json
-{
-  "outcome": "deliver-expert-help",
-  "branch_point_id": "snapshot-123",
-  "expert_feedback": "Research findings..."
-}
-```
-
-## Supervisor Policy
-
-The supervisor processes review results:
-
-| Verdict            | Action                             |
-| ------------------ | ---------------------------------- |
-| Fixed Issues       | Automatically merged if tests pass |
-| Unfixable Blocking | Implementation agent must revise   |
-| Warnings           | Logged, don't block advancement    |
-
-### Supervisor Decisions
-
-After reviews complete, the supervisor decides:
-
-- **CONTINUE_DEVELOPMENT**: More work needed on current milestone
-- **NEW_REVIEW_ROUND**: Re-review after substantial merged changes
-- **DEVELOPMENT_COMPLETE**: All criteria met, exit successfully
-- **NOTIFY_MANAGEMENT**: Human input needed
-- **STOP_DEVELOPMENT**: Insurmountable blockers, exit with failure
-
-## Configuration Reference
-
-```toml
-# .agents/config.toml
-
-[delegation]
-# Allow agents to spawn sub-agents
-enabled = true
-
-# Maximum concurrent delegated tasks
-max_concurrent = 5
-
-[code_review]
-enabled = true
-parallel = true
-reviewers = ["security", "test-integrity", "goal-adherence"]
-
-[research]
-enabled = true
-model = "sonnet"
-web_search = true
-timeout = "5m"
-
-[supervisor]
-# Maximum time before supervisor checks in
-max_session_duration = "2h"
-
-# Automatically merge non-blocking fixes
-auto_merge_fixes = true
-```
+- **Marketing & Release Agents**: Draft and publish product announcements across social and community channels using curated documentation snapshots, with generative posts gated by human approval in the Smart Inbox.
+- **Community & Support Agents**: Answer technical questions in customer Slack or Discord channels from verified public documentation without access to internal secrets.
+- **Scout Agents**: Monitor external feeds, issue trackers, or forums and synthesize high-signal briefings back to the Manager Agent without posting publicly.

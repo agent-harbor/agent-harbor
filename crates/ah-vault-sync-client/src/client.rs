@@ -211,8 +211,22 @@ impl VaultSyncClient {
     pub async fn push(&self, vault: &mut Vault, report: &mut SyncReport) -> Result<()> {
         let state = vault.read_sync_state()?;
         let ids: Vec<String> = state.objects.keys().cloned().collect();
+        self.push_objects(vault, &ids, report).await
+    }
 
+    /// Push only the local objects `ids` (as [`push`](Self::push) does for
+    /// all of them). A `pull` that took custody of a handed-over login uses
+    /// it to upload the tombstones it wrote at once, without uploading
+    /// anything else (`specs/Remote-LLM-Proxy.md` § How a login reaches the
+    /// proxy host).
+    pub async fn push_objects(
+        &self,
+        vault: &mut Vault,
+        ids: &[String],
+        report: &mut SyncReport,
+    ) -> Result<()> {
         for id in ids {
+            let id = id.clone();
             Self::validate_object_id_for_sync(&id)?;
             let Some(local) = vault.read_object(&id)? else {
                 continue;

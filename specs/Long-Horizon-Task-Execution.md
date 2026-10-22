@@ -2879,6 +2879,7 @@ See [../milestones/Long-Horizon-Loop-Driver.plan.org](../milestones/Long-Horizon
 
 - **Learning from history**: Train models on successful milestone completions to improve supervisor decisions.
 - **Multi-agent collaboration**: Allow multiple implementation agents to work on parallel sub-tasks within a single iteration.
+- **Distributed multi-machine execution models**: Beyond simultaneous leader/follower multi-OS testing ([Multi-OS-Testing.md](Multi-OS-Testing.md)), long-horizon campaigns actively explore **Reprobuild distributed builds** across fleet hosts and **live session migration across machines** ([Session-Leadership-Migration.md](Session-Leadership-Migration.md) and [Native-Session-Migration.md](Native-Session-Migration.md)) so a long-running task can hand off execution or offload cross-OS builds seamlessly.
 - **Continuous research monitoring**: Background research on trending issues affecting the codebase.
 - **Custom review agents**: User-defined review agents for domain-specific quality criteria.
 - **Integration with issue trackers**: Automatically create/update issues based on review findings.

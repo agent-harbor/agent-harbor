@@ -2,32 +2,35 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""CI runs on `agents`, and the Linux integration suites run where their capabilities are.
+"""No CI runs on `agents`, and the Linux integration suites run where their capabilities are.
 
-Work lands on `agents` directly and reaches `dev` through a periodic promotion
-PR, but every required workflow was triggered by `dev` alone, so a regression
-on `agents` was first seen on promotion day, by whoever ran the promotion
-(issues/2026-10-15-no-workflow-runs-on-the-agents-branch-so-it-accumulates-
-breakage-invisibly.org). The required Rust gate also runs `--lib` only, so the
-ah-cli session-reporting, daemon and sandbox integration suites under
-crates/*/tests ran in no workflow at all.
+Policy: metacraft-dev-guidelines policies/branching-policy.md, "`agents` Has
+No CI: Local Gates Only" (operator decision 2026-09-29) and its branch table:
+no workflow triggers on a push to `agents` and none runs on a pull request
+whose base is `agents`; an `agents-to-dev-<date>` stabilisation branch has "No
+CI on push; CI runs only on its pull request into `dev`". The gates on `agents`
+are local (pre-commit checks, enforced at push by reprobuild's push gateway and
+test certificates). The CI that was briefly re-added on `agents` queued 27
+push runs on the org's Linux pool on 2026-10-21
+(issues/2026-10-21-agents-branch-ci-removed-per-policy.org). Changing this is
+an operator decision, not a contract edit.
 
-This contract pins both halves and the trade-offs around them:
+This contract pins:
 
-* ci.yml runs on pushes to `agents` with the always-on set only (lint, the
-  Rust test shard with the Linux integration step, sandbox-isolation and the
-  `Rust tests` gate); every other job is off push, is PR-only, or depends on
-  a job that is. nix-ci.yml and durable-ha-ci.yml do NOT run on pushes to
-  `agents`: the former deploys the install script to Cloudflare Pages under
-  the branch name, the latter runs a KVM job. Both still run on pull requests
-  into `agents`.
-* Push runs are keyed by commit and never cancelled, so a red run names the
-  commit that caused it; superseded pull-request runs are still cancelled.
-* The integration suites run in the job whose runner provides what they need
+* the policy, over every workflow in .github/workflows: no `push` trigger
+  matches `agents` or an `agents-to-dev-*` branch, and no `pull_request` /
+  `pull_request_target` trigger matches base `agents`, evaluated with GitHub's
+  branch-filter semantics (globs, `!` negation, `branches-ignore`, a missing
+  filter matching every branch, a tags-only push matching none);
+* ci.yml, nix-ci.yml and durable-ha-ci.yml run on the promotion PR into `dev`
+  and in the merge queue, unfiltered by path, and ci.yml stays dispatchable
+  by hand so anyone can still run CI on `agents` deliberately;
+* the integration suites run in the job whose runner provides what they need
   -- the generic Linux shard for the suites that need only the `ah` binary,
   the sandbox-isolation guest (user namespaces, cgroup delegation, user bus)
-  for the sandboxed ones -- and the ZFS-only tests are listed by name instead
-  of failing or vanishing.
+  for the sandboxed ones, failing rather than skipping -- and the ZFS-only
+  tests are listed by name instead of failing or vanishing;
+* a hand-dispatched CI run on `agents` starts no site deploy.
 
 The checks bind semantics, not text: the `Rust tests` gate script, the
 test-matrix generator, scripts/in-delegated-cgroup.sh and
@@ -56,38 +59,15 @@ import yaml
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 
-PUSH_GATE = "github.event_name != 'push'"
-# The always-on set: runs on every push to `agents` and must not be conditioned
-# on the event at all. `rust-tests` is the gate over it (see AGGREGATES).
-ALWAYS_ON_JOBS = ("lint", "test-matrix", "test", "sandbox-isolation")
-# Off pushes to `agents`. The platform leg and the TypeScript suites are part
-# of the dev gates but not of the always-on set: running them on ~45 pushes a
-# day on a runner fleet that already sees shard starvation is the cost the
-# issue warned about; the Rust shard, the integration step and the isolation
-# job are what catch the "fails on agents" class of breakage.
-PUSH_GATED_JOBS = (
-    "commercial-platform-pg",
-    "typescript",
-    "commitlint",
-    "webui",
-    "editor-support-benchmarks",
-    "build-electron-windows",
-    "test-rust-windows",
-    "cache-substitution-windows",
-    "build-linux-packages",
-)
-# Aggregates inspect their dependencies' results, so they run under always().
-AGGREGATES = {"rust-tests": "always()", "typescript-tests": f"always() && {PUSH_GATE}"}
-PR_ONLY_JOBS = {"report-skipped-tests": "always() && github.event.pull_request.number"}
-DISABLED_JOBS = {"cloud-automation-mock": "${{ false }}"}
+# Branches no workflow may run on (policy: see the module docstring). The
+# `agents-to-dev-*` name is a sample of the dated stabilisation branch; the
+# filters are evaluated against it, so `agents-to-dev-*`, `agents*` and `**`
+# all match it.
+NO_PUSH_CI_BRANCHES = ("agents", "agents-to-dev-2026-10-21")
+NO_PULL_REQUEST_CI_BASES = ("agents",)
+PULL_REQUEST_EVENTS = ("pull_request", "pull_request_target")
 
-CONCURRENCY_GROUP = (
-    "${{ github.workflow }}-${{ github.repository }}-"
-    "${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}"
-)
-CONCURRENCY_CANCEL = "${{ github.event_name != 'push' }}"
-
-CONTRACT_STEP = "Verify agents-branch CI coverage"
+CONTRACT_STEP = "Verify agents-branch CI policy"
 CONTRACT_RUN = "just test-agents-branch-ci-contract"
 
 HOSTED_STEP = "Run Linux ah-cli integration suites"
@@ -231,73 +211,50 @@ class Contract:
         # and keeps every scalar a string, as the Actions runtime sees it.
         return yaml.load((self.workflows / name).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
-    # -- triggers and concurrency ------------------------------------------
+    # -- the policy: nothing runs on `agents` -----------------------------
+
+    def workflow_files(self) -> list[Path]:
+        files = sorted([*self.workflows.glob("*.yml"), *self.workflows.glob("*.yaml")])
+        require(files, f"no workflows found under {self.workflows}")
+        return files
+
+    def check_policy(self) -> None:
+        for path in self.workflow_files():
+            on = self.load(path.name).get("on")
+            require(on is not None, f"{path.name}: no `on` key")
+            for branch in NO_PUSH_CI_BRANCHES:
+                require(
+                    not triggers_on_branch(on, "push", branch),
+                    f"{path.name}: runs on pushes to {branch!r}; no CI runs on `agents` or `agents-to-dev-*` "
+                    "(branching-policy.md, \"`agents` Has No CI: Local Gates Only\")",
+                )
+            for event in PULL_REQUEST_EVENTS:
+                for base in NO_PULL_REQUEST_CI_BASES:
+                    require(
+                        not triggers_on_branch(on, event, base),
+                        f"{path.name}: runs on {event} into {base!r}; no CI runs on `agents` "
+                        "(branching-policy.md, \"`agents` Has No CI: Local Gates Only\")",
+                    )
 
     def check_triggers(self, name: str, push: list[str] | None, pull_request: list[str]) -> dict:
+        """The promotion PR into `dev` and the merge queue run the workflow, unfiltered by path."""
         workflow = self.load(name)
         on = workflow["on"]
         require("merge_group" in on, f"{name}: merge_group trigger missing")
+        require("workflow_dispatch" in on, f"{name}: workflow_dispatch missing (the way to run CI on `agents` by hand)")
         if push is None:
-            require(
-                "push" not in on,
-                f"{name}: must not run on pushes (it would run on every push to agents)",
-            )
+            require("push" not in on, f"{name}: must not run on pushes")
         else:
             require(on.get("push", {}).get("branches") == push, f"{name}: push must trigger on exactly {push}")
         require(
             on.get("pull_request", {}).get("branches") == pull_request,
-            f"{name}: pull_request must trigger on exactly {pull_request}",
+            f"{name}: pull_request must trigger on exactly {pull_request} (the promotion PR)",
         )
         for event in ("push", "pull_request"):
             if event in on:
                 for key in ("paths", "paths-ignore"):
                     require(key not in on[event], f"{name}: cannot path-filter the {event} trigger")
         return workflow
-
-    def check_concurrency(self, ci: dict) -> None:
-        concurrency = ci.get("concurrency")
-        require(isinstance(concurrency, dict), "ci.yml: concurrency must be a mapping")
-        require(
-            concurrency.get("group") == CONCURRENCY_GROUP,
-            "ci.yml: push runs must be keyed by commit (a branch-keyed group cancels most of ~45 "
-            f"runs a day and pins a failure to a range):\n{concurrency.get('group')}",
-        )
-        require(
-            concurrency.get("cancel-in-progress") == CONCURRENCY_CANCEL,
-            "ci.yml: only superseded pull-request runs are cancelled, never push runs",
-        )
-
-    # -- which jobs run on a push ------------------------------------------
-
-    def check_push_set(self, jobs: dict) -> None:
-        classified = set(ALWAYS_ON_JOBS) | set(PUSH_GATED_JOBS) | set(AGGREGATES) | set(PR_ONLY_JOBS) | set(DISABLED_JOBS)
-        for name in ALWAYS_ON_JOBS:
-            require(name in jobs, f"{name}: always-on job missing")
-            require("if" not in jobs[name], f"{name}: the always-on set cannot be conditioned on the event")
-        for name in PUSH_GATED_JOBS:
-            require(name in jobs, f"{name}: job missing")
-            require(jobs[name].get("if") == PUSH_GATE, f"{name}: must carry exactly `if: {PUSH_GATE}` (off pushes to agents)")
-        for table in (AGGREGATES, PR_ONLY_JOBS, DISABLED_JOBS):
-            for name, condition in table.items():
-                require(name in jobs, f"{name}: job missing")
-                require(jobs[name].get("if") == condition, f"{name}: must carry exactly `if: {condition}`")
-        off_push = set(PUSH_GATED_JOBS) | set(PR_ONLY_JOBS) | set(DISABLED_JOBS)
-        # Every remaining job must be off push through its dependencies: all
-        # of its `needs` are off push, and it does not override the skip with
-        # always()/!cancelled(). A new job without either lands here.
-        for name, job in jobs.items():
-            if name in classified:
-                continue
-            needs = [n for n in as_list(job.get("needs", []))]
-            require(needs, f"{name}: a job not in the always-on set must be off pushes to agents (`if: {PUSH_GATE}`) or depend only on jobs that are")
-            for need in needs:
-                require(need in off_push, f"{name}: depends on {need!r}, which runs on push, so it would run on every push to agents")
-            condition = job.get("if", "")
-            require(
-                "always()" not in condition and "cancelled()" not in condition,
-                f"{name}: `if: {condition}` would run it although its dependencies were skipped on push",
-            )
-            off_push.add(name)
 
     # -- the Rust tests gate script, executed ------------------------------
 
@@ -314,21 +271,19 @@ class Contract:
         require(set(as_list(gate["needs"])) == set(GATE_JOBS), "the integration legs and the platform leg feed the Rust tests gate")
         scripts = [item["run"] for item in gate["steps"] if "run" in item]
         require(len(scripts) == 1 and len(gate["steps"]) == 1, "rust-tests: one run step inspects the results")
+        require(gate.get("if") == "always()", "rust-tests: the gate inspects failed legs, so it runs under `if: always()`")
         script = scripts[0]
         green = {job: "success" for job in GATE_JOBS}
-        for event in ("pull_request", "merge_group", "workflow_dispatch", "push"):
+        for event in ("pull_request", "merge_group", "workflow_dispatch"):
             require(self.gate_exit(script, green, event) == 0, f"rust-tests: all legs green must pass on {event}")
             for job in GATE_JOBS:
                 for result in RESULTS:
                     if result == "success":
                         continue
                     outcome = dict(green, **{job: result})
-                    # The platform leg is off push (PUSH_GATED_JOBS), so on a
-                    # push the gate accepts it as skipped, and only there.
-                    expected = 0 if (event == "push" and job == "commercial-platform-pg" and result == "skipped") else 1
                     require(
-                        self.gate_exit(script, outcome, event) == expected,
-                        f"rust-tests: on {event} with {job}={result} the gate must exit {expected}",
+                        self.gate_exit(script, outcome, event) == 1,
+                        f"rust-tests: on {event} with {job}={result} the gate must fail",
                     )
 
     # -- the shard matrix, generated ---------------------------------------
@@ -674,8 +629,8 @@ class Contract:
             )
 
     def check_deploys_and_skip_records(self) -> None:
-        """Pushes to `agents` must not start site deploys, and the isolation job's
-        skip records must reach the artifact it uploads."""
+        """A hand-dispatched CI run on `agents` must not start a site deploy, and
+        the isolation job's skip records must reach the artifact it uploads."""
         deploy = self.load("deploy-sites.yml")
         run = deploy["on"].get("workflow_run")
         require(isinstance(run, dict), "deploy-sites.yml: workflow_run trigger missing")
@@ -694,12 +649,11 @@ class Contract:
                 "test-sandboxed-session-suites-linux: must not clean skip records — it runs after test-sandbox-isolation in the same job")
 
     def run(self) -> None:
-        ci = self.check_triggers("ci.yml", push=["agents"], pull_request=["dev", "agents"])
-        self.check_triggers("nix-ci.yml", push=["dev"], pull_request=["dev", "agents"])
-        self.check_triggers("durable-ha-ci.yml", push=None, pull_request=["dev", "agents"])
-        self.check_concurrency(ci)
+        self.check_policy()
+        ci = self.check_triggers("ci.yml", push=None, pull_request=["dev"])
+        self.check_triggers("nix-ci.yml", push=["dev"], pull_request=["dev"])
+        self.check_triggers("durable-ha-ci.yml", push=None, pull_request=["dev"])
         jobs = ci["jobs"]
-        self.check_push_set(jobs)
         self.check_lint(jobs)
         self.check_shards(jobs)
         self.check_isolation(jobs)
@@ -710,6 +664,78 @@ class Contract:
         self.check_cgroup_wrapper()
         self.check_prereqs()
         self.check_deploys_and_skip_records()
+
+
+def branch_glob(pattern: str) -> re.Pattern[str]:
+    """GitHub's filter pattern syntax: `*` (not `/`), `**`, `?` and `+` on the
+    preceding character, `[...]` classes, `\\` escapes."""
+    out = []
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+            continue
+        if c == "*":
+            out.append("[^/]*")
+        elif c in "?+":
+            out.append(c)
+        elif c == "[":
+            close = pattern.find("]", i + 1)
+            require(close != -1, f"unterminated character class in branch filter {pattern!r}")
+            out.append(pattern[i:close + 1])
+            i = close + 1
+            continue
+        elif c == "\\" and i + 1 < len(pattern):
+            out.append(re.escape(pattern[i + 1]))
+            i += 2
+            continue
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return re.compile("".join(out))
+
+
+def filter_matches(patterns, branch: str) -> bool:
+    """`branches:` semantics: ordered, a later `!pattern` un-matches."""
+    matched = False
+    for pattern in as_list(patterns):
+        if pattern.startswith("!"):
+            if branch_glob(pattern[1:]).fullmatch(branch):
+                matched = False
+        elif branch_glob(pattern).fullmatch(branch):
+            matched = True
+    return matched
+
+
+def triggers_on_branch(on, event: str, branch: str) -> bool:
+    """Whether `on` starts a run for `event` on (push) / into (pull request) `branch`.
+
+    Path filters are deliberately ignored: a path-filtered trigger still runs on
+    the branch whenever the paths change.
+    """
+    if isinstance(on, str):
+        return on == event
+    if isinstance(on, list):
+        return event in on
+    require(isinstance(on, dict), f"unsupported `on` shape: {on!r}")
+    if event not in on:
+        return False
+    config = on[event]
+    if not isinstance(config, dict):
+        return True  # `push:` / `pull_request:` with no filter: every branch
+    require(
+        not ("branches" in config and "branches-ignore" in config),
+        f"{event}: `branches` and `branches-ignore` cannot be combined",
+    )
+    if "branches" in config:
+        return filter_matches(config["branches"], branch)
+    if "branches-ignore" in config:
+        return not any(branch_glob(pattern).fullmatch(branch) for pattern in as_list(config["branches-ignore"]))
+    if event == "push" and ("tags" in config or "tags-ignore" in config):
+        return False  # a tags-only push filter matches no branch push
+    return True
 
 
 def scratch_parent(root: Path) -> Path:
@@ -732,7 +758,7 @@ def main(argv: list[str]) -> None:
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="repository root to check (default: this checkout)")
     args = parser.parse_args(argv)
     check(args.root.resolve(), args.just)
-    print("agents-branch triggers, push set, concurrency, gate semantics, shard matrix, integration steps, scripts and Just recipes verified")
+    print("no CI on agents, promotion-PR triggers, gate semantics, shard matrix, integration steps, scripts and Just recipes verified")
 
 
 if __name__ == "__main__":

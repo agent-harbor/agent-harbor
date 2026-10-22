@@ -4,7 +4,8 @@
  *
  * Account-Limits-Dashboard AL5 — the `/portal/account-limits` route's data
  * flow: the sign-in notice on `401 data-auth-required`, the live stream, the
- * 60 s polling fallback and reopening a stream the browser gave up on.
+ * 60 s polling fallback and reopening a stream the browser gave up on; and
+ * (AL7) the card a `#<account_id>` fragment names.
  *
  * The real route, view model, component and REST client run in jsdom; only
  * the two browser boundaries are replaced. Mock justification: `fetch` is a
@@ -12,13 +13,15 @@
  * does not implement) is a fake the test drives, because what is under test
  * is how the page reacts to a stream that delivers, drops or is refused, and
  * to the passage of 60 s — states a real server cannot be made to produce on
- * cue, and time a unit test cannot wait out. The real server, stream and
- * sign-in are exercised end to end by
+ * cue, and time a unit test cannot wait out. jsdom lays nothing out, so the
+ * AL7 fragment test records `scrollIntoView` calls rather than scrolling.
+ * The real server, stream and sign-in are exercised end to end by
  * `webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts`.
  * Every account name and device id is an invented fixture.
  */
 
 import { MetaProvider } from '@solidjs/meta';
+import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { cleanup, render, screen } from '@solidjs/testing-library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
@@ -129,11 +132,21 @@ async function settle(): Promise<void> {
   await vi.advanceTimersByTimeAsync(0);
 }
 
-function renderPage(): void {
+/** Render the route at `path` (which may carry a `#<account_id>` fragment). */
+function renderPage(path = '/'): void {
+  const history = createMemoryHistory();
+  history.set({ value: path });
   render(() => (
-    <MetaProvider>
-      <PortalAccountLimitsPage />
-    </MetaProvider>
+    <MemoryRouter history={history}>
+      <Route
+        path="/"
+        component={() => (
+          <MetaProvider>
+            <PortalAccountLimitsPage />
+          </MetaProvider>
+        )}
+      />
+    </MemoryRouter>
   ));
 }
 
@@ -274,5 +287,40 @@ describe('the account limits page', () => {
 
     await vi.advanceTimersByTimeAsync(3 * POLL_MS);
     expect(listCalls).toBe(2);
+  });
+
+  it('marks and scrolls to the card a `#<account_id>` fragment names (AL7)', async () => {
+    // jsdom lays nothing out and has no `scrollIntoView`; the spy records
+    // which element the page asked the browser to bring into view.
+    const scrolled: Element[] = [];
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolled.push(this);
+    };
+    try {
+      answer = () =>
+        json(200, {
+          now_ms: Date.now(),
+          accounts: [account(), { ...account(), account_id: 'claude:work-b', name: 'work-b' }],
+        });
+      renderPage('/#claude%3Awork-b');
+      await settle();
+
+      const target = screen.getByTestId('account-limits-card-claude-work-b');
+      expect(target.id).toBe('claude:work-b');
+      expect(target.getAttribute('data-focused')).toBe('true');
+      expect(
+        screen.getByTestId('account-limits-card-claude-work-a').getAttribute('data-focused'),
+      ).toBeNull();
+      expect(scrolled).toEqual([target]);
+      expect(document.activeElement).toBe(target);
+
+      // The one-second ticks re-render the page; it does not scroll again.
+      await vi.advanceTimersByTimeAsync(3_000);
+      await settle();
+      expect(scrolled).toHaveLength(1);
+    } finally {
+      Element.prototype.scrollIntoView = original;
+    }
   });
 });

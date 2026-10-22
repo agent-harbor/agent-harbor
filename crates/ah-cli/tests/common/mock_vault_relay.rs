@@ -39,13 +39,18 @@ struct StoredObject {
 struct MockState {
     /// object_id -> stored object. Shared by every device (one user).
     objects: Arc<Mutex<BTreeMap<String, StoredObject>>>,
+    /// The LLM proxy registration `GET /api/v1/llm-proxy/registration`
+    /// answers (`404` while unset).
+    registration: Arc<Mutex<Option<Value>>>,
 }
 
 /// A running relay; [`MockVaultRelay::stop`] shuts it down.
 pub struct MockVaultRelay {
     /// `http://127.0.0.1:<port>`, the value to pass as `--server`.
     pub base_url: String,
+    #[allow(dead_code)] // read by `stop`, which not every suite calls
     handle: JoinHandle<()>,
+    state: MockState,
 }
 
 impl MockVaultRelay {
@@ -55,17 +60,58 @@ impl MockVaultRelay {
         let app = Router::new()
             .route("/api/v1/vault/objects", get(list_objects))
             .route("/api/v1/vault/objects/:id", put(put_object).get(get_object))
-            .with_state(state);
+            .route("/api/v1/llm-proxy/registration", get(get_registration))
+            .with_state(state.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock vault relay");
         let base_url = format!("http://{}", listener.local_addr().expect("relay addr"));
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve mock vault relay");
         });
-        Self { base_url, handle }
+        Self {
+            base_url,
+            handle,
+            state,
+        }
+    }
+
+    /// Answer `GET /api/v1/llm-proxy/registration` with `registration`.
+    #[allow(dead_code)]
+    pub fn set_registration(&self, registration: Value) {
+        *self.state.registration.lock().expect("lock") = Some(registration);
+    }
+
+    /// Every stored object: id to `(version, ciphertext)` exactly as the
+    /// relay holds it.
+    #[allow(dead_code)]
+    pub fn stored_objects(&self) -> BTreeMap<String, (i64, String)> {
+        self.state
+            .objects
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|(id, object)| (id.clone(), (object.version, object.ciphertext.clone())))
+            .collect()
+    }
+
+    /// Act as a malicious relay replaying an old object: store `ciphertext`
+    /// under `id` at a version above the current one (the relay does not
+    /// authenticate versions, so a device's pull installs it).
+    #[allow(dead_code)]
+    pub fn replay_object(&self, id: &str, ciphertext: String) {
+        let mut objects = self.state.objects.lock().expect("lock");
+        let version = objects.get(id).map_or(1, |object| object.version + 1);
+        objects.insert(
+            id.to_string(),
+            StoredObject {
+                version,
+                ciphertext,
+            },
+        );
     }
 
     /// Stop serving.
+    #[allow(dead_code)]
     pub async fn stop(self) {
         self.handle.abort();
         let _ = self.handle.await;
@@ -147,6 +193,17 @@ async fn get_object(
         )
             .into_response(),
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+/// `GET /api/v1/llm-proxy/registration` (a user session).
+async fn get_registration(State(state): State<MockState>, headers: HeaderMap) -> Response {
+    if let Some(resp) = bearer_rejection(&headers) {
+        return resp;
+    }
+    match state.registration.lock().expect("lock").clone() {
+        Some(registration) => (StatusCode::OK, Json(registration)).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),
     }
 }
 

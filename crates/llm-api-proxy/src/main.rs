@@ -1468,6 +1468,10 @@ impl std::str::FromStr for TokenVerifierSpec {
     }
 }
 
+/// How often `serve-remote` re-reads its registry for changes of the held
+/// logins it reports, when `--ca-watch-interval` is 0.
+const CUSTODY_WATCH_INTERVAL: Duration = Duration::from_secs(5);
+
 /// A duration flag where 0 means "off".
 fn optional_interval(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
@@ -1561,6 +1565,10 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         .with_refresh_endpoints(refresh_endpoints);
     let credentials_config = credentials.load_config()?;
     let credentials = Arc::new(credentials);
+    // Mark the store this proxy serves, so `ah credentials add` / `import` /
+    // `pull` on this host take rotating logins into custody there
+    // (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host).
+    llm_api_proxy::remote::mark_store(&credentials_config).await;
     tracing::info!(
         registry = %credentials_config
             .storage_dir()
@@ -1597,7 +1605,27 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
             (None, None) => return Err("serve-remote needs a --public-name".into()),
         };
         tracing::info!(%advertised, "pushing the CA fingerprint report to the Agent Harbor server");
-        server.set_ca_change_sink(RegistrationPusher::start(client, advertised));
+        let tracker = Arc::new(llm_api_proxy::remote::CustodyTracker::new());
+        let custody = tracker.snapshot(&credentials_config).await;
+        let pusher = RegistrationPusher::start(client, advertised, custody);
+        server.set_ca_change_sink(pusher.clone());
+        // Push again when a held login is added or removed or its state
+        // changes (`specs/Remote-LLM-Proxy.md` § Sync of held logins). The
+        // registry and its configuration are re-read on every check, as for
+        // every connection.
+        let interval = optional_interval(args.ca_watch_interval).unwrap_or(CUSTODY_WATCH_INTERVAL);
+        let credentials = credentials.clone();
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(interval);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let Ok(config) = credentials.load_config() else {
+                    continue;
+                };
+                pusher.custody_changed(tracker.snapshot(&config).await);
+            }
+        });
     }
     let metadata = server.ca_metadata();
     tracing::info!(

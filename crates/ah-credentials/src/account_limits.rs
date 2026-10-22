@@ -36,8 +36,9 @@ use crate::types::{Account, AccountRegistry, RateLimitInfo};
 pub mod facts;
 
 pub use facts::{
-    BrowserSessionMetadata, CredentialMetadata, StoredCredentialMetadata, derive_credential_facts,
-    derive_registry_credential_facts, read_credential_metadata, read_factor_metadata, same_facts,
+    BrowserSessionMetadata, CredentialMetadata, MAX_COOKIE_ORIGINS, StoredCookieSummary,
+    StoredCredentialMetadata, derive_credential_facts, derive_registry_credential_facts,
+    read_credential_metadata, read_factor_metadata, same_facts,
 };
 
 /// `source_detail` of every imported observation: the registry file it came

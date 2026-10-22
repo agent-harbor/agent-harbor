@@ -34,6 +34,7 @@ We'll aim to collect the following information for all agent types supported by 
 - Amp
 - Groq Code CLI
 - Grok Build CLI
+- Muse Code
 
 # <Agent Tool> — Integration Notes
 

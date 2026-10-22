@@ -1,258 +1,98 @@
+---
+title: Fleet Quick Start
+description: Connect your workstations, servers, and VMs into a unified Agent Harbor fleet in minutes using ah login.
+---
+
+import { Callout } from 'nextra/components';
+
 # Fleet Quick Start
 
-<Callout type="warning">
-  **Coming Soon** — Fleet orchestration is under active development and not yet functional
-  end-to-end. The APIs, CLI flags, and configuration formats described here reflect the planned
-  design and will change before release.
-</Callout>
+Get up and running with a multi-machine Agent Harbor fleet in minutes.
 
-Get up and running with Agent Harbor's fleet architecture in minutes. This guide walks you through setting up an access point, enrolling followers, and running your first cross-platform command.
+---
 
-## Prerequisites
+## 1. Enlist Your Machines with `ah login` (Recommended)
 
-- Agent Harbor CLI (`ah`) installed
-- For VM fleets: SSH access to target machines
-- For container fleets: Docker or Podman
+The fastest way to build a multi-host fleet is simply to install Agent Harbor and sign in on each of your machines (macOS laptop, Linux workstation, Windows desktop, or cloud VM).
 
-## Local Development Setup
-
-The fastest way to try the fleet architecture is with local processes.
-
-### 1. Start the Access Point
+On first use, running `ah` (or opening the Desktop App) automatically starts the onboarding wizard, which runs `ah login` as one of its first steps:
 
 ```bash
-# Start access point with fleet services enabled
-ah agent access-point \
-  --fleet-listen 127.0.0.1:4433 \
-  --fleet-name local-dev \
-  --fleet-config examples/fleet-local-dev.toml
+ah login
 ```
 
-### 2. Enroll Followers
+On every machine where you log in, Agent Harbor automatically:
 
-In separate terminals, enroll two followers:
+1. **Authenticates your session** with `agent-harbor.com` (or your self-hosted server via `ah login --server https://harbor.yourcompany.com`).
+2. **Pulls down your existing account data and synced encrypted credentials**, so onboarding skips importing agent credentials that are already in your account.
+3. **Enlists the machine as an executor in your account** over mutually authenticated mTLS QUIC.
+
+### Verify Your Enlisted Executors
+
+From any machine (or the Web UI / Desktop App / TUI), inspect your connected fleet:
 
 ```bash
-# Terminal 2: First follower
-ah agent enroll \
-  --remote-server https://127.0.0.1:4433 \
-  --name worker-1 \
-  --os linux \
-  --tag role=primary
-
-# Terminal 3: Second follower
-ah agent enroll \
-  --remote-server https://127.0.0.1:4433 \
-  --name worker-2 \
-  --os linux \
-  --tag role=secondary
+ah executors list
 ```
 
-### 3. Verify Fleet
+Example output:
 
-Check that followers are enrolled:
+```text
+NAME            OS       ARCH     STATUS   LABELS
+mac-m4      macos    aarch64  online   os=macos,arch=arm64
+linux-zen4      linux    x86_64   online   os=linux,arch=x86_64,gpu=rtx4090
+win-workstation windows  x86_64   online   os=windows,arch=x86_64
+```
+
+### Dispatch Tasks Across Your Fleet
+
+Launch agent sessions on a specific host or let Agent Harbor schedule work onto any machine matching your OS/hardware requirements:
 
 ```bash
-ah agent followers list
+# Run on a specific executor by name
+ah claude --executor linux-zen4 --branch feat/simd "Optimize the AVX-512 parser and run benchmarks"
+
+# Route automatically by OS or capability requirement
+ah codex --requires os=windows "Fix the Windows path normalizer and run cargo test"
+ah agy --requires os=macos,arch=arm64 "Verify the macOS app bundle signature"
 ```
 
-Output:
+---
 
-```
-Fleet: local-dev
-Enrolled followers: 2
+## 2. Self-Hosted Hub & Headless Server Provisioning
 
-NAME       OS     STATUS   TAGS
-worker-1   linux  ready    role=primary
-worker-2   linux  ready    role=secondary
-```
-
-### 4. Run Commands
-
-Execute a command on all followers:
+If you run a self-hosted Agent Harbor server (`ah server start`) or manage headless build servers without interactive user logins:
 
 ```bash
-ah agent followers run --all -- echo "Hello from fleet"
+# 1. Start a self-hosted hub
+ah server start --host 0.0.0.0 --port 8080
+
+# 2. Log in from your workstation
+ah login --server https://harbor.yourcompany.com
+
+# 3. (Optional) Mint a bootstrap token for a headless build server
+ah executors mint-token --name build-linux-01 --labels os=linux,arch=x86_64
+
+# 4. On build-linux-01: install the systemd / launchd / Windows executor service
+sudo ah enroll install --token <enrolment-token> --server https://harbor.yourcompany.com
 ```
 
-Output:
+---
 
-```json
-{
-  "session": { "id": "sess-abc123", "fleet": "local-dev" },
-  "results": [
-    { "host": "worker-1", "exit_code": 0, "stdout": "Hello from fleet\n" },
-    { "host": "worker-2", "exit_code": 0, "stdout": "Hello from fleet\n" }
-  ]
-}
-```
+## 3. Running Synchronized Multi-OS Commands
 
-## Container Fleet Setup
-
-For isolated testing, use containers.
-
-### 1. Create docker-compose.yml
-
-```yaml
-version: '3.8'
-services:
-  access-point:
-    image: agent-harbor:latest
-    command: >
-      ah agent access-point
-      --fleet-listen 0.0.0.0:4433
-      --fleet-name container-fleet
-    ports:
-      - '4433:4433'
-
-  worker-1:
-    image: agent-harbor:latest
-    command: >
-      ah agent enroll
-      --remote-server https://access-point:4433
-      --name worker-1
-      --os linux
-      --real-exec
-    depends_on:
-      - access-point
-
-  worker-2:
-    image: agent-harbor:latest
-    command: >
-      ah agent enroll
-      --remote-server https://access-point:4433
-      --name worker-2
-      --os linux
-      --real-exec
-    depends_on:
-      - access-point
-```
-
-### 2. Start the Fleet
+When testing a repository across multiple operating systems simultaneously, use `sync-fence` and `followers run`:
 
 ```bash
-docker-compose up -d
-```
+# Sync the current copy-on-write snapshot and run tests across all platforms
+ah agent followers run --all --fence -- pytest -q
 
-### 3. Run Commands
-
-```bash
-docker exec access-point ah agent followers run --all -- uname -a
-```
-
-## VM Fleet Setup
-
-For cross-platform testing with real VMs.
-
-### 1. Configure Fleet
-
-Create `fleet.toml`:
-
-```toml
-[fleet]
-name = "cross-platform"
-concurrency = 3
-connect-timeout-secs = 30
-
-[[vms]]
-name = "linux-vm"
-hostname = "192.168.1.100"
-username = "agent"
-port = 22
-os = "linux"
-workspace = "~/workspace"
-
-[[vms]]
-name = "macos-vm"
-hostname = "192.168.1.101"
-username = "agent"
-port = 22
-os = "macos"
-workspace = "~/workspace"
-```
-
-### 2. Verify Connectivity
-
-```bash
-ah-fleet-orchestrator verify --config fleet.toml
-```
-
-### 3. Provision VMs
-
-```bash
-ah-fleet-orchestrator provision --config fleet.toml
-```
-
-This installs Nix and required tools on each VM.
-
-### 4. Sync and Build
-
-```bash
-ah-fleet-orchestrator full --config fleet.toml
-```
-
-## Targeting Specific Hosts
-
-### By Tag
-
-```bash
-# Run only on Linux hosts
+# Or target a specific OS tag
 ah agent followers run --tag os=linux -- cargo test
-
-# Run on primary role hosts
-ah agent followers run --tag role=primary -- npm test
-```
-
-### By Name
-
-```bash
-ah agent followers run --host worker-1 -- echo "Only on worker-1"
-```
-
-### All Hosts
-
-```bash
-ah agent followers run --all -- make test
-```
-
-## Sync Fence
-
-Before running tests, sync local changes to all followers:
-
-```bash
-# Sync changes
-ah agent followers sync-fence
-
-# Then run tests
-ah agent followers run --all -- pytest
-```
-
-Or combine with the `--fence` flag:
-
-```bash
-ah agent followers run --all --fence -- pytest
-```
-
-## JSON Output
-
-For programmatic use, add `--json`:
-
-```bash
-ah agent followers list --json
-ah agent followers run --all --json -- echo test
 ```
 
 ## Next Steps
 
-- [Multi-OS Testing Guide](/guides/workflows/multi-os-testing) - Detailed architecture and advanced usage
-- [Fleet Configuration Reference](/reference/fleet-config) - All configuration options
-- [Troubleshooting](/guides/troubleshooting/fleet) - Common issues and solutions
-
-## Example Configurations
-
-Pre-built configurations are available in the `examples/` directory:
-
-- `fleet-local-dev.toml` - Local development with mock execution
-- `fleet-container.toml` - Docker/Podman containerized fleet
-- `fleet-cross-platform.toml` - Linux and macOS VMs
-- `fleet-two-linux-vms.toml` - Simple two-VM Linux setup
+- [Multi-Host Fleet, Cloud VMs & Self-Hosting](/features/fleet-and-cloud) — Cloud VM auto-scaling (AWS, GCP, Azure, Hetzner, DigitalOcean, OCI, Kubernetes) and self-hosting details.
+- [Multi-OS Testing Guide](/guides/workflows/multi-os-testing) — Running parallel cross-platform test suites and collecting build artifacts.
+- [Headless PKI & Enterprise Enrollment](/guides/workflows/enrollment) — Configuring SPIFFE/SPIRE, HashiCorp Vault, or custom X.509 certificates for headless infrastructure.

@@ -1,0 +1,51 @@
+---
+title: Customizable Workspace & Task UI
+description: Customize the WebUI and TUI of every workspace or individual task using portable extensions (--with), workspace panels, and agent-authored UI adapters.
+---
+
+import { Callout } from 'nextra/components';
+
+# Customizable Workspace & Task UI
+
+Different projects—and even individual tasks—benefit from tailored dashboards, domain-specific status panels, and custom verification views. Agent Harbor provides rich extensibility points (`--with` extensions, the **Plugin Framework**, and per-task UI adapters) that allow the UI of every workspace or an individual task to be customized by humans or **by the agents themselves**.
+
+---
+
+## One Rendering Model Across WebUI and TUI
+
+Agent Harbor's UI extensibility is designed around a unified **box** composition model that works across both graphical and terminal control surfaces:
+
+- **WebUI Surfaces**: Extensions contribute live-updating **HTML fragments** rendered inside sandboxed, host-positioned layout regions (**boxes**).
+- **Terminal TUI Surfaces (`ah` / `ah tui`)**: The same extensions render **ANSI terminal frames** into corresponding TUI panes.
+- **Host-Owned Layout & Security Isolation**: Agent Harbor owns the surface layout, theme tokens, and security boundaries. Plugins run in an isolated out-of-process extension host so custom UI components can never crash the daemon or access unauthorized secrets.
+
+---
+
+## Customizing Workspaces with Portable Extensions (`--with`)
+
+An **Extension** is a versioned bundle declared once and shared across machines, workspaces, and agents. A single extension can package:
+
+1. **Workspace & Analytics UI Panels**: Custom boxes for CI health, test coverage matrices, deployment pipelines, financial/token spend ledgers, or issue trackers.
+2. **Agent Skills & Prompt Libraries**: Automatically translated at launch into each agent's native format (`SKILL.md`, `CLAUDE.md`, `.cursor/`, Codex `config.toml`).
+3. **MCP Servers & Vault Credentials**: Wired automatically with scoped secrets from your encrypted credential vault.
+
+```bash
+# Configure default extensions for a workspace or attach them per task
+ah claude \
+  --with gh:metacraft-labs/rust-ci-matrix-ui \
+  --with gh:metacraft-labs/figma-wireframing \
+  "Update the checkout flow and verify visual diffs in the task panel"
+```
+
+### Composable Service Interfaces
+
+Plugins can expose and consume typed, versioned **service interfaces**. For example, an abstract _CI & PR Status_ workspace panel consumes a generic forge interface provided by interchangeable GitHub, GitLab, or Linear plugins—while each provider plugin keeps its own credentials and network egress strictly isolated.
+
+---
+
+## Agent-Customized Task UIs
+
+Because task UI panels and workspace extensions are declared through workspace files and structured extension manifests, **agents can customize the UI of the very task they are working on**:
+
+- **Task-Specific Verification Panels**: An agent implementing a parser benchmark or UI animation can attach a live benchmark chart, flame-graph viewer, or side-by-side screenshot diff panel directly to its task view in the WebUI and TUI.
+- **Interactive Approval & Review Cards**: Workflow agents (`ah spec`, `ah plan`, `ah review`) render structured feature-map trees, milestone dependency graphs, and multi-vendor review matrices directly in the task UI so you can inspect and steer campaigns at a glance.

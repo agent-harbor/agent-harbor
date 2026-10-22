@@ -5,8 +5,10 @@
 //!
 //! A *data endpoint* serves the content of a sensitive data source: today
 //! `/api/v1/chat-history/*`, which serves the `llm-chat-history` and
-//! `session-history` sources, and `/api/v1/account-limits/*`, which serves
-//! the `account-limits` source. On a single-user daemon every other REST route
+//! `session-history` sources, `/api/v1/account-limits/*`, which serves the
+//! `account-limits` source, and the reads (`GET`, `HEAD`) of
+//! `/api/v1/credentials/*`, which serve the same source (the credential
+//! registry's accounts). On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
 //! configured; data endpoints never do (SDS-AREQ5). They accept:
 //!
@@ -84,22 +86,41 @@ pub const MAX_OUTSTANDING_UI_SECRETS: usize = 4096;
 const BOTH_HISTORY_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
 const ACCOUNT_LIMITS_SOURCES: &[&str] = &[ACCOUNT_LIMITS_SOURCE];
 
-/// The data sources a REST path serves, when it is a data endpoint.
+/// The data sources a `method` request to a REST path serves, when it is a
+/// data endpoint.
 ///
 /// The unified history endpoint serves both history sources, so a session
 /// token must list both until SDS8 splits per-source views
 /// (`specs/Sensitive-Data-Sources.md`). The account limits tree serves the
-/// `account-limits` source (`specs/Account-Limits-Dashboard.md`, AL3). Future
-/// source endpoints register here.
-pub fn data_endpoint_sources(path: &str) -> Option<&'static [&'static str]> {
+/// `account-limits` source (`specs/Account-Limits-Dashboard.md`, AL3).
+///
+/// The credentials tree is a data endpoint for its reads only (`GET`, `HEAD`):
+/// since AL7 they list the daemon's credential registry (account names, kinds,
+/// expiry, factor labels, browser-session origins and each account's
+/// `limits_summary`), the same accounts `/api/v1/account-limits` serves, so they
+/// serve the same `account-limits` source rather than a second source that
+/// would grant the same names. Its other methods are the Credential-Automation
+/// M12 actions, which keep the tenant middleware's owner model (the daemon's
+/// registry-backed provider refuses them all), so they are not data endpoints.
+///
+/// Future source endpoints register here.
+pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'static str]> {
+    /// Trees that are data endpoints for every method.
     const TREES: [(&str, &[&str]); 2] = [
         ("/api/v1/chat-history", BOTH_HISTORY_SOURCES),
         ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
     ];
-    TREES.iter().find_map(|(prefix, sources)| {
-        let rest = path.strip_prefix(prefix)?;
-        (rest.is_empty() || rest.starts_with('/')).then_some(*sources)
-    })
+    /// Trees that are data endpoints for `GET` and `HEAD` only.
+    const READ_ONLY_TREES: [(&str, &[&str]); 1] = [("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES)];
+    let under = |prefix: &str| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let read = matches!(*method, Method::GET | Method::HEAD);
+    TREES
+        .iter()
+        .chain(READ_ONLY_TREES.iter().filter(|_| read))
+        .find_map(|(prefix, sources)| under(prefix).then_some(*sources))
 }
 
 /// The prefix of the routes only a human UI may call (SDS6): step-up and the
@@ -595,7 +616,7 @@ pub async fn data_endpoint_auth_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
-    let Some(required) = data_endpoint_sources(&path) else {
+    let Some(required) = data_endpoint_sources(req.method(), &path) else {
         if matches!(
             presented_credential(req.headers()),
             Presented::SessionToken(_)
@@ -670,13 +691,19 @@ pub async fn data_endpoint_auth_middleware(
 /// Insert the tenant-zero context for a principal this layer authenticated,
 /// so the tenant middleware's unauthenticated fallback is never what admits
 /// the request.
+///
+/// The principal's `user_id` is the cooperative `X-User-Id` attribution, as
+/// the tenant middleware's single-user path carries it: the credentials reads
+/// (Account-Limits-Dashboard AL7) keep the Credential-Automation M12 owner
+/// scoping, which is by that id. It is a hint, never a credential.
 fn insert_single_user_context(req: &mut Request, principal: &DataPrincipal) {
     let owner = matches!(principal, DataPrincipal::HumanUi { .. });
+    let user_id = crate::middleware::tenant::extract_user_id_header(req.headers());
     req.extensions_mut().insert(TenantContext::default());
     req.extensions_mut().insert(TeamContext::new(TenantContext::default(), None));
     req.extensions_mut().insert(RequestPrincipal::default());
     req.extensions_mut().insert(AuthenticatedTenantPrincipal {
-        user_id: None,
+        user_id,
         // The human UI acts as the deployment owner, like every single-user
         // caller; an agent session gets no org role.
         role: owner.then(|| "owner".to_string()),
@@ -756,7 +783,7 @@ pub async fn session_listener_gate(
 ) -> Response {
     let refusal = match presented_credential(req.headers()) {
         Presented::SessionToken(token) => {
-            if data_endpoint_sources(req.uri().path()).is_none() {
+            if data_endpoint_sources(req.method(), req.uri().path()).is_none() {
                 return ServerError::Forbidden(
                     "a session capability token is accepted only on data endpoints".to_string(),
                 )
@@ -911,7 +938,7 @@ mod tests {
             "/api/v1/chat-history/facets",
         ] {
             assert_eq!(
-                data_endpoint_sources(path),
+                data_endpoint_sources(&Method::GET, path),
                 Some(BOTH_HISTORY_SOURCES),
                 "{path}"
             );
@@ -923,7 +950,7 @@ mod tests {
             "/api/v2/chat-history/sessions",
             "/",
         ] {
-            assert_eq!(data_endpoint_sources(path), None, "{path}");
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
         }
     }
 
@@ -935,7 +962,7 @@ mod tests {
             "/api/v1/account-limits/claude%3Awork-a",
         ] {
             assert_eq!(
-                data_endpoint_sources(path),
+                data_endpoint_sources(&Method::GET, path),
                 Some(ACCOUNT_LIMITS_SOURCES),
                 "{path}"
             );
@@ -947,7 +974,54 @@ mod tests {
             "/account-limits",
             "/api/v2/account-limits",
         ] {
-            assert_eq!(data_endpoint_sources(path), None, "{path}");
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+        // Every method: the planned refresh `POST`s are data endpoints too.
+        assert_eq!(
+            data_endpoint_sources(&Method::POST, "/api/v1/account-limits/claude%3Awork-a"),
+            Some(ACCOUNT_LIMITS_SOURCES)
+        );
+    }
+
+    /// Account-Limits-Dashboard AL7: the credentials reads serve the registry's
+    /// accounts, so they are data endpoints of the `account-limits` source;
+    /// the M12 actions on the same paths are not.
+    #[test]
+    fn the_credentials_reads_are_data_endpoints_of_the_account_limits_source() {
+        let reads = [
+            "/api/v1/credentials",
+            "/api/v1/credentials/claude%3Awork-a",
+            "/api/v1/credentials/claude%3Awork-a/2fa",
+            "/api/v1/credentials/claude%3Awork-a/browser-session",
+        ];
+        for method in [Method::GET, Method::HEAD] {
+            for path in reads {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    Some(ACCOUNT_LIMITS_SOURCES),
+                    "{method} {path}"
+                );
+            }
+        }
+        for method in [Method::POST, Method::DELETE, Method::PUT, Method::PATCH] {
+            for path in reads.iter().copied().chain([
+                "/api/v1/credentials/claude%3Awork-a/verify",
+                "/api/v1/credentials/claude%3Awork-a/2fa/phone",
+            ]) {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    None,
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in [
+            "/api/v1/credentialsx",
+            "/api/v1/credential",
+            "/credentials",
+            "/api/v2/credentials",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
         }
     }
 

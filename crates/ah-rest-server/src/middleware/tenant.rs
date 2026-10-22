@@ -709,7 +709,7 @@ fn resolve_single_user_tenant_context(
 /// Extract and sanitize the cooperative `X-User-Id` attribution header. Returns
 /// the trimmed value, or `None` when the header is absent, non-text, or empty
 /// after trimming.
-fn extract_user_id_header(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_user_id_header(headers: &HeaderMap) -> Option<String> {
     headers
         .get(USER_ID_HEADER)
         .and_then(|value| value.to_str().ok())
