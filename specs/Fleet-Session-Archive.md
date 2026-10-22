@@ -544,9 +544,9 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     are never read as sessions and never counted as failures. Each is
     counted with the files left out, under the reason
     `not-a-session:<kind>`. The kinds are `workflow-journal` (Claude
-    Code), `search-index` (Grok) and `project-root-marker` (Gemini CLI). A Grok session directory that holds
-    a `summary.json` and no transcript is a session, and the audit reads its
-    summary. When the summary's message counts (`num_messages`,
+    Code), `search-index` (Grok) and `project-root-marker` (Gemini CLI).
+    A Grok session directory that holds a `summary.json` and no transcript
+    is a session, and the audit reads its summary. When the summary's message counts (`num_messages`,
     `num_chat_messages`) are zero, the session is `empty`, and its working
     directory decides whether it is test pollution. When they are not zero,
     the transcript is lost, and the session is the failure

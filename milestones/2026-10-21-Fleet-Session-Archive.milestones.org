@@ -1611,6 +1611,37 @@ Claude Code, Grok or Gemini discovery. =acb835e89= records defects of the
 web chat-history backfill of Grok and Gemini (the Electron listings), not
 of the native stores, so it does not overlap this round.
 
+*Review (adversarial pass).* Each fix was undone in place and its tests
+were shown to fail:
+- =non_session_store_file= returning nothing and
+  =grok_sessions_without_transcript= listing nothing: the 2 =class9_=
+  tests and 3 =store_layout= tests of =ah-agents= (all but one), and all
+  6 round-D tests of =ah-cli=, the integration test among them, failed.
+- Only the three call sites undone (the =discover_session_files_with=
+  classifier, =infer_agent_type_from_path=, =is_native_session_file=):
+  each one's own =class9_= test failed.
+The integration test checks the planted marker on stdout and stderr of
+both the JSON and the text report (=assert_no_content=). Path rules
+reviewed: the journal is matched only at exactly
+=workflows/<workflow>/journal.jsonl= with exact case; sub-agent
+transcripts there are still sessions. Tests added: a journal one level
+deeper and one named =Journal.jsonl= are not matched; Windows-separated
+paths (=cfg(windows)=); a journal named explicitly is read with =--agent=
+and not inferred without one, and the root-cause note above now says so.
+=read:transcript-missing= is a failure on purpose: a summary that counts
+messages with no transcript is data loss the archive cannot convert, and
+none was seen on the fleet, so FSA2's zero-failure goal is unaffected. A
+summary-only Grok session is =empty= like any other agent's empty
+session, with the same pollution rule. Fixed: a broken line in
+Fleet-Session-Archive.md §6. The round's survey reached remote hosts over
+SSH with a throw-away =known_hosts= that accepted host keys on first use;
+no host data or key file is in the repository. After rebasing onto
+=origin/agents= (=e3bf3fd31=, the AntiGravity stores, which also appended
+to =tests/session_file_audit.rs=; both tests kept): =ah-agents= 1629 of
+1637 (the 8 known), =ah-core= 808 of 808, the five =ah-cli= integration
+binaries 65 of 65, =ah-cli= lib filters 455 of 456 (the 1 known), clippy
+=-D warnings= on =ah-agents= and =ah-cli= clean.
+
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
 :status: in_progress
