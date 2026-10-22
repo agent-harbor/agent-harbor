@@ -1,0 +1,193 @@
+#+TITLE: One-Click Cloud Launchers Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 OSS Hub appliance image, /var/lib/ah volume layout, and ah server bootstrap-token
+  :last_updated: 2026-10-22
+  :current_milestone: M1
+  :executive_summary: Provide 1-click cloud marketplace launchers, pre-baked appliance images, and Terraform/IaC modules for deploying the self-hosted Agent Harbor OSS fleet hub across AWS, GCP, Azure, Hetzner Cloud, DigitalOcean, and Oracle Cloud, with automatic TLS provisioning, persistent /var/lib/ah block storage, and single-use bootstrap-token onboarding via ah login --server.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build a self-contained OSS fleet-hub appliance closure with a dedicated /var/lib/ah persistent data volume; add one-time initial admin bootstrap token generation (ah server bootstrap-token) and atomic redemption via ah login --server <url> --bootstrap-token <token>; automate HTTPS via ACME (Let's Encrypt) for public domains and fingerprint-pinned internal CA certificates for raw IP / tailnet deployments; ship validated 1-click launch templates and Terraform modules for AWS, GCP, Azure, Hetzner Cloud, DigitalOcean, and Oracle Cloud (OCI).
+  :related_specs: [[file:../specs/One-Click-Cloud-Launchers.md][One-Click-Cloud-Launchers.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]], [[file:../specs/Cloud-VM-Bootstrap-Wire.md][Cloud-VM-Bootstrap-Wire.md]], [[file:../specs/CLI/login.md][CLI/login.md]], [[file:../specs/CLI/server.md][CLI/server.md]]
+  :END:
+
+  All cloud launcher artifacts target the self-hosted Agent Harbor OSS edition
+  (single-user / single-organization fleet hub mode) defined in
+  Self-Hosted-Fleet.md.
+
+* Milestones
+
+** M0: Plan committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] Author =specs/One-Click-Cloud-Launchers.md= specifying the 6-provider 1-click cloud launcher architecture, persistent =/var/lib/ah= volume layout, automatic TLS modes, and =ah server bootstrap-token= onboarding flow.
+    - [X] Author =milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org= with testable milestones M0 through M6.
+
+*** Verification
+    - test_name: git status
+      description: The spec and milestones file exist and pass the milestone and markdown linters
+      status: passing
+
+** M1: Base OSS Hub appliance module, persistent /var/lib/ah volume layout, and ah server bootstrap-token
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Extend =nix/nixos-modules/ah-fleet-hub.nix= and systemd packaging units to enforce the =/var/lib/ah= directory hierarchy (=config/=, =identity/=, =bootstrap/=, =api-keys/=, =db/=, =recordings/=, =vault/=, =acme/=) with =RequiresMountsFor=/var/lib/ah= and selectable =sqlite= (WAL + hourly zstd backup) or =postgresql= (=ah-postgresql.nix=) backend.
+    - [ ] Implement =ah server bootstrap-token= in =crates/ah-cli= and =POST /api/v1/auth/bootstrap-token/redeem= in =crates/ah-rest-server=, storing only the SHA-256 verifier hash on disk and atomically minting the owner's durable API key while shredding the bootstrap token on first redemption (=410 Gone= on replay).
+    - [ ] Extend =ah login --server <url> --bootstrap-token <token>= to redeem the bootstrap token, write the =[servers.<name>]= catalog entry, store the exchanged session, and self-enroll the local workstation executor.
+
+*** Verification
+    - test_name: test_oss_bootstrap_token_init_and_single_use_redeem
+      file: crates/ah-rest-server/tests/oss_bootstrap_token.rs
+      description: Redeeming a bootstrap token once returns a durable API key and JWT session; a second redemption attempt returns 410 Gone; wrong tokens return 401
+      status: pending
+    - test_name: test_login_with_bootstrap_token_enrolls_workstation
+      file: crates/ah-cli/tests/login_bootstrap_token_e2e.rs
+      description: ah login --server <url> --bootstrap-token <token> redeems the token, saves the server catalog entry, and self-enrolls the local daemon
+      status: pending
+
+*** Implementation Details
+    - Keep the plaintext bootstrap token only in tmpfs (=/run/ah-bootstrap/initial-token=, mode =0600=) for =sudo ah server bootstrap-token= inspection and unlink both the tmpfs file and =/var/lib/ah/bootstrap/bootstrap-token.hash= in the redemption transaction.
+
+*** Key Source Files
+    - nix/nixos-modules/ah-fleet-hub.nix
+    - crates/ah-rest-server/src/handlers/api_key_session.rs
+    - crates/ah-cli/src/main.rs
+
+** M2: Automatic TLS provisioning (ACME and IP/tailnet internal CA with fingerprint pinning)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Extend =nix/nixos-modules/ah-load-balancer.nix= and first-boot configuration to support =tls_mode = "acme"= (Let's Encrypt HTTP-01 / TLS-ALPN-01 when =AH_PUBLIC_DOMAIN= is set), =tls_mode = "internal-ca"= (auto-generated root CA + IP/hostname SAN leaf certificate when no domain is set), and =tls_mode = "custom"=.
+    - [ ] Embed the internal CA SPKI SHA-256 fingerprint suffix (=_fp_<sha256>=) into the generated bootstrap token when running in =internal-ca= mode, and teach =ah login --bootstrap-token= to verify and pin the server's CA certificate on first connection.
+
+*** Verification
+    - test_name: test_bootstrap_token_tls_fingerprint_pinning_on_ip_endpoint
+      file: crates/ah-cli/tests/login_bootstrap_token_e2e.rs
+      description: ah login against an HTTPS server using an internal-ca certificate succeeds when the _fp_<sha256> suffix matches and fails closed on a mismatched certificate fingerprint
+      status: pending
+
+*** Implementation Details
+    - Persist the trusted CA certificate under =~/.config/agent-harbor/certs/<server-name>.crt= and reference it in the =[servers.<name>]= catalog entry so all subsequent =ah= CLI and daemon QUIC/REST connections verify TLS cleanly.
+
+*** Key Source Files
+    - nix/nixos-modules/ah-load-balancer.nix
+    - crates/ah-rest-client/src/lib.rs
+    - crates/ah-cli/src/main.rs
+
+** M3: AWS (AMI + CloudFormation Quick-Create + Terraform) and GCP (GCE Image + Deployment Manager + Terraform) launchers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Author =packaging/cloud-launchers/aws/cloudformation.yaml= and =packaging/cloud-launchers/terraform/aws/= provisioning an EC2 instance (IMDSv2 required), retained KMS-encrypted GP3 EBS volume at =/var/lib/ah=, Security Group (TCP 22/80/443, UDP 9443), and first-boot =BootstrapPayload= UserData.
+    - [ ] Author =packaging/cloud-launchers/gcp/deployment.yaml= and =packaging/cloud-launchers/terraform/gcp/= provisioning a Shielded GCE VM, retained Persistent Disk at =/var/lib/ah=, and VPC firewall rules.
+    - [ ] Add image-mapping and first-boot UserData validation tests for the AWS and GCP OSS Hub launcher templates.
+
+*** Verification
+    - test_name: test_aws_and_gcp_cloud_launcher_templates_validate
+      file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
+      description: AWS CloudFormation, AWS Terraform, GCP Deployment Manager, and GCP Terraform templates parse cleanly, enforce IMDSv2/Shielded-VM, retain the /var/lib/ah volume, and render valid first-boot payloads
+      status: pending
+
+*** Implementation Details
+    - Reuse =crates/ah-cloud-bootstrap= to validate that rendered UserData stays well below AWS's 16 KiB ceiling.
+
+*** Key Source Files
+    - crates/ah-cloud-bootstrap/src/lib.rs
+    - crates/ah-cloud-vm/src/aws.rs
+    - crates/ah-cloud-vm/src/gcp.rs
+
+** M4: Microsoft Azure (ARM/Bicep Deploy-to-Azure + Terraform) and Oracle Cloud (OCI Resource Manager Stack) launchers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Author =packaging/cloud-launchers/azure/main.bicep=, compiled =packaging/cloud-launchers/azure/azuredeploy.json=, and =packaging/cloud-launchers/terraform/azure/= provisioning a Trusted Launch Linux VM, Premium LRS Managed Disk at =/var/lib/ah=, NSG, and Public IP.
+    - [ ] Author =packaging/cloud-launchers/oci/main.tf=, =packaging/cloud-launchers/oci/schema.yaml=, and =packaging/cloud-launchers/terraform/oci/= supporting both =VM.Standard.A1.Flex= (=arm64= Always Free compatible) and =VM.Standard.E4.Flex= (=x86_64=) with an attached Block Volume at =/var/lib/ah=.
+
+*** Verification
+    - test_name: test_azure_and_oci_cloud_launcher_templates_validate
+      file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
+      description: Azure ARM/Bicep and OCI Resource Manager stack templates validate schema invariants, persistent disk attachment at /var/lib/ah, and security rules for TCP 80/443 and UDP 9443
+      status: pending
+
+*** Implementation Details
+    - Provide =schema.yaml= in =packaging/cloud-launchers/oci/= so the OCI Console renders human-friendly dropdowns for shape, compartment, SSH public key, and optional public domain.
+
+*** Key Source Files
+    - crates/ah-cloud-vm/src/azure.rs
+    - crates/ah-cloud-vm/src/oci.rs
+    - crates/ah-cloud-bootstrap/src/platforms.rs
+
+** M5: Hetzner Cloud (cloud-init + Terraform) and DigitalOcean (1-Click Droplet image + Terraform) launchers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Author =packaging/cloud-launchers/hetzner/cloud-init.yaml=, =packaging/cloud-launchers/hetzner/launch-hcloud.sh=, and =packaging/cloud-launchers/terraform/hetzner/= for =cpx21= (=x86_64=) and =cax21= (=arm64=) servers with an attached Hetzner Volume at =/var/lib/ah=.
+    - [ ] Author =packaging/cloud-launchers/digitalocean/packer.pkr.hcl= and =packaging/cloud-launchers/terraform/digitalocean/= for DigitalOcean 1-Click Droplets with an attached Block Storage Volume at =/var/lib/ah= and interactive SSH MOTD onboarding instructions.
+
+*** Verification
+    - test_name: test_hetzner_and_digitalocean_cloud_launcher_templates_validate
+      file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
+      description: Hetzner cloud-init/Terraform and DigitalOcean Packer/Terraform definitions validate cleanly and mount the attached block volume at /var/lib/ah before starting ah-fleet-hub
+      status: pending
+
+*** Implementation Details
+    - Include a systemd mount generator (=ah-hub-volume-mount.service=) that discovers the attached volume by filesystem label =ah-data= (or provider device symlink under =/dev/disk/by-id/=) and formats it only when no filesystem signature exists.
+
+*** Key Source Files
+    - crates/ah-cloud-vm/src/hetzner.rs
+    - crates/ah-cloud-vm/src/digitalocean.rs
+    - packaging/systemd/ah-bootstrap.service
+
+** M6: Release pipeline image publishing and documentation 1-click launch buttons
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M4, M5
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Add Nix and CI release jobs that build and publish the OSS Hub appliance images (`x86_64` and `arm64`) and package the OCI stack archive (`stack.zip`) and CloudFormation template on tagged releases.
+    - [ ] Add 1-Click Cloud Launcher buttons and Terraform quickstart snippets for AWS, GCP, Azure, Hetzner, DigitalOcean, and OCI to the self-hosted deployment documentation and =README.md=.
+
+*** Verification
+    - test_name: test_cloud_launcher_release_manifest_and_doc_links
+      file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
+      description: All six provider launcher entrypoints referenced by documentation exist under packaging/cloud-launchers/ and match the published release artifact manifest schema
+      status: pending
+
+*** Implementation Details
+    - Pin AMI/image IDs per release tag in a generated =packaging/cloud-launchers/image-manifest.json= consumed by the CloudFormation, ARM, and Terraform module defaults.
+
+*** Key Source Files
+    - nix/sc27-base-images.nix
+    - README.md
+    - specs/One-Click-Cloud-Launchers.md

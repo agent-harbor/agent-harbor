@@ -925,6 +925,358 @@ Review runs (after merging =origin/agents=, =10c5687de=):
 - The new tests: 10 repeated runs, all passing.
 - clippy (=ah-agents=, =ah-cli=, all targets, =-D warnings=) is clean.
 
+**** Round B (2026-10-21): Codex record shapes, classes 1, 6 and 7
+
+The decisions are documented in docs/research/Codex-Session-File-Format.md,
+"Records that convert to no event" and "Record types the reader does not
+know". The meaning of each record and Codex's write order come from Codex's
+source at the =rust-v0.128.0= to =rust-v0.162.1= tags (=third-party/codex=,
+read-only).
+
+*Class 1: =inter_agent_communication_metadata=.*
+- Root cause: =project_entry= sent every top-level =type= it did not list
+  to =CodexRolloutLine=, which has no such variant, so the record was
+  =rejected=.
+- What the record is: ={"payload": {"trigger_turn": bool}}=, with
+  =ordinal= from 0.156. Codex's multi-agent mode writes it just before the
+  =response_item/agent_message= that carries a message between two agents.
+  It says whether that message started a turn.
+- Decision: deliberately not converted. It carries no conversation, and no
+  AHR event represents a turn trigger. Reason =inter-agent-metadata=. The
+  following =agent_message= item is already handed on as =Unknown= with its
+  raw record. Converting it is class 10 and FSA3 work.
+- General rule: a record with the Codex envelope (a string =type= and a
+  =payload=) of a type the reader does not know is no longer a parse
+  failure. It is handed on as one =Unknown= event with its raw line, so the
+  audit reports it as =unknown= and FSA3 can carry it. A line without the
+  envelope is still refused, as is a known type that does not deserialize.
+  This replaces the earlier "fail closed" pin in
+  =test_token_usage_record_is_nonsemantic_without_weakening_unknown_types=,
+  now =…_and_unknown_types_are_handed_on=.
+
+*Class 6: =event_msg/user_message=.* Every release from 0.128.0 to 0.162.1
+persists a prompt as a =response_item= user message first and then emits
+its =event_msg/user_message= copy (=record_user_prompt_and_emit_turn_item=).
+The prompt converts from the response item, so the skip is correct
+deduplication, and nothing is lost. Reason =user-message-event=. An
+image-only prompt's event has no text and is =empty-content=.
+
+*Class 7: =response_item= user messages without an event.* The reader
+skips a user message in only two cases: it is wholly one
+=<environment_context>= block (=environment-context=), or it has no text
+(=empty-content=). A prompt with text always converts. The 0.0.0 rollouts
+have three records each: the header, one converted user message and the
+unconverted one, last. They are sessions that recorded their initial
+context and never got a prompt. Nothing to fix. Found along the way:
+Codex's other injected context (AGENTS.md instructions, =<user_instructions>=
+and the like) converted as a spurious first prompt. It was recorded as an
+issue and closed when FSA2m's 3d894c80e, which classifies injected
+fragments per text item, reached =agents=; the review merged the two
+designs (=reason=injected-context=).
+
+*Audit.* No-event records the converter skips by design now carry its
+reason in their signature: =reason=<name>=, from
+=CodexSessionWatcher::no_event_reason=, computed by the same projection the
+reader runs. A prompt's UI copy also carries =paired=yes|no=, which says
+whether a converted prompt came before it. On the remote reruns this
+settles classes 6 and 7 for every session, not just for the fixtures. A
+=paired=no= would be a lost prompt. Fleet-Session-Archive.md §6 is amended
+to describe both.
+
+*Fixtures and tests.* All fixtures are synthetic, in
+=crates/ah-agents/tests/fixtures/codex/=:
+- =inter-agent-communication.jsonl= (the 0.144–0.153 and 0.156–0.162 shapes,
+  each before an =agent_message=);
+- =user-prompt-0.137.jsonl=, =user-prompt-0.144.jsonl= and
+  =user-prompt-0.153.jsonl= (one per version shape of class 6);
+- =user-message-context-and-empty.jsonl= (class 7, in the 0.0.0 and 0.159.2
+  shapes).
+
+Tests in =session_watchers::codex::tests=:
+- =class1_inter_agent_communication_metadata_is_read=
+- =class6_each_prompt_converts_once_in_every_version_shape=
+- =class7_only_context_and_empty_user_messages_yield_no_event=
+- =test_a_line_without_the_codex_envelope_is_still_refused=
+- =test_token_usage_record_is_nonsemantic_and_unknown_types_are_handed_on=
+
+Elsewhere:
+- =session_audit::tests::codex_records_skipped_by_design_carry_the_converters_reason=;
+- =codex_record_shapes_from_the_fleet_read_without_parse_failures= in
+  =crates/ah-cli/tests/session_file_audit.rs=, through the real =ah= binary.
+
+Failing first: on the unchanged converter, the class 1 test failed with
+"line 3 was refused: … unknown variant =inter_agent_communication_metadata=",
+and the audit test with =record_parse_failures= 2, not 0 (the metadata and
+an unknown future type). The class 6 and 7 tests passed on the unchanged
+converter. They pin the decisions; they are not fixes.
+
+*This host (nixos-ci-bare-002).* The baseline is the parent commit's =ah=,
+and Round B's =ah= ran back to back after it, both with =--jobs 2= under
+=nice=/=ionice=. This host holds one real Codex session (0.162.1) and none
+of the three classes.
+
+| run | sessions | records | rec-fail | unknown | no-event | codex 0.162.1 (records / converted / unknown / no-event) |
+|-+-+-+-+-+-+-|
+| FSA1 report | 369 | 189375 | 0 | 107375 | 7 | 11 / 3 / 1 / 7 |
+| baseline (parent commit) | 412 | 218740 | 0 | 125397 | 7 | 11 / 3 / 1 / 7 |
+| Round B | 414 | 220252 | 0 | 126399 | 7 | 11 / 3 / 1 / 7 |
+
+The Codex classes are identical apart from their new reasons: =instructions=
+(3 developer messages), =runtime-state= (=turn_context=, =world_state=) and
+=ui-event= (=task_started=, =item_completed=). The 26 excluded mock-agent
+rollouts no longer count as sessions with failures (26 before, 0 after).
+Their top-level =agent_message= and =reasoning= records, which have a
+payload, are now handed on as unknown instead of being rejected.
+
+Runs on this host:
+- =just test-rust-package-focused ah-agents= (mock-agent built first):
+  1577 of 1585 pass. The 8 failures are the known baseline ones (6
+  =live_anti_halting=, 2 sandbox network).
+- =ah-cli= =--test session_migration_cli --test session_file_audit=: 52 of 52
+  pass.
+- =ah-cli= lib tests for =session_= and =native_session=: 424 of 425 pass. The
+  1 failure is the known =an_account_that_can_read_the_daemons_secrets_is_refused=.
+- clippy (=ah-agents=, =ah-cli=, all targets, =-D warnings=) is clean.
+
+*Review (2026-10-21).* An adversarial review checked the round before it
+landed.
+- Class 6 premise, re-read at the =rust-v0.128.0=, =0.137.0=, =0.144.1=,
+  =0.153.3= and =0.162.1= tags. =event_msg/user_message= is only ever the
+  legacy form of a completed =TurnItem::UserMessage=. Core builds that item
+  in two places, and both record the =response_item= first:
+  =record_user_prompt_and_emit_turn_item= (turn input, and queued or
+  pending input through =hook_runtime.rs=) and, from 0.162, the realtime
+  =transcript_tail::record=. =record_response_item_and_emit_turn_item= also
+  records before it emits. The rollout policy persists every user
+  =Message= in both history modes. Paginated mode keeps =item_completed=
+  instead of the legacy event, still after the response item. Fork
+  truncation cuts before a user =response_item=, so the event goes with
+  it. Resume appends. The 0.162 paginated rollout migration (behind
+  =BackgroundPaginatedRolloutMigration=) rewrites a legacy rollout, but it
+  keeps every user =response_item= and turns the event into
+  =item_completed=. An interrupted turn that never
+  recorded its prompt writes neither record. No path writes the event
+  alone.
+- =paired=no= is now pinned through the real binary as well:
+  =codex_record_shapes_from_the_fleet_read_without_parse_failures= adds an
+  orphan prompt event and expects exactly one =paired=no= record. Limit:
+  the pairing is by position, not by text, so a prompt the converter
+  should not have converted (the injected context in the open issue) can
+  pair an orphan that follows it.
+- The new R2 sentence is tested from both sides:
+  =test_r2_codex_file_of_only_unknown_record_types_is_refused=
+  (=session_migration_cli=) refuses a Codex file of only unknown types with
+  "parsed no events", and reads the same records beside a prompt with no
+  parse failure. The research doc now names which Codex types are
+  deserialized whole and can still fail (=message=, =local_shell_call=,
+  =function_call=, =function_call_output=). =response_item= and
+  =event_msg= payloads are read field by field and never were refused.
+- Live consumers of the new =Unknown= events: the TUI recorder's fusion
+  feed, the in-VM REST and AHR projection and live anti-halting all drop
+  =Unknown=. The TUI's awaiting-input detector reacts only to an =Unknown=
+  whose payload type is =task_complete=; any other =Unknown= leaves it
+  unchanged. The API dedup keys only on Codex =UserMessage= content.
+  Nothing renders, double-counts or resets on them.
+- Failing first, re-checked: with the inter-agent arm and the envelope
+  fallback disabled, =class1_…= fails with "line 3 was refused: … unknown
+  variant =inter_agent_communication_metadata=", and
+  =test_token_usage_record_…_are_handed_on= fails with "an unknown record
+  type was not handed on".
+- Merge with =agents=: 3d894c80e (FSA2m) had meanwhile fixed the
+  injected-context issue this round recorded, with =InjectedFragment= and
+  the held legacy header. The merge keeps both. A user message of injected
+  context that projects to nothing now reports =injected-context=, or
+  =environment-context= when it holds only environment contexts
+  (=injected_context_messages_report_their_no_event_reason=). The issue is
+  closed as resolved by that commit, and the research doc's "Records that
+  convert to no event" follows the "Injected user messages" rules.
+
+**** Round C (2026-10-22): tool results that pair with no call, class 8
+
+*OpenCode: root cause.* Both readers named a result =<tool>:<callID>= and
+its call =<callID>=, so the conversion never paired them and dropped every
+tool output: the SQLite reader (=read_latest_sqlite_events=, which already
+recovered the call from a part first seen finished) and the 1.1.x JSON
+reader (=part_to_event_static=). The 1.1.x reader also emitted only the
+result of a part first seen finished (no call at all), and remembered a part
+as seen once it emitted anything, so a live watcher never delivered the
+result of a call it had seen running. Agent Harbor's own writer agreed with
+OpenCode (=callID= on the part); the round-trip test had pinned the mismatch
+(=strip_prefix("bash:")=).
+
+*OpenCode: fix.* Call and result both carry the part's =callID=. Both
+layouts share one lifecycle (=ToolLifecycle::of_status=: pending, running,
+completed or error). The 1.1.x watcher keeps, per part, the furthest stage
+it handled (=SeenJsonPart=, =json_part_events=): the call when the part
+runs, the result when it finishes, both when first seen finished, as the
+SQLite reader already did. The dead duplicate =part_to_event= is gone. Live
+consumers that pair by tool ID gain from it: the TUI recorder's fusion feed
+named an OpenCode result's tool =Bash= and keyed it apart from its call, and
+live anti-halting never matched an OpenCode result to its call.
+
+*Claude Code: root cause.* This host has none (335 transcripts, 33,000
+results, all 2.1.280/2.1.300): every result's =parentUuid= is the record
+holding its call (=sourceToolAssistantUUID=), which comes before it, and no
+record holds more than one =tool_use= or =tool_result= (structure counted
+with =jq=, read-only). The fleet's signatures (2.1.170–2.1.300, mostly
+2.1.220) say only that the result was emitted and paired with nothing. Two
+causes are consistent with them, and the converter was wrong on both:
+- the call comes after its result in the event stream. The causal gate
+  orders records only along =parentUuid=, and a live gate (FSA1's audit ran
+  before round A) holds a call whose own parent is in another file for
+  5 s while its result passes. The pairing (=ToolCallPairing=) only looked
+  backwards;
+- the call is in another file: a sub-agent or forked transcript opening
+  with the result of its parent's call, or a resumed or compacted session.
+  The result was dropped.
+A third shape cannot be ruled out from the signatures: an assistant record
+with several =tool_use= blocks, of which the reader converts only the first.
+None is known; the audit now tells it apart (below) instead of this round
+building for it.
+
+*Claude Code: fix* (=session_file_cmd.rs=). A result whose call comes later
+waits for it (=Completion::Deferred=) and the call takes it on arrival; only
+as many results wait as there are calls of that ID ahead, and AntiGravity's
+positional IDs never wait. A result whose ID no call of the read has is kept
+at its place as a tool result without its call
+(=ObservedEventKind::tool_result_without_call=, new in =ah-core=: a
+=ToolExecution= whose =args= is ={"tool_execution_id": <id>}= and whose tool
+is the source's or =unknown=, the shape the REST =tool_result= mapping
+already used, which now calls it). Native-Session-Migration.md R2 says where
+a reader finds the call.
+
+*Audit.* An =orphan-tool-result= now reaches the AHR, so it is no longer an
+unaccounted record (=is_unaccounted=, the text report and
+=sessions_with_unaccounted_records=); it is still counted apart. Its
+signature says =call=absent= (no record that produced a call holds its ID:
+another file) or =call=unread-block= (one does: the reader skipped the
+block), and =parentUuid-chain=broken= where it applies. The remote reruns
+settle which cause the fleet's ~120 records have.
+
+*Fixtures and tests.* Synthetic, in
+=crates/ah-cli/tests/fixtures/claude-code/=:
+=tool-result-before-its-call.jsonl= and
+=subagent-result-of-a-parent-call.jsonl=.
+- =session_file_cmd::tests::class8_a_call_later_in_the_file_pairs_with_its_result=
+  (failed first: =orphans=[1]=, the call with an empty result);
+- =session_file_cmd::tests::class8_a_result_whose_call_is_in_another_file_is_kept=
+  (failed first: no event carried the output);
+- =session_file_cmd::tests::early_results_wait_only_for_calls_still_ahead=
+  (duplicates, AntiGravity), and the updated
+  =tool_results_complete_their_calls_in_the_timeline=;
+- =opencode::tests::class8_tool_result_carries_its_calls_id_in_both_layouts=
+  (failed first: =("call_abc", call), ("read:call_abc", result)=);
+- =opencode::tests::class8_live_11x_watcher_delivers_the_result_of_a_running_call=
+  (failed first: the result never arrived);
+- =opencode::tests::test_11x_watcher_detects_tool_calls= and
+  =opencode_session::session_writer::tests::test_write_read_round_trip_via_watcher=
+  now require the call and the same ID (both failed first);
+- =session_audit::tests::orphan_tool_results_say_where_their_call_is=;
+- =ah_core= =tool_result_without_call_names_its_call=;
+- =clean_store_reports_every_format_and_no_failures=
+  (=session_file_audit.rs=): the store converted through the Goose and
+  OpenCode writers now has a tool call; with the old OpenCode reader it
+  failed with =orphan_tool_results= 1, not 0.
+
+Specs and docs amended: Native-Session-Migration.md R2 (pairing, results
+without their call, where the call is); Fleet-Session-Archive.md §6 (the
+=orphan-tool-result= kind and its markers); the Claude research doc ("Tool
+results and their calls"); the OpenCode research doc ("Tool parts").
+
+*This host (nixos-ci-bare-002).* This round's =ah= (a dev-shell build), =nice
+-n 19 ionice -c3 ah session-file audit --json --jobs 2=. No baseline build
+was rerun: the host holds none of class 8, and FSA1's report already shows
+zero orphans here. The stores grew between runs.
+
+| run | sessions | empty | records | failures | unknown | no-event | orphan | ahr-mismatch |
+|-+-+-+-+-+-+-+-+-|
+| FSA1 report | 369 | 89 | 189375 | 0 | 107375 | 7 | 0 | 0 |
+| Round C | 425 | 89 | 229832 | 0 | 132500 | 8 | 0 | 0 |
+
+No class changed apart from growth and round B's reasons. The extra
+no-event record is one Codex 0.162.1 user message with
+=reason=injected-context= (FSA2m's injected-context rule, merged in round B).
+OpenCode's 87 sessions on this host are all empty (class 11).
+
+Runs on this host:
+- =just test-rust-package-focused ah-agents= (mock-agent built first):
+  1585 of 1593 pass. The 8 failures are the known baseline ones (6
+  =live_anti_halting=, 2 sandbox network).
+- =ah-cli= =--test session_migration_cli --test session_file_audit=: 53 of 53
+  pass.
+- =ah-cli= lib tests for =session_= and =native_session=: 429 of 430 pass.
+  The 1 failure is the known =an_account_that_can_read_the_daemons_secrets_is_refused=.
+- =ah-tui= =record::=: 130 of 130 pass. =ah-core= =observed_events=: 13 of
+  13 pass.
+- clippy (=ah-core=, =ah-agents=, =ah-cli=, =ah-tui=, all targets, =-D
+  warnings=) is clean.
+
+Left open:
+- Whether the fleet's Claude Code orphans are later calls (now paired),
+  calls in other files (now kept, =call=absent=) or skipped blocks
+  (=call=unread-block=) is settled by the remote reruns at the end of FSA2.
+  A =call=unread-block= class would need the reader to emit every block of
+  a record, which also needs the causal gate to hold several events per
+  record.
+- Found along the way, outside class 8: the Claude Code reader drops an
+  assistant record's text when the record also holds a =tool_use=, and
+  every =tool_result= of a user record after the first; both OpenCode
+  readers give a failed call (=status=error=) an empty result, because the
+  failure message is in =state.error=, not =state.output=. The Claude Code
+  reader also converts only the first =tool_use= of an assistant record.
+  The recorder's =split_native_tool_result_id= (=recorder_ingest.rs=)
+  splits a result ID with no correlated call at its first =:=, so an
+  AntiGravity ID (=agy:<step>:<ordinal>=) would name the tool =agy=.
+  These go to a separate follow-up round.
+
+*Review (adversarial pass).* Each new or changed test was rerun with the
+old behaviour restored in place: the OpenCode result ID (=<tool>:<callID>=
+in both readers), the 1.1.x seen-once rule and no recovered call, no
+waiting for a later call, and dropping an unpaired result. All failed as
+the notes above say; the three changed old tests now assert the shared ID
+or the kept result, so they are stronger. Two defects were fixed:
+- A result with an empty ID waited for a later call with an empty ID. A
+  reader gives a call and its result =""= when the source names neither
+  (Gemini, Qwen), so a later call took an unrelated early result and lost
+  its own. Empty IDs now never wait
+  (=session_file_cmd::tests::results_without_an_id_never_wait=, failed
+  first with the two outputs swapped). Native-Session-Migration.md R2 says
+  so.
+- The audit said =call=unread-block= for a duplicate result whose call
+  converted and took the first result. It now says =call=already-paired=
+  (=orphan_tool_results_say_where_their_call_is= gained the case and
+  failed first). Fleet-Session-Archive.md §6 and the Claude research doc
+  list the marker.
+The Claude research doc no longer names the host. Both class 8 fixtures,
+converted with =session-file convert= to Claude Code, Codex, OpenCode,
+Goose, Gemini, Qwen, Grok and AntiGravity and back to Claude Code, keep
+one call and its result: the kept result as a call named =unknown=
+(Goose: =developer__unknown=) with its output, the early result paired
+with =Bash=. Copilot is read-only.
+
+Integration: before this commit =origin/agents= had one OpenCode change
+from another driver, =1719d17a9= (FSA2m M2/M3: audit each OpenCode
+session once across the JSON storage and channel stores, and count
+message-less JSON sessions as empty). It does not touch tool parts, so
+nothing of round C duplicates it or was dropped; the merge conflicted only
+in the OpenCode research doc, where both new sections are kept.
+
+Runs on the merged tree (after formatting, =MemoryMax=31G=):
+- =ah-agents= (mock-agent built first): 1594 of 1602 pass; the 8 failures
+  are the known ones (6 =live_anti_halting=, 2 sandbox network).
+- =ah-core=: 806 of 808 pass. The 2 failures are =agent_catalog_tests=
+  (=test_agent_catalog_lists_grok=, =test_default_catalog_per_model_entries=:
+  the Grok default model name), in files this round does not touch.
+- =ah-cli= =--test session_migration_cli --test session_file_audit --test
+  fm1_recorder_fusion_e2e --test sc8_in_vm_recording --test
+  direct_session_activity=: 62 of 62 pass.
+- =ah-cli= lib, =session_=, =native_session=, =ahr= and =tool_result=
+  (the AHR reader's REST =tool_result= mapping): 445 of 446 pass; the 1
+  failure is the known =an_account_that_can_read_the_daemons_secrets_is_refused=.
+- =ah-tui= =record::=: 130 of 130 pass.
+- clippy (=ah-core=, =ah-agents=, =ah-cli=, =ah-tui=, all targets, =-D
+  warnings=) and =prek= on the changed files are clean.
+
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
 :status: in_progress

@@ -320,16 +320,23 @@ fn executor_client_config(ca: &TestCa, svid: &Svid) -> ClientConfig {
 struct AgentRun {
     session_id: String,
     cwd: Option<String>,
+    prompt: Option<String>,
 }
+
+/// The agent runs a test ends itself ([`Cell::finish_run`]), by session id:
+/// the exit code each run answers with.
+type RunExits = Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<i32>>>>;
 
 /// The production [`InVmLocalServices`] on a directory that stands for this
 /// executor's machine: every workspace root the server names is resolved below
 /// `disk`, as that path would be on its own machine. An agent run is recorded
-/// and held open until the cell stops, so a task's sessions stay live.
+/// and held open until the test ends it ([`Cell::finish_run`]) or the cell
+/// stops, so a task's sessions stay live.
 struct MachineServices {
     inner: InVmLocalServices,
     disk: PathBuf,
     runs: Arc<Mutex<Vec<AgentRun>>>,
+    exits: RunExits,
 }
 
 impl MachineServices {
@@ -375,13 +382,25 @@ impl LocalServices for MachineServices {
         &self,
         request: ExecuteAgentRequest<'_>,
     ) -> Result<AgentExitPayload, PullRpcError> {
+        let session_id = request.session_id.unwrap_or_default().to_string();
+        let (exit, exited) = tokio::sync::oneshot::channel();
+        self.exits.lock().await.insert(session_id.clone(), exit);
         self.runs.lock().await.push(AgentRun {
-            session_id: request.session_id.unwrap_or_default().to_string(),
+            session_id,
             cwd: request.cwd.map(|cwd| self.on_disk(cwd)),
+            prompt: request.prompt.map(str::to_string),
         });
-        // The agent keeps running for the rest of the test.
-        std::future::pending::<()>().await;
-        unreachable!("a pending future never completes")
+        // The agent keeps running until the test ends it, or for the rest of
+        // the test.
+        match exited.await {
+            Ok(exit_code) => Ok(AgentExitPayload {
+                exit_code,
+                stdout: String::new(),
+                stderr: String::new(),
+                output_files: Vec::new(),
+            }),
+            Err(_) => std::future::pending().await,
+        }
     }
 
     async fn workspace(
@@ -405,6 +424,9 @@ struct Tenant {
     svid: Svid,
     disk: tempfile::TempDir,
     runs: Arc<Mutex<Vec<AgentRun>>>,
+    exits: RunExits,
+    /// The features this executor advertises on `Hello`.
+    features: Vec<&'static str>,
 }
 
 impl Tenant {
@@ -512,10 +534,17 @@ struct Cell {
     presence: Arc<ExecutorPresenceRegistry>,
     a: Tenant,
     b: Tenant,
+    /// A second executor of organization A, when the test asked for one
+    /// ([`Cell::with_second_executor`]): it alone advertises
+    /// [`SECOND_EXECUTOR_FEATURE`].
+    a2: Option<Tenant>,
     links: Mutex<HashMap<&'static str, ExecutorLink>>,
     /// The delivery worker's login, which enqueues the raw commands.
     worker_url: String,
-    base: String,
+    /// The served server's base URL; a restart serves at a new one.
+    base: std::sync::Mutex<String>,
+    /// The served server's configuration, to start another instance of it.
+    config: ServerConfig,
     sdk_tokens: Arc<ah_rest_server::sdk_auth::SdkTokenIssuer>,
     client: reqwest::Client,
     /// The hosted server's own data directory (`recordings_dir`), which every
@@ -523,12 +552,28 @@ struct Cell {
     server_dir: tempfile::TempDir,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     server: Option<tokio::task::JoinHandle<Result<(), ah_rest_server::error::ServerError>>>,
+    /// The served server's own background tasks.
+    server_background: Vec<tokio::task::AbortHandle>,
     background: Vec<tokio::task::AbortHandle>,
     _ca_files: tempfile::TempDir,
 }
 
+/// The feature only organization A's second executor advertises, so a
+/// sub-session requiring it is placed there and nowhere else.
+const SECOND_EXECUTOR_FEATURE: &str = "gpu.metal";
+
 impl Cell {
     async fn new(name: &str) -> Self {
+        Self::build(name, false).await
+    }
+
+    /// A cell whose organization A has a second connected executor
+    /// ([`Cell::a2`]).
+    async fn with_second_executor(name: &str) -> Self {
+        Self::build(name, true).await
+    }
+
+    async fn build(name: &str, second_executor: bool) -> Self {
         let log = TestLog::new(name);
         let ca = generate_test_ca();
         let admin_url = postgres_url();
@@ -585,6 +630,11 @@ impl Cell {
 
         let a = Self::seed_tenant(&admin, &ca, "a").await;
         let b = Self::seed_tenant(&admin, &ca, "b").await;
+        let a2 = if second_executor {
+            Some(Self::seed_executor(&admin, &ca, &a, "a2", vec![SECOND_EXECUTOR_FEATURE]).await)
+        } else {
+            None
+        };
 
         // The gateway: the production connection handler behind one endpoint,
         // and the production concurrent dispatch pass.
@@ -687,25 +737,8 @@ impl Cell {
             hosted_pg_names: Some(names.clone()),
             ..Default::default()
         };
-        let dependencies = Box::pin(DefaultServerDependencies::new(config.clone()))
-            .await
-            .expect("hosted dependencies");
-        let (state, server_background) = dependencies.into_state_with_abort_handles();
-        background.extend(server_background);
-        let sdk_tokens = Arc::clone(&state.sdk_tokens);
-        let server = Box::pin(Server::with_state(config, state))
-            .await
-            .expect("the production hosted server accepts the restricted principals");
-        let bound = server.bind().await.expect("bind the hosted server");
-        let base = format!("http://{}", bound.local_addr());
-        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
-        let handle = tokio::spawn(async move {
-            bound
-                .serve_with_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await
-        });
+        let (base, sdk_tokens, shutdown, handle, server_background) =
+            Box::pin(Self::serve(config.clone())).await;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -722,14 +755,17 @@ impl Cell {
             presence,
             a,
             b,
+            a2,
             links: Mutex::new(HashMap::new()),
             worker_url: raw_worker_url,
-            base,
+            base: std::sync::Mutex::new(base),
+            config,
             sdk_tokens,
             client,
             server_dir,
             shutdown: Some(shutdown),
             server: Some(handle),
+            server_background,
             background,
             _ca_files: ca_files,
         };
@@ -739,7 +775,133 @@ impl Cell {
         ));
         cell.connect(&cell.a).await;
         cell.connect(&cell.b).await;
+        if let Some(a2) = cell.a2.as_ref() {
+            cell.connect(a2).await;
+        }
         cell
+    }
+
+    /// Boot and serve one instance of the production hosted server with
+    /// `config`: its base URL, SDK token issuer, shutdown signal, task and
+    /// background tasks.
+    #[allow(clippy::type_complexity)]
+    async fn serve(
+        config: ServerConfig,
+    ) -> (
+        String,
+        Arc<ah_rest_server::sdk_auth::SdkTokenIssuer>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<Result<(), ah_rest_server::error::ServerError>>,
+        Vec<tokio::task::AbortHandle>,
+    ) {
+        let dependencies = Box::pin(DefaultServerDependencies::new(config.clone()))
+            .await
+            .expect("hosted dependencies");
+        let (state, server_background) = dependencies.into_state_with_abort_handles();
+        let sdk_tokens = Arc::clone(&state.sdk_tokens);
+        let server = Box::pin(Server::with_state(config, state))
+            .await
+            .expect("the production hosted server accepts the restricted principals");
+        let bound = server.bind().await.expect("bind the hosted server");
+        let base = format!("http://{}", bound.local_addr());
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            bound
+                .serve_with_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+        (base, sdk_tokens, shutdown, handle, server_background)
+    }
+
+    /// Stop the served server the way production does, and serve a new
+    /// instance of the same deployment: a restart. The new instance recovers
+    /// every incomplete placement at boot.
+    async fn restart_server(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(server) = self.server.take() {
+            let _ = timeout(STEP_TIMEOUT, server).await;
+        }
+        for handle in self.server_background.drain(..) {
+            handle.abort();
+        }
+        let (base, _sdk_tokens, shutdown, handle, server_background) =
+            Box::pin(Self::serve(self.config.clone())).await;
+        *self.base.lock().unwrap_or_else(|poison| poison.into_inner()) = base.clone();
+        self.shutdown = Some(shutdown);
+        self.server = Some(handle);
+        self.server_background = server_background;
+        self.record(format!("restarted the hosted server at {base}"));
+    }
+
+    /// A further executor of `owner`'s organization and team, with its own
+    /// SVID and disk, advertising `features`.
+    async fn seed_executor(
+        admin: &AnyPool,
+        ca: &TestCa,
+        owner: &Tenant,
+        label: &'static str,
+        features: Vec<&'static str>,
+    ) -> Tenant {
+        let executor_id = format!("e1-{label}-executor-{}", uniq());
+        let svid = issue_leaf(ca, &executor_spiffe_id(&executor_id), &[], true);
+        let now = chrono::Utc::now().timestamp();
+        ah_local_db::IssuedSvidStore::new(admin)
+            .record_issued(&ah_local_db::IssuedSvidRow {
+                serial_hex: svid.serial_hex.clone(),
+                tenant: owner.org_id.clone(),
+                team_id: Some(owner.team_id.clone()),
+                owner_user_id: None,
+                project: None,
+                vm_id: executor_id.clone(),
+                spiffe_id: executor_spiffe_id(&executor_id),
+                issued_at: now - 1,
+                expires_at: now + 3_600,
+                revoked_at: None,
+            })
+            .await
+            .expect("record the second executor's SVID");
+        Tenant {
+            label,
+            org_id: owner.org_id.clone(),
+            team_id: owner.team_id.clone(),
+            executor_id,
+            bearer: owner.bearer.clone(),
+            svid,
+            disk: tempfile::tempdir().expect("the second executor's disk"),
+            runs: Arc::new(Mutex::new(Vec::new())),
+            exits: Arc::new(Mutex::new(HashMap::new())),
+            features,
+        }
+    }
+
+    /// The served server's base URL.
+    fn base(&self) -> String {
+        self.base.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+
+    /// Organization A's second executor ([`Cell::with_second_executor`]).
+    fn a2(&self) -> &Tenant {
+        self.a2.as_ref().expect("the cell has a second executor for organization A")
+    }
+
+    /// End `session_id`'s agent run on `tenant`'s executor with `exit_code`.
+    async fn finish_run(&self, tenant: &Tenant, session_id: &str, exit_code: i32) {
+        self.wait_run(tenant, session_id).await;
+        let exit = tenant
+            .exits
+            .lock()
+            .await
+            .remove(session_id)
+            .unwrap_or_else(|| panic!("{session_id} runs on the {} executor", tenant.label));
+        let _ = exit.send(exit_code);
+        self.record(format!(
+            "ended {session_id}'s run on the {} executor with {exit_code}",
+            tenant.label
+        ));
     }
 
     async fn seed_tenant(admin: &AnyPool, ca: &TestCa, label: &'static str) -> Tenant {
@@ -821,6 +983,8 @@ impl Cell {
             svid,
             disk: tempfile::tempdir().expect("the executor's disk"),
             runs: Arc::new(Mutex::new(Vec::new())),
+            exits: Arc::new(Mutex::new(HashMap::new())),
+            features: Vec::new(),
         }
     }
 
@@ -840,10 +1004,11 @@ impl Cell {
             .await
             .expect("complete the mTLS handshake");
         let (mut send, mut recv) = connection.open_bi().await.expect("open the control stream");
-        let hello = Hello::new(
+        let mut hello = Hello::new(
             &tenant.executor_id,
             AuthzContext::new(tenant.org_id.clone()),
         );
+        hello.features = tenant.features.iter().map(|name| advertised_feature(name)).collect();
         send.write_all(&serde_json::to_vec(&ControlMessage::Hello(hello)).unwrap())
             .await
             .expect("send Hello");
@@ -863,10 +1028,12 @@ impl Cell {
         let services: Arc<dyn LocalServices> = Arc::new(MachineServices {
             inner: InVmLocalServices::new().with_workspace_state(Arc::new(
                 ExecutorWorkspaceState::new(policy)
-                    .with_snapshot_root(disk.join(".executor-snapshots")),
+                    .with_snapshot_root(disk.join(".executor-snapshots"))
+                    .with_recordings_root(disk.join(DAEMON_STATE_DIR).join("recordings")),
             )),
             disk,
             runs: tenant.runs.clone(),
+            exits: tenant.exits.clone(),
         });
         let fence_db = Database::open_in_memory().await.expect("executor-local epoch store");
         let fence = ExecutorEpochFence::new(fence_db.pool().clone());
@@ -933,9 +1100,10 @@ impl Cell {
         body: Option<Value>,
         headers: &[(&str, &str)],
     ) -> Response {
+        let base = self.base();
         let mut request = self
             .client
-            .request(method.clone(), format!("{}{path}", self.base))
+            .request(method.clone(), format!("{base}{path}"))
             .header("host", "agent-harbor.com");
         request = match auth {
             Auth::Member(tenant) => request
@@ -1193,7 +1361,7 @@ impl Cell {
         for link in self.links.lock().await.drain() {
             link.1.connection.close(0u32.into(), b"test done");
         }
-        for handle in self.background.drain(..) {
+        for handle in self.server_background.drain(..).chain(self.background.drain(..)) {
             handle.abort();
         }
         let _ = &self.presence;
@@ -1207,6 +1375,21 @@ impl Cell {
         .expect("drop the fixture schemas");
         self.admin.close().await;
         self.fixture.release().await;
+    }
+}
+
+/// A feature descriptor advertising `name` at 1.0.0, healthy, system-wide,
+/// as an executor's `Hello` carries it.
+fn advertised_feature(name: &str) -> ah_domain_types::executor_features::FeatureDescriptor {
+    use ah_domain_types::executor_features::{
+        FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+    };
+    FeatureDescriptor {
+        name: FeatureName::new(name).expect("canonical feature name"),
+        version: "1.0.0".to_string(),
+        attributes: Default::default(),
+        scope: FeatureScope::SystemWide,
+        health: FeatureHealth::Available,
     }
 }
 
@@ -1403,7 +1586,7 @@ async fn hosted_task_state_is_served_from_the_tasks_executor() {
         .client
         .put(format!(
             "{}/api/v1/tasks/{task_a}/context-files/backlog",
-            cell.base
+            cell.base()
         ))
         .header("host", "agent-harbor.com")
         .header(reqwest::header::AUTHORIZATION, &a.bearer)
@@ -1681,7 +1864,7 @@ async fn hosted_workspace_inspection_runs_on_the_executor() {
         .client
         .post(format!(
             "{}/api/v1/sessions/{task_a}/stash?path=src/lib.rs&editor_pid=4242",
-            cell.base
+            cell.base()
         ))
         .header("host", "agent-harbor.com")
         .header(reqwest::header::AUTHORIZATION, &a.bearer)
@@ -2327,4 +2510,1034 @@ async fn workspace_operations_run_in_the_helper_under_the_same_rules() {
         !bytes_copied_below(&base, b"e1-svid-private-key", &daemon.join("identity.key")),
         "the key was copied"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Batch E2: task state on more than one executor, branch conversations, the
+// single-task loop-state projections, the generic snapshot routes, and a
+// branch's fork rolled back when its placement fails
+// ---------------------------------------------------------------------------
+
+/// Write `content` at `path`, creating its directories.
+fn put_file(path: &Path, content: &str) {
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("create the directories");
+    std::fs::write(path, content).expect("write the file");
+}
+
+/// `path`'s content, `None` when it does not exist.
+fn file_text(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+/// Every file below `dir` whose name has `.sync-conflict-` in it.
+fn conflict_copies(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if entry.file_name().to_string_lossy().contains(".sync-conflict-") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+impl Cell {
+    /// Wait until `check` holds, or fail with `what`.
+    async fn wait_until<F>(&self, what: &str, mut check: F)
+    where
+        F: FnMut() -> bool,
+    {
+        let waited = timeout(STEP_TIMEOUT, async {
+            while !check() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "{what} did not happen in time");
+        self.record(format!("observed: {what}"));
+    }
+
+    /// `session_id`'s placement status (`hosted_executor_assignments.status`).
+    async fn assignment_status(&self, session_id: &str) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT status FROM public.hosted_executor_assignments WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.admin)
+        .await
+        .expect("read a placement status")
+    }
+
+    /// Wait until `session_id`'s placement status is `status`.
+    async fn wait_assignment(&self, session_id: &str, status: &str) {
+        timeout(STEP_TIMEOUT, async {
+            loop {
+                if self.assignment_status(session_id).await.as_deref() == Some(status) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{session_id}'s placement never became {status}"));
+    }
+
+    /// The events the server recorded for `session_id` (its log lines
+    /// included), as `GET /api/v1/sessions/{id}/events` replays them to
+    /// `tenant`: what arrives within a few seconds, or until the stream of a
+    /// finished session ends.
+    async fn session_log(&self, tenant: &Tenant, session_id: &str) -> String {
+        let mut response = self
+            .client
+            .get(format!(
+                "{}/api/v1/sessions/{session_id}/events",
+                self.base()
+            ))
+            .header("host", "agent-harbor.com")
+            .header(reqwest::header::AUTHORIZATION, &tenant.bearer)
+            .header("X-AH-Tenant", &tenant.org_id)
+            .header("X-AH-Team", &tenant.team_id)
+            .send()
+            .await
+            .expect("open the session's event stream");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the session's event stream"
+        );
+        let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Ok(Some(chunk))) = tokio::time::timeout_at(deadline, response.chunk()).await {
+            text.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        self.record(format!("events of {session_id}: {text}"));
+        text
+    }
+
+    /// Spawn a sub-session of `task` that only organization A's second
+    /// executor can run, as a Manager does (`POST .../sub-sessions` with the
+    /// task's SDK token); answers its id once it was placed there.
+    async fn spawn_on_second_executor(&self, task: &str, prompt: &str) -> String {
+        let sdk = self.sdk_token(&self.a, task);
+        let spawned = self
+            .post(
+                &format!("/api/v1/tasks/{task}/sub-sessions"),
+                Auth::Sdk(&sdk),
+                json!({
+                    "role": "implementation",
+                    "prompt": prompt,
+                    "agent": {
+                        "agent": {"software": "Codex", "version": "latest"},
+                        "model": "e2-model",
+                        "count": 1,
+                        "settings": {}
+                    },
+                    "requires": [{"feature": SECOND_EXECUTOR_FEATURE}],
+                }),
+            )
+            .await;
+        assert_eq!(
+            spawned.status,
+            StatusCode::CREATED,
+            "spawn: {}",
+            spawned.text
+        );
+        let session = spawned.body["id"].as_str().expect("the sub-session's id").to_string();
+        assert_eq!(
+            self.placement(&session).await.as_deref(),
+            Some(self.a2().executor_id.as_str()),
+            "a sub-session requiring what only the second executor has is placed there"
+        );
+        session
+    }
+}
+
+/// Batch E2 (`specs/Hosted-Tenant-Isolation.md` §"Task state on more than one
+/// executor"): a sub-session placed on another executor of the organization
+/// than its task's gets the task's `.ah/` state copied into its workspace
+/// before its agent starts, and what it changed merged back when it ends:
+/// separate edits to a memory file merge, a file only it changed (a
+/// structured one included) and a removal carry over, two different changes
+/// are a conflict that keeps the task's version in place and the session's
+/// beside it, logged on the session; nothing outside the task state is
+/// touched on either side, and organization B's executor is reached by none
+/// of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_sub_session_on_another_executor_works_on_the_tasks_state_and_merges_it_back() {
+    let cell = Cell::with_second_executor("sync").await;
+    let (a, a2, b) = (&cell.a, cell.a2(), &cell.b);
+    let workspace = shared_workspace_path("sync");
+    let task_side = a.on_disk(&workspace);
+    let replica = a2.on_disk(&workspace);
+    std::fs::create_dir_all(b.on_disk(&workspace)).unwrap();
+    let decisions = ".ah/memory/decisions.md";
+    let procedures = ".ah/memory/procedures.md";
+    let loop_state = ".ah/loop-state/loop-state.json";
+    let graph = ".ah/graph/graph.json";
+    let context = ".ah/context.md";
+    put_file(
+        &task_side.join(decisions),
+        "# Decisions\n\n- d1 e2-secret\n- d2\n- d3\n- d4\n- d5\n",
+    );
+    put_file(&task_side.join(procedures), "# Procedures\n\n- p1\n- p2\n");
+    put_file(
+        &task_side.join(loop_state),
+        r#"{"phase":"planning","iteration":1}"#,
+    );
+    put_file(&task_side.join(graph), r#"{"nodes":["plan"]}"#);
+    put_file(&task_side.join(context), "context e2-secret v1\n");
+    // Not task state: never carried in either direction.
+    put_file(
+        &task_side.join(".ah/backstore/blob.bin"),
+        "e2-secret backstore",
+    );
+    put_file(
+        &task_side.join(".ah/vm-recipe.toml"),
+        "task checkout recipe\n",
+    );
+    // What the second executor's directory held before the task reached it.
+    put_file(
+        &replica.join(".ah/memory/stale.md"),
+        "pre-existing on the replica\n",
+    );
+    put_file(
+        &replica.join(decisions),
+        "# Decisions\n\n- an older checkout\n",
+    );
+    put_file(
+        &replica.join(".ah/vm-recipe.toml"),
+        "replica checkout recipe\n",
+    );
+    // A replica file over the transfer limit is neither compared nor replaced.
+    put_file(&task_side.join(".ah/memory/huge.md"), "small on the task\n");
+    let huge = "x".repeat(4 * 1024 * 1024 + 1);
+    put_file(&replica.join(".ah/memory/huge.md"), &huge);
+
+    let (task, _root) = cell.create_task(a, &workspace, json!({})).await;
+    let session = cell.spawn_on_second_executor(&task, "e2 remote work").await;
+    let run = cell.wait_run(a2, &session).await;
+    assert_eq!(
+        run.cwd.as_deref().map(PathBuf::from),
+        Some(replica.clone()),
+        "the sub-session works in the task's workspace path on its own executor"
+    );
+    assert_eq!(
+        run.prompt.as_deref(),
+        Some("e2 remote work"),
+        "the copy-in leaves the agent's prompt as it is"
+    );
+    // Copied in before the agent started.
+    for path in [decisions, procedures, loop_state, graph, context] {
+        assert_eq!(
+            file_text(&replica.join(path)),
+            file_text(&task_side.join(path)),
+            "{path} was copied in before the agent started"
+        );
+    }
+    assert!(
+        !replica.join(".ah/memory/stale.md").exists(),
+        "the first copy makes the replica's task state the task's"
+    );
+    assert!(
+        !replica.join(".ah/backstore").exists(),
+        "the backstore is not task state"
+    );
+    assert_eq!(
+        file_text(&replica.join(".ah/vm-recipe.toml")).as_deref(),
+        Some("replica checkout recipe\n"),
+        "a checkout's recipe is not task state"
+    );
+    let copied = cell.session_log(a, &session).await;
+    assert!(copied.contains("copied in"), "{copied}");
+    assert!(
+        copied.contains("stale.md"),
+        "the copy names what it displaced: {copied}"
+    );
+    assert_eq!(
+        file_text(&replica.join(".ah/memory/huge.md")).map(|text| text.len()),
+        Some(huge.len()),
+        "a file over the transfer limit is kept"
+    );
+    assert!(
+        copied.contains("task state conflict at .ah/memory/huge.md")
+            && copied.contains("transfer limit"),
+        "a file over the transfer limit is reported: {copied}"
+    );
+
+    // The task and the session work concurrently.
+    put_file(
+        &task_side.join(decisions),
+        "# Decisions\n\n- d1 e2-secret (the task)\n- d2\n- d3\n- d4\n- d5\n",
+    );
+    put_file(
+        &task_side.join(procedures),
+        "# Procedures\n\n- p1 by the task\n- p2\n",
+    );
+    put_file(&task_side.join(graph), r#"{"nodes":["plan","task-node"]}"#);
+    put_file(
+        &replica.join(decisions),
+        "# Decisions\n\n- d1 e2-secret\n- d2\n- d3\n- d4\n- d5 (the session)\n",
+    );
+    put_file(
+        &replica.join(procedures),
+        "# Procedures\n\n- p1 by the session\n- p2\n",
+    );
+    put_file(&replica.join(graph), r#"{"nodes":["plan","session-node"]}"#);
+    put_file(
+        &replica.join(loop_state),
+        r#"{"phase":"executing","iteration":2}"#,
+    );
+    put_file(
+        &replica.join(".ah/memory/episodes/e2.md"),
+        "an e2-secret episode\n",
+    );
+    std::fs::remove_file(replica.join(context)).unwrap();
+    put_file(
+        &replica.join(".ah/backstore/replica.bin"),
+        "replica-only backstore",
+    );
+
+    cell.finish_run(a2, &session, 0).await;
+    cell.wait_assignment(&session, "succeeded").await;
+
+    let merged = "# Decisions\n\n- d1 e2-secret (the task)\n- d2\n- d3\n- d4\n- d5 (the session)\n";
+    assert_eq!(
+        file_text(&task_side.join(decisions)).as_deref(),
+        Some(merged)
+    );
+    assert_eq!(file_text(&replica.join(decisions)).as_deref(), Some(merged));
+    assert_eq!(
+        file_text(&task_side.join(".ah/memory/episodes/e2.md")).as_deref(),
+        Some("an e2-secret episode\n"),
+        "a file only the session added is the task's"
+    );
+    assert_eq!(
+        file_text(&task_side.join(loop_state)).as_deref(),
+        Some(r#"{"phase":"executing","iteration":2}"#),
+        "a structured file only the session changed is the task's"
+    );
+    assert!(
+        !task_side.join(context).exists(),
+        "the session's removal carried over"
+    );
+    // Two changes to one memory line, and to a structured file: conflicts.
+    assert_eq!(
+        file_text(&task_side.join(procedures)).as_deref(),
+        Some("# Procedures\n\n- p1 by the task\n- p2\n"),
+        "the task's version stays in place"
+    );
+    assert_eq!(
+        file_text(&replica.join(procedures)),
+        file_text(&task_side.join(procedures)),
+        "the replica is brought back to the task's version"
+    );
+    assert_eq!(
+        file_text(&task_side.join(graph)).as_deref(),
+        Some(r#"{"nodes":["plan","task-node"]}"#),
+        "a structured file is never merged textually"
+    );
+    let copies = conflict_copies(&task_side.join(".ah"));
+    let kept: Vec<Option<String>> = copies.iter().map(|copy| file_text(copy)).collect();
+    assert_eq!(copies.len(), 2, "one copy per conflict: {copies:?}");
+    assert!(
+        kept.contains(&Some(
+            "# Procedures\n\n- p1 by the session\n- p2\n".to_string()
+        )),
+        "the session's memory version is kept beside the task's: {kept:?}"
+    );
+    assert!(
+        kept.contains(&Some(r#"{"nodes":["plan","session-node"]}"#.to_string())),
+        "the session's graph is kept beside the task's: {kept:?}"
+    );
+    let log = cell.session_log(a, &session).await;
+    for expected in [
+        "task state conflict at .ah/memory/procedures.md",
+        "task state conflict at .ah/graph/graph.json",
+        "merged back",
+    ] {
+        assert!(
+            log.contains(expected),
+            "the session's log says {expected:?}: {log}"
+        );
+    }
+    // Never carried: the backstore and the checkouts' recipes.
+    assert!(!task_side.join(".ah/backstore/replica.bin").exists());
+    assert_eq!(
+        file_text(&task_side.join(".ah/vm-recipe.toml")).as_deref(),
+        Some("task checkout recipe\n")
+    );
+    assert_eq!(
+        file_text(&replica.join(".ah/vm-recipe.toml")).as_deref(),
+        Some("replica checkout recipe\n")
+    );
+    // The base lives on the task's executor, never on the replica's.
+    assert!(task_side.join(".ah/sync/replicas").is_dir());
+    assert!(!replica.join(".ah/sync").exists());
+    // Organization B's executor took part in none of it.
+    assert!(!b.on_disk(&workspace).join(".ah").exists());
+    assert!(!cell.ran(b, &session).await);
+    // The memory route now serves the merged file from the task's executor.
+    let sdk = cell.sdk_token(a, &task);
+    let read = cell
+        .get(
+            &format!("/api/v1/tasks/{task}/memory/decisions.md"),
+            Auth::Sdk(&sdk),
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+    assert!(read.text.contains("d5 (the session)"), "{}", read.text);
+    cell.assert_server_disk_untouched(&[&workspace], "e2-secret");
+    cell.finish().await;
+}
+
+/// Batch E2 review: two sub-sessions of one task on the second executor (one
+/// replica: the same executor and directory) end at the same time, while the
+/// task changed its own copy. Both merge-backs land, each exactly once: the
+/// session's edits and the task's are both in the task's file, nothing is
+/// reported as a conflict, no conflict copy is written, and both placements
+/// finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_merge_backs_of_one_replica_land_once_each() {
+    let cell = Cell::with_second_executor("sync-concurrent").await;
+    let (a, a2) = (&cell.a, cell.a2());
+    let workspace = shared_workspace_path("concurrent");
+    let task_side = a.on_disk(&workspace);
+    let replica = a2.on_disk(&workspace);
+    let notes = ".ah/memory/notes.md";
+    put_file(
+        &task_side.join(notes),
+        "# Notes\n\n- n1\n- n2\n- n3\n- n4\n- n5\n- n6\n",
+    );
+    // The task's workspace path exists on the second executor too.
+    std::fs::create_dir_all(&replica).expect("the replica's directory");
+    let (task, _root) = cell.create_task(a, &workspace, json!({})).await;
+    let first = cell.spawn_on_second_executor(&task, "e2 concurrent one").await;
+    let second = cell.spawn_on_second_executor(&task, "e2 concurrent two").await;
+    cell.wait_run(a2, &first).await;
+    cell.wait_run(a2, &second).await;
+    assert_eq!(
+        file_text(&replica.join(notes)),
+        file_text(&task_side.join(notes)),
+        "both sessions start on the task's state"
+    );
+
+    // The sessions (sharing their workspace) and the task edit far apart.
+    put_file(
+        &replica.join(notes),
+        "# Notes\n\n- n1\n- n2\n- n3\n- n4\n- n5\n- n6 (the sessions)\n",
+    );
+    put_file(
+        &replica.join(".ah/memory/episodes/concurrent.md"),
+        "an episode\n",
+    );
+    put_file(
+        &task_side.join(notes),
+        "# Notes\n\n- n1 (the task)\n- n2\n- n3\n- n4\n- n5\n- n6\n",
+    );
+    tokio::join!(
+        cell.finish_run(a2, &first, 0),
+        cell.finish_run(a2, &second, 0)
+    );
+    cell.wait_assignment(&first, "succeeded").await;
+    cell.wait_assignment(&second, "succeeded").await;
+
+    let merged = "# Notes\n\n- n1 (the task)\n- n2\n- n3\n- n4\n- n5\n- n6 (the sessions)\n";
+    assert_eq!(file_text(&task_side.join(notes)).as_deref(), Some(merged));
+    assert_eq!(file_text(&replica.join(notes)).as_deref(), Some(merged));
+    assert_eq!(
+        file_text(&task_side.join(".ah/memory/episodes/concurrent.md")).as_deref(),
+        Some("an episode\n")
+    );
+    let copies = conflict_copies(&task_side.join(".ah"));
+    assert!(copies.is_empty(), "no conflict copy: {copies:?}");
+    for session in [&first, &second] {
+        let log = cell.session_log(a, session).await;
+        assert!(log.contains("merged back"), "{session}: {log}");
+        assert!(
+            !log.contains("task state conflict"),
+            "{session} reports no conflict: {log}"
+        );
+    }
+    cell.finish().await;
+}
+
+/// Batch E2: a sub-session that ends while its task's executor is
+/// disconnected keeps its merge pending (its placement stays `merging`,
+/// durably), and the merge lands once a new instance of the server has
+/// recovered it at boot and the executor is back: a merge is never dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_merge_that_cannot_reach_the_tasks_executor_waits_and_survives_a_restart() {
+    let mut cell = Cell::with_second_executor("sync-durable").await;
+    let workspace = shared_workspace_path("durable");
+    let task_side = cell.a.on_disk(&workspace);
+    let replica = cell.a2().on_disk(&workspace);
+    put_file(
+        &task_side.join(".ah/memory/decisions.md"),
+        "# Decisions\n\n- d1\n",
+    );
+    std::fs::create_dir_all(&replica).unwrap();
+    let (task, _root) = cell.create_task(&cell.a, &workspace, json!({})).await;
+    let session = cell.spawn_on_second_executor(&task, "e2 offline work").await;
+    cell.wait_run(cell.a2(), &session).await;
+    assert!(
+        replica.join(".ah/memory/decisions.md").exists(),
+        "copied in"
+    );
+    put_file(
+        &replica.join(".ah/memory/episodes/offline.md"),
+        "written while the task's executor was away\n",
+    );
+
+    cell.disconnect(&cell.a).await;
+    cell.finish_run(cell.a2(), &session, 0).await;
+    cell.wait_assignment(&session, "merging").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        cell.assignment_status(&session).await.as_deref(),
+        Some("merging"),
+        "the merge waits for the task's executor"
+    );
+    assert!(!task_side.join(".ah/memory/episodes/offline.md").exists());
+    let pending = cell.session_log(&cell.a, &session).await;
+    assert!(pending.contains("pending"), "{pending}");
+
+    cell.restart_server().await;
+    cell.connect(&cell.a).await;
+    let landed = task_side.join(".ah/memory/episodes/offline.md");
+    cell.wait_until("the merge lands after the restart", || landed.exists()).await;
+    cell.wait_assignment(&session, "succeeded").await;
+    assert_eq!(
+        file_text(&task_side.join(".ah/memory/episodes/offline.md")).as_deref(),
+        Some("written while the task's executor was away\n"),
+        "the merge landed after the restart"
+    );
+    cell.finish().await;
+}
+
+/// Write a session recording, as an executor's recorder keeps it, holding
+/// `turns` as the user's messages with a reply after each.
+fn write_recording(path: &Path, session_id: &str, turns: &[&str]) {
+    use ah_recorder::format::RecAgentEvent;
+    use ah_recorder::{AhrWriter, Record, WriterConfig};
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut writer = AhrWriter::create(path, WriterConfig::default()).expect("create a recording");
+    let mut events = vec![ah_core::ObservedEventKind::SessionInfo {
+        session_id: session_id.to_string(),
+        cwd: String::new(),
+        metadata: json!({}),
+    }];
+    for turn in turns {
+        events.push(ah_core::ObservedEventKind::UserMessage {
+            content: (*turn).to_string(),
+        });
+        events.push(ah_core::ObservedEventKind::AgentMessage {
+            content: format!("a reply to {turn}"),
+            is_thinking: false,
+        });
+    }
+    for (index, event) in events.iter().enumerate() {
+        writer
+            .append_record_sync(Record::AgentEvent(RecAgentEvent::new(
+                1_000_000 * (index as u64 + 1),
+                index as u32,
+                0,
+                serde_json::to_vec(event).unwrap(),
+            )))
+            .expect("append a recorded event");
+    }
+    drop(writer);
+}
+
+/// Batch E2 (`specs/Hosted-Tenant-Isolation.md` §"Branches"): a hosted branch's
+/// child carries its parent's conversation, read from the parent's executor's
+/// own recording of the parent's run: it is launched with the parent's user
+/// turns and then the injected message replayed as its prompt, and the branch
+/// says it was reconstructed by replay. A parent its executor recorded nothing
+/// for leaves the child unseeded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_hosted_branch_carries_its_parents_conversation() {
+    let cell = Cell::new("branch-conversation").await;
+    let a = &cell.a;
+    let workspace = shared_workspace_path("conversation");
+    let a_workspace = a.on_disk(&workspace);
+    put_file(&a_workspace.join("state.txt"), "at the snapshot\n");
+    let (_task, parent) = cell.create_task(a, &workspace, json!({})).await;
+    write_recording(
+        &a.disk
+            .path()
+            .join(DAEMON_STATE_DIR)
+            .join("recordings")
+            .join(&parent)
+            .join("events.ahr"),
+        &parent,
+        &["e2 first user turn", "e2 second user turn"],
+    );
+    let snapshot = cell
+        .post(
+            &format!("/api/v1/sessions/{parent}/fs-snapshots"),
+            Auth::Member(a),
+            json!({"label": "e2 snapshot"}),
+        )
+        .await;
+    assert_eq!(snapshot.status, StatusCode::CREATED, "{}", snapshot.text);
+    let snapshot_id = snapshot.body["id"].as_str().unwrap().to_string();
+
+    let branch = cell
+        .post(
+            &format!("/api/v1/sessions/{parent}/branch"),
+            Auth::Member(a),
+            json!({"snapshotId": snapshot_id, "injectedMessage": "e2 injected message"}),
+        )
+        .await;
+    assert_eq!(branch.status, StatusCode::CREATED, "{}", branch.text);
+    assert_eq!(
+        branch.body["contextReconstruction"], "replay",
+        "{}",
+        branch.text
+    );
+    assert!(
+        branch.body["contextReconstructionWarning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("prompt replay")),
+        "{}",
+        branch.text
+    );
+    let child = branch.body["id"].as_str().unwrap().to_string();
+    let run = cell.wait_run(a, &child).await;
+    assert_eq!(
+        run.prompt.as_deref(),
+        Some("e2 first user turn\n\ne2 second user turn\n\ne2 injected message"),
+        "the child replays its parent's turns, then its own message"
+    );
+
+    // A parent with no recording on its executor: the child starts fresh.
+    let (_task, bare) = cell.create_task(a, &workspace, json!({})).await;
+    let snapshot = cell
+        .post(
+            &format!("/api/v1/sessions/{bare}/fs-snapshots"),
+            Auth::Member(a),
+            json!({"label": "bare"}),
+        )
+        .await;
+    assert_eq!(snapshot.status, StatusCode::CREATED, "{}", snapshot.text);
+    let branch = cell
+        .post(
+            &format!("/api/v1/sessions/{bare}/branch"),
+            Auth::Member(a),
+            json!({
+                "snapshotId": snapshot.body["id"].as_str().unwrap(),
+                "injectedMessage": "only this"
+            }),
+        )
+        .await;
+    assert_eq!(branch.status, StatusCode::CREATED, "{}", branch.text);
+    assert!(
+        branch.body["contextReconstruction"].is_null(),
+        "{}",
+        branch.text
+    );
+    let run = cell.wait_run(a, branch.body["id"].as_str().unwrap()).await;
+    assert_eq!(run.prompt.as_deref(), Some("only this"));
+    cell.assert_server_disk_untouched(&[&workspace], "e2 first user turn");
+    cell.finish().await;
+}
+
+/// Batch E2 (`specs/Hosted-Tenant-Isolation.md` §"Branches"): a branch whose
+/// child cannot be placed after its parent's executor forked the snapshot
+/// leaves no fork behind on the executor; a later branch still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_hosted_branch_whose_placement_fails_leaves_no_fork_behind() {
+    let cell = Cell::new("branch-rollback").await;
+    let a = &cell.a;
+    let workspace = shared_workspace_path("rollback");
+    let a_workspace = a.on_disk(&workspace);
+    put_file(
+        &a_workspace.join("state.txt"),
+        "e2-secret at the snapshot\n",
+    );
+    let (_task, parent) = cell.create_task(a, &workspace, json!({})).await;
+    let snapshot = cell
+        .post(
+            &format!("/api/v1/sessions/{parent}/fs-snapshots"),
+            Auth::Member(a),
+            json!({"label": "e2 snapshot"}),
+        )
+        .await;
+    assert_eq!(snapshot.status, StatusCode::CREATED, "{}", snapshot.text);
+    let snapshot_id = snapshot.body["id"].as_str().unwrap().to_string();
+    let forks = a_workspace.parent().unwrap().join(".ah-session-branches");
+
+    // The database refuses the child's placement after the fork.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.e2_refuse_placement() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'e2: the placement is refused'; END $$; \
+         CREATE TRIGGER e2_refuse_placement BEFORE INSERT ON public.hosted_executor_assignments \
+         FOR EACH ROW EXECUTE FUNCTION public.e2_refuse_placement();",
+    )
+    .execute(&cell.admin)
+    .await
+    .expect("install the refusing trigger");
+    let refused = cell
+        .post(
+            &format!("/api/v1/sessions/{parent}/branch"),
+            Auth::Member(a),
+            json!({"snapshotId": snapshot_id, "name": "e2-refused"}),
+        )
+        .await;
+    assert!(
+        refused.status.is_server_error(),
+        "the branch fails: {} {}",
+        refused.status,
+        refused.text
+    );
+    cell.wait_until("the refused branch's fork is discarded", || {
+        std::fs::read_dir(&forks).map(|entries| entries.count()).unwrap_or(0) == 0
+    })
+    .await;
+
+    sqlx::raw_sql(
+        "DROP TRIGGER e2_refuse_placement ON public.hosted_executor_assignments; \
+         DROP FUNCTION public.e2_refuse_placement();",
+    )
+    .execute(&cell.admin)
+    .await
+    .expect("remove the refusing trigger");
+    let branch = cell
+        .post(
+            &format!("/api/v1/sessions/{parent}/branch"),
+            Auth::Member(a),
+            json!({"snapshotId": snapshot_id, "name": "e2-placed"}),
+        )
+        .await;
+    assert_eq!(branch.status, StatusCode::CREATED, "{}", branch.text);
+    let child = branch.body["id"].as_str().unwrap().to_string();
+    assert!(
+        forks.join(&child).is_dir(),
+        "a placed branch keeps its fork"
+    );
+    assert_eq!(
+        std::fs::read_dir(&forks).unwrap().count(),
+        1,
+        "only the placed branch's fork exists"
+    );
+    cell.finish().await;
+}
+
+/// Batch E2: `GET /api/v1/tasks/{id}` and its `sessions` and `features` routes
+/// read a hosted task's loop state from the task's executor; the listing does
+/// not; another organization naming the same path reads its own; with the
+/// executor disconnected the projections are absent and the routes still
+/// answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_single_task_routes_read_the_loop_state_from_the_tasks_executor() {
+    let cell = Cell::new("projections").await;
+    let (a, b) = (&cell.a, &cell.b);
+    let workspace = shared_workspace_path("projections");
+    std::fs::create_dir_all(a.on_disk(&workspace)).unwrap();
+    std::fs::create_dir_all(b.on_disk(&workspace)).unwrap();
+    let (task_a, root_a) = cell.create_task(a, &workspace, json!({})).await;
+    let (task_b, _) = cell.create_task(b, &workspace, json!({})).await;
+    let loop_state = |phase: &str, summary: &str, iteration: u32, session: &str| {
+        json!({
+            "phase": phase,
+            "executiveSummary": summary,
+            "iteration": iteration,
+            "strategy": "milestone",
+            "sessionIds": [session],
+        })
+        .to_string()
+    };
+    put_file(
+        &a.on_disk(&workspace).join(".ah/loop-state/loop-state.json"),
+        &loop_state("implementing", "e2-secret summary of A", 7, &root_a),
+    );
+    put_file(
+        &a.on_disk(&workspace).join(".ah/loop-state/task-config.json"),
+        &json!({"parentSessionId": root_a}).to_string(),
+    );
+    put_file(
+        &a.on_disk(&workspace).join(".ah/loop-state/feature-catalog.json"),
+        &json!([{
+            "id": "f1", "name": "e2 feature", "description": "d", "status": "in_progress",
+            "priority": "high", "complexity": "small"
+        }])
+        .to_string(),
+    );
+    put_file(
+        &b.on_disk(&workspace).join(".ah/loop-state/loop-state.json"),
+        &loop_state("reviewing", "B's own summary", 2, "none"),
+    );
+
+    let task = cell.get(&format!("/api/v1/tasks/{task_a}"), Auth::Member(a)).await;
+    assert_eq!(task.status, StatusCode::OK, "{}", task.text);
+    assert_eq!(task.body["phase"], "implementing", "{}", task.text);
+    assert_eq!(
+        task.body["executive_summary"], "e2-secret summary of A",
+        "{}",
+        task.text
+    );
+    assert_eq!(task.body["iteration"], 7, "{}", task.text);
+    let sessions = cell.get(&format!("/api/v1/tasks/{task_a}/sessions"), Auth::Member(a)).await;
+    assert_eq!(sessions.status, StatusCode::OK, "{}", sessions.text);
+    let root = sessions.body["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|session| session["id"] == root_a.as_str())
+        .cloned()
+        .unwrap_or_else(|| panic!("the root session is listed: {}", sessions.text));
+    assert_eq!(
+        root["role"], "startup",
+        "the loop driver's session: {}",
+        sessions.text
+    );
+    let features = cell.get(&format!("/api/v1/tasks/{task_a}/features"), Auth::Member(a)).await;
+    assert_eq!(features.status, StatusCode::OK, "{}", features.text);
+    assert_eq!(features.body["total"], 1, "{}", features.text);
+    assert_eq!(
+        features.body["by_status"]["in_progress"], 1,
+        "{}",
+        features.text
+    );
+
+    // The listing never asks an executor.
+    let listing = cell.get("/api/v1/tasks", Auth::Member(a)).await;
+    assert_eq!(listing.status, StatusCode::OK, "{}", listing.text);
+    assert!(
+        !listing.text.contains("e2-secret summary"),
+        "{}",
+        listing.text
+    );
+    // Organization B, naming the same path, reads its own executor.
+    let task = cell.get(&format!("/api/v1/tasks/{task_b}"), Auth::Member(b)).await;
+    assert_eq!(task.body["phase"], "reviewing", "{}", task.text);
+    assert!(!task.text.contains("e2-secret"), "{}", task.text);
+
+    cell.disconnect(a).await;
+    let task = cell.get(&format!("/api/v1/tasks/{task_a}"), Auth::Member(a)).await;
+    assert_eq!(
+        task.status,
+        StatusCode::OK,
+        "offline is not a failure: {}",
+        task.text
+    );
+    assert!(task.body["phase"].is_null(), "{}", task.text);
+    let features = cell.get(&format!("/api/v1/tasks/{task_a}/features"), Auth::Member(a)).await;
+    assert_eq!(features.status, StatusCode::OK, "{}", features.text);
+    assert_eq!(features.body["total"], 0, "{}", features.text);
+    cell.assert_server_disk_untouched(&[&workspace], "e2-secret");
+    cell.finish().await;
+}
+
+/// Batch E2: the generic snapshot routes serve a hosted session's
+/// executor-held snapshots through their registry entries: the list and the
+/// snapshot from the registry, the diff from the executor, and a deletion or a
+/// reclaim on the executor and then in the registry (the newest snapshot is
+/// pinned as the active one, as locally). Another organization sees none of
+/// it; a blob read without its snapshot names the form that works; an
+/// executor that is not connected is `503` and keeps the entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_generic_snapshot_routes_serve_executor_held_snapshots() {
+    let cell = Cell::new("generic-snapshots").await;
+    let (a, b) = (&cell.a, &cell.b);
+    let workspace = shared_workspace_path("generic");
+    let a_workspace = a.on_disk(&workspace);
+    put_file(&a_workspace.join("state.txt"), "e2-secret first\n");
+    let (_task, session) = cell.create_task(a, &workspace, json!({})).await;
+    let mut ids = Vec::new();
+    for (label, content) in [
+        ("one", "e2-secret first\n"),
+        ("two", "e2-secret second\n"),
+        ("three", "e2-secret third\n"),
+    ] {
+        put_file(&a_workspace.join("state.txt"), content);
+        let snapshot = cell
+            .post(
+                &format!("/api/v1/sessions/{session}/fs-snapshots"),
+                Auth::Member(a),
+                json!({"label": label}),
+            )
+            .await;
+        assert_eq!(snapshot.status, StatusCode::CREATED, "{}", snapshot.text);
+        ids.push(snapshot.body["id"].as_str().unwrap().to_string());
+    }
+    let listed = |response: &Response| -> Vec<String> {
+        response.body["snapshots"]
+            .as_array()
+            .map(|snapshots| {
+                snapshots.iter().filter_map(|s| s["id"].as_str().map(str::to_string)).collect()
+            })
+            .unwrap_or_default()
+    };
+    let list = cell.get("/api/v1/snapshots", Auth::Member(a)).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text);
+    assert_eq!(listed(&list), ids, "{}", list.text);
+    let list = cell
+        .get(
+            &format!("/api/v1/snapshots?sessionId={session}"),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(listed(&list), ids, "{}", list.text);
+    let one = cell.get(&format!("/api/v1/snapshots/{}", ids[0]), Auth::Member(a)).await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.text);
+    assert_eq!(one.body["id"], ids[0].as_str(), "{}", one.text);
+    let diff = cell
+        .get(
+            &format!("/api/v1/snapshots/{}/diff?against={}", ids[1], ids[0]),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(diff.status, StatusCode::OK, "{}", diff.text);
+    assert!(diff.text.contains("state.txt"), "{}", diff.text);
+
+    // Another organization: nothing listed, a snapshot answered as missing.
+    let b_list = cell.get("/api/v1/snapshots", Auth::Member(b)).await;
+    assert!(listed(&b_list).is_empty(), "{}", b_list.text);
+    let cross = cell.get(&format!("/api/v1/snapshots/{}", ids[0]), Auth::Member(b)).await;
+    let missing = cell.get(&format!("/api/v1/snapshots/{}x", ids[0]), Auth::Member(b)).await;
+    assert_eq!(
+        cross.status, missing.status,
+        "{} | {}",
+        cross.text, missing.text
+    );
+    assert_eq!(
+        cross.text.replace(&ids[0], "<id>"),
+        missing.text.replace(&format!("{}x", ids[0]), "<id>")
+    );
+    let cross_delete = cell
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/snapshots/{}", ids[1]),
+            Auth::Member(b),
+            None,
+            &[],
+        )
+        .await;
+    assert_ne!(cross_delete.status, StatusCode::OK, "{}", cross_delete.text);
+    let cross_reclaim = cell
+        .post(
+            &format!("/api/v1/sessions/{session}/fs-snapshots/reclaim"),
+            Auth::Member(b),
+            json!({"snapshotIds": [ids[0]]}),
+        )
+        .await;
+    assert_eq!(
+        cross_reclaim.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        cross_reclaim.text
+    );
+
+    // A blob of an executor-held snapshot is read with its snapshot.
+    let manifest = cell
+        .get(
+            &format!("/api/v1/agentharborfs/snapshots/{}/manifest", ids[0]),
+            Auth::Member(a),
+        )
+        .await;
+    let hash = manifest.body["entries"]
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["path"] == "state.txt"))
+        .and_then(|entry| entry["hash"].as_str())
+        .unwrap_or_else(|| panic!("state.txt in the manifest: {}", manifest.text))
+        .to_string();
+    let bare_blob = cell
+        .get(
+            &format!("/api/v1/agentharborfs/blobs/b3/{hash}"),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(
+        bare_blob.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        bare_blob.text
+    );
+    assert!(bare_blob.text.contains("?snapshot="), "{}", bare_blob.text);
+
+    // Delete the middle snapshot, reclaim the first; the newest is pinned.
+    let deleted = cell
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/snapshots/{}", ids[1]),
+            Auth::Member(a),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text);
+    let gone = cell
+        .get(
+            &format!("/api/v1/agentharborfs/snapshots/{}/manifest", ids[1]),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.text);
+    let reclaimed = cell
+        .post(
+            &format!("/api/v1/sessions/{session}/fs-snapshots/reclaim"),
+            Auth::Member(a),
+            json!({"snapshotIds": [ids[0], ids[2]]}),
+        )
+        .await;
+    assert_eq!(reclaimed.status, StatusCode::OK, "{}", reclaimed.text);
+    assert_eq!(
+        reclaimed.body["deleted"],
+        json!([ids[0]]),
+        "{}",
+        reclaimed.text
+    );
+    assert_eq!(
+        reclaimed.body["rejected"][0]["id"],
+        ids[2].as_str(),
+        "the active snapshot is pinned: {}",
+        reclaimed.text
+    );
+    let registry: Vec<String> =
+        sqlx::query_scalar("SELECT ref FROM public.fs_snapshots WHERE session_id = $1 ORDER BY id")
+            .bind(&session)
+            .fetch_all(&cell.admin)
+            .await
+            .unwrap();
+    assert_eq!(
+        registry,
+        vec![ids[2].clone()],
+        "only the kept snapshot's entry remains"
+    );
+    let list = cell.get("/api/v1/snapshots", Auth::Member(a)).await;
+    assert_eq!(listed(&list), vec![ids[2].clone()], "{}", list.text);
+
+    cell.disconnect(a).await;
+    let offline = cell
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/snapshots/{}", ids[2]),
+            Auth::Member(a),
+            None,
+            &[],
+        )
+        .await;
+    assert_executor_unavailable(&offline, "delete");
+    let registry: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM public.fs_snapshots WHERE session_id = $1")
+            .bind(&session)
+            .fetch_one(&cell.admin)
+            .await
+            .unwrap();
+    assert_eq!(
+        registry, 1,
+        "an unreachable executor's snapshot keeps its entry"
+    );
+    cell.assert_server_disk_untouched(&[&workspace], "e2-secret");
+    cell.finish().await;
 }

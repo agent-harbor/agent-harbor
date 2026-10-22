@@ -6470,14 +6470,21 @@ mod tests {
         // after it has been spawned and started up, which takes far longer
         // than one tick. Were it to happen anyway, the rollout would be
         // skipped (not recorded), never a pre-spawn file adopted.
-        let current = sessions.join("rollout-current.jsonl");
+        //
+        // Each attempt writes a file of a new name: NTFS "tunnels" a deleted
+        // file's creation time to a file created under the same name in the
+        // same directory within 15 seconds, so recreating one name would
+        // hand every retry the tied birth time of the first attempt
+        // (<https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/file-system-tunneling-capabilities>).
+        // Codex names every rollout uniquely, so a launch never meets that.
         let mut attempts = 0;
-        let current_metadata = loop {
+        let (current, current_metadata) = loop {
+            let current = sessions.join(format!("rollout-current-{attempts}.jsonl"));
             std::fs::write(&current, codex_session(&workspace, "current recording"))
                 .context("write current rollout")?;
             let metadata = std::fs::symlink_metadata(&current).context("stat current")?;
             if metadata.created().ok() != deleted_created {
-                break metadata;
+                break (current, metadata);
             }
             attempts += 1;
             anyhow::ensure!(

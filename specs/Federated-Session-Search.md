@@ -209,7 +209,7 @@ Every node in Agent Harbor—whether the local developer workstation running the
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------- |
 | **Claude Code**        | `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl` (sub-agents) | JSONL events   |
 | **OpenAI Codex CLI**   | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl` (archived threads)                               | JSONL records  |
-| **OpenCode**           | `~/.local/share/opencode/opencode.db`<br>`~/.local/share/opencode/storage/session/**/*.json`                                               | SQLite / JSON  |
+| **OpenCode**           | `~/.local/share/opencode/opencode{,-<channel>}.db`<br>`~/.local/share/opencode/storage/session/**/*.json`                                  | SQLite / JSON  |
 | **Google Gemini CLI**  | `~/.gemini/tmp/<project-id>/chats/session-*.jsonl`                                                                                         | JSONL          |
 | **Goose**              | `~/.local/share/goose/sessions/sessions.db`<br>`~/.local/share/goose/sessions/*.jsonl` (legacy)                                            | SQLite / JSONL |
 | **Grok (xAI)**         | `~/.grok/sessions/<url-encoded-cwd>/<session-id>/chat_history.jsonl`                                                                       | JSONL          |
@@ -236,7 +236,15 @@ SQLite store that holds many sessions (OpenCode `opencode.db`, Goose
 `sessions.db`) into one session per row (`list_sqlite_sessions` in the
 OpenCode and Goose watchers), where `ah session-file inspect` and `convert`
 read only the most recently updated one. A store session without messages is
-empty, not a session to convert. Of the overrides above, the audit honours
+empty, not a session to convert. OpenCode can hold one session several times:
+its JSON-to-SQLite migration leaves the JSON storage in place, and each
+release channel keeps its own store (`opencode.db`, `opencode-<channel>.db`).
+Every reader of a data directory therefore keys OpenCode sessions by id and
+reads one copy (`OpenCodeSessionIndex` in
+`crates/ah-agents/src/session_watchers/opencode_index.rs`; the rule is in
+`docs/research/OpenCode-Session-File-Format.md` § "Storage Migration"), and
+`ah session-file list` leaves out a JSON session file whose session it lists
+as a store. A JSON session without messages is empty too. Of the overrides above, the audit honours
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` and `GEMINI_DIR`; it reads
 the other agents' default paths.
 

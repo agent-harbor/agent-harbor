@@ -1,0 +1,340 @@
+---
+title: Native OpenTelemetry (OTel) Span & Metric Export Bridge
+status: Draft
+last_updated: 2026-10-22
+---
+
+<!-- cspell:ignore Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars -->
+
+# Native OpenTelemetry (OTel) Span & Metric Export Bridge
+
+> **Status:** ☐ Planned. Milestones M0–M5 in
+> [2026-10-22-OpenTelemetry-Observability-Export.milestones.org](../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org).
+
+## Overview
+
+Agent Harbor already captures deep, high-resolution telemetry across every layer of
+an autonomous coding run:
+
+- **`crates/llm-api-proxy` and `crates/ah-active-proxy`** measure per-request
+  upstream latency, credential-rotation wait time, rate-limit absorption wait time,
+  normalized token usage (`ah_llm_cost::UsageBreakdown`), USD cost
+  (`ah_llm_cost::PriceTable`), prompt-cache prefix fingerprints and miss reasons
+  (`ah_llm_cost::CacheClassifier`), and deterministic tool-call output corrections
+  (`ah_active_proxy::transaction`).
+- **`crates/ah-recorder`** fuses PTY streams, command execution traces
+  (`command_exec.rs`), CoW filesystem snapshots (`snapshots.rs`), safety-prompt gate
+  decisions (`safety_prompt_gate.rs`), and native CLI turn boundaries
+  (`event_fusion.rs`).
+- **`crates/ah-analytics` and `crates/ah-rest-server`** compute session lifecycle
+  timelines, prevented-halts counters (`prevented_halts.rs`), CPU/IO resource samples
+  (`cpu_io.rs`), and session/project/global rollups.
+
+However, all of this telemetry is locked inside Agent Harbor's internal SQLite/PostgreSQL
+tables and `.ahr` binary recordings (`crates/llm-api-proxy/src/metrics/mod.rs` still
+carries a stub `// TODO: Export metrics using Helicone telemetry`). Enterprise
+platform, SRE, and FinOps teams that standardize on **Langfuse**, **Datadog LLM
+Observability**, **Grafana Tempo / Prometheus**, or **Honeycomb** cannot correlate
+Agent Harbor campaigns, sub-agent trees, prompt-cache misses, command executions, and
+spend circuit-breakers inside their existing observability stack.
+
+This specification defines Agent Harbor's **Native OpenTelemetry (OTel) Span & Metric
+Export Bridge**:
+
+1. **End-to-end distributed tracing (OTLP/gRPC and OTLP/HTTP)** linking `ah-server`
+   campaign orchestration, `ah-recorder` session/turn/command/snapshot spans, and
+   `llm-api-proxy` / `ah-active-proxy` LLM generation spans under a single W3C Trace
+   Context (`traceparent`) tree.
+2. **Standard OpenTelemetry `gen_ai.*` semantic conventions** enriched with first-class
+   **Agent Harbor semantic attributes (`ah.*`)**: `ah.campaign_id`, `ah.milestone_id`,
+   `ah.role`, `ah.sandbox_type`, `ah.snapshot_provider`,
+   `ah.anti_halting.recoveries`, and `ah.cost.*`.
+3. **Turnkey vendor presets** for **Langfuse**, **Datadog LLM Observability**,
+   **Grafana Tempo / Prometheus**, and **Honeycomb** in `.agents/config.toml` and
+   layered org configuration.
+4. **Structural Outbound Secret Shielding before export**: every exported span
+   attribute, prompt/completion event, and command trace passes through the
+   `Outbound-Secret-Shielding` tokenizer and scanner _before_ entering the OTLP
+   batch queue, guaranteeing that neither raw secrets nor rehydrated placeholders ever
+   leak to an external observability SaaS.
+
+### Related specifications
+
+- [LLM-Request-Capture.md](LLM-Request-Capture.md) and
+  [3rd-Party-Agents/Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md):
+  per-request timing, token normalization, cache classification, and cost calculation.
+- [Active-Proxy.md](Active-Proxy.md):
+  deterministic tool-call output validation and rewrite transactions.
+- [AHR-Event-Fusion.md](AHR-Event-Fusion.md) and
+  [Command-Execution-Tracing.md](Command-Execution-Tracing.md):
+  recorder correlation of LLM calls, shell commands, and filesystem snapshots.
+- [Session-Analytics.md](Session-Analytics.md) and
+  [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md):
+  derived session metrics, wait-time breakdown, and prevented-halts episodes.
+- [Outbound-Secret-Shielding.md](Outbound-Secret-Shielding.md) and
+  [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md):
+  secret tokenization, trusted-session rehydration boundaries, and redaction rules.
+- [Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md):
+  hierarchical spend budgets and circuit-breaker trip events.
+- [Logging-Guidelines.md](Logging-Guidelines.md):
+  structured `tracing` field conventions across Agent Harbor crates.
+
+---
+
+## Goals
+
+- **Unified multi-agent trace hierarchy**: Propagate W3C `traceparent` context from
+  the root campaign/task in `ah-server` down to every spawned sub-session in
+  `ah-recorder`, every LLM turn in `llm-api-proxy` / `ah-active-proxy`, and every
+  traced shell command and CoW filesystem snapshot.
+- **Standards-compliant `gen_ai.*` + `ah.*` schema**: Emit OpenTelemetry Semantic
+  Conventions for Generative AI (`gen_ai.system`, `gen_ai.request.model`,
+  `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, cache read/write token
+  attributes) alongside Agent Harbor's operational attributes (`ah.campaign_id`,
+  `ah.milestone_id`, `ah.role`, `ah.sandbox_type`, `ah.snapshot_provider`,
+  `ah.anti_halting.recoveries`).
+- **One-line vendor presets**: Provide tested, zero-boilerplate presets for
+  **Langfuse**, **Datadog LLM Observability**, **Grafana Tempo / Prometheus**, and
+  **Honeycomb**, plus generic OTLP/gRPC and OTLP/HTTP endpoints.
+- **Guaranteed Outbound Secret Shielding on all exported telemetry**: Ensure that
+  opt-in prompt/completion capture and command-trace attributes are scrubbed by the
+  Outbound Secret Shielding engine (operating on the pre-rehydrated tokenized stream
+  for LLM responses and scanning all recorder command/tool outputs) before any span
+  leaves the host.
+- **Non-blocking, bounded telemetry pipeline**: Never block an LLM stream, PTY read,
+  or daemon RPC on a slow or unreachable OTLP collector; use bounded ring buffers
+  with explicit drop counters and circuit-breaker backoff.
+
+## Non-Goals
+
+- **Replacing `.ahr` recordings or `ah-analytics` local SQLite/PostgreSQL stores**:
+  Local `.ahr` files and the built-in TUI/WebUI Analytics screen remain always-on
+  and self-contained with zero external dependencies. OTel export is an opt-in
+  outbound bridge.
+- **Exporting raw terminal ANSI byte streams over OTLP**: `.ahr` stores byte-exact
+  PTY streams for terminal replay; OTel exports structured spans, semantic attributes,
+  metrics, and (when explicitly opted in) shielded prompt/completion and command
+  events.
+
+---
+
+## Architecture & Distributed Trace Hierarchy
+
+```text
+ah.campaign (ah-server / loop-driver)
+ │  attributes: ah.campaign_id, ah.milestone_id, ah.org_id, ah.team_id
+ ├─► ah.session (ah-recorder / ah-server)
+ │    │  attributes: ah.session_id, ah.role="implementer", ah.sandbox_type="incus-vm",
+ │    │              ah.snapshot_provider="zfs", ah.anti_halting.recoveries=2
+ │    ├─► ah.turn #1 (ah-recorder native turn boundary)
+ │    │    ├─► gen_ai.chat (llm-api-proxy / ah-active-proxy)
+ │    │    │    │  attributes: gen_ai.system="anthropic", gen_ai.request.model="claude-sonnet-4-20250514",
+ │    │    │    │              gen_ai.usage.input_tokens=14200, gen_ai.usage.output_tokens=680,
+ │    │    │    │              ah.cost.usd=0.0184, ah.cost.cache_outcome="hit"
+ │    │    │    ├─► ah.proxy.credential_wait (when rotation / wait-out occurs)
+ │    │    │    └─► ah.active_proxy.transaction (when deterministic tool repair runs)
+ │    │    ├─► ah.command_exec (ah-recorder command trace)
+ │    │    │       attributes: process.executable.name="cargo", process.exit_code=0,
+ │    │    │                   ah.snapshot.pre_id="snap-01", ah.snapshot.post_id="snap-02"
+ │    │    └─► event: ah.anti_halting.recovery_confirmed (intervention_id, source)
+ │    └─► ah.turn #2 ...
+ └─► ah.session (ah.role="reviewer", ...)
+```
+
+### W3C Trace Context Propagation Across Process Boundaries
+
+1. **`ah-server` -> Executor / `ah-recorder`**:
+   When `ah-server` (or `loop-driver-poc`) launches a task or spawns a sub-session
+   (`spawnSession` / `create_sub_session`), it mints a 128-bit W3C `trace_id` for the
+   campaign (persisted on the task record so multi-hour campaigns and daemon restarts
+   resume the same `trace_id`) and a 64-bit `span_id` for the session. The context is
+   passed in `RuntimeConfig` and exported into the recorder supervisor as
+   `AH_TRACEPARENT=00-<trace_id>-<session_span_id>-01`.
+2. **`ah-recorder` -> `llm-api-proxy` / `ah-active-proxy`**:
+   When `ah-recorder` tracks a native agent turn (`ah.turn`), it publishes the
+   current turn's `span_id` over the recorder IPC / proxy notification socket (and
+   session metadata table) so that every outbound LLM request captured by
+   `llm-api-proxy` (whether via explicit base URL or transparent TLS MITM) parents
+   its `gen_ai.*` span directly under the active `ah.turn` span (or `ah.session`
+   when turn boundaries are not present).
+3. **Trace Context Isolation from Upstream LLM Providers**:
+   The internal `AH_TRACEPARENT` header is consumed by `llm-api-proxy` and **stripped
+   before forwarding the HTTP request to the upstream LLM provider** (Anthropic,
+   OpenAI, Gemini, etc.) so internal trace IDs are not leaked to model providers.
+
+---
+
+## Semantic Conventions: `gen_ai.*` and `ah.*`
+
+### Span Kinds and Attributes
+
+#### 1. LLM Generation Spans (`llm-api-proxy` & `ah-active-proxy`)
+
+Span name: `"{gen_ai.operation.name} {gen_ai.request.model}"` (e.g.,
+`"chat claude-sonnet-4-20250514"` or `"responses gpt-5.4"`), `SpanKind::Client`.
+
+| Attribute                                  | Type       | Source in Agent Harbor                                                                               |
+| ------------------------------------------ | ---------- | ---------------------------------------------------------------------------------------------------- |
+| `gen_ai.operation.name`                    | `string`   | `"chat"`, `"responses"`, `"text_completion"` from `UsageDialect` (`crates/ah-llm-cost/src/usage.rs`) |
+| `gen_ai.system`                            | `string`   | `"anthropic"`, `"openai"`, `"gemini"`, `"xai"`, `"github_copilot"`, `"cursor"`, `"openrouter"`       |
+| `gen_ai.request.model`                     | `string`   | Requested model ID from captured request body                                                        |
+| `gen_ai.response.model`                    | `string`   | Actual model ID returned by upstream provider                                                        |
+| `gen_ai.response.id`                       | `string`   | Provider response ID (`msg_...`, `resp_...`, `chatcmpl-...`)                                         |
+| `gen_ai.response.finish_reasons`           | `string[]` | `["stop"]`, `["tool_calls"]`, `["end_turn"]`, `["max_tokens"]`                                       |
+| `gen_ai.usage.input_tokens`                | `int64`    | Total input tokens (`uncached_input + cache_read + cache_write`) from `UsageBreakdown`               |
+| `gen_ai.usage.output_tokens`               | `int64`    | Total output + reasoning tokens from `UsageBreakdown::output`                                        |
+| `gen_ai.usage.cache_read.input_tokens`     | `int64`    | `UsageBreakdown::cache_read`                                                                         |
+| `gen_ai.usage.cache_creation.input_tokens` | `int64`    | `cache_write_5m + cache_write_1h + cache_write_default`                                              |
+| `ah.llm.usage.uncached_input_tokens`       | `int64`    | `UsageBreakdown::uncached_input`                                                                     |
+| `ah.llm.usage.cache_write_5m_tokens`       | `int64`    | `UsageBreakdown::cache_write_5m`                                                                     |
+| `ah.llm.usage.cache_write_1h_tokens`       | `int64`    | `UsageBreakdown::cache_write_1h`                                                                     |
+| `ah.cost.usd`                              | `double`   | Total request cost in USD from `ah_llm_cost::PriceTable::cost` (omitted when unpriced)               |
+| `ah.cost.microdollars`                     | `int64`    | Exact microdollar cost (`1 USD = 1_000_000`)                                                         |
+| `ah.cost.cache_outcome`                    | `string`   | `"hit"`, `"partial"`, `"miss"`, or `"uncached"` from `ah_llm_cost::CacheClassifier`                  |
+| `ah.cost.miss_reason`                      | `string`   | `"cold_start"`, `"prefix_changed"`, `"expired"`, `"lookback_overflow"`, `"unexplained"`              |
+| `ah.proxy.wait_ms`                         | `int64`    | `LlmApiCallData::proxy_wait_ms` (credential rotation + rate-limit absorb wait)                       |
+| `ah.proxy.model_wait_ms`                   | `int64`    | `LlmApiCallData::model_wait_ms` (pure upstream provider latency)                                     |
+| `ah.proxy.credential_account`              | `string`   | Account alias (or hashed ID when `hash_account_names = true`)                                        |
+| `ah.active_proxy.status`                   | `string`   | `"passthrough"`, `"validated"`, `"corrected"`, `"rolled_back"` from `ah-active-proxy`                |
+| `ah.active_proxy.rule_id`                  | `string`   | Correction rule ID when `ah-active-proxy` applied a deterministic repair                             |
+
+#### 2. Session, Campaign, Command, and Snapshot Spans (`ah-recorder` & `ah-server`)
+
+Every span emitted by `ah-server`, `ah-recorder`, and `llm-api-proxy` carries the
+common resource and session context attributes:
+
+| Attribute                        | Type     | Description & Source                                                                                                                               |
+| -------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah.org_id`                      | `string` | Organization ID (`TenantId`)                                                                                                                       |
+| `ah.team_id`                     | `string` | Team / department ID (`TeamId`, omitted when org-level)                                                                                            |
+| `ah.campaign_id`                 | `string` | Task / campaign ID (`task_id` / `LoopDriver.campaign_id`)                                                                                          |
+| `ah.milestone_id`                | `string` | Active milestone ID (e.g., `"M3"`, `"AL2"`) when running a milestone campaign                                                                      |
+| `ah.session_id`                  | `string` | Canonical session ID                                                                                                                               |
+| `ah.parent_session_id`           | `string` | Parent session ID for sub-sessions spawned via `spawnSession`                                                                                      |
+| `ah.role`                        | `string` | Agent role (`"implementer"`, `"reviewer"`, `"manager"`, `"researcher"`, `"verifier"`)                                                              |
+| `ah.agent.harness`               | `string` | Underlying CLI harness (`"claude"`, `"codex"`, `"gemini"`, `"cursor"`, `"opencode"`, `"grok"`)                                                     |
+| `ah.sandbox_type`                | `string` | Active isolation posture (`"incus-vm"`, `"lima-vm"`, `"linux-sandbox"`, `"macos-seatbelt"`, `"windows-sandbox"`, `"unrestricted"`)                 |
+| `ah.snapshot_provider`           | `string` | CoW filesystem snapshot backend (`"agentharborfs-fskit"`, `"agentharborfs-fuse"`, `"agentharborfs-winfsp"`, `"zfs"`, `"btrfs"`, `"git"`, `"none"`) |
+| `ah.anti_halting.recoveries`     | `int64`  | Cumulative prevented-halts count on the session (`PreventedHaltsDerivation`)                                                                       |
+| `ah.snapshot.pre_id` / `post_id` | `string` | Pre-command and post-command snapshot identifiers on `ah.command_exec` spans                                                                       |
+| `ah.snapshot.reclaimable_bytes`  | `int64`  | Reclaimable CoW bytes reported by `SnapshotUsage`                                                                                                  |
+
+### OpenTelemetry Metrics
+
+`crates/ah-analytics` and `crates/llm-api-proxy` export the following OTel metrics
+over OTLP (and optional Prometheus `/metrics` scrape on the daemon/server):
+
+| Metric Name                        | Instrument              | Unit         | Attributes                                                                                                                                                      |
+| ---------------------------------- | ----------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gen_ai.client.token.usage`        | `Histogram` / `Counter` | `{token}`    | `gen_ai.system`, `gen_ai.request.model`, `gen_ai.token.type` (`input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`), `ah.role`, `ah.campaign_id` |
+| `gen_ai.client.operation.duration` | `Histogram`             | `s`          | `gen_ai.system`, `gen_ai.request.model`, `ah.wait_phase` (`model`, `proxy_credential`, `proxy_rate_limit`)                                                      |
+| `ah.llm.cost.usd`                  | `Counter`               | `By` / `USD` | `gen_ai.system`, `gen_ai.request.model`, `ah.role`, `ah.campaign_id`, `ah.team_id`                                                                              |
+| `ah.prevented_halts.count`         | `Counter`               | `{recovery}` | `ah.recovery.source` (`proxy_credential_rotation`, `proxy_rate_limit_absorb`, `anti_halting_resume`, `dispatcher_restart`, `manager_reply`), `ah.role`          |
+| `ah.spend.budget.utilization`      | `Gauge`                 | `1` (ratio)  | `ah.spend.scope`, `ah.spend.window`, `ah.spend.unit`                                                                                                            |
+| `ah.session.cpu.utilization`       | `Gauge`                 | `1`          | `ah.session_id`, `ah.role`, `ah.sandbox_type`                                                                                                                   |
+| `ah.session.io.bytes`              | `Counter`               | `By`         | `ah.session_id`, `ah.io.direction` (`read`, `write`)                                                                                                            |
+| `ah.otel.exporter.dropped_items`   | `Counter`               | `{item}`     | `ah.otel.signal` (`spans`, `metrics`), `ah.otel.reason` (`queue_full`, `timeout`, `upstream_error`)                                                             |
+
+---
+
+## Outbound Secret Shielding Guarantee
+
+Observability exports are an **outbound egress channel to third-party SaaS**. A
+developer debugging a session in Langfuse or Datadog must never find that a local
+`.env` secret, database password, SSH private key, or OAuth bearer token was
+shipped to an external telemetry vendor.
+
+### Structural Rules
+
+1. **Metadata-only by default (`include_prompts = false`, `include_command_output = false`)**:
+   By default, OTel spans carry timing, token counts, cost, cache outcomes, model
+   names, exit codes, snapshot IDs, and prevented-halt metadata — **never** prompt
+   text, completion text, tool-call JSON bodies, or command stdout/stderr.
+2. **Pre-rehydration tap in `llm-api-proxy`**:
+   As defined in [Outbound-Secret-Shielding.md](Outbound-Secret-Shielding.md), in a
+   `trusted-session` the proxy replaces real secrets with placeholders on the way
+   upstream (`secret -> placeholder`) and rehydrates placeholders back to real
+   secrets on the response stream delivered to the local agent (`placeholder ->
+real secret`). When `include_prompts = true` is enabled:
+   - Request prompt events (`gen_ai.content.prompt`) are captured **after**
+     `request_shield.rs` replaces known secrets and pattern matches with stable
+     placeholders (`AH_SECRET_...`).
+   - Response completion events (`gen_ai.content.completion`) are captured **before**
+     `response_rehydrate.rs` restores placeholders to plaintext secrets, and are
+     additionally scanned by the secret shield in case the model generated or echoed
+     an unshielded credential pattern.
+3. **Mandatory shield pass on `ah-recorder` and `ah-server` spans**:
+   Every command execution span (`ah.command_exec` argv, cwd, environment keys) and
+   session error message passes through `ah_secret_shield::scrub_telemetry_attributes`:
+   - Scans against the session's `KnownSecretValues` set (Aho-Corasick automaton from
+     `crates/llm-api-proxy/src/secret_shielding.rs`), high-entropy secret detectors,
+     and URL credential strippers (`https://user:token@host` ->
+     `https://[REDACTED]@host`).
+   - Stamps `ah.secret_shield.redactions_applied = <count>` on any span where one or
+     more secret tokens were scrubbed.
+   - **Fail-closed invariant**: If the secret-shielding engine fails to initialize
+     for a session that has `include_prompts = true` or `include_command_args = true`,
+     content attributes are suppressed on all exported spans and
+     `ah.secret_shield.content_suppressed = true` is set.
+
+---
+
+## Turnkey Vendor Presets & Configuration
+
+Configuration lives under `[telemetry.otel]` in `.agents/config.toml` (and layered
+org/team DB configuration).
+
+```toml
+[telemetry.otel]
+enabled = true
+# Turnkey preset: "langfuse" | "datadog" | "grafana" | "honeycomb" | "custom"
+preset = "langfuse"
+
+# Protocol: "otlp-http" (default for langfuse/datadog/honeycomb) | "otlp-grpc"
+protocol = "otlp-http"
+
+# Optional endpoint override (defaults to the selected preset's canonical URL).
+endpoint = "https://cloud.langfuse.com/api/public/otel"
+
+# Authentication credentials — always resolved from env vars or secret files,
+# never committed in plaintext in repo config (enforced by config loader).
+public_key_env = "LANGFUSE_PUBLIC_KEY"
+secret_key_env = "LANGFUSE_SECRET_KEY"
+
+# Service and environment tags attached to OTel Resource.
+service_name = "agent-harbor"
+environment = "production"
+
+# Content export controls (all default to false; always gated by Outbound Secret Shielding).
+include_prompts = false
+include_tool_arguments = false
+include_command_args = true
+hash_account_names = true
+
+# Batch processor & backpressure tuning.
+max_queue_size = 4096
+max_export_batch_size = 512
+scheduled_delay_ms = 2000
+export_timeout_ms = 5000
+```
+
+### Preset Behavior Matrix
+
+| Preset          | Default Protocol & Endpoint                                                                            | Auth Header Wiring                                                                                | Vendor-Specific Attribute Mappings                                                                                                                                                                                                           |
+| --------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`langfuse`**  | `otlp-http` `https://cloud.langfuse.com/api/public/otel` (or `LANGFUSE_HOST` + `/api/public/otel`)     | `Authorization: Basic base64(<public_key>:<secret_key>)` from `public_key_env` / `secret_key_env` | Maps `ah.campaign_id` -> `langfuse.session.id`, `ah.role` & `ah.milestone_id` -> `langfuse.trace.tags`, `ah.cost.usd` -> `langfuse.cost.total`, and formats `gen_ai.content.prompt` / `completion` events for Langfuse Generation rendering. |
+| **`datadog`**   | `otlp-http` `http://127.0.0.1:4318` (local DD Agent) or `https://otlp.datadoghq.com` (`DD_SITE` aware) | `dd-api-key` from `api_key_env` (`DD_API_KEY`) when direct intake is used                         | Sets `dd.llmobs.ml_app` from `service_name`, maps `ah.campaign_id` -> `dd.session_id`, `ah.role` -> `dd.llmobs.agent_role`, and populates `gen_ai.*` span attributes for Datadog LLM Observability trace explorer.                           |
+| **`grafana`**   | `otlp-grpc` `http://127.0.0.1:4317` or Grafana Cloud OTLP gateway                                      | `Authorization: Basic ...` or `X-Scope-OrgID` (from `tenant_id` / `GRAFANA_INSTANCE_ID`)          | Attaches `trace_id` exemplars to `gen_ai.client.token.usage`, `ah.llm.cost.usd`, and `ah.prevented_halts.count` metric histograms/counters so Grafana Prometheus panels jump straight to Tempo traces.                                       |
+| **`honeycomb`** | `otlp-http` `https://api.honeycomb.io`                                                                 | `x-honeycomb-team` (from `api_key_env` / `HONEYCOMB_API_KEY`) and optional `x-honeycomb-dataset`  | Flattens high-cardinality bubble-up dimensions (`ah.campaign_id`, `ah.milestone_id`, `ah.session_id`, `ah.cost.miss_reason`, `ah.active_proxy.rule_id`, `ah.snapshot_provider`) for BubbleUp anomaly detection.                              |
+| **`custom`**    | User-specified `endpoint` and `protocol` (`otlp-grpc` or `otlp-http`)                                  | Custom `headers_env` map                                                                          | Pure OpenTelemetry `gen_ai.*` and `ah.*` semantic conventions with zero vendor aliases.                                                                                                                                                      |
+
+### CLI Diagnostic Surface
+
+- `ah telemetry status [--json]`: Shows active OTel preset, resolved endpoint, queue
+  depth, exported span/metric counts, dropped-item count, and secret-shield redaction
+  count.
+- `ah telemetry test-export`: Sends a synthetic self-test trace (`ah.campaign` ->
+  `ah.session` -> `gen_ai.chat` with a canary secret in its prompt attribute) through
+  the full Outbound Secret Shielding + OTLP exporter pipeline, verifying both upstream
+  connectivity (`200 OK`) and that the canary secret was replaced with its
+  `[REDACTED]` placeholder before serialization.

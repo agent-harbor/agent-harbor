@@ -1,31 +1,115 @@
----
-title: ah agent
-description: Low-level agent lifecycle, recording, replay, and runtime broker request commands (ah agent start, record, replay, request-domain, request-sudo).
----
+# ah agent start
 
-# `ah agent`
+Start an agent session.
 
-While most interactive and scripted workflows use the top-level direct launchers (`ah claude`, `ah codex`, `ah gemini`, etc.), the `ah agent` subcommand group provides explicit lifecycle utilities, `.ahr` replay tools, and guest-side broker helpers.
+```bash
+ah agent start [OPTIONS]
+```
 
-## Subcommands
+## Agent Options
 
-| Subcommand                                            | Description                                                                                      |
-| :---------------------------------------------------- | :----------------------------------------------------------------------------------------------- |
-| `ah agent start --type <agent> [FLAGS] [PROMPT]`      | Explicit equivalent of `ah <agent> [FLAGS] [PROMPT]`.                                            |
-| `ah agent record --output <file.ahr> -- <cmd...>`     | Records an agent or terminal command into a standalone `.ahr` file.                              |
-| `ah agent replay <file.ahr> [--speed <float>]`        | Replays a recorded `.ahr` archive in your terminal.                                              |
-| `ah agent request-domain <domain> --reason "<text>"`  | _(Guest helper)_ Requests live operator approval from the Egress Broker to access `<domain>`.    |
-| `ah agent request-sudo --reason "<text>" -- <cmd...>` | _(Guest helper)_ Requests live operator approval from the Sudo Broker to run `<cmd...>` as root. |
+| Option                   | Description                                              | Default |
+| ------------------------ | -------------------------------------------------------- | ------- |
+| `--agent <TYPE>`         | Agent type (see table below)                             | mock    |
+| `--model <NAME>`         | Model to use (can be overridden by agent-specific flags) | —       |
+| `--claude-model <NAME>`  | Model for Claude (overrides --model)                     | —       |
+| `--codex-model <NAME>`   | Model for Codex (overrides --model)                      | —       |
+| `--copilot-model <NAME>` | Model for Copilot (overrides --model)                    | —       |
+| `--gemini-model <NAME>`  | Model for Gemini (overrides --model)                     | —       |
+
+### Agent Types
+
+| CLI Value       | Agent          | Mode      |
+| --------------- | -------------- | --------- |
+| `claude`        | Claude Code    | CLI       |
+| `codex`         | OpenAI Codex   | CLI       |
+| `copilot`       | GitHub Copilot | CLI       |
+| `gemini`        | Google Gemini  | CLI       |
+| `amp`           | Amp            | CLI       |
+| `opencode`      | OpenCode       | CLI       |
+| `qwen`          | Qwen Code      | CLI       |
+| `cursor-cli`    | Cursor         | CLI       |
+| `goose`         | Goose          | CLI       |
+| `acp`           | ACP client     | ACP       |
+| `cloud-codex`   | OpenAI Codex   | Cloud/Web |
+| `cloud-copilot` | GitHub Copilot | Cloud/Web |
+| `cloud-cursor`  | Cursor         | Cloud/Web |
+| `cloud-jules`   | Google Jules   | Cloud/Web |
+
+## Execution Options
+
+| Option                    | Description                             | Default |
+| ------------------------- | --------------------------------------- | ------- |
+| `--prompt <TEXT>`         | Task prompt to pass to the agent        | —       |
+| `--cwd <PATH>`            | Working directory for agent execution   | —       |
+| `--non-interactive`       | Single turn, then exit                  | false   |
+| `--output-format <FMT>`   | text, basic-text, json, stream-json     | text    |
+| `--agent-ui-style <TYPE>` | native or ah (Agent Harbor unified TUI) | native  |
+
+## Sandbox Options
+
+| Option                      | Description                   | Default |
+| --------------------------- | ----------------------------- | ------- |
+| `--sandbox`                 | Enable sandbox mode           | false   |
+| `--sandbox-type <TYPE>`     | Type: local, devcontainer, vm | local   |
+| `--allow-network <BOOL>`    | Allow network access          | —       |
+| `--allow-containers <BOOL>` | Allow container access        | —       |
+| `--allow-kvm <BOOL>`        | Allow KVM access              | —       |
+
+## Filesystem Options
+
+| Option                  | Description                                                                                                     | Default |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------- | ------- |
+| `--fs-snapshots <TYPE>` | auto, zfs, btrfs, agentharborfs, agentharborfs-fuse, agentharborfs-fskit, agentharborfs-interpose, git, disable | auto    |
+| `--working-copy <MODE>` | auto, cow-overlay, worktree, in-place                                                                           | auto    |
+| `--from-snapshot <ID>`  | Restore workspace from filesystem snapshot                                                                      | —       |
+
+## MCP Options
+
+| Option                | Description             |
+| --------------------- | ----------------------- |
+| `--mcp-config <PATH>` | Path to MCP config file |
 
 ## Examples
 
+Start Claude with a prompt:
+
 ```bash
-# Record a diagnostic session to a portable file
-ah agent record --output ./incident-402.ahr -- claude "Investigate the Redis connection drop"
+ah agent start --agent claude --prompt "Add unit tests"
+```
 
-# Replay the recording at 2x speed
-ah agent replay ./incident-402.ahr --speed 2.0
+Use a specific model:
 
-# Inside an agent session: request dynamic domain access with an explicit justification
-ah agent request-domain staging-api.internal.example.com --reason "Fetch staging OpenAPI schema to validate client types"
+```bash
+ah agent start --agent claude --claude-model sonnet --prompt "Refactor"
+```
+
+Non-interactive mode (single turn):
+
+```bash
+ah agent start --agent claude --non-interactive --prompt "Fix typo"
+```
+
+With sandbox enabled:
+
+```bash
+ah agent start --agent claude --sandbox --prompt "Run tests"
+```
+
+With sandbox and network access:
+
+```bash
+ah agent start --agent claude --sandbox --allow-network true --prompt "Install deps"
+```
+
+With MCP servers:
+
+```bash
+ah agent start --agent claude --mcp-config ~/.config/mcp.json --prompt "Task"
+```
+
+JSON output:
+
+```bash
+ah agent start --agent claude --output-format json --prompt "Task"
 ```

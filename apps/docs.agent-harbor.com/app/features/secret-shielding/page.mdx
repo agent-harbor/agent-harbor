@@ -1,62 +1,91 @@
----
-title: Secret Shielding
-description: Tokenise API keys and credentials before agents see them, and re-hydrate secrets strictly inside the outbound network proxy for authorised domains.
----
-
-import { Callout } from 'nextra/components';
-
 # Secret Shielding
 
-Passing raw API keys, cloud tokens, or database credentials directly into an AI agent's environment exposes those secrets to accidental logging, prompt-injection exfiltration, and third-party model telemetry.
+Secret Shielding keeps your **local, project-specific secrets** — API keys, passwords, private keys, connection strings — from ever reaching the third-party LLM provider, while letting the agent keep working with the real values.
 
-Agent Harbor's **Secret Shield** ensures that agents can authenticate against external APIs without ever seeing the underlying plaintext credentials.
+When an agent reads a `.env` file, prints `~/.aws/credentials`, or includes a `*.pem` in a diff, those values would normally travel to the model provider, where they can be logged or captured into a future training run. With Secret Shielding enabled, Agent Harbor's proxy **reversibly tokenizes** those values: it swaps each real secret for a neutral placeholder on the way _to_ the model, and swaps it back on the way _back_ to the agent.
 
-## How Outbound Secret Re-Hydration Works
-
-1. **Tokenisation Before Launch**: Before starting the agent process, Agent Harbor scans your configured secret sources (`.env` files, environment variables, OS keychains, or `ah credentials` vault entries) and replaces every secret value with a deterministic placeholder token formatted as `<AH_SECRET:NAME>` (or a format-preserving synthetic token).
-2. **Zero Plaintext in Agent Memory**: If the agent runs `env`, `cat .env`, or `echo $STRIPE_SECRET_KEY`, it sees only `<AH_SECRET:STRIPE_SECRET_KEY>`. Even if a prompt injection tricks the agent into printing its environment or sending it to an external server, no real credential leaves the sandbox.
-3. **In-Flight Proxy Re-Hydration**: When the agent makes an outbound HTTPS request through the local Egress Broker, the proxy inspects the destination hostname:
-   - **Authorised Destination**: If the destination matches the secret's allowed host scope (for example, `api.stripe.com` for `STRIPE_SECRET_KEY`), the proxy substitutes the real secret value into the HTTP header or body inside the outbound TLS connection.
-   - **Unauthorised Destination**: If an agent attempts to send `<AH_SECRET:STRIPE_SECRET_KEY>` to any other domain (such as `evil.example.com` or `webhook.site`), the Egress Broker blocks the request immediately and logs a security alert.
-4. **Inbound Response Scrubbing**: If an upstream API echoes the raw credential back in a response body or header, the Egress Proxy scrubs it back into `<AH_SECRET:NAME>` before delivering the response to the agent.
-
----
-
-## Enabling Secret Shielding
-
-Enable automatic shielding for `.env` files in your workspace with `--secret-shield`, or specify individual secrets and domain scopes with `--shield-secret` and `--shield-from`:
-
-```bash
-# Automatically tokenise all secrets in .env and .env.local
-ah claude --secret-shield "Verify the Stripe webhook integration against test mode"
-
-# Explicitly shield specific environment variables and restrict them to target domains
-ah codex \
-  --shield-secret STRIPE_SECRET_KEY@api.stripe.com \
-  --shield-secret GITHUB_TOKEN@api.github.com,github.com \
-  --shield-from .env.production \
-  "Run the release verification script"
+```
+agent ──request: prompt contains REAL secret──▶ PROXY ──secret → placeholder──▶ LLM provider
+agent ◀──restored: placeholder → REAL secret──  PROXY ◀──response w/ placeholder── LLM provider
 ```
 
----
+The provider only ever sees placeholders like `[AH_TKN_a8k2c3d4]`. The agent stays fully functional, because the placeholder is restored to the real value before the agent acts on it — so when the model says "write this key to `config.yaml`", the agent writes the **real** key, not a redaction marker.
 
-## Managing Vault Credentials (`ah credentials`)
+> **This is not redaction.** Tools that replace secrets with an irreversible `[REDACTED]` marker break the agent — it can never use the secret afterwards. Secret Shielding is reversible, so the agent keeps working.
 
-In addition to workspace `.env` files, you can store reusable credentials in the encrypted Agent Harbor credential store and bind them to allowed destination hosts:
+## What it protects (and what it doesn't)
 
-```bash
-# Store a secret scoped to specific domains
-ah credentials set PROD_DATADOG_KEY --allow-domain api.datadoghq.com
+|                      |                                                                                                                                                                                                      |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Protects against** | Inadvertent disclosure of your local secrets to the LLM provider and its logs/training.                                                                                                              |
+| **Does not replace** | Provider-auth handling (the credential the agent uses to call the model) — that is managed separately. Secret Shielding is for _unrelated_ local secrets that happen to land in the agent's context. |
+| **Requires**         | Monitoring enabled (the proxy must be in the request path). It is unavailable under `--no-monitoring`.                                                                                               |
 
-# List registered credentials and their domain scopes (values are never printed)
-ah credentials list
+## Enabling it
 
-# Grant a session access to a stored credential via the Secret Shield
-ah claude --secret-shield --use-credential PROD_DATADOG_KEY "Query Datadog for 5xx spikes in the last hour"
+Secret Shielding is configured from the `[secret-shielding]` table in your Agent Harbor config (layered across user / project / org), and can be overridden per run with CLI flags. The active LLM provider credential is already handled by credential management — here you declare the **other** secrets your project uses.
+
+```toml
+[secret-shielding]
+mode = "strict"          # off | on | strict
+patterns = true          # also catch undeclared secret-shaped values
+
+# Known-value sources (primary). The proxy loads the exact secret strings
+# from these at session start and tokenizes any occurrence in LLM traffic.
+[[secret-shielding.secrets]]
+from-files = [".env", "~/.aws/credentials", "**/*.pem", "**/id_rsa"]
+from-env   = ["DATABASE_URL", "STRIPE_SECRET_KEY"]
+values     = []          # explicit literals or secret-store refs (inline literals discouraged)
+min-length = 8           # ignore trivially short values to avoid over-matching
 ```
 
-<Callout type="info">
-  Secret Shielding works across all sandbox types (`local`, `devcontainer`, and `vm`) as well as
-  remote fleet executors, ensuring credentials remain protected regardless of where the agent
-  executes.
-</Callout>
+A user who declares secrets in `[secret-shielding]` gets shielding automatically — no per-run flags needed.
+
+### Modes
+
+| Mode     | Behavior                                                                                                                                             |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `off`    | No shielding.                                                                                                                                        |
+| `on`     | Best-effort: tokenize known + detected secrets; if a request body can't be fully scanned, forward it and record a degraded event.                    |
+| `strict` | Fail-closed: if an outbound request body can't be fully scanned, **block** it rather than risk leaking a secret. Recommended for sensitive projects. |
+
+### CLI flags
+
+These work on the direct launchers (`ah claude`, `ah codex`, …), `ah agent start`, `ah agent record`, and `ah review`, and override config for that run:
+
+| Flag                                | Purpose                                                              |
+| ----------------------------------- | -------------------------------------------------------------------- |
+| `--secret-shield <off\|on\|strict>` | Set the mode for this run.                                           |
+| `--shield-secret <VALUE\|@FILE>`    | Add a known secret value (or read it from `@FILE`). Repeatable.      |
+| `--shield-from <PATH\|GLOB>`        | Add secret-bearing files to scan (e.g. `.env`, `*.pem`). Repeatable. |
+| `--shield-patterns <on\|off>`       | Toggle the detect-secrets-style backstop for undeclared secrets.     |
+
+```sh
+ah claude --secret-shield strict --shield-from .env --shield-secret @~/.config/app/token
+```
+
+## How detection works
+
+- **Known values (primary).** The exact secret strings loaded from your manifest are matched precisely, so they round-trip reliably. Matching is **encoding-aware**: a known value is still caught when it appears base64- / URL- / JSON-escaped, line-wrapped, hex-encoded, or inside a `gzip`/`deflate`-compressed request body.
+- **Pattern backstop (optional).** With `patterns = true`, a detector also flags **undeclared** secret-shaped values (AWS keys, GitHub tokens, OpenAI/Anthropic/Google keys, Slack tokens, PEM blocks, high-entropy strings). When it catches one, that occurrence is tokenized too and surfaced so you can add it to your manifest.
+
+## Observability
+
+Each session reports its shielding posture and emits events you can see in the session timeline and `/sessions/{id}/events` — the secret **value is never logged**, only its name and counts:
+
+- `SecretShielded` — a value was tokenized on a request (or restored on a response).
+- `SecretLeakBlocked` — in `strict` mode, a request was blocked because it couldn't be safely scanned.
+- `SecretShieldDegraded` — `on` mode forwarded something it couldn't fully scan.
+
+The session's monitoring summary includes a `secret_shielding` field: `full`, `degraded`, or `off`. Recorded sessions (AHR) store only the **shielded** form, so replaying a session never reveals a real secret.
+
+## Limitations
+
+- **Truly arbitrary / nested / custom encodings** can't be exhaustively decoded; the pattern backstop is the only line of defense there.
+- **Model mangling.** If the model reformats or splits a placeholder instead of echoing it verbatim, that instance can't be restored (it is forwarded as-is and counted for observability). The placeholder format is chosen to minimize this.
+- **Monitoring required.** Shielding only works when the proxy is in path; `--secret-shield strict` together with `--no-monitoring` is rejected rather than running with real secrets exposed.
+
+## Related
+
+- [Sandboxing](/features/sandboxing) — isolates the agent's filesystem, process, and network; complementary to Secret Shielding.
+- [Configuration](/configuration) — the full configuration hierarchy and precedence.

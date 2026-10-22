@@ -1,69 +1,336 @@
----
-title: Troubleshooting
-description: Diagnose sandbox permission errors, Copy-on-Write filesystem fallbacks, Egress/Sudo Broker blocks, and fleet connectivity issues.
----
-
 # Troubleshooting
 
-## Run `ah health` First
+Common issues and their solutions.
 
-Whenever you encounter an unexpected sandbox restriction, missing agent binary, or fleet connection issue, run the built-in diagnostic check:
+## Installation Issues
+
+### "ah: command not found"
+
+The `ah` binary isn't in your PATH.
+
+**Solution:**
+
+```bash
+# Check if installed
+which ah
+
+# If using Nix, ensure profile is in PATH
+echo $PATH | grep -q nix && echo "Nix in PATH" || echo "Add Nix to PATH"
+
+# Try running directly
+nix run github:agent-harbor/agent-harbor -- --help
+```
+
+### Nix Installation Fails
+
+**Solution:**
+
+```bash
+# Ensure Nix flakes are enabled
+mkdir -p ~/.config/nix
+echo "experimental-features = nix-command flakes" >> ~/.config/nix/nix.conf
+
+# Restart Nix daemon (if using multi-user)
+sudo systemctl restart nix-daemon
+
+# Try again
+nix profile install github:agent-harbor/agent-harbor
+```
+
+## Agent Issues
+
+### "Credentials not found for claude"
+
+Agent credentials aren't configured.
+
+**Solution:**
+
+```bash
+# Check credential status
+ah credentials list
+
+# Add credentials
+ah credentials add claude
+
+# Verify
+ah credentials verify claude
+```
+
+### Agent Enters Onboarding Flow
+
+The agent can't find its credentials in the sandbox.
+
+**Solution:**
+
+```bash
+# Run health check to see credential status
+ah health --check-agent-credentials debug
+
+# Ensure credentials are properly set up outside sandbox first
+claude --version  # Should work without onboarding
+```
+
+### "Agent binary not found"
+
+The agent CLI isn't installed or not in PATH.
+
+**Solution:**
+
+```bash
+# Check if agent is available
+which claude  # For Claude
+which codex   # For Codex
+
+# Install the agent CLI
+npm install -g @anthropic-ai/claude-code  # Claude
+npm install -g @openai/codex              # Codex
+```
+
+## Sandbox Issues
+
+### "Permission denied" Errors
+
+The sandbox is blocking access to a required path.
+
+**Solution:**
+
+```bash
+# Check what's being blocked
+ah health
+
+# Add path to writable list in config
+# .agents/config.toml
+[sandbox.writable_paths]
+paths = ["~/.cache/pip", "node_modules"]
+
+# Or disable sandbox for troubleshooting
+ah agent start --sandbox disabled --prompt "Debug task"
+```
+
+### Network Requests Failing in Sandbox
+
+Network is disabled by default in sandbox mode.
+
+**Solution:**
+
+```bash
+# Enable network access
+ah agent start --agent claude --sandbox local --allow-network true --prompt "Install dependencies"
+```
+
+### Sandbox Not Available on macOS
+
+System Integrity Protection may be blocking sandbox features.
+
+**Solution:**
+
+```bash
+# Check SIP status
+csrutil status
+
+# Some sandbox features require specific entitlements
+# Use less restrictive sandbox or VM-based isolation
+ah agent start --agent claude --sandbox vm --prompt "Task"
+```
+
+## Filesystem Snapshot Issues
+
+### "ZFS/Btrfs not detected"
+
+You're on a filesystem without native CoW support.
+
+**Solution:**
+
+```bash
+# Check what's available
+ah health --json | jq '.fs_provider'
+
+# Use AgentHarborFS or Git fallback
+ah agent start --agent claude --fs-snapshots agentharborfs --prompt "Task"
+ah agent start --agent claude --fs-snapshots git --prompt "Task"
+```
+
+### AgentHarborFS Mount Fails
+
+AgentHarborFS daemon may not be running or lacks permissions.
+
+**Solution:**
+
+```bash
+# Check AgentHarborFS status
+ah health
+
+# On Linux, ensure FUSE is available
+modprobe fuse
+ls /dev/fuse
+
+# Check permissions
+groups | grep -q fuse && echo "In fuse group" || sudo usermod -aG fuse $USER
+```
+
+### Snapshot Creation Takes Too Long
+
+You might be using eager materialization with a large workspace.
+
+**Solution:**
+
+```toml
+# Use lazy mode for faster snapshots
+# .agents/config.toml
+overlay-materialization = "lazy"
+```
+
+Or:
+
+```bash
+ah agent start --overlay-materialization lazy --prompt "Task"
+```
+
+## TUI Issues
+
+### "No multiplexer detected"
+
+Agent Harbor can't find a terminal multiplexer.
+
+**Solution:**
+
+```bash
+# Install a multiplexer
+# tmux (recommended)
+brew install tmux    # macOS
+apt install tmux     # Debian/Ubuntu
+
+# Or specify one
+ah tui --multiplexer tmux
+```
+
+### TUI Not Rendering Correctly
+
+Terminal doesn't support required features.
+
+**Solution:**
+
+```bash
+# Use ASCII mode
+ah config set tui-font-style ascii
+
+# Or ensure your terminal supports Unicode
+echo "╭─────╮"  # Should render as box corners
+```
+
+### Keyboard Shortcuts Not Working
+
+Multiplexer may be capturing keys.
+
+**Solution:**
+
+```bash
+# Check multiplexer prefix key conflicts
+# For tmux, default prefix is Ctrl+B
+
+# In tmux.conf, you can change prefix:
+# set -g prefix C-a
+```
+
+## Recording Issues
+
+### Recording File Too Large
+
+High-volume output is being captured.
+
+**Solution:**
+
+```bash
+# Use headless mode for CI (smaller overhead)
+ah agent record --headless -o session.ahr -- ah agent start ...
+
+# Consider shorter sessions and checkpoint more often
+```
+
+### Replay Shows Garbled Output
+
+Terminal size mismatch or encoding issues.
+
+**Solution:**
+
+```bash
+# Record with explicit terminal size
+ah agent record --cols 120 --rows 40 -o session.ahr -- ah agent start ...
+
+# Ensure terminal encoding is UTF-8
+echo $LANG  # Should contain UTF-8
+```
+
+## Configuration Issues
+
+### Config Not Being Applied
+
+Wrong precedence or file location.
+
+**Solution:**
+
+```bash
+# Check where values come from
+ah config explain <key>
+
+# Show all config with sources
+ah config show --json
+
+# Verify file locations
+ls -la ~/.config/agent-harbor/
+ls -la .agents/
+```
+
+### Environment Variables Ignored
+
+Variables may be formatted incorrectly.
+
+**Solution:**
+
+```bash
+# Correct format: AH_ prefix, underscores, uppercase
+export AH_DEFAULT_AGENT="claude"      # Correct
+export AH-DEFAULT-AGENT="claude"      # Wrong
+export ah_default_agent="claude"      # Wrong
+
+# Verify
+env | grep AH_
+```
+
+## Getting Help
+
+### Run Health Check
 
 ```bash
 ah health
+ah health --json  # For detailed output
 ```
 
-`ah health` verifies your OS sandbox backend, Copy-on-Write filesystem driver, local Egress/Sudo Broker sockets, discovered AI CLIs, and mTLS connection to your configured hub.
-
----
-
-## Common Issues & Resolutions
-
-### 1. Agent Reports `Permission denied` Accessing a Directory Outside the Workspace
-
-**Cause**: By default, `--sandbox-type local` confines filesystem access to the current workspace directory, `/tmp`, and the agent's own state folder.
-
-**Resolution**: Mount the external directory explicitly with `--mount <host-path>:<guest-path>:<ro|rw>`:
+### Enable Debug Logging
 
 ```bash
-ah claude --mount ~/shared-protos:/protos:ro "Regenerate the gRPC stubs from /protos"
+export AH_LOG_LEVEL=debug
+ah agent start --agent claude --prompt "Task"
 ```
 
----
+### Check Logs
 
-### 2. Outbound HTTP Request Fails with `403 Blocked by Agent Harbor Egress Broker`
+```bash
+# Default log location
+cat ~/.local/share/agent-harbor/logs/ah.log
+```
 
-**Cause**: The agent attempted to contact a domain not included in the session's network allowlist, or attempted to send a `<AH_SECRET:NAME>` placeholder to an unauthorised host.
+### Report Issues
 
-**Resolution**:
+Include the following when reporting issues:
 
-- Pass `--allow-dynamic-domains` at launch so you are prompted to approve new domains interactively.
-- Or add the domain explicitly via `--net-allow api.example.com`.
-- If a shielded secret is being sent to a new legitimate host, update its domain scope via `--shield-secret KEY@api.example.com` or `ah credentials set KEY --allow-domain api.example.com`.
+```bash
+# System info
+uname -a
+ah --version
 
----
+# Health check output
+ah health --json
 
-### 3. `ah branch create` Uses Git Worktree Fallback Instead of Native CoW
-
-**Cause**: Your workspace resides on a filesystem that does not support native block cloning (for example, `ext4` on Linux without `fuse3` installed, or `NTFS` on Windows without WinFsp).
-
-**Resolution**:
-
-- On **Linux (`ext4`)**: Install `fuse3` (`sudo apt install fuse3`) so AgentHarborFS can provide instant FUSE Copy-on-Write overlays, or place workspaces on a Btrfs, ZFS, or XFS (`reflink=1`) volume.
-- On **Windows (`NTFS`)**: Install WinFsp (`winget install WinFsp.WinFsp`) or format a dedicated Dev Drive using **ReFS**.
-- On **macOS**: All standard APFS volumes support `clonefile(2)` natively out of the box.
-
----
-
-### 4. Headless Executor Shows `offline` in `ah executors list`
-
-**Cause**: The `agent-harbor` system service on the remote host is stopped, or outbound UDP/TCP port `443` / `8443` is blocked by a corporate firewall.
-
-**Resolution**:
-
-1. Check service status on the executor host:
-   - Linux: `sudo systemctl status agent-harbor`
-   - macOS: `sudo launchctl list | grep agent-harbor`
-   - Windows: `Get-Service AgentHarbor`
-2. Inspect daemon logs with `ah executors logs --local`.
-3. Note that if UDP (QUIC) is blocked by an intermediate firewall, the executor automatically falls back to WebSocket-over-TLS (`TCP/443`).
+# Relevant logs (redact sensitive info)
+```

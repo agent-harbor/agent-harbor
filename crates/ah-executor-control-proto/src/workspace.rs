@@ -192,21 +192,67 @@ pub enum WorkspaceOp {
         snapshot_id: String,
         purpose: MaterializePurpose,
     },
+    /// [`WorkspaceOp::List`], with each regular file's BLAKE3
+    /// ([`WorkspaceEntry::blake3`]) for a file of at most
+    /// [`MAX_WORKSPACE_READ_BYTES`]; a larger file is listed without one. What
+    /// the hosted task-state sync compares the two sides of a replica by
+    /// (`specs/Hosted-Tenant-Isolation.md` §"Task state on more than one
+    /// executor").
+    ListHashed {
+        scope: WorkspaceScope,
+        path: String,
+        max_depth: u32,
+        max_entries: u32,
+    },
+    /// Remove one regular file (or link) below `.ah/`, never following a link,
+    /// compare-and-set against `expect` under the same per-file lock as a
+    /// write. A file already absent is [`WorkspaceResult::Missing`] unless
+    /// `expect` names content. Answers [`WorkspaceResult::Missing`].
+    Remove {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<WorkspaceExpectation>,
+    },
+    /// The user turns this executor recorded for the session the request acts
+    /// for, from its own recording of that session's run (never a path the
+    /// request names): what a hosted branch's child is launched with, by
+    /// prompt replay. Answers `{"turns": [...], "events": n}` as
+    /// [`WorkspaceResult::Json`]; no recording is no turns.
+    SessionConversation {},
+    /// The diff between two of this session's snapshots (`snapshot_id` against
+    /// `against`). Answers the `SnapshotDiffResponse`.
+    SnapshotDiff {
+        snapshot_id: String,
+        against: String,
+    },
+    /// Delete one of this session's snapshots. Answers the
+    /// `DeleteSnapshotResponse`.
+    SnapshotDelete { snapshot_id: String },
+    /// Discard the fork a [`MaterializePurpose::Fork`] made for
+    /// `child_session_id` from one of this session's snapshots: the
+    /// AgentHarborFS branch registered for it, then its directory, never
+    /// through a link. A fork already gone is not an error. Answers
+    /// `{"discarded": bool}`.
+    ForkDiscard { child_session_id: String },
 }
 
 impl WorkspaceOp {
     /// Whether delivering the operation twice has the effect of delivering it
-    /// once. A write, a snapshot and a materialization are not: a redelivered
-    /// append appends twice, and a redelivered compare-and-set fails against
-    /// its own first write. The executor runs those behind its command journal
+    /// once. A write, a removal, a snapshot, a materialization, a snapshot
+    /// deletion and a fork discard are not: a redelivered append appends
+    /// twice, and a redelivered compare-and-set fails against its own first
+    /// write. The executor runs those behind its command journal
     /// (`specs/Durable-Execution-State-and-HA.md` §4).
     pub fn is_idempotent(&self) -> bool {
         !matches!(
             self,
             WorkspaceOp::Write { .. }
+                | WorkspaceOp::Remove { .. }
                 | WorkspaceOp::AppendMilestoneEntry { .. }
                 | WorkspaceOp::SnapshotCreate { .. }
                 | WorkspaceOp::SnapshotMaterialize { .. }
+                | WorkspaceOp::SnapshotDelete { .. }
+                | WorkspaceOp::ForkDiscard { .. }
         )
     }
 
@@ -223,6 +269,12 @@ impl WorkspaceOp {
             WorkspaceOp::SnapshotManifest { .. } => "snapshot_manifest",
             WorkspaceOp::SnapshotBlob { .. } => "snapshot_blob",
             WorkspaceOp::SnapshotMaterialize { .. } => "snapshot_materialize",
+            WorkspaceOp::ListHashed { .. } => "list_hashed",
+            WorkspaceOp::Remove { .. } => "remove",
+            WorkspaceOp::SessionConversation {} => "session_conversation",
+            WorkspaceOp::SnapshotDiff { .. } => "snapshot_diff",
+            WorkspaceOp::SnapshotDelete { .. } => "snapshot_delete",
+            WorkspaceOp::ForkDiscard { .. } => "fork_discard",
         }
     }
 }
@@ -411,6 +463,35 @@ mod tests {
             .is_idempotent()
         );
         assert!(!WorkspaceOp::SnapshotCreate { name: None }.is_idempotent());
+        assert!(
+            !WorkspaceOp::Remove {
+                path: ".ah/x".into(),
+                expect: None,
+            }
+            .is_idempotent()
+        );
+        assert!(
+            !WorkspaceOp::SnapshotDelete {
+                snapshot_id: "s".into()
+            }
+            .is_idempotent()
+        );
+        assert!(
+            !WorkspaceOp::ForkDiscard {
+                child_session_id: "c".into()
+            }
+            .is_idempotent()
+        );
+        assert!(WorkspaceOp::SessionConversation {}.is_idempotent());
+        assert!(
+            WorkspaceOp::ListHashed {
+                scope: WorkspaceScope::TaskState,
+                path: ".ah".into(),
+                max_depth: 1,
+                max_entries: 1,
+            }
+            .is_idempotent()
+        );
         assert!(
             WorkspaceOp::Read {
                 scope: WorkspaceScope::TaskState,

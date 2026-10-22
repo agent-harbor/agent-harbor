@@ -174,6 +174,7 @@ axum-extra = { version = "0.9", features = ["typed-header"] }
 argon2 = { version = "0.5", features = ["std", "password-hash"] }
 base64 = { workspace = true }
 blake3 = "1.8"
+similar = "2.5"
 
 # Time handling
 chrono = { workspace = true }

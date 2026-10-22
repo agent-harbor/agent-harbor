@@ -70,7 +70,23 @@ pub async fn read_blob(
         let bytes = located.workspace.snapshot_blob(&snapshot_id, &algorithm, &hash).await?;
         return blob_response(bytes, &algorithm, &hash);
     } else {
-        require_agentharborfs_blob_access(&state, &tenant_ctx, &algorithm, &hash)?;
+        require_agentharborfs_blob_access(&state, &tenant_ctx, &algorithm, &hash).map_err(
+            |err| match err {
+                // A hosted session's snapshot content is held by its executor,
+                // never by this server: such a blob is read with the snapshot
+                // that contains it, because its hash alone is not a capability
+                // (`specs/Hosted-Tenant-Isolation.md` design rule 12).
+                ServerError::NotFound(detail)
+                    if crate::hosted_workspace::served_by_executors(&state) =>
+                {
+                    ServerError::NotFound(format!(
+                        "{detail}; a blob of a hosted session's snapshot is held by its \
+                         executor and is read with that snapshot (?snapshot={{id}})"
+                    ))
+                }
+                other => other,
+            },
+        )?;
     }
     let blob = state.agentharborfs_snapshots.read_blob(&algorithm, &hash)?;
     blob_response(blob.bytes, &blob.algorithm, &blob.hash)

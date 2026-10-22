@@ -128,6 +128,60 @@ impl FastmailUiLocators {
     }
 }
 
+/// A locator's label for a recipe (every locator used here is named).
+fn label(locator: Locator) -> String {
+    locator.accessible_name().unwrap_or_default().to_string()
+}
+
+/// The manual forwarding recipe (§ 6 of the spec; [`super::manual`]) for
+/// Fastmail, in the labels of [`FastmailUiLocators`] and the values the
+/// playbook chooses: one rule per sender domain, "From contains
+/// `@mail.anthropic.com`" with "Send a copy to" the login address.
+pub fn manual_recipe(domains: &[String]) -> super::manual::ManualRecipe {
+    let values = super::manual::at_domains(domains);
+    super::manual::ManualRecipe::new(
+        MailProvider::Fastmail.id(),
+        domains,
+        Some(RULES_URL.to_string()),
+        vec![
+            format!(
+                "Open Settings → Filters & Rules ({RULES_URL}) and choose \"{}\" once for each \
+                 sender domain ({}).",
+                label(FastmailUiLocators::create_rule()),
+                values.join(", ")
+            ),
+            format!(
+                "In \"{}\" choose \"{CONDITION_FROM}\" and \"{}\".",
+                label(FastmailUiLocators::condition()),
+                label(FastmailUiLocators::continue_button())
+            ),
+            format!(
+                "In \"{}\" enter {FASTMAIL_RULE_NAME}; in \"{}\" choose \"{COMPARISON_CONTAINS}\" \
+                 and in \"{}\" enter the domain with its @ (for example {}).",
+                label(FastmailUiLocators::rule_name()),
+                label(FastmailUiLocators::comparison()),
+                label(FastmailUiLocators::condition_value()),
+                values.first().map_or("", String::as_str)
+            ),
+            format!(
+                "In \"{}\" choose \"{ACTION_SEND_COPY}\", enter the forwarding address above in \
+                 \"{}\" and choose \"{}\".",
+                label(FastmailUiLocators::action()),
+                label(FastmailUiLocators::action_value()),
+                label(FastmailUiLocators::save())
+            ),
+            "Create no rule with the condition \"All messages\" that sends to this address."
+                .to_string(),
+        ],
+        values
+            .iter()
+            .map(|value| format!("{CONDITION_FROM} {COMPARISON_CONTAINS} {value}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+        ACTION_SEND_COPY.to_string(),
+    )
+}
+
 /// One condition of a rule summary, as the gate sees it.
 enum Condition {
     /// A sender condition member.

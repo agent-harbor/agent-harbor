@@ -136,6 +136,18 @@ A parse is a hard error when it yields zero events, or when more than half of
 the non-empty lines fail to parse. Per-line parse failures are counted and
 reported once in the summary, not logged one per line.
 
+A record in the format's envelope whose type the parser does not know is
+not a parse failure. The agent added the type after the parser was written.
+The parser hands the record on as an unknown entry that keeps its raw line,
+for the audit to report and an import to carry. Such a record is not a
+conversation event either, so a file of only such records is still refused.
+A line outside the envelope still fails to parse. So does a record of a known
+type that does not deserialize. Today this is pinned for Codex: its envelope
+is a string `type` with a `payload`, and its records are listed in
+[docs/research/Codex-Session-File-Format.md](../docs/research/Codex-Session-File-Format.md)
+under "Record types the reader does not know" and "Records that convert to
+no event".
+
 Zero events means no record the source agent is known to write. A file whose
 records are all the agent's own non-conversational ones has nothing to
 convert, which is not an error: it reads as an empty session, with its
@@ -177,6 +189,40 @@ source to the end (the recorder also once its own deadline passes), and reads
 the channel until it closes. So the records the causal gate still holds at
 stop reach the recording, in file order
 ([AHR-Event-Fusion.md](AHR-Event-Fusion.md), "Ending a watch").
+
+A tool result completes the call that has its ID, wherever the call stands
+in the read. Every parser gives a call and its result the same ID, the
+source's own call ID (OpenCode: the part's `callID`; Claude Code:
+`tool_use.id` and `tool_use_id`). A result can come before its call: Claude
+Code's causal gate orders records only along `parentUuid`, and a result
+need not hang from the record that carries its call. Such a result waits
+for the later call with its ID, which takes it on arrival. Only as many
+results wait as there are calls with that ID still ahead, so a duplicate
+result never takes a later call's own result. AntiGravity results never
+wait: their IDs are positional, and a later call with the same ID is a
+different call. Nor does a result with an empty ID, which a reader gives a
+call and its result when the source names neither (a Gemini or Qwen call
+without an `id`): every such call shares it.
+
+A result whose ID no call of the read has is kept, not dropped. It becomes
+a tool result without its call, at the result's own place: a
+`ToolExecution` whose `args` is `{"tool_execution_id": <call ID>}` and whose
+tool name is the source's, or `unknown` when the source does not name it
+(Claude Code does not). This is the shape a REST `tool_result` event takes
+in the same conversion. Its call is in another file of the same
+conversation:
+
+- for a Claude Code sub-agent transcript
+  (`<project>/<session-id>/subagents/agent-<agent-id>.jsonl`), the parent
+  session's `<project>/<session-id>.jsonl`;
+- for a forked one, the session its `fork-context-ref` record names
+  (`parentSessionId`);
+- for a resumed or compacted session, the earlier session's file.
+
+A reader that holds both files reconciles the result with its call by that
+ID. A conversion of the one file to another agent writes it as a call named
+`unknown` followed by its result. The import audit counts such a result as
+`orphan-tool-result` (Fleet-Session-Archive.md §6).
 
 ### R3 — Session identity comes from the source (T4)
 

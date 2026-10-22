@@ -63,6 +63,72 @@ use super::{
 use crate::codex_session::{
     CodexContentBlock, CodexMessagePayload, CodexRolloutItem, CodexRolloutLine,
 };
+use serde::Deserialize as _;
+
+/// Why a Codex rollout record deliberately projects to no event.
+///
+/// Every variant is a decision recorded in
+/// `docs/research/Codex-Session-File-Format.md` § "Records that convert to no
+/// event". [`CodexSessionWatcher::no_event_reason`] names it for one record,
+/// so that the import audit can tell a record skipped by design from a lost
+/// one. A record of a type the reader does not know is not here: it is
+/// handed on as an `Unknown` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodexNoEventReason {
+    /// `turn_context`, `compacted`, `world_state`, `token_usage_record`:
+    /// model and runtime state, not a conversation turn.
+    RuntimeState,
+    /// `inter_agent_communication_metadata`: whether the inter-agent message
+    /// in the next `response_item` started a turn for its recipient.
+    InterAgentMetadata,
+    /// `event_msg/user_message`: the UI copy of the prompt that the
+    /// preceding `response_item` user message carries and converts.
+    UserMessageEvent,
+    /// Any other `event_msg` but `task_complete`: UI events that mirror
+    /// response items.
+    UiEvent,
+    /// A user message whose only fragments are Codex's
+    /// `<environment_context>` (`InjectedFragment::EnvironmentContext`).
+    EnvironmentContext,
+    /// A user message of other context Codex injects and that projects to
+    /// nothing: user instructions (`AGENTS.md`), a skill, or a mix with the
+    /// environment context (`InjectedFragment`).
+    InjectedContext,
+    /// A message, or a user-message event, with no text (an image-only
+    /// prompt, or an empty one).
+    EmptyContent,
+    /// A `developer` or `system` message: the model's instructions.
+    Instructions,
+    /// A message of a role other than user, assistant, developer or system.
+    OtherRole,
+    /// Reasoning without readable text (only `encrypted_content`).
+    UnreadableReasoning,
+    /// A pre-0.32 `{"record_type": "state"}` snapshot.
+    StateSnapshot,
+    /// A `session_meta` without a session id, or a `response_item` without
+    /// a payload.
+    Incomplete,
+}
+
+impl CodexNoEventReason {
+    /// A stable kebab-case name, for reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RuntimeState => "runtime-state",
+            Self::InterAgentMetadata => "inter-agent-metadata",
+            Self::UserMessageEvent => "user-message-event",
+            Self::UiEvent => "ui-event",
+            Self::EnvironmentContext => "environment-context",
+            Self::InjectedContext => "injected-context",
+            Self::EmptyContent => "empty-content",
+            Self::Instructions => "instructions",
+            Self::OtherRole => "other-role",
+            Self::UnreadableReasoning => "unreadable-reasoning",
+            Self::StateSnapshot => "state-snapshot",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
 
 /// Incrementally frame and project Codex rollout JSONL bytes.
 ///
@@ -133,6 +199,7 @@ impl CodexSessionEventParser {
         let ProjectedRecord {
             mut events,
             environment_cwd,
+            ..
         } = projected?;
 
         let mut cwd_filled = false;
@@ -223,12 +290,25 @@ impl CodexSessionEventParser {
 
 /// What one rollout record projects to, before the
 /// [`CodexSessionEventParser`]'s held-header rule applies.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ProjectedRecord {
     events: Vec<SessionFileEvent>,
     /// The working directory an injected `<environment_context>` user
     /// message in this record names.
     environment_cwd: Option<String>,
+    /// Why the record projects to no event, when `events` is empty.
+    no_event_reason: Option<CodexNoEventReason>,
+}
+
+impl ProjectedRecord {
+    /// A record that carries no conversation, for a documented reason.
+    fn no_event(reason: CodexNoEventReason) -> Self {
+        Self {
+            events: Vec::new(),
+            environment_cwd: None,
+            no_event_reason: Some(reason),
+        }
+    }
 }
 
 impl From<Vec<SessionFileEvent>> for ProjectedRecord {
@@ -236,6 +316,7 @@ impl From<Vec<SessionFileEvent>> for ProjectedRecord {
         Self {
             events,
             environment_cwd: None,
+            no_event_reason: None,
         }
     }
 }
@@ -482,24 +563,61 @@ impl CodexSessionWatcher {
     /// Most entry types produce a single event, but `LocalShellCall` entries
     /// with output produce two events: a `ToolUse` followed by a `ToolResult`.
     /// This allows consumers to see both the tool invocation and its result.
-    /// Control and execution-state records that do not represent semantic
-    /// conversation evidence produce no events. Byte framing and the
-    /// per-session held-header rule belong to [`CodexSessionEventParser`],
-    /// which is the reusable public API.
+    /// Records that carry no conversation produce no events, each for a
+    /// documented [`CodexNoEventReason`]. A record of a type this reader does
+    /// not know is handed on as one `Unknown` event with its raw line, never
+    /// refused. Byte framing and the per-session held-header rule belong to
+    /// [`CodexSessionEventParser`], which is the reusable public API.
     fn project_record(line_offset: u64, json_line: &str) -> SessionWatcherResult<ProjectedRecord> {
         let raw_value: serde_json::Value =
             serde_json::from_str(json_line).map_err(|e| SessionWatcherError::JsonParse {
                 offset: line_offset,
                 message: format!("Failed to parse Codex rollout JSON: {}", e),
             })?;
+        Self::project_value(line_offset, json_line, &raw_value)
+    }
 
+    /// Why `record`, one parsed rollout line, projects to no event.
+    ///
+    /// `None` when the record projects to at least one event, or is refused.
+    /// The answer comes from the same projection the watcher runs, so it can
+    /// never disagree with what the reader does. The import audit uses it to
+    /// tell a record skipped by design from a lost one
+    /// (`specs/Fleet-Session-Archive.md` §6).
+    pub fn no_event_reason(record: &serde_json::Value) -> Option<CodexNoEventReason> {
+        match Self::project_value(0, "", record) {
+            Ok(projected) if projected.events.is_empty() => projected.no_event_reason,
+            Ok(_) | Err(_) => None,
+        }
+    }
+
+    /// The `type` tags still read through [`CodexRolloutLine`]: the
+    /// enveloped `message`, `local_shell_call`, `function_call` and
+    /// `function_call_output` lines Agent Harbor's own older writers
+    /// produced. (`session_meta`, `response_item` and `event_msg`, its other
+    /// variants, are projected before that fallback.) A record of one of
+    /// these types that does not deserialize is a real parse failure; a
+    /// record of any other type is handed on as unknown.
+    const ROLLOUT_LINE_FALLBACK_TYPES: &'static [&'static str] = &[
+        "message",
+        "local_shell_call",
+        "function_call",
+        "function_call_output",
+    ];
+
+    /// Project one parsed rollout record. See [`Self::project_entry`].
+    fn project_value(
+        line_offset: u64,
+        json_line: &str,
+        raw_value: &serde_json::Value,
+    ) -> SessionWatcherResult<ProjectedRecord> {
         match raw_value.get("type").and_then(|value| value.as_str()) {
             Some("session_meta") => {
                 return Ok(
-                    Self::parse_current_session_meta(line_offset, json_line, &raw_value)
-                        .into_iter()
-                        .collect::<Vec<_>>()
-                        .into(),
+                    match Self::parse_current_session_meta(line_offset, json_line, raw_value) {
+                        Some(event) => vec![event].into(),
+                        None => ProjectedRecord::no_event(CodexNoEventReason::Incomplete),
+                    },
                 );
             }
             Some("event_msg")
@@ -519,48 +637,58 @@ impl CodexSessionWatcher {
             }
             Some("response_item") => {
                 let Some(payload) = raw_value.get("payload") else {
-                    return Ok(ProjectedRecord::default());
+                    return Ok(ProjectedRecord::no_event(CodexNoEventReason::Incomplete));
                 };
                 return Ok(Self::project_response_item(line_offset, json_line, payload));
             }
             // A pre-0.32 rollout persists each `ResponseItem` bare, with its
             // own `type` tag and no `timestamp`/`payload` envelope.
-            Some(item_type) if Self::is_legacy_bare_response_item(item_type, &raw_value) => {
+            Some(item_type) if Self::is_legacy_bare_response_item(item_type, raw_value) => {
                 return Ok(Self::project_response_item(
                     line_offset,
                     json_line,
-                    &raw_value,
+                    raw_value,
                 ));
             }
             // Untyped records only exist in pre-0.32 rollouts: the
             // `SessionMeta` header and `record_type` state snapshots.
             None => {
-                if let Some(events) =
-                    Self::parse_legacy_untyped_line(line_offset, json_line, &raw_value)
+                if let Some(projected) =
+                    Self::parse_legacy_untyped_line(line_offset, json_line, raw_value)
                 {
-                    return Ok(events.into());
+                    return Ok(projected);
                 }
             }
-            // These records describe model/runtime state rather than a
-            // semantic conversation turn. In particular, Codex 0.143 added
-            // `world_state`, while Codex 0.153.3 persists response, turn, and
-            // thread token counters as `token_usage_record`; attempting to
-            // deserialize either as an older rollout item both logs a false
-            // parse error and invites downstream readers to invent their own
-            // classification.
-            Some(
-                "turn_context" | "event_msg" | "compacted" | "world_state" | "token_usage_record",
-            ) => {
-                return Ok(ProjectedRecord::default());
+            Some(record_type) => {
+                if let Some(reason) = Self::non_conversational_reason(record_type, raw_value) {
+                    return Ok(ProjectedRecord::no_event(reason));
+                }
+                // A Codex record (it has the `type` + `payload` envelope) of
+                // a type this reader does not know: Codex adds record types
+                // often (0.143 `world_state`, 0.144 the inter-agent
+                // metadata, 0.153 `token_usage_record`). It is handed on
+                // with its raw line, for the audit to report and an import
+                // to carry, instead of failing the record. A line without
+                // the envelope is not a Codex record and still fails below.
+                if !Self::ROLLOUT_LINE_FALLBACK_TYPES.contains(&record_type)
+                    && raw_value.get("payload").is_some()
+                {
+                    return Ok(vec![Self::unknown_record_event(
+                        line_offset,
+                        json_line,
+                        record_type,
+                    )]
+                    .into());
+                }
             }
-            _ => {}
         }
 
-        let line: CodexRolloutLine =
-            serde_json::from_value(raw_value).map_err(|e| SessionWatcherError::JsonParse {
+        let line = CodexRolloutLine::deserialize(raw_value).map_err(|e| {
+            SessionWatcherError::JsonParse {
                 offset: line_offset,
                 message: format!("Failed to parse CodexRolloutLine: {}", e),
-            })?;
+            }
+        })?;
 
         let mut events = Vec::new();
 
@@ -708,8 +836,17 @@ impl CodexSessionWatcher {
         payload: &serde_json::Value,
     ) -> ProjectedRecord {
         let environment_cwd = Self::environment_context_cwd(payload);
-        let entries = Self::injected_user_message_entries(line_offset, payload)
-            .unwrap_or_else(|| Self::response_item_entry_type(payload).into_iter().collect());
+        let (entries, no_event_reason) =
+            match Self::injected_user_message_entries(line_offset, payload) {
+                Some(entries) => {
+                    let reason = entries.is_empty().then(|| Self::injected_context_reason(payload));
+                    (entries, reason)
+                }
+                None => match Self::response_item_entry_type(payload) {
+                    Ok(entry_type) => (vec![entry_type], None),
+                    Err(reason) => (Vec::new(), Some(reason)),
+                },
+            };
         let events = entries
             .into_iter()
             .map(|entry_type| {
@@ -726,7 +863,88 @@ impl CodexSessionWatcher {
         ProjectedRecord {
             events,
             environment_cwd,
+            no_event_reason,
         }
+    }
+
+    /// Why a user message made only of [`InjectedFragment`]s that project to
+    /// nothing yields no event: `environment-context` when every fragment in
+    /// it is the environment context, `injected-context` otherwise (user
+    /// instructions, a skill, or a mix).
+    fn injected_context_reason(payload: &serde_json::Value) -> CodexNoEventReason {
+        if Self::message_text_items(payload)
+            .filter_map(InjectedFragment::of)
+            .all(|fragment| fragment == InjectedFragment::EnvironmentContext)
+        {
+            CodexNoEventReason::EnvironmentContext
+        } else {
+            CodexNoEventReason::InjectedContext
+        }
+    }
+
+    /// Why a top-level record of `record_type` carries no conversation, or
+    /// `None` when it may. The decisions are documented in
+    /// `docs/research/Codex-Session-File-Format.md` § "Records that convert
+    /// to no event".
+    fn non_conversational_reason(
+        record_type: &str,
+        raw_value: &serde_json::Value,
+    ) -> Option<CodexNoEventReason> {
+        match record_type {
+            // Model and runtime state rather than a conversation turn. Codex
+            // 0.143 added `world_state`, and 0.153.3 persists response, turn
+            // and thread token counters as `token_usage_record`.
+            "turn_context" | "compacted" | "world_state" | "token_usage_record" => {
+                Some(CodexNoEventReason::RuntimeState)
+            }
+            // `{"payload": {"trigger_turn": bool}}`, written by Codex
+            // 0.144 onwards just before the `response_item` that carries an
+            // inter-agent message (`Session::record_inter_agent_communication`
+            // persists `InterAgentCommunicationMetadata` then the item, in
+            // `codex-rs/core/src/session/mod.rs`). It only says whether that
+            // message started a turn for its recipient.
+            "inter_agent_communication_metadata" => Some(CodexNoEventReason::InterAgentMetadata),
+            "event_msg" => Some(
+                match raw_value.pointer("/payload/type").and_then(serde_json::Value::as_str) {
+                    // The UI copy of a prompt. Codex persists the prompt as a
+                    // `response_item` user message first, then emits this
+                    // event (`record_user_prompt_and_emit_turn_item`, every
+                    // release from 0.128.0 to 0.162.1); the prompt converts
+                    // from the response item, once.
+                    Some("user_message")
+                        if raw_value
+                            .pointer("/payload/message")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|message| !message.is_empty()) =>
+                    {
+                        CodexNoEventReason::UserMessageEvent
+                    }
+                    // An image- or audio-only prompt: no text to convert.
+                    Some("user_message") => CodexNoEventReason::EmptyContent,
+                    _ => CodexNoEventReason::UiEvent,
+                },
+            ),
+            _ => None,
+        }
+    }
+
+    /// One `Unknown` event carrying a record of a type this reader does not
+    /// know, so the record reaches the audit and the import with its raw line.
+    fn unknown_record_event(
+        line_offset: u64,
+        json_line: &str,
+        record_type: &str,
+    ) -> SessionFileEvent {
+        let mut event = SessionFileEvent::new(
+            format!("codex-{}", Uuid::new_v4()),
+            SessionEntryType::Unknown {
+                description: format!("Codex rollout record type: {record_type}"),
+            },
+            line_offset,
+            AgentType::Codex,
+        );
+        event.raw_json = Some(json_line.to_string());
+        event
     }
 
     /// The `ResponseItem` type tags a pre-0.32 rollout persisted bare.
@@ -776,11 +994,12 @@ impl CodexSessionWatcher {
         line_offset: u64,
         json_line: &str,
         raw_value: &serde_json::Value,
-    ) -> Option<Vec<SessionFileEvent>> {
+    ) -> Option<ProjectedRecord> {
         // Only `state` is known; any other `record_type` is refused so that
         // the audit surfaces it instead of it vanishing as a no-event line.
         if let Some(record_type) = raw_value.get("record_type") {
-            return (record_type.as_str() == Some("state")).then(Vec::new);
+            return (record_type.as_str() == Some("state"))
+                .then_some(ProjectedRecord::no_event(CodexNoEventReason::StateSnapshot));
         }
         if raw_value.get("payload").is_some() {
             return None;
@@ -807,12 +1026,14 @@ impl CodexSessionWatcher {
             event.detected_at = started_at.with_timezone(&chrono::Utc);
         }
         event.raw_json = Some(json_line.to_string());
-        Some(vec![event])
+        Some(vec![event].into())
     }
 
-    /// The semantic entry a `response_item` payload carries, or `None` for
-    /// one that carries no conversation evidence.
-    fn response_item_entry_type(payload: &serde_json::Value) -> Option<SessionEntryType> {
+    /// The semantic entry a `response_item` payload carries, or why it
+    /// carries none.
+    fn response_item_entry_type(
+        payload: &serde_json::Value,
+    ) -> Result<SessionEntryType, CodexNoEventReason> {
         let payload_type = payload.get("type").and_then(|value| value.as_str()).unwrap_or("");
 
         match payload_type {
@@ -826,7 +1047,7 @@ impl CodexSessionWatcher {
                 let args = serde_json::from_str(arguments)
                     .unwrap_or_else(|_| serde_json::json!({ "raw": arguments }));
 
-                Some(SessionEntryType::ToolUse {
+                Ok(SessionEntryType::ToolUse {
                     tool_name: tool_name.to_string(),
                     tool_id: Some(call_id.to_string()),
                     args,
@@ -837,7 +1058,7 @@ impl CodexSessionWatcher {
                 let output =
                     payload.get("output").and_then(|value| value.as_str()).unwrap_or_default();
 
-                Some(SessionEntryType::ToolResult {
+                Ok(SessionEntryType::ToolResult {
                     tool_id: call_id.to_string(),
                     content: output.to_string(),
                     is_error: false,
@@ -865,7 +1086,7 @@ impl CodexSessionWatcher {
                     })
                     .and_then(|value| value.as_str());
 
-                Some(SessionEntryType::ToolUse {
+                Ok(SessionEntryType::ToolUse {
                     tool_name: "Bash".to_string(),
                     tool_id: Some(call_id.to_string()),
                     args: serde_json::json!({
@@ -884,22 +1105,26 @@ impl CodexSessionWatcher {
                     })
                     .unwrap_or_default();
 
+                // Reasoning with only `encrypted_content` (opaque, server
+                // encrypted) has no text to convert.
                 if content.is_empty() {
-                    None
+                    Err(CodexNoEventReason::UnreadableReasoning)
                 } else {
-                    Some(SessionEntryType::AgentMessage {
+                    Ok(SessionEntryType::AgentMessage {
                         content,
                         is_thinking: true,
                     })
                 }
             }
-            other => Some(SessionEntryType::Unknown {
+            other => Ok(SessionEntryType::Unknown {
                 description: format!("Codex response_item type: {other}"),
             }),
         }
     }
 
-    fn convert_response_item_message(payload: &serde_json::Value) -> Option<SessionEntryType> {
+    fn convert_response_item_message(
+        payload: &serde_json::Value,
+    ) -> Result<SessionEntryType, CodexNoEventReason> {
         let role = payload.get("role").and_then(|value| value.as_str()).unwrap_or("assistant");
         let content = payload
             .get("content")
@@ -907,24 +1132,26 @@ impl CodexSessionWatcher {
             .unwrap_or_default();
 
         if content.is_empty() {
-            return None;
+            return Err(CodexNoEventReason::EmptyContent);
         }
 
         match role {
             // A user message that holds a fragment Codex injected is
             // projected item by item (`project_response_item`); here, on the
             // single-entry path, it carries no user prompt.
-            "user" if Self::has_injected_fragment(payload) => None,
-            "user" => Some(SessionEntryType::UserMessage { content }),
-            "assistant" => Some(SessionEntryType::AgentMessage {
+            "user" if Self::has_injected_fragment(payload) => {
+                Err(Self::injected_context_reason(payload))
+            }
+            "user" => Ok(SessionEntryType::UserMessage { content }),
+            "assistant" => Ok(SessionEntryType::AgentMessage {
                 content,
                 is_thinking: false,
             }),
             // Current rollouts persist the assembled developer instructions as
             // another response-item message. They are inputs to the model, not
             // assistant output, so they must not become recorded Thoughts.
-            "developer" | "system" => None,
-            _ => None,
+            "developer" | "system" => Err(CodexNoEventReason::Instructions),
+            _ => Err(CodexNoEventReason::OtherRole),
         }
     }
 
@@ -1064,7 +1291,7 @@ impl CodexSessionWatcher {
 
             CodexRolloutItem::ResponseItem { payload } => serde_json::to_value(payload)
                 .ok()
-                .and_then(|payload| Self::response_item_entry_type(&payload))
+                .and_then(|payload| Self::response_item_entry_type(&payload).ok())
                 .unwrap_or_else(|| SessionEntryType::Unknown {
                     description: "Codex response_item without conversation content".into(),
                 }),
@@ -1660,10 +1887,13 @@ mod tests {
     }
 
     /// Codex 0.153.3 writes token accounting after model responses. It must not
-    /// interrupt projection of the following semantic record, while unclassified
-    /// top-level records must continue to fail closed.
+    /// interrupt projection of the following semantic record. A Codex record of
+    /// a type the reader does not know is handed on as one `Unknown` event with
+    /// its raw line, at its exact offset, never refused (FSA2 class 1: Codex
+    /// keeps adding record types, and a refusal lost the record from the
+    /// import); see `test_a_line_without_the_codex_envelope_is_still_refused`.
     #[test]
-    fn test_token_usage_record_is_nonsemantic_without_weakening_unknown_types() -> Result<()> {
+    fn test_token_usage_record_is_nonsemantic_and_unknown_types_are_handed_on() -> Result<()> {
         const START_OFFSET: u64 = 317;
         const TOKEN_USAGE: &str = r#"{"timestamp":"2026-09-10T07:56:27.528Z","ordinal":12,"type":"token_usage_record","payload":{"thread_id":"01a08a51-432f-7aa2-8637-5e807d49c21d","turn_id":"01a08a51-593e-7c10-ad30-be3a31cb840b","session_id":"01a08a51-432f-7aa2-8637-5e807d49c21d","root_turn_id":"01a08a51-593e-7c10-ad30-be3a31cb840b","response_id":"resp_0e82489334da7e69016aa262a7469887d2988e1609278126b1","usage":{"input_tokens":17508,"cached_input_tokens":10880,"cache_write_input_tokens":0,"output_tokens":46,"reasoning_output_tokens":0,"total_tokens":17554},"turn_token_usage":{"input_tokens":17508,"cached_input_tokens":10880,"cache_write_input_tokens":0,"output_tokens":46,"reasoning_output_tokens":0,"total_tokens":17554},"thread_token_usage":{"input_tokens":17508,"cached_input_tokens":10880,"cache_write_input_tokens":0,"output_tokens":46,"reasoning_output_tokens":0,"total_tokens":17554}}}"#;
         const SEMANTIC: &str = r#"{"timestamp":"2026-09-10T07:56:35.176Z","ordinal":21,"type":"response_item","payload":{"type":"message","id":"msg_0e82489334da7e69016aa262b240a487d28852d34a09c17c77","role":"assistant","content":[{"type":"output_text","text":"I’ll run a harmless command that prints the current directory and system information."}],"phase":"commentary","internal_chat_message_metadata_passthrough":{"turn_id":"01a08a51-7f47-7632-bf5f-8feca1809f76","create_time":1789026992.756362,"content_item_kinds":["unknown"]}}}"#;
@@ -1715,11 +1945,19 @@ mod tests {
         anyhow::ensure!(
             matches!(
                 &projected[2],
-                Err(SessionWatcherError::JsonParse { offset, message })
-                    if *offset == unknown_offset
-                        && message.contains("arbitrary_runtime_record")
+                Ok(events) if matches!(
+                    events.as_slice(),
+                    [SessionFileEvent {
+                        entry_type: SessionEntryType::Unknown { description },
+                        file_offset,
+                        raw_json: Some(raw_json),
+                        ..
+                    }] if description.contains("arbitrary_runtime_record")
+                        && *file_offset == unknown_offset
+                        && raw_json == UNKNOWN
+                )
             ),
-            "arbitrary unknown type did not fail closed at its exact offset; {}",
+            "an unknown record type was not handed on at its exact offset; {}",
             log.hint()
         );
         anyhow::ensure!(
@@ -2406,6 +2644,311 @@ mod tests {
                 is_thinking: false,
             }
         );
+        Ok(())
+    }
+
+    // ========================================================================
+    // FSA2 round B: Codex record shapes the fleet audit found (classes 1, 6
+    // and 7 of FSA1's "Failure classes"). Every fixture is synthetic, written
+    // from the record shapes in Codex's source at the named release tags; see
+    // docs/research/Codex-Session-File-Format.md § "Records that convert to
+    // no event".
+    // ========================================================================
+
+    /// Class 1: inter-agent metadata, in the Codex 0.156–0.162 shape (with
+    /// `ordinal`) and the 0.144–0.153 shape (without), each before the
+    /// `response_item/agent_message` that carries the inter-agent message.
+    const INTER_AGENT_FIXTURE: &str =
+        include_str!("../../tests/fixtures/codex/inter-agent-communication.jsonl");
+    /// Class 6, Codex 0.128.0–0.137.0: plain `response_item` user messages,
+    /// `event_msg/user_message` with `images`, `local_images`, `text_elements`.
+    const USER_PROMPT_0_137_FIXTURE: &str =
+        include_str!("../../tests/fixtures/codex/user-prompt-0.137.jsonl");
+    /// Class 6, Codex 0.142.3–0.144.1: the user message gains
+    /// `internal_chat_message_metadata_passthrough`; a prompt with an image.
+    const USER_PROMPT_0_144_FIXTURE: &str =
+        include_str!("../../tests/fixtures/codex/user-prompt-0.144.jsonl");
+    /// Class 6, Codex 0.153.3: the user message gains `id`, the event gains
+    /// `local_audio`; an image-only prompt, whose event has an empty message.
+    const USER_PROMPT_0_153_FIXTURE: &str =
+        include_str!("../../tests/fixtures/codex/user-prompt-0.153.jsonl");
+    /// Class 7: a Codex `0.0.0` rollout's `<environment_context>` message and
+    /// an empty user message, then a real prompt; and the 0.159.2 shape with
+    /// the top-level `metadata` object, both an environment update and a
+    /// prompt.
+    const USER_CONTEXT_AND_EMPTY_FIXTURE: &str =
+        include_str!("../../tests/fixtures/codex/user-message-context-and-empty.jsonl");
+
+    /// Project `fixture` through the production parser, failing on any
+    /// refused record, and return each line's events.
+    fn project_fixture(
+        log: &PersistentTestLog,
+        fixture: &str,
+    ) -> Result<Vec<Vec<SessionFileEvent>>> {
+        let mut parser = CodexSessionEventParser::new(0);
+        let projected = parser.parse_new_content(fixture.as_bytes());
+        log.note(format!("{projected:#?}"))?;
+        let lines = fixture.lines().filter(|line| !line.trim().is_empty()).count();
+        anyhow::ensure!(
+            projected.len() == lines,
+            "one result per record; {}",
+            log.hint()
+        );
+        projected
+            .into_iter()
+            .enumerate()
+            .map(|(index, result)| {
+                result.map_err(|error| {
+                    anyhow::anyhow!("line {} was refused: {error}; {}", index + 1, log.hint())
+                })
+            })
+            .collect()
+    }
+
+    /// The [`CodexNoEventReason`] of each line of `fixture`.
+    fn no_event_reasons(fixture: &str) -> Result<Vec<Option<CodexNoEventReason>>> {
+        fixture
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let record: serde_json::Value =
+                    serde_json::from_str(line).context("fixture line is JSON")?;
+                Ok(CodexSessionWatcher::no_event_reason(&record))
+            })
+            .collect()
+    }
+
+    /// A line without the Codex `type` + `payload` envelope is not a Codex
+    /// record of an unknown type; it is not what the parser expects and is
+    /// still refused (Native-Session-Migration.md R2), as are known types
+    /// that do not deserialize.
+    #[test]
+    fn test_a_line_without_the_codex_envelope_is_still_refused() {
+        for line in [
+            r#"{"type":"user","message":{"role":"user","content":"hello"}}"#,
+            r#"{"type":"function_call","payload":{"name":5}}"#,
+            r#"{"id":5}"#,
+        ] {
+            assert!(
+                CodexSessionWatcher::project_entry(0, line).is_err(),
+                "{line} was not refused"
+            );
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(
+                CodexSessionWatcher::no_event_reason(&record),
+                None,
+                "{line}"
+            );
+        }
+    }
+
+    /// The `UserMessage` contents of `per_line`, in file order.
+    fn user_messages(per_line: &[Vec<SessionFileEvent>]) -> Vec<String> {
+        per_line
+            .iter()
+            .flatten()
+            .filter_map(|event| match &event.entry_type {
+                SessionEntryType::UserMessage { content } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Class 1: Codex 0.144.1–0.162.1 write `inter_agent_communication_metadata`
+    /// before each inter-agent message. It was the fleet's only record-level
+    /// parse failure: the record fell through to `CodexRolloutLine`, which has
+    /// no such variant. It must read, as no event (it carries one boolean and
+    /// no conversation), and the records around it must still convert.
+    #[test]
+    fn class1_inter_agent_communication_metadata_is_read() -> Result<()> {
+        let log = PersistentTestLog::new("class1-inter-agent-metadata")?;
+        let per_line = project_fixture(&log, INTER_AGENT_FIXTURE)?;
+        let reasons = no_event_reasons(INTER_AGENT_FIXTURE)?;
+        log.note(format!("reasons={reasons:?}"))?;
+        for metadata_line in [2, 4] {
+            anyhow::ensure!(
+                per_line[metadata_line].is_empty(),
+                "line {} (metadata) produced events; {}",
+                metadata_line + 1,
+                log.hint()
+            );
+            anyhow::ensure!(
+                reasons[metadata_line] == Some(CodexNoEventReason::InterAgentMetadata),
+                "line {} is skipped as inter-agent metadata; {}",
+                metadata_line + 1,
+                log.hint()
+            );
+        }
+        anyhow::ensure!(
+            user_messages(&per_line) == ["Ask the child agent to list the files."],
+            "the prompt converts; {}",
+            log.hint()
+        );
+        // The inter-agent messages themselves are not refused either.
+        for message_line in [3, 5] {
+            anyhow::ensure!(
+                per_line[message_line].len() == 1 && per_line[message_line][0].raw_json.is_some(),
+                "line {} is handed on with its raw record; {}",
+                message_line + 1,
+                log.hint()
+            );
+        }
+        anyhow::ensure!(
+            matches!(
+                per_line[6].as_slice(),
+                [SessionFileEvent { entry_type: SessionEntryType::AgentMessage { content, is_thinking: false }, .. }]
+                    if content == "The child found a.txt."
+            ),
+            "the answer after the metadata converts; {}",
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// Class 6: in every Codex version the fleet holds, a prompt is persisted
+    /// twice: first as a `response_item` user message (the model history,
+    /// what Codex replays on resume), then as `event_msg/user_message` (the
+    /// UI copy, `record_user_prompt_and_emit_turn_item` in
+    /// `codex-rs/core/src/session/mod.rs` at rust-v0.128.0 through
+    /// rust-v0.153.3). Each prompt must yield exactly one `UserMessage`, from
+    /// the response item; converting the event too would duplicate it.
+    #[test]
+    fn class6_each_prompt_converts_once_in_every_version_shape() -> Result<()> {
+        for (shape, fixture, prompts, skipped) in [
+            (
+                "0.137",
+                USER_PROMPT_0_137_FIXTURE,
+                &["List the files.", "Show a.txt."][..],
+                &[
+                    (4, CodexNoEventReason::UserMessageEvent),
+                    (6, CodexNoEventReason::UiEvent),
+                    (8, CodexNoEventReason::UserMessageEvent),
+                ][..],
+            ),
+            (
+                "0.144",
+                USER_PROMPT_0_144_FIXTURE,
+                &["List the files.", "Describe this image."][..],
+                &[
+                    (3, CodexNoEventReason::UserMessageEvent),
+                    (6, CodexNoEventReason::UserMessageEvent),
+                ][..],
+            ),
+            (
+                "0.153",
+                USER_PROMPT_0_153_FIXTURE,
+                &["List the files."][..],
+                // The image-only prompt has no text: neither its response
+                // item nor its event converts.
+                &[
+                    (2, CodexNoEventReason::UserMessageEvent),
+                    (4, CodexNoEventReason::EmptyContent),
+                    (5, CodexNoEventReason::EmptyContent),
+                ][..],
+            ),
+        ] {
+            let log = PersistentTestLog::new(&format!("class6-user-prompt-{shape}"))?;
+            let per_line = project_fixture(&log, fixture)?;
+            let reasons = no_event_reasons(fixture)?;
+            log.note(format!("reasons={reasons:?}"))?;
+            anyhow::ensure!(
+                user_messages(&per_line) == prompts,
+                "{shape}: each prompt converts exactly once; {}",
+                log.hint()
+            );
+            for &(line, reason) in skipped {
+                anyhow::ensure!(
+                    per_line[line].is_empty() && reasons[line] == Some(reason),
+                    "{shape}: line {} is not skipped as {reason:?}; {}",
+                    line + 1,
+                    log.hint()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Class 7: a `response_item` user message that yields no event is
+    /// Codex's own `<environment_context>` block or a message without text,
+    /// never a prompt. Both cases, in the Codex 0.0.0 shape and the 0.159.2
+    /// shape with the top-level `metadata` object, next to real prompts of
+    /// the same shapes, which convert.
+    #[test]
+    fn class7_only_context_and_empty_user_messages_yield_no_event() -> Result<()> {
+        let log = PersistentTestLog::new("class7-context-and-empty")?;
+        let per_line = project_fixture(&log, USER_CONTEXT_AND_EMPTY_FIXTURE)?;
+        let reasons = no_event_reasons(USER_CONTEXT_AND_EMPTY_FIXTURE)?;
+        log.note(format!("reasons={reasons:?}"))?;
+        for (skipped, reason) in [
+            (1, CodexNoEventReason::EnvironmentContext),
+            (2, CodexNoEventReason::EmptyContent),
+            (4, CodexNoEventReason::EnvironmentContext),
+        ] {
+            anyhow::ensure!(
+                per_line[skipped].is_empty() && reasons[skipped] == Some(reason),
+                "line {} is not skipped as {reason:?}; {}",
+                skipped + 1,
+                log.hint()
+            );
+        }
+        anyhow::ensure!(
+            user_messages(&per_line) == ["List the files.", "Now list the subdirectory."],
+            "both prompts convert; {}",
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// The initial context current Codex writes as one user message of two
+    /// items, `AGENTS.md` instructions then the environment context, yields
+    /// no event and is reported as `injected-context`, as are instructions
+    /// alone; environment contexts alone stay `environment-context`. The
+    /// audit's reason comes from the same projection as the events, so the
+    /// two cannot disagree.
+    #[test]
+    fn injected_context_messages_report_their_no_event_reason() -> Result<()> {
+        let log = PersistentTestLog::new("injected-context-reason")?;
+        let message = |items: &[&str]| {
+            serde_json::json!({
+                "timestamp": "2026-10-01T10:00:00.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": items
+                        .iter()
+                        .map(|text| serde_json::json!({"type": "input_text", "text": text}))
+                        .collect::<Vec<_>>(),
+                },
+            })
+        };
+        let instructions = "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>";
+        let environment = "<environment_context>\n  <cwd>/workspace</cwd>\n</environment_context>";
+        for (items, reason) in [
+            (
+                &[instructions, environment][..],
+                CodexNoEventReason::InjectedContext,
+            ),
+            (&[instructions][..], CodexNoEventReason::InjectedContext),
+            (
+                &[environment, environment][..],
+                CodexNoEventReason::EnvironmentContext,
+            ),
+        ] {
+            let record = message(items);
+            let events = CodexSessionWatcher::project_entry(0, &record.to_string())?;
+            log.note(format!("items={items:?} events={events:?}"))?;
+            anyhow::ensure!(
+                events.is_empty(),
+                "{items:?} produced events; {}",
+                log.hint()
+            );
+            anyhow::ensure!(
+                CodexSessionWatcher::no_event_reason(&record) == Some(reason),
+                "{items:?} is not reported as {reason:?}; {}",
+                log.hint()
+            );
+        }
         Ok(())
     }
 

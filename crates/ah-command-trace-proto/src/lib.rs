@@ -35,7 +35,7 @@ pub use agent_launch::{AGENT_LAUNCHED_BY_ENV, agent_launched_by, is_launched_age
 pub use windows_command_line::split_windows_command_line;
 
 // Re-export key types
-pub use exec_veto::{RemovalOp, classify, render_refusal_line};
+pub use exec_veto::{Classified, RemovalOp, classify, render_refusal_line};
 pub use messages::{
     AllowlistInsert, AllowlistInsertResponse, AllowlistMatchConsume, AllowlistMatchConsumeResponse,
     CommandChunk, CommandEnd, CommandEvent, CommandStart, CommandTraceMessage, ExecCheckRequest,

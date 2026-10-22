@@ -482,6 +482,53 @@ pub enum ObservedEventKind {
     },
 }
 
+/// The tool name of a [`ObservedEventKind::tool_result_without_call`] event
+/// whose source does not name the tool.
+pub const UNNAMED_TOOL: &str = "unknown";
+
+/// The key, in the `args` of a [`ObservedEventKind::tool_result_without_call`]
+/// event, that holds the ID of the call the result completes.
+pub const TOOL_EXECUTION_ID_ARG: &str = "tool_execution_id";
+
+impl ObservedEventKind {
+    /// A tool result whose call is not among the events it travels with.
+    ///
+    /// A [`ObservedEventKind::ToolExecution`] normally carries a call and its
+    /// result together. Some results arrive alone: the REST stream sends a
+    /// call and its result as two events, and a native transcript can hold a
+    /// result whose call is in another file (a Claude Code sub-agent or
+    /// forked transcript continues a call its parent session made). Such a
+    /// result is kept, not dropped, as a `ToolExecution` whose `args` is
+    /// `{"tool_execution_id": <id>}` ([`TOOL_EXECUTION_ID_ARG`]) and whose
+    /// `tool_name` is the source's, or [`UNNAMED_TOOL`] when the source does
+    /// not name it. A reader reconciles it with its call by that ID
+    /// ([`Self::tool_result_call_id`]); `specs/Native-Session-Migration.md`
+    /// R2 describes where the call is found.
+    pub fn tool_result_without_call(
+        tool_name: impl Into<String>,
+        tool_execution_id: impl Into<String>,
+        result: ToolResult,
+    ) -> Self {
+        Self::ToolExecution {
+            tool_name: tool_name.into(),
+            args: serde_json::json!({ TOOL_EXECUTION_ID_ARG: tool_execution_id.into() }),
+            result,
+            duration_ms: 0,
+        }
+    }
+
+    /// The call ID of a [`Self::tool_result_without_call`] event: a
+    /// `ToolExecution` whose `args` is exactly one string
+    /// [`TOOL_EXECUTION_ID_ARG`]. `None` for every other event.
+    pub fn tool_result_call_id(&self) -> Option<&str> {
+        let Self::ToolExecution { args, .. } = self else {
+            return None;
+        };
+        let args = args.as_object().filter(|args| args.len() == 1)?;
+        args.get(TOOL_EXECUTION_ID_ARG)?.as_str()
+    }
+}
+
 /// Result of a tool execution.
 ///
 /// Captures both the output content and whether the execution resulted
@@ -674,6 +721,38 @@ impl SessionMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A result kept without its call carries the call's ID where a reader
+    /// finds it, and no other `ToolExecution` is mistaken for one.
+    #[test]
+    fn tool_result_without_call_names_its_call() {
+        let kind = ObservedEventKind::tool_result_without_call(
+            UNNAMED_TOOL,
+            "toolu_call",
+            ToolResult::error("denied"),
+        );
+        assert_eq!(kind.tool_result_call_id(), Some("toolu_call"));
+        let ObservedEventKind::ToolExecution {
+            tool_name, result, ..
+        } = &kind
+        else {
+            panic!("expected a ToolExecution, got {kind:?}");
+        };
+        assert_eq!(tool_name, UNNAMED_TOOL);
+        assert_eq!(result, &ToolResult::error("denied"));
+
+        let call_with_args = ObservedEventKind::ToolExecution {
+            tool_name: "Read".into(),
+            args: serde_json::json!({ TOOL_EXECUTION_ID_ARG: "x", "path": "a" }),
+            result: ToolResult::success(""),
+            duration_ms: 0,
+        };
+        assert_eq!(call_with_args.tool_result_call_id(), None);
+        let message = ObservedEventKind::UserMessage {
+            content: "hi".into(),
+        };
+        assert_eq!(message.tool_result_call_id(), None);
+    }
 
     /// Test creating a timeline and adding events.
     #[test]

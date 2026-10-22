@@ -147,6 +147,20 @@ impl Locator {
         &self.kind
     }
 
+    /// The text a person sees on the element this locator names: the
+    /// accessible name of a role locator, or the label text of a label
+    /// locator; `None` for an unnamed role or a CSS locator. The manual
+    /// forwarding recipes (§ 6 of `specs/Email-Login-Link-Forwarding.md`)
+    /// quote the playbooks' labels through it, so a label the live
+    /// verification corrects is corrected in both.
+    pub fn accessible_name(&self) -> Option<&str> {
+        match &self.kind {
+            LocatorKind::Role { name, .. } => name.as_deref(),
+            LocatorKind::Label(text) => Some(text),
+            LocatorKind::Css { .. } => None,
+        }
+    }
+
     pub(crate) fn scope(&self) -> Option<&Locator> {
         self.within.as_deref()
     }

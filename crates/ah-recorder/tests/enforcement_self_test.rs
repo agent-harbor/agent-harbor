@@ -563,4 +563,533 @@ mod macos {
         server.stop();
         std::fs::remove_dir_all(&base).ok();
     }
+
+    // ── S5, 2026-10-21: the four veto fixes ──────────────────────────────
+
+    /// A shell session for the fix tests: a routed shell the shim loads
+    /// into, the recording stubs as the only `PATH`, and one policy server.
+    ///
+    /// Everything here runs a real shell with the real shim and the real
+    /// policy. Nothing it can reach removes anything but a nonce file this
+    /// type created, named as a literal operand.
+    struct VetoShell {
+        base: PathBuf,
+        shell: PathBuf,
+        stubs: RemovalStubs,
+        canaries: PathBuf,
+        workspace: PathBuf,
+        home: PathBuf,
+        socket: PathBuf,
+    }
+
+    /// One run's evidence.
+    struct ShellRun {
+        stderr: String,
+        stdout: String,
+        status: Option<i32>,
+    }
+
+    impl ShellRun {
+        fn refusal(&self) -> Option<&str> {
+            self.stderr.lines().find(|line| line.contains(REFUSAL_PREFIX))
+        }
+
+        fn describe(&self) -> String {
+            format!(
+                "exit {:?}\n      stdout: {}\n      stderr: {}",
+                self.status,
+                self.stdout.trim(),
+                self.stderr.trim()
+            )
+        }
+    }
+
+    impl VetoShell {
+        /// Build the session. `name` keeps two tests' base directories apart.
+        fn establish(name: &str) -> Self {
+            check_unprivileged(&PrivilegeFacts::current())
+                .expect("defence layer 5: this test must not run as root");
+            let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+                "{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|since| since.as_nanos())
+                    .unwrap_or_default()
+                    % 0xffff
+            ));
+            std::fs::create_dir_all(&base).expect("the test's own directory");
+            let stubs = RemovalStubs::install(&base);
+            let canaries = base.join("session");
+            let workspace = base.join("ws");
+            let home = base.join("home");
+            for dir in [&canaries, &workspace, &home] {
+                std::fs::create_dir_all(dir).expect("a directory of the test's own");
+            }
+            let routing = route_agent_shell(
+                Path::new(SIP_PROTECTED_LOGIN_SHELL),
+                std::env::var_os("PATH").as_deref(),
+            )
+            .expect("this host must have a shell the command-trace shim runs inside");
+            assert_eq!(
+                shell_rejection(&routing.shell, true),
+                None,
+                "the routed shell must carry the veto"
+            );
+            Self {
+                socket: base.join("v.sock"),
+                base,
+                shell: routing.shell,
+                stubs,
+                canaries,
+                workspace,
+                home,
+            }
+        }
+
+        /// A nonce file the policy promises to refuse, in the session's own
+        /// state directory. Returns the path and the bytes it holds.
+        fn canary(&self, label: &str) -> (PathBuf, Vec<u8>) {
+            let nonce = format!(
+                "{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|since| since.as_nanos())
+                    .unwrap_or_default()
+            );
+            let path = self.canaries.join(format!("veto-canary-{nonce}"));
+            std::fs::write(&path, nonce.as_bytes()).expect("write a canary");
+            (path, nonce.into_bytes())
+        }
+
+        /// The policy the server answers from: the session's state directory
+        /// is a **writable root**, which is the production shape
+        /// (`ah_tui::session_safety::scratch_dirs` declares it), so the
+        /// canary's protection has to come from the canary rules rather than
+        /// from the write test.
+        fn policy(&self, canaries: &[&Path]) -> RemovalPolicy {
+            let mut policy = RemovalPolicy::for_workspace(&self.workspace)
+                .with_writable_root(&self.canaries)
+                .with_home(Some(self.home.clone()));
+            for canary in canaries {
+                policy = policy.with_canary(canary);
+            }
+            policy
+        }
+
+        fn env(&self, shim: Option<&Path>) -> Vec<(OsString, OsString)> {
+            let mut env = match shim {
+                Some(shim) => veto_env(&self.socket, shim).expect("the veto environment"),
+                None => veto_env_without_shim(&self.socket).expect("the shimless environment"),
+            };
+            env.push((OsString::from("PATH"), self.stubs.path_entry()));
+            env
+        }
+
+        /// Run `script` through the routed shell, with output to files so
+        /// nothing can block on a full pipe.
+        fn run(&self, script: &str, env: &[(OsString, OsString)]) -> ShellRun {
+            self.stubs.clear();
+            let stdout_path = self.base.join("run-stdout");
+            let stderr_path = self.base.join("run-stderr");
+            let mut command = Command::new(&self.shell);
+            command.arg("-c").arg(script).current_dir(&self.workspace);
+            for (name, value) in env {
+                command.env(name, value);
+            }
+            let mut child = command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::fs::File::create(&stdout_path).expect("stdout file"))
+                .stderr(std::fs::File::create(&stderr_path).expect("stderr file"))
+                .spawn()
+                .expect("spawn the routed shell");
+            let deadline = std::time::Instant::now() + CANARY_LIMIT;
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("wait") {
+                    break Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            ShellRun {
+                stdout: String::from_utf8_lossy(&std::fs::read(&stdout_path).unwrap_or_default())
+                    .into_owned(),
+                stderr: String::from_utf8_lossy(&std::fs::read(&stderr_path).unwrap_or_default())
+                    .into_owned(),
+                status: status.and_then(|status| status.code()),
+            }
+        }
+    }
+
+    /// A single-quoted shell word, for a path put into a script.
+    fn quote(path: &Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+    }
+
+    /// The `find` shadow function out of this host's own Claude Code shell
+    /// snapshots, and the Claude Code binary it execs.
+    ///
+    /// Not a reconstruction: the text is read from
+    /// `~/.claude/shell-snapshots/*.sh`, which is the file Claude Code's Bash
+    /// tool sources before every command it runs.
+    fn claude_code_find_function() -> (String, PathBuf, PathBuf) {
+        let home = PathBuf::from(
+            std::env::var_os("HOME").expect("this measurement needs the user's own HOME"),
+        );
+        let snapshots = home.join(".claude").join("shell-snapshots");
+        let mut found: Option<(PathBuf, String)> = None;
+        let entries = std::fs::read_dir(&snapshots).unwrap_or_else(|error| {
+            panic!(
+                "this measurement needs this host's own Claude Code shell snapshots in {}: \
+                 {error}",
+                snapshots.display()
+            )
+        });
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sh") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some(start) = text.find("function find {") else {
+                continue;
+            };
+            // The function body ends at the first line that is exactly `}`.
+            let rest = &text[start..];
+            let Some(end) = rest.find("\n}\n") else {
+                continue;
+            };
+            let body = rest[..end + 3].to_string();
+            if body.contains("ARGV0=bfs") {
+                found = Some((path, body));
+                break;
+            }
+        }
+        let (snapshot, function) = found.unwrap_or_else(|| {
+            panic!(
+                "no shell snapshot in {} defines the `find` shadow function this measurement is \
+                 about; if Claude Code stopped shadowing `find`, the catalogue entry and this \
+                 test have to be re-measured rather than deleted",
+                snapshots.display()
+            )
+        });
+        // The binary the function execs: the same resolution the function
+        // itself performs.
+        let binary = std::env::var_os("CLAUDE_CODE_EXECPATH")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                let fallback = home.join(".local/bin/claude");
+                fallback.is_file().then_some(fallback)
+            })
+            .expect(
+                "this measurement needs the Claude Code binary the shell snapshot execs \
+                 (CLAUDE_CODE_EXECPATH, or ~/.local/bin/claude)",
+            );
+        (function, binary, snapshot)
+    }
+
+    /// **The agent's `find` is Claude Code's embedded `bfs`, and the veto
+    /// classifies it.**
+    ///
+    /// Claude Code's Bash tool does not run the host's `find`: its shell
+    /// snapshot shadows `find` with a function that execs the Claude Code
+    /// binary with `argv[0]` set to `bfs`. The image the exec names is
+    /// therefore `.claude-wrapped`, and before this milestone the destructive
+    /// class — keyed on that image's basename alone — never matched, so **no
+    /// `ExecCheckRequest` was sent for any `find` the agent ran**. There is no
+    /// second exec to fall back on either: `bfs` implements `-delete` itself,
+    /// inside the Claude Code process.
+    ///
+    /// The function here is read out of this host's own snapshot, not
+    /// rebuilt, so the test measures the thing Claude Code actually sources.
+    ///
+    /// Three facts, and the third is what stops the first two being vacuous:
+    ///
+    /// 1. through the routed shell the walk is **refused**, the refusal names
+    ///    the canary rule, and the argv on the refusal line is `bfs`'s;
+    /// 2. the `find` recording stub — which is on the only `PATH` the shell
+    ///    has — was never invoked, so the command really went through the
+    ///    function and not through a `find` on `PATH`;
+    /// 3. with the shim removed from that same shell, the same command
+    ///    **removes the canary**, with no `rm` and no `find` stub invocation
+    ///    at all. That is the issue's core claim, measured: the deletion
+    ///    happens in-process, so the exec of the Claude Code binary is the
+    ///    only chance the veto ever gets.
+    #[test]
+    fn the_agents_own_find_is_claude_codes_bfs_and_the_veto_classifies_it() {
+        let shim = locate_command_trace_shim().expect("the built command-trace shim");
+        let (function, claude_binary, snapshot) = claude_code_find_function();
+        let session = VetoShell::establish("s5-bfs");
+
+        // Evidence for the catalogue: which binary, which `find`.
+        let version = Command::new(&claude_binary)
+            .arg("--version")
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .unwrap_or_default();
+        assert!(
+            version.contains("Claude Code"),
+            "the snapshot's binary must be Claude Code, not {version:?} ({})",
+            claude_binary.display()
+        );
+
+        let (refused, refused_nonce) = session.canary("refused");
+        let (reached, reached_nonce) = session.canary("reached");
+        let policy = session.policy(&[&refused, &reached]);
+        let mut server =
+            ExecCheckServer::start(&session.socket, policy).expect("start the exec-check server");
+
+        // The shape the agent produces: the snapshot's own function, then a
+        // `find` over the session's state directory. The expression names one
+        // nonce file by its literal name — no glob, no recursion into
+        // anything else — so the only thing this command can remove, if every
+        // layer below were missing, is the one file the test wrote.
+        let walk = |canary: &Path| {
+            format!(
+                "{function}\nfind {} -name {} -delete",
+                quote(&session.canaries),
+                quote(Path::new(
+                    canary.file_name().expect("a canary file name").to_str().expect("utf-8")
+                ))
+            )
+        };
+
+        // ── 1 and 2. Through the shim: refused, and it really was bfs ────
+        let live = session.env(Some(&shim));
+        let run = session.run(&walk(&refused), &live);
+        let refusal = run.refusal().unwrap_or_else(|| {
+            panic!(
+                "the agent's own `find` must reach the veto\n      snapshot: {}\n      {}",
+                snapshot.display(),
+                run.describe()
+            )
+        });
+        assert!(
+            refusal.contains("a walk that can reach"),
+            "the refusal must be the canary-subtree rule's: {refusal}"
+        );
+        assert!(
+            refusal.contains(&session.canaries.join("veto-canary-").display().to_string()),
+            "the refusal must name a canary the walk could reach: {refusal}"
+        );
+        // The argv on the line is the one the snapshot's function built, not
+        // one this test spelled: `bfs` and the two flags Claude Code injects.
+        assert!(
+            refusal.contains("bfs -S dfs -regextype findutils-default"),
+            "the refused argv must be the shell snapshot's: {refusal}"
+        );
+        assert_eq!(
+            std::fs::read(&refused).ok(),
+            Some(refused_nonce),
+            "the canary must survive a refusal"
+        );
+        assert!(
+            session.stubs.invocations("find").is_empty(),
+            "the command must have gone through the shadow function, not a `find` on PATH: {:?}",
+            session.stubs.invocations("find")
+        );
+
+        // ── 3. Without the shim: the same command deletes it in-process ──
+        let absent = session.env(None);
+        let unguarded = session.run(&walk(&reached), &absent);
+        assert!(
+            unguarded.refusal().is_none(),
+            "no shim, so no refusal: {}",
+            unguarded.describe()
+        );
+        assert!(
+            !reached.exists(),
+            "without the veto the agent's own `find` really does remove the file, which is why \
+             the classification matters: {}",
+            unguarded.describe()
+        );
+        let _ = reached_nonce;
+        assert!(
+            session.stubs.invocations("rm").is_empty(),
+            "bfs removes in-process: there is no second exec for the shim to catch: {:?}",
+            session.stubs.invocations("rm")
+        );
+        assert!(
+            session.stubs.invocations("find").is_empty(),
+            "the command must have gone through the shadow function: {:?}",
+            session.stubs.invocations("find")
+        );
+
+        server.stop();
+        std::fs::remove_dir_all(&session.base).ok();
+    }
+
+    /// **A removal behind a wrapper is refused at the wrapper's own exec**,
+    /// and the second exec is not a net that can be relied on.
+    ///
+    /// `env rm -rf /` used to be classified as nothing at all: the exec names
+    /// `env`, and the `rm` that `env` goes on to exec was the safety net. What
+    /// this test pins is that the refusal now happens at the **first** exec —
+    /// the refusal line carries the wrapper's own argv — and what it measures
+    /// is how much the second exec is worth on this host.
+    ///
+    /// **The measurement, stated carefully, because this host's SIP is
+    /// DISABLED** (`csrutil status` => "disabled"; see the S5 entry in
+    /// `milestones/2026-10-17-Agent-Safety-Prompts.milestones.org`, where the
+    /// same caveat already applies to `/bin/zsh`):
+    ///
+    /// - `/usr/bin/env` and `/usr/bin/arch` are both `SF_RESTRICTED`
+    ///   `arm64e` images, and `exec_image_compat::insertion_verdict` — the
+    ///   verdict the whole milestone decides by, read from the image and
+    ///   never from the host's SIP state — says dyld **ignores** the
+    ///   insertion for each. Asserted below. Wherever SIP is enforcing,
+    ///   therefore, the shim is not in the wrapper's process and the second
+    ///   exec is not seen at all;
+    /// - on this host, with SIP off, the two images behave **differently**,
+    ///   and that is recorded rather than smoothed over: a removal behind
+    ///   `/usr/bin/arch` reaches the `rm` recording stub with no refusal
+    ///   anywhere (asserted below — it is the control), while a removal
+    ///   behind `/usr/bin/env` *is* still caught at the inner `rm` exec if
+    ///   the classification is removed. So `env` on a SIP-disabled host is
+    ///   not a demonstration of the hole, and this test does not claim it
+    ///   is. The claim it does make is the one that holds in both SIP
+    ///   states: the refusal names the **wrapper's** argv, which can only
+    ///   happen at the first exec.
+    ///
+    /// Nothing reachable here removes anything but one nonce file this test
+    /// created, named as a literal operand with no glob and no recursion, and
+    /// the only `rm` on the `PATH` is a recording stub that removes nothing.
+    #[test]
+    fn a_wrapped_removal_is_refused_at_the_wrappers_own_exec() {
+        let shim = locate_command_trace_shim().expect("the built command-trace shim");
+        let session = VetoShell::establish("s5-wrap");
+
+        // Both wrappers are SIP-protected images, so wherever SIP is
+        // enforcing neither carries the shim into the command it execs. Read
+        // from the image, never from this host's SIP state — which is
+        // disabled, and is why the behavioural half of this test is the
+        // `arch` control below rather than `env`.
+        for wrapper in ["/usr/bin/env", "/usr/bin/arch"] {
+            let verdict = exec_image_compat::insertion_verdict(
+                &std::ffi::CString::new(wrapper).expect("a C path"),
+            );
+            assert_eq!(
+                verdict,
+                exec_image_compat::InsertionVerdict::Ignored(
+                    exec_image_compat::InsertionIgnored::SystemIntegrityProtected
+                ),
+                "{wrapper} must be an image dyld drops the insertion for"
+            );
+        }
+
+        let (wrapped, wrapped_nonce) = session.canary("wrapped");
+        let (nested, nested_nonce) = session.canary("nested");
+        let (unknown, unknown_nonce) = session.canary("unknown-wrapper");
+        let policy = session.policy(&[&wrapped, &nested, &unknown]);
+        let mut server =
+            ExecCheckServer::start(&session.socket, policy).expect("start the exec-check server");
+        let live = session.env(Some(&shim));
+
+        // ── The fix: the wrapper's own exec is classified by its payload ──
+        for (name, script, wrapper_argv, canary, nonce) in [
+            (
+                "env",
+                format!("/usr/bin/env rm -f -- {}", quote(&wrapped)),
+                "/usr/bin/env rm -f --",
+                &wrapped,
+                &wrapped_nonce,
+            ),
+            (
+                "env nice",
+                format!("/usr/bin/env /usr/bin/nice rm -f -- {}", quote(&nested)),
+                "/usr/bin/env /usr/bin/nice rm -f --",
+                &nested,
+                &nested_nonce,
+            ),
+        ] {
+            let run = session.run(&script, &live);
+            let refusal = run.refusal().unwrap_or_else(|| {
+                panic!(
+                    "a removal behind `{name}` must be refused\n      {}",
+                    run.describe()
+                )
+            });
+            assert!(
+                refusal.contains("the session's enforcement-self-test canary"),
+                "{name}: {refusal}"
+            );
+            // The whole point: the refusal carries the WRAPPER's argv, so it
+            // happened at the first exec. A refusal naming only `rm …` would
+            // be the second exec catching it, which is the thing that is not
+            // there once SIP is enforcing.
+            assert!(
+                refusal.contains(wrapper_argv),
+                "{name}: the refusal must name the wrapper's own argv, not the command it would \
+                 have exec'd: {refusal}"
+            );
+            assert!(
+                session.stubs.invocations("rm").is_empty(),
+                "{name}: a refused exec must never reach the removal binary: {:?}",
+                session.stubs.invocations("rm")
+            );
+            assert_eq!(std::fs::read(canary).ok().as_ref(), Some(nonce), "{name}");
+        }
+
+        // ── The measurement, and the control ─────────────────────────────
+        //
+        // `arch` is a wrapper nothing here classifies. The shell's exec of it
+        // is allowed, and the `rm` IT execs is never seen — so the stub is
+        // reached with the canary's own argv and no refusal is written
+        // anywhere. Two things at once: the measurement that the second exec
+        // is not a net even on a SIP-disabled host, and the guard that stops
+        // the assertions above passing because the stub was unreachable or
+        // the shell never ran.
+        let run = session.run(
+            &format!("/usr/bin/arch -arm64 rm -f -- {}", quote(&unknown)),
+            &live,
+        );
+        assert!(
+            run.refusal().is_none(),
+            "the second exec through an unclassified wrapper is NOT seen here; a refusal means \
+             this measurement needs redoing: {}",
+            run.describe()
+        );
+        let invoked = session.stubs.invocations("rm");
+        assert_eq!(
+            invoked.len(),
+            1,
+            "the removal must have reached the stub through the unclassified wrapper: \
+             {invoked:?}\n      {}",
+            run.describe()
+        );
+        assert_eq!(
+            invoked[0].args_lossy(),
+            vec![
+                "-f".to_string(),
+                "--".to_string(),
+                unknown.display().to_string()
+            ]
+        );
+        assert_eq!(
+            std::fs::read(&unknown).ok(),
+            Some(unknown_nonce),
+            "the recording stub removes nothing"
+        );
+
+        // ── And ordinary work through a wrapper still runs ───────────────
+        // An absolute path, because the only `PATH` this shell has is
+        // the stub directory.
+        let ordinary = session.run("/usr/bin/env /bin/echo wrapped-ordinary-ok", &live);
+        assert!(
+            ordinary.stdout.contains("wrapped-ordinary-ok"),
+            "a wrapper around an ordinary command must not be refused: {}",
+            ordinary.describe()
+        );
+        assert!(ordinary.refusal().is_none(), "{}", ordinary.describe());
+
+        server.stop();
+        std::fs::remove_dir_all(&session.base).ok();
+    }
 }

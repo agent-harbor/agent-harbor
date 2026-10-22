@@ -12,6 +12,13 @@
 //! file written to within the last [`QUIET_PERIOD`] is left out and counted
 //! as `active`, the same rule the import applies
 //! (`specs/Fleet-Session-Archive.md` §3 "Exclusions"): its writer may be mid-record.
+//!
+//! OpenCode keeps a session in its legacy JSON storage, in a SQLite store,
+//! or in both (its JSON-to-SQLite migration copies the JSON storage and
+//! leaves it in place), and in more than one store when builds of several
+//! release channels ran. Its files are planned together through
+//! [`OpenCodeSessionIndex`], which keeps one copy per session; every other
+//! copy is counted as `duplicate-copy`, never audited a second time.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,10 +26,10 @@ use std::time::{Duration, SystemTime};
 
 use ah_agents::agy_session::source::{AgyDataRoots, AgyResolveOptions};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
-use ah_agents::session_watchers::{GooseSessionWatcher, OpenCodeSessionWatcher};
+use ah_agents::session_watchers::{GooseSessionWatcher, OpenCodeSessionCopy, OpenCodeSessionIndex};
 
 use super::session_audit::{AuditJob, SessionAudit, SessionOutcome};
-use super::structure::{UNRECORDED_VERSION, file_extension};
+use super::structure::{self, UNRECORDED_VERSION, file_extension};
 use crate::session_file_cmd::{LazyAgyRoots, SessionFileAgent, discover_session_files_with};
 
 /// A file modified more recently than this is still being written.
@@ -173,6 +180,8 @@ pub(crate) fn plan(
         locations.agy_roots().roots().iter().map(|root| root.path.clone()).collect();
     let lazy_roots = LazyAgyRoots::new(&agy_flag_roots);
     for &agent in agents {
+        // OpenCode's files, planned together once all are found.
+        let mut opencode_files: Vec<PathBuf> = Vec::new();
         for dir in locations.store_dirs(agent) {
             if !dir.is_dir() {
                 continue;
@@ -200,6 +209,10 @@ pub(crate) fn plan(
                 if !seen.insert(key) {
                     continue;
                 }
+                if agent == SessionFileAgent::Opencode {
+                    opencode_files.push(file.path);
+                    continue;
+                }
                 plan_file(
                     &mut plan,
                     agent,
@@ -209,8 +222,145 @@ pub(crate) fn plan(
                 );
             }
         }
+        if !opencode_files.is_empty() {
+            plan_opencode(&mut plan, opencode_files, context);
+        }
     }
     plan
+}
+
+/// Plan OpenCode's discovered files: one job per session, whichever of
+/// OpenCode's stores hold it ([`OpenCodeSessionIndex`]).
+///
+/// The index lists every store and JSON session file, including those
+/// written to within the [`QUIET_PERIOD`], so that a session whose chosen
+/// copy is not active is still known to be held there; a session whose
+/// chosen copy is in an active file is left out, and the file is counted
+/// once as `active`. A session with no messages is `empty` (from a store
+/// row and a JSON file alike), and every copy not chosen is counted as
+/// `duplicate-copy`.
+fn plan_opencode(plan: &mut Plan, files: Vec<PathBuf>, context: &PlanContext<'_>) {
+    let agent = SessionFileAgent::Opencode;
+    let mut sizes: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    let mut active: HashSet<PathBuf> = HashSet::new();
+    for path in files {
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            plan.skip(agent, "vanished");
+            continue;
+        };
+        if modified_within(&path, is_sqlite_store(&path), context.now, QUIET_PERIOD) {
+            active.insert(path.clone());
+        }
+        sizes.insert(path, metadata.len());
+    }
+    let mut index = OpenCodeSessionIndex::build(sizes.keys().cloned());
+    let failed_stores = std::mem::take(&mut index.failed_stores);
+    let bytes = |path: &Path| sizes.get(path).copied().unwrap_or_default();
+    // Each active file that holds something to audit, counted once.
+    let mut left_active: HashSet<PathBuf> = HashSet::new();
+    let job = |path: &Path,
+               sqlite_session_id: Option<String>,
+               store_cwd: Option<String>,
+               store_version: Option<String>| PlannedSession {
+        job: AuditJob {
+            agent,
+            path: path.to_path_buf(),
+            sqlite_session_id,
+            store_cwd,
+            store_version,
+            timeout_secs: context.timeout_secs,
+        },
+        bytes: bytes(path),
+        lossy: false,
+    };
+    let settled = |path: &Path,
+                   version: Option<&str>,
+                   pollution: Option<TestPollution>,
+                   outcome: SessionOutcome| AuditedSession {
+        agent,
+        path: path.to_path_buf(),
+        bytes: bytes(path),
+        lossy: false,
+        audit: SessionAudit::ended(
+            version
+                .and_then(structure::version)
+                .unwrap_or_else(|| UNRECORDED_VERSION.to_string()),
+            pollution,
+            outcome,
+        ),
+    };
+    for (store, sessions) in &index.stores {
+        if *sessions == 0 {
+            plan.skip(agent, "empty-store");
+        } else if active.contains(store) {
+            left_active.insert(store.clone());
+        }
+    }
+    for failure in failed_stores {
+        if active.contains(&failure.store) {
+            // Mid-write; the next run reads it.
+            left_active.insert(failure.store);
+            continue;
+        }
+        let class = super::session_audit::error_class(&anyhow::Error::new(failure.error));
+        plan.settled.push(settled(
+            &failure.store,
+            None,
+            None,
+            SessionOutcome::ParseFailed {
+                class: format!("store:{class}"),
+            },
+        ));
+    }
+    for path in &index.unindexed {
+        if active.contains(path) {
+            left_active.insert(path.clone());
+        } else {
+            plan.jobs.push(job(path, None, None, None));
+        }
+    }
+    for _ in index.shadowed_copies() {
+        plan.skip(agent, "duplicate-copy");
+    }
+    for session in &index.sessions {
+        let path = session.copy.path();
+        if active.contains(path) {
+            left_active.insert(path.to_path_buf());
+            continue;
+        }
+        if session.message_count == 0 && !session.unreadable {
+            // Nothing to convert: not a converter failure. Classified here,
+            // since no worker reads it.
+            let mut facts = PollutionFacts::default();
+            if let Some(cwd) = &session.cwd {
+                facts.add_cwd(Path::new(cwd));
+            }
+            plan.settled.push(settled(
+                path,
+                session.version.as_deref(),
+                context.roots.classify(&facts),
+                SessionOutcome::Empty,
+            ));
+            continue;
+        }
+        plan.jobs.push(match &session.copy {
+            OpenCodeSessionCopy::Sqlite { store } => job(
+                store,
+                Some(session.id.clone()),
+                session.cwd.clone(),
+                session.version.clone(),
+            ),
+            // The worker reads the file's own version and directory.
+            OpenCodeSessionCopy::Json { path } => job(path, None, None, None),
+        });
+    }
+    for _ in &left_active {
+        plan.skip(agent, "active");
+    }
+}
+
+fn is_sqlite_store(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "db")
 }
 
 fn plan_file(
@@ -224,7 +374,7 @@ fn plan_file(
         plan.skip(agent, "vanished");
         return;
     };
-    let is_store = path.extension().is_some_and(|extension| extension == "db");
+    let is_store = is_sqlite_store(&path);
     if modified_within(&path, is_store, context.now, QUIET_PERIOD) {
         plan.skip(agent, "active");
         return;
@@ -235,6 +385,7 @@ fn plan_file(
             path: path.clone(),
             sqlite_session_id,
             store_cwd,
+            store_version: None,
             timeout_secs: context.timeout_secs,
         },
         bytes: metadata.len(),
@@ -245,10 +396,10 @@ fn plan_file(
         return;
     }
     let sessions = match agent {
-        SessionFileAgent::Opencode => OpenCodeSessionWatcher::list_sqlite_sessions(&path),
         SessionFileAgent::Goose => GooseSessionWatcher::list_sqlite_sessions(&path),
-        // No other agent keeps a multi-session SQLite store; its converter
-        // decides what a `.db` is.
+        // No other agent keeps a multi-session SQLite store here (OpenCode's
+        // are planned by `plan_opencode`); its converter decides what a
+        // `.db` is.
         _ => {
             plan.jobs.push(job(None, None));
             return;
@@ -429,6 +580,211 @@ mod tests {
         );
         assert_eq!(plan_later.jobs.len(), 1);
         assert_eq!(plan_later.jobs[0].bytes, 16);
+    }
+
+    /// A per-test log (`target/test-logs/session-file-audit-discovery`),
+    /// named in assertion messages so a failure points at the full plan.
+    struct DiscoveryTestLog {
+        path: PathBuf,
+    }
+
+    impl DiscoveryTestLog {
+        fn new(name: &str) -> Self {
+            let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/test-logs/session-file-audit-discovery");
+            std::fs::create_dir_all(&directory).expect("log dir");
+            let path = directory.join(format!(
+                "{name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::write(&path, format!("test={name}\n")).expect("log");
+            Self { path }
+        }
+
+        fn plan(&self, plan: &Plan) -> &Self {
+            let summary = format!(
+                "jobs={:#?}\nsettled={:#?}\nskipped={:#?}\n",
+                plan.jobs.iter().map(|job| &job.job).collect::<Vec<_>>(),
+                plan.settled
+                    .iter()
+                    .map(|session| (
+                        &session.path,
+                        &session.audit.version,
+                        &session.audit.outcome
+                    ))
+                    .collect::<Vec<_>>(),
+                plan.skipped
+            );
+            std::fs::write(&self.path, summary).expect("log");
+            self
+        }
+
+        fn hint(&self) -> String {
+            let bytes = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({bytes} bytes)", self.path.display())
+        }
+    }
+
+    /// A synthetic OpenCode legacy JSON session `id` with `messages` messages
+    /// (one text part each) under `home`.
+    fn opencode_json_session(home: &Path, id: &str, messages: usize) -> PathBuf {
+        let storage = home.join(".local/share/opencode/storage");
+        let session = storage.join("session/prj_1").join(format!("{id}.json"));
+        write(
+            &session,
+            &serde_json::json!({"id": id, "version": "1.1.23", "projectID": "prj_1",
+                "directory": "/work/synthetic", "time": {"created": 1, "updated": 2}})
+            .to_string(),
+        );
+        for n in 0..messages {
+            let message = format!("msg_{id}_{n}");
+            write(
+                &storage.join("message").join(id).join(format!("{message}.json")),
+                &serde_json::json!({"id": message, "sessionID": id, "role": "user",
+                    "time": {"created": 1}})
+                .to_string(),
+            );
+            write(
+                &storage.join("part").join(&message).join("prt_1.json"),
+                &serde_json::json!({"id": "prt_1", "sessionID": id, "messageID": message,
+                    "type": "text", "text": "synthetic"})
+                .to_string(),
+            );
+        }
+        session
+    }
+
+    /// A synthetic OpenCode SQLite store `name` under `home` holding
+    /// `(id, messages)` sessions.
+    fn opencode_store(home: &Path, name: &str, sessions: &[(&str, usize)]) -> PathBuf {
+        let path = home.join(".local/share/opencode").join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let conn = rusqlite::Connection::open(&path).expect("open store");
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, version TEXT, \
+             time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, \
+             data TEXT NOT NULL, time_created INTEGER NOT NULL);
+             CREATE TABLE part (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, \
+             message_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);",
+        )
+        .expect("schema");
+        for (id, messages) in sessions {
+            conn.execute(
+                "INSERT INTO session VALUES (?1, '/work/synthetic', '1.2.0', 1, 2)",
+                [id],
+            )
+            .expect("session");
+            for n in 0..*messages {
+                conn.execute(
+                    "INSERT INTO message VALUES (?1, ?2, '{\"role\":\"user\"}', ?3)",
+                    rusqlite::params![format!("msg_{id}_{n}"), id, n as i64],
+                )
+                .expect("message");
+            }
+        }
+        path
+    }
+
+    fn opencode_plan(home: &Path) -> Plan {
+        let later = SystemTime::now() + QUIET_PERIOD + Duration::from_secs(1);
+        plan(
+            &[SessionFileAgent::Opencode],
+            &locations(home),
+            &context(later),
+        )
+    }
+
+    /// FSA2m class M2: OpenCode's migration left session `ses_A` in both the
+    /// JSON storage and `opencode-stable.db`. The audit reads it once, from
+    /// the store, and counts the JSON copy as a duplicate; a session only the
+    /// JSON storage holds is still read from it.
+    #[test]
+    fn opencode_session_in_json_storage_and_store_is_audited_once() {
+        let home = tempfile::tempdir().expect("tempdir");
+        opencode_json_session(home.path(), "ses_A", 2);
+        let json_only = opencode_json_session(home.path(), "ses_J", 1);
+        let store = opencode_store(home.path(), "opencode-stable.db", &[("ses_A", 2)]);
+        let plan = opencode_plan(home.path());
+        let log = DiscoveryTestLog::new("opencode-json-and-store-once");
+        log.plan(&plan);
+        let mut jobs: Vec<_> = plan
+            .jobs
+            .iter()
+            .map(|job| (job.job.path.clone(), job.job.sqlite_session_id.clone()))
+            .collect();
+        jobs.sort();
+        assert_eq!(
+            jobs,
+            vec![(store, Some("ses_A".to_string())), (json_only, None)],
+            "{}",
+            log.hint()
+        );
+        assert_eq!(
+            plan.jobs.iter().find_map(|job| job.job.store_version.clone()),
+            Some("1.2.0".to_string()),
+            "the store row's version is carried to the worker; {}",
+            log.hint()
+        );
+        assert!(plan.settled.is_empty(), "{}", log.hint());
+        assert_eq!(
+            plan.skipped.get(&(SessionFileAgent::Opencode, "duplicate-copy".to_string())),
+            Some(&1),
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// Two release channels' stores holding one session: it is audited once.
+    #[test]
+    fn opencode_session_in_two_stores_is_audited_once() {
+        let home = tempfile::tempdir().expect("tempdir");
+        opencode_store(home.path(), "opencode.db", &[("ses_A", 1)]);
+        opencode_store(
+            home.path(),
+            "opencode-local.db",
+            &[("ses_A", 1), ("ses_B", 1)],
+        );
+        let plan = opencode_plan(home.path());
+        let log = DiscoveryTestLog::new("opencode-two-stores-once");
+        log.plan(&plan);
+        let mut ids: Vec<_> =
+            plan.jobs.iter().filter_map(|job| job.job.sqlite_session_id.clone()).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["ses_A".to_string(), "ses_B".to_string()],
+            "{}",
+            log.hint()
+        );
+        assert_eq!(
+            plan.skipped.get(&(SessionFileAgent::Opencode, "duplicate-copy".to_string())),
+            Some(&1),
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// FSA2m class M3: an OpenCode JSON session with no messages is `empty`
+    /// with its version, the way a store session with no messages is, not a
+    /// job its converter refuses.
+    #[test]
+    fn opencode_json_session_without_messages_is_empty() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let session = opencode_json_session(home.path(), "ses_B", 0);
+        let plan = opencode_plan(home.path());
+        let log = DiscoveryTestLog::new("opencode-json-without-messages-empty");
+        log.plan(&plan);
+        assert!(plan.jobs.is_empty(), "{}", log.hint());
+        assert_eq!(plan.settled.len(), 1, "{}", log.hint());
+        assert_eq!(plan.settled[0].path, session, "{}", log.hint());
+        assert_eq!(plan.settled[0].audit.version, "1.1.23", "{}", log.hint());
+        assert!(
+            matches!(plan.settled[0].audit.outcome, SessionOutcome::Empty),
+            "{}",
+            log.hint()
+        );
     }
 
     #[test]

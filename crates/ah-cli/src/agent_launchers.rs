@@ -2785,9 +2785,11 @@ mod tests {
             &ah_core::AgentType::ClaudeCode,
             Some("2.1.272"),
         );
+        // A binding takes an absolute database only; on Windows that needs a
+        // drive.
         let binding = ah_agents::notification_capability::HookBinding::new(
             "ses_m9",
-            "/var/lib/ah/daemon.sqlite",
+            ah_test_paths::platform_absolute("/var/lib/ah/daemon.sqlite"),
         )
         .and_then(|binding| binding.with_tenant("org_m9"))
         .expect("bindable");
@@ -4685,7 +4687,10 @@ mod tests {
     #[serial_test::serial(env)]
     fn configured_llm_api_proxy_must_exist() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let present = dir.path().join("llm-api-proxy");
+        // Named as the program is on this platform (`llm-api-proxy.exe` on
+        // Windows, where a bare name resolves to its `.exe` as `Command`
+        // resolves one, and an extensionless file is no program).
+        let present = dir.path().join(ah_test_paths::executable_file_name("llm-api-proxy"));
         std::fs::write(&present, "").expect("write stand-in proxy");
         let missing = dir.path().join("missing").join("llm-api-proxy");
         let _legacy = EnvGuard::unset("LLM_API_PROXY");

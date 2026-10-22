@@ -195,7 +195,7 @@ pub use remote_branches_enumerator::RemoteBranchesEnumerator;
 /// events when Agent Harbor acts as the ACP client (executing tools on behalf of agents).
 pub use observed_events::{
     AgentType, FileModificationType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
-    SessionMetadata, ToolResult,
+    SessionMetadata, TOOL_EXECUTION_ID_ARG, ToolResult, UNNAMED_TOOL,
 };
 
 /// Expected events infrastructure for capturing tool_use blocks from LLM responses.

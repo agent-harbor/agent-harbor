@@ -1,56 +1,88 @@
 # Installation
 
-Install the Agent Harbor CLI (`ah`) on macOS, Linux, or Windows using the official bootstrapper script or your system's native package manager.
+Agent Harbor runs on macOS, Linux, and Windows.
 
-## Official One-Line Installer
+## Quick Install (Recommended)
 
-The installer detects your operating system and CPU architecture, configures the signed package repository for your platform, and installs `ah`.
-
-### macOS, Linux & WSL (POSIX Shell)
+The easiest way to install Agent Harbor on macOS, Linux, or WSL is using our install script:
 
 ```bash
-curl -fsSL https://install.agent-harbor.com | sh
+curl -fsSL https://install.agent-harbor.com | bash
 ```
 
-You can also use the standard onboarding domain endpoint:
-
-```bash
-curl -fsSL https://get.agent-harbor.com/sh | sh
-```
-
-### Windows (PowerShell)
+Or on Windows (PowerShell):
 
 ```powershell
 irm https://install.agent-harbor.com/windows | iex
 ```
 
-Or via the standard onboarding domain endpoint:
-
-```powershell
-irm https://get.agent-harbor.com/pwsh | iex
-```
-
----
-
-## Native Package Managers
-
-To integrate Agent Harbor into declarative system configurations, container images, or workstation provisioning scripts, install directly from the package repositories.
-
-### Debian & Ubuntu (APT)
+Or with a GitHub token for private repository access:
 
 ```bash
+curl -fsSL https://install.agent-harbor.com | GITHUB_TOKEN=xxx bash
+```
+
+This script will:
+
+1. Detect your OS and CPU architecture (or install Nix package manager if needed)
+2. Configure the signed binary repository / Cachix binary cache for fast downloads
+3. Install the Agent Harbor CLI (`ah`)
+
+## Install via Nix
+
+### Prerequisites
+
+- [Nix](https://nixos.org/) with flake support enabled
+
+### Install Nix
+
+If you don't have Nix installed:
+
+```bash
+curl -L https://nixos.org/nix/install | sh
+```
+
+After installation, enable flake support by adding to `~/.config/nix/nix.conf`:
+
+```text
+experimental-features = nix-command flakes
+```
+
+### Install Agent Harbor
+
+```bash
+nix profile install github:agent-harbor/agent-harbor
+```
+
+## Linux, macOS & Windows Packages
+
+Native packages are available for Debian/Ubuntu (APT), Fedora/RHEL (YUM/DNF), macOS (Homebrew), and Windows (Scoop / Winget).
+
+### Debian / Ubuntu (APT)
+
+```bash
+# Import the GPG signing key
 curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg
+
+# Add the repository
 echo "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main" | \
   sudo tee /etc/apt/sources.list.d/agent-harbor.list
-sudo apt-get update && sudo apt-get install -y agent-harbor
+
+# Install
+sudo apt update && sudo apt install agent-harbor
 ```
 
-### Fedora, RHEL & Rocky Linux (DNF / YUM)
+### Fedora / RHEL (YUM/DNF)
 
 ```bash
+# Import the GPG signing key
 sudo rpm --import https://yum.agent-harbor.com/gpg-key.asc
+
+# Add the repository
 sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor.repo -o /etc/yum.repos.d/agent-harbor.repo
-sudo dnf install -y agent-harbor
+
+# Install
+sudo dnf install agent-harbor
 ```
 
 ### macOS (Homebrew)
@@ -71,83 +103,105 @@ scoop install metacraft/agent-harbor
 winget install AgentHarbor.AgentHarbor
 ```
 
-### Nix & NixOS
+### GPG Signing Key
 
-Enable flake support (`experimental-features = nix-command flakes` in `~/.config/nix/nix.conf`) and install from the public flake:
-
-```bash
-nix profile install github:agent-harbor/agent-harbor-public
-```
-
-On NixOS, you can also enable the declarative fleet hub (`services.agent-harbor.fleet-hub`) or executor enrolment daemon (`services.agent-harbor.enrollment-daemon`). See [Multi-Host Fleet, Cloud Executors & Self-Hosting](/features/fleet-and-cloud) for NixOS module options.
-
----
-
-## Package Signing Key Verification
-
-All Linux packages and release archives are signed with the Agent Harbor release key:
+All Linux packages are signed with our GPG key. You can verify the key fingerprint:
 
 | Property    | Value                                               |
 | ----------- | --------------------------------------------------- |
 | Fingerprint | `49A0 5F0A 96A8 38FA 15CA 2783 1E12 51FF 0C8C D19D` |
 | Key ID      | `1E1251FF0C8CD19D`                                  |
 | Email       | `security@agent-harbor.com`                         |
-| Algorithm   | RSA 4096-bit                                        |
+| Type        | RSA 4096-bit                                        |
 
-Verify the imported keyring on Debian/Ubuntu or Fedora/RHEL:
+To verify the key after importing:
 
 ```bash
 gpg --show-keys /etc/apt/keyrings/agent-harbor.gpg
+# Or for YUM:
 rpm -qa gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\t%{SUMMARY}\n' | grep -i harbor
 ```
 
----
+## Building from Source
 
-## Verify Your Setup
+### Prerequisites
 
-Confirm that `ah` is on your `PATH` and inspect detected agents, filesystem snapshot providers, and terminal multiplexers:
+- Nix with flake support (provides all build dependencies)
+- Git
+
+### Clone and Build
+
+```bash
+git clone https://github.com/agent-harbor/agent-harbor.git
+cd agent-harbor
+direnv allow  # or: nix develop
+cargo build --bin ah
+```
+
+The binary will be at `./target/debug/ah` (or under `$CARGO_TARGET_DIR` if set).
+
+For a release build:
+
+```bash
+cargo build --release --bin ah
+```
+
+The release binary will be at `./target/release/ah` (or under `$CARGO_TARGET_DIR` if set).
+
+## Verify Installation
 
 ```bash
 ah --version
+```
+
+## Check System Health
+
+Run the health check to verify your setup:
+
+```bash
 ah health
 ```
 
+This checks:
+
+- Agent availability and credentials
+- Filesystem snapshot provider support
+- Terminal multiplexer detection
+
 ![Output of ah health command](/screenshots/ah-health.png)
 
-## Authenticate and Configure Agent Credentials
+## Agent Credentials & Fleet Login
 
-### 1. Connect to the Agent Harbor Control Plane (Optional)
+Agent Harbor uses each agent's native credential system and can also synchronize credentials across your fleet via `ah login` and `ah credentials`. Before using an agent, authenticate with it directly or import it:
 
-Run `ah login` to connect your machine to `https://agent-harbor.com` (or pass `--server <url>` for a self-hosted hub):
+### Claude Code
 
 ```bash
-ah login
+claude
+# Follow the authentication prompts
 ```
 
-Signing in is optional; local sandboxing, copy-on-write branching, secret shielding, and session recording work offline without an account.
-
-### 2. Import or Add Agent Credentials
-
-Agent Harbor can import existing logins from your host or acquire and encrypt credentials in its local vault:
+### OpenAI Codex
 
 ```bash
+codex auth
+```
+
+### Import or Manage Credentials via Agent Harbor
+
+```bash
+# Optional: sign in to agent-harbor.com (or --server <url>) to sync encrypted credentials
+ah login
+
 # Import existing host logins into the Agent Harbor credential registry
 ah credentials import claude
 ah credentials import codex
-ah credentials import gemini
-ah credentials import grok
-ah credentials import agy
-
-# Or acquire a new credential in an isolated environment
-ah credentials add claude work-claude --encrypted
-
-# Verify all stored accounts
-ah credentials list
-ah credentials verify claude
 ```
 
-## Next Steps
+### Verify Credentials
 
-- Continue to the [Quickstart](/getting-started/quickstart) to explore the three ways to use Agent Harbor.
-- Follow [Your First Task](/getting-started/first-task) for a guided walkthrough of launching, sandboxing, and replaying sessions.
-- Read [Direct Agent Launchers & Minimal-Impact Mode](/features/minimal-impact-mode) to prepend `ah` to your existing agent commands.
+```bash
+ah health
+```
+
+The health check will show which agents have valid credentials configured.
