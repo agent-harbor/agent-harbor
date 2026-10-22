@@ -24,6 +24,9 @@ axum = { version = "0.7", features = ["tokio", "macros"] }
 chrono = { workspace = true }
 clap = { workspace = true }
 dirs = { workspace = true }
+# The usage fixtures answer gzip-encoded when scripted to (Account Limits
+# Dashboard AL8), as providers answer a client that accepts it.
+flate2 = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
