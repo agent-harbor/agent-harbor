@@ -108,7 +108,14 @@ pub fn native_policy_model(agent: AgentSoftware, config: &AgentLaunchConfig) -> 
     }
     let mut paths = paths;
     if config.copy_credentials {
-        if let Some(home) = dirs::home_dir() {
+        // The launcher's own home, whose configuration a launch that copies
+        // credentials inherits. `resolve_effective_user_home`, not
+        // `dirs::home_dir()`: on Windows the latter is the profile known
+        // folder, which ignores `HOME` and `USERPROFILE`, so a launch (or a
+        // test) that redirects its home would still have its model choice
+        // decided by the real profile's configuration (see
+        // `ah_core::user_home`).
+        if let Some(home) = ah_core::resolve_effective_user_home() {
             let inherited: Vec<_> = paths
                 .iter()
                 .filter_map(|path| {
@@ -179,4 +186,47 @@ pub fn native_policy_model(agent: AgentSoftware, config: &AgentLaunchConfig) -> 
         ));
     }
     ah_domain_types::model_defaults::agent_model(agent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{EnvVarGuard, HomeGuard};
+
+    /// The launcher's native configuration that a credential-copying launch
+    /// inherits is read from the home the launcher resolves (`HOME`, or the
+    /// test override), on every platform: a Claude Code model chosen there
+    /// is left to Claude Code, and an empty home gets the shared default.
+    ///
+    /// Fails on Windows if the home is resolved with `dirs::home_dir()`, which
+    /// reads the real profile whatever `HOME` says: one of the two answers
+    /// then comes from the developer's own `~/.claude/settings.json`.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_inherited_configuration_is_read_from_the_launchers_resolved_home() {
+        let _model = EnvVarGuard::remove("ANTHROPIC_MODEL");
+        let agent_home = tempfile::tempdir().expect("agent home");
+        let config = AgentLaunchConfig::new(agent_home.path()).copy_credentials(true);
+
+        let configured = tempfile::tempdir().expect("launcher home with a model");
+        let settings = configured.path().join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&settings, r#"{"model":"fixture-model"}"#).expect("settings");
+        {
+            let _home = HomeGuard::new(configured.path());
+            assert_eq!(
+                native_policy_model(AgentSoftware::Claude, &config),
+                None,
+                "the model configured in the launcher's home is Claude Code's choice"
+            );
+        }
+
+        let empty = tempfile::tempdir().expect("launcher home without configuration");
+        let _home = HomeGuard::new(empty.path());
+        assert_eq!(
+            native_policy_model(AgentSoftware::Claude, &config),
+            ah_domain_types::model_defaults::agent_model(AgentSoftware::Claude),
+            "nothing configured in the launcher's home: the shared default applies"
+        );
+    }
 }
