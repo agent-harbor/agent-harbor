@@ -553,114 +553,165 @@ describe('t_site_enforcement_refuses_to_initialize_on_disagreement', () => {
   });
 
   /**
-   * The check is not optional: there is no way to a `SiteEnforcementLayer` that
-   * does not pass through `initSiteEnforcement`.
+   * M27 residual 3's Verification row, by its own name, so a reader looking for
+   * `t_the_enforcement_layer_refuses_a_forged_agreement_at_run_time` finds it.
    *
-   * The compile-time half is the constructor's `ConsentAgreement` parameter —
-   * `tsc` refused `new SiteEnforcementLayer(frozen, clock)` when M27 changed it,
-   * in two places in M13's own fixtures. The runtime half is here, because an
-   * untyped JavaScript site has no compiler: the witness's minting token is a
-   * module-private symbol, so reaching the constructor with anything else is a
-   * `TypeError` rather than a forged agreement.
+   * The row and this file were written at different times and the row's name
+   * matched no test in the tree, which is the retraction-reachability failure
+   * the campaign's standard names: a residual's state has to be readable where
+   * the next author looks. The behaviour was always here; only the name was not.
    */
-  it('the agreement witness is not forgeable, so the layer is not reachable without it', () => {
-    const Forge = ConsentAgreement as unknown as new (
-      token: unknown,
-      consented: unknown,
-    ) => ConsentAgreement;
-    for (const token of [
-      undefined,
-      null,
-      'mint',
-      0,
-      Symbol('@agent-harbor/embed consent agreement'),
-    ]) {
-      expect(() => new Forge(token, { tools: [], canonicalJson: '{}' }), String(token)).toThrow(
-        TypeError,
+  describe('t_the_enforcement_layer_refuses_a_forged_agreement_at_run_time', () => {
+    /**
+     * The check is not optional: there is no way to a `SiteEnforcementLayer` that
+     * does not pass through `initSiteEnforcement`.
+     *
+     * The compile-time half is the constructor's `ConsentAgreement` parameter —
+     * `tsc` refused `new SiteEnforcementLayer(frozen, clock)` when M27 changed it,
+     * in two places in M13's own fixtures. The runtime half is here, because an
+     * untyped JavaScript site has no compiler: the witness's minting token is a
+     * module-private symbol, so reaching the constructor with anything else is a
+     * `TypeError` rather than a forged agreement.
+     */
+    it('the agreement witness is not forgeable, so the layer is not reachable without it', () => {
+      const Forge = ConsentAgreement as unknown as new (
+        token: unknown,
+        consented: unknown,
+      ) => ConsentAgreement;
+      for (const token of [
+        undefined,
+        null,
+        'mint',
+        0,
+        Symbol('@agent-harbor/embed consent agreement'),
+      ]) {
+        expect(() => new Forge(token, { tools: [], canonicalJson: '{}' }), String(token)).toThrow(
+          TypeError,
+        );
+      }
+      // The POSITIVE control on the same axis: a real agreement exists and the
+      // layer holds it, so the refusals above are about forgery and not about the
+      // class being unusable.
+      const started = initSiteEnforcement({
+        manifest: siteManifest(),
+        consentedManifestDocument: CONSENTED_DOCUMENT,
+        clock: () => 0,
+      });
+      expect(started.ok).toBe(true);
+      if (!started.ok) return;
+      expect(started.initialized.agreement).toBeInstanceOf(ConsentAgreement);
+      expect(started.initialized.agreement.canonicalJson).toBe(
+        started.initialized.consented.canonicalJson,
       );
-    }
-    // The POSITIVE control on the same axis: a real agreement exists and the
-    // layer holds it, so the refusals above are about forgery and not about the
-    // class being unusable.
-    const started = initSiteEnforcement({
-      manifest: siteManifest(),
-      consentedManifestDocument: CONSENTED_DOCUMENT,
-      clock: () => 0,
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
-    expect(started.initialized.agreement).toBeInstanceOf(ConsentAgreement);
-    expect(started.initialized.agreement.canonicalJson).toBe(
-      started.initialized.consented.canonicalJson,
-    );
-  });
 
-  /**
-   * M27 residual 3 — the gap the test above did NOT cover, and the reason it
-   * read as if it did.
-   *
-   * The block above forges a call to **`ConsentAgreement`'s** constructor,
-   * which already refused a caller without the mint token. It never called
-   * **`SiteEnforcementLayer`'s** constructor with a non-agreement — and that
-   * one only had the parameter's *type*. So an untyped JavaScript site built a
-   * fully working layer from any object: measured before this fix,
-   * `invoke` answered `{allowed: true}`.
-   *
-   * That is M14 residual 1's own defect — an agreement check a site can simply
-   * not run — reappearing one language down, for every plain-JavaScript
-   * consumer of `@agent-harbor/embed`. The repair is a private-field presence
-   * test (`ConsentAgreement.holds`), which no literal, forged prototype or
-   * `Proxy` can satisfy; `instanceof` would be weaker, because a forged
-   * prototype chain passes it.
-   */
-  it('the layer refuses a forged agreement from an untyped caller, and instanceof is not the test', () => {
-    const UntypedLayer = SiteEnforcementLayer as unknown as new (
-      frozen: unknown,
-      agreement: unknown,
-      clock?: unknown,
-    ) => unknown;
-    // `freezeToolManifest` returns a result union, not a bare manifest. Unwrap
-    // it, and assert the unwrap succeeded — otherwise the refusals below could
-    // pass because the layer never got a usable manifest, which would make the
-    // whole test vacuous.
-    const frozenResult = freezeToolManifest(siteManifest());
-    expect(frozenResult.ok, 'the fixture manifest must freeze, or this test proves nothing').toBe(
-      true,
-    );
-    if (!frozenResult.ok) return;
-    const frozen = frozenResult.frozen;
+    /**
+     * M27 residual 3 — the gap the test above did NOT cover, and the reason it
+     * read as if it did.
+     *
+     * The block above forges a call to **`ConsentAgreement`'s** constructor,
+     * which already refused a caller without the mint token. It never called
+     * **`SiteEnforcementLayer`'s** constructor with a non-agreement — and that
+     * one only had the parameter's *type*. So an untyped JavaScript site built a
+     * fully working layer from any object: measured before this fix,
+     * `invoke` answered `{allowed: true}`.
+     *
+     * That is M14 residual 1's own defect — an agreement check a site can simply
+     * not run — reappearing one language down, for every plain-JavaScript
+     * consumer of `@agent-harbor/embed`. The repair is a private-field presence
+     * test (`ConsentAgreement.holds`), which no literal, forged prototype or
+     * `Proxy` can satisfy; `instanceof` would be weaker, because a forged
+     * prototype chain passes it.
+     */
+    it('the layer refuses a forged agreement from an untyped caller, and instanceof is not the test', () => {
+      const UntypedLayer = SiteEnforcementLayer as unknown as new (
+        frozen: unknown,
+        agreement: unknown,
+        clock?: unknown,
+      ) => unknown;
+      // `freezeToolManifest` returns a result union, not a bare manifest. Unwrap
+      // it, and assert the unwrap succeeded — otherwise the refusals below could
+      // pass because the layer never got a usable manifest, which would make the
+      // whole test vacuous.
+      const frozenResult = freezeToolManifest(siteManifest());
+      expect(frozenResult.ok, 'the fixture manifest must freeze, or this test proves nothing').toBe(
+        true,
+      );
+      if (!frozenResult.ok) return;
+      const frozen = frozenResult.frozen;
 
-    // Every shape a plain-JavaScript caller could reach for, including the two
-    // that defeat `instanceof`: a forged prototype, and a Proxy that answers
-    // every property.
-    const forged: Array<[string, unknown]> = [
-      ['undefined', undefined],
-      ['null', null],
-      ['empty object', {}],
-      ['shape copy', { consented: { tools: [], canonicalJson: '{}' }, canonicalJson: '{}' }],
-      ['forged prototype', Object.create(ConsentAgreement.prototype)],
-      ['proxy answering everything', new Proxy({}, { get: () => '{}', has: () => true })],
-    ];
-    for (const [label, agreement] of forged) {
-      expect(() => new UntypedLayer(frozen, agreement, () => 0), label).toThrow(TypeError);
-      expect(ConsentAgreement.holds(agreement), `${label} must not pass the brand`).toBe(false);
-    }
+      // Every shape a plain-JavaScript caller could reach for. The Verification
+      // row names five — a plain object carrying `canonicalJson`, `undefined`,
+      // `null`, a string, and an instance of a LOOKALIKE class declaring the same
+      // fields — and the two that defeat `instanceof` are here as well: a forged
+      // prototype, and a Proxy that answers every property.
+      //
+      // The lookalike class is the one a TypeScript author reaches for when the
+      // compiler complains, because it satisfies every PUBLIC member
+      // `ConsentAgreement` declares. It cannot satisfy the private one, which is
+      // the whole argument for testing the brand rather than the shape.
+      class LookalikeAgreement {
+        readonly consented = { tools: [], canonicalJson: '{}' };
+        get canonicalJson(): string {
+          return this.consented.canonicalJson;
+        }
+      }
+      const forged: Array<[string, unknown]> = [
+        ['undefined', undefined],
+        ['null', null],
+        ['a string', '{"canonicalJson":"{}"}'],
+        ['empty object', {}],
+        ['shape copy', { consented: { tools: [], canonicalJson: '{}' }, canonicalJson: '{}' }],
+        ['lookalike class instance', new LookalikeAgreement()],
+        ['forged prototype', Object.create(ConsentAgreement.prototype)],
+        ['proxy answering everything', new Proxy({}, { get: () => '{}', has: () => true })],
+      ];
+      for (const [label, agreement] of forged) {
+        expect(() => new UntypedLayer(frozen, agreement, () => 0), label).toThrow(TypeError);
+        expect(ConsentAgreement.holds(agreement), `${label} must not pass the brand`).toBe(false);
+      }
 
-    // `instanceof` is NOT the test, and this is the control that proves it: the
-    // forged prototype passes `instanceof` and still fails the brand.
-    expect(Object.create(ConsentAgreement.prototype) instanceof ConsentAgreement).toBe(true);
-    expect(ConsentAgreement.holds(Object.create(ConsentAgreement.prototype))).toBe(false);
+      // `instanceof` is NOT the test, and this is the control that proves it: the
+      // forged prototype passes `instanceof` and still fails the brand.
+      expect(Object.create(ConsentAgreement.prototype) instanceof ConsentAgreement).toBe(true);
+      expect(ConsentAgreement.holds(Object.create(ConsentAgreement.prototype))).toBe(false);
 
-    // POSITIVE control, one variable changed: the genuine agreement from the
-    // honest path builds a layer that enforces.
-    const started = initSiteEnforcement({
-      manifest: siteManifest(),
-      consentedManifestDocument: CONSENTED_DOCUMENT,
-      clock: () => 0,
+      // POSITIVE control, one variable changed: the genuine agreement from the
+      // honest path builds a layer, AND that layer enforces. Eight refusals are
+      // equally consistent with a constructor that refuses everything, and
+      // `not.toThrow()` alone is equally consistent with a layer that constructs
+      // and then decides nothing — so the control runs a consented call through
+      // the layer the untyped constructor returned and requires `{allowed: true}`.
+      const started = initSiteEnforcement({
+        manifest: siteManifest(),
+        consentedManifestDocument: CONSENTED_DOCUMENT,
+        clock: () => 0,
+      });
+      expect(started.ok).toBe(true);
+      if (!started.ok) return;
+      expect(ConsentAgreement.holds(started.initialized.agreement)).toBe(true);
+      const honest = new UntypedLayer(frozen, started.initialized.agreement, () => 0) as {
+        invoke: (call: {
+          tool: string;
+          arguments: Record<string, unknown>;
+          manifestHash: string;
+          callId: string;
+        }) => unknown;
+        consentedManifestCanonicalJson: string;
+      };
+      expect(
+        honest.invoke({
+          tool: 'read_document',
+          arguments: { id: 'd1' },
+          manifestHash: frozen.hash,
+          callId: 'forgery-control',
+        }),
+      ).toEqual({ allowed: true });
+      // ...and it is the CONSENTED document it agreed against, not one of the
+      // forged `canonicalJson` strings above.
+      expect(honest.consentedManifestCanonicalJson).toBe(
+        started.initialized.consented.canonicalJson,
+      );
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
-    expect(ConsentAgreement.holds(started.initialized.agreement)).toBe(true);
-    expect(() => new UntypedLayer(frozen, started.initialized.agreement, () => 0)).not.toThrow();
   });
 });

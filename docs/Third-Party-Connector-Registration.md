@@ -5,9 +5,10 @@ and register. This page documents the registration rules you have to meet
 _before_ you write the integration, rather than discovering them when a
 registration is refused.
 
-It covers one rule in full — the host repertoire — because it is the only
+It covers two rules in full. The first — the host repertoire — is the only
 registration rule that can require you to change infrastructure rather than
-configuration.
+configuration. The second is the opposite shape: a rule that never refuses you,
+and so is a rule you would otherwise only learn about from a support ticket.
 
 ## Connector hosts must be ASCII after IDNA mapping
 
@@ -80,3 +81,53 @@ trade, and it is why this rule is not an oversight carried forward.
 Give the connector endpoint an ASCII hostname under a domain you have already
 verified. The endpoint's host does not have to be the one your users see; it has
 to be the one Agent Harbor dials.
+
+## Two tool names differing only by an accent are both registrable
+
+<!-- cSpell:ignore cafe confusables -->
+<!-- cSpell:ignore rnanifest -- a DELIBERATE homograph of `manifest`: this
+     section demonstrates the pair the derived fold table refuses, so the `rn`
+     spelling must render as itself. -->
+
+**The rule:** two tool names in one manifest that differ only by an accent are
+both registrable.
+
+This one does not refuse you, which is why it is written down. If you declare
+`cafe-tool` and `café-tool` in the same tool manifest, **both** are accepted and
+both are shown on the consent screen. Agent Harbor will not tell you that one
+looks like the other, and a user reading the screen has to tell them apart
+themselves.
+
+Concretely, for two tool names in one manifest:
+
+| The pair                           | Outcome                                   |
+| ---------------------------------- | ----------------------------------------- |
+| `cafe-tool` + `café-tool`          | both registered, no warning               |
+| `read_doc` + `read_docs`           | both registered, no warning               |
+| `cafe-tool` + `cafe-to0l`          | **refused** — `0` and `o` are confusable  |
+| `manifest-tool` + `rnanifest-tool` | **refused** — `rn` and `m` are confusable |
+| `cafe-tool` + `cafe-tool`          | **refused** — duplicate name              |
+
+### Why the accented pair is accepted and the `0`/`o` pair is not
+
+Tool names are screened with Unicode's own confusable data (UTS-39
+`confusables.txt`), which answers one question: _would a reader mistake these two
+strings for each other at a glance?_ By that measure `0` and `o` are confusable
+and are folded together, and so are `rn` and `m`. An acute accent is **visible**,
+so `café` and `cafe` are not confusable under that standard and are not folded.
+
+An earlier version of Agent Harbor stripped accents with a hand-written table and
+would have refused the pair. That table was replaced because hand-written tables
+omit things: the one that stripped accents was also missing the `m` → `rn` row,
+so `rnanifest-tool` _was_ registrable beside `manifest-tool` — a far more
+convincing impersonation than an accent. The derived table cannot have that gap,
+and the price of using it is the accented pair you see above.
+
+### What this means for you
+
+If two of your tool names differ only by an accent, nothing stops you shipping
+them, and nothing will warn you later. Decide whether a user can tell them apart
+on a consent screen, and if the answer is no, rename one. Agent Harbor
+deliberately does not flag near-miss tool names for review in this release: the
+pairs it would flag include legitimate ones like `read_doc` beside `read_docs`,
+and a review queue full of those is a review queue nobody reads.
