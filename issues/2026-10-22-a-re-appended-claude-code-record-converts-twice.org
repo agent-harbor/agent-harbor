@@ -1,0 +1,51 @@
+#+TITLE: A re-appended Claude Code record converts twice
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor =agents= @ 9e0a0c0de plus FSA2 round F (working tree); =ah session-file audit= built with =nix build .#ah= from that tree, run read-only on gpu-server-002
+  :area: crates/ah-agents/src/session_watchers/claude_code.rs (the reader), crates/ah-cli/src/session_file_cmd.rs (=events_to_timeline_with_orphans=)
+  :END:
+
+* Observed
+
+  Claude Code 2.1.220 sometimes writes a transcript record a second time,
+  whole: the same =uuid= and =parentUuid=, appended thousands of lines after
+  the first copy. FSA2 round F found it through tool results
+  (=orphan-tool-result ... call=already-paired= in the fleet re-run). In one
+  store (gpu-server-002, counted with =jq=, read-only, no value printed),
+  18 =tool_result= blocks repeat an earlier result's =tool_use_id=; 17 of
+  them are in a record with the same =uuid= as the first, and in 4 of those
+  the assistant record holding the call is repeated as well.
+
+  The reader converts every copy. So the conversion of such a transcript
+  holds the repeated messages, calls and results twice. Since round F, a
+  repeated result is kept as a further output of its call (named after the
+  call, not an orphan), so nothing is lost and nothing is miscounted as an
+  orphan, but the AHR and a native conversion hold the record's events
+  twice.
+
+* Expected
+
+  Not specified. Proposed: Native-Session-Migration.md R2 says that a Claude
+  Code record whose =uuid= an earlier record of the same file already
+  carried is the same message, as Claude Code treats it when it loads a
+  transcript (its messages are keyed by =uuid=), and converts once, at its
+  first place. The import audit would then count the copy as =ignored=
+  under a reason such as =duplicate-record=.
+
+* Evidence
+
+  Aggregates only (FSA2 round F, milestones file): the fleet's remaining
+  Claude Code =call=already-paired= results, 113 records on four hosts, all
+  2.1.220 and 2.1.280; the survey above. The reader keeps no set of the
+  =uuid= values it has converted (=ClaudeCodeSessionWatcher=, the
+  =parse_record= path), and the causal gate (=ParentChainGate=) admits a
+  record whose =uuid= it has seen.
+
+* Related
+
+  - FSA3 (Faithful import to AHR) in
+    =milestones/2026-10-21-Fleet-Session-Archive.milestones.org=: the import
+    should not double a session's content.
