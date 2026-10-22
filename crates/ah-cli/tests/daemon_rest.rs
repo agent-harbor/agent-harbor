@@ -12,6 +12,9 @@
 //! - SDS5 — `webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none`
 //!   (the WebUI login link, the GUI token, and the control socket's refusal
 //!   of a peer in a nested PID namespace)
+//! - SDS6 — `cli_passphrase_and_audit_commands_drive_the_daemons_step_up`
+//!   (`ah chat-history passphrase set` and `ah audit data-sources` against
+//!   the daemon's step-up and audit log)
 //! - Account limits AL3 — `daemon_lists_its_credential_registry_on_the_account_limits_endpoint`
 //!   (the daemon's registry wiring behind the SDS5 data-endpoint guard)
 
@@ -2117,6 +2120,145 @@ async fn webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none()
         }
         other => panic!("unexpected reply to the nested peer: {other:?}"),
     }
+
+    daemon.abort();
+    let _ = daemon.await;
+    let _ = std::fs::remove_file(&env.pid_file);
+    let _ = std::fs::remove_file(&env.control_sock);
+    let _ = std::fs::remove_file(&env.webui_pid_file);
+}
+
+/// SDS6 (`specs/Sensitive-Data-Sources.md` § "Step-up, budgets, masking and
+/// audit as implemented (SDS6)"): against a real daemon, `ah chat-history
+/// passphrase set` sets the first history passphrase (no OS presence on
+/// Linux, so the first factor needs no prior step-up), replacing it steps up
+/// with the current one first, and `ah audit data-sources` shows both changes
+/// and the step-up in a verified chain. The factor file sits beside the daemon
+/// database, owner-only, and holds no passphrase. Every passphrase is an
+/// invented fixture.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn cli_passphrase_and_audit_commands_drive_the_daemons_step_up() {
+    use ah_cli::data_access_cmd::{
+        AuditDataSourcesArgs, PassphraseArgs, PassphraseCommands, PassphraseSetArgs,
+        run_audit_data_sources,
+    };
+
+    let env = TestEnv::new();
+    // The daemon keeps its step-up factors beside its database: give this
+    // test's database a directory of its own.
+    let db_dir = tempfile::tempdir().expect("db dir");
+    let db_path = db_dir.path().join("daemon.sqlite");
+    std::fs::copy(seeded_daemon_db(), &db_path).expect("copy seeded daemon db");
+    let _db = EnvVarGuard::set("AH_DAEMON_DB_PATH", &db_path.to_string_lossy());
+    let _bus = EnvVarGuard::remove("DBUS_SESSION_BUS_ADDRESS");
+
+    let spawn_args = env.serve_args_with_rest(60);
+    let payload_version = ah_cli::daemon::payload_version_for_executable(
+        &std::env::current_exe().expect("locate current test executable"),
+    );
+    let _payload = EnvVarGuard::set("AH_DAEMON_PAYLOAD_VERSION", &payload_version);
+    let daemon = tokio::spawn(async move {
+        let _ = spawn_args.run().await;
+    });
+    wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .expect("daemon should advertise REST endpoint");
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
+    while Instant::now() < deadline && !env.control_sock.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _pid_env = EnvVarGuard::set("AH_DAEMON_PID_FILE", &env.pid_file.to_string_lossy());
+    let _sock_env = EnvVarGuard::set(
+        "AH_DAEMON_CONTROL_SOCK",
+        &env.control_sock.to_string_lossy(),
+    );
+
+    let secrets = tempfile::tempdir().expect("passphrase dir");
+    let first = secrets.path().join("first");
+    let second = secrets.path().join("second");
+    std::fs::write(&first, "invented-first-passphrase\n").expect("write");
+    std::fs::write(&second, "invented-second-passphrase\n").expect("write");
+
+    PassphraseArgs {
+        command: PassphraseCommands::Set(PassphraseSetArgs {
+            passphrase_file: Some(first.clone()),
+            current_passphrase_file: None,
+        }),
+    }
+    .run(false)
+    .await
+    .expect("ah chat-history passphrase set (first factor)");
+
+    // Replacing it needs a step-up; without the current passphrase it fails.
+    let refused = PassphraseArgs {
+        command: PassphraseCommands::Set(PassphraseSetArgs {
+            passphrase_file: Some(second.clone()),
+            current_passphrase_file: Some(second.clone()),
+        }),
+    }
+    .run(false)
+    .await
+    .expect_err("a wrong current passphrase is refused");
+    assert!(format!("{refused:#}").contains("step-up"), "{refused:#}");
+    PassphraseArgs {
+        command: PassphraseCommands::Set(PassphraseSetArgs {
+            passphrase_file: Some(second.clone()),
+            current_passphrase_file: Some(first.clone()),
+        }),
+    }
+    .run(false)
+    .await
+    .expect("ah chat-history passphrase set (replace, after a step-up)");
+
+    let factors = db_dir.path().join("step-up-factors.json");
+    let text = std::fs::read_to_string(&factors).expect("the factor file beside the database");
+    assert!(!text.contains("invented-"), "only the verifier is stored");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&factors).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    run_audit_data_sources(
+        AuditDataSourcesArgs {
+            limit: 100,
+            since: None,
+            verify: true,
+            json: true,
+        },
+        &mut out,
+    )
+    .await
+    .expect("ah audit data-sources --json --verify");
+    let listing: Value = serde_json::from_slice(&out).expect("JSON");
+    assert_eq!(listing["chain"]["verified"], true);
+    let records = listing["records"].as_array().expect("records");
+    let reasons: Vec<(&str, &str, &str)> = records
+        .iter()
+        .map(|record| {
+            (
+                record["verb"].as_str().unwrap_or_default(),
+                record["decision"].as_str().unwrap_or_default(),
+                record["reason"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            ("data-source.step-up-factor", "allow", "passphrase-replaced"),
+            ("data-source.step-up", "allow", "granted"),
+            ("data-source.step-up", "deny", "verification-failed"),
+            ("data-source.step-up-factor", "allow", "passphrase-set"),
+        ],
+        "newest first"
+    );
+    assert_eq!(records[0]["detail"]["basis"], "step-up-grant");
+    assert_eq!(records[3]["detail"]["basis"], "first-factor");
+    assert!(!String::from_utf8_lossy(&out).contains("invented-"));
 
     daemon.abort();
     let _ = daemon.await;

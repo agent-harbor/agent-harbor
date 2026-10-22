@@ -30,14 +30,21 @@ export interface GuiCredential {
 }
 
 /**
- * Path prefixes of the daemon's data endpoints, mirroring
- * `ah_rest_server::data_auth::data_endpoint_sources`. The token is attached to
- * these requests only. `/api/v1/account-limits` covers the account limits
- * dashboard's list, per-account reads and SSE stream
- * (`specs/Account-Limits-Dashboard.md` § Electron app); without it the desktop
- * app's window would show the dashboard's sign-in notice.
+ * Path prefixes of the daemon routes that take the GUI token: its data
+ * endpoints, mirroring `ah_rest_server::data_auth::data_endpoint_sources`
+ * (`/api/v1/account-limits` covers the account limits dashboard's list,
+ * per-account reads and SSE stream, `specs/Account-Limits-Dashboard.md`
+ * § Electron app; without it the desktop app's window would show the
+ * dashboard's sign-in notice), and (SDS6) its human-UI-only step-up and
+ * audit routes, mirroring `ah_rest_server::data_auth::is_human_ui_route`.
+ * The token is attached to these requests only.
  */
-export const DATA_ENDPOINT_PATH_PREFIXES = ['/api/v1/chat-history', '/api/v1/account-limits'];
+export const DATA_ENDPOINT_PATH_PREFIXES = [
+  '/api/v1/chat-history',
+  '/api/v1/account-limits',
+  '/api/v1/auth/step-up',
+  '/api/v1/audit/data-sources',
+];
 
 /** The `Authorization` scheme of the GUI token. */
 export const UI_TOKEN_SCHEME = 'AhUiToken';

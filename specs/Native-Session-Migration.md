@@ -190,6 +190,40 @@ the channel until it closes. So the records the causal gate still holds at
 stop reach the recording, in file order
 ([AHR-Event-Fusion.md](AHR-Event-Fusion.md), "Ending a watch").
 
+A tool result completes the call that has its ID, wherever the call stands
+in the read. Every parser gives a call and its result the same ID, the
+source's own call ID (OpenCode: the part's `callID`; Claude Code:
+`tool_use.id` and `tool_use_id`). A result can come before its call: Claude
+Code's causal gate orders records only along `parentUuid`, and a result
+need not hang from the record that carries its call. Such a result waits
+for the later call with its ID, which takes it on arrival. Only as many
+results wait as there are calls with that ID still ahead, so a duplicate
+result never takes a later call's own result. AntiGravity results never
+wait: their IDs are positional, and a later call with the same ID is a
+different call. Nor does a result with an empty ID, which a reader gives a
+call and its result when the source names neither (a Gemini or Qwen call
+without an `id`): every such call shares it.
+
+A result whose ID no call of the read has is kept, not dropped. It becomes
+a tool result without its call, at the result's own place: a
+`ToolExecution` whose `args` is `{"tool_execution_id": <call ID>}` and whose
+tool name is the source's, or `unknown` when the source does not name it
+(Claude Code does not). This is the shape a REST `tool_result` event takes
+in the same conversion. Its call is in another file of the same
+conversation:
+
+- for a Claude Code sub-agent transcript
+  (`<project>/<session-id>/subagents/agent-<agent-id>.jsonl`), the parent
+  session's `<project>/<session-id>.jsonl`;
+- for a forked one, the session its `fork-context-ref` record names
+  (`parentSessionId`);
+- for a resumed or compacted session, the earlier session's file.
+
+A reader that holds both files reconciles the result with its call by that
+ID. A conversion of the one file to another agent writes it as a call named
+`unknown` followed by its result. The import audit counts such a result as
+`orphan-tool-result` (Fleet-Session-Archive.md §6).
+
 ### R3 — Session identity comes from the source (T4)
 
 The session ID is taken from, in order:

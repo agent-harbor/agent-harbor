@@ -1,6 +1,6 @@
 # Chat History Sync State: Per-Conversation Envelopes and Bodies
 
-**Status:** ☐ Planned (HBR6)  
+**Status:** ✓ Implemented (HBR6) | ☐ Planned: the §10 live checks on real accounts  
 **Primary Crates:** `ah-local-db` (`chat_history`), `ah-cli` (`chat_history_cmd`), `electron-app` (`browser-automation/chat-history`)  
 **Related Specs:** [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md) (§3.3 schema, §6 backfill, "Moving history between devices"), [`CLI/chat-history.md`](./CLI/chat-history.md), [`Sensitive-Data-Sources.md`](./Sensitive-Data-Sources.md)  
 **Milestone:** HBR6 in [milestones/2026-10-18-History-Backfill-Robustness.milestones.org](../milestones/2026-10-18-History-Backfill-Robustness.milestones.org)
@@ -537,8 +537,9 @@ one place, so an item is listed twice, which the upsert absorbs. A
 conversation that leaves the listing during it (deleted, archived) pulls
 every later item up one place, so an item at a page boundary is skipped.
 To detect this, each ChatGPT page after the first is requested from
-`n − 1`, where `n` is the number of items received so far in this listing,
-so it overlaps the previous page by one item, `X` (that page's last item):
+`n − 1`, where `n` is the offset just past the previous page (its offset
+plus its length), so it overlaps the previous page by one item, `X` (that
+page's last item):
 
 - `X` is on the new page: nothing was skipped at this boundary. Items before
   `X` on the new page were pushed down by a conversation that moved to the
@@ -698,7 +699,7 @@ A sweep sends the host two kinds of request instead of one
 `backfillThreads` per 50-conversation chunk, all in one host session
 (§5):
 
-- `listConversationEnvelopes { service, profile, context?, archived?,
+- `listConversationEnvelopes { provider, profilePath, context?, archived?,
 pageCursor?, requestSpacingMs, throttledEarlier }` returns **one page**:
   `{ accountEmail?, providerUserId?, contexts, items: [{ id, title?, model?,
 createdAt?, updatedAt?, archived, accountContext }], nextPageCursor?,
@@ -708,7 +709,7 @@ end, total?, listingSource, throttleStop? }`. `contexts` (first call only)
   page token at Grok); `end` says the listing reached its end (§5.4).
   Claude and Gemini answer the whole listing as one page with `end` set.
   The CLI decides the early stop; the host sends no stored state.
-- `fetchConversations { service, profile, items: [{ id, accountContext,
+- `fetchConversations { provider, profilePath, items: [{ id, accountContext,
 otherContexts }], requestSpacingMs, throttledEarlier }` returns
   `threads`, `empty: [{ id }]`, `failures: [{ id, status, kind, error?,
 accountContext? }]`, `deferred` and `throttleStop`, as `backfillThreads`
@@ -720,7 +721,11 @@ accountContext? }]`, `deferred` and `throttleStop`, as `backfillThreads`
   no pacing.
 
 `backfillThreads` stays for one release for older CLIs. Every new field is
-optional on the wire, as in HBR3.
+optional on the wire, as in HBR3. `provider` and `profilePath` are the
+names `backfillThreads` already uses. A read the throttle stop refused is
+reported in `deferred`, not in `failures`, since it leaves the row as it
+was (§5.5); a thread carries the `accountContext` that read it; and the
+ChatGPT cursor after a one-item page is `offset + 1`, so it cannot repeat.
 
 ## 6. Migration
 
@@ -1212,3 +1217,21 @@ Changes made in the independent review the same day:
 - **Gemini ids** (§4.1): stored ids are not uniformly bare.
 - **Tests** (§9): per-account throttle, user activity during a listing,
   and the conflicting-email and re-created-row merge cases.
+
+Changes made during the implementation (HBR6, 2026-10-21):
+
+- **RPC names** (§5.7): the two requests keep the parameter names
+  `backfillThreads` already uses (`provider`, `profilePath`); a read the
+  throttle stop refused is `deferred`, not a failure (§5.5 leaves its row
+  as it was); a thread names the `accountContext` that read it.
+- **Offset overlap** (§5.3): `n` is the offset just past the previous page;
+  counting the overlapping item twice would request one item too far and
+  lose the overlap.
+
+Changes made during the implementation review (HBR6, 2026-10-22):
+
+- **Unversioned refresh** (§5.6.1): an unchanged refresh read keeps the
+  stored body whether or not the read carries a source capture; only a read
+  that would add a capture to a row without one is written. The first
+  implementation rewrote the body of every captured refresh (every Gemini
+  `hNvQHb` read).

@@ -127,6 +127,11 @@ Power users commonly isolate multiple subscriptions for the same provider (for e
 Claude Pro/Max or ChatGPT Plus/Pro accounts) across separate personal browser profiles (`Default`,
 `Profile 1`, `Profile 2`, … in Google Chrome, Brave, or Edge, or named profiles in Firefox).
 
+The scan (✓, M20) is specified precisely — browser locations, session-cookie signatures, the files it
+never opens, and its output — in
+[Credential-Minting-and-Sync.md § Browser Scan](Credential-Minting-and-Sync.md#browser-scan-ah-credentials-scan---browsers).
+It reads cookie names, hosts and expiries only; decrypting values is left to the collectors below.
+
 When surveying installed browsers (`ah credentials scan --browsers`, `ah browser-profiles discover`,
 or the onboarding wizard), Agent Harbor resolves rich identity and session metadata for every
 profile:
@@ -135,7 +140,7 @@ profile:
    - **Chromium family:** Reads `<user-data-dir>/Local State` (`profile.info_cache.<profile_dir>`)
      and `<profile_dir>/Preferences` (`profile.name`, `account_info`) to extract the user's chosen
      profile display name (e.g., `"Work — Claude #2"`), avatar/gaia email (e.g.,
-     `zahary+claude2@example.com`), and directory name (`Profile 2`).
+     `alice+claude2@example.test`), and directory name (`Profile 2`).
    - **Firefox:** Reads `profiles.ini` (`Name`, `Path`, `Default`) to pair the profile slug with its
      directory.
 2. **Active AI provider session detection:**
@@ -243,8 +248,7 @@ Serves: CRED-AREQ6, CRED-AREQ8.
 Tracked in
 [`milestones/Credential-Automation.milestones.org`](../milestones/Credential-Automation.milestones.org):
 
-- ☐ **M20**: Rich multi-profile browser discovery (`Local State` / `Preferences` display names,
-  signed-in emails, and co-located web-mail detection), 1:1 account + AH browser profile creation,
+- ☐ **M20**: 1:1 account + AH browser profile creation,
   single-prompt batch OS-keystore decryption into vault-sealed `SessionBundle`s, and profile-driven
   batch token minting (`claude setup-token`, `codex login`).
 - ☐ **M21**: Wire `SessionBundle` vault objects (`acct/<account>/<provider>:browser-session`) into
@@ -263,6 +267,9 @@ Tracked in
 - [`crates/browser-credentials-migration/src/chromium.rs`](../crates/browser-credentials-migration/src/chromium.rs)
   and [`crates/browser-credentials-migration/src/firefox.rs`](../crates/browser-credentials-migration/src/firefox.rs):
   Chromium and Firefox installation/profile discovery and SQLite cookie reading/writing.
+- [`crates/browser-credentials-migration/src/scan.rs`](../crates/browser-credentials-migration/src/scan.rs):
+  the read-only multi-profile scan behind `ah credentials scan --browsers` (identity resolution,
+  session-cookie signatures, migratability per detected session).
 - [`crates/ah-browser-detect/src/lib.rs`](../crates/ah-browser-detect/src/lib.rs):
   per-OS browser installation survey, OSCrypt classification, and import-blocker detection.
 - [`crates/ah-cli/src/login_acquisition/import.rs`](../crates/ah-cli/src/login_acquisition/import.rs):

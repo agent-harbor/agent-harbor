@@ -165,14 +165,17 @@ fn vault_trust(vault: &Vault) -> Result<BundleTrust, Failure> {
 }
 
 async fn open_store() -> Result<EncryptedChatHistoryStore, Failure> {
-    EncryptedChatHistoryStore::open_default_daemon(history_key_source())
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .map_err(|e| {
             Failure::new(
                 "store-error",
                 format!("open the encrypted chat history store: {e}"),
             )
-        })
+        })?;
+    // The open may have merged duplicate sessions (HBR6); say so on stderr.
+    crate::chat_history_cmd::report_open_maintenance(&store);
+    Ok(store)
 }
 
 fn format_ms(ms: i64) -> String {

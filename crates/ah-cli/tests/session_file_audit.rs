@@ -291,12 +291,10 @@ impl Fixture {
             ]),
         );
         // The SQLite formats, written by Agent Harbor's own writers from a
-        // Claude Code session outside the audited home. It has no tool call:
-        // the OpenCode round trip loses tool results (its reader names a
-        // result `<tool>:<call id>`, its call `<call id>`, so they never
-        // pair), a converter defect this audit reports as an
-        // `orphan-tool-result` class and FSA2 fixes. The negative control
-        // must isolate the audit, not depend on that fix.
+        // Claude Code session outside the audited home, with a tool call: a
+        // round trip through each writer and reader keeps the call and its
+        // result paired (FSA2 class 8: OpenCode's reader used to name a
+        // result `<tool>:<call id>` and its call `<call id>`).
         let source = self.write_source_session();
         self.convert_into(
             log,
@@ -385,6 +383,21 @@ impl Fixture {
                 record(
                     "s2",
                     Some("s1"),
+                    "assistant",
+                    json!({"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_src", "name": "Bash",
+                     "input": {"command": SECRET}}]}),
+                ),
+                record(
+                    "s3",
+                    Some("s2"),
+                    "user",
+                    json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_src", "content": SECRET}]}),
+                ),
+                record(
+                    "s4",
+                    Some("s3"),
                     "assistant",
                     json!({"role": "assistant", "content": [
                     {"type": "text", "text": format!("hello {SECRET}")}]}),
@@ -1058,4 +1071,85 @@ fn codex_record_shapes_from_the_fleet_read_without_parse_failures() {
         })
         .expect("the orphan prompt-event class");
     assert_eq!(unpaired["records"], 1, "only the orphan is unpaired");
+}
+
+/// FSA2m class M10: the Codex response items that projected only to
+/// `Unknown` on the macOS fleet (a freeform `apply_patch` call and its
+/// output, a hosted web search, a multi-agent `agent_message`) convert, the
+/// freeform call pairs with its output (no orphan tool result), and a
+/// `ghost_snapshot` is a no-event record with its reason. The shapes are
+/// synthetic reconstructions of Codex 0.159–0.160 records.
+#[test]
+fn codex_freeform_and_hosted_tool_items_convert_and_pair() {
+    let mut log = FailureLog::new("session_file_audit", "codex_m10_response_items");
+    let mut fixture = Fixture::new();
+    let id = "0b0e2f8e-2222-4222-8222-0000000000a0";
+    let item = |payload: Value| json!({"timestamp": "2026-10-01T00:00:02Z", "type": "response_item", "payload": payload});
+    fixture.write(
+        "codex",
+        &format!(".codex/sessions/2026/10/01/rollout-2026-10-01T00-00-00-{id}.jsonl"),
+        &jsonl(&[
+            json!({"timestamp": "2026-10-01T00:00:00Z", "type": "session_meta",
+                   "payload": {"id": id, "cwd": "/work/proj", "originator": "codex_cli_rs",
+                               "cli_version": CODEX_VERSION, "timestamp": "2026-10-01T00:00:00Z"}}),
+            item(json!({"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": format!("patch {SECRET}")}]})),
+            item(json!({"type": "custom_tool_call", "status": "completed",
+                        "call_id": "call_patch", "name": "apply_patch",
+                        "input": format!("*** Begin Patch\n+{SECRET}\n*** End Patch\n")})),
+            item(
+                json!({"type": "custom_tool_call_output", "call_id": "call_patch",
+                        "output": [{"type": "input_text", "text": format!("Success {SECRET}")}]}),
+            ),
+            item(json!({"type": "web_search_call", "status": "completed",
+                        "action": {"type": "search", "query": format!("search {SECRET}")}})),
+            item(
+                json!({"type": "agent_message", "author": "/root", "recipient": "/root/child",
+                        "content": [{"type": "input_text", "text": format!("task {SECRET}")}]}),
+            ),
+            // A sub-agent's final report, which Codex injects as a user-role
+            // message; it converts to the sub-agent's message.
+            item(json!({"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": format!(
+                            "<subagent_notification>\n{}\n</subagent_notification>",
+                            json!({"agent_path": "/root/child",
+                                   "status": {"completed": format!("report {SECRET}")}}))}]})),
+            item(json!({"type": "ghost_snapshot",
+                        "ghost_commit": {"id": "0000000000000000000000000000000000000aaa",
+                                         "parent": "0000000000000000000000000000000000000bbb",
+                                         "preexisting_untracked_files": [],
+                                         "preexisting_untracked_dirs": []}})),
+            item(json!({"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": format!("done {SECRET}")}]})),
+        ]),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of Codex M10 response items",
+        &fixture.root,
+    );
+    let codex = agent_counts(&report, "codex");
+    assert_eq!(codex["records"], 9);
+    assert_eq!(report["failures"], 0, "the rollout reports no failure");
+    // Header, prompt, patch call, patch output, web search, inter-agent
+    // message, sub-agent notification and answer.
+    assert_eq!(codex["converted_records"], 8, "{report:#}");
+    assert_eq!(codex["unknown_records"], 0, "{report:#}");
+    assert_eq!(codex["orphan_tool_results"], 0, "{report:#}");
+    assert_eq!(codex["no_event_records"], 1, "{report:#}");
+    let signatures: Vec<&str> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["agent"] == "codex")
+        .filter_map(|class| class["signature"].as_str())
+        .collect();
+    assert_eq!(
+        signatures,
+        vec!["payload.type=ghost_snapshot type=response_item reason=ghost-snapshot"],
+        "{report:#}"
+    );
 }

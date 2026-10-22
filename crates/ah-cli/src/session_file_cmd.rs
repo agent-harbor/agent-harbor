@@ -22,7 +22,7 @@
 //! and that tool names are the source agent's.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
@@ -1354,18 +1354,15 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
             result: ToolResult::success(""),
             duration_ms: 0,
         }),
-        SessionEvent::ToolResult(tool) => Some(ObservedEventKind::ToolExecution {
-            tool_name: bytes_to_string(tool.tool_name),
-            args: serde_json::json!({
-                "tool_execution_id": bytes_to_string(tool.tool_execution_id)
-            }),
-            result: if matches!(tool.status, SessionToolStatus::Failed) {
+        SessionEvent::ToolResult(tool) => Some(ObservedEventKind::tool_result_without_call(
+            bytes_to_string(tool.tool_name),
+            bytes_to_string(tool.tool_execution_id),
+            if matches!(tool.status, SessionToolStatus::Failed) {
                 ToolResult::error(bytes_to_string(tool.tool_output))
             } else {
                 ToolResult::success(bytes_to_string(tool.tool_output))
             },
-            duration_ms: 0,
-        }),
+        )),
         SessionEvent::FileEdit(edit) => Some(ObservedEventKind::FileModification {
             path: PathBuf::from(bytes_to_string(edit.file_path)),
             modification_type: FileModificationType::Modified,
@@ -1916,9 +1913,13 @@ async fn create_watcher(
 /// process working directory is never used (R4, trap T5), and the file stem
 /// is never the session ID (R3, trap T4).
 ///
-/// Also returned: the indices (into `events`) of the tool results that
-/// completed no pending call. Those results reach no AHR event;
-/// `ah session-file audit` reports them.
+/// Also returned: the indices (into `events`) of the tool results whose call
+/// is not among `events` at all (a Claude Code sub-agent or forked
+/// transcript opens with the result of a call its parent session made). Each
+/// is kept as a tool result without its call
+/// ([`ObservedEventKind::tool_result_without_call`]), so its output still
+/// reaches the AHR; `ah session-file audit` reports them as
+/// `orphan-tool-result`.
 fn events_to_timeline_with_orphans(
     source_agent: SessionFileAgent,
     events: &[SessionFileEvent],
@@ -1951,10 +1952,8 @@ fn events_to_timeline_with_orphans(
     // A tool result completes the `ToolExecution` its call produced; it is not
     // an event of its own (`SessionEntryType::to_observed_event_kind`).
     // Without this pairing a conversion drops every tool output.
-    let mut pending_calls = ToolCallPairing {
-        positional_fallback: source_agent == SessionFileAgent::AntiGravity,
-        ..ToolCallPairing::default()
-    };
+    let mut pending_calls =
+        ToolCallPairing::new(events, source_agent == SessionFileAgent::AntiGravity);
     let mut orphans = Vec::new();
     for (event_index, event) in events.iter().enumerate() {
         if let SessionEntryType::ToolResult {
@@ -1963,28 +1962,49 @@ fn events_to_timeline_with_orphans(
             is_error,
         } = &event.entry_type
         {
-            let completed = pending_calls.complete(tool_id);
-            if completed.is_none() {
-                orphans.push(event_index);
-            }
-            if let Some(index) = completed {
-                if let Some(ObservedEventKind::ToolExecution { result, .. }) =
-                    timeline.events.get_mut(index).map(|event| &mut event.kind)
-                {
-                    *result = if *is_error {
-                        ToolResult::error(content.clone())
-                    } else {
-                        ToolResult::success(content.clone())
-                    };
+            let result = if *is_error {
+                ToolResult::error(content.clone())
+            } else {
+                ToolResult::success(content.clone())
+            };
+            match pending_calls.complete(tool_id, result) {
+                Completion::Paired(index, result) => {
+                    if let Some(ObservedEventKind::ToolExecution { result: slot, .. }) =
+                        timeline.events.get_mut(index).map(|event| &mut event.kind)
+                    {
+                        *slot = result;
+                    }
+                }
+                Completion::Deferred => {}
+                Completion::Unpaired(result) => {
+                    // Its call is in no file this read holds. Keep the output
+                    // where the result stands, with the call's ID.
+                    orphans.push(event_index);
+                    timeline.push_event(ObservedEvent::with_timestamps(
+                        event.event_id.clone(),
+                        ObservedEventKind::tool_result_without_call(
+                            ah_core::UNNAMED_TOOL,
+                            tool_id.clone(),
+                            result,
+                        ),
+                        event.detected_at,
+                        None,
+                        event.file_offset,
+                    ));
                 }
             }
             continue;
         }
-        let Some(kind) = event.entry_type.to_observed_event_kind() else {
+        let Some(mut kind) = event.entry_type.to_observed_event_kind() else {
             continue;
         };
         if let SessionEntryType::ToolUse { tool_id, .. } = &event.entry_type {
-            pending_calls.call(tool_id.clone(), timeline.events.len());
+            // A result that came before its call completes it at once.
+            if let Some(early) = pending_calls.call(tool_id.clone(), timeline.events.len()) {
+                if let ObservedEventKind::ToolExecution { result, .. } = &mut kind {
+                    *result = early;
+                }
+            }
         }
         timeline.push_event(ObservedEvent::with_timestamps(
             event.event_id.clone(),
@@ -1997,33 +2017,115 @@ fn events_to_timeline_with_orphans(
     (timeline, orphans)
 }
 
+/// What [`ToolCallPairing::complete`] did with a result.
+#[derive(Debug)]
+enum Completion {
+    /// It completes the call at this timeline index.
+    Paired(usize, ToolResult),
+    /// Its call comes later; the call takes it when it arrives.
+    Deferred,
+    /// No call in the events has its ID: the call is in another file.
+    Unpaired(ToolResult),
+}
+
 /// Pairs tool results with the timeline index of the call they complete.
 ///
-/// A result pairs with the pending call that has its tool ID. AntiGravity has
-/// no native call IDs; its watcher synthesizes positional ones
-/// (`agy:<step_index>:<ordinal>`, where a result points at the step before
-/// it), which do not match for the second call of a multi-call step. With
-/// `positional_fallback` such a result pairs with the oldest pending call of
-/// the latest step that made calls, the order `agy` writes results in.
+/// A result pairs with the pending call that has its tool ID. A result can
+/// come before its call: Claude Code's causal gate restores order only along
+/// `parentUuid`, and a result need not hang from the record that carries its
+/// call, and a live gate releases a call whose parent is in another file only
+/// after its hold limit. Such a result waits for the call with its ID that
+/// comes later in the events, and the call takes it on arrival. A result
+/// whose ID no call in the events has is unpaired: its call is in another
+/// file.
+///
+/// AntiGravity has no native call IDs; its watcher synthesizes positional
+/// ones (`agy:<step_index>:<ordinal>`, where a result points at the step
+/// before it), which do not match for the second call of a multi-call step.
+/// With `positional_fallback` such a result pairs with the oldest pending
+/// call of the latest step that made calls, the order `agy` writes results
+/// in.
 #[derive(Debug, Default)]
 struct ToolCallPairing {
     /// `(tool ID, timeline index)` of calls without a result yet, in order.
     pending: Vec<(Option<String>, usize)>,
+    /// How many calls with each ID the events still hold ahead of the
+    /// current position.
+    calls_ahead: HashMap<String, usize>,
+    /// Results that came before their call, in arrival order, by call ID.
+    early_results: HashMap<String, VecDeque<ToolResult>>,
     positional_fallback: bool,
 }
 
 impl ToolCallPairing {
-    fn call(&mut self, tool_id: Option<String>, index: usize) {
-        self.pending.push((tool_id, index));
+    /// A pairing for `events`, which it scans for the IDs of their calls.
+    ///
+    /// With `positional_fallback` no result waits for a later call: an
+    /// AntiGravity result always follows its step's calls, and its
+    /// synthesized IDs repeat (`agy:unknown:<ordinal>` for steps without an
+    /// index), so a later call with the same ID is a different call.
+    ///
+    /// Nor does a result with an empty ID: a reader gives a call and its
+    /// result `""` when the source names neither (a Gemini or Qwen call
+    /// without an `id`), and every such call would share it, so a later one
+    /// is not the call an early result belongs to.
+    fn new(events: &[SessionFileEvent], positional_fallback: bool) -> Self {
+        let mut calls_ahead: HashMap<String, usize> = HashMap::new();
+        for event in events.iter().filter(|_| !positional_fallback) {
+            if let SessionEntryType::ToolUse {
+                tool_id: Some(id), ..
+            } = &event.entry_type
+            {
+                if id.is_empty() {
+                    continue;
+                }
+                *calls_ahead.entry(id.clone()).or_default() += 1;
+            }
+        }
+        Self {
+            calls_ahead,
+            positional_fallback,
+            ..Self::default()
+        }
     }
 
-    /// The timeline index of the call `tool_id` completes, if any is pending.
-    fn complete(&mut self, tool_id: &str) -> Option<usize> {
-        let position =
-            self.pending.iter().position(|(id, _)| id.as_deref() == Some(tool_id)).or_else(
-                || self.positional_fallback.then(|| self.oldest_of_latest_step()).flatten(),
-            )?;
-        Some(self.pending.remove(position).1)
+    /// Register a call at timeline index `index`. Returns the result it takes
+    /// at once when its result came first; otherwise the call waits for it.
+    fn call(&mut self, tool_id: Option<String>, index: usize) -> Option<ToolResult> {
+        if let Some(id) = &tool_id {
+            if let Some(ahead) = self.calls_ahead.get_mut(id) {
+                *ahead = ahead.saturating_sub(1);
+            }
+            if let Some(early) = self.early_results.get_mut(id).and_then(VecDeque::pop_front) {
+                return Some(early);
+            }
+        }
+        self.pending.push((tool_id, index));
+        None
+    }
+
+    /// Pair `result` with the call `tool_id` names: a pending one, else one
+    /// still ahead, else (AntiGravity) by position; otherwise it is unpaired.
+    fn complete(&mut self, tool_id: &str, result: ToolResult) -> Completion {
+        if let Some(position) =
+            self.pending.iter().position(|(id, _)| id.as_deref() == Some(tool_id))
+        {
+            return Completion::Paired(self.pending.remove(position).1, result);
+        }
+        // Only as many results wait as there are calls ahead to take them, so
+        // a duplicate result never strands a later call's own result.
+        let ahead = self.calls_ahead.get(tool_id).copied().unwrap_or(0);
+        let waiting = self.early_results.get(tool_id).map_or(0, VecDeque::len);
+        if waiting < ahead {
+            self.early_results.entry(tool_id.to_string()).or_default().push_back(result);
+            return Completion::Deferred;
+        }
+        if let Some(position) =
+            self.positional_fallback.then(|| self.oldest_of_latest_step()).flatten()
+        {
+            return Completion::Paired(self.pending.remove(position).1, result);
+        }
+        Completion::Unpaired(result)
     }
 
     /// The oldest pending call of the step that made the most recent pending
@@ -3774,11 +3876,268 @@ mod tests {
             results(SessionFileAgent::AntiGravity),
             vec!["zeroth output", "", "first output", "second output"]
         );
-        // Formats with real call IDs never pair a result with another call.
+        // Formats with real call IDs never pair a result with another call:
+        // the result with no call of its ID is kept apart, after the calls.
         assert_eq!(
             results(SessionFileAgent::ClaudeCode),
-            vec!["zeroth output", "", "first output", ""]
+            vec!["zeroth output", "", "first output", "", "second output"]
         );
+    }
+
+    /// A result before its call waits for it; only as many results wait as
+    /// there are calls ahead, so a duplicate result is unpaired instead of
+    /// taking a later call's own result, and AntiGravity never waits.
+    #[test]
+    fn early_results_wait_only_for_calls_still_ahead() {
+        let event = |entry_type: SessionEntryType| {
+            SessionFileEvent::new(
+                uuid::Uuid::new_v4().to_string(),
+                entry_type,
+                0,
+                AgentType::ClaudeCode,
+            )
+        };
+        let call = |id: &str| {
+            event(SessionEntryType::ToolUse {
+                tool_name: "Bash".to_string(),
+                tool_id: Some(id.to_string()),
+                args: serde_json::json!({}),
+            })
+        };
+        let result = |id: &str, content: &str| {
+            event(SessionEntryType::ToolResult {
+                tool_id: id.to_string(),
+                content: content.to_string(),
+                is_error: false,
+            })
+        };
+        let events = vec![
+            result("toolu_a", "early a"),
+            result("toolu_a", "duplicate a"),
+            call("toolu_a"),
+            call("toolu_b"),
+            result("toolu_b", "b"),
+        ];
+        let timeline = |agent| {
+            let (timeline, orphans) = events_to_timeline_with_orphans(agent, &events);
+            let kinds = timeline
+                .events
+                .into_iter()
+                .map(|event| match event.kind {
+                    ObservedEventKind::ToolExecution {
+                        ref tool_name,
+                        ref result,
+                        ..
+                    } => (
+                        tool_name.clone(),
+                        event.kind.tool_result_call_id().map(str::to_string),
+                        result.content.clone(),
+                    ),
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            (kinds, orphans)
+        };
+        let unpaired = |id: &str, content: &str| {
+            (
+                ah_core::UNNAMED_TOOL.to_string(),
+                Some(id.to_string()),
+                content.to_string(),
+            )
+        };
+        let paired = |content: &str| ("Bash".to_string(), None, content.to_string());
+        assert_eq!(
+            timeline(SessionFileAgent::ClaudeCode),
+            (
+                vec![
+                    unpaired("toolu_a", "duplicate a"),
+                    paired("early a"),
+                    paired("b")
+                ],
+                vec![1]
+            )
+        );
+        assert_eq!(
+            timeline(SessionFileAgent::AntiGravity),
+            (
+                vec![
+                    unpaired("toolu_a", "early a"),
+                    unpaired("toolu_a", "duplicate a"),
+                    paired(""),
+                    paired("b")
+                ],
+                vec![0, 1]
+            )
+        );
+    }
+
+    /// A result with an empty ID (a Gemini or Qwen call without an `id`)
+    /// never waits for a later call: every call without an ID shares it, so
+    /// the later call would take a result that is not its own and lose its
+    /// own. The early result is kept apart; the later call keeps its result.
+    #[test]
+    fn results_without_an_id_never_wait() {
+        let event = |entry_type: SessionEntryType| {
+            SessionFileEvent::new(
+                uuid::Uuid::new_v4().to_string(),
+                entry_type,
+                0,
+                AgentType::Gemini,
+            )
+        };
+        let events = vec![
+            event(SessionEntryType::ToolResult {
+                tool_id: String::new(),
+                content: "unrelated".to_string(),
+                is_error: false,
+            }),
+            event(SessionEntryType::ToolUse {
+                tool_name: "run_shell_command".to_string(),
+                tool_id: Some(String::new()),
+                args: serde_json::json!({}),
+            }),
+            event(SessionEntryType::ToolResult {
+                tool_id: String::new(),
+                content: "own".to_string(),
+                is_error: false,
+            }),
+        ];
+        let (timeline, orphans) =
+            events_to_timeline_with_orphans(SessionFileAgent::Gemini, &events);
+        let kinds: Vec<_> = timeline
+            .events
+            .iter()
+            .map(|event| match &event.kind {
+                ObservedEventKind::ToolExecution {
+                    tool_name, result, ..
+                } => (tool_name.as_str(), result.content.as_str()),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            (kinds, orphans),
+            (
+                vec![
+                    (ah_core::UNNAMED_TOOL, "unrelated"),
+                    ("run_shell_command", "own")
+                ],
+                vec![0]
+            )
+        );
+    }
+
+    /// Read one of the synthetic class 8 fixtures in
+    /// `tests/fixtures/claude-code/` as a Claude Code session.
+    async fn read_claude_fixture(
+        name: &str,
+        log: &SessionFileTestLog,
+    ) -> Result<NativeSessionRead> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude-code")
+            .join(name);
+        let session = read_native_session(
+            &path,
+            NativeReadOptions {
+                source_agent: Some(SessionFileAgent::ClaudeCode),
+                ..NativeReadOptions::default()
+            },
+        )
+        .await;
+        match &session {
+            Ok(session) => log.append(format!(
+                "events={:#?}\ntimeline={:#?}\norphans={:?}",
+                session.events, session.timeline.events, session.orphan_tool_results
+            ))?,
+            Err(error) => log.append(format!("refused: {error:#}"))?,
+        }
+        session.with_context(|| format!("{name} refused; {}", log.hint()))
+    }
+
+    /// FSA1 class 8: a Claude Code tool result whose call comes LATER in the
+    /// event stream pairs with it. The causal gate restores order only along
+    /// `parentUuid`, and this result hangs from the prompt, not from the
+    /// record that carries its call, so the reader hands the result over
+    /// first. Before the fix the result completed no call (an orphan whose
+    /// output was dropped) and the call kept an empty result.
+    #[tokio::test]
+    async fn class8_a_call_later_in_the_file_pairs_with_its_result() -> Result<()> {
+        let log = SessionFileTestLog::new("class8-call-later-in-the-file")?;
+        let session = read_claude_fixture("tool-result-before-its-call.jsonl", &log).await?;
+
+        assert!(
+            session.orphan_tool_results.is_empty(),
+            "the result pairs with the later call; {}",
+            log.hint()
+        );
+        let tools: Vec<_> = session
+            .timeline
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                ObservedEventKind::ToolExecution {
+                    tool_name, result, ..
+                } => Some((tool_name.as_str(), result.content.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            vec![("Bash", "check passed")],
+            "one execution, with its output; {}",
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// FSA1 class 8: a Claude Code sub-agent (or forked) transcript opens
+    /// with the result of a call its parent session made, so the call is in
+    /// another file. The result is kept as a tool result without its call,
+    /// carrying the call's ID for a reader to reconcile, and still reported
+    /// as an orphan. Before the fix its output reached no event.
+    #[tokio::test]
+    async fn class8_a_result_whose_call_is_in_another_file_is_kept() -> Result<()> {
+        let log = SessionFileTestLog::new("class8-call-in-another-file")?;
+        let session = read_claude_fixture("subagent-result-of-a-parent-call.jsonl", &log).await?;
+
+        assert_eq!(
+            session.orphan_tool_results.len(),
+            1,
+            "the result is still reported as unpaired; {}",
+            log.hint()
+        );
+        let kept: Vec<_> = session
+            .timeline
+            .events
+            .iter()
+            .filter_map(|event| {
+                let call = event.kind.tool_result_call_id()?;
+                let ObservedEventKind::ToolExecution {
+                    tool_name, result, ..
+                } = &event.kind
+                else {
+                    return None;
+                };
+                Some((call, tool_name.as_str(), result.content.as_str()))
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            vec![("toolu_c8_parent", ah_core::UNNAMED_TOOL, "Fork started.")],
+            "the output is kept with its call's ID; {}",
+            log.hint()
+        );
+        let first_conversational = session
+            .timeline
+            .events
+            .iter()
+            .find(|event| !matches!(event.kind, ObservedEventKind::SessionInfo { .. }))
+            .map(|event| &event.kind);
+        assert!(
+            first_conversational.is_some_and(|kind| kind.tool_result_call_id().is_some()),
+            "the result keeps its place, before the answer; {}",
+            log.hint()
+        );
+        Ok(())
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-21
   :observed_in: agent-harbor @ 219545cc63 (code reading; not yet reproduced on a live account)
   :area: electron-app/src/main/automation-rpc.ts (=handleBackfillThreads=, =maxThreads=), electron-app/src/main/browser-automation/chat-history/backfill.ts (=listGrokConversations=, =backfillThroughPage=), electron-app/src/main/browser-automation/adapters/gemini/index.ts (=listThreads=), electron-app/src/main/browser-automation/adapters/gemini/history-rpc.ts (=listGeminiConversationsWithStatus=), crates/ah-cli/src/chat_history_cmd.rs (chunk loop)
@@ -58,3 +58,17 @@
     must read the older ones.
   - HBR6 replaces the chunked listing altogether; until it lands, this is a
     one-line fix per provider.
+
+* Resolution
+
+  Resolved by HBR6 (specs/Chat-History-Sync-State.md §5.6, §5.7). The CLI no
+  longer requests chunks: it lists through =listConversationEnvelopes=, one
+  page per request, and the host lists without regard to how many
+  conversations will be read (Grok pages by =nextPageToken= up to its 25-page
+  cap; Gemini answers the whole merged sidebar and =MaZiqc= listing). Reads
+  are chosen from the store afterwards, so the read limit never shortens the
+  listing. Regression test: =grok and gemini listings are not cut at the
+  read limit= (150 Grok and 80 Gemini conversations with a read limit of 50,
+  all listed) in
+  electron-app/src/main/browser-automation/adapters/__tests__/chat-history-sync-listing.test.ts;
+  it fails when the Gemini cut is restored.

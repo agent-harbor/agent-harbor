@@ -17,6 +17,14 @@ Why fakes are used (the repository asks for every mock to be justified):
   keys) is what matters here, and the fixture reproduces exactly that layout.
   The script only moves files and edits property lists with `plistlib`, so a
   fixture exercises the same code paths as the real archive.
+* The same-build CLI tests compute the cdhash of synthetic Mach-O files built
+  byte by byte below, because no Apple-signed binary exists on a Linux host
+  and the code under test is a parser of the signature layout, which the
+  synthetic files reproduce field for field. One test cross-checks the
+  parser against `rcodesign`, an independent implementation of Apple code
+  signing, on a file `rcodesign` itself signed; it is skipped when
+  `rcodesign` is not on PATH, unless AH_REQUIRE_RCODESIGN=1 (set by the
+  `macos-app-scripts` flake check) makes that a failure.
 * The closure tests replace `otool`, `install_name_tool` and `file` with a
   small stub that models Mach-O load commands (dependencies, install name,
   LC_RPATH) in JSON files. The real tools exist only on macOS, and the logic
@@ -36,8 +44,11 @@ import importlib.util
 import json
 import os
 import plistlib
+import hashlib
+import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -185,6 +196,9 @@ class AssembleMacosAppTests(TestCase):
         self.daemon_plist = self.tmp / "daemon.plist"
         self.daemon_plist.write_text("<plist/>")
         self.output = self.tmp / "out" / "Applications" / "Agent Harbor.app"
+        self.same_build_cli = self.tmp.resolve() / "store" / "bin" / ".ah-wrapped"
+        self.same_build_cli.parent.mkdir(parents=True)
+        self.same_build_cli.write_bytes(signed_macho([(0, code_directory(2))]))
         _make_read_only(self.cli)
 
     def spec(self) -> "assemble_macos_app.AppSpec":
@@ -347,6 +361,8 @@ class AssembleMacosAppTests(TestCase):
             f"{self.cli}=cli",
             "--contents-file",
             f"{self.daemon_plist}=Resources/daemons/d.plist",
+            "--same-build-cli",
+            str(self.same_build_cli),
         ]
         result = subprocess.run(argv, capture_output=True, text=True, check=False)
         self.log.write(result.stdout + result.stderr)
@@ -355,6 +371,8 @@ class AssembleMacosAppTests(TestCase):
         self.assertEqual(plist["CFBundleShortVersionString"], "1.2.3")
         self.assertEqual(plist["AgentHarborSourceRevision"], "abc123")
         self.assertTrue((self.output / "Contents" / "Resources" / "daemons" / "d.plist").is_file())
+        record = (self.output / "Contents" / "Resources" / "cli" / "same-build-cli").read_text()
+        self.assertIn(f"\nexecutable={self.same_build_cli}\n", record)
 
 
 # A stand-in for otool, install_name_tool and file. A "Mach-O" is a JSON file
@@ -631,6 +649,226 @@ class BundleDylibClosureTests(TestCase):
         result = self.run_closure()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no Mach-O files", result.stderr)
+
+
+# ---- Synthetic Mach-O files for the same-build CLI record -----------------
+# Layouts from xnu's EXTERNAL_HEADERS/mach-o/loader.h (mach_header_64,
+# segment_command_64, section_64, linkedit_data_command) and
+# osfmk/kern/cs_blobs.h (CS_SuperBlob, CS_CodeDirectory).
+
+
+def code_directory(hash_type: int, filler: bytes = b"code-page-hashes") -> bytes:
+    """A CS_CodeDirectory blob; only the fields the parser reads are real."""
+    head = struct.pack(">IIIIIIIIIBB", 0xFADE0C02, 0, 0x20400, 0, 0, 0, 0, 0, 0, 32, hash_type)
+    blob = head + bytes(6) + filler
+    return blob[:4] + struct.pack(">I", len(blob)) + blob[8:]
+
+
+def signed_macho(directories: list[tuple[int, bytes]], filetype: int = 2) -> bytes:
+    """A thin arm64 Mach-O whose LC_CODE_SIGNATURE holds `directories`
+    (slot, blob) plus an empty requirements blob."""
+    blobs = list(directories) + [(2, struct.pack(">III", 0xFADE0C01, 12, 0))]
+    index_size = 12 + 8 * len(blobs)
+    offsets, payload = [], b""
+    for _, blob in blobs:
+        offsets.append(index_size + len(payload))
+        payload += blob
+    superblob = struct.pack(">III", 0xFADE0CC0, index_size + len(payload), len(blobs))
+    for (slot, _), offset in zip(blobs, offsets):
+        superblob += struct.pack(">II", slot, offset)
+    superblob += payload
+    sig_off = 0x1000
+    lc = struct.pack("<IIII", 0x1D, 16, sig_off, len(superblob))
+    header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, filetype, 1, len(lc), 0, 0)
+    return (header + lc).ljust(sig_off, b"\0") + superblob
+
+
+def unsigned_executable() -> bytes:
+    """A minimal unsigned arm64 executable that `rcodesign sign` accepts:
+    __PAGEZERO, a __TEXT segment with one __text section, __LINKEDIT and an
+    empty LC_SYMTAB."""
+    page = 0x4000
+
+    def segment(name, vmaddr, vmsize, fileoff, filesize, prot, sections=b"", nsects=0):
+        return struct.pack(
+            "<II16sQQQQiiII", 0x19, 72 + len(sections), name.encode().ljust(16, b"\0"),
+            vmaddr, vmsize, fileoff, filesize, prot, prot, nsects, 0,
+        ) + sections
+
+    text = struct.pack(
+        "<16s16sQQIIIIIIII", b"__text", b"__TEXT", 0x100001000, 0x10, 0x1000, 2, 0, 0,
+        0x80000400, 0, 0, 0,
+    )
+    commands = (
+        segment("__PAGEZERO", 0, 0x100000000, 0, 0, 0)
+        + segment("__TEXT", 0x100000000, page, 0, page, 5, text, 1)
+        + segment("__LINKEDIT", 0x100000000 + page, page, page, 0x10, 1)
+        + struct.pack("<IIIIII", 0x2, 24, page, 0, page, 0x10)
+    )
+    header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 4, len(commands), 0x85, 0)
+    body = (header + commands).ljust(0x1000, b"\0") + b"\x1f\x20\x03\xd5" * 4
+    return body.ljust(page, b"\0") + bytes(0x10)
+
+
+class SameBuildCliTests(TestCase):
+    """The cdhash parser and the `same-build-cli` record the app carries."""
+
+    def write(self, rel: str, data: bytes) -> Path:
+        path = self.tmp / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_linker_signed_sha256_directory(self) -> None:
+        cd = code_directory(2)
+        path = self.write("ah", signed_macho([(0, cd)]))
+        self.assertEqual(assemble_macos_app.macho_cdhash(path), hashlib.sha256(cd).digest()[:20])
+
+    def test_strongest_directory_identifies_the_code(self) -> None:
+        sha1, sha256, sha384 = code_directory(1), code_directory(2), code_directory(4)
+        both = self.write("both", signed_macho([(0, sha1), (0x1000, sha256)]))
+        self.assertEqual(
+            assemble_macos_app.macho_cdhash(both), hashlib.sha256(sha256).digest()[:20]
+        )
+        three = self.write("three", signed_macho([(0, sha1), (0x1000, sha256), (0x1001, sha384)]))
+        self.assertEqual(
+            assemble_macos_app.macho_cdhash(three), hashlib.sha384(sha384).digest()[:20]
+        )
+        only_sha1 = self.write("sha1", signed_macho([(0, sha1)]))
+        self.assertEqual(assemble_macos_app.macho_cdhash(only_sha1), hashlib.sha1(sha1).digest())
+
+    def test_a_modified_binary_has_another_cdhash(self) -> None:
+        original = self.write("a", signed_macho([(0, code_directory(2, b"pages-A"))]))
+        modified = self.write("b", signed_macho([(0, code_directory(2, b"pages-B"))]))
+        self.assertNotEqual(
+            assemble_macos_app.macho_cdhash(original), assemble_macos_app.macho_cdhash(modified)
+        )
+
+    def test_unusable_binaries_are_errors(self) -> None:
+        cases = {
+            "dylib": (signed_macho([(0, code_directory(2))], filetype=6), "not a Mach-O executable"),
+            "fat": (struct.pack(">II", 0xCAFEBABE, 2) + bytes(64), "universal"),
+            "elf": (b"\x7fELF" + bytes(64), "not a little-endian 64-bit Mach-O"),
+            "truncated": (signed_macho([(0, code_directory(2))])[:-40], "truncated"),
+            "unknown hash": (signed_macho([(0, code_directory(9))]), "no code directory"),
+        }
+        # A Mach-O without a signature: zeroing ncmds drops its
+        # LC_CODE_SIGNATURE.
+        unsigned = bytearray(signed_macho([(0, code_directory(2))]))
+        unsigned[16:20] = struct.pack("<I", 0)
+        cases["unsigned"] = (bytes(unsigned), "no LC_CODE_SIGNATURE")
+        for name, (data, message) in cases.items():
+            with self.subTest(name):
+                path = self.write(name.replace(" ", "-"), data)
+                with self.assertRaises(assemble_macos_app.AssemblyError) as caught:
+                    assemble_macos_app.macho_cdhash(path)
+                self.assertIn(message, str(caught.exception))
+
+    def test_cdhash_matches_rcodesign(self) -> None:
+        rcodesign = shutil.which("rcodesign")
+        if rcodesign is None:
+            if os.environ.get("AH_REQUIRE_RCODESIGN") == "1":
+                self.fail("AH_REQUIRE_RCODESIGN=1 but rcodesign is not on PATH")
+            self.skipTest("rcodesign is not on PATH")
+        unsigned = self.write("unsigned", unsigned_executable())
+        signed = self.tmp / "signed"
+        result = subprocess.run(
+            [rcodesign, "sign", str(unsigned), str(signed)], capture_output=True, text=True
+        )
+        self.log.write(result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, "rcodesign sign failed; see log")
+        info = subprocess.run(
+            [rcodesign, "print-signature-info", str(signed)], capture_output=True, text=True
+        )
+        self.log.write(info.stdout + info.stderr)
+        self.assertEqual(info.returncode, 0, "rcodesign print-signature-info failed; see log")
+        # `- slot: <name>` ... `sha256: <digest of that blob>`, per blob.
+        digests: dict[str, str] = {}
+        slot = None
+        for line in info.stdout.splitlines():
+            match = re.match(r"\s*- slot: '?(.*?)'?$", line)
+            if match:
+                slot = match.group(1)
+                continue
+            match = re.match(r"\s*sha256: ([0-9a-f]{64})$", line)
+            if match and slot is not None and slot not in digests:
+                digests[slot] = match.group(1)
+        self.log.write(f"digests: {digests}\n")
+        sha256_cd = next(
+            (digest for name, digest in digests.items() if name.startswith("CodeDirectory Alternate")),
+            digests.get("CodeDirectory (0)"),
+        )
+        self.assertIsNotNone(sha256_cd, "rcodesign listed no code directory; see log")
+        # rcodesign 0.29 writes a SHA-1 primary and a SHA-256 alternate
+        # directory; the SHA-256 one identifies the code.
+        self.assertEqual(assemble_macos_app.macho_cdhash(signed).hex(), sha256_cd[:40])
+
+    def assemble_with_cli(self, same_build_cli: Path, with_cli_resource: bool = True) -> Path:
+        electron = make_fake_electron_app(self.tmp / "electron")
+        payload = self.tmp / "payload"
+        payload.mkdir()
+        (payload / "package.json").write_text("{}")
+        cli = self.tmp / "cli-dir"
+        cli.mkdir()
+        (cli / "ah").write_text("ah-binary")
+        output = self.tmp / "out" / "Agent Harbor.app"
+        return assemble_macos_app.assemble(
+            electron_app=electron,
+            output=output,
+            spec=assemble_macos_app.AppSpec(
+                product_name="Agent Harbor", bundle_id="com.agentharbor.AgentHarbor", version="1"
+            ),
+            app_dir=payload,
+            resources=[(cli, "cli")] if with_cli_resource else [],
+            contents_files=[],
+            same_build_cli=same_build_cli,
+        )
+
+    def test_the_record_names_the_same_build_cli(self) -> None:
+        cd = code_directory(2)
+        store = self.tmp.resolve() / "store" / "abc-agent-harbor-cli-1.2.3" / "bin"
+        executable = self.write(str(store / ".ah-wrapped"), signed_macho([(0, cd)]))
+        app = self.assemble_with_cli(executable)
+        record = app / "Contents" / "Resources" / "cli" / "same-build-cli"
+        lines = [
+            line for line in record.read_text().splitlines() if line and not line.startswith("#")
+        ]
+        self.assertEqual(
+            lines,
+            [
+                "format=1",
+                f"executable={executable}",
+                f"cdhash={hashlib.sha256(cd).hexdigest()[:40]}",
+            ],
+        )
+        # Writable by neither group nor others: the daemon refuses otherwise.
+        self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o444)
+
+    def test_the_record_requires_an_exact_path(self) -> None:
+        executable = self.write("real/.ah-wrapped", signed_macho([(0, code_directory(2))]))
+        link = self.tmp / "link"
+        link.symlink_to(executable.resolve())
+        for candidate, message in [
+            (link, "canonical"),
+            (Path("real/.ah-wrapped"), "canonical"),
+            (self.tmp.resolve() / "missing", "not a file"),
+        ]:
+            with self.subTest(str(candidate)):
+                with self.assertRaises(assemble_macos_app.AssemblyError) as caught:
+                    assemble_macos_app.same_build_cli_record(candidate)
+                self.assertIn(message, str(caught.exception))
+
+    def test_the_record_needs_the_bundled_cli(self) -> None:
+        executable = self.write("real/.ah-wrapped", signed_macho([(0, code_directory(2))]))
+        with self.assertRaises(assemble_macos_app.AssemblyError) as caught:
+            self.assemble_with_cli(executable.resolve(), with_cli_resource=False)
+        self.assertIn("needs the bundled CLI", str(caught.exception))
+
+    def test_an_unsigned_cli_fails_before_anything_is_written(self) -> None:
+        executable = self.write("real/.ah-wrapped", b"#!/bin/sh\n")
+        with self.assertRaises(assemble_macos_app.AssemblyError):
+            self.assemble_with_cli(executable.resolve())
+        self.assertFalse((self.tmp / "out").exists())
 
 
 if __name__ == "__main__":

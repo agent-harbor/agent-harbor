@@ -105,6 +105,36 @@ pub enum ServerError {
     #[error("Data source not granted: {0}")]
     DataSourceNotGranted(String),
 
+    /// A human UI's content read needs a step-up first: its read budget is
+    /// exhausted, or the source is `human-access = "step-up"`
+    /// (`crate::data_access`). `403`, problem type `…/errors/step-up-required`,
+    /// with the usable methods in `errors.stepUpMethods`.
+    #[error("Step-up required: {reason}")]
+    StepUpRequired {
+        reason: String,
+        methods: Vec<String>,
+    },
+
+    /// A principal that cannot step up (an agent session, a REST client, or a
+    /// human already stepped up) exhausted its read budget. `429`, problem type
+    /// `…/errors/read-budget-exhausted`, with `errors.retryAfterSeconds` when
+    /// the read will fit again.
+    #[error("Read budget exhausted: {reason}")]
+    ReadBudgetExhausted {
+        reason: String,
+        retry_after_secs: Option<u64>,
+    },
+
+    /// A step-up proof did not verify. `403`, problem type
+    /// `…/errors/step-up-failed`.
+    #[error("Step-up failed: {0}")]
+    StepUpFailed(String),
+
+    /// Too many step-up attempts failed recently. `429`, problem type
+    /// `…/errors/step-up-locked-out`.
+    #[error("Step-up locked out for {retry_after_secs}s")]
+    StepUpLockedOut { retry_after_secs: u64 },
+
     #[error("Internal server error: {0}")]
     Internal(String),
 
@@ -428,6 +458,52 @@ impl ServerError {
                 status: Some(StatusCode::FORBIDDEN.as_u16()),
                 detail: reason.clone(),
                 errors: Default::default(),
+            },
+            ServerError::StepUpRequired { reason, methods } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/step-up-required".to_string(),
+                title: "Step-Up Required".to_string(),
+                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                detail: reason.clone(),
+                errors: std::collections::HashMap::from([(
+                    "stepUpMethods".to_string(),
+                    methods.clone(),
+                )]),
+            },
+            ServerError::ReadBudgetExhausted {
+                reason,
+                retry_after_secs,
+            } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/read-budget-exhausted".to_string(),
+                title: "Read Budget Exhausted".to_string(),
+                status: Some(StatusCode::TOO_MANY_REQUESTS.as_u16()),
+                detail: reason.clone(),
+                errors: retry_after_secs
+                    .map(|secs| {
+                        std::collections::HashMap::from([(
+                            "retryAfterSeconds".to_string(),
+                            vec![secs.to_string()],
+                        )])
+                    })
+                    .unwrap_or_default(),
+            },
+            ServerError::StepUpFailed(reason) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/step-up-failed".to_string(),
+                title: "Step-Up Failed".to_string(),
+                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                detail: reason.clone(),
+                errors: Default::default(),
+            },
+            ServerError::StepUpLockedOut { retry_after_secs } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/step-up-locked-out".to_string(),
+                title: "Step-Up Locked Out".to_string(),
+                status: Some(StatusCode::TOO_MANY_REQUESTS.as_u16()),
+                detail: format!(
+                    "too many step-up attempts failed; try again in {retry_after_secs} seconds"
+                ),
+                errors: std::collections::HashMap::from([(
+                    "retryAfterSeconds".to_string(),
+                    vec![retry_after_secs.to_string()],
+                )]),
             },
             ServerError::HistoryUnavailable(reason) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/history-unavailable".to_string(),

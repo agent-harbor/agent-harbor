@@ -942,8 +942,9 @@ impl EncryptedChatHistoryStore {
     }
 
     /// Decide what importing `entry` does, without writing. The stored
-    /// session is found as `upsert_session` finds it (same provider, profile
-    /// and provider conversation id, or the same session id). Rules, in order
+    /// session is found as `upsert_session` finds it (an alias resolved, then
+    /// the same provider and conversation id under the account-email rule of
+    /// `specs/Chat-History-Sync-State.md` §6.4, ignoring the profile). Rules, in order
     /// (`specs/Encrypted-Chat-History-Database.md` § "Import"):
     ///
     /// 1. nothing stored: insert;
@@ -958,27 +959,44 @@ impl EncryptedChatHistoryStore {
     ///    row);
     /// 6. otherwise update.
     pub async fn import_decision(&self, entry: &BundleEntry) -> Result<ImportAction, BundleError> {
-        let select = "SELECT session_id, created_at, updated_at, content_hash, \
-                      CASE WHEN encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source \
-                      FROM chat_sessions";
-        let row = if let Some(conversation) = &entry.provider_conversation_id {
-            sqlx::query(&format!(
-                "{select} WHERE (provider = ? AND profile_name = ? AND provider_conversation_id = ?) \
-                 OR session_id = ? LIMIT 1"
-            ))
-            .bind(&entry.provider)
-            .bind(&entry.profile_name)
-            .bind(conversation)
-            .bind(&entry.session_id)
-            .fetch_optional(&self.pool)
-            .await
-        } else {
-            sqlx::query(&format!("{select} WHERE session_id = ? LIMIT 1"))
-                .bind(&entry.session_id)
-                .fetch_optional(&self.pool)
-                .await
-        }
+        // The stored session is found exactly as the write will find it
+        // (`specs/Chat-History-Sync-State.md` §6.4): an alias resolves to its
+        // target, and a chat session of a backfill provider matches by
+        // provider and conversation id under the email rule, ignoring the
+        // profile.
+        let mut conn = self.pool.acquire().await.map_err(ChatHistoryError::from)?;
+        let entry_email = entry
+            .payload
+            .extra_metadata
+            .get("account_email")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+        let target = super::sync::resolve_write_target(
+            &mut conn,
+            &super::sync::WriteIdentity {
+                session_id: &entry.session_id,
+                provider: &entry.provider,
+                profile_name: &entry.profile_name,
+                provider_conversation_id: entry.provider_conversation_id.as_deref(),
+                // `validate` admits chat sessions only.
+                is_chat: true,
+                account_email: entry_email,
+            },
+        )
+        .await?;
+        let Some(target) = target else {
+            return Ok(ImportAction::Inserted);
+        };
+        let row = sqlx::query(
+            "SELECT session_id, created_at, updated_at, content_hash, \
+             CASE WHEN encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source \
+             FROM chat_sessions WHERE session_id = ?",
+        )
+        .bind(&target.session_id)
+        .fetch_optional(&mut *conn)
+        .await
         .map_err(ChatHistoryError::from)?;
+        drop(conn);
         let Some(row) = row else {
             return Ok(ImportAction::Inserted);
         };
@@ -1049,13 +1067,13 @@ impl EncryptedChatHistoryStore {
             }
             let entry = bundle.entry(index)?;
             let session_id = entry.session_id.clone();
-            self.upsert_session(&entry.into_upsert_request()).await.map_err(|source| {
-                BundleError::WriteFailed {
+            self.upsert_imported_session(&entry.into_upsert_request())
+                .await
+                .map_err(|source| BundleError::WriteFailed {
                     session_id,
                     written,
                     source,
-                }
-            })?;
+                })?;
             written += 1;
         }
         Ok(report)

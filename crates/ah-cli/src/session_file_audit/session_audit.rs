@@ -19,18 +19,22 @@
 //! | `converted`          | produced an event that reaches the AHR timeline            |
 //! | `unknown`            | produced only `Unknown` events (the converter did not know it) |
 //! | `no-event`           | produced no event at all                                   |
-//! | `orphan-tool-result` | produced a tool result that completed no call             |
+//! | `orphan-tool-result` | produced a tool result whose call no record of the file converted to; kept without its call |
 //! | `rejected`           | is JSON the converter failed to parse                      |
 //! | `malformed`          | is not valid JSON                                          |
 //! | `not-an-object`      | is valid JSON but not an object                            |
 //! | `unterminated`       | is the file's last line, without a newline                 |
 //!
-//! The last four are record-level parse failures. The middle three are the
-//! records the AHR timeline does not account for:
+//! The last four are record-level parse failures. `unknown` and `no-event`
+//! are the records the AHR timeline does not account for:
 //! `specs/Fleet-Session-Archive.md` §6 reports them as event-count
 //! mismatches, and FSA2 either converts each class or carries it as a raw
-//! AHR record with the reason documented. SQLite stores and JSON documents
-//! have no lines; for them each parsed entry counts as a record.
+//! AHR record with the reason documented. An `orphan-tool-result` reaches
+//! the AHR as a tool result without its call
+//! ([`ah_core::ObservedEventKind::tool_result_without_call`]); it is counted
+//! apart because a reader must find its call in another file. SQLite stores
+//! and JSON documents have no lines; for them each parsed entry counts as a
+//! record.
 //!
 //! [`read_native_session`]: crate::session_file_cmd::read_native_session
 
@@ -118,9 +122,10 @@ impl RecordKind {
         )
     }
 
-    /// A record the AHR timeline does not account for.
+    /// A record the AHR timeline does not account for. An orphan tool result
+    /// is not one: the timeline keeps it as a result without its call.
     pub(crate) fn is_unaccounted(self) -> bool {
-        matches!(self, Self::Unknown | Self::NoEvent | Self::OrphanToolResult)
+        matches!(self, Self::Unknown | Self::NoEvent)
     }
 }
 
@@ -458,6 +463,26 @@ pub(crate) fn account_records(
             // `event_msg/user_message` follows the response item that
             // converted its prompt.
             let mut prompt_lines = std::collections::HashSet::new();
+            // The call ID of each line that produced an orphan tool result,
+            // and the records that produced a call.
+            let mut orphan_calls: HashMap<u64, &str> = HashMap::new();
+            let call_records: Vec<&str> = session
+                .events
+                .iter()
+                .filter(|event| matches!(event.entry_type, SessionEntryType::ToolUse { .. }))
+                .filter_map(|event| event.raw_json.as_deref())
+                .collect();
+            // The IDs of the calls the records converted to.
+            let call_ids: std::collections::HashSet<&str> = session
+                .events
+                .iter()
+                .filter_map(|event| match &event.entry_type {
+                    SessionEntryType::ToolUse {
+                        tool_id: Some(id), ..
+                    } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
             for (index, event) in session.events.iter().enumerate() {
                 let Some(raw) = event.raw_json.as_deref() else {
                     continue;
@@ -466,6 +491,13 @@ pub(crate) fn account_records(
                 let hash = structure::line_hash(raw);
                 if matches!(event.entry_type, SessionEntryType::UserMessage { .. }) {
                     prompt_lines.insert(hash);
+                }
+                if let (
+                    RecordKind::OrphanToolResult,
+                    SessionEntryType::ToolResult { tool_id, .. },
+                ) = (kind, &event.entry_type)
+                {
+                    orphan_calls.insert(hash, tool_id);
                 }
                 by_line
                     .entry(hash)
@@ -501,6 +533,27 @@ pub(crate) fn account_records(
                         // design: for a prompt's UI copy, also whether the
                         // prompt it copies converted before it.
                         let mut context = String::new();
+                        if kind == RecordKind::OrphanToolResult {
+                            // Where the call is (FSA2 class 8): converted, but
+                            // it already took another result with its ID (a
+                            // duplicate result); in a block of a record that
+                            // converted to another call (the reader skipped
+                            // it); or in no record that produced a call
+                            // (another file).
+                            if broken[index] {
+                                context.push_str(" parentUuid-chain=broken");
+                            }
+                            if let Some(call) = orphan_calls.get(&line.hash) {
+                                let quoted = format!("\"{call}\"");
+                                context.push_str(if call_ids.contains(call) {
+                                    " call=already-paired"
+                                } else if call_records.iter().any(|raw| raw.contains(&quoted)) {
+                                    " call=unread-block"
+                                } else {
+                                    " call=absent"
+                                });
+                            }
+                        }
                         if kind == RecordKind::NoEvent {
                             if broken[index] {
                                 context.push_str(" parentUuid-chain=broken");
@@ -917,6 +970,68 @@ mod tests {
                 ("type=assistant parentUuid-chain=broken", 1),
                 ("type=user parentUuid-chain=broken", 1),
             ]
+        );
+    }
+
+    /// FSA2 class 8: an orphan tool result says where its call is, so a
+    /// rerun on the fleet tells a call in another file from one the reader
+    /// skipped inside a record that converted to another call, and both from
+    /// a duplicate result whose call converted and took the first one.
+    #[test]
+    fn orphan_tool_results_say_where_their_call_is() {
+        let lines = [
+            r#"{"type":"user","uuid":"r1","parentUuid":"in-the-parent-file","id":"toolu_gone"}"#,
+            r#"{"type":"assistant","uuid":"a1","parentUuid":null,"ids":["toolu_seen","toolu_skipped"]}"#,
+            r#"{"type":"user","uuid":"r2","parentUuid":"a1","id":"toolu_skipped"}"#,
+            r#"{"type":"user","uuid":"r3","parentUuid":"a1","id":"toolu_seen"}"#,
+            r#"{"type":"user","uuid":"r4","parentUuid":"r3","id":"toolu_seen","copy":true}"#,
+        ];
+        let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let structure = scan_jsonl(SessionFileAgent::ClaudeCode, input.as_bytes())
+            .expect("scan synthetic input");
+        let result = |id: &str, line: &str| {
+            event(
+                SessionEntryType::ToolResult {
+                    tool_id: id.into(),
+                    content: String::new(),
+                    is_error: false,
+                },
+                line,
+            )
+        };
+        let session = session(
+            vec![
+                result("toolu_gone", lines[0]),
+                event(
+                    SessionEntryType::ToolUse {
+                        tool_name: "Bash".into(),
+                        tool_id: Some("toolu_seen".into()),
+                        args: serde_json::Value::Null,
+                    },
+                    lines[1],
+                ),
+                result("toolu_skipped", lines[2]),
+                result("toolu_seen", lines[3]),
+                result("toolu_seen", lines[4]),
+            ],
+            vec![0, 2, 4],
+            vec![],
+        );
+        let (counts, classes) = account_records(Some(&structure), &session);
+        assert_eq!(counts.get(&RecordKind::OrphanToolResult), Some(&3));
+        let signatures: Vec<(&str, u64)> =
+            classes.iter().map(|class| (class.signature.as_str(), class.records)).collect();
+        assert_eq!(
+            signatures,
+            vec![
+                ("type=user call=already-paired", 1),
+                ("type=user call=unread-block", 1),
+                ("type=user parentUuid-chain=broken call=absent", 1),
+            ]
+        );
+        assert!(
+            !RecordKind::OrphanToolResult.is_unaccounted(),
+            "the AHR keeps an orphan result"
         );
     }
 

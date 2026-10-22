@@ -26,6 +26,10 @@
 #     bundle keeps working when copied to /Applications.
 #   - scripts/assemble-macos-app.py rebrands Electron.app the way
 #     electron-builder does, then `rcodesign` ad-hoc signs the whole bundle.
+#   - The bundle records the exact identity (store path and cdhash) of the
+#     standalone `ah` package built from the same revision, the one other
+#     CLI its ad-hoc-signed daemon accepts on the control socket
+#     (`same-build-cli`, specs/Sensitive-Data-Sources.md § SDS5).
 #   - The FSKit extension and the Tier-1 background-process login item are not
 #     built here; see the spec for why, and `fskitExtension` below for
 #     supplying a separately built and signed extension.
@@ -35,6 +39,10 @@
   lib,
   inputs,
   webuiCsr,
+  # The release version (Cargo workspace version, nix/packages.nix).
+  agentHarborVersion,
+  # The standalone `ah` package (`packages.<system>.ah`) of this revision.
+  ah-binary,
   ah-binary-unwrapped,
   ah-command-trace-shim-binary,
   sandbox-tools-portable,
@@ -43,7 +51,13 @@ let
   electronAppPackageJson = builtins.fromJSON (builtins.readFile ../electron-app/package.json);
   builderConfigText = builtins.readFile ../electron-app/electron-builder.yml;
 
-  appVersion = electronAppPackageJson.version;
+  # One version for the app and the CLI. electron-builder stamps the DMG from
+  # package.json, so it must agree with the workspace version the CLI
+  # derivations use; the release bump moves both.
+  appVersion =
+    assert lib.assertMsg (electronAppPackageJson.version == agentHarborVersion)
+      "electron-app/package.json version ${electronAppPackageJson.version} differs from the Cargo workspace version ${agentHarborVersion}; bump both together";
+    agentHarborVersion;
   electronVersion = electronAppPackageJson.devDependencies.electron;
 
   # Identity and Info.plist values from electron-app/electron-builder.yml.
@@ -102,6 +116,14 @@ let
       url = "https://github.com/electron/electron/releases/download/v${electronVersion}/electron-v${electronVersion}-darwin-${electronArch}.zip";
       hash = electronDarwinZipHashes.${electronVersion}.${electronArch};
     };
+
+  # The real executable of the standalone `ah` of this revision: `bin/ah` is a
+  # makeWrapper script that execs it, so it is the process the daemon sees
+  # as its peer. Recorded in the bundle (with its cdhash, computed at build
+  # time) as the one CLI besides its own that the bundled, ad-hoc-signed
+  # daemon accepts. It is an exact store path, never a store-wide rule: any
+  # local user can add other paths to the store.
+  sameBuildCliExecutable = "${ah-binary}/bin/.ah-wrapped";
 
   # The source revision is stamped into the bundle's Info.plist
   # (AgentHarborSourceRevision) so a fleet host can tell which pinned
@@ -285,6 +307,7 @@ let
           --url-scheme ${builderConfig.protocolName}=${builderConfig.protocolScheme} \
           --info ${lib.escapeShellArg "NSSystemExtensionUsageDescription=${builderConfig.systemExtensionUsage}"} \
           --info AgentHarborSourceRevision=${sourceRevision} \
+          --same-build-cli ${sameBuildCliExecutable} \
           --app-dir ${electronAppDist} \
           --resource ${cliPortable}/cli=cli \
           --resource ${../electron-app/build-resources/ah-macos-launcher.sh}=cli/ah-launcher \
@@ -330,6 +353,7 @@ let
           cliBinaries
           cliPortable
           sourceRevision
+          sameBuildCliExecutable
           ;
       };
       meta = {

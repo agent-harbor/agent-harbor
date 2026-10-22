@@ -256,6 +256,15 @@ interactive login or `grok login`):**
   consumer), minting/importing on a vault-enrolled device or passing `--include-rotating` on
   `ah credentials push` / `sync` seals and transfers the credential while emitting an explicit
   refresh-token reuse warning.
+- ☐ **Held by a remote LLM proxy (single holder).** A Codex ChatGPT or `grok login` login can
+  instead be taken into custody by the remote LLM proxy host (`ah credentials hold`): that host's
+  credential store becomes the only holder, the proxy refreshes the login itself (serialized, with
+  a write-ahead journal) and injects it for every device, and devices hold only a placeholder.
+  Every other copy is retired, `push` never uploads a held login (its vault object becomes a
+  secret-free tombstone), and the Agent Harbor server records the holder in the proxy's
+  registration. For a held login the proxy host is the one executor of the lineage, so this
+  satisfies CRED-AREQ6 across the fleet rather than per executor
+  ([Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)).
 
 ## Per-Executor Lineage and the Profile Model
 
@@ -589,6 +598,12 @@ Serves: CRED-AREQ7.
      the self-hosted OSS server / fleet executors.
 
 ## Planned Changes
+
+- ☐ **Single-holder ownership of rotating logins through the remote LLM proxy** (Codex ChatGPT,
+  `grok login`): `ah credentials hold`, proxy-side refresh with a write-ahead journal, retirement
+  of every other copy, holder tombstones in the vault and `held_accounts` in the proxy
+  registration. Specified in [Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)
+  (decisions Q17-Q27).
 
 Execution is tracked in
 [`milestones/Credential-Automation.milestones.org`](../milestones/Credential-Automation.milestones.org):

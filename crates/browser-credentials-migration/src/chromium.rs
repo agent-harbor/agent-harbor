@@ -10,13 +10,16 @@
 
 use super::{
     BrowserFamily, BrowserInstallation, BrowserProfileInfo, Cookie, CookieError, CookieExpiry,
-    CookieReader, CookieValue, CookieWriter, SameSite,
+    CookieMetadata, CookieReader, CookieValue, CookieWriter, MetadataError, SameSite,
+    locations::{BaseDir, BrowserLocations},
+    read_metadata_json,
 };
 use ah_foreign_sqlite::{
     ForeignOpenOptions, ForeignWriteOptions, open_foreign_sqlite, open_foreign_sqlite_read_write,
 };
 use rusqlite::{Connection, params};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -403,6 +406,30 @@ impl ChromiumCookieStore {
         Ok(cookies)
     }
 
+    /// Read the host, name and expiry of every cookie, and nothing else.
+    ///
+    /// This is the read `ah credentials scan --browsers` uses. The query
+    /// never selects `value` or `encrypted_value`, so no cookie value leaves
+    /// SQLite, nothing is decrypted, and the OS keystore is never asked for
+    /// the browser's key. Column semantics:
+    /// <https://source.chromium.org/chromium/chromium/src/+/main:net/extras/sqlite/sqlite_persistent_cookie_store.cc>
+    /// (`expires_utc` is microseconds since 1601-01-01 UTC; 0 means a
+    /// browser-session cookie).
+    pub fn read_cookie_metadata(&self) -> Result<Vec<CookieMetadata>, CookieError> {
+        crate::read_cookie_metadata_rows(
+            &self.cookie_db_path(),
+            &["cookies"],
+            "SELECT host_key, name, expires_utc FROM cookies",
+            |expires_utc| {
+                if expires_utc == 0 {
+                    CookieExpiry::Session
+                } else {
+                    CookieExpiry::AtUnixSeconds(chromium_to_unix_seconds(expires_utc))
+                }
+            },
+        )
+    }
+
     /// Read all cookies from this Chromium cookie store, decrypting any `v10`
     /// encrypted cookie values into plaintext so the resulting cookies are
     /// portable across machines/executors when sealed in the vault.
@@ -758,95 +785,183 @@ fn harden_cookie_storage_permissions(_db_path: &Path) -> Result<(), CookieError>
 // Browser discovery
 // ---------------------------------------------------------------------------
 
-/// Well-known Chromium-based browser data directories.
+/// A Chromium-family browser and the user-data directories it may use.
 ///
-/// Each entry is `(display_name, relative_path_from_config_or_data_dir)`.
-/// The path is OS-specific and resolved by [`discover_installations`].
+/// `id` is the stable kebab-case identifier reported by
+/// `ah credentials scan --browsers`; `name` is the human name. A browser can
+/// have several candidate directories (a distribution package next to a
+/// Snap or Flatpak build); each existing one is reported as its own
+/// installation.
+struct KnownChromiumBrowser {
+    id: &'static str,
+    name: &'static str,
+    dirs: &'static [(BaseDir, &'static str)],
+}
+
+/// Well-known Chromium-family user-data directories, per OS.
+///
+/// The table is the one in `specs/Credential-Minting-and-Sync.md`
+/// § "Browser Scan"; keep the two in step.
 #[cfg(target_os = "linux")]
-const KNOWN_BROWSERS: &[(&str, &str)] = &[
-    ("Google Chrome", "google-chrome"),
-    ("Chromium", "chromium"),
-    ("Microsoft Edge", "microsoft-edge"),
-    ("Brave", "BraveSoftware/Brave-Browser"),
-    ("Opera", "opera"),
-    ("Vivaldi", "vivaldi"),
+const KNOWN_BROWSERS: &[KnownChromiumBrowser] = &[
+    KnownChromiumBrowser {
+        id: "chrome",
+        name: "Google Chrome",
+        dirs: &[
+            (BaseDir::XdgConfig, "google-chrome"),
+            (
+                BaseDir::Home,
+                ".var/app/com.google.Chrome/config/google-chrome",
+            ),
+        ],
+    },
+    KnownChromiumBrowser {
+        id: "chromium",
+        name: "Chromium",
+        dirs: &[
+            (BaseDir::XdgConfig, "chromium"),
+            (BaseDir::Home, "snap/chromium/common/chromium"),
+        ],
+    },
+    KnownChromiumBrowser {
+        id: "edge",
+        name: "Microsoft Edge",
+        dirs: &[(BaseDir::XdgConfig, "microsoft-edge")],
+    },
+    KnownChromiumBrowser {
+        id: "brave",
+        name: "Brave",
+        dirs: &[(BaseDir::XdgConfig, "BraveSoftware/Brave-Browser")],
+    },
+    KnownChromiumBrowser {
+        id: "opera",
+        name: "Opera",
+        dirs: &[(BaseDir::XdgConfig, "opera")],
+    },
+    KnownChromiumBrowser {
+        id: "vivaldi",
+        name: "Vivaldi",
+        dirs: &[(BaseDir::XdgConfig, "vivaldi")],
+    },
 ];
 
 #[cfg(target_os = "macos")]
-const KNOWN_BROWSERS: &[(&str, &str)] = &[
-    ("Google Chrome", "Google/Chrome"),
-    ("Chromium", "Chromium"),
-    ("Microsoft Edge", "Microsoft Edge"),
-    ("Brave", "BraveSoftware/Brave-Browser"),
-    ("Opera", "com.operasoftware.Opera"),
-    ("Vivaldi", "Vivaldi"),
+const KNOWN_BROWSERS: &[KnownChromiumBrowser] = &[
+    KnownChromiumBrowser {
+        id: "chrome",
+        name: "Google Chrome",
+        dirs: &[(BaseDir::AppSupport, "Google/Chrome")],
+    },
+    KnownChromiumBrowser {
+        id: "chromium",
+        name: "Chromium",
+        dirs: &[(BaseDir::AppSupport, "Chromium")],
+    },
+    KnownChromiumBrowser {
+        id: "edge",
+        name: "Microsoft Edge",
+        dirs: &[(BaseDir::AppSupport, "Microsoft Edge")],
+    },
+    KnownChromiumBrowser {
+        id: "brave",
+        name: "Brave",
+        dirs: &[(BaseDir::AppSupport, "BraveSoftware/Brave-Browser")],
+    },
+    KnownChromiumBrowser {
+        id: "arc",
+        name: "Arc",
+        dirs: &[(BaseDir::AppSupport, "Arc/User Data")],
+    },
+    KnownChromiumBrowser {
+        id: "opera",
+        name: "Opera",
+        dirs: &[(BaseDir::AppSupport, "com.operasoftware.Opera")],
+    },
+    KnownChromiumBrowser {
+        id: "vivaldi",
+        name: "Vivaldi",
+        dirs: &[(BaseDir::AppSupport, "Vivaldi")],
+    },
 ];
 
 #[cfg(target_os = "windows")]
-const KNOWN_BROWSERS: &[(&str, &str)] = &[
-    ("Google Chrome", "Google\\Chrome\\User Data"),
-    ("Chromium", "Chromium\\User Data"),
-    ("Microsoft Edge", "Microsoft\\Edge\\User Data"),
-    ("Brave", "BraveSoftware\\Brave-Browser\\User Data"),
-    ("Opera", "Opera Software\\Opera Stable"),
-    ("Vivaldi", "Vivaldi\\User Data"),
+const KNOWN_BROWSERS: &[KnownChromiumBrowser] = &[
+    KnownChromiumBrowser {
+        id: "chrome",
+        name: "Google Chrome",
+        dirs: &[(BaseDir::LocalAppData, "Google\\Chrome\\User Data")],
+    },
+    KnownChromiumBrowser {
+        id: "chromium",
+        name: "Chromium",
+        dirs: &[(BaseDir::LocalAppData, "Chromium\\User Data")],
+    },
+    KnownChromiumBrowser {
+        id: "edge",
+        name: "Microsoft Edge",
+        dirs: &[(BaseDir::LocalAppData, "Microsoft\\Edge\\User Data")],
+    },
+    KnownChromiumBrowser {
+        id: "brave",
+        name: "Brave",
+        dirs: &[(
+            BaseDir::LocalAppData,
+            "BraveSoftware\\Brave-Browser\\User Data",
+        )],
+    },
+    KnownChromiumBrowser {
+        id: "opera",
+        name: "Opera",
+        // Opera keeps its profile in the roaming profile, unlike the others.
+        dirs: &[(BaseDir::RoamingAppData, "Opera Software\\Opera Stable")],
+    },
+    KnownChromiumBrowser {
+        id: "vivaldi",
+        name: "Vivaldi",
+        dirs: &[(BaseDir::LocalAppData, "Vivaldi\\User Data")],
+    },
 ];
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-const KNOWN_BROWSERS: &[(&str, &str)] = &[];
+const KNOWN_BROWSERS: &[KnownChromiumBrowser] = &[];
 
-/// Discover Chromium-based browser installations on the system.
+/// Discover Chromium-based browser installations under the process
+/// environment's home directory.
 pub fn discover_installations() -> Vec<BrowserInstallation> {
+    match BrowserLocations::from_process_env() {
+        Some(locations) => discover_installations_in(&locations),
+        None => Vec::new(),
+    }
+}
+
+/// Discover Chromium-based browser installations under `locations`.
+///
+/// Only directories that exist and hold at least one profile with a cookie
+/// store are reported. Nothing is opened: profiles are recognised by
+/// directory listing and `stat` alone.
+pub fn discover_installations_in(locations: &BrowserLocations) -> Vec<BrowserInstallation> {
     let mut results = Vec::new();
 
-    for (name, rel_path) in KNOWN_BROWSERS {
-        if let Some(data_dir) = resolve_chromium_data_dir(rel_path) {
-            if data_dir.is_dir() {
-                let profiles = discover_chromium_profiles(&data_dir);
-                if !profiles.is_empty() {
-                    results.push(BrowserInstallation {
-                        family: BrowserFamily::Chromium,
-                        name: name.to_string(),
-                        data_dir,
-                        profiles,
-                    });
-                }
+    for browser in KNOWN_BROWSERS {
+        for (base, rel_path) in browser.dirs {
+            let data_dir = locations.resolve(*base, rel_path);
+            if !data_dir.is_dir() {
+                continue;
+            }
+            let profiles = discover_chromium_profiles(&data_dir);
+            if !profiles.is_empty() {
+                results.push(BrowserInstallation {
+                    id: browser.id.to_string(),
+                    family: BrowserFamily::Chromium,
+                    name: browser.name.to_string(),
+                    data_dir,
+                    profiles,
+                });
             }
         }
     }
 
     results
-}
-
-/// Resolve the full data directory path for a Chromium browser.
-fn resolve_chromium_data_dir(rel_path: &str) -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        // Linux: ~/.config/<rel_path>
-        let home = std::env::var_os("HOME")?;
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&home).join(".config"));
-        Some(config.join(rel_path))
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var_os("HOME")?;
-        Some(PathBuf::from(home).join("Library/Application Support").join(rel_path))
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let local_app_data = std::env::var_os("LOCALAPPDATA")?;
-        Some(PathBuf::from(local_app_data).join(rel_path))
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = rel_path;
-        None
-    }
 }
 
 /// Check if a Chromium profile directory has a Cookies database
@@ -868,6 +983,7 @@ fn discover_chromium_profiles(data_dir: &Path) -> Vec<BrowserProfileInfo> {
         profiles.push(BrowserProfileInfo {
             name: "Default".to_string(),
             path: default_dir,
+            is_default: true,
         });
     }
 
@@ -880,6 +996,7 @@ fn discover_chromium_profiles(data_dir: &Path) -> Vec<BrowserProfileInfo> {
                 profiles.push(BrowserProfileInfo {
                     name: name_str.to_string(),
                     path: entry.path(),
+                    is_default: false,
                 });
             }
         }
@@ -888,6 +1005,101 @@ fn discover_chromium_profiles(data_dir: &Path) -> Vec<BrowserProfileInfo> {
     // Sort by name for deterministic ordering
     profiles.sort_by(|a, b| a.name.cmp(&b.name));
     profiles
+}
+
+// ---------------------------------------------------------------------------
+// Profile identity (`Local State` / `Preferences`)
+// ---------------------------------------------------------------------------
+
+/// One profile's entry in `Local State` → `profile.info_cache`.
+///
+/// Chromium keeps a cache of every profile's attributes in the user-data
+/// directory's `Local State` JSON file, keyed by the profile directory name.
+/// The keys used here are written by `ProfileAttributesEntry`
+/// (<https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/profiles/profile_attributes_entry.cc>):
+/// `name` is the profile's display name and `user_name` the email of the
+/// account signed in to the browser (empty when signed out).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InfoCacheEntry {
+    /// The profile's display name (`name`).
+    pub display_name: Option<String>,
+    /// The signed-in browser account's email (`user_name`).
+    pub email: Option<String>,
+}
+
+/// Read `<data_dir>/Local State` and return its `profile.info_cache`
+/// entries keyed by profile directory name.
+///
+/// A file without `profile.info_cache` yields an empty map; a missing,
+/// oversized or malformed file is an error the caller reports.
+pub fn read_local_state_info_cache(
+    data_dir: &Path,
+) -> Result<BTreeMap<String, InfoCacheEntry>, MetadataError> {
+    let path = data_dir.join("Local State");
+    let local_state: serde_json::Value = read_metadata_json(&path)?;
+    let mut entries = BTreeMap::new();
+    let Some(cache) = local_state
+        .get("profile")
+        .and_then(|profile| profile.get("info_cache"))
+        .and_then(|cache| cache.as_object())
+    else {
+        return Ok(entries);
+    };
+    for (dir, info) in cache {
+        entries.insert(
+            dir.clone(),
+            InfoCacheEntry {
+                display_name: non_empty_str(info.get("name")),
+                email: non_empty_str(info.get("user_name")),
+            },
+        );
+    }
+    Ok(entries)
+}
+
+/// Identity fields read from a profile's `Preferences` file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreferencesIdentity {
+    /// `profile.name`: the profile's display name.
+    pub display_name: Option<String>,
+    /// Every distinct `account_info[].email`, in file order. The list is
+    /// maintained by Chromium's `AccountTrackerService`
+    /// (<https://source.chromium.org/chromium/chromium/src/+/main:components/signin/internal/identity_manager/account_tracker_service.cc>,
+    /// pref `account_info`); its first entry is the primary account.
+    pub account_emails: Vec<String>,
+}
+
+/// Read the identity fields of `<profile_dir>/Preferences`.
+///
+/// Absent keys yield empty fields; a missing, oversized or malformed file is
+/// an error the caller reports.
+pub fn read_preferences_identity(profile_dir: &Path) -> Result<PreferencesIdentity, MetadataError> {
+    let path = profile_dir.join("Preferences");
+    let preferences: serde_json::Value = read_metadata_json(&path)?;
+    let display_name =
+        non_empty_str(preferences.get("profile").and_then(|profile| profile.get("name")));
+    let mut account_emails: Vec<String> = Vec::new();
+    if let Some(accounts) = preferences.get("account_info").and_then(|a| a.as_array()) {
+        for email in accounts.iter().filter_map(|account| non_empty_str(account.get("email"))) {
+            if !account_emails.contains(&email) {
+                account_emails.push(email);
+            }
+        }
+    }
+    Ok(PreferencesIdentity {
+        display_name,
+        account_emails,
+    })
+}
+
+/// A JSON string value, trimmed, or `None` when absent, not a string, or
+/// blank.
+fn non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 // ---------------------------------------------------------------------------

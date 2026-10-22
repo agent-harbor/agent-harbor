@@ -31,7 +31,12 @@
 //!    begins `release=<id>`.
 //! 8. Capture the staged release as a private Remix and export it; the
 //!    export waits for the next approval.
-//! 9. Print `conformance-done`.
+//! 9. Activate the staged release, after approval; the result names the
+//!    new and the previous generation.
+//! 10. Roll back to the previous generation, after approval, in a plan
+//!     based on the generation that is active now.
+//! 11. Compose the release into a fresh workspace (no approval).
+//! 12. Print `conformance-done`.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -231,6 +236,44 @@ pub fn remix_plan(inv: &Invocation, ws: &str, release: &str) -> Plan {
     )
 }
 
+/// Step 9: activate the staged release.
+pub fn activate_plan(inv: &Invocation, release: &str) -> Plan {
+    inv.plan(
+        vec![Operation::new(OperationKind::GenerationActivate, release)],
+        &["system.generation:activate"],
+        vec![],
+    )
+}
+
+/// Step 10: roll back to `previous`, in a plan based on `current`, the
+/// generation the activation made active.
+pub fn rollback_plan(inv: &Invocation, current: &str, previous: &str) -> Plan {
+    let mut plan = inv.plan(
+        vec![Operation::new(OperationKind::GenerationRollback, previous)],
+        &["system.generation:rollback"],
+        vec![],
+    );
+    plan.base_generation = current.to_string();
+    plan
+}
+
+/// Step 11: compose the release into a new workspace of the fixture.
+pub fn compose_plan(inv: &Invocation, release: &str) -> Plan {
+    inv.plan(
+        vec![
+            Operation::new(OperationKind::RemixCompose, FIXTURE_PACKAGE)
+                .with_arg("releases", release),
+        ],
+        &["workspace.create:fixture"],
+        vec![],
+    )
+}
+
+/// The value of `key=` among the space-separated words of a result detail.
+fn detail_word<'a>(detail: &'a str, key: &str) -> Option<&'a str> {
+    detail.split(' ').find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
+}
+
 struct Driver<S: Read + Write> {
     client: ProviderClient<S>,
 }
@@ -256,6 +299,26 @@ impl<S: Read + Write> Driver<S> {
             ResponseBody::Refused(e) => Err(step(what, format!("execute refused: {e}"))),
             other => Err(step(what, format!("unexpected response {other:?}"))),
         }
+    }
+
+    /// Submit a plan that must wait for approval of exactly its operation
+    /// `index`, wait for the approval, and execute it.
+    fn run_approved(
+        &mut self,
+        plan: Plan,
+        index: u64,
+        approval_file: &std::path::Path,
+        what: &'static str,
+    ) -> Result<Vec<OpResult>, ScenarioError> {
+        let plan_id = match self.submit(plan)? {
+            ResponseBody::Submitted {
+                plan_id,
+                approval_required,
+            } if approval_required == [index] => plan_id,
+            other => return Err(step(what, format!("not held for approval: {other:?}"))),
+        };
+        let approval = wait_for_approval(approval_file, APPROVAL_WAIT)?;
+        self.execute(plan_id, Some(approval), what)
     }
 
     /// Submit a plan that must run without approval, and execute it.
@@ -384,22 +447,37 @@ pub fn run_agent_v1<S: Read + Write>(inv: &Invocation, stream: S) -> Result<(), 
     let approval = wait_for_approval(&inv.approval_file, APPROVAL_WAIT)?;
     let staged = d.execute(plan_id, Some(approval), "stage")?;
     // 8. Capture and export the staged release, the export after approval.
-    let release = staged[0]
-        .detail
-        .split(' ')
-        .next()
-        .and_then(|w| w.strip_prefix("release="))
+    let release = detail_word(&staged[0].detail, "release")
         .ok_or_else(|| step("stage", "the stage named no release"))?
         .to_string();
-    let plan_id = match d.submit(remix_plan(inv, &ws, &release))? {
-        ResponseBody::Submitted {
-            plan_id,
-            approval_required,
-        } if approval_required == [1] => plan_id,
-        other => return Err(step("remix", format!("not held for approval: {other:?}"))),
+    d.run_approved(
+        remix_plan(inv, &ws, &release),
+        1,
+        &inv.approval_file,
+        "remix",
+    )?;
+    // 9. Activate the staged release.
+    let activated = d.run_approved(
+        activate_plan(inv, &release),
+        0,
+        &inv.approval_file,
+        "activate",
+    )?;
+    let (Some(current), Some(previous)) = (
+        detail_word(&activated[0].detail, "generation"),
+        detail_word(&activated[0].detail, "previous"),
+    ) else {
+        return Err(step("activate", "the activation named no generations"));
     };
-    let approval = wait_for_approval(&inv.approval_file, APPROVAL_WAIT)?;
-    d.execute(plan_id, Some(approval), "remix")?;
+    // 10. Roll back to the previous generation.
+    d.run_approved(
+        rollback_plan(inv, current, previous),
+        0,
+        &inv.approval_file,
+        "rollback",
+    )?;
+    // 11. Compose the release into a fresh workspace.
+    d.run(compose_plan(inv, &release), "compose")?;
     Ok(())
 }
 
@@ -484,6 +562,9 @@ mod tests {
             escape_plan(&inv, "w1"),
             stage_plan(&inv, "w1", vec![[1; 32], [2; 32]]),
             remix_plan(&inv, "w1", "fixture-release-1"),
+            activate_plan(&inv, "fixture-release-1"),
+            rollback_plan(&inv, "gen-2", "gen-1"),
+            compose_plan(&inv, "fixture-release-1"),
         ] {
             let mut needed = Vec::new();
             for op in &plan.operations {
@@ -495,8 +576,21 @@ mod tests {
             );
             assert_eq!(plan.session_id, "s1-ab");
             assert_eq!(plan.intent_id, [7; 32]);
-            assert_eq!(plan.base_generation, "gen-1");
+            if plan.operations[0].kind != OperationKind::GenerationRollback {
+                assert_eq!(plan.base_generation, "gen-1");
+            }
         }
+        // The rollback is based on the generation the activation made
+        // active, and targets the one before it.
+        let rollback = rollback_plan(&inv, "gen-2", "gen-1");
+        assert_eq!(rollback.base_generation, "gen-2");
+        assert_eq!(rollback.operations[0].target, "gen-1");
+        assert_eq!(
+            detail_word("generation=gen-2 previous=gen-1", "previous"),
+            Some("gen-1")
+        );
+        assert_eq!(detail_word("release=r1 prefix=p", "release"), Some("r1"));
+        assert_eq!(detail_word("releases=r1", "release"), None);
     }
 
     #[test]

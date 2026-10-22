@@ -990,6 +990,18 @@ On start the service prints
 `[llm-api-proxy] serve-remote listening on ADDR ca_sha256=HEX`; `rotate-ca`
 prints the new fingerprint and `rotated_at`.
 
+☐ **Planned: held rotating logins.** The service will serve Codex ChatGPT and
+Grok OIDC logins that the proxy host holds, refreshing them itself and
+injecting the current access token per request. For that it intercepts the
+agents' token endpoint hosts (`auth.openai.com`, `auth.x.ai`, which join the
+route table and the CA's name constraints): a refresh grant carrying the
+device's placeholder refresh token is answered by the proxy and never
+forwarded, the issuer's discovery document is forwarded without credentials,
+and everything else on those hosts is refused (`403`
+`remote_proxy_auth_host_refused`). The capture-session `201` answer gains a
+`placeholder` descriptor, and the registration gains `held_accounts`
+([Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)).
+
 ### Remote-mode launch (device relay)
 
 When a launch is in remote mode ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)

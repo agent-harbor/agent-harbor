@@ -163,6 +163,47 @@ interface SessionMetadata {
 }
 ```
 
+### Tool parts
+
+The interface above predates OpenCode's current storage. OpenCode 1.1.x
+writes one JSON file per message part (`storage/part/<messageID>/prt_*.json`),
+and current OpenCode keeps the same part JSON in the `data` column of the
+`part` table of `opencode.db`. A tool call is one part of `type: "tool"`
+that OpenCode rewrites in place as the call runs
+([`message-v2.ts`](https://github.com/sst/opencode/blob/dev/packages/opencode/src/session/message-v2.ts)):
+
+```json
+{
+  "type": "tool",
+  "tool": "bash",
+  "callID": "call_…",
+  "state": {
+    "status": "completed",
+    "input": { "command": "ls" },
+    "output": "…",
+    "title": "",
+    "metadata": {},
+    "time": { "start": 0, "end": 0 }
+  }
+}
+```
+
+`state.status` moves from `pending` to `running` and then to `completed` or
+`error`. Every state keeps `input`; only `completed` has `output`, and
+`error` holds the failure message in `error` instead.
+
+Agent Harbor's reader (`session_watchers/opencode.rs`), for both layouts,
+emits the call (`ToolUse`) when the part runs and the result (`ToolResult`)
+when it completes or fails, once each, and both when it first sees the part
+already finished, which a one-shot read always does. Both carry the
+part's `callID` as their tool ID, so the conversion pairs them. Until FSA2
+round C the reader named the result `<tool>:<callID>`, so no result paired
+with its call and every tool output was lost from a conversion; the import
+audit reported them as `orphan-tool-result` (80 on one host), and a round
+trip through Agent Harbor's own OpenCode writer reproduced it. The 1.1.x
+watcher also remembered a part as seen once its call was emitted, so a live
+watcher never delivered the result of a call it had seen running.
+
 ## Storage Migration: JSON Storage and SQLite Stores
 
 Since 1.1 OpenCode keeps its data under `~/.local/share/opencode`

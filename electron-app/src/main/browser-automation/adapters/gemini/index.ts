@@ -35,7 +35,11 @@
 import type { Frame } from 'playwright';
 import { extractGeminiDomTurns, normalizeGeminiDomTurns } from '../../chat-history/gemini-dom.js';
 import type { NormalizedTurn } from '../../chat-history/markdown.js';
-import { listGeminiConversationsWithStatus, mergeGeminiConversationTimes } from './history-rpc.js';
+import {
+  listGeminiConversationsWithStatus,
+  mergeGeminiConversationTimes,
+  type GeminiConversationListing,
+} from './history-rpc.js';
 import { classifyGeminiLoginHost, classifyGeminiLoginPage } from './login-check.js';
 import { ChatServiceAdapter, MessageRole, ChatSession } from '../base-adapter.js';
 import type { Selector, SelectorBuilder } from '../selector.js';
@@ -1251,6 +1255,18 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
    * @param options - Optional listing options (`limit`)
    */
   async listThreads(frame: Frame, options?: ListChatsOptions): Promise<ChatSummary[]> {
+    return (await this.listThreadsWithListing(frame, options)).threads;
+  }
+
+  /**
+   * {@link listThreads}, also returning the `MaZiqc` listing's own status, so
+   * the chat-history sync can tell a listing followed to its end from a
+   * sidebar-only or cut one (`specs/Chat-History-Sync-State.md` §5.4).
+   */
+  async listThreadsWithListing(
+    frame: Frame,
+    options?: ListChatsOptions,
+  ): Promise<{ threads: ChatSummary[]; listing: GeminiConversationListing }> {
     await this.revealHistorySidebar(frame).catch(() => undefined);
 
     const targetLimit = options?.limit && options.limit > 0 ? options.limit : 2000;
@@ -1376,14 +1392,18 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
 
     // The sidebar shows no dates; the web app's own listing RPC has each
     // conversation's last-activity time (see ./history-rpc.ts).
-    const rpc = await listGeminiConversationsWithStatus(frame, targetLimit).catch(() => ({
+    const rpc: GeminiConversationListing = await listGeminiConversationsWithStatus(
+      frame,
+      targetLimit,
+    ).catch(() => ({
       answered: false,
       items: [],
+      complete: false,
     }));
     const rpcListed = rpc.items;
 
     if (scraped.length === 0 && rpcListed.length > 0) {
-      return mergeGeminiConversationTimes([], rpcListed, options?.limit);
+      return { threads: mergeGeminiConversationTimes([], rpcListed, options?.limit), listing: rpc };
     }
 
     // The listing RPC answered "no conversations". That is an empty account
@@ -1391,7 +1411,7 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     // empty sidebar, so callers that act on an empty list (the backfill)
     // re-check the login before reporting it (chat-history/backfill.ts).
     if (scraped.length === 0 && rpc.answered) {
-      return [];
+      return { threads: [], listing: rpc };
     }
 
     if (scraped.length === 0) {
@@ -1451,11 +1471,14 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       );
     }
 
-    return mergeGeminiConversationTimes(
-      this.finalizeThreadSummaries(scraped, options),
-      rpcListed,
-      options?.limit,
-    );
+    return {
+      threads: mergeGeminiConversationTimes(
+        this.finalizeThreadSummaries(scraped, options),
+        rpcListed,
+        options?.limit,
+      ),
+      listing: rpc,
+    };
   }
 
   /**

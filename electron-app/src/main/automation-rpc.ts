@@ -111,6 +111,12 @@ import {
   MAX_REQUEST_SPACING_MS,
   type ListingSource,
   type ThrottleStop,
+  fetchConversationReads,
+  listEnvelopePage,
+  SyncSession,
+  type EnvelopePage,
+  type FetchItem,
+  type FetchResult,
 } from './browser-automation/chat-history/backfill';
 
 // ============================================================================
@@ -678,6 +684,13 @@ function defaultAutomationExit(code: number): void {
 export class AutomationRpcServer {
   private sessions: Map<string, AutomationSession> = new Map();
   private browserInstances: Map<string, BrowserAutomationInstance> = new Map();
+  /**
+   * Chat-history sync host sessions, one per `(provider, profilePath)`: the
+   * page and paced queue every `listConversationEnvelopes` and
+   * `fetchConversations` request of a sweep shares
+   * (`specs/Chat-History-Sync-State.md` §5 "One host per sweep").
+   */
+  private syncSessions: Map<string, Promise<ChatHistorySyncHost>> = new Map();
   private cdpBrowser: Browser | null = null;
   private readline: Interface | null = null;
   private isShuttingDown = false;
@@ -722,6 +735,8 @@ export class AutomationRpcServer {
       ['listThreads', this.handleListThreads.bind(this)],
       ['getThread', this.handleGetThread.bind(this)],
       ['backfillThreads', this.handleBackfillThreads.bind(this)],
+      ['listConversationEnvelopes', this.handleListConversationEnvelopes.bind(this)],
+      ['fetchConversations', this.handleFetchConversations.bind(this)],
       ['setupBrowserOpen', params => this.runSetupCall(() => this.setupBrowsers.open(params))],
       ['setupBrowserAct', params => this.runSetupCall(() => this.setupBrowsers.act(params))],
       ['setupBrowserClose', params => this.runSetupCall(() => this.setupBrowsers.close(params))],
@@ -1624,11 +1639,7 @@ export class AutomationRpcServer {
       const frame = page.mainFrame();
 
       const authInfo = await this.requireAuthenticated(adapter, frame, req.provider);
-      // The login check's username may be a bare email or a label that
-      // contains one (Gemini: "Alex Example (alex.example@example.test)").
-      let accountEmail: string | undefined = authInfo.username
-        ?.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0]
-        ?.toLowerCase();
+      let accountEmail = emailInLoginLabel(authInfo.username);
 
       const ctx: BackfillContext = {
         frame,
@@ -1659,43 +1670,13 @@ export class AutomationRpcServer {
             break;
         }
       } catch (e) {
-        // The CLI decides the sweep outcome from the JSON-RPC code
-        // (specs/Encrypted-Chat-History-Database.md §6.5).
-        if (e instanceof BackfillNotAuthenticatedError) {
-          throw new RpcError(
-            JsonRpcErrorCode.AuthenticationFailed,
-            `${e.message}. Run 'ah desktop login-session --service ${req.provider}' to sign in. (url=${frame.url()})`,
-            { provider: req.provider, loginStatus: { status: e.loginStatus }, listing: e.listing },
-          );
-        }
-        if (e instanceof BackfillListingError) {
-          throw new RpcError(JsonRpcErrorCode.InternalError, `${e.message} (url=${frame.url()})`, {
-            provider: req.provider,
-            loginStatus: { status: e.loginStatus },
-          });
-        }
-        throw e;
+        throw this.backfillRpcError(e, req.provider, frame);
       }
       accountEmail = result.accountEmail ?? accountEmail;
 
       // Gemini exposes the signed-in account only in the page chrome.
       if (!accountEmail && req.provider === 'gemini') {
-        accountEmail = await frame
-          .evaluate(() => {
-            const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
-            // The account control's tag has changed across UI revisions
-            // (<button>, then <a>), so match the label on any element.
-            const candidates = Array.from(
-              document.querySelectorAll('[aria-label*="Google Account"], [data-email]'),
-            );
-            for (const el of candidates) {
-              const attr = el.getAttribute('data-email') || el.getAttribute('aria-label') || '';
-              const m = attr.match(emailRegex);
-              if (m) return m[0].toLowerCase();
-            }
-            return undefined;
-          })
-          .catch(() => undefined);
+        accountEmail = await this.geminiAccountEmailFromPage(frame);
       }
 
       return {
@@ -1713,6 +1694,291 @@ export class AutomationRpcServer {
     } finally {
       await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
     }
+  }
+
+  /**
+   * The JSON-RPC error of a failed backfill or sync call. The CLI decides
+   * the sweep outcome from the code (specs/Encrypted-Chat-History-Database.md
+   * §6.5): -32003 for a signed-out page, -32603 for a failed listing.
+   */
+  private backfillRpcError(e: unknown, provider: ProviderType, frame: Frame): unknown {
+    if (e instanceof BackfillNotAuthenticatedError) {
+      return new RpcError(
+        JsonRpcErrorCode.AuthenticationFailed,
+        `${e.message}. Run 'ah desktop login-session --service ${provider}' to sign in. (url=${frame.url()})`,
+        { provider, loginStatus: { status: e.loginStatus }, listing: e.listing },
+      );
+    }
+    if (e instanceof BackfillListingError) {
+      return new RpcError(JsonRpcErrorCode.InternalError, `${e.message} (url=${frame.url()})`, {
+        provider,
+        loginStatus: { status: e.loginStatus },
+      });
+    }
+    return e;
+  }
+
+  /** Gemini exposes the signed-in account only in the page chrome. */
+  private async geminiAccountEmailFromPage(frame: Frame): Promise<string | undefined> {
+    return frame
+      .evaluate(() => {
+        const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
+        // The account control's tag has changed across UI revisions
+        // (<button>, then <a>), so match the label on any element.
+        const candidates = Array.from(
+          document.querySelectorAll('[aria-label*="Google Account"], [data-email]'),
+        );
+        for (const el of candidates) {
+          const attr = el.getAttribute('data-email') || el.getAttribute('aria-label') || '';
+          const m = attr.match(emailRegex);
+          if (m) return m[0].toLowerCase();
+        }
+        return undefined;
+      })
+      .catch(() => undefined);
+  }
+
+  /**
+   * The sync host session of `(provider, profilePath)`, opened on its first
+   * request: one browser instance and page, checked signed in once, and one
+   * paced queue for every request of the sweep
+   * (`specs/Chat-History-Sync-State.md` §5 "One host per sweep"). A session
+   * whose browser instance went away is opened again.
+   */
+  private async syncSessionFor(
+    req: { provider: ProviderType; profilePath: string } & SyncPacingParams,
+    timeoutMs: number,
+  ): Promise<ChatHistorySyncHost> {
+    const key = `${req.provider}\u0000${req.profilePath}`;
+    const existing = this.syncSessions.get(key);
+    if (existing) {
+      const host = await existing.catch(() => undefined);
+      if (host && this.browserInstances.has(host.instanceId)) return host;
+      this.syncSessions.delete(key);
+    }
+    const created = this.openSyncSession(req, timeoutMs);
+    this.syncSessions.set(key, created);
+    try {
+      return await created;
+    } catch (e) {
+      this.syncSessions.delete(key);
+      throw e;
+    }
+  }
+
+  private async openSyncSession(
+    req: { provider: ProviderType; profilePath: string } & SyncPacingParams,
+    timeoutMs: number,
+  ): Promise<ChatHistorySyncHost> {
+    const adapter = this.createAdapter(req.provider);
+    const instance = await this.openBrowserAutomationInstance(req.profilePath, {
+      closeOnTimeout: false,
+      headless: true,
+      startUrl: providerUrlFor(req.provider),
+      timeout: timeoutMs,
+      width: 1600,
+      height: 1000,
+    });
+    try {
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      this.defeatBackgroundThrottling(instance, page);
+      await preparePageForProviderChecks(page, timeoutMs);
+      const frame = page.mainFrame();
+      const authInfo = await this.requireAuthenticated(adapter, frame, req.provider);
+      const ctx: BackfillContext = {
+        frame,
+        page,
+        adapter,
+        // The sync never cuts a listing or a read batch at a count (§5.6).
+        maxThreads: Number.MAX_SAFE_INTEGER,
+        skip: new Set<string>(),
+        checkLogin: () => this.pollLoginStatus(adapter, frame),
+        log: line => this.stdio.writeDiagnostic(line),
+        requestSpacingMs: req.requestSpacingMs,
+        throttledEarlier: req.throttledEarlier,
+      };
+      const session = new SyncSession(ctx, req.provider);
+      session.loginEmail = emailInLoginLabel(authInfo.username);
+      if (!session.loginEmail && req.provider === 'gemini') {
+        session.loginEmail = await this.geminiAccountEmailFromPage(frame);
+      }
+      return { instanceId: instance.id, session };
+    } catch (e) {
+      await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
+      throw e;
+    }
+  }
+
+  /** The time budget of one sync request (as `backfillThreads` computes it, §6.6). */
+  private static syncRequestBudget(timeoutSecs: number | undefined): {
+    timeoutMs: number;
+    deadlineMs: number;
+  } {
+    const startedAt = Date.now();
+    const timeoutMs = Math.max(30000, (timeoutSecs ?? 600) * 1000);
+    return {
+      timeoutMs,
+      deadlineMs: startedAt + timeoutMs - Math.min(45_000, Math.floor(timeoutMs / 3)),
+    };
+  }
+
+  /**
+   * One page of one conversation listing (`listConversationEnvelopes`,
+   * `specs/Chat-History-Sync-State.md` §5.7). The first request of a sweep
+   * (no `context`) also returns the contexts to list.
+   */
+  private async handleListConversationEnvelopes(
+    params: unknown,
+  ): Promise<{ provider: string } & EnvelopePage> {
+    const req = this.validateListConversationEnvelopesRequest(params);
+    const { timeoutMs, deadlineMs } = AutomationRpcServer.syncRequestBudget(req.timeout);
+    const host = await this.syncSessionFor(req, timeoutMs);
+    host.session.beginRequest({ deadlineMs, throttledEarlier: req.throttledEarlier });
+    try {
+      const page = await listEnvelopePage(host.session, {
+        context: req.context,
+        archived: req.archived,
+        pageCursor: req.pageCursor,
+      });
+      return {
+        provider: req.provider,
+        ...page,
+        accountEmail: page.accountEmail ?? host.session.loginEmail,
+      };
+    } catch (e) {
+      throw this.backfillRpcError(e, req.provider, host.session.ctx.frame);
+    }
+  }
+
+  /**
+   * Read the requested conversations (`fetchConversations`,
+   * `specs/Chat-History-Sync-State.md` §5.5, §5.7); lists nothing. Answers
+   * only once every read finished or failed.
+   */
+  private async handleFetchConversations(
+    params: unknown,
+  ): Promise<{ provider: string } & FetchResult> {
+    const req = this.validateFetchConversationsRequest(params);
+    const { timeoutMs, deadlineMs } = AutomationRpcServer.syncRequestBudget(req.timeout);
+    const host = await this.syncSessionFor(req, timeoutMs);
+    host.session.beginRequest({ deadlineMs, throttledEarlier: req.throttledEarlier });
+    try {
+      return { provider: req.provider, ...(await fetchConversationReads(host.session, req.items)) };
+    } catch (e) {
+      throw this.backfillRpcError(e, req.provider, host.session.ctx.frame);
+    }
+  }
+
+  /** `requestSpacingMs` and `throttledEarlier` of a backfill or sync request (§6.6). */
+  private validatePacingParams(obj: Record<string, unknown>): SyncPacingParams {
+    let requestSpacingMs: number | undefined;
+    if (obj.requestSpacingMs !== undefined) {
+      if (
+        typeof obj.requestSpacingMs !== 'number' ||
+        !Number.isInteger(obj.requestSpacingMs) ||
+        obj.requestSpacingMs < 0 ||
+        obj.requestSpacingMs > MAX_REQUEST_SPACING_MS
+      ) {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          `requestSpacingMs must be an integer from 0 to ${MAX_REQUEST_SPACING_MS}`,
+        );
+      }
+      requestSpacingMs = obj.requestSpacingMs;
+    }
+    let throttledEarlier: boolean | undefined;
+    if (obj.throttledEarlier !== undefined) {
+      if (typeof obj.throttledEarlier !== 'boolean') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'throttledEarlier must be a boolean');
+      }
+      throttledEarlier = obj.throttledEarlier;
+    }
+    return { requestSpacingMs, throttledEarlier };
+  }
+
+  /** An optional non-empty string param of at most 4096 characters. */
+  private static optionalStringParam(
+    obj: Record<string, unknown>,
+    name: string,
+  ): string | undefined {
+    const value = obj[name];
+    if (value === undefined) return undefined;
+    if (typeof value !== 'string' || value === '' || value.length > 4096) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `${name} must be a non-empty string of at most 4096 characters`,
+      );
+    }
+    return value;
+  }
+
+  private validateListConversationEnvelopesRequest(params: unknown): {
+    provider: ProviderType;
+    profilePath: string;
+    timeout?: number;
+    context?: string;
+    archived?: boolean;
+    pageCursor?: string;
+  } & SyncPacingParams {
+    const base = this.validateThreadsRequest(params, 'listConversationEnvelopes', false);
+    const obj = params as Record<string, unknown>;
+    const context = AutomationRpcServer.optionalStringParam(obj, 'context');
+    const pageCursor = AutomationRpcServer.optionalStringParam(obj, 'pageCursor');
+    if (obj.archived !== undefined && typeof obj.archived !== 'boolean') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'archived must be a boolean');
+    }
+    // ChatGPT pages by offset: the cursor is the offset the host handed out.
+    if (base.provider === 'chatgpt' && pageCursor !== undefined && !/^\d{1,9}$/.test(pageCursor)) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        'pageCursor must be a cursor returned by a previous listConversationEnvelopes',
+      );
+    }
+    return {
+      ...base,
+      ...this.validatePacingParams(obj),
+      context,
+      archived: obj.archived as boolean | undefined,
+      pageCursor,
+    };
+  }
+
+  private validateFetchConversationsRequest(params: unknown): {
+    provider: ProviderType;
+    profilePath: string;
+    timeout?: number;
+    items: FetchItem[];
+  } & SyncPacingParams {
+    const base = this.validateThreadsRequest(params, 'fetchConversations', false);
+    const obj = params as Record<string, unknown>;
+    const isId = (v: unknown): v is string =>
+      typeof v === 'string' && v.trim() !== '' && v.length <= 4096;
+    if (!Array.isArray(obj.items) || obj.items.length === 0 || obj.items.length > 1000) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        'items must be an array of 1 to 1000 conversations',
+      );
+    }
+    const items: FetchItem[] = obj.items.map((raw: unknown) => {
+      const item = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
+      if (
+        !isId(item.id) ||
+        (item.accountContext !== undefined && !isId(item.accountContext)) ||
+        (item.otherContexts !== undefined &&
+          (!Array.isArray(item.otherContexts) || !item.otherContexts.every(isId)))
+      ) {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'each item needs a non-empty id, and accountContext / otherContexts must be non-empty strings',
+        );
+      }
+      return {
+        id: item.id,
+        accountContext: item.accountContext as string | undefined,
+        otherContexts: item.otherContexts as string[] | undefined,
+      };
+    });
+    return { ...base, ...this.validatePacingParams(obj), items };
   }
 
   private validateBackfillThreadsRequest(params: unknown): {
@@ -1740,29 +2006,7 @@ export class AutomationRpcServer {
       skipSessionIds = obj.skipSessionIds as string[];
     }
     // §6.6: the least time between two request starts, in milliseconds.
-    let requestSpacingMs: number | undefined;
-    if (obj.requestSpacingMs !== undefined) {
-      if (
-        typeof obj.requestSpacingMs !== 'number' ||
-        !Number.isInteger(obj.requestSpacingMs) ||
-        obj.requestSpacingMs < 0 ||
-        obj.requestSpacingMs > MAX_REQUEST_SPACING_MS
-      ) {
-        throw new RpcError(
-          JsonRpcErrorCode.InvalidParams,
-          `requestSpacingMs must be an integer from 0 to ${MAX_REQUEST_SPACING_MS}`,
-        );
-      }
-      requestSpacingMs = obj.requestSpacingMs;
-    }
-    let throttledEarlier: boolean | undefined;
-    if (obj.throttledEarlier !== undefined) {
-      if (typeof obj.throttledEarlier !== 'boolean') {
-        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'throttledEarlier must be a boolean');
-      }
-      throttledEarlier = obj.throttledEarlier;
-    }
-    return { ...base, skipSessionIds, requestSpacingMs, throttledEarlier };
+    return { ...base, skipSessionIds, ...this.validatePacingParams(obj) };
   }
 
   /**
@@ -3839,6 +4083,9 @@ export class AutomationRpcServer {
       console.error('[AutomationRpcServer] Error closing setup windows:', error);
     });
 
+    // The sync sessions' browser instances are closed with the others below.
+    this.syncSessions.clear();
+
     // Close all sessions
     const sessionIds = Array.from(this.sessions.keys());
     for (const sessionId of sessionIds) {
@@ -5113,6 +5360,26 @@ function validateManagedPath(
   const realCandidatePath = realpathSync(candidatePath);
   assertPathWithin(realManagedRoot, realCandidatePath, options.label);
   return candidatePath;
+}
+
+/** The pacing parameters of a backfill or sync request (§6.6). */
+interface SyncPacingParams {
+  requestSpacingMs?: number;
+  throttledEarlier?: boolean;
+}
+
+/** One chat-history sync host session (see `AutomationRpcServer.syncSessions`). */
+interface ChatHistorySyncHost {
+  instanceId: string;
+  session: SyncSession;
+}
+
+/**
+ * The email in a login check's username, lowercased. It may be a bare email
+ * or a label that contains one (Gemini: "Alex Example (alex.example@example.test)").
+ */
+function emailInLoginLabel(username: string | undefined): string | undefined {
+  return username?.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0]?.toLowerCase();
 }
 
 function providerUrlFor(provider: ProviderType): string {
