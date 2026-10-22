@@ -5188,12 +5188,19 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
 "permitted_dns": [...], "permitted_ip": [...], "excluded_dns": [...],
 "excluded_ip": [...] } }` (unknown fields refused, so no key can be sent).
   The proxy pushes it at start and after every CA rotation; one report per
-  organization, replaced by each push. ☐ Planned: an optional
-  `held_accounts` array, `[{ "agent", "account", "holder_device", "since",
-"state", "state_changed_at" }]` with `state` one of `ok`, `refreshing`,
-  `refresh_unavailable`, `needs_login`, `reuse_detected`: the rotating
-  logins the proxy host holds, names and states only, pushed again whenever
-  the set or a state changes
+  organization, replaced by each push. Optional, when the proxy serves a
+  credential store of an enrolled vault device: `vault_device` (that
+  device's vault id, 32 lowercase hex), `vault_fingerprint` (lowercase hex
+  SHA-256 of the vault's identity Ed25519 public key, which every device of
+  the vault shares) and `held_accounts`, `[{ "agent", "account",
+  "holder_device", "since", "state", "state_changed_at" }]` (at most 512)
+  with `state` one of `ok`, `refreshing`, `refresh_unavailable`,
+  `needs_login`, `reuse_detected`: the rotating logins the proxy host
+  holds, names and states only (never a token or a token hash), pushed
+  again whenever the set or a state changes. `held_accounts` without
+  `vault_device` and `vault_fingerprint` is refused. A device hands its
+  rotating logins to `vault_device` and compares `held_accounts` names with
+  its own accounts only when `vault_fingerprint` is its own vault's
   ([Remote-LLM-Proxy.md § Sync of held logins](../Remote-LLM-Proxy.md#sync-of-held-logins)).
 - `GET /api/v1/llm-proxy/registration` (user session) → `200`
   `LlmProxyRegistration` (the pushed fields plus `updated_at`), `404` when no

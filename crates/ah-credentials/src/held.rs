@@ -460,6 +460,14 @@ pub enum RefreshJournal {
     Received {
         /// When the answer arrived (Grok's `expires_at` counts from it).
         received_at: DateTime<Utc>,
+        /// SHA-256 of the refresh token the answered grant presented. The
+        /// answer is merged only over that login (or over the login it
+        /// already produced): a login replaced since, by `ah credentials
+        /// reauth` or a new custody, starts a new token family that a stale
+        /// answer must never overwrite. Empty in a journal written before the
+        /// field existed, which is committed as before.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        presented_refresh_token_sha256: String,
         /// The token fields of the answer.
         response: TokenResponse,
     },
@@ -969,20 +977,41 @@ pub async fn refresh_held_login(
     {
         Some(RefreshJournal::Received {
             received_at,
+            presented_refresh_token_sha256,
             response,
         }) => {
             let stored = read_stored(config, account).await?;
             let shape = shape_of(account, &stored)?;
-            let payload = commit(config, account, &shape, &stored, &response, received_at).await?;
-            tracing::info!(
-                agent = account.agent.cli_arg(),
-                account = %account.name,
-                "recovered a held login refresh from its received journal"
-            );
-            return Ok(RefreshReport {
-                outcome: RefreshOutcome::Recovered,
-                payload,
-            });
+            if !received_journal_applies(
+                &shape,
+                &stored,
+                &presented_refresh_token_sha256,
+                &response,
+            ) {
+                // The login was replaced after this answer arrived: the
+                // answer belongs to the old token family. Drop it, never
+                // merge it over the new login.
+                remove_journal(config, account)
+                    .await
+                    .map_err(store_error("cannot remove a superseded refresh journal"))?;
+                tracing::info!(
+                    agent = account.agent.cli_arg(),
+                    account = %account.name,
+                    "dropped a received refresh journal of a replaced login"
+                );
+            } else {
+                let payload =
+                    commit(config, account, &shape, &stored, &response, received_at).await?;
+                tracing::info!(
+                    agent = account.agent.cli_arg(),
+                    account = %account.name,
+                    "recovered a held login refresh from its received journal"
+                );
+                return Ok(RefreshReport {
+                    outcome: RefreshOutcome::Recovered,
+                    payload,
+                });
+            }
         }
         Some(RefreshJournal::Sent {
             presented_refresh_token_sha256,
@@ -1137,6 +1166,7 @@ async fn exchange(
         account,
         &RefreshJournal::Received {
             received_at,
+            presented_refresh_token_sha256: refresh_token_sha.to_string(),
             response: response.clone(),
         },
     )
@@ -1147,6 +1177,31 @@ async fn exchange(
         ExchangeError::AfterSend("cannot write the received journal".into())
     })?;
     Ok((received_at, response))
+}
+
+/// Whether a `received` journal's answer belongs to the stored login: the
+/// stored refresh token is the one the answered grant presented, or the one
+/// the answer itself issued (the commit already landed). A journal without
+/// the presented hash (written before it was recorded) is committed as
+/// before. Anything else means the login was replaced since (`ah credentials
+/// reauth`, a new custody), and the stale answer must not be merged over it.
+fn received_journal_applies(
+    shape: &HeldLoginShape,
+    stored: &Value,
+    presented_refresh_token_sha256: &str,
+    response: &TokenResponse,
+) -> bool {
+    if presented_refresh_token_sha256.is_empty() {
+        return true;
+    }
+    let Some(stored_sha) = shape.refresh_token(stored).map(sha256_hex) else {
+        return false;
+    };
+    stored_sha == presented_refresh_token_sha256
+        || response
+            .refresh_token
+            .as_deref()
+            .is_some_and(|issued| sha256_hex(issued) == stored_sha)
 }
 
 /// Read the key file of a held login.

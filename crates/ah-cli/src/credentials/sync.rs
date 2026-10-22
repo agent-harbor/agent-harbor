@@ -28,6 +28,9 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 use crate::config::ConfigResult;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::credentials::custody;
 use crate::credentials::vault_bridge;
 use crate::credentials::vault_unlock;
 use crate::login::session::SessionStore;
@@ -134,14 +137,24 @@ pub async fn run_sync_command(
     let mut skipped_profiles: Vec<String> = Vec::new();
     if pushes {
         if vault.is_unlocked() {
-            bridge = vault_bridge::reconcile_registry_into_vault(
+            let (skip, handed_over) = hand_over_held_logins(
+                config,
+                credentials_config,
+                &mut vault,
+                &args,
+                passphrase.as_deref(),
+            )
+            .await?;
+            bridge = vault_bridge::reconcile_registry_into_vault_except(
                 &mut vault,
                 credentials_config,
                 passphrase.as_deref(),
                 args.include_rotating,
+                &skip,
             )
             .await
             .context("seal registry credentials into the vault before pushing")?;
+            bridge.sealed.extend(handed_over);
             let bp_report = agent_browser_profiles::resolve_base_dir()
                 .map_err(|e| {
                     format!("browser profiles: cannot resolve the profiles directory: {e}")
@@ -206,11 +219,227 @@ pub async fn run_sync_command(
         bridge.skipped.extend(materialized.skipped);
         bridge.warnings.extend(materialized.warnings);
         bridge.unchanged.extend(materialized.unchanged);
+
+        let handovers =
+            take_handovers(&client, credentials_config, &mut vault, &report.pulled).await?;
+        bridge.materialized.extend(handovers.taken);
+        bridge.skipped.extend(handovers.skipped);
+        bridge.warnings.extend(handovers.warnings);
+        if let Some(error) = handovers.failure {
+            vault.lock();
+            print_report(&report, Some(&bridge), &server, args.json, "sync")?;
+            return Err(error);
+        }
     }
     vault.lock();
 
     print_report(&report, Some(&bridge), &server, args.json, "sync")?;
     ensure_no_skipped_profiles(&skipped_profiles)
+}
+
+/// The push side of single-holder custody (`specs/Remote-LLM-Proxy.md`
+/// § How a login reaches the proxy host, § Sync of held logins), run before
+/// the registry is sealed:
+///
+/// - only when this device has a Codex or Grok login that could be sealed is
+///   the server's proxy registration read;
+/// - a live copy of an account the proxy holds (within this vault) fails the
+///   push with `credential_held_by_llm_proxy` before anything changes;
+/// - when the registration names a proxy store of this vault on another
+///   device, each Codex ChatGPT / Grok OIDC login that would be sealed is
+///   handed over to it instead (sealed to that device, tombstone, copies
+///   retired);
+/// - when the registration cannot be read, those logins are not sealed.
+///
+/// Returns the accounts the reconcile must skip (with the reason) and the
+/// labels handed over.
+async fn hand_over_held_logins(
+    config: &ConfigResult,
+    credentials_config: &CredentialsConfig,
+    vault: &mut Vault,
+    args: &SyncArgs,
+    passphrase: Option<&str>,
+) -> Result<(BTreeMap<(String, String), String>, Vec<String>)> {
+    let mut skip = BTreeMap::new();
+    let registry = ah_credentials::storage::load_registry(credentials_config)
+        .await
+        .context("load the credential registry")?;
+    let this_device = ah_credentials::held::this_host_device_id(credentials_config);
+    let mut candidates = Vec::new();
+    for account in &registry.accounts {
+        if !custody::holdable_agent(account.agent)
+            || account.status == ah_credentials::AccountStatus::Retired
+            || (account.holder.is_some()
+                && !ah_credentials::held::is_held_by(account, this_device.as_deref()))
+        {
+            continue;
+        }
+        let holdable = ah_credentials::storage::read_account_credentials(
+            credentials_config,
+            account,
+            passphrase,
+        )
+        .await
+        .is_ok_and(|payload| custody::holdable_login(account.agent, &payload));
+        if holdable {
+            candidates.push(account.clone());
+        }
+    }
+    if candidates.is_empty() {
+        return Ok((skip, Vec::new()));
+    }
+    let registration = match custody::read_registration(args.server.as_deref(), config).await {
+        Ok(Some(registration)) => registration,
+        Ok(None) => return Ok((skip, Vec::new())),
+        Err(error) => {
+            for account in &candidates {
+                if account.holder.is_none() {
+                    skip.insert(
+                        custody::key_of(account),
+                        format!(
+                            "rotating login not sealed: cannot read the LLM proxy registration \
+                             to check who holds it ({error:#})"
+                        ),
+                    );
+                }
+            }
+            return Ok((skip, Vec::new()));
+        }
+    };
+    let roster = vault.read_devices().context("read the vault device roster")?;
+    let view = custody::ProxyCustody::from_registration(
+        &registration,
+        ah_credentials::proxy_store::vault_fingerprint(credentials_config).as_deref(),
+        this_device.as_deref(),
+        |device| roster.contains(device),
+    );
+    custody::refuse_held_copies(&registry.accounts, &view)?;
+    let Some(target) = view.handover_target.clone() else {
+        return Ok((skip, Vec::new()));
+    };
+    let opted_in: BTreeSet<(String, String)> = candidates
+        .iter()
+        .filter(|account| vault_bridge::has_sealed_copy(vault, &account.name, &account.agent))
+        .map(custody::key_of)
+        .collect();
+    let (plan, skipped) = custody::plan_handovers(
+        credentials_config,
+        &candidates,
+        this_device.as_deref(),
+        args.include_rotating,
+        |account| opted_in.contains(&custody::key_of(account)),
+        passphrase,
+    )
+    .await?;
+    skip.extend(skipped);
+    for item in &plan {
+        skip.insert(
+            item.key(),
+            format!("handed over to the LLM proxy host (device {target})"),
+        );
+    }
+    let handed_over = custody::execute_handovers(vault, credentials_config, plan, &target).await?;
+    let handed_over = handed_over
+        .into_iter()
+        .map(|label| format!("{label} (handover to device {target})"))
+        .collect();
+    Ok((skip, handed_over))
+}
+
+/// What the pull side of custody did.
+#[derive(Default)]
+struct HandoverReport {
+    taken: Vec<String>,
+    skipped: Vec<String>,
+    warnings: Vec<String>,
+    failure: Option<anyhow::Error>,
+}
+
+/// Take custody of every handover object addressed to this device that is
+/// not a tombstone yet, upload the tombstones that replace it at once, and
+/// report pulled handovers addressed to other devices (never opened).
+async fn take_handovers(
+    client: &VaultSyncClient,
+    credentials_config: &CredentialsConfig,
+    vault: &mut Vault,
+    pulled: &[String],
+) -> Result<HandoverReport> {
+    let mut report = HandoverReport::default();
+    let this_device = ah_credentials::held::this_host_device_id(credentials_config);
+    for id in pulled {
+        if let Some(target) = ah_vault::handover_target(id) {
+            if Some(target) != this_device.as_deref() {
+                report.skipped.push(format!(
+                    "{id}: handover addressed to another device; not opened"
+                ));
+            }
+        }
+    }
+    let Some(device) = this_device else {
+        return Ok(report);
+    };
+    let ids: Vec<String> = vault
+        .read_sync_state()?
+        .objects
+        .keys()
+        .filter(|id| ah_vault::handover_target(id) == Some(device.as_str()))
+        .cloned()
+        .collect();
+    let mut upload = Vec::new();
+    for id in ids {
+        if vault_bridge::is_tombstone_object(vault, &id) {
+            continue;
+        }
+        match custody::take_handover(vault, credentials_config, &id, &device).await {
+            Ok(custody::HandoverOutcome::Discarded {
+                warning,
+                upload: ids,
+            }) => {
+                upload.extend(ids);
+                report.warnings.push(warning);
+            }
+            Ok(custody::HandoverOutcome::Taken {
+                account,
+                upload: ids,
+                report: custody_report,
+            }) => {
+                upload.extend(ids);
+                let label = vault_bridge::account_label(&account.name, &account.agent);
+                for (from, to) in &custody_report.retired {
+                    report.skipped.push(format!(
+                        "{label}: retired {} -> {}",
+                        from.display(),
+                        to.display()
+                    ));
+                }
+                report.taken.push(format!("{label} (taken into custody by the LLM proxy)"));
+                if let Some(failure) = custody_report.refresh_failure {
+                    if failure.is_permanent() {
+                        report.failure = Some(anyhow::anyhow!(
+                            "{}: {}",
+                            failure.code(),
+                            failure.message(account.agent, &account.name)
+                        ));
+                    } else {
+                        report.warnings.push(format!(
+                            "{label}: the verification refresh did not complete ({}); the proxy \
+                             retries it on the next request",
+                            failure.code()
+                        ));
+                    }
+                }
+            }
+            Err(error) => report.failure = Some(error.context(format!("take the handover {id}"))),
+        }
+    }
+    if !upload.is_empty() {
+        let mut uploaded = SyncReport::default();
+        client
+            .push_objects(vault, &upload, &mut uploaded)
+            .await
+            .context("upload the tombstones that replace the handover")?;
+    }
+    Ok(report)
 }
 
 /// Fail a push that left managed browser profiles behind, naming each one and

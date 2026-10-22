@@ -1342,6 +1342,7 @@ dependencies = [
  "futures-util",
  "gethostname 0.5.0",
  "glob",
+ "h2 0.4.14",
  "hex",
  "hmac",
  "http 1.4.2",

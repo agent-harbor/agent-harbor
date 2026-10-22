@@ -692,6 +692,10 @@ ethereum_ssz = { workspace = true }
 fleet-connect-e2e = { path = "../../tests/fleet-connect-e2e" }
 futures = { workspace = true }
 futures-core = "0.3"
+# Held-login custody tests (`tests/held_login_custody_e2e.rs`) reuse the
+# remote proxy fixtures of llm-api-proxy, whose HTTP/2 client needs it. Same
+# version as llm-api-proxy, so no new lockfile entry.
+h2 = "0.4"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"

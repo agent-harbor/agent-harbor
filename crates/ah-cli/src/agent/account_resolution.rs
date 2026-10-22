@@ -119,6 +119,28 @@ fn no_permitted_account(
     }
 }
 
+/// Refuse a local launch of a login the remote LLM proxy holds, or of a
+/// retired copy of one (`credential_held_by_llm_proxy`, decision Q25).
+pub fn refuse_held_account(account: &Account) -> Result<()> {
+    let Some(holder) = account.holder.as_ref() else {
+        return Ok(());
+    };
+    if account.status == AccountStatus::Retired {
+        anyhow::bail!(
+            "credential_held_by_llm_proxy: account '{}' is a retired copy of a login that \
+             device {} holds; it cannot be used (`ah credentials remove` deletes it)",
+            account.name,
+            holder.device
+        );
+    }
+    anyhow::bail!(
+        "credential_held_by_llm_proxy: account '{}' is held by the remote LLM proxy, which \
+         refreshes it alone; a local launch would refresh it too. Launch through the proxy \
+         (`[llm-proxy] url` pointing at it) instead",
+        account.name
+    )
+}
+
 /// Resolve which credential account to use for an agent session.
 ///
 /// This function implements the M5 priority chain for account selection:
@@ -212,6 +234,10 @@ pub async fn resolve_account(
             None => registry.find_account(account_name).await,
         };
         if let Some(account) = found {
+            // A held login is never used for a local launch, and never
+            // projected into an AH-managed agent home, because the agent there
+            // would refresh it too (`specs/Remote-LLM-Proxy.md` Q25).
+            refuse_held_account(&account)?;
             // An explicit account outside the governed repositories' permitted
             // set is refused (`RAR-AREQ4`): pinning an identity never bypasses
             // repository policy.
@@ -458,6 +484,16 @@ async fn has_launch_readable_credential_file(
     account: &Account,
     source: &str,
 ) -> bool {
+    // A login the remote LLM proxy holds (or a retired copy of one) is never
+    // launched locally: the agent would refresh it too (decision Q25).
+    if account.holder.is_some() {
+        warn!(
+            "Skipping {} account '{}' for {:?}: held by the remote LLM proxy; launch through \
+             the proxy instead",
+            source, account.name, account.agent
+        );
+        return false;
+    }
     let path = match ah_credentials::storage::credential_file_path(
         credentials_config,
         &account.name,
@@ -926,6 +962,40 @@ mod tests {
         let result = resolve_account(&config, &resolution_config).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("not found"));
+    }
+
+    /// A login the remote LLM proxy holds is refused for a local launch when
+    /// selected explicitly (`credential_held_by_llm_proxy`, Q25) and is never
+    /// picked implicitly, so it is never projected into an agent home.
+    #[tokio::test]
+    async fn held_login_is_refused_for_a_local_launch() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let mut account = make_account("held", AgentSoftware::Codex, AccountStatus::Active);
+        account.holder = Some(ah_credentials::HolderRecord::new("dev-proxy", ""));
+        write_test_credentials(&config, &account).await;
+        registry.add_account(account).await.unwrap();
+        registry.save().await.unwrap();
+        let resolution = |explicit: Option<&str>| AccountResolutionConfig {
+            explicit_account: explicit.map(str::to_string),
+            agent: AgentSoftware::Codex,
+            allow_interactive: false,
+            task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
+        };
+        let error = resolve_account(&config, &resolution(Some("held")))
+            .await
+            .expect_err("an explicit held account is refused");
+        assert!(
+            format!("{error:#}").contains("credential_held_by_llm_proxy"),
+            "{error:#}"
+        );
+        let implicit = resolve_account(&config, &resolution(None)).await.unwrap();
+        assert!(matches!(implicit, ResolvedCredentials::EnvironmentFallback));
     }
 
     /// Verifies single active account is selected automatically.

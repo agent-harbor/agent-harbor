@@ -307,12 +307,16 @@ Two local stores hold credentials on a device:
 | `BrowserSession` (`SessionBundle`, `DeviceBound`)      | Soft      | **Structurally excluded (refused)**   | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                                 |
 
 **Held logins (☐ Planned).** A rotating login that a remote LLM proxy host holds
-(`ah credentials hold`) is never synced: `push` skips it with or without `--include-rotating`
-and refuses an account the server's proxy registration lists in `held_accounts`; its vault object
+(taken into custody by `add`/`import` on the proxy's credential store, or handed over by `push`
+and taken by `pull` there) is never synced: `push` skips it with or without `--include-rotating`
+and refuses an account the server's proxy registration lists in `held_accounts` (matched within
+the proxy's own vault only); its vault object
 is a holder tombstone (envelope metadata and holder record, no credential); `pull` never
 materializes it and retires local copies when it sees the tombstone. Moving a login from a device
-to the proxy host uses a **handover object** sealed to the proxy host's device key alone
-(`ah_vault_crypto::wrap::wrap_to_recipient`), not under the shared UMK
+to the proxy host (`push`, when the server's proxy registration names a proxy store of the same
+vault) uses a **handover object** sealed to the proxy host's device key
+(`ah_vault_crypto::wrap::wrap_to_recipient`) around an object sealed under the UMK, so only that
+device can open it and only a device of the vault can write it
 ([Remote-LLM-Proxy.md § Sync of held logins](Remote-LLM-Proxy.md#sync-of-held-logins)).
 
 **Importing a rotating login (✓).** `ah credentials import <agent>` copies an agent's own

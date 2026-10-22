@@ -77,6 +77,15 @@ impl Candidate {
         parse_field(&self.plaintext, &["last_refresh"])
     }
 
+    /// Whether the payload is a holder tombstone: a top-level `"tombstone":
+    /// true` (a registry-credential envelope with no credential).
+    pub fn is_tombstone(&self) -> bool {
+        serde_json::from_slice::<serde_json::Value>(&self.plaintext)
+            .ok()
+            .and_then(|value| value.get("tombstone").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false)
+    }
+
     /// Parse the expiry field (`expiresAt` or `expires_at`), if present.
     fn expires_at(&self) -> Option<DateTime<Utc>> {
         parse_field(&self.plaintext, &["expiresAt", "expires_at"])
@@ -93,6 +102,15 @@ impl Candidate {
 /// stable choice, so re-running the resolver is idempotent and a no-op pull does
 /// not thrash the local copy).
 pub fn resolve(local: &Candidate, remote: &Candidate) -> Winner {
+    // 0. A holder tombstone (`specs/Remote-LLM-Proxy.md` § Sync of held
+    //    logins) always beats a sealed copy: a single holder took custody,
+    //    and reviving the copy it replaced would hand the rotating token to
+    //    every device again. Two tombstones fall through to freshness.
+    match (local.is_tombstone(), remote.is_tombstone()) {
+        (true, false) => return Winner::Local,
+        (false, true) => return Winner::Remote,
+        _ => {}
+    }
     // 1. last_refresh — the most direct "refreshed last" signal.
     if let Some(w) = compare_opt(local.last_refresh(), remote.last_refresh()) {
         return w;
@@ -165,6 +183,32 @@ mod tests {
             obj.insert("expiresAt".into(), ea.into());
         }
         serde_json::to_vec(&serde_json::Value::Object(obj)).expect("payload serializes")
+    }
+
+    /// A holder tombstone beats a sealed copy whatever the copy's freshness,
+    /// in both directions; two tombstones resolve by freshness.
+    #[test]
+    fn holder_tombstone_always_wins_a_conflict() {
+        let copy = Candidate::new(payload(Some("2099-01-01T00:00:00Z"), None), Some(i64::MAX));
+        let tombstone = |refresh: &str| {
+            Candidate::new(
+                serde_json::to_vec(&serde_json::json!({
+                    "format": "ah-registry-credential/v1",
+                    "tombstone": true,
+                    "credential": null,
+                    "last_refresh": refresh,
+                }))
+                .expect("json"),
+                None,
+            )
+        };
+        let old = tombstone("2026-01-01T00:00:00Z");
+        let new = tombstone("2026-02-01T00:00:00Z");
+        assert!(old.is_tombstone() && !copy.is_tombstone());
+        assert_eq!(resolve(&old, &copy), Winner::Local);
+        assert_eq!(resolve(&copy, &old), Winner::Remote);
+        assert_eq!(resolve(&new, &old), Winner::Local);
+        assert_eq!(resolve(&old, &new), Winner::Remote);
     }
 
     /// test_sync_conflict_resolves_by_freshness — two versions of the SAME

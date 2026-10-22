@@ -995,14 +995,20 @@ prints the new fingerprint and `rotated_at`.
 ◐ **Held rotating logins.** ✓ The service serves Codex ChatGPT and Grok OIDC
 logins that the proxy host holds, refreshing them itself and injecting the
 current access token per request (`ah_credentials::held`,
-`crates/llm-api-proxy/tests/remote_held_logins.rs`). ☐ Planned: it intercepts the
+`crates/llm-api-proxy/tests/remote_held_logins.rs`). ✓ At start it marks the
+credential store it serves as a proxy store (`llm-proxy-store.json`, naming
+the store's vault device), and its registration carries `vault_device`,
+`vault_fingerprint` and `held_accounts`, pushed again when a held login is
+added or removed or its state changes (`ah_credentials::proxy_store`,
+`llm_api_proxy::remote::custody`;
+`serve_remote_marks_its_store_and_registers_held_accounts`). ☐ Planned: it intercepts the
 agents' token endpoint hosts (`auth.openai.com`, `auth.x.ai`, which join the
 route table and the CA's name constraints): a refresh grant carrying the
 device's placeholder refresh token is answered by the proxy and never
 forwarded, the issuer's discovery document is forwarded without credentials,
 and everything else on those hosts is refused (`403`
 `remote_proxy_auth_host_refused`). The capture-session `201` answer gains a
-`placeholder` descriptor, and the registration gains `held_accounts`
+`placeholder` descriptor
 ([Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)).
 
 ### Remote-mode launch (device relay)

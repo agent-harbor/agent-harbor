@@ -502,7 +502,9 @@ precedence above therefore changes in remote mode:
    the conservative check.
 
    ☐ **Planned: held logins.** A Codex ChatGPT or `grok login` OIDC login
-   that the proxy host has taken into custody (`ah credentials hold`) carries
+   that the proxy host has taken into custody (`ah credentials add` or `import`
+   on the proxy's credential store, or `pull` of a login another device
+   handed over with `push`) carries
    a **holder record** in its `accounts.toml` entry
    (`[accounts.holder]`: holder device, `since`,
    `handed_over_refresh_token_sha256`, `last_refresh`,
