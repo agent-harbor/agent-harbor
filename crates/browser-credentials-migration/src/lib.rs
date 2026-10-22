@@ -50,6 +50,7 @@
 
 pub mod chromium;
 pub mod firefox;
+pub mod import;
 pub mod locations;
 pub mod scan;
 pub mod session;

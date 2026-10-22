@@ -136,12 +136,26 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// populated JSONL file. An already-open descriptor then remains at EOF on the
 /// old inode forever. Reopening at the last safe offset handles both that case
 /// and ordinary truncation without replaying bytes that were already consumed.
+///
+/// A file that only **grew** is never reopened: the caller's EOF read and this
+/// check are not atomic, so the agent can append in between, and the open
+/// descriptor will simply read those bytes next. Reopening there was a data
+/// loss, because the caller resets its line parser on a reopen and so dropped
+/// the partial line it had buffered (the start of a record still being
+/// written) while keeping the offset past it. The path is measured *before*
+/// the descriptor: for one file that only grows, the descriptor's size is then
+/// at least the path's, so a growth landing between the two measurements is
+/// still seen as unread bytes on the open file and not as a replacement.
 async fn reopen_session_file_if_size_changed(
     session_path: &Path,
+    open: &File,
     current_offset: u64,
 ) -> std::io::Result<Option<(File, u64)>> {
     let path_len = tokio::fs::metadata(session_path).await?.len();
     if path_len == current_offset {
+        return Ok(None);
+    }
+    if open.metadata().await?.len() > current_offset {
         return Ok(None);
     }
 
@@ -1324,6 +1338,74 @@ pub fn content_hash(content: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session file that merely grew between a watcher's EOF read and its
+    /// size check is not reopened. Reopening resets the line parser, so the
+    /// partial line it had buffered (the first half of a record the agent
+    /// was still writing) was dropped while the offset stayed past it: the
+    /// record's second half was then parsed alone and the record was lost.
+    /// That is the race behind the occasional
+    /// `c2_live_watcher_converts_a_partly_written_multi_block_record_once_whole`
+    /// failure; this pins the decision itself, without the timing.
+    #[tokio::test]
+    async fn a_file_that_grew_after_the_eof_read_is_not_reopened() {
+        use tokio::io::AsyncReadExt as _;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("growing.jsonl");
+        std::fs::write(&path, b"{\"complete\":1}\n{\"partial\":").expect("write");
+        let mut file = File::open(&path).await.expect("open");
+        let mut consumed = Vec::new();
+        file.read_to_end(&mut consumed).await.expect("read to EOF");
+        let offset = consumed.len() as u64;
+
+        // The writer finishes the record after the read hit EOF and before
+        // the watcher checks the path.
+        let mut appender = std::fs::OpenOptions::new().append(true).open(&path).expect("open");
+        std::io::Write::write_all(&mut appender, b"2}\n").expect("append");
+        drop(appender);
+
+        let reopened = reopen_session_file_if_size_changed(&path, &file, offset)
+            .await
+            .expect("check the path");
+        assert!(
+            reopened.is_none(),
+            "the open descriptor still has the appended bytes to read; reopening would discard \
+             the buffered partial line"
+        );
+        let mut rest = Vec::new();
+        file.read_to_end(&mut rest).await.expect("read the rest");
+        assert_eq!(rest, b"2}\n");
+    }
+
+    /// The case reopening exists for still reopens: the path now names a
+    /// different, populated file while the open descriptor sits at EOF on
+    /// the old one (an empty placeholder atomically replaced), and a
+    /// truncated file is reopened at its new end.
+    #[tokio::test]
+    async fn a_replaced_or_truncated_file_is_reopened() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("replaced.jsonl");
+        std::fs::write(&path, b"").expect("placeholder");
+        let placeholder = File::open(&path).await.expect("open");
+        let staged = dir.path().join("staged.jsonl");
+        std::fs::write(&staged, b"{\"a\":1}\n").expect("stage");
+        std::fs::rename(&staged, &path).expect("replace");
+        let (_, resume) = reopen_session_file_if_size_changed(&path, &placeholder, 0)
+            .await
+            .expect("check")
+            .expect("a replaced file is reopened");
+        assert_eq!(resume, 0);
+
+        let truncated = dir.path().join("truncated.jsonl");
+        std::fs::write(&truncated, b"{\"a\":1}\n{\"b\":2}\n").expect("write");
+        let open = File::open(&truncated).await.expect("open");
+        std::fs::write(&truncated, b"{\"c\":3}\n").expect("truncate and rewrite");
+        let (_, resume) = reopen_session_file_if_size_changed(&truncated, &open, 16)
+            .await
+            .expect("check")
+            .expect("a truncated file is reopened");
+        assert_eq!(resume, 8);
+    }
 
     // ========================================================================
     // Agent Type Inference Tests

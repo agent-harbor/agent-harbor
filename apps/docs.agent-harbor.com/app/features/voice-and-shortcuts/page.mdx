@@ -1,0 +1,66 @@
+---
+# cspell:words GGML Nemotron lessac
+title: Global Shortcuts, Quick Launcher & Voice
+description: Summon Agent Harbor from anywhere with a system-wide hotkey, hold-to-talk shortcut, or local wake-word trigger listener.
+---
+
+import { Callout } from 'nextra/components';
+{
+}
+
+# Global Shortcuts, Quick Launcher & Voice
+
+Agent Harbor provides a lightweight native desktop presence and local-first voice pipeline so you can launch tasks, query web LLMs, or converse with the Manager Agent from anywhere on your computer without switching windows.
+
+---
+
+## System-Wide Quick Launcher
+
+The native Tier-1 launcher runs as an ultra-lightweight background companion process with a system tray HUD and configurable global keyboard shortcuts. Summon it over any application to start work immediately:
+
+- **Coding Task Launcher Shortcut**: Opens a keyboard-first prompt bar to dispatch a new Agent Harbor coding task (`ah task` / `ah <agent>`) against any workspace or fleet executor.
+- **Web Chat Launcher Shortcut**: Opens a direct prompt bar to query authenticated online web LLMs (`ah ask` — ChatGPT Pro, Deep Research, Claude Web, Gemini, Grok) without opening a browser tab.
+
+Both modes share fast workspace/model selectors, autocomplete, and instant handoff to the local or remote Agent Harbor daemon.
+
+---
+
+## Voice Trigger Words & Hold-to-Talk (`ah voice`)
+
+You can speak to Agent Harbor hands-free using either a global **hold-to-talk hotkey** or an optional always-on **local wake-word / trigger-word listener**:
+
+```bash
+# Start a bidirectional real-time voice session with the Manager Agent
+ah voice
+
+# Synthesize and play spoken status updates using the local TTS pipeline
+ah voice say "All milestone tests passed on Linux, macOS, and Windows."
+```
+
+- **Hold-to-Talk Shortcut**: Hold the configured global shortcut from any window, speak your task or question, and release to transcribe and dispatch via `ah task --voice-input` or the Manager Agent.
+- **Leader-Keyword / Trigger-Word Mode**: Continuously listens locally using low-power Voice Activity Detection (VAD) and local streaming ASR; speaking your configured trigger phrase wakes the launcher to capture a new chat or task prompt.
+
+---
+
+## Local ASR, TTS, and VAD Models
+
+All wake-word detection, speech-to-text (ASR), and text-to-speech (TTS) can run **100% locally on your machine** so ambient audio never leaves your device.
+
+| Capability                         | Supported Local Engines                                                                                                                                                     |
+| :--------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Speech-to-Text (ASR)**           | **Whisper (`whisper.cpp` GGML)** (`tiny`, `base`), **Sherpa-ONNX Streaming Zipformer**, **NVIDIA Nemotron Speech Streaming**, **NVIDIA Parakeet (Streaming & TDT Offline)** |
+| **Text-to-Speech (TTS)**           | **Piper ONNX** (`en_US-lessac-medium`), **Sherpa-ONNX Kokoro** (multi-language int8), **Sherpa-ONNX Kitten Nano**                                                           |
+| **Voice Activity Detection (VAD)** | Local frame-level VAD for utterance boundary detection and barge-in interruption                                                                                            |
+
+### Provisioning Local Voice Models
+
+Model weights are kept out of Git and provisioned on demand into your local cache (`configs/voice/local-models.toml`):
+
+```bash
+# Download and validate the default local Whisper + Piper + Sherpa-ONNX model cache
+just voice-models
+
+# Optional: provision extended NVIDIA ASR or high-quality local TTS profiles
+scripts/provision-voice-local-models.py --profile nvidia-asr
+scripts/provision-voice-local-models.py --profile competing-tts
+```

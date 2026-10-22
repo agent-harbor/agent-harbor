@@ -11183,6 +11183,12 @@ impl AgentStartArgs {
         agent: AgentSoftware,
         credentials: &serde_json::Value,
     ) -> bool {
+        // The placeholder login of a login the remote proxy holds is never
+        // re-imported (`specs/Remote-LLM-Proxy.md` § What the device's agent
+        // sees, "The placeholder is never imported").
+        if ah_credentials::held_placeholder::is_placeholder_login(agent, credentials) {
+            return false;
+        }
         match agent {
             AgentSoftware::AntiGravity => {
                 ah_agents::antigravity::is_usable_stored_token(credentials)
@@ -11964,6 +11970,19 @@ impl AgentStartArgs {
             );
 
             if candidate_credentials == *baseline_credentials {
+                continue;
+            }
+            // A held login's placeholder is never imported, however fresh.
+            if ah_credentials::held_placeholder::is_placeholder_login(
+                account.agent,
+                &candidate_credentials,
+            ) {
+                tracing::debug!(
+                    account = %account.name,
+                    agent = ?account.agent,
+                    path = %candidate_path.display(),
+                    "Ignoring host credential candidate: it is a remote-proxy placeholder login"
+                );
                 continue;
             }
 

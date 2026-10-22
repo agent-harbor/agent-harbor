@@ -1728,6 +1728,12 @@ mod tests {
         let _ = write_test_log("fast-child-output-is-delivered-before-exit", &log);
     }
 
+    /// Hang guard for the process-group fixtures below: how long they wait
+    /// for a shell to report its background child, and for a killed child to
+    /// disappear. Both normally take milliseconds.
+    #[cfg(unix)]
+    const PROCESS_GROUP_FIXTURE_HANG_GUARD: Duration = Duration::from_secs(30);
+
     #[cfg(unix)]
     #[test]
     fn pty_child_killer_terminates_background_process_group_members() {
@@ -1748,19 +1754,23 @@ mod tests {
         )
         .expect("spawn PTY process-group fixture");
         let child_pid = recorder.child_pid().expect("PTY child PID");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !grandchild_pid_file.exists() {
+        // The shell's `>` creates the file before `echo` writes to it, so the
+        // file existing is not the PID being there: wait for the whole line.
+        // (Reading as soon as the file appeared parsed an empty string once.)
+        // The bound is a hang guard, not an expected duration.
+        let deadline = Instant::now() + PROCESS_GROUP_FIXTURE_HANG_GUARD;
+        let grandchild_pid: i32 = loop {
+            if let Ok(contents) = std::fs::read_to_string(&grandchild_pid_file) {
+                if contents.ends_with('\n') {
+                    break contents.trim().parse().expect("parse PTY background process PID");
+                }
+            }
             assert!(
                 Instant::now() < deadline,
                 "PTY child did not report background process PID"
             );
             thread::sleep(Duration::from_millis(20));
-        }
-        let grandchild_pid: i32 = std::fs::read_to_string(&grandchild_pid_file)
-            .expect("read PTY background process PID")
-            .trim()
-            .parse()
-            .expect("parse PTY background process PID");
+        };
 
         let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
         let signal_target = crate::validated_pty_signal_target(child_pid)
@@ -1776,7 +1786,9 @@ mod tests {
             .expect("PTY capture thread must not panic")
             .expect("PTY capture must finish after process-group termination");
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Generous: a killed descendant is only gone once the reparenting
+        // `init`/`launchd` reaps it, which a loaded host can delay.
+        let deadline = Instant::now() + PROCESS_GROUP_FIXTURE_HANG_GUARD;
         let grandchild_exited = loop {
             // SAFETY: signal 0 only probes the dedicated fixture PID.
             let alive = unsafe { libc::kill(grandchild_pid, 0) == 0 };
@@ -1848,7 +1860,9 @@ mod tests {
         let leader_is_reaped = crate::validated_pty_signal_target(child_pid).is_err();
 
         let kill_result = killer.kill();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Generous: a killed descendant is only gone once the reparenting
+        // `init`/`launchd` reaps it, which a loaded host can delay.
+        let deadline = Instant::now() + PROCESS_GROUP_FIXTURE_HANG_GUARD;
         let grandchild_exited = loop {
             // SAFETY: signal 0 only probes the dedicated fixture PID.
             let alive = unsafe { libc::kill(grandchild_pid, 0) == 0 };

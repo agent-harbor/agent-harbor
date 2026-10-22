@@ -1462,6 +1462,7 @@ mod session_metadata_tests {
         let recorded = RecordedLlmProxy {
             url: "https://proxy.example.com:18443".to_string(),
             capture_session_id: "0190f1d2-3a4b-7c5d-8e6f-0123456789ab".to_string(),
+            placeholder: None,
         };
         args.llm_proxy = Some(recorded.to_env_value());
         let payload = payload_of(&args);
@@ -1474,6 +1475,44 @@ mod session_metadata_tests {
             "llm_proxy carries the url and the capture session id: {payload}; {}",
             log_failure_hint(&log)
         );
+
+        // A held login's placeholder descriptor travels to the inner launch
+        // (it round-trips through the variable) but is not recorded.
+        let held = RecordedLlmProxy {
+            placeholder: Some(
+                serde_json::json!({ "shape": "grok-oidc", "issuer": "https://auth.x.ai", "client_id": "c" }),
+            ),
+            ..recorded.clone()
+        };
+        assert_eq!(
+            RecordedLlmProxy::parse(&held.to_env_value()).as_ref(),
+            Some(&held),
+            "the placeholder descriptor round-trips; {}",
+            log_failure_hint(&log)
+        );
+        args.llm_proxy = Some(held.to_env_value());
+        let payload = payload_of(&args);
+        assert!(
+            payload["llm_proxy"].get("placeholder").is_none()
+                && !payload.to_string().contains("grok-oidc"),
+            "the placeholder is not recorded: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        // A placeholder that is not a small object is refused whole.
+        let oversized = format!(
+            r#"{{"url":"https://proxy.example.com","capture_session_id":"abc","placeholder":{{"shape":"{}"}}}}"#,
+            "x".repeat(2048)
+        );
+        for bad in [
+            r#"{"url":"https://proxy.example.com","capture_session_id":"abc","placeholder":"x"}"#,
+            oversized.as_str(),
+        ] {
+            assert!(
+                RecordedLlmProxy::parse(bad).is_none(),
+                "a malformed placeholder is refused; {}",
+                log_failure_hint(&log)
+            );
+        }
 
         // A value carrying anything else (a token) is refused whole, and a
         // malformed one is ignored: neither is recorded.
@@ -3580,12 +3619,20 @@ pub struct RecordedLlmProxy {
     pub url: String,
     /// The capture session id the proxy issued.
     pub capture_session_id: String,
+    /// For an account whose login the proxy holds, the capture session's
+    /// non-secret `placeholder` descriptor (`specs/Remote-LLM-Proxy.md`
+    /// § What the device's agent sees), handed to the inner launch, which
+    /// writes the agent's placeholder login from it. Not recorded in the
+    /// session metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<serde_json::Value>,
 }
 
 impl RecordedLlmProxy {
-    /// Parse and validate the [`RECORD_LLM_PROXY_ENV`] value: exactly the two
-    /// fields, an `https://` URL without whitespace, and a capture session id
-    /// of 1-128 letters, digits, `-`, `_` and `.`. `None` (with a warning that
+    /// Parse and validate the [`RECORD_LLM_PROXY_ENV`] value: the two fields
+    /// (and an optional `placeholder` object of at most 1 KiB), an `https://`
+    /// URL without whitespace, and a capture session id of 1-128 letters,
+    /// digits, `-`, `_` and `.`. `None` (with a warning that
     /// does not echo the value) for anything else, so a malformed value is
     /// never recorded.
     pub fn parse(value: &str) -> Option<Self> {
@@ -3605,18 +3652,27 @@ impl RecordedLlmProxy {
                 .capture_session_id
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-        if url_ok && id_ok {
+        let placeholder_ok = parsed.placeholder.as_ref().is_none_or(|placeholder| {
+            placeholder.is_object() && placeholder.to_string().len() <= 1024
+        });
+        if url_ok && id_ok && placeholder_ok {
             Some(parsed)
         } else {
-            warn!("Ignoring {RECORD_LLM_PROXY_ENV}: invalid url or capture session id");
+            warn!(
+                "Ignoring {RECORD_LLM_PROXY_ENV}: invalid url, capture session id or placeholder"
+            );
             None
         }
     }
 
     /// The [`RECORD_LLM_PROXY_ENV`] value for this record.
     pub fn to_env_value(&self) -> String {
-        serde_json::json!({ "url": self.url, "capture_session_id": self.capture_session_id })
-            .to_string()
+        let mut value =
+            serde_json::json!({ "url": self.url, "capture_session_id": self.capture_session_id });
+        if let Some(placeholder) = &self.placeholder {
+            value["placeholder"] = placeholder.clone();
+        }
+        value.to_string()
     }
 }
 

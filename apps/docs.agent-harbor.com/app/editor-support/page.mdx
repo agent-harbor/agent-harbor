@@ -1,24 +1,34 @@
 # Editor Support
 
-Agent Harbor ships editor integrations for VS Code, Emacs, and Vim/Neovim. Each
-extension connects to the local `ah webui` daemon, shows active tasks, opens the
-task workspace, submits replies, and creates branch share URLs.
+Agent Harbor integrates with **CodeTracer**, **Neovim/Vim**, **VS Code**, **Emacs**, and **JetBrains**, and arranges multi-agent panes automatically in **tmux**, **zellij**, **iTerm2**, **Kitty**, **WezTerm**, **Ghostty**, **Tilix**, and **Windows Terminal**.
 
-## Pick Your Editor
+Each editor plugin connects to the local Agent Harbor daemon, shows active tasks and sessions across your fleet, opens copy-on-write task workspaces, submits prompts and approvals, and creates shareable branch URLs.
 
-| Editor       | Install                                  | First run                               | Configure                                     | Fix issues                                        |
-| ------------ | ---------------------------------------- | --------------------------------------- | --------------------------------------------- | ------------------------------------------------- |
-| VS Code      | [Install VS Code](vscode/installation)   | [VS Code quickstart](vscode/quickstart) | [VS Code configuration](vscode/configuration) | [VS Code troubleshooting](vscode/troubleshooting) |
-| Emacs        | [Install Emacs](emacs/installation)      | [Emacs quickstart](emacs/quickstart)    | [Emacs configuration](emacs/configuration)    | [Emacs troubleshooting](emacs/troubleshooting)    |
-| Vim / Neovim | [Install Vim / Neovim](vim/installation) | [Vim quickstart](vim/quickstart)        | [Vim configuration](vim/configuration)        | [Vim troubleshooting](vim/troubleshooting)        |
+## Quick Install for Vim / Neovim (`ah editor install vim`)
+
+For Vim and Neovim, `ah editor install vim` auto-detects `lazy.nvim`, `packer.nvim`, or `vim-plug` (or installs as a native package):
+
+```bash
+ah editor install vim
+```
+
+## Pick Your Editor or IDE
+
+| Editor / IDE     | Install                                                                                                                     | First run                                    | Configure                                               | Fix issues                                        |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------- |
+| **CodeTracer**   | Native time-travel debugger & Agent Harbor session integration ([codetracer](https://github.com/metacraft-labs/codetracer)) | Launch via `ah` or CodeTracer workspace view | Automatic via local `ah` daemon                         | `ah health`                                       |
+| **Vim / Neovim** | [Install Vim / Neovim](vim/installation) (`ah editor install vim`)                                                          | [Vim quickstart](vim/quickstart)             | [Vim configuration](vim/configuration)                  | [Vim troubleshooting](vim/troubleshooting)        |
+| **VS Code**      | [Install VS Code](vscode/installation)                                                                                      | [VS Code quickstart](vscode/quickstart)      | [VS Code configuration](vscode/configuration)           | [VS Code troubleshooting](vscode/troubleshooting) |
+| **Emacs**        | [Install Emacs](emacs/installation)                                                                                         | [Emacs quickstart](emacs/quickstart)         | [Emacs configuration](emacs/configuration)              | [Emacs troubleshooting](emacs/troubleshooting)    |
+| **JetBrains**    | Install from `ide-plugins/` or JetBrains Marketplace                                                                        | Open the Agent Harbor tool window            | Configure server URL in Settings → Tools → Agent Harbor | `ah health`                                       |
 
 ## Common Flow
 
 1. Install Agent Harbor and make sure `ah` is on `PATH`.
-2. Start or let the editor start the local daemon: `ah webui --background`.
-3. Install the editor plugin.
-4. Open the Agent Harbor sidebar in your editor.
-5. Create or select a task, then open the task branch when you need the files.
+2. Log in with `ah login` (or let first-run onboarding complete) so your machine and credentials are ready.
+3. Install your editor plugin (`ah editor install vim` or via the guides above).
+4. Open the Agent Harbor panel in **CodeTracer**, **Neovim/Vim**, **VS Code**, **Emacs**, or **JetBrains**.
+5. Create, steer, or attach to a task, and open its copy-on-write workspace branch directly in your editor.
 
 ## Sharing
 

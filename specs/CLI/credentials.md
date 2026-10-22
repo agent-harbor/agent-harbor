@@ -136,6 +136,60 @@ match), and `issues` hold human-readable notes (never secret material):
 }
 ```
 
+### ah credentials import --from-browser
+
+```text
+ah credentials import --from-browser [<BROWSER:PROFILE>]
+  [--all-profiles]
+  [--provider <claude|chatgpt|cursor|gemini|grok>]
+  [--refresh]
+  [--browser-home <DIR>]
+  [--vault-passphrase <P>]
+  [--dry-run] [--json]
+
+DESCRIPTION
+  Bulk-import authenticated personal browser profiles into the vault (M20, Collector B). The
+  read-only scan's discovered `(browser, profile, provider)` rows are the selection input:
+  each selected pair maps 1:1 to a distinct Agent Harbor account (`<provider>-<slug>`) and a
+  dedicated managed Agent Browser Profile of the same name — several profiles are never
+  merged into a single `default` profile. Provider cookies are decrypted to cleartext on this
+  machine (the OS keystore key is resolved once and reused across a browser installation's
+  profiles), written into the managed profile's Chromium store, and the profile is sealed
+  into the vault. The managed profile's `metadata.json` records the login expectation and a
+  `sourceBrowserProfile` provenance block so a later `--refresh` re-reads the same source.
+
+  Only `active`, `migratable` AI-provider sessions are imported; an expired session, a
+  device-bound (DBSC / Google / Microsoft) session, or a web-mail session is skipped with the
+  reason shown. Capture today is cookies-only (no `localStorage`) and decrypts Chromium `v10`
+  values, so a Linux libsecret (`v11`) or Windows App-Bound (`v20`) store yields no importable
+  cookies and is skipped; Safari source stores are not read. `localStorage`/full-state capture,
+  batch CLI token minting (`--mint-tokens`) and email-forwarding setup
+  (`--setup-email-forwarding`) are later M20 chunks (Planned, below).
+
+OPTIONS
+  <BROWSER:PROFILE>          Import one profile, e.g. `Chrome:Default` (browser id or display
+                             name, case-insensitive; profile directory, case-insensitive).
+  --all-profiles             Import every discovered profile's importable provider sessions.
+  --provider <P>             Restrict to one provider.
+  --refresh                  Re-read the recorded `sourceBrowserProfile` of every browser-
+                             imported managed profile and refresh its sealed session (no new
+                             accounts are created). Honors `--provider`.
+  --browser-home <DIR>       Resolve browser locations under <DIR> (env: AH_PERSONAL_BROWSER_HOME).
+  --vault-passphrase <P>     Unlock the vault for sealing (flag → AH_VAULT_PASSPHRASE → prompt).
+                             When the vault stays locked the sessions are written locally and
+                             `ah credentials push` seals them later.
+  --dry-run                  Report what would be imported without writing anything.
+  --json                     Emit the `ah-browser-import/v1` document (one result per pair:
+                             `browser`, `profile`, `provider`, `account`, `status`
+                             (`imported`/`refreshed`/`would-import`/`skipped`/`failed`),
+                             `detail`, `vaultObject`).
+
+EXIT STATUS
+  0 when every selected pair imported, refreshed or was skipped with a reason. Non-zero when
+  no source is selected, a `Browser:Profile` selector is invalid, or a selected pair could not
+  be written or sealed (status `failed`).
+```
+
 ### ah credentials add / import
 
 ```text
@@ -573,6 +627,10 @@ ah credentials email-forwarding verify <ACCOUNT> [--account-email <EMAIL>]
     [--imap-read [--vault-passphrase <P>]] [--server <NAME|URL>] [--json]
 ah credentials email-forwarding revoke <ACCOUNT> [--server <NAME|URL>]
 ah credentials email-forwarding receive <ACCOUNT> --profile <NAME> [--timeout-seconds <N>] [--reveal] [--server <NAME|URL>]
+ah credentials email-forwarding login <ACCOUNT> [--browser-profile <NAME>] [--account-email <EMAIL>]
+    [--channel <auto|login-mailbox|imap-read>] [--window-seconds <N>] [--attempts <N>]
+    [--step-up-timeout-seconds <N>] [--sign-in-url <URL>] [--vault-passphrase <P>]
+    [--server <NAME|URL>] [--json]
 
 DESCRIPTION
   Manage the login mailbox of a credential account: the secret `{slug}.login-<token>` inbound
@@ -726,6 +784,19 @@ DESCRIPTION
            Ctrl-C. On success prints `consumed` with the sender domain and nonce; the link or code
            only with `--reveal`, and only to stdout. This is the operator path and the manual
            relay for a code-shaped mail or Gmail's forwarding confirmation.
+  login    The live Claude email-login driver (M23 / CM5; Email-Login-Link-Forwarding.md § "Claude
+           Email-Login Driver (CM5)"): signs the account's Agent Browser Profile (--browser-profile,
+           else the account's recorded profile; never a throw-away one) in to claude.ai in a visible
+           window. It opens a pending login on the channel (--channel: the login mailbox, or the
+           verified IMAP-read inbox; auto picks the one the account has), requests Claude's
+           sign-in mail for --account-email (else the profile's login expectation), takes it, opens
+           the link in the same browser or enters the code on the requesting page, and confirms
+           the signed-in page. A human check pauses for you (--step-up-timeout-seconds); Agent
+           Harbor never solves one. --attempts (1-3, default 2) bounds the resends;
+           --window-seconds (60-900, default 300) each login's window. --sign-in-url names another
+           https origin. The session stays in the profile; its metadata records the authenticated
+           origin. Never prints the address, the link, the code or a cookie; --json prints the
+           report (account, outcome, shape, nonce, senderDomain, attempts, stepUps, channel).
 ```
 
 ### Operational Notes
@@ -739,22 +810,17 @@ DESCRIPTION
 - ☐ **Safari in `ah credentials scan --browsers`:** parse `Cookies.binarycookies` (needs Full
   Disk Access) so Safari profiles appear in the scan; implemented today: Chromium family and
   Firefox family ([ah credentials scan](#ah-credentials-scan)).
-- ☐ **Multi-profile browser import and batch onboarding (`ah credentials import --from-browser`, M20):**
-  ```text
-  ah credentials import --from-browser [<BROWSER:PROFILE> | --all-profiles]
-    [--provider <claude|chatgpt|codex|cursor|grok|gemini>]
-    [--mint-tokens]
-    [--setup-email-forwarding]
-    [--refresh]
-    [--vault-passphrase <P>]
-  ```
-  Maps each selected `(browser_profile, provider)` pair 1:1 to a distinct Agent Harbor account
-  (`<provider>-<profile-slug>`) and isolated Agent Browser Profile (unlocking the OS browser
-  keystore once per browser installation across all profiles), seals each `Migratable`
-  `SessionBundle` into the vault (`browser-session`), optionally drives batch CLI token minting
-  (`--mint-tokens`: `claude setup-token` / `codex login` via `ah browser`), and optionally chains
-  into automated Claude magic-link email forwarding setup (`--setup-email-forwarding`). `--refresh`
-  re-extracts updated cookies/storage from recorded `sourceBrowserProfile` provenance
+- ◐ **Multi-profile browser import and batch onboarding (`ah credentials import --from-browser`, M20):**
+  The bulk session import and vault sealing are implemented
+  ([ah credentials import --from-browser](#ah-credentials-import---from-browser)): each selected
+  `(browser_profile, provider)` pair maps 1:1 to a distinct Agent Harbor account
+  (`<provider>-<profile-slug>`) and isolated managed Agent Browser Profile (never clobbering a
+  single `default` profile; the OS browser keystore key is resolved once per installation), the
+  decrypted cookies are written into the profile and sealed into the vault, and `sourceBrowserProfile`
+  provenance is recorded so `--refresh` re-reads the same source. Still planned on top of this chunk:
+  batch CLI token minting (`--mint-tokens`: `claude setup-token` / `codex login` via `ah browser`,
+  with the 1-token Haiku inference probe for account uniqueness) and automated Claude magic-link
+  email-forwarding setup (`--setup-email-forwarding`)
   ([Credential-Minting-and-Sync.md § Syncing Existing Browser Profiles and Batch Multi-Account Onboarding](../Credential-Minting-and-Sync.md#syncing-existing-browser-profiles-and-batch-multi-account-onboarding)).
 - ☐ **BYO-profile and direct-sync flags on `ah credentials mint` (M20 / CM3):**
   `--from-browser <chrome|chromium|brave|edge>`, `--profile-dir <DIR>`, and `--server <NAME|URL>`

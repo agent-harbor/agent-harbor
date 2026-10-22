@@ -618,15 +618,17 @@ In short:
   guide). Commit each confirmed fix there and push it. Pushes to it run no CI.
   Never rebase or force-push it.
 - **A fix outside a promotion** lands on `agents` by a fast-forward push, after
-  the local gates pass. A push to `agents` runs the always-on set of `ci.yml`:
-  `lint`, the Rust test shard with the Linux integration step,
-  `sandbox-isolation` and the `Rust tests` gate over them. Everything else
-  (the platform Postgres leg, the TypeScript suites, WebUI, Windows, Linux
-  packages, benchmarks, and all of `nix-ci.yml` and `durable-ha-ci.yml`) runs
-  on the promotion PR, on a pull request into `agents` and in the merge
-  queue. Each push run is keyed by its commit and never cancelled, so a red
-  run on `agents` names the commit that caused it; fix it there rather than
-  leaving it for promotion day.
+  the local gates pass. **No CI runs on `agents`**, by push or by pull request
+  (operator decision 2026-09-29, metacraft-dev-guidelines
+  `policies/branching-policy.md`, "`agents` Has No CI: Local Gates Only";
+  pinned by `tests/agents_branch_ci_contract.py`). The local gates are the
+  only check before the promotion PR: run the suites your change touches,
+  including `just test-ah-cli-integration-linux` and, on a host with the
+  sandbox capabilities, `just test-sandboxed-session-suites-linux`, before you
+  push. `ci.yml` can still be dispatched by hand on `agents`
+  (`workflow_dispatch`) when a local run is not possible; the full `ci.yml`,
+  `nix-ci.yml` and `durable-ha-ci.yml` run on the promotion PR into `dev` and
+  in the merge queue.
 - **Never push to `dev`, `stable` or `main`.** They are pull-request-only. `dev`
   receives the single promotion pull request from the stabilization branch,
   opened once the whole [Definition of Done](#definition-of-done) holds, and

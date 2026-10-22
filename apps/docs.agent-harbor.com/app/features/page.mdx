@@ -1,43 +1,97 @@
+---
+title: Core Features
+# cspell:words Nemotron
+---
+
 # Core Features
 
-Agent Harbor provides several key capabilities that differentiate it from running AI coding agents directly.
+Agent Harbor provides a comprehensive execution, supervision, and orchestration platform that upgrades every AI coding and specialist agent.
 
 ## Sandboxed Execution
 
-Agents run in isolated environments where they cannot:
+Agents run in isolated environments across Linux, macOS, and Windows where they cannot:
 
-- Access sensitive files (SSH keys, credentials)
-- Modify your host filesystem directly
-- Conflict with other running agents
-- Access the network without explicit permission
+- Access sensitive files (SSH keys, cloud credentials, `.env` secrets)
+- Modify your host filesystem outside the workspace overlay
+- Collide on `localhost` ports or kill processes belonging to other concurrent sessions
+- Access the network or run privileged commands without explicit policy or approval
 
 Every change is captured in a copy-on-write overlay and can be reviewed before applying.
 
 [Learn more about Sandboxing →](/features/sandboxing)
 
-## Time Travel & Forking
+## Continuous Multi-Day Execution & Active Proxy
 
-Rewind to any point in an agent's session and branch off:
+We systematically address all the reasons agents stop using a combination of technical runtime measures and prompt engineering to keep agents going productively for days:
 
-- Filesystem snapshots at logical boundaries
-- Visual replay of terminal output
-- Create new branches with modified instructions
-- Compare different execution paths
+- **Dynamic and static binary command interception** to disable pagers, inject non-interactive flags, and prevent REPL or editor traps
+- **Automated stack-trace and process-tree inspection** of stuck child processes and test suites
+- **Output and tool-trajectory repetition-loop detection**
+- **Active Proxy** in-flight command correction and automatic lint/format fixing on produced files
+- **Smart Inbox** asynchronous user feedback routing and **automatic multi-account credential rotation**
+- **Full LLM Traffic & Cost Inspection** into exact prompts, system instructions, tool schemas, cache hits, and token costs
 
-Works with native CoW filesystems (ZFS, Btrfs) or the cross-platform AgentHarborFS.
+[Learn more about the Active Proxy & Continuous Execution →](/features/active-proxy)
+
+## Time Travel & Mid-Turn Forking
+
+Rewind to any point in an agent's session — including **mid-turn** at any tool call or command boundary — and branch off:
+
+- Restores both the **exact agent conversation state** and the **on-disk copy-on-write filesystem state**
+- Visual terminal replay with exact timing
+- Create new branches with modified instructions (`ah session branch`)
+- Works with native CoW filesystems (`ZFS`, `Btrfs`, `APFS`, `ReFS`) or cross-platform `AgentHarborFS`
 
 [Learn more about Time Travel →](/features/time-travel)
 
 ## Recording & Replay
 
-Every session is captured for later analysis:
+Every session is captured for later analysis, compliance, and team learning:
 
-- Full PTY stream with exact timing
-- Snapshot markers for navigation
-- Brotli compression for efficient storage
-- Extract branch points for intervention
+- Full PTY stream with exact timing and LLM request correlation
+- Snapshot markers for instant navigation
+- Brotli compression and at-rest encryption
+- Live remote attach from WebUI, Desktop App, TUI, or mobile
 
 [Learn more about Recording →](/features/session-recording)
+
+## Desktop GUI & Browser Automation
+
+Let agents drive full desktop environments (`ah desktop`) and authenticated browsers (`ah browser`) while you watch live streams or interactively take over:
+
+- Accessibility-first desktop automation (AT-SPI, NSAccessibility, Windows UI Automation) with visual screenshot/OCR fallback
+- Electron-hosted Playwright browser automation bound to persistent authenticated profiles
+- Live WebUI streaming and one-click interactive mouse/keyboard/TUI takeover
+
+[Learn more about Desktop GUI & Browser Automation →](/features/desktop-and-browser-automation)
+
+## Global Shortcuts, Quick Launcher & Voice
+
+Summon Agent Harbor from anywhere on your computer without switching windows:
+
+- System-wide hotkeys for the **Coding Task Launcher** and **Web Chat Launcher** (`ah ask`)
+- Global hold-to-talk shortcut and optional local wake-word / trigger-word listener (`ah voice`)
+- 100% local ASR (Whisper, Sherpa-ONNX Zipformer / Nemotron / Parakeet), TTS (Piper, Kokoro, Kitten), and VAD models
+
+[Learn more about Voice & Shortcuts →](/features/voice-and-shortcuts)
+
+## Encrypted Online Chat Archive & Search
+
+Continuously back up and search all your online web LLM chats (ChatGPT, Claude Web, Gemini, Grok) across multiple accounts alongside your local `.ahr` sessions:
+
+- Unified client-side encrypted database with OS Keychain master keys and blind-index / full-text search
+- Crash-safe, lock-free Maildir discovery and incremental download pipeline
+
+[Learn more about the Online Chat Archive →](/features/online-chat-archive)
+
+## Customizable Workspace & Task UI
+
+Customize the WebUI and TUI of every workspace or individual task:
+
+- Portable `--with` extensions and out-of-process UI plugins rendering HTML boxes in WebUI and ANSI frames in TUI
+- Composable service interfaces and per-task UI adapters customized by the agents themselves
+
+[Learn more about Workspace & Task UI Customization →](/features/workspace-and-task-ui)
 
 ## Secret Shielding
 
@@ -45,40 +99,30 @@ Keep your local secrets out of LLM provider traffic without breaking the agent:
 
 - Real secrets (`.env`, cloud creds, private keys) are swapped for placeholders before reaching the model
 - The model only ever sees neutral placeholders — never your keys
-- Placeholders are restored to real values on the response, so the agent keeps working
-- Declared known values plus an optional detector for undeclared secret-shaped strings
+- Placeholders are restored to real values on tool execution so the agent keeps working seamlessly
 
 [Learn more about Secret Shielding →](/features/secret-shielding)
 
-## Parallel Agent Execution
-
-Launch multiple agents on the same task:
-
-- Each agent gets its own filesystem branch
-- No conflicts between concurrent sessions
-- Compare results and cherry-pick the best solution
-- Scale horizontally for complex tasks
-
 ## Filesystem Snapshot Providers
 
-| Provider      | Platform | Best For                          |
-| ------------- | -------- | --------------------------------- |
-| ZFS           | Linux    | Production servers with ZFS pools |
-| Btrfs         | Linux    | Development machines with Btrfs   |
-| AgentHarborFS | All      | Cross-platform consistency        |
-| Git           | All      | Universal fallback                |
+| Provider      | Platform | Best For                                         |
+| ------------- | -------- | ------------------------------------------------ |
+| ZFS           | Linux    | Production servers & workstations with ZFS pools |
+| Btrfs         | Linux    | Development machines with Btrfs                  |
+| APFS          | macOS    | Instant copy-on-write clones on macOS            |
+| ReFS          | Windows  | Copy-on-write Dev Drives on Windows              |
+| AgentHarborFS | All      | Cross-platform path-stable CoW overlays          |
+| Git           | All      | Universal fallback                               |
 
-## Terminal Integration
+## Editor & Terminal Integration
 
-Works with your existing terminal setup:
+Works with your existing editor and terminal setup:
 
-**Multiplexers:** tmux (stable), zellij (beta), GNU Screen (beta)
+- **Editors & IDEs:** **CodeTracer**, **Neovim**, **Vim** (`ah editor install vim`), **VS Code**, **Emacs**, and **JetBrains**
+- **Multiplexers:** `tmux`, `zellij`, `GNU Screen`
+- **Terminal emulators:** `kitty`, `iTerm2`, `WezTerm`, `Tilix`, `Ghostty`, `Windows Terminal`
 
-**Terminal emulators:** kitty, iTerm2, WezTerm, Tilix, Ghostty, Windows Terminal
-
-**Editor terminals:** Vim, Neovim, Emacs
-
-No special terminal required — Agent Harbor auto-detects your environment and integrates with what you already use.
+[Learn more about Editor Support →](/editor-support)
 
 ## Direct Agent Launchers & Minimal-Impact Mode
 
@@ -94,6 +138,6 @@ Coordinate multi-department workflows across development, marketing, finance, an
 
 ## Multi-Host Fleet, Cloud Executors & Self-Hosting
 
-Connect personal workstations (`ah login`), shared servers (`ah enroll`), and auto-scaled cloud VMs over mutually authenticated mTLS QUIC, or self-host the Agent Harbor control-plane hub (`ah server start`).
+Sign in with `ah login` to automatically sync your encrypted credentials and enlist your workstation as an executor in your account, provision auto-scaled cloud VMs on demand, or self-host the Agent Harbor control-plane hub (`ah server start`).
 
 [Learn more about Multi-Host Fleet & Self-Hosting →](/features/fleet-and-cloud)

@@ -1376,9 +1376,10 @@ struct ServeRemoteArgs {
     advertised_url: Option<String>,
 
     /// Override the upstream of an intercepted provider host, in HOST=URL
-    /// form (for simulated providers). Cannot add a host. Also accepted for
-    /// the token endpoint hosts of held logins (`auth.openai.com`,
-    /// `auth.x.ai`), which only the proxy's own refreshes use. Repeatable.
+    /// form (for simulated providers). Cannot add a host. For the token
+    /// endpoint hosts of held logins (`auth.openai.com`, `auth.x.ai`) it
+    /// redirects the proxy's own refreshes and issuer-document fetches;
+    /// devices' requests there are answered by the proxy. Repeatable.
     #[arg(long = "route", value_name = "HOST=URL", action = clap::ArgAction::Append)]
     routes: Vec<llm_api_proxy::remote::RouteOverride>,
 
@@ -1544,10 +1545,15 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     // not a proxy that later refuses everything.
     // Held logins are refreshed by this proxy against the token endpoint
     // hosts; a `--route` for one of them (a simulated provider) redirects
-    // those refreshes and is not an intercepted route.
-    let (auth_routes, routes): (Vec<_>, Vec<_>) = args.routes.into_iter().partition(|route| {
-        ah_credentials::held::HELD_LOGIN_AUTH_HOSTS.contains(&route.host.as_str())
-    });
+    // those refreshes, and the issuer documents the proxy fetches for
+    // devices (`llm_api_proxy::remote::auth_host`). Nothing a device sends
+    // to those hosts is forwarded.
+    let routes = args.routes;
+    let auth_routes: Vec<_> = routes
+        .iter()
+        .filter(|route| ah_credentials::held::HELD_LOGIN_AUTH_HOSTS.contains(&route.host.as_str()))
+        .cloned()
+        .collect();
     let upstream_ca_pem = match &args.upstream_ca_cert {
         Some(path) => Some(
             std::fs::read(path)

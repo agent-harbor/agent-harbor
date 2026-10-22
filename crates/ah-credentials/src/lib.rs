@@ -12,6 +12,7 @@
 //! - Health verification with telemetry collection (M6)
 pub mod account_limits;
 pub mod claude;
+pub mod claude_email_login;
 pub mod config;
 pub mod crypto;
 pub mod custody;
@@ -22,6 +23,7 @@ pub mod error;
 pub mod forwarding_setup;
 pub mod health;
 pub mod held;
+pub mod held_placeholder;
 pub mod inbound_address;
 pub mod kind;
 pub mod limit_reset;

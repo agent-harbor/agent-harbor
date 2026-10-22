@@ -31,11 +31,13 @@
 //! counterpart verifies against. No secret material is ever written by this
 //! crate.
 
+pub mod claude_login;
 pub mod inference;
 pub mod live_secret;
 pub mod quarantine;
 pub mod registry;
 pub mod soft_probe;
+pub mod usage;
 pub mod webauthn_rp;
 pub mod webmail;
 
@@ -127,6 +129,9 @@ struct Inner {
     /// The soft-credential acceptance set, probe counts and login-ceremony
     /// witness (Credential-Automation M15 Tier 2a; [`crate::soft_probe`]).
     soft_probe: crate::soft_probe::SoftProbeState,
+    /// The usage-endpoint fixtures' script and call counts (Account Limits
+    /// Dashboard AL8; [`crate::usage`]).
+    usage: crate::usage::UsageState,
 }
 
 /// Shared, cheaply-cloneable server state.
@@ -146,6 +151,7 @@ impl AppState {
                 webauthn: crate::webauthn_rp::WebAuthnRp::default(),
                 inference: crate::inference::InferenceState::default(),
                 soft_probe: crate::soft_probe::SoftProbeState::default(),
+                usage: crate::usage::UsageState::default(),
             })),
         }
     }
@@ -190,6 +196,28 @@ impl AppState {
     /// How many inference requests each scripted account made.
     pub fn inference_calls(&self) -> std::collections::BTreeMap<String, u64> {
         self.with_inference(|inference| inference.calls.clone())
+    }
+
+    /// Run a closure with mutable access to the usage fixture state.
+    pub(crate) fn with_usage<R>(&self, f: impl FnOnce(&mut crate::usage::UsageState) -> R) -> R {
+        let mut inner = self.inner.lock().expect("state lock");
+        f(&mut inner.usage)
+    }
+
+    /// Script the usage endpoints (`GET /api/oauth/usage`,
+    /// `GET /backend-api/wham/usage`, `POST /v1internal:retrieveUserQuota`)
+    /// and reset their call counts.
+    pub fn set_usage_script(&self, script: crate::usage::UsageScript) {
+        self.with_usage(|usage| {
+            usage.script = script;
+            usage.calls.clear();
+        });
+    }
+
+    /// How many requests each usage endpoint received, by
+    /// [`crate::usage::UsageFixture::as_str`].
+    pub fn usage_calls(&self) -> std::collections::BTreeMap<String, u64> {
+        self.with_usage(|usage| usage.calls.clone())
     }
 
     /// Run a closure with mutable access to the soft-probe state.
@@ -304,6 +332,13 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/inference/script", post(inference::set_script))
         .route("/api/inference/calls", get(inference::calls))
+        // Provider usage endpoints with invented bodies in the real shapes
+        // (Account Limits Dashboard AL8).
+        .route("/api/oauth/usage", get(usage::anthropic_usage))
+        .route("/backend-api/wham/usage", get(usage::chatgpt_usage))
+        .route("/v1internal:retrieveUserQuota", post(usage::gemini_quota))
+        .route("/api/usage/script", post(usage::set_script))
+        .route("/api/usage/calls", get(usage::calls))
         // Soft-credential warm-start probe + login-ceremony witness
         // (Credential-Automation M15 Tier 2a hermetic counterpart).
         .route(

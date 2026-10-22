@@ -878,6 +878,17 @@ pub enum EmailForwardingCommands {
         #[arg(long)]
         server: Option<String>,
     },
+    /// Sign the account's Claude browser profile in through its email
+    /// channel: request Claude's sign-in mail, take it from the login
+    /// mailbox (or the IMAP-read inbox) and complete the sign-in in a visible
+    /// window over the profile (the live Claude email-login driver).
+    Login {
+        /// Account name (a Claude account in the local registry).
+        account: String,
+        /// The driver's options (boxed: they make the variant large).
+        #[command(flatten)]
+        args: Box<super::email_login::ClaudeLoginArgs>,
+    },
 }
 
 /// The local account's name and its recorded login-mailbox server.
@@ -1438,6 +1449,10 @@ pub async fn run_email_forwarding(
             let server = server_for(credentials_config, &account, server).await;
             let client = resolve_client(server.as_deref(), config, credentials_config)?;
             receive(&client, &account, &profile, timeout_seconds, reveal, json).await
+        }
+        EmailForwardingCommands::Login { account, args } => {
+            super::email_login::run_login_command(config, credentials_config, &account, *args, json)
+                .await
         }
     }
 }

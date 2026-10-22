@@ -602,7 +602,7 @@ fn codex_limit_ids(headers: &Headers) -> Vec<String> {
 fn codex(headers: &Headers, now_ms: i64, windows: &mut Vec<HeaderWindow>) {
     for id in codex_limit_ids(headers) {
         let prefix = format!("x-{}", id.replace('_', "-"));
-        let default_family = id == "codex";
+        let default_family = id == CODEX_DEFAULT_LIMIT_ID;
         let limit_name = headers.get(&format!("{prefix}-limit-name")).map(str::to_string);
         for slot in ["primary", "secondary"] {
             let header = |part: &str| format!("{prefix}-{slot}-{part}");
@@ -637,25 +637,8 @@ fn codex(headers: &Headers, now_ms: i64, windows: &mut Vec<HeaderWindow>) {
             if used_percent == 0.0 && window_minutes.is_none() && reset_at_ms.is_none() {
                 continue;
             }
-            // The kind comes from the window length. Without one, the slot's
-            // conventional window is assumed (primary five hours, secondary
-            // weekly), as `limit_reset` always did.
-            let window_kind = match window_minutes {
-                Some(CODEX_FIVE_HOUR_MINUTES) => WindowKind::Rolling5h,
-                Some(CODEX_WEEKLY_MINUTES) => WindowKind::Weekly,
-                Some(_) => WindowKind::Other,
-                None if slot == "primary" => WindowKind::Rolling5h,
-                None => WindowKind::Weekly,
-            };
-            // A non-default limit id scopes its windows. An `other` window
-            // also carries its slot, so that a primary and a secondary window
-            // of unusual lengths stay two windows.
-            let scope = match (default_family, window_kind) {
-                (true, WindowKind::Other) => slot.to_string(),
-                (true, _) => String::new(),
-                (false, WindowKind::Other) => format!("{id}/{slot}"),
-                (false, _) => id.clone(),
-            };
+            let (window_kind, scope) =
+                codex_window_kind_and_scope(&id, slot, window_minutes.map(|minutes| minutes * 60));
             let header_window = if default_family {
                 slot.to_string()
             } else {
@@ -680,6 +663,62 @@ fn codex(headers: &Headers, now_ms: i64, windows: &mut Vec<HeaderWindow>) {
     }
 }
 
+/// The Codex limit id of the account-wide plan windows (`x-codex-*`, and
+/// the top-level `rate_limit` of `/backend-api/wham/usage`).
+pub(crate) const CODEX_DEFAULT_LIMIT_ID: &str = "codex";
+
+/// The kind and scope of a Codex window, shared by the `x-<limit_id>-*`
+/// headers and the `/backend-api/wham/usage` body so that both name the same
+/// window (and so merge into one row).
+///
+/// The kind comes from the window length in seconds: five hours is
+/// `rolling_5h`, a week is `weekly`, any other length `other`. Without a
+/// length the slot's conventional window is assumed (primary five hours,
+/// secondary weekly), as `limit_reset` always did. A non-default limit id
+/// (`id`, normalized as Codex does) scopes its windows; an `other` window also
+/// carries its slot, so that a primary and a secondary window of unusual
+/// lengths stay two windows.
+pub(crate) fn codex_window_kind_and_scope(
+    id: &str,
+    slot: &str,
+    window_seconds: Option<i64>,
+) -> (WindowKind, String) {
+    let window_kind = match window_seconds {
+        Some(seconds) if seconds == CODEX_FIVE_HOUR_MINUTES * 60 => WindowKind::Rolling5h,
+        Some(seconds) if seconds == CODEX_WEEKLY_MINUTES * 60 => WindowKind::Weekly,
+        Some(_) => WindowKind::Other,
+        None if slot == "primary" => WindowKind::Rolling5h,
+        None => WindowKind::Weekly,
+    };
+    let scope = match (id == CODEX_DEFAULT_LIMIT_ID, window_kind) {
+        (true, WindowKind::Other) => slot.to_string(),
+        (true, _) => String::new(),
+        (false, WindowKind::Other) => format!("{id}/{slot}"),
+        (false, _) => id.to_string(),
+    };
+    (window_kind, scope)
+}
+
+/// The stored balance and label of a Codex credits snapshot (the
+/// `x-codex-credits-*` headers, or the `credits` object of
+/// `/backend-api/wham/usage`).
+///
+/// A balance is not a limit window: running out of credits does not by
+/// itself refuse requests (the plan windows say when that happens), so the
+/// window is `ok` and `limit_value` carries the remaining balance. An
+/// unlimited balance is stored as no value with the label `unlimited`.
+pub(crate) fn codex_credits_balance(
+    has_credits: bool,
+    unlimited: bool,
+    balance: Option<f64>,
+) -> (Option<f64>, Option<String>) {
+    if unlimited {
+        (None, Some("unlimited".to_string()))
+    } else {
+        (balance.or((!has_credits).then_some(0.0)), None)
+    }
+}
+
 /// `true`/`1` or `false`/`0`, as Codex's `parse_header_bool` reads them.
 fn header_bool(headers: &Headers, name: &str) -> Option<bool> {
     let raw = headers.get(name)?;
@@ -700,21 +739,17 @@ fn codex_credits(headers: &Headers, windows: &mut Vec<HeaderWindow>) {
     ) else {
         return;
     };
-    let balance = headers.number("x-codex-credits-balance");
-    // A balance is not a limit window: running out of credits does not by
-    // itself refuse requests (the plan windows say when that happens), so
-    // the window is `ok` and `limit_value` carries the remaining balance.
-    let limit_value = if unlimited {
-        None
-    } else {
-        balance.or((!has_credits).then_some(0.0))
-    };
+    let (limit_value, label) = codex_credits_balance(
+        has_credits,
+        unlimited,
+        headers.number("x-codex-credits-balance"),
+    );
     windows.push(HeaderWindow {
         family: HeaderFamily::CodexCredits,
         header_window: "credits".to_string(),
         window_kind: WindowKind::Credits,
         scope: String::new(),
-        label: unlimited.then(|| "unlimited".to_string()),
+        label,
         used_percent: None,
         used: None,
         limit_value,
