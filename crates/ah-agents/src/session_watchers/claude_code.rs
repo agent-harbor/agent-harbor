@@ -637,7 +637,9 @@ impl ClaudeCodeSessionWatcher {
                     // descriptor we opened remains at EOF on the old file.
                     // Resynchronize before sleeping so an initial prompt written
                     // by atomic replacement is not lost permanently.
-                    match reopen_session_file_if_size_changed(&session_path, current_offset).await {
+                    match reopen_session_file_if_size_changed(&session_path, &file, current_offset)
+                        .await
+                    {
                         Ok(Some((reopened, resume_offset))) => {
                             file = reopened;
                             offset.store(resume_offset, Ordering::Relaxed);
