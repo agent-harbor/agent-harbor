@@ -7915,6 +7915,36 @@ export interface AccountLimits {
   collectors: AccountLimitCollector[];
   /** The provider exposes no limits ("no limit source"); not an error. */
   no_limit_source: boolean;
+  /** AL4b; absent from servers that predate it. */
+  credential_summary?: AccountCredentialSummary;
+}
+
+/**
+ * An account's credentials at a glance (AL4b; spec § "Credential summary"):
+ * the coding agent's credential, the soft browser session and the hard
+ * factors. Optional: a server that predates it omits the field.
+ */
+export interface AccountCredentialSummary {
+  agent_credential: {
+    /** `api_key`, `setup_token`, `issued_token`, `oauth`, `oauth_reusable`, `browser_session`. */
+    kind:
+      | 'api_key'
+      | 'setup_token'
+      | 'issued_token'
+      | 'oauth'
+      | 'oauth_reusable'
+      | 'browser_session'
+      | (string & {})
+      | null;
+    /** `API key`, `setup token`, `issued token`, `OAuth`, `browser session`. */
+    label: string | null;
+    device_id: string | null;
+  };
+  soft: { present: boolean; expires_at_ms: number | null; device_id: string | null };
+  /** `factor_kinds`: `totp`, `passkey`, `email`, then any other kind. */
+  hard: { factor_kinds: string[]; factor_count: number };
+  /** The `source` of the facts that supplied `plan_tier`. */
+  plan_tier_source: string | null;
 }
 
 /** `GET /api/v1/account-limits` and the SSE `snapshot` event. */
@@ -7939,6 +7969,8 @@ export interface AccountCredentialsUpdated {
   plan_tier: string | null;
   availability: AccountAvailability;
   credentials: AccountCredentialFacts[];
+  /** AL4b; absent from servers that predate it. */
+  credential_summary?: AccountCredentialSummary;
   now_ms: number;
 }
 

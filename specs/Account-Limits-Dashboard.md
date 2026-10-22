@@ -67,27 +67,27 @@ wait-out, which today read the merged snapshot.
 
 ## Implementation Status
 
-| Component                                               | Status | Notes                                                                                                                                                                                                                                                                                                                                          |
-| ------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Limit-window store and pure model (`ah-account-limits`) | ⚠     | AL1 implemented: `crates/ah-account-limits`, `AccountLimitStore`, migration `20261021000100_account_limits`, the legacy import at daemon start. The PostgreSQL legs of its tests have not run yet                                                                                                                                              |
-| Passive recording of proxy limit headers                | ⚠     | AL2 implemented: `ah_account_limits::headers` (shared with `classify_upstream_fault`), sink (a) in `llm-api-proxy` (base-URL and MITM paths), the inference fixture. The live check has not run yet                                                                                                                                            |
-| Read-only REST API and SSE                              | ⚠     | AL3 implemented: `/api/v1/account-limits` (list, one account, SSE) as an SDS5 data endpoint, cross-process change detection, the TypeScript client. The `just` recipe leg has not run yet                                                                                                                                                      |
-| CLI `ah credentials status` (read-only)                 | ⚠     | AL4 implemented: the table, `--json`, `--watch` (NDJSON with `--json`), `--provider`, `--agent`, `--sort` and the read-only offline fallback; its CLI tests pass against a daemon the command starts. The `just` recipe leg has not run yet                                                                                                    |
-| WebUI dashboard (read-only)                             | ⚠     | AL5 implemented: `/portal/account-limits` (view model, component, nav entry), live over SSE with a 60 s polling fallback, the sign-in notice, and the Electron GUI token for `/api/v1/account-limits*`; its unit and Playwright tests pass. The live check has not run yet                                                                     |
-| Credential expiry facts                                 | ⚠     | AL6 implemented: `ah_credentials::account_limits::facts` derives each account's facts from local metadata, and the daemon's server (`ah_rest_server::account_limits_facts`) keeps them current with `source = credential_metadata` (migration `20261021000200`). The `just` recipe leg has not run yet                                         |
-| Registry-backed `/credentials`                          | ⚠     | AL7 implemented: `RegistryCredentialsProvider` serves the registry from `GET /api/v1/credentials` with `limits_summary` (its reads are SDS5 data endpoints of the `account-limits` source), and the Credentials page links each account to its dashboard card; its REST, unit and Playwright tests pass. The `just` recipe leg has not run yet |
-| Passive recording of the agents' usage-call bodies      | ⚠     | AL8 implemented: `ah_account_limits::bodies` (the three body parsers, which AL12 reuses), recording in the MITM paths with `source = proxy_body` (`record_account_usage_body` in `mitm.rs`), and the usage fixtures in `ah-cred-test-server`. The live step is pending                                                                         |
-| Selection and wait-out read the store                   | ☐      | AL9                                                                                                                                                                                                                                                                                                                                            |
-| Refresh scheduler in the daemon                         | ☐      | AL10. Today: `ah credentials refresh-usage` loops in the foreground                                                                                                                                                                                                                                                                            |
-| Manual refresh on REST, the CLI and the WebUI           | ☐      | AL11                                                                                                                                                                                                                                                                                                                                           |
-| Provider API collectors                                 | ☐      | AL12 (Claude, ChatGPT, Gemini), AL14 (Copilot, OpenRouter), AL20 (DeepSeek, Kimi, Z.ai; deferrable)                                                                                                                                                                                                                                            |
-| Browser collectors                                      | ⚠     | Claude (DOM) and Gemini exist but are unverified and partly wrong ([issue](../issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org)); AL13 reworks them                                                                                                                                                    |
-| Observation ingest endpoint and proxy buffer sink       | ☐      | AL15                                                                                                                                                                                                                                                                                                                                           |
-| Server sync (workstation daemons)                       | ☐      | AL16                                                                                                                                                                                                                                                                                                                                           |
-| Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                                                                                                                                                                           |
-| History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                                                                                                                                                              |
-| Agent-output collector                                  | ☐      | AL19 (deferrable)                                                                                                                                                                                                                                                                                                                              |
-| Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                                                                                                                                                              |
+| Component                                               | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Limit-window store and pure model (`ah-account-limits`) | ⚠     | AL1 implemented: `crates/ah-account-limits`, `AccountLimitStore`, migration `20261021000100_account_limits`, the legacy import at daemon start. The PostgreSQL legs of its tests have not run yet                                                                                                                                                                                                   |
+| Passive recording of proxy limit headers                | ⚠     | AL2 implemented: `ah_account_limits::headers` (shared with `classify_upstream_fault`), sink (a) in `llm-api-proxy` (base-URL and MITM paths), the inference fixture. The live check has not run yet                                                                                                                                                                                                 |
+| Read-only REST API and SSE                              | ⚠     | AL3 implemented: `/api/v1/account-limits` (list, one account, SSE) as an SDS5 data endpoint, cross-process change detection, the TypeScript client. The `just` recipe leg has not run yet                                                                                                                                                                                                           |
+| CLI `ah credentials status` (read-only)                 | ⚠     | AL4 implemented: the table, `--json`, `--watch` (NDJSON with `--json`), `--provider`, `--agent`, `--sort` and the read-only offline fallback; its CLI tests pass against a daemon the command starts. The `just` recipe leg has not run yet. AL4b revised the display (credential badges, SESSION · 2FA, no PROVIDER column, "no data yet", the single-account view) and added `credential_summary` |
+| WebUI dashboard (read-only)                             | ⚠     | AL5 implemented: `/portal/account-limits` (view model, component, nav entry), live over SSE with a 60 s polling fallback, the sign-in notice, and the Electron GUI token for `/api/v1/account-limits*`; its unit and Playwright tests pass. The live check has not run yet                                                                                                                          |
+| Credential expiry facts                                 | ⚠     | AL6 implemented: `ah_credentials::account_limits::facts` derives each account's facts from local metadata, and the daemon's server (`ah_rest_server::account_limits_facts`) keeps them current with `source = credential_metadata` (migration `20261021000200`). The `just` recipe leg has not run yet                                                                                              |
+| Registry-backed `/credentials`                          | ⚠     | AL7 implemented: `RegistryCredentialsProvider` serves the registry from `GET /api/v1/credentials` with `limits_summary` (its reads are SDS5 data endpoints of the `account-limits` source), and the Credentials page links each account to its dashboard card; its REST, unit and Playwright tests pass. The `just` recipe leg has not run yet                                                      |
+| Passive recording of the agents' usage-call bodies      | ⚠     | AL8 implemented: `ah_account_limits::bodies` (the three body parsers, which AL12 reuses), recording in the MITM paths with `source = proxy_body` (`record_account_usage_body` in `mitm.rs`), and the usage fixtures in `ah-cred-test-server`. The live step is pending                                                                                                                              |
+| Selection and wait-out read the store                   | ☐      | AL9                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Refresh scheduler in the daemon                         | ☐      | AL10. Today: `ah credentials refresh-usage` loops in the foreground                                                                                                                                                                                                                                                                                                                                 |
+| Manual refresh on REST, the CLI and the WebUI           | ☐      | AL11                                                                                                                                                                                                                                                                                                                                                                                                |
+| Provider API collectors                                 | ☐      | AL12 (Claude, ChatGPT, Gemini), AL14 (Copilot, OpenRouter), AL20 (DeepSeek, Kimi, Z.ai; deferrable)                                                                                                                                                                                                                                                                                                 |
+| Browser collectors                                      | ⚠     | Claude (DOM) and Gemini exist but are unverified and partly wrong ([issue](../issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org)); AL13 reworks them                                                                                                                                                                                                         |
+| Observation ingest endpoint and proxy buffer sink       | ☐      | AL15                                                                                                                                                                                                                                                                                                                                                                                                |
+| Server sync (workstation daemons)                       | ☐      | AL16                                                                                                                                                                                                                                                                                                                                                                                                |
+| Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                                                                                                                                                                                                                                |
+| History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                   |
+| Agent-output collector                                  | ☐      | AL19 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                   |
+| Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                   |
 
 ## Goals `[status:proposed]`
 
@@ -1288,15 +1288,15 @@ utoipa document (`handlers/openapi.rs`), and are mirrored in
 `js-libs/rest-client/src/types.ts`. Every route serves the daemon and the
 server alike:
 
-| Method and path                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /account-limits`                       | All accounts: `{now_ms, accounts: [{account_id, agent, name, limit_provider, plan_tier, signed_in, availability {state, available_at_ms, reason, stale}, windows [{window_kind, scope, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, observed_at_ms, freshness, source, source_detail, device_id}], credentials [{device_id, …facts…}], collectors [{collector, last_outcome, last_success_at_ms, next_due_at_ms, backoff_until_ms}], no_limit_source: bool}]}`. Query: `provider`, `agent`, `sort=availability\|provider`, `changed_since`. AL3 |
-| `GET /account-limits/{account_id}`          | One account, in the same shape. AL3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `GET /account-limits/{account_id}/history`  | History rows. Query: `window_kind`, `scope`, `since_ms`, `until_ms`, `limit` (≤ 5000). AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `GET /account-limits/events`                | SSE. First a `snapshot` event (the list), then `window_updated`, `credentials_updated`, `refresh_started`, `refresh_finished` (`{account_id, outcome}`), `sync_status`. Keep-alive every 15 s, as in `handlers/metrics.rs` `tokens_stream`. AL3 (snapshot, `window_updated`, `credentials_updated`); AL11 adds the refresh events and AL16 `sync_status`                                                                                                                                                                                                                              |
-| `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}`. Answers `202 {refresh_id}`, or `409 {reason: "backoff", until_ms}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`. AL15                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Method and path                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /account-limits`                       | All accounts: `{now_ms, accounts: [{account_id, agent, name, limit_provider, plan_tier, signed_in, availability {state, available_at_ms, reason, stale}, windows [{window_kind, scope, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, observed_at_ms, freshness, source, source_detail, device_id}], credentials [{device_id, …facts…}], collectors [{collector, last_outcome, last_success_at_ms, next_due_at_ms, backoff_until_ms}], no_limit_source: bool, credential_summary?}]}`. Query: `provider`, `agent`, `sort=availability\|provider`, `changed_since`. AL3 |
+| `GET /account-limits/{account_id}`          | One account, in the same shape. AL3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `GET /account-limits/{account_id}/history`  | History rows. Query: `window_kind`, `scope`, `since_ms`, `until_ms`, `limit` (≤ 5000). AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `GET /account-limits/events`                | SSE. First a `snapshot` event (the list), then `window_updated`, `credentials_updated`, `refresh_started`, `refresh_finished` (`{account_id, outcome}`), `sync_status`. Keep-alive every 15 s, as in `handlers/metrics.rs` `tokens_stream`. AL3 (snapshot, `window_updated`, `credentials_updated`); AL11 adds the refresh events and AL16 `sync_status`                                                                                                                                                                                                                                                   |
+| `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}`. Answers `202 {refresh_id}`, or `409 {reason: "backoff", until_ms}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`. AL15                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 `account_id` is percent-encoded in paths (`claude%3Awork-a`).
 
@@ -1322,10 +1322,32 @@ later scan, and would be missed for good.
 
 `window_updated` carries `{account_id, availability, window, now_ms}` and
 `credentials_updated` `{account_id, signed_in, plan_tier, availability,
-credentials, now_ms}`, so a client updates the account's availability with
+credentials, credential_summary?, now_ms}`, so a client updates the account's availability with
 the row. `no_limit_source` is a property of the limit provider: true for a
 provider no rank of [Provider sources](#provider-sources) can read (a Gemini
 API key, and `unknown`), whatever is stored.
+
+**Credential summary (AL4b).** Each account, and each `credentials_updated`
+event, carries an optional `credential_summary`, so that the CLI, the WebUI
+and any REST client name an account's credentials the same way. It is
+computed by one function, `AccountCredentialSummary::of` in
+`crates/ah-rest-api-contract/src/account_limits.rs`, from the account's
+`credentials` as served; the server fills it, and a client that receives no
+summary (a server that predates AL4b) applies the same rule to the facts.
+It adds fields only: no existing field is renamed or removed. It holds
+kinds, labels, device ids and timestamps, never a token, cookie or seed.
+
+| Field                                                  | Meaning                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent_credential.kind`                                | The coding agent's credential, from the newest device's facts: `api_key` (`static-key`), `setup_token` (a `long-lived-issued-token` of `claude`), `issued_token` (another agent's), `oauth` (`rotating-token`), `oauth_reusable` (a `long-lived-issued-token` that states an access expiry and no issued-token expiry: Google's agy and Gemini CLI logins), `browser_session`; `null` for no kind |
+| `agent_credential.label`                               | Its plain name: `API key`, `setup token`, `issued token`, `OAuth` (both OAuth kinds), `browser session`                                                                                                                                                                                                                                                                                           |
+| `agent_credential.device_id`                           | The device those facts describe                                                                                                                                                                                                                                                                                                                                                                   |
+| `soft.present`, `soft.expires_at_ms`, `soft.device_id` | The soft browser session: the newest facts that state a session expiry or hold a `browser-session` credential (as `plan_tier` is the newest that states a plan)                                                                                                                                                                                                                                   |
+| `hard.factor_kinds`, `hard.factor_count`               | The hard credentials: the distinct kinds of the factors enrolled on any device (`totp`, `passkey`, `email`, in that order, then any other kind; an IMAP app password counts as `email`), and the number of distinct factors by kind and label. Factors sync fleet-wide, so the union is taken                                                                                                     |
+| `plan_tier_source`                                     | The `source` of the facts row that supplied `plan_tier` (see [CLI](#cli), "Where the plan tier comes from")                                                                                                                                                                                                                                                                                       |
+
+Which expiry a credential badge shows, and how it is phrased, is the
+renderer's: it depends on the time of display.
 
 **Which accounts are listed.** A server that holds the credential registry
 (the daemon, and the CLI's offline reading of the daemon database) lists
@@ -1472,21 +1494,94 @@ AL4 delivers the read-only command: the table, `--json`, `--watch`,
 `--provider`, `--agent` and `--sort`. AL11 adds `--refresh` and the
 `refresh-usage` alias; AL18 adds `--history`.
 
-The default table has one row per account and one column per common window:
+The default table has one row per account and one column per common window
+(as revised by AL4b, below):
 
 ```text
-ACCOUNT            PROVIDER        PLAN  5H          WEEKLY       OTHER            AVAILABLE    CREDENTIAL         AGE
-claude:work-a      anthropic       max   72% ↺1h12m  41% ↺3d4h    opus 88% ↺3d4h   now          access ok, 6h      3m proxy
-claude:work-b      anthropic       max   100% ↺22m   63% ↺5d1h    -                in 22m       access ok, 2h      1m proxy
-codex:team-1       openai-chatgpt  pro   12% ↺4h40m  97% ↺18h     credits 50.00    now          refresh: not stated 28m api
-gemini:alt         google-code-a.. std   -           -            2 buckets ≤35%   now          access expired     2h api (stale)
-grok:main          xai             -     -           -            no limit source  unknown      session 9d         -
+ACCOUNT                        PLAN  5H          WEEKLY     OTHER            AVAILABLE    CREDENTIAL               SESSION · 2FA      AGE
+claude:work-a                  max   72% ↺1h12m  41% ↺3d4h  -                now          setup token · 355d left  9d · TOTP+passkey  3m proxy
+claude:fresh-b                 -     —           —          —                no data yet  setup token · 364d left  none · TOTP        —
+claude:ci-key (anthropic-api)  -     —           —          —                no data yet  API key · no expiry      -                  —
+codex:team-1                   -     12% ↺4h40m  97% ↺18h   -                now          OAuth access · 6h left   -                  28m api
+grok:web                       -     —           —          —                no data yet  session · 9d left        9d · none          —
+amp:main                       -     -           -          no limit source  unknown      -                        -                  -
+— no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh` once AL11 lands
 ```
 
 `↺` precedes the time until reset. A rolled-over window prints
 `reset 14:05 (not observed since)`. Accounts that are signed out print
 `signed out` under AVAILABLE. The account names and values above are
 invented.
+
+**Display revision (AL4b).** The operator's review of real output asked for
+a table that names things plainly. Its rules, specified in full in
+[CLI/credentials.md](CLI/credentials.md) § `ah credentials status`:
+
+- **No PROVIDER column.** The agent prefix of ACCOUNT (`claude:`, `codex:`,
+  `agy:`) implies the limit provider (`limit_provider_for(agent, None)`).
+  Only an account whose provider differs from the implied one shows it,
+  in parentheses after the account. `--json` keeps `limit_provider`, and
+  `--provider` keeps filtering on it.
+- **PLAN only when known.** The column is printed only when at least one
+  listed account has a `plan_tier` (see "Where the plan tier comes from"
+  below); otherwise every cell would be `-`.
+- **No data yet is not unknown.** An account whose limit provider has a
+  readable source ([`LimitProvider::has_limit_source`](#provider-sources),
+  served as `no_limit_source = false`) and no window yet prints `—` in the
+  window and AGE cells, `no data yet` under AVAILABLE, and a one-line footer
+  under the table. `unknown` and `no limit source` are kept for providers no
+  source can read.
+- **CREDENTIAL is a badge** naming the coding agent's credential kind and
+  the expiry that decides whether it works, rounded down to one unit:
+  `setup token · 355d left`, `OAuth access · 6h left`,
+  `OAuth refresh · 30d left`, `OAuth · refresh not stated`,
+  `session · 9d left`, `API key · no expiry`, `setup token · expired`. The
+  kind is the summary's (below).
+- **Countdown horizon.** No expiry more than 365 days ahead is counted down
+  (a Claude setup token, the longest-lived credential named here, lasts a
+  year; a browser cookie at most 400 days, RFC 6265bis § 5.6.1). Beyond it
+  a badge says `>1y` (`issued token · >1y left`), and an access-token
+  expiry that far ahead reads `OAuth access · expiry implausible`: OAuth
+  access tokens live hours to days, so such a value is a placeholder or a
+  timestamp in the wrong unit (an epoch-milliseconds `expiresAt` read as
+  seconds lands ~50,000 years ahead), never a "26733d left" countdown. The
+  single-account view still prints the stored time, and the WebUI card
+  follows the same rule ("in >1y", "Implausible (2100-01-01)").
+- **SESSION · 2FA** is a second short badge, the soft browser session and
+  the hard factors ([Credential-Automation.md § The Soft and Hard Credential
+  Model](Credential-Automation.md#the-soft-and-hard-credential-model)): the
+  session's time left, a middle dot, and the enrolled second factors, as
+  `9d · TOTP+passkey`, `none · TOTP`, `9d · none`. The header names the two
+  halves in plain words, so the cells need no nouns. It is printed only
+  when some account has a session or a factor.
+- **`ah credentials status <account>`** prints the single-account view
+  instead of a one-row table: the agent credential's kind and its access,
+  refresh and issued-token expiries, last verification and refresh urgency;
+  the soft session and its expiry; every hard factor by kind and label;
+  the plan with its source; and every window with its source and age.
+- The common case (setup tokens without a plan, a session and factors, one
+  extra window such as a scoped weekly, no inline provider, no stale
+  reading) fits 120 columns; this is a unit test.
+
+**Where the plan tier comes from.** `plan_tier` is the newest credential
+facts row that states one ([`account_credential_facts`](#account_credential_facts-expiry-and-health-latest-per-account)),
+and `credential_summary.plan_tier_source` names that row's `source`. As built
+(AL1, AL6), the sources are:
+
+- `credential_metadata` (AL6): the registry's `telemetry.plan_tier`, which
+  `ah credentials verify` and the legacy usage refresh write when the
+  provider reports a tier, else the plan the stored credential itself names:
+  Claude's `claudeAiOauth.subscriptionType`, or the `chatgpt_plan_type` claim
+  of a Codex id token;
+- `legacy_accounts_toml` (AL1): the one-time import of the `accounts.toml`
+  snapshot.
+
+A Claude setup token (`CLAUDE_CODE_OAUTH_TOKEN`) carries no
+`subscriptionType`, and an agy login names no plan, so those accounts have
+no tier until a collector reports one. The provider API collectors (AL12;
+for example Gemini's `currentTier`) and the browser collectors (AL13, the
+provider's plan page) store the plan they read in their facts rows; until
+then the PLAN column is hidden when no listed account has a tier.
 
 **Transport.** The command connects to the local daemon. If the daemon is
 not running, it is started by the existing auto-daemonization path
@@ -1556,13 +1651,18 @@ The page shows:
     each with the severity of `expirySeverity` in `credentials-vm.ts`, which
     is reused. The signed-in state, plan tier and last verification. A
     factor list (kind, label, health; never a seed or code). Per-device rows
-    collapse behind "N devices".
+    collapse behind "N devices". From AL4b the card names the agent
+    credential with the label of `credential_summary` ("setup token",
+    "OAuth", "API key", "browser session"; the CLI's words), and shows a
+    soft/hard line from it: "Soft: session 9d · Hard: TOTP + passkey", or
+    "Soft: none · Hard: none enrolled".
   - **Provenance**: the source (proxy, API, browser, agent output), the age
     with a freshness badge (fresh, stale), and the device. A collector
     problem shows as a note, for example "Collector needs update (drift)"
     or "Backoff until 14:20 (provider throttled)".
-  - **Availability**: "Available now", "Available in 22m" or "Unknown
-    (signed out)".
+  - **Availability**: "Available now", "Available in 22m", "No data yet"
+    (a provider with a readable source, nothing observed yet; AL4b) or
+    "Unknown (signed out)".
   - A **Refresh** button (AL11; the AL5 page is read-only). It is disabled
     while a refresh runs and during backoff, with the reason. It shows the
     outcome when `refresh_finished` arrives.

@@ -345,6 +345,10 @@ agent-client-protocol = { workspace = true }
 agentharborfs-core = { workspace = true }
 agentharborfs-proto = { workspace = true }
 ah-access-pointd = { workspace = true }
+# Account Limits AL4b: `ah credentials status` names the limit provider an
+# agent implies (`limit_provider_for`), to show a differing one inline. The
+# `credentials_status` tests also seed the daemon database with its types.
+ah-account-limits = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
 ah-agents = { workspace = true }
@@ -623,9 +627,6 @@ which = "6.0"
 x509-parser = "0.16"
 
 [dev-dependencies]
-# Account Limits AL4: `credentials_status` seeds the daemon database with the
-# store's own observation types.
-ah-account-limits = { workspace = true }
 # `live_anti_halting_record` runs the `ah-command-relay` BINARY and the
 # command-trace shim from the build directory; `testing::require_fresh`
 # refuses a stale one rather than letting the test pass vacuously.
