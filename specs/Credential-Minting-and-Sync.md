@@ -91,8 +91,32 @@ DOM sequences, and email-forwarding setup playbooks) reside in the **open, non-c
    Agent Harbor's CDP consent driver) approves the OAuth consent once and Agent Harbor captures the
    emitted `CLAUDE_CODE_OAUTH_TOKEN` (`sk-ant-...`) and expiry metadata.
 3. **Register and seal:** write the account to the local credential registry (`accounts.toml` +
-   `keys/{account}/claude.{json,enc}`) as `CredentialKind::LongLivedIssuedToken` and seal it into
+   `keys/{account}/claude.json`) as `CredentialKind::LongLivedIssuedToken` and seal it into
    the local vault via `vault_bridge::seal_account`.
+
+   **Seal convergence (M20; wider convergence is M22 in
+   [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md)).** The only
+   encrypted copy a mint creates (any provider, any path: provider CLI, `--from-stdin`, CDP,
+   `import --mint-tokens`) is the `ah-vault` object: the credential sealed under a fresh DEK with the
+   committing XChaCha20-Poly1305 AEAD of `ah-vault-crypto`, the DEK wrapped under the UMK (protected
+   by the passphrase and the Secret Key, 2SKD). A mint never writes the legacy passphrase-only
+   `keys/{account}/{agent}.enc` envelope of `ah-credentials/crypto.rs`:
+   - `mint --encrypted` is **refused** before anything is minted, with an error naming the vault as
+     the encrypted store. Falling back to the legacy envelope would silently write a weaker,
+     passphrase-only file, and no vault-sealed registry file format exists yet for the launch path to
+     read (Self-Hosted-Fleet.md AH-M14).
+   - Re-minting into an account the registry records as encrypted at rest (a legacy `.enc`) is
+     **refused** with the remedy (`ah credentials decrypt <account>` to move it to the plaintext
+     launch file by explicit user action, or mint under a new name). A mint never rewrites or
+     removes the legacy file.
+   - **No vault on the device:** the mint still succeeds, because the registry launch file is what
+     `ah agent start --account` reads. The token is then held only in the plaintext
+     `keys/{account}/claude.json` (mode 0600, as `add` does without `--encrypted`), and stderr says
+     that nothing was sealed and that `ah credentials init` creates the vault. No weaker _envelope_
+     is ever written.
+   - Legacy `.enc` credentials already on disk keep reading. Migrating them on first read onto the
+     vault stack is M22 (`test_credentials_are_stored_through_the_ah_vault_stack`).
+
 4. **Launch projection:** when `ah agent start --account` launches Claude Code with a setup-token
    account, Agent Harbor exports `CLAUDE_CODE_OAUTH_TOKEN` and explicitly blanks `ANTHROPIC_API_KEY`
    so a host environment variable cannot shadow the subscription token. For Gemini OAuth accounts,

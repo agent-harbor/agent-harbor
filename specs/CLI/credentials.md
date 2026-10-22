@@ -41,6 +41,11 @@ DESCRIPTION
   is initialized — seal it as an `ah-registry-credential/v1` object for `push`/`sync`.
   `claude` runs `claude setup-token` (`LongLivedIssuedToken`); `codex` runs `codex login`
   and `gemini` runs the Gemini CLI OAuth flow, each in an isolated temporary HOME.
+  The only encrypted copy is the vault object; a mint never writes the legacy `.enc` envelope. With no
+  vault on the device the registry launch file (`keys/<account>/<agent>.json`, mode 0600) holds the
+  credential and stderr says nothing was sealed. Re-minting into a legacy encrypted-at-rest account is
+  refused (`ah credentials decrypt <account>` first). See
+  [Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md#minting-flow-claude-setup-token).
 
 OPTIONS
   --provider <PROVIDER>         Provider to mint for: `claude`, `codex`, or `gemini` (default: claude).
@@ -49,7 +54,9 @@ OPTIONS
   --claude-bin <PATH>           Path to the Claude Code binary (default: claude).
   --from-stdin, --token-stdin   Read an already-minted credential from stdin instead of running login.
   --from-file <PATH>            Read an already-minted credential from a file or agent home directory.
-  --encrypted                   Store the registry key file encrypted at rest with the vault passphrase.
+  --encrypted                   Refused for `mint`: the encrypted copy of a minted credential is the `ah-vault`
+                                object (committing XChaCha20-Poly1305, UMK + 2SKD), never the legacy
+                                passphrase-only `.enc` file. The flag stays so the error can name the remedy.
   --browser-cmd <CMD>           Browser command for the provider login (passed as $BROWSER).
 
 CDP-ATTACHED CONSENT MINT (claude; M20 CM3)
