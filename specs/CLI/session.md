@@ -415,9 +415,13 @@ ARGS
 OPTIONS
   --price-table <PATH>    Price with this table (TOML) instead of the one
                           built into the binary
-  --accounts-file <PATH>  The credentials registry (accounts.toml) to read
-                          plan-usage telemetry from; defaults to the
+  --accounts-file <PATH>  The credentials registry (accounts.toml) whose
+                          accounts the report lists; defaults to the
                           configured registry
+  --limits-db <PATH>      The daemon database whose account limits store
+                          holds the plan usage (each account's weekly
+                          window, else its 5-hour window); defaults to the
+                          daemon database
   --json                  (global) Print the report as JSON
 ```
 

@@ -142,13 +142,15 @@ const ahBrowserUsage = (() => {
       throw usageError('claude', 'dom', 'Claude usage page did not expose usage meters');
     }
 
-    let totalUsed = 0;
-    let totalLimit = 0;
-    let allLimitsKnown = true;
-    let windowSeconds = null;
-    let resetAt = null;
+    // Every meter is its own limit window (the 5-hour session, the weekly
+    // limit, the per-model weekly limits), with its own counts, length and
+    // reset. Each is reported on its own in `windows`; meters are never summed
+    // and their windows never merged, so the 5-hour and weekly windows stay
+    // apart (specs/Account-Limits-Dashboard.md, "Window kinds and scopes";
+    // milestone AL9). The top-level fields repeat the first
+    // meter only, for readers of the older single-window shape.
     let tier;
-    const breakdown = meters.map(meter => {
+    const windows = meters.map(meter => {
       const pair = parseUsagePair(meter.text || '');
       const used = parseNumber(meter.used) ?? pair?.used ?? null;
       const limit = parseNumber(meter.limit) ?? pair?.limit ?? null;
@@ -158,30 +160,37 @@ const ahBrowserUsage = (() => {
           meter: meter.text,
         });
       }
-      totalUsed += used;
-      if (limit === null) {
-        allLimitsKnown = false;
-      } else {
-        totalLimit += limit;
+      if (used < 0 || seconds <= 0 || (limit !== null && limit < 0)) {
+        throw usageError('claude', 'dom', 'Claude usage meter has invalid used/limit/window', {
+          used,
+          limit,
+          seconds,
+        });
       }
-      windowSeconds = windowSeconds === null ? seconds : Math.max(windowSeconds, seconds);
-      resetAt = resetAt || meter.resetAt || null;
       tier = tier || meter.tier || undefined;
       return {
         model: meter.model || 'default',
-        messages_used: used,
-        messages_limit: limit,
-        window_seconds: seconds,
-        window_reset_at: meter.resetAt || null,
+        scope: claudeMeterScope(meter.model),
+        used,
+        limit,
+        seconds,
+        resetAt: meter.resetAt || null,
       };
     });
-
-    return buildRecord(
+    const breakdown = windows.map(window => ({
+      model: window.model,
+      messages_used: window.used,
+      messages_limit: window.limit,
+      window_seconds: window.seconds,
+      window_reset_at: window.resetAt,
+    }));
+    const first = windows[0];
+    const record = buildRecord(
       'claude',
-      totalUsed,
-      allLimitsKnown ? totalLimit : null,
-      windowSeconds,
-      resetAt,
+      first.used,
+      first.limit,
+      first.seconds,
+      first.resetAt,
       breakdown,
       tier,
       {
@@ -189,6 +198,25 @@ const ahBrowserUsage = (() => {
         source_url: 'https://claude.ai/settings/usage',
       },
     );
+    record.windows = windows.map(window => ({
+      scope: window.scope,
+      label: window.model,
+      messages_used: Math.trunc(window.used),
+      messages_limit: window.limit === null ? null : Math.trunc(window.limit),
+      window_seconds: Math.trunc(window.seconds),
+      window_reset_at: normalizeIso(window.resetAt),
+    }));
+    return record;
+  }
+
+  // The scope of a Claude meter: '' for an account-wide window, else the
+  // model family a per-model meter is limited to (spec Account-Limits-
+  // Dashboard.md, "Window kinds and scopes": `opus`, `sonnet`).
+  function claudeMeterScope(model) {
+    const name = String(model || '').toLowerCase();
+    if (name.includes('opus')) return 'opus';
+    if (name.includes('sonnet')) return 'sonnet';
+    return '';
   }
 
   function readPath(root, path) {

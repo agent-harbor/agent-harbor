@@ -104,6 +104,8 @@ tokio = { workspace = true, features = [
   "process",
 ] }
 toml = { workspace = true }
+# Format-preserving edits of accounts.toml (the AL9 snapshot removal).
+toml_edit = { workspace = true }
 
 # Logging
 tracing = { workspace = true }

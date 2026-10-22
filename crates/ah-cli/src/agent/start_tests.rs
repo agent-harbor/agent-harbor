@@ -14093,6 +14093,30 @@ async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
     assert_eq!(untracked.device_id, None);
     assert_eq!(untracked.database, None);
 
+    // AL9: an untracked launch still names the daemon database once it
+    // exists, so the proxy's cached reset fallback can read the account
+    // limits store; it records nothing (no device id) and persists no
+    // ledger (no session id).
+    let daemon_database = temp_dir.path().join("daemon-untracked.sqlite");
+    args.launch_affinity.daemon_database = Some(daemon_database.clone());
+    let not_created = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(
+        not_created.database, None,
+        "no database file, nothing to read"
+    );
+    std::fs::write(&daemon_database, b"").expect("create the daemon database file");
+    let untracked = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(
+        untracked.database.as_deref(),
+        Some(daemon_database.as_path())
+    );
+    assert_eq!(untracked.device_id, None);
+    assert_eq!(untracked.session_id, None);
+
     args.launch_affinity.registry = Some(SessionRegistryRef {
         database: temp_dir.path().join("daemon.sqlite"),
         session_id: "ses-al2-device-fixture".to_string(),

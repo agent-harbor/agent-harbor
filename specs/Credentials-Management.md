@@ -234,7 +234,10 @@ the explicit window length, reset time, observation time, and usage percentage.
 
 ### `ah credentials refresh-usage [account-name]`
 
-Refresh browser-backed Claude and Gemini usage telemetry into `accounts.toml`:
+Refresh browser-backed Claude and Gemini usage telemetry into the account limits store of the
+daemon database, one observation per limit window (`source = browser_page`; see
+[Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)). Only the plan tier a reading reports
+is written to `accounts.toml`:
 
 ```bash
 # Run one pass for every supported active account
@@ -846,6 +849,23 @@ W_PRESSURE`. The pressure ratio asymptotes high as a window nears reset with quo
 - **`rotation_jitter`** — tiny ε-weight bonus for the `RotationState`-preferred index, so tied
   candidates rotate deterministically across runs.
 
+**Window inputs.** The window components read the account's usage windows from the account
+limits store of the daemon database ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md),
+milestone AL9): `weekly_pressure` and `new_window_bonus` read the account-wide `weekly` window,
+and `five_hour_risk` reads the account-wide `rolling_5h` window. A window's
+`remaining_quota_fraction` (the headroom of `five_hour_risk`) is its unused share, clamped to
+$[0, 1]$:
+
+- $\text{remaining} / \text{limit}$ when the window reports counts (a positive limit and a
+  remaining count);
+- otherwise $1 - \text{used\_percent} / 100$ when it reports a usage percentage only, as the
+  Claude unified and Codex limit headers and the Claude usage page do;
+- otherwise unknown, and the component contributes its "no telemetry" value.
+
+Counts take precedence, so a reading that carries counts scores exactly as it did before
+percentages were read. The M11 capacity planner's at-limit test (which decides whether a banked
+reset is spent) still requires counts.
+
 Each soft component checks whether its required inputs are present and contributes `0.0` if
 not. With no telemetry adapter wired up for an agent the policy reduces to "round-robin across
 active accounts, capped at `max_concurrent_per_account` per account, with health-probe back-off"
@@ -931,8 +951,12 @@ recommendation.
   still deserialize and keep those score components neutral.
 
 - **Usage-limit collector (shipped in AH-Browser M5/M6)**: Claude and Gemini browser adapters
-  populate `UsageRecord`, and `ah credentials refresh-usage` persists those observations into
-  `HealthTelemetry::rate_limits`. The refresh worker is intentionally opt-in because it depends on
+  populate `UsageRecord`, and `ah credentials refresh-usage` records each window of a reading
+  (one per meter) as an observation in the account limits store of the daemon database
+  ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md), milestone AL9). Selection reads
+  the account-wide `weekly` window for `weekly_pressure` and `new_window_bonus`, and `rolling_5h`
+  for `five_hour_risk`; `HealthTelemetry::rate_limits` is a legacy field the daemon imports once
+  and then removes. The refresh worker is intentionally opt-in because it depends on
   authenticated browser profiles that may require human maintenance outside CI.
 
 - **Daemon-side `concurrent_sessions`**: the per-account concurrent-session count requires
@@ -1576,8 +1600,13 @@ headers have already been forwarded — bypass the wait-out check:
   from whichever window(s) are exhausted ($\ge 100\%$, taking the maximum if both are exhausted)
   and evaluate $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ uniformly regardless of whether
   the primary (5-hour) or secondary (7-day) window triggered the `429`.
-- **Cached telemetry fallback**: When headers omit a timestamp, consult
-  `HealthTelemetry::rate_limits.reset_at` in `accounts.toml`.
+- **Cached telemetry fallback**: When headers omit a timestamp, consult the account limits store
+  of the session's daemon database ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)):
+  the reset of the window whose limit holds longest (the latest reset among the windows reported
+  `limited` with a reset still ahead). A window that is not limited never supplies the reset. The
+  launcher names the daemon database in the session binding whenever the database exists, also
+  for a launch without a daemon session row; the fallback needs no device id and works whether or
+  not the session records limit headers.
 
 #### Decision Rule on Rate/Usage-Limit Faults
 

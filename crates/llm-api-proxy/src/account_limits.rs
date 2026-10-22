@@ -44,7 +44,7 @@ use std::sync::Arc;
 
 use ah_account_limits::{
     CredentialShape, LimitSource, ObservedAccount, UsageBodyError, UsageEndpoint,
-    WindowObservation, account_id, limit_provider_for, parse_limit_headers,
+    WindowObservation, WindowValues, account_id, limit_provider_for, parse_limit_headers,
 };
 use ah_domain_types::{AgentSoftware, account_label};
 use ah_local_db::{AccountLimitStore, Database, PoolConfig};
@@ -59,6 +59,17 @@ pub trait AccountLimitSink: Send + Sync + fmt::Debug {
     /// Store `observations`, all made by this proxy's device. An error is
     /// only logged by the caller.
     fn record(&self, observations: Vec<WindowObservation>) -> BoxFuture<'_, anyhow::Result<()>>;
+
+    /// The latest window rows of `account_id` in the store this sink writes,
+    /// for the wait-out's cached reset fallback (milestone AL9). A sink with
+    /// no readable store (a buffered flush to another process) has none.
+    fn latest_windows<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<WindowValues>>> {
+        let _ = account_id;
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Sink (a): a direct write to the daemon database the session binding
@@ -115,6 +126,20 @@ impl AccountLimitSink for DaemonDatabaseSink {
                     })?;
             }
             Ok(())
+        })
+    }
+
+    fn latest_windows<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<WindowValues>>> {
+        Box::pin(async move {
+            let database = self.database().await?;
+            let rows = AccountLimitStore::new(database.pool())
+                .latest_windows(&self.org_id, Some(account_id))
+                .await
+                .with_context(|| format!("read the limit windows of {account_id}"))?;
+            Ok(rows.into_iter().map(|row| row.values).collect())
         })
     }
 }
@@ -309,6 +334,75 @@ impl AccountLimitRecorder {
                 );
             }
         });
+    }
+}
+
+/// The read side of a proxy session's account limits store: the cached reset
+/// fallback of the wait-out, when a limit response carries no reset time
+/// (milestone AL9; `specs/Credentials-Management.md` § Extracting the Limit
+/// Reset Timestamp, "Cached telemetry fallback").
+///
+/// It is kept apart from [`AccountLimitRecorder`] because reading attributes
+/// nothing: it needs the daemon database and the agent, but not this
+/// device's id, so a session that records nothing (no device id resolved)
+/// still has its fallback.
+#[derive(Debug, Clone)]
+pub struct AccountLimitWindows {
+    sink: Arc<dyn AccountLimitSink>,
+    agent: AgentSoftware,
+}
+
+impl AccountLimitWindows {
+    /// The windows of the accounts of `agent` in the store `sink` reads.
+    pub fn new(sink: Arc<dyn AccountLimitSink>, agent: AgentSoftware) -> Self {
+        Self { sink, agent }
+    }
+
+    /// The reader of a `/prepare-session` session: the daemon database the
+    /// binding names, when the launcher named the agent. `None` otherwise
+    /// (the session has no cached reset fallback).
+    pub fn for_session(
+        binding: Option<&SessionAccountBinding>,
+        agent: Option<AgentSoftware>,
+    ) -> Option<Self> {
+        let binding = binding?;
+        let (Some(database), Some(agent)) = (&binding.database, agent) else {
+            return None;
+        };
+        let org_id = binding
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        Some(Self::new(
+            Arc::new(DaemonDatabaseSink::new(database.clone(), org_id)),
+            agent,
+        ))
+    }
+
+    /// The cached limit of `account` (a bare registry name or a qualified
+    /// label): the window whose limit holds longest at `now_ms`, as the fault
+    /// classifier reads it ([`ah_account_limits::latest_held_window`]). That is
+    /// the window that is spent, never another window that merely resets
+    /// sooner or later. `None` when no window is limited with a reset ahead,
+    /// or the store cannot be read (logged at debug level).
+    pub async fn exhausted_window(
+        &self,
+        account: &str,
+        now_ms: i64,
+    ) -> Option<ah_credentials::RateLimitInfo> {
+        use ah_credentials::LimitSnapshotSource as _;
+        let id = account_id(self.agent, account_label(account));
+        let windows = match self.sink.latest_windows(&id).await {
+            Ok(windows) => windows,
+            Err(error) => {
+                debug!(
+                    error = %format!("{error:#}"),
+                    "account limits: could not read the cached limit windows"
+                );
+                return None;
+            }
+        };
+        ah_credentials::StoreLimitSnapshots::from_windows(windows).exhausted_window(&id, now_ms)
     }
 }
 

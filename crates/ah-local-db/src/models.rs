@@ -16532,20 +16532,27 @@ impl<'a> ChannelMessageStore<'a> {
 mod session_account_affinity_tests {
     use super::*;
     use crate::{Database, TenantContext};
+    use ah_credentials::account_limits::WindowKind;
     use ah_credentials::{
-        Account, AgentSoftware, RateLimitInfo, RotationState, candidates_with_live_counts,
-        select_assignments,
+        Account, AgentSoftware, InMemoryLimitSnapshots, RateLimitInfo, RotationState,
+        candidates_with_live_counts, select_assignments,
     };
     use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
     use chrono::{Duration, Utc};
 
     /// A Claude account; `fresh_quota` gives it a nearly untouched weekly
     /// window that resets soon, which the scored policy strongly prefers when
-    /// load is equal.
-    fn claude_account(name: &str, fresh_quota: bool) -> Account {
-        let mut account = Account::new(name.to_string(), AgentSoftware::Claude);
+    /// load is equal. The window is seeded into `limits` as the weekly and
+    /// rolling 5-hour windows (one merged snapshot fed both before the account
+    /// limits store, AL9).
+    fn claude_account(
+        name: &str,
+        fresh_quota: bool,
+        limits: &mut InMemoryLimitSnapshots,
+    ) -> Account {
+        let account = Account::new(name.to_string(), AgentSoftware::Claude);
         if fresh_quota {
-            account.telemetry.rate_limits = Some(RateLimitInfo {
+            let reading = RateLimitInfo {
                 requests_used: Some(10),
                 requests_limit: Some(100),
                 requests_remaining: Some(90),
@@ -16555,13 +16562,20 @@ mod session_account_affinity_tests {
                 usage_percent: Some(10),
                 available_resets: 0,
                 reset_expiries: Vec::new(),
-            });
+            };
+            for kind in [WindowKind::Weekly, WindowKind::Rolling5h] {
+                limits.insert(account.agent, name, kind, "", reading.clone());
+            }
         }
         account
     }
 
-    fn select_one(accounts: &[Account], live: &HashMap<String, u32>) -> String {
-        let candidates = candidates_with_live_counts(accounts, live);
+    fn select_one(
+        accounts: &[Account],
+        live: &HashMap<String, u32>,
+        limits: &InMemoryLimitSnapshots,
+    ) -> String {
+        let candidates = candidates_with_live_counts(accounts, live, limits);
         let picked = select_assignments(
             &candidates,
             1,
@@ -16690,14 +16704,18 @@ mod session_account_affinity_tests {
         // so it holds no live slot.
         assert_eq!(counts.get("corp-account-2"), None);
 
+        let mut limits = InMemoryLimitSnapshots::new();
         let accounts = vec![
-            claude_account("corp-account-1", true),
-            claude_account("corp-account-2", false),
+            claude_account("corp-account-1", true, &mut limits),
+            claude_account("corp-account-2", false, &mut limits),
         ];
         // Non-vacuity: with no load corp-account-1's fresh quota wins ...
-        assert_eq!(select_one(&accounts, &HashMap::new()), "corp-account-1");
+        assert_eq!(
+            select_one(&accounts, &HashMap::new(), &limits),
+            "corp-account-1"
+        );
         // ... the real live counts from SQLite make corp-account-2 win.
-        assert_eq!(select_one(&accounts, &counts), "corp-account-2");
+        assert_eq!(select_one(&accounts, &counts, &limits), "corp-account-2");
 
         // Negative control: once the three sessions complete, corp-account-1
         // holds no live session and wins again.
@@ -16713,6 +16731,6 @@ mod session_account_affinity_tests {
         }
         let drained = store.live_account_session_counts().await.expect("live counts");
         assert_eq!(drained.get("corp-account-1").copied().unwrap_or(0), 0);
-        assert_eq!(select_one(&accounts, &drained), "corp-account-1");
+        assert_eq!(select_one(&accounts, &drained, &limits), "corp-account-1");
     }
 }

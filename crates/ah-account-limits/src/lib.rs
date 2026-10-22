@@ -43,7 +43,7 @@ pub use bodies::{
 pub use freshness::{
     Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, Freshness,
     MIN_FRESHNESS_BUDGET_MS, WindowView, availability, availability_order, classify_freshness,
-    freshness_budget_ms, peak_used_percent, sort_by_availability, view_window,
+    freshness_budget_ms, latest_held_window, peak_used_percent, sort_by_availability, view_window,
 };
 pub use headers::{HeaderFamily, HeaderWindow, ObservedAccount, parse_limit_headers};
 pub use merge::{

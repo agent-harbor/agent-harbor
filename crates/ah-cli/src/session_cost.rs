@@ -5,8 +5,10 @@
 //! one recording (Enabled Practices EP14; `specs/CLI/session.md`).
 //!
 //! The report itself is `ah_analytics::session_cost_report`; this command
-//! only reads the recording, the price table and the credentials registry's
-//! plan-usage telemetry, and prints the result.
+//! only reads the recording, the price table, the credentials registry's
+//! accounts and their plan usage (the account limits store of the daemon
+//! database, `specs/Account-Limits-Dashboard.md`, milestone AL9), and prints
+//! the result.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,10 +30,15 @@ pub struct SessionCostArgs {
     /// the format of `crates/ah-llm-cost/data/price-table.toml`).
     #[arg(long, value_name = "PATH")]
     pub price_table: Option<PathBuf>,
-    /// The credentials registry (`accounts.toml`) whose plan-usage telemetry
-    /// the subscription report reads. Defaults to the configured registry.
+    /// The credentials registry (`accounts.toml`) whose accounts the
+    /// subscription report lists. Defaults to the configured registry.
     #[arg(long, value_name = "PATH")]
     pub accounts_file: Option<PathBuf>,
+    /// The daemon database whose account limits store holds the accounts'
+    /// plan usage. Defaults to the daemon database (`AH_DAEMON_DB_PATH`, or
+    /// `daemon.sqlite` under `AH_HOME` or the platform data directory).
+    #[arg(long, value_name = "PATH")]
+    pub limits_db: Option<PathBuf>,
 }
 
 /// The session events a recording carries.
@@ -50,7 +57,7 @@ pub fn session_events_from_ahr(path: &Path) -> Result<Vec<SessionEvent>> {
         .collect())
 }
 
-/// Convert an account's plan-usage telemetry into the report's quota form.
+/// Convert an account's plan-usage window into the report's quota form.
 pub fn plan_quota_from_rate_limits(info: &ah_credentials::types::RateLimitInfo) -> PlanQuota {
     PlanQuota {
         used: info.requests_used(),
@@ -63,11 +70,15 @@ pub fn plan_quota_from_rate_limits(info: &ah_credentials::types::RateLimitInfo) 
     }
 }
 
-/// Plan-usage telemetry per account name, from a credentials registry. A
-/// registry that does not exist yet yields no accounts (every attributed
-/// account then reports an unknown quota); one that cannot be read is an error.
+/// Plan usage per account name: the accounts of a credentials registry, each
+/// with its usage window ([`ah_credentials::AccountLimits::usage_window`]: the
+/// weekly window, else the rolling 5-hour one) from the account limits store
+/// of the daemon database at `limits_db`. A registry or database that does not
+/// exist yet yields no accounts or no usage (every attributed account then
+/// reports an unknown quota); one that cannot be read is an error.
 async fn account_quotas(
     accounts_file: Option<&Path>,
+    limits_db: Option<&Path>,
 ) -> Result<BTreeMap<String, Option<PlanQuota>>> {
     let mut config = ah_credentials::CredentialsConfig::default();
     if let Some(file) = accounts_file {
@@ -80,11 +91,21 @@ async fn account_quotas(
     let registry = ah_credentials::storage::load_registry(&config)
         .await
         .context("read the credentials registry")?;
+    let limits_db = match limits_db {
+        Some(path) => path.to_path_buf(),
+        None => ah_local_db::Database::default_daemon_path()
+            .context("resolve the daemon database for plan usage")?,
+    };
+    let limits = ah_credentials::StoreLimitSnapshots::load_daemon_database(&limits_db)
+        .await
+        .context("read the plan usage")?;
     Ok(registry
         .accounts
         .iter()
         .map(|account| {
-            let quota = account.telemetry.rate_limits.as_ref().map(plan_quota_from_rate_limits);
+            use ah_credentials::LimitSnapshotSource as _;
+            let quota =
+                limits.account_limits(account).usage_window().map(plan_quota_from_rate_limits);
             (account.name.clone(), quota)
         })
         .collect())
@@ -101,7 +122,7 @@ pub async fn run(args: SessionCostArgs, json: bool) -> Result<()> {
         None => PriceTable::builtin()?,
     };
     let events = session_events_from_ahr(&args.recording)?;
-    let quotas = account_quotas(args.accounts_file.as_deref()).await?;
+    let quotas = account_quotas(args.accounts_file.as_deref(), args.limits_db.as_deref()).await?;
     let report = ah_analytics::session_cost_report(&events, &table, &quotas);
     if json {
         print_json(&report)

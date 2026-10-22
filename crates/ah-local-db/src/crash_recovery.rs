@@ -753,11 +753,18 @@ mod tests {
         assert_eq!(win, Duration::from_secs(600));
     }
 
-    /// A Claude account with the given weekly headroom (`remaining` of 100).
-    fn claude_account(name: &str, remaining: u64) -> ah_credentials::Account {
-        let mut account =
+    /// A Claude account with the given weekly headroom (`remaining` of 100),
+    /// its usage seeded into `limits` as the weekly and rolling 5-hour
+    /// windows (one merged snapshot fed both before the account limits store,
+    /// AL9).
+    fn claude_account(
+        name: &str,
+        remaining: u64,
+        limits: &mut ah_credentials::InMemoryLimitSnapshots,
+    ) -> ah_credentials::Account {
+        let account =
             ah_credentials::Account::new(name.to_string(), ah_credentials::AgentSoftware::Claude);
-        account.telemetry.rate_limits = Some(ah_credentials::RateLimitInfo {
+        let reading = ah_credentials::RateLimitInfo {
             requests_used: Some(100 - remaining),
             requests_limit: Some(100),
             requests_remaining: Some(remaining),
@@ -767,7 +774,13 @@ mod tests {
             usage_percent: Some(u8::try_from(100 - remaining).unwrap_or(100)),
             available_resets: 0,
             reset_expiries: Vec::new(),
-        });
+        };
+        for kind in [
+            ah_credentials::account_limits::WindowKind::Weekly,
+            ah_credentials::account_limits::WindowKind::Rolling5h,
+        ] {
+            limits.insert(account.agent, name, kind, "", reading.clone());
+        }
         account
     }
 
@@ -784,15 +797,17 @@ mod tests {
     }
 
     /// The production fallback: the scored policy over the permitted accounts.
-    fn scored_fallback(
-        accounts: &[ah_credentials::Account],
-    ) -> impl FnOnce(&[ResumeAccountCandidate]) -> Option<String> + '_ {
+    fn scored_fallback<'a>(
+        accounts: &'a [ah_credentials::Account],
+        limits: &'a ah_credentials::InMemoryLimitSnapshots,
+    ) -> impl FnOnce(&[ResumeAccountCandidate]) -> Option<String> + 'a {
         move |permitted: &[ResumeAccountCandidate]| {
             let names: Vec<String> = permitted.iter().map(|c| c.account.clone()).collect();
             ah_credentials::select_permitted_fallback(
                 accounts,
                 &names,
                 &ah_credentials::LiveSessionCounts::new(),
+                limits,
                 &ah_credentials::RotationState::default(),
                 &ah_credentials::AgentSoftware::Claude,
                 chrono::Utc::now(),
@@ -843,14 +858,16 @@ mod tests {
 
         // At resume time corp-account-b has far more headroom than
         // corp-account-a, and stateless selection would pick it.
+        let mut limits = ah_credentials::InMemoryLimitSnapshots::new();
         let accounts = vec![
-            claude_account("corp-account-a", 5),
-            claude_account("corp-account-b", 95),
+            claude_account("corp-account-a", 5, &mut limits),
+            claude_account("corp-account-b", 95, &mut limits),
         ];
         let stateless = ah_credentials::select_assignments(
             &ah_credentials::candidates_with_live_counts(
                 &accounts,
                 &ah_credentials::LiveSessionCounts::new(),
+                &limits,
             ),
             1,
             &ah_credentials::PolicyWeights::default(),
@@ -867,7 +884,7 @@ mod tests {
             ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC,
             "corp-session",
             &registry_of(&accounts),
-            scored_fallback(&accounts),
+            scored_fallback(&accounts, &limits),
             2_000,
         )
         .await
@@ -905,9 +922,10 @@ mod tests {
         // the session's repositories; the resume falls back to the permitted
         // corp-account-b and records the switch.
         store.mark_running_sessions_stopped("2026-10-16T09:00:00Z").await.unwrap();
+        let mut after_limits = ah_credentials::InMemoryLimitSnapshots::new();
         let after_deletion = vec![
-            claude_account("personal-account", 100),
-            claude_account("corp-account-b", 60),
+            claude_account("personal-account", 100, &mut after_limits),
+            claude_account("corp-account-b", 60, &mut after_limits),
         ];
         let binding = resume_session_account_affinity(
             &store,
@@ -915,7 +933,7 @@ mod tests {
             ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC,
             "corp-session",
             &registry_of(&after_deletion),
-            scored_fallback(&after_deletion),
+            scored_fallback(&after_deletion, &after_limits),
             3_000,
         )
         .await
@@ -966,14 +984,19 @@ mod tests {
 
         // With no permitted account at all, the session stays Dormant.
         store.mark_running_sessions_stopped("2026-10-16T10:00:00Z").await.unwrap();
-        let only_personal = vec![claude_account("personal-account", 100)];
+        let mut personal_limits = ah_credentials::InMemoryLimitSnapshots::new();
+        let only_personal = vec![claude_account(
+            "personal-account",
+            100,
+            &mut personal_limits,
+        )];
         let refused = resume_session_account_affinity(
             &store,
             &events,
             ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC,
             "corp-session",
             &registry_of(&only_personal),
-            scored_fallback(&only_personal),
+            scored_fallback(&only_personal, &personal_limits),
             4_000,
         )
         .await

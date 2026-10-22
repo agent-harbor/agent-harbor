@@ -24,8 +24,9 @@ use crate::{
     storage::{
         lock_account_credentials, read_account_credentials, write_account_credentials_while_locked,
     },
-    types::{Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, VerifyResult},
+    types::{Account, AccountStatus, AgentSoftware, HealthTelemetry, VerifyResult},
 };
+use ah_account_limits::{HeaderWindow, LimitProvider, parse_limit_headers};
 use chrono::{DateTime, Utc};
 use reqwest::{StatusCode, header::HeaderMap};
 use std::collections::HashMap;
@@ -117,6 +118,11 @@ pub struct AccountHealthResult {
     pub skipped: bool,
     /// Reason for skipping (if skipped)
     pub skip_reason: Option<String>,
+    /// The limit windows the provider probe's response headers reported, read
+    /// with the shared header table. The caller records them in the account
+    /// limits store (`specs/Account-Limits-Dashboard.md`, milestone AL9);
+    /// they never reach `telemetry`.
+    pub limit_windows: Vec<HeaderWindow>,
 }
 
 /// Summary of a health check run across multiple accounts
@@ -177,6 +183,7 @@ pub async fn check_account_health(
         error: None,
         skipped: false,
         skip_reason: None,
+        limit_windows: Vec::new(),
     };
 
     // Check if we should skip due to backoff (unless forced)
@@ -317,10 +324,9 @@ pub async fn check_account_health(
                         }
 
                         let telemetry_update = probe.telemetry;
-                        // Merge telemetry updates
-                        if let Some(rate_limits) = telemetry_update.rate_limits {
-                            result.telemetry.rate_limits = Some(rate_limits);
-                        }
+                        // Merge telemetry updates. Limit windows are handed to the
+                        // caller for the account limits store, not kept here.
+                        result.limit_windows = telemetry_update.limit_windows;
                         if telemetry_update.expires_at_observed {
                             result.telemetry.expires_at = telemetry_update.expires_at;
                         }
@@ -328,10 +334,7 @@ pub async fn check_account_health(
                             result.telemetry.plan_tier = Some(plan_tier);
                         }
 
-                        result.telemetry.record_success(
-                            result.telemetry.rate_limits.clone(),
-                            result.telemetry.plan_tier.clone(),
-                        );
+                        result.telemetry.record_success(result.telemetry.plan_tier.clone());
                         result.new_status = AccountStatus::Active;
 
                         info!(
@@ -359,7 +362,7 @@ pub async fn check_account_health(
                 }
             } else {
                 // Skip API probe - just mark as successful based on credential readability
-                result.telemetry.record_success(None, None);
+                result.telemetry.record_success(None);
                 result.new_status = AccountStatus::Active;
 
                 info!(
@@ -477,7 +480,7 @@ pub async fn check_health_status(
 /// Telemetry data extracted from a credential probe.
 #[derive(Clone, Default)]
 struct ApiProbeTelemetry {
-    rate_limits: Option<RateLimitInfo>,
+    limit_windows: Vec<HeaderWindow>,
     expires_at: Option<DateTime<Utc>>,
     expires_at_observed: bool,
     plan_tier: Option<String>,
@@ -781,40 +784,20 @@ fn claude_models_url(base_url: &str) -> std::result::Result<String, ApiProbeErro
 fn telemetry_from_claude_headers(headers: &HeaderMap) -> ApiProbeTelemetry {
     // Rate limit response headers are documented by Anthropic:
     // https://docs.anthropic.com/en/api/rate-limits
-    let requests_limit = parse_u64_header(headers, "anthropic-ratelimit-requests-limit");
-    let requests_remaining = parse_u64_header(headers, "anthropic-ratelimit-requests-remaining");
-    let reset_at = parse_datetime_header(headers, "anthropic-ratelimit-requests-reset");
-
-    let rate_limits =
-        if requests_limit.is_some() || requests_remaining.is_some() || reset_at.is_some() {
-            Some(RateLimitInfo {
-                requests_used: requests_limit
-                    .zip(requests_remaining)
-                    .map(|(limit, remaining)| limit.saturating_sub(remaining)),
-                requests_limit,
-                requests_remaining,
-                reset_at,
-                window_seconds: None,
-                observed_at: Utc::now(),
-                usage_percent: None,
-                ..Default::default()
-            })
-        } else {
-            None
-        };
-
+    // They are read with the one header table the proxy's passive recorder
+    // and the fault classifier share (`ah_account_limits::headers`), as the
+    // API-key tier windows (`per_minute`, scopes `requests`, `tokens`, ...).
+    let pairs = headers
+        .iter()
+        .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)));
     ApiProbeTelemetry {
-        rate_limits,
+        limit_windows: parse_limit_headers(
+            LimitProvider::AnthropicApi,
+            pairs,
+            Utc::now().timestamp_millis(),
+        ),
         ..Default::default()
     }
-}
-
-fn parse_u64_header(headers: &HeaderMap, name: &str) -> Option<u64> {
-    headers.get(name)?.to_str().ok()?.parse().ok()
-}
-
-fn parse_datetime_header(headers: &HeaderMap, name: &str) -> Option<DateTime<Utc>> {
-    headers.get(name)?.to_str().ok()?.parse().ok()
 }
 
 fn redact_probe_message(message: String, secret: &str) -> String {
@@ -1163,7 +1146,7 @@ mod tests {
         assert!(telemetry.next_verify_after.is_some());
 
         // Record success
-        telemetry.record_success(None, None);
+        telemetry.record_success(None);
 
         // Verify reset
         assert_eq!(
@@ -1441,11 +1424,21 @@ mod tests {
         assert!(result.is_ok(), "Should accept provider-verified api_key");
         let outcome = result.unwrap();
         assert_eq!(outcome.api_verified, Some(true));
-        let rate_limits =
-            outcome.telemetry.rate_limits.expect("rate limit headers should be captured");
-        assert_eq!(rate_limits.requests_limit, Some(100));
-        assert_eq!(rate_limits.requests_remaining, Some(42));
-        assert_eq!(rate_limits.requests_used, Some(58));
+        // The headers are captured as the API-key requests window, for the
+        // account limits store (AL9), with the same counts as before.
+        let requests = outcome
+            .telemetry
+            .limit_windows
+            .iter()
+            .find(|window| window.scope == "requests")
+            .expect("rate limit headers should be captured");
+        assert_eq!(
+            requests.window_kind,
+            ah_account_limits::WindowKind::PerMinute
+        );
+        assert_eq!(requests.limit_value, Some(100.0));
+        assert_eq!(requests.used, Some(58.0));
+        assert_eq!(requests.unit.as_deref(), Some("requests"));
     }
 
     #[tokio::test]

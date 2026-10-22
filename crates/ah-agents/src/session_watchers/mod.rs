@@ -109,7 +109,10 @@ pub use agy::{AntiGravityNoEventReason, AntiGravitySessionWatcher};
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::{CodexNoEventReason, CodexSessionWatcher};
 pub use copilot::CopilotSessionWatcher;
-pub use gemini::GeminiSessionWatcher;
+pub use gemini::{
+    GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher, is_legacy_session_document,
+    is_migrated_legacy_session_document, legacy_session_document_records,
+};
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
 pub use ignored::IgnoredRecordReason;

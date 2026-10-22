@@ -174,6 +174,18 @@ Their fixtures change, because they set `telemetry.rate_limits` directly
 1131-1243). AL9 rewrites those fixtures to seed per-window values through
 `LimitSnapshotSource`, and keeps every expected score and weight.
 
+Reading a window's unused share from its `used_percent` when it reports no
+counts is an input, not a change of policy. The selection formulas and
+weights are defined over fractions
+([Credentials-Management.md](Credentials-Management.md) § Multi-Account
+Selection Policy), and counts take precedence. So every reading that
+carries counts scores as before
+(`test_al9_rewritten_fixtures_keep_their_scores`), and a percent-only
+window, which gave the policy no input before, now feeds `weekly_pressure`
+and `five_hour_risk` (`test_percent_only_windows_rank_accounts`). Most
+provider windows report only a percentage. The M11 planner's at-limit test
+decides when a reset is spent, so it still requires counts.
+
 ## Current state
 
 What exists today, verified on `agents` @ `c7326da697`:
@@ -193,8 +205,9 @@ What exists today, verified on `agents` @ `c7326da697`:
   and drops `model_breakdown` and `metadata`.
   - The Claude collector sums used and limit across all meters, takes the
     largest window, and takes the first meter's reset. So the 5-hour and
-    weekly windows are merged
-    ([issue](../issues/2026-10-21-usage-observations-merge-the-5-hour-and-weekly-windows-into-one-record.org)).
+    weekly windows are merged. AL9 fixed this: the runtime reports one
+    window per meter (`UsageRecord::windows`), and each is recorded as its
+    own store observation.
   - `LimitWindow::{FiveHour, SevenDay, Other}` exists, but only transiently
     inside `limit_reset.rs`.
 - **Collection.**
@@ -632,9 +645,15 @@ Serves: AL-AREQ1; compatibility with
   from a `LimitSnapshotSource` trait backed by the store:
   - `score_account` and the M11 planner: `weekly_pressure` and
     `new_window_bonus` read the account-wide `weekly` window, and
-    `five_hour_risk` reads `rolling_5h`;
-  - the proxy's `cached_rate_limits`: the window the fault names, or the
-    latest `limited` window;
+    `five_hour_risk` reads `rolling_5h`. A window's unused share comes from
+    its counts, else from its `used_percent` when it reports only a
+    percentage ([Credentials-Management.md](Credentials-Management.md)
+    § Multi-Account Selection Policy, "Window inputs");
+  - the proxy's `cached_rate_limits`: the window whose limit holds longest
+    (`latest_held_window`, the rule `availability` uses), read from the
+    daemon database the session binding names. The launcher names it
+    whenever it exists, also for a launch without a daemon session row,
+    and the read needs no device id;
   - `plan_quota_from_rate_limits` (`session_cost.rs`) and
     `compute_remaining_quota` (`agent/credential_selection.rs`): the window
     each reads today, chosen explicitly;
@@ -647,8 +666,16 @@ Serves: AL-AREQ1; compatibility with
   [Current state](#current-state)).
 
 - **The field remains readable.** `HealthTelemetry::rate_limits` keeps its
-  serde default, so older files still parse. After the import, `save_registry`
-  writes it as absent. Fields that are not usage (`last_verified`,
+  serde default, so older files still parse. After the import, the daemon
+  removes each recorded `rate-limits` table from `accounts.toml`
+  (`clear_imported_snapshots`). Other processes write the file concurrently,
+  so the removal is a format-preserving edit that holds the registry lock
+  across its read and its write: every other byte stays as it was,
+  including comments and fields a newer build wrote, and a save that lands
+  meanwhile is never overwritten. A snapshot replaced since the import read
+  it is kept for the next start, and a re-run changes nothing. Since nothing
+  writes the field any more, a saved registry has no `rate-limits` table.
+  Fields that are not usage (`last_verified`,
   `expires_at`, `consecutive_failures`, `next_verify_after`) stay in
   `accounts.toml`, because selection's hard exclusions read them
   synchronously. Their values are _copied_ into

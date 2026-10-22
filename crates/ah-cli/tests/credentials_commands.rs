@@ -1934,8 +1934,11 @@ fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error:
         }))?,
     )?;
 
+    // The daemon database the readings are recorded in (AL9), named
+    // explicitly so an inherited `AH_DAEMON_DB_PATH` cannot redirect it.
+    let daemon_db = home.path().join("daemon.sqlite");
     let mut refresh = ah_bin();
-    refresh.env("AH_HOME", home.path()).args([
+    refresh.env("AH_HOME", home.path()).env("AH_DAEMON_DB_PATH", &daemon_db).args([
         "credentials",
         "refresh-usage",
         "claude-main",
@@ -1975,12 +1978,39 @@ fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error:
             Some("claude-work-profile"),
             "usage refresh should not discard the profile binding"
         );
+        assert_eq!(
+            refreshed.telemetry.rate_limits, None,
+            "usage readings go to the account limits store, not accounts.toml"
+        );
+        assert_eq!(refreshed.telemetry.plan_tier.as_deref(), Some("pro"));
+
+        // One observation of the reading's one 5-hour window, from the page.
+        let database = ah_local_db::Database::open_sqlite_path(
+            &daemon_db,
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("daemon database");
+        let rows = ah_local_db::AccountLimitStore::new(database.pool())
+            .latest_windows(ah_local_db::DEFAULT_TENANT_ID, Some("claude:claude-main"))
+            .await
+            .expect("windows");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let window = &rows[0].values;
+        assert_eq!(window.window_kind, ah_account_limits::WindowKind::Rolling5h);
+        assert_eq!(window.source, ah_account_limits::LimitSource::BrowserPage);
+        assert_eq!(window.used, Some(12.0));
+        assert_eq!(window.limit_value, Some(45.0));
+        database.close().await;
     });
 
     let mut verify = ah_bin();
-    verify
-        .env("AH_HOME", home.path())
-        .args(["credentials", "verify", "claude-main", "--json"]);
+    verify.env("AH_HOME", home.path()).env("AH_DAEMON_DB_PATH", &daemon_db).args([
+        "credentials",
+        "verify",
+        "claude-main",
+        "--json",
+    ]);
     let verify_output = verify.output()?;
     let mut verify_log = Vec::new();
     verify_log.extend_from_slice(&verify_output.stdout);

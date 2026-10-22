@@ -51,6 +51,9 @@ pub mod validation;
 pub mod vault_payload;
 
 /// Re-export key types for convenience
+pub use account_limits::{
+    AccountLimits, InMemoryLimitSnapshots, LimitSnapshotSource, StoreLimitSnapshots,
+};
 pub use config::{CredentialsConfig, SelectionStrategy, UsageRefreshConfig};
 pub use crypto::{
     KdfParams, KeyCache, decrypt_credential_data, derive_key_from_passphrase,
@@ -131,7 +134,7 @@ pub use two_factor::{
 };
 pub use types::{
     Account, AccountStatus, AgentSoftware, HealthTelemetry, HolderRecord, RateLimitInfo,
-    UsageModelBreakdown, UsageRecord, VerifyResult, supports_usage_reset,
+    UsageModelBreakdown, UsageRecord, UsageWindow, VerifyResult, supports_usage_reset,
 };
 pub use vault_payload::{REGISTRY_VAULT_PAYLOAD_FORMAT, RegistryAccountMeta, RegistryVaultPayload};
 

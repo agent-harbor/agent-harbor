@@ -82,6 +82,3 @@
   the values replaced. specs/Account-Limits-Dashboard.md (AL12) plans this
   change.
 
-* Related
-
-  - issues/2026-10-21-usage-observations-merge-the-5-hour-and-weekly-windows-into-one-record.org

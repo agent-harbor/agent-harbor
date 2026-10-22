@@ -189,12 +189,9 @@ pub fn availability(
         })
         .collect();
 
-    let held_until = classified
-        .iter()
-        .filter(|(_, freshness)| *freshness == Freshness::Held)
-        .filter_map(|(window, _)| window.reset_at_ms)
-        .max();
-    if let Some(available_at_ms) = held_until {
+    if let Some(available_at_ms) =
+        latest_held_window(windows, now_ms).and_then(|window| window.reset_at_ms)
+    {
         return Availability {
             state: AvailabilityState::At,
             available_at_ms: Some(available_at_ms),
@@ -220,6 +217,27 @@ pub fn availability(
         reason: stale.then_some(AvailabilityReason::Stale),
         stale,
     }
+}
+
+/// The held window whose limit lasts longest: among an account's windows
+/// that are `limited` with a reset still ahead of `now_ms`, the one with the
+/// latest reset (ties to the first). `None` when no window is held.
+///
+/// This is the one rule for "until when is this account limited": the
+/// account is usable again only once every exhausted window has reset
+/// (`specs/Credentials-Management.md` § Extracting the Limit Reset Timestamp
+/// Across Session and Weekly Windows, "the latest reset timestamp among the
+/// exhausted windows"). [`availability`] reports its reset, and the proxy's
+/// cached reset fallback (milestone AL9) reads its values, so the two always
+/// name the same window.
+pub fn latest_held_window(windows: &[WindowValues], now_ms: i64) -> Option<&WindowValues> {
+    windows
+        .iter()
+        .filter(|window| classify_freshness(window, now_ms, None) == Freshness::Held)
+        .fold(None, |latest: Option<&WindowValues>, window| match latest {
+            Some(current) if current.reset_at_ms >= window.reset_at_ms => Some(current),
+            _ => Some(window),
+        })
 }
 
 /// The highest `used_percent` among an account's windows as shown at
@@ -597,5 +615,48 @@ mod tests {
         );
         assert_eq!(peak_used_percent(&[rolled], NOW, None), Some(0.0));
         assert_eq!(peak_used_percent(&[], NOW, None), None);
+    }
+
+    #[test]
+    fn test_latest_held_window_is_the_one_availability_reports() {
+        let five_hour = window(
+            "claude:work-a",
+            WindowKind::Rolling5h,
+            WindowStatus::Limited,
+            Some(100.0),
+            Some(NOW + 20 * MINUTE_MS),
+            NOW - MINUTE_MS,
+        );
+        let weekly_ok = window(
+            "claude:work-a",
+            WindowKind::Weekly,
+            WindowStatus::Ok,
+            Some(40.0),
+            Some(NOW + 5 * DAY_MS),
+            NOW - MINUTE_MS,
+        );
+        // Only the limited window is held, however far the ok window's reset is.
+        let windows = [weekly_ok.clone(), five_hour.clone()];
+        assert_eq!(latest_held_window(&windows, NOW), Some(&five_hour));
+        assert_eq!(
+            availability(&windows, SignedInState::SignedIn, NOW, None).available_at_ms,
+            five_hour.reset_at_ms
+        );
+
+        // Two held windows: the later reset wins.
+        let weekly_limited = WindowValues {
+            status: WindowStatus::Limited,
+            ..weekly_ok.clone()
+        };
+        let both = [five_hour.clone(), weekly_limited.clone()];
+        assert_eq!(latest_held_window(&both, NOW), Some(&weekly_limited));
+
+        // A limited window whose reset passed is not held.
+        assert_eq!(
+            latest_held_window(std::slice::from_ref(&five_hour), NOW + HOUR_MS),
+            None
+        );
+        assert_eq!(latest_held_window(&[weekly_ok], NOW), None);
+        assert_eq!(latest_held_window(&[], NOW), None);
     }
 }

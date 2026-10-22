@@ -1,7 +1,7 @@
 ---
 title: Fleet Session Archive — Importing Native Sessions into the Central Server
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-10-22
 ---
 
 # Fleet Session Archive: Importing Native Sessions into the Central Server
@@ -37,17 +37,17 @@ so the body is in the session that opened the PR.
 
 ## Implementation Status
 
-| Component                                                              | Status | Notes                                         |
-| ---------------------------------------------------------------------- | ------ | --------------------------------------------- |
-| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21 |
-| Converter fixes found by importing real stores                         | ☐      | Planned (FSA2, FSA2m, FSA2w)                  |
-| Faithful import: provenance metadata, sub-agents, original timestamps  | ☐      | Planned (FSA3)                                |
-| Server: imported-session registration + recording upload               | ☐      | Planned (FSA4)                                |
-| Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                |
-| Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                |
-| Resume an archived session on any executor (`resume-ahr`)              | ☐      | Planned (FSA7)                                |
-| Resume a native session in place on the executor that holds it         | ☐      | Planned (FSA7b)                               |
-| Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                |
+| Component                                                              | Status | Notes                                                       |
+| ---------------------------------------------------------------------- | ------ | ----------------------------------------------------------- |
+| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21               |
+| Converter fixes found by importing real stores                         | ☐      | FSA2 (Linux) completed 2026-10-22; FSA2m, FSA2w in progress |
+| Faithful import: provenance metadata, sub-agents, original timestamps  | ☐      | Planned (FSA3)                                              |
+| Server: imported-session registration + recording upload               | ☐      | Planned (FSA4)                                              |
+| Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                              |
+| Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                              |
+| Resume an archived session on any executor (`resume-ahr`)              | ☐      | Planned (FSA7)                                              |
+| Resume a native session in place on the executor that holds it         | ☐      | Planned (FSA7b)                                             |
+| Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                              |
 
 Plan: [2026-10-21-Fleet-Session-Archive.milestones.org](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
 
@@ -474,7 +474,9 @@ still the best way to find their bugs, so:
        where present;
     3. AHR conversion: the timeline is written as AHR and read back; a write
        or read failure, or a read-back event count that differs from the
-       timeline's, is a failure. The writer adds a `SessionInfo` naming the
+       timeline's, is a failure. The import writes a complete timeline in
+       ordinary size-bounded blocks and syncs the file once, at the end. The
+       writer adds a `SessionInfo` naming the
        session (its ID and cwd) when no event of the timeline names it; a
        metadata-only `SessionInfo`, such as a Claude Code PR link, does not;
     4. index text (§4): the §4 text of the timeline fed to the chat-history
@@ -520,8 +522,10 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     `parentUuid` chain reaches a record the file does not hold, and
     `position=after-last-read` when it lies after the last record the
     converter read. An orphan tool result says `call=already-paired` when a
-    call with its ID converted and took another result (a duplicate
-    result), `call=absent` when no record that produced a call holds its
+    call with its ID converted and took another result (only AntiGravity,
+    whose positional IDs repeat across calls: elsewhere such a result is a
+    further output of its call and converts, Native-Session-Migration.md
+    R2, FSA2 round F), `call=absent` when no record that produced a call holds its
     call ID (the call is in another file), and `call=unread-block` when one
     does (the reader skipped the block that carries it; since every block
     converts, FSA2 round C2, this marks a reader defect), plus
@@ -556,15 +560,19 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     reason; files written within 60 seconds are left out as `active`; a
     session that discovery found in more than one copy (an OpenCode
     session in its JSON storage and a store, an AntiGravity conversation
-    as a transcript and a store or in several data roots) is audited once
-    and every other copy counted as `duplicate-copy`. The
+    as a transcript and a store or in several data roots, a legacy Goose
+    JSONL session that Goose 1.10+ imported into `sessions.db`, a pre-0.4x
+    Gemini CLI `session-*.json` migrated to the `.jsonl` beside it) is
+    audited once and every other copy counted as `duplicate-copy`. The
     audit does not yet apply the "recorded by Agent Harbor" rules, which
     FSA6 builds with the upload.
   - **Store files that are no sessions** (Federated-Session-Search.md §4)
     are never read as sessions and never counted as failures. Each is
     counted with the files left out, under the reason
     `not-a-session:<kind>`. The kinds are `workflow-journal` (Claude
-    Code), `search-index` (Grok) and `project-root-marker` (Gemini CLI).
+    Code), `search-index` (Grok), and `project-root-marker`, `prompt-log`
+    (`logs.json`) and `chat-checkpoint` (`checkpoint-<tag>.json`) (Gemini
+    CLI; specs/3rd-Party-Agents/Gemini-CLI.md, "Session store layout").
     A Grok session directory that holds a `summary.json` and no transcript
     is a session, and the audit reads its summary. When the summary's message counts (`num_messages`,
     `num_chat_messages`) are zero, the session is `empty`, and its working
